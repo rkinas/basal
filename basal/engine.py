@@ -44,8 +44,8 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from . import adapter as adapter_module
-from .prompt import (PREFILL, RequestError, check_option_tokenizer, model_option_isolation, model_two_way,
-                     shared_length)
+from .prompt import (PREFILL, RequestError, check_option_tokenizer, model_option_isolation, model_prefix_bidir,
+                     model_two_way, shared_length)
 from .readout import WROWS_BYTES, CodeReadout, code_rows  # noqa: F401  (the one code readout; re-exported)
 
 
@@ -184,6 +184,7 @@ class EagerBackend(Capable):
                  attn="math", adapter=None):
         two_way = model_two_way(model_dir)  # basal.json "two_way": read as the model was trained (Gemma 4 only)
         iso = model_option_isolation(model_dir)  # basal.json "option_isolation": isolated option blocks (Gemma 4 only)
+        prefix = model_prefix_bidir(model_dir)  # basal.json "prefix_bidir": the state prefix read both ways
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.tok.padding_side = "left"
         self.tok.pad_token = self.tok.pad_token or self.tok.eos_token
@@ -235,7 +236,11 @@ class EagerBackend(Capable):
                 raise ValueError(f"eager forward {forward!r} (one of {', '.join(EAGER_FORWARDS)})")
             if forward == "basal":
                 from .gemma4 import Gemma4Forward, attention_plan
-                self.g4 = Gemma4Forward(self.model, attn=attention_plan(attn), two_way=two_way, option_isolation=iso)
+                self.g4 = Gemma4Forward(self.model, attn=attention_plan(attn), two_way=two_way, option_isolation=iso,
+                                        prefix=prefix)
+        if prefix and self.g4 is None:
+            raise SystemExit(f"{model_dir}: prefix-bidirectional reading (basal.json \"prefix_bidir\") runs in the "
+                             "engine's own Gemma 4 forward only (a Gemma 4 model, --eager-forward basal)")
         if two_way and self.g4 is None:
             raise SystemExit(f"{model_dir}: two-way reading (basal.json \"two_way\") runs in the engine's own Gemma 4 "
                              "forward only (a Gemma 4 model, --eager-forward basal)")
@@ -387,7 +392,8 @@ class EagerBackend(Capable):
     def run_shared(self, groups, policy=None):
         if self.g4 is not None:  # Gemma 4: the shared prefix of each group once (SOAM)
             with self.lock, torch.no_grad():
-                hid = self.g4.hidden([self.encode(g[0]) for g in groups])
+                kw = dict(cuts=[g[2] if len(g) > 2 else None for g in groups]) if self.g4.prefix else {}
+                hid = self.g4.hidden([self.encode(g[0]) for g in groups], **kw)
                 flat = self._codes(torch.stack([h for g in hid for h in g]).float(), [x for g in groups for x in g[1]])
         else:
             flat = self.run([p for g in groups for p in g[0]], [x for g in groups for x in g[1]])
@@ -1162,6 +1168,9 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
     if what:
         from .gdn_graph import is_gdn
         raise ValueError(recurrent_refused(model_dir, what, is_gdn(model_dir)))
+    if model_prefix_bidir(model_dir):
+        raise ValueError(f"{model_dir}: prefix-bidirectional reading (basal.json \"prefix_bidir\") is served "
+                         "by --mode eager only")
     two_way = model_two_way(model_dir)
     if two_way:
         why = graph_two_way_refused(model_dir, state_cache_gb, prefix, batches, lean, tree, readout_layer, template)

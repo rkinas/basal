@@ -55,7 +55,7 @@ def test_layouts_need_format_2_and_a_known_name():
     with pytest.raises(ValueError, match="format 2"):
         P.render(tok, "s", "q", ["a", "b"], fmt=1, layout="qfirst")
     with pytest.raises(ValueError, match="unknown layout"):
-        P.render(tok, "s", "q", ["a", "b"], fmt=2, layout="header")
+        P.render(tok, "s", "q", ["a", "b"], fmt=2, layout="nope")
 
 
 def _probs(prompt, ids):
@@ -65,11 +65,15 @@ def _probs(prompt, ids):
     return [x / sum(w) for x in w]
 
 
-@pytest.mark.parametrize("layout", P.LAYOUTS)
+INDEPENDENT = [x for x in P.LAYOUTS if x != "header"]  # the header layout lists the request's questions on purpose
+
+
+@pytest.mark.parametrize("layout", INDEPENDENT)
 @pytest.mark.parametrize("soam", [True, False])
 def test_question_independence(layout, soam):
     """A question's answer is the same alone and with other questions in its request: its prompts hold its own
-    question only (a header listing every question would fail this), in every layout, with and without SOAM."""
+    question only (a header listing every question would fail this), in every layout but "header", with and without
+    SOAM."""
     state = "Paczka dotarła uszkodzona, klient żąda zwrotu pieniędzy albo wymiany."
     qs = {"dept": {"type": "choice", "instructions": "Dział?", "criteria": {"z": "Zwroty", "i": "IT", "h": "HR"}},
           "dmg": {"type": "noul", "instructions": "Czy paczka jest uszkodzona?"},
@@ -82,6 +86,22 @@ def test_question_independence(layout, soam):
     together = answers(list(qs))
     for n in qs:
         assert answers([n])[n] == together[n]
+
+
+@pytest.mark.parametrize("soam", [True, False])
+def test_header_layout_is_not_question_independent(soam):
+    """The header layout breaks question independence by design: every prompt lists the
+    request's questions, so an answer can change with the other questions asked (here: some answer does)."""
+    state = "Paczka dotarła uszkodzona, klient żąda zwrotu pieniędzy albo wymiany."
+    qs = {"dept": {"type": "choice", "instructions": "Dział?", "criteria": {"z": "Zwroty", "i": "IT", "h": "HR"}},
+          "dmg": {"type": "noul", "instructions": "Czy paczka jest uszkodzona?"}}
+
+    def answers(names):
+        srv = FakeServer(_probs, soam=soam)
+        srv.fmt, srv.max_options, srv.layout = 2, 255, "header"
+        return asyncio.run(srv._run({"state": state, "questions": {n: qs[n] for n in names}}))["answers"]
+    together = answers(list(qs))
+    assert any(answers([n])[n] != together[n] for n in qs)
 
 
 def test_each_layout_loads_its_calibration(tmp_path):
@@ -116,7 +136,7 @@ def test_question_independence_check_catches_a_header(monkeypatch):
     also lists the questions rendered before it in the request."""
     seen = []
 
-    def header(tok, state, question, options, lang=None, fmt=1, layout="canonical"):
+    def header(tok, state, question, options, lang=None, fmt=1, layout="canonical", hdr=None):
         if question not in seen:
             seen.append(question)
         return P.render(tok, state, " | ".join(seen) + " || " + question, options, lang, fmt)
@@ -138,6 +158,8 @@ def test_model_layout_from_basal_json(tmp_path):
     (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "qfirst"}), encoding="utf-8")
     assert P.model_layout(tmp_path) == "qfirst"
     (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "header"}), encoding="utf-8")
+    assert P.model_layout(tmp_path) == "header"
+    (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "nope"}), encoding="utf-8")
     with pytest.raises(ValueError, match="unknown prompt layout"):
         P.model_layout(tmp_path)
 

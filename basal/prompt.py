@@ -80,13 +80,22 @@ FORMATS = {1: dict(templates=TEMPLATES, codes=tuple(LETTERS)), 2: dict(templates
 # the state cache keys it); a model trained on another layout is served in it with --layout (or its basal.json):
 #   state_twice   the state, then the state again (the second copy is read knowing the whole state)
 #   qfirst        the question before the state too (the state is read knowing the question): one pass per question
-LAYOUTS = ("canonical", "state_twice", "qfirst")
+#   header        the request's question list before the state: with a prefix-bidirectional model the state is
+#                 read knowing every question of the request, and the prefix (header + state) stays shared by them
+LAYOUTS = ("canonical", "state_twice", "qfirst", "header")
 LAYOUT_USER = {
     "state_twice": dict(pl="Stan:\n{state}\n\nStan (ponownie):\n{state}\n\nPytanie: {q}\nOpcje:\n{opts}",
                         en="State:\n{state}\n\nState (again):\n{state}\n\nQuestion: {q}\nOptions:\n{opts}"),
     "qfirst": dict(pl="Pytanie: {q}\n\nStan:\n{state}\n\nPytanie: {q}\nOpcje:\n{opts}",
                    en="Question: {q}\n\nState:\n{state}\n\nQuestion: {q}\nOptions:\n{opts}"),
+    "header": dict(pl="Pytania:\n{qs}\n\nStan:\n{state}\n\nPytanie: {q}\nOpcje:\n{opts}",
+                   en="Questions:\n{qs}\n\nState:\n{state}\n\nQuestion: {q}\nOptions:\n{opts}"),
 }
+
+
+def header_block(questions):
+    """The header layout's question list: one line per question of the request (each branch's question), in order."""
+    return "\n".join(f"- {q}" for q in questions)
 
 
 def user_template(fmt, lang, layout="canonical"):
@@ -124,6 +133,19 @@ def model_layout(model_dir):
 
 
 TWO_WAY = {"max_prompt": 4096, "max_record": 8192}
+PREFIX_BIDIR = {"max_prefix": 4096}
+
+
+def model_prefix_bidir(model_dir):
+    """Prefix-bidirectional reading of a model trained with it (trained with a prefix-bidirectional mask): `"prefix_bidir"` in its
+    basal.json -> {"max_prefix"} or None. The global layers read a request's state prefix (the chat template up to the
+    end of the state, as the state cache cuts it) both ways when it has at most max_prefix tokens; the questions read
+    causally over its keys, so it is computed once per request. Longer prefixes are read one way, as in training."""
+    p = Path(model_dir) / "basal.json"
+    pb = json.loads(p.read_text(encoding="utf-8")).get("prefix_bidir") if p.exists() else None
+    if pb in (None, False):
+        return None
+    return dict(PREFIX_BIDIR) if pb is True else {**PREFIX_BIDIR, **pb}
 
 
 def model_two_way(model_dir):
@@ -347,8 +369,9 @@ def lang_of(text):
     return "pl" if any(c in PL_CHARS for c in unicodedata.normalize("NFC", text)) else "en"
 
 
-def render(tok, state, question, options, lang=None, fmt=1, layout="canonical"):
-    """Full prompt (chat template + answer prefill) for one option order, in a layout (LAYOUTS; format 2)."""
+def render(tok, state, question, options, lang=None, fmt=1, layout="canonical", header=None):
+    """Full prompt (chat template + answer prefill) for one option order, in a layout (LAYOUTS; format 2); header: the
+    request's questions for the header layout (default: this question alone)."""
     f = FORMATS[fmt]
     if fmt != 1 and not 2 <= len(options) <= len(f["codes"]):
         raise ValueError(f"{len(options)} options (supported: 2..{len(f['codes'])})")
@@ -357,7 +380,8 @@ def render(tok, state, question, options, lang=None, fmt=1, layout="canonical"):
     opts = "\n".join(f"{f['codes'][k]}. {option_text(o, tok)}" for k, o in enumerate(options))
     user = user_template(fmt, lang, layout)
     msgs = [{"role": "system", "content": t["system"]},
-            {"role": "user", "content": user.format(state=defang(tok, state), q=defang(tok, question), opts=opts)}]
+            {"role": "user", "content": user.format(state=defang(tok, state), q=defang(tok, question), opts=opts,
+                                                    qs=header_block([defang(tok, x) for x in header or [question]]))}]
     text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
     return text + PREFILL
 

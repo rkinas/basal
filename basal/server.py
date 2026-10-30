@@ -61,9 +61,10 @@ from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import default_fast as gdn_default_fast, is_gdn, refused as gdn_refused
 from . import rank, tasks
 from .request import MAX_BODY_BYTES, check_json, limit_body, named_options, request_json, text_of
-from .prompt import (FORMATS, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, lang_of, letter_ids,
-                     max_options, media_messages, model_format, model_layout, model_option_isolation, model_two_way,
-                     once_ids, option_tokens, reads_request, render, tokens_once)
+from .prompt import (FORMATS, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block, lang_of,
+                     letter_ids, max_options, media_messages, model_format, model_layout, model_option_isolation,
+                     model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request, render, tokens_once,
+                     user_template)
 from .sets import label_set_id
 from .sets import select as select_set
 from .sets import validate as validate_set
@@ -1704,6 +1705,9 @@ class Server:
         if self.iso and option_isolation_refused(kind, a):
             raise SystemExit(f"{a.model}: {option_isolation_refused(kind, a)}")
         self.soam = (a.soam or ("off" if self.two_way or self.iso else "on")) == "on"
+        # prefix-bidirectional reading (basal.json "prefix_bidir"): every request carries its state cut (the
+        # prefix the engine reads both ways, once); the questions share it, so SOAM stays on
+        self.prefix_bidir = model_prefix_bidir(md)
         self.tau, self.band = a.auto_tau, tuple(a.auto_band)
         # --reread T (2.5): a choice or yes / no answer of a short request whose top probability is below T is read again
         # in the state_twice layout and the two readouts are combined (reread_pass, combined)
@@ -1888,7 +1892,7 @@ class Server:
         jobs = []
         for perm in perms:
             prompt = render(self.tok, q["state"], question, [options[c] for c in perm], q["lang"], self.fmt,
-                            layout or getattr(self, "layout", "canonical"))
+                            layout or getattr(self, "layout", "canonical"), q.get("header"))
             if getattr(self, "iso", False):  # its options go with it: the engine tokenizes it piece by piece
                 prompt = OptionPrompt(prompt)
                 prompt.options = [options[c] for c in perm]
@@ -2200,12 +2204,22 @@ class Server:
                 self.long_running -= 1
         return outs
 
+    def set_header(self, qs):
+        """The header layout: every question of the request lists the question of every branch of the request,
+        in order (a multi question's label branches each), as a trained row lists the rows on its state."""
+        if getattr(self, "layout", "canonical") == "header":
+            hdr = [b[0] for q in qs for b in q["branches"]]
+            for q in qs:
+                q["header"] = hdr
+
     def cut_of(self, q, branches):
         """Where the engine's state cache cuts a request's prompts (None: no cut). --state-cache-gb: after the state.
         --prefix-cache: after the template prefix (chat template, system prompt, the user header up to the state) when
         everything below it is short (all prompts together at most the engine's PREFIX_SFX[-1] tokens past the
         prefix), unless the request's state is cached itself. A Qwen3.5 engine (one recurrent state per pass-2 row:
         below the cut it would read the state once per prompt) cuts single-prompt requests only."""
+        if getattr(self, "prefix_bidir", None):
+            return self.state_cut(q)
         cache = getattr(self.backend, "state_cache", None)
         if cache is None:
             return None
@@ -2251,14 +2265,19 @@ class Server:
         whole prompt, and with tokenize-once only the state's last line is tokenized again: ids(text up to the end of
         the state) = ids(text up to its last newline before a non-space character), the head of the prompt's own ids,
         + the ids of the rest from that newline on without the newline's own (prompt.tokens_once's property). Without
-        first, or where that property cannot be applied, the prefix is tokenized whole as before."""
-        head = FORMATS[self.fmt]["templates"][q["lang"]]["user"].split("{state}")[0]
+        first, or where that property cannot be applied, the prefix is tokenized whole as before. The header layout:
+        the head lists the request's questions (as rendered, special tokens broken)."""
+        layout = getattr(self, "layout", "canonical")
+        head = user_template(self.fmt, q["lang"], layout).split("{state}")[0].format(
+            q=defang(self.tok, q["question"]),
+            qs=header_block([defang(self.tok, x) for x in q.get("header") or [q["question"]]]))
         if first is None:
-            text = render(self.tok, q["state"], q["question"], q["options"], q["lang"], self.fmt)
+            text = render(self.tok, q["state"], q["question"], q["options"], q["lang"], self.fmt, layout,
+                          q.get("header"))
             full = None
         else:
             full, question, options = first
-            text = render(self.tok, q["state"], question, options, q["lang"], self.fmt)
+            text = render(self.tok, q["state"], question, options, q["lang"], self.fmt, layout, q.get("header"))
         shown = defang(self.tok, q["state"])  # the state as rendered (special tokens broken)
         i = text.find(head + shown) if q["state"] else -1
         if i < 0:
@@ -2595,6 +2614,7 @@ class Server:
         gates = ask_gates(orig["questions"], qs)
         for q in qs:
             stored_fallback(self.cal, q)
+        self.set_header(qs)  # (the header layout: every prompt lists the request's questions)
         big = self.check_prompts(qs) > PREP_INLINE  # (counted before any prompt is rendered)
         truncation, cut, lane, n_media = None, None, "main", 0
         if m is not None:  # media: one forward per prompt (eager) or one vLLM call per request; no queue or truncation
@@ -2729,6 +2749,7 @@ class Server:
             for q in qs:
                 q["lang"] = langs[q["name"]]  # the language of the whole state
                 stored_fallback(self.cal, q)
+            self.set_header(qs)
             branches = [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
             n_tok, longest = self.encode(branches)
         if truncation and any(body["questions"][q["name"]].get("evidence") for q in qs):

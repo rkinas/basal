@@ -152,13 +152,18 @@ class Gemma4Forward:
     # x queries x keys; fp32 in the math kernel: 256 MB), as the graph engine's math kernel (Gemma4Graph.SCORES)
     SCORES = 2 ** 26
 
-    def __init__(self, model, answer_rows=True, attn=None, two_way=None, option_isolation=False):
+    def __init__(self, model, answer_rows=True, attn=None, two_way=None, option_isolation=False, prefix=None):
         self.model = model
         # isolated options (basal.json "option_isolation", prompt.model_option_isolation): every prompt is an OptionIds
         # (its blocks) and is read whole: an option block reads the prefix and itself, never another option, at shared
         # positions; the suffix reads all of them (_iso_rows, _mask)
         self.iso = bool(option_isolation)
         assert not (self.iso and two_way), "isolated options are read one way"
+        # prefix-bidirectional reading (basal.json "prefix_bidir"): {"max_prefix"} or None. A request's state
+        # prefix (its cut, from the server) is read once with its global layers both ways, the questions causally over
+        # its keys (_shared with bidir); a prefix over max_prefix tokens, or a request without a cut, is read one way
+        self.prefix = dict(prefix) if prefix else None
+        assert not (self.iso and prefix), "isolated options are read one way"
         # two-way reading (basal.json "two_way", prompt.model_two_way): {"max_prompt", "max_record"} or None. The
         # global layers read a prompt's tokens both ways, the sliding-window layers stay causal; a prompt over
         # max_prompt tokens, or every prompt of a request over max_record tokens, is read one way (two_way_rows)
@@ -482,11 +487,16 @@ class Gemma4Forward:
             out[i] = (K, V)
         return out, kpos
 
-    def _prefix(self, seqs, media=None):
+    def _prefix(self, seqs, media=None, bidir=False):
         """Keys and values of prefixes: short ones in one forward, a long one (alone) in parts through the keys of the
         parts before it: global layers write theirs into buffers of the whole prefix (no copy of the earlier ones per
         part; an 82k-token state of ultra holds 6.7 GB of them), sliding-window layers keep their last window - 1
-        after each part, layer by layer (_trim's keys)."""
+        after each part, layer by layer (_trim's keys). bidir (a prefix-bidirectional model): one forward whose global
+        layers read the prefixes both ways (at most max_prefix tokens each, never in parts)."""
+        if bidir:
+            h, pli, pos, valid, blk, _ = self._rows(seqs, [0] * len(seqs), media, seqs)
+            new, _ = self._pass(h, pli, pos, valid, blk=blk, two_way=True)
+            return self._trim(new, {t: torch.where(valid, pos, -1) for t in set(self.types)})
         if len(seqs) == 1 and len(seqs[0]) > self.CHUNK:
             seq, keep = seqs[0], self.window - 1
             # a state over 16k tokens: every global-layer call in parts, from its first part on (its buffers leave
@@ -515,10 +525,11 @@ class Gemma4Forward:
         new, _ = self._pass(h, pli, pos, valid, blk=blk)
         return self._trim(new, {t: torch.where(valid, pos, -1) for t in set(self.types)})
 
-    def _shared(self, jobs, groups, out, media=None):
+    def _shared(self, jobs, groups, out, media=None, bidir=False):
         """A batch of jobs (group, prompt indices, prefix length): their prefixes once, then every suffix over them,
-        in forwards within MAX_BATCH_TOKENS tokens, ATTN_PAIRS query-key pairs and KV_BYTES of repeated keys."""
-        ctx = self._prefix([groups[g][js[0]][:P] for g, js, P in jobs], media)
+        in forwards within MAX_BATCH_TOKENS tokens, ATTN_PAIRS query-key pairs and KV_BYTES of repeated keys. bidir:
+        the prefixes read both ways in the global layers (a prefix-bidirectional model's state prefixes)."""
+        ctx = self._prefix([groups[g][js[0]][:P] for g, js, P in jobs], media, bidir)
         Lc = max(p.shape[1] for p in ctx[1].values())
         rows = sorted(((b, g, j, P) for b, (g, js, P) in enumerate(jobs) for j in js),
                       key=lambda r: len(groups[r[1]][r[2]]) - r[3])
@@ -588,18 +599,47 @@ class Gemma4Forward:
         record = P + sum(len(t) - P for t in toks)
         return [record <= self.two_way["max_record"] and len(t) <= self.two_way["max_prompt"] for t in toks]
 
+    def _prefix_bidir(self, groups, cuts, media=None):
+        """A prefix-bidirectional model: each group (one request) with a cut P (0 < P <= max_prefix, every prompt longer
+        than P and equal over its first P tokens) -> its state prefix once, read both ways, then every prompt's own
+        tokens causally over it; the other groups one way."""
+        out = [[None] * len(g) for g in groups]
+        jobs, rest = [], []
+        for gi, toks in enumerate(groups):
+            P = cuts[gi] or 0
+            if 0 < P <= self.prefix["max_prefix"] and P < min(map(len, toks)) and all(t[:P] == toks[0][:P] for t in toks):
+                jobs.append((gi, list(range(len(toks))), P))
+            else:
+                rest.append(gi)
+        jobs.sort(key=lambda jb: jb[2])
+        cur = []
+        for jb in jobs + [None]:
+            if jb is not None and (not cur or (len(cur) + 1) * jb[2] <= self.MAX_BATCH_TOKENS):
+                cur.append(jb)
+                continue
+            if cur:
+                self._shared(cur, groups, out, media, bidir=True)
+            cur = [jb] if jb is not None else []
+        if rest:
+            for gi, hs in zip(rest, self._one_way([groups[gi] for gi in rest], media)):
+                out[gi] = hs
+        return out
+
     @torch.no_grad()
-    def hidden(self, groups, media=None):
+    def hidden(self, groups, media=None, cuts=None):
         """groups: [[token ids of each prompt]] -> [[final hidden state of each prompt]] ([D] each). The prompts of a
         group share a prefix (the option orders of a question, or every question of a request); media ({kind: soft
         tokens}, media_features) are those of every prompt (one request). A two-way model: each group is a request;
         its two-way prompts are read whole, one by one (nothing shared: their state depends on the question), the
-        others one way as below. Isolated options: every prompt (OptionIds) whole, nothing shared."""
+        others one way as below. Isolated options: every prompt (OptionIds) whole, nothing shared. A
+        prefix-bidirectional model: cuts [P per group] (the server's state cuts) -> _prefix_bidir."""
         if self.iso:
             assert not media, "isolated options: text prompts only"
             out = [[None] * len(g) for g in groups]
             self._singles([(gi, j) for gi, g in enumerate(groups) for j in range(len(g))], groups, out, iso=True)
             return out
+        if self.prefix:
+            return self._prefix_bidir(groups, cuts or [None] * len(groups), media)
         if not self.two_way:
             return self._one_way(groups, media)
         out = [[None] * len(g) for g in groups]
