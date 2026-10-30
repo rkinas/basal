@@ -69,3 +69,17 @@ def test_server_cuts_every_request_of_a_prefix_model():
     assert Server.cut_of(ns, {"state": "s"}, []) == 17  # no state cache needed
     ns = SimpleNamespace(prefix_bidir=None, state_cut=lambda q: 17, backend=SimpleNamespace())
     assert Server.cut_of(ns, {"state": "s"}, []) is None  # other models: only with the state cache, as before
+
+
+def test_header_lists_questions_once_and_at_most_header_k():
+    """A request's header: each question's text once (a multi question's label branches are not listed one by one), the
+    first HEADER_K in request order, the same list for every question (one shared prefix)."""
+    qs = [dict(question=f"q{i}", branches=[(f"q{i} label {j}?", ["Yes", "No"]) for j in range(50)]) for i in range(6)]
+    qs.append(dict(question="q1", branches=[("q1", ["a", "b"])]))  # a repeated text is listed once
+    ns = SimpleNamespace(layout="header", HEADER_K=Server.HEADER_K)
+    Server.set_header(ns, qs)
+    assert Server.HEADER_K == 4 and all(q["header"] == ["q0", "q1", "q2", "q3"] for q in qs)
+    ns.layout = "canonical"
+    fresh = [dict(question="a", branches=[("a", ["x", "y"])])]
+    Server.set_header(ns, fresh)
+    assert "header" not in fresh[0]

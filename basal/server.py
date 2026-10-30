@@ -2204,11 +2204,14 @@ class Server:
                 self.long_running -= 1
         return outs
 
+    HEADER_K = 4  # most questions in a header, as the model was trained (a row lists itself and up to 3 others)
+
     def set_header(self, qs):
-        """The header layout: every question of the request lists the question of every branch of the request,
-        in order (a multi question's label branches each), as a trained row lists the rows on its state."""
+        """The header layout: every question of the request lists the request's questions (each question's own text
+        once, a multi question's labels not one by one), the first HEADER_K of them in request order, so all prompts
+        of the request share one prefix."""
         if getattr(self, "layout", "canonical") == "header":
-            hdr = [b[0] for q in qs for b in q["branches"]]
+            hdr = list(dict.fromkeys(q["question"] for q in qs))[: self.HEADER_K]
             for q in qs:
                 q["header"] = hdr
 
