@@ -179,3 +179,26 @@ def test_eager_dual_reads_each_group_its_way(name):
         assert (h - ref).abs().max() <= 1e-4 * ref.abs().max()
     ref = reference(m, toks[1], len(toks[1]))  # two-way: every token both ways in the global layers
     assert (out[0][0] - ref).abs().max() <= 1e-4 * ref.abs().max()
+
+
+def test_dual_prefix_reading_takes_its_own_temperatures():
+    """A dual model's requests read with the prefix (several questions) take the temperatures of its layout's file
+    (cal_prefix, CALIBRATION.header.json), the two-way ones (one question) the main file's."""
+    srv = dual_server()
+    srv.cal = {"temperature_per_prim": {"noul": 2.0}}
+    srv.cal_prefix = {"temperature_per_prim": {"noul": 0.5}}
+    perms, outs = [[0, 1]], [[0.7, 0.3]]
+    two = srv.canonical("noul", perms, outs, {"mode": "two-way"})
+    pre = srv.canonical("noul", perms, outs, {"mode": "prefix"})
+    assert two[0] < 0.7 < pre[0]  # T 2.0 flattens, T 0.5 sharpens
+    assert srv.canonical("noul", perms, outs) == two  # no question: the main file
+    srv.cal_prefix = None
+    assert srv.canonical("noul", perms, outs, {"mode": "prefix"}) == two
+
+
+def test_dual_server_loads_the_prefix_layouts_calibration(tmp_path):
+    from basal.server import calibration_file
+    (tmp_path / "CALIBRATION.json").write_text("{}")
+    assert calibration_file(tmp_path, "graph", layout="header") == tmp_path / "CALIBRATION.json"  # none of its own
+    (tmp_path / "CALIBRATION.header.json").write_text("{}")
+    assert calibration_file(tmp_path, "graph", layout="header") == tmp_path / "CALIBRATION.header.json"

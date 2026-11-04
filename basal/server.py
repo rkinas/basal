@@ -1849,6 +1849,15 @@ class Server:
                                                                 self.layout, self.adapter)
         check_calibration(self.cal, self.fmt, cal)
         self.cal_file = cal  # --ui on: named in the configuration view
+        # a dual model: the temperatures of its prefix reading (requests of several questions) from the model's file for
+        # that layout (CALIBRATION[.<engine>].<layout>.json) when it ships one; else the file above serves both readings
+        self.cal_prefix = None
+        if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
+            alt = calibration_file(md, kind, None, quant, getattr(a, "vllm_preset", None), self.prefix_layout,
+                                   self.adapter.path if self.adapter else None)
+            if alt != cal and alt.exists():
+                self.cal_prefix = json.loads(alt.read_text(encoding="utf-8"))
+                check_calibration(self.cal_prefix, self.fmt, alt)
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
@@ -2373,7 +2382,7 @@ class Server:
         yes/no question) when P(true) is inside the band, the others when the top probability is below tau (both on
         the calibrated first-order probabilities)."""
         t = "noul" if q["type"] == "multi" else q.get("base", q["type"])
-        p = self.canonical(t, perms, outs)
+        p = self.canonical(t, perms, outs, q)
         if t == "noul":
             return self.band[0] <= p[0] <= self.band[1]
         return max(p) < self.tau
@@ -2582,13 +2591,20 @@ class Server:
             canon.append(c)
         return torch.tensor([sum(x) / len(canon) for x in zip(*canon)])
 
-    def canonical(self, q_type, perms, outs):
-        """Position probabilities of every option order -> mean in the canonical order, then the type temperature."""
+    def cal_of(self, q):
+        """The calibration whose temperatures a question takes: a dual model's prefix reading has its own file."""
+        if q is not None and q.get("mode") == "prefix" and getattr(self, "cal_prefix", None):
+            return self.cal_prefix
+        return self.cal
+
+    def canonical(self, q_type, perms, outs, q=None):
+        """Position probabilities of every option order -> mean in the canonical order, then the type temperature (of
+        the question's reading, cal_of)."""
         p = self.order_mean(perms, outs)
-        T = temperature(self.cal, q_type, len(p))  # calibrated temperature per question type (and option count)
+        T = temperature(self.cal_of(q), q_type, len(p))  # calibrated temperature per question type (and option count)
         return temper(p, T).tolist()
 
-    def combined(self, q_type, perms, outs, perms2, outs2):
+    def combined(self, q_type, perms, outs, perms2, outs2, q=None):
         """--reread: the first and the second (state_twice, or the image at --reread-image tokens) readout -> one
         distribution, then the type temperature:
         the mean of their log-probabilities (renormalised), or the second read alone (--reread-combine second)."""
@@ -2597,7 +2613,7 @@ class Server:
             p = p2
         else:
             p = torch.softmax((self.order_mean(perms, outs).clamp_min(1e-12).log() + p2.clamp_min(1e-12).log()) / 2, -1)
-        return temper(p, temperature(self.cal, q_type, len(p))).tolist()
+        return temper(p, temperature(self.cal_of(q), q_type, len(p))).tolist()
 
     def to_reread(self, qs, branches, outs):
         """The branches --reread reads again: single-branch choice and yes / no questions whose calibrated top
@@ -2606,7 +2622,7 @@ class Server:
         for j, (b, o) in enumerate(zip(branches, outs)):
             q = qs[b[0]]
             if q["type"] in ("choice", "noul") and not q.get("multi") and len(q["branches"]) == 1 \
-                    and max(self.canonical(q["type"], b[2], o)) < self.reread:
+                    and max(self.canonical(q["type"], b[2], o, q)) < self.reread:
                 redo.append(j)
         return redo
 
@@ -2825,14 +2841,14 @@ class Server:
         answers = {}
         for qi, (q, brs) in enumerate(zip(qs, per_q)):
             if q["type"] == "multi" or q.get("multi"):
-                ans = multi_answer(q, [self.canonical("noul", perms, o)[0] for perms, o in brs])
+                ans = multi_answer(q, [self.canonical("noul", perms, o, q)[0] for perms, o in brs])
                 answers[q["name"]] = tool_set_answer(q, ans) if q["type"] == "tool" else ans
                 continue
             perms, o = brs[0]
             if qi in again:
-                pl = self.combined(q.get("base", q["type"]), perms, o, *again[qi])
+                pl = self.combined(q.get("base", q["type"]), perms, o, *again[qi], q=q)
             else:
-                pl = self.canonical(q.get("base", q["type"]), perms, o)
+                pl = self.canonical(q.get("base", q["type"]), perms, o, q)
             probs = {k: float(v) for k, v in zip(q["keys"], pl)}
             conf = float(max(pl))
             if q["type"] == "act":
