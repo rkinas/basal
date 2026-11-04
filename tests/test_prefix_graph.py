@@ -160,6 +160,7 @@ def test_state_cache_keeps_the_prefix_read_both_ways():
     res = be.run_shared([(grown, lids, cut + 4)])[0]
     for t, ids, p in zip(grown, lids, res):
         assert torch.allclose(torch.tensor(p), ref_probs(m, t, cut + 4, ids), atol=1e-6)
+    assert be.state_cache.stats()["prefix_hits"] == 0  # (not even looked up: no prefix hit counted)
 
 
 def dense(bm, L, rows):

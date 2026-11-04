@@ -2214,7 +2214,14 @@ class GraphBackend(EagerBackend):
                 continue
             pk = units[k][0]
             root = list(pk[0][: pk[2].index(1)])
-            found = self.state_cache.longest(root, self._usable if self.gemma is not None else None)
+            usable = self._usable if self.gemma is not None else None
+            if self.pb:  # a prefix read both ways: its keys depend on every token of it, so it neither continues a
+                # cached state nor is continued; only states longer than max_prefix (read one way) take part
+                mp = self.pb["max_prefix"]
+                if getattr(pk, "bidir", 0) or len(root) <= mp:
+                    continue
+                usable = lambda kv, m, n, mp=mp: n > mp and self._usable(kv, m, n)  # noqa: E731
+            found = self.state_cache.longest(root, usable)
             if found is None:
                 continue
             old, kv, m, n = found
@@ -2223,8 +2230,6 @@ class GraphBackend(EagerBackend):
                 continue
             if m < self.state_cache.BLOCK or m >= len(root):
                 continue
-            if self.pb and (getattr(pk, "bidir", 0) or n <= self.pb["max_prefix"]):  # a prefix read both ways: its
-                continue  # keys depend on every token of it, so it is neither continued nor a continuation
             prefix = []
             for (ck, cv), t in zip(kv, self.gemma.kv_lens(n) if self.gemma is not None else [n] * len(kv)):
                 o = n - ck.shape[1]  # position of the entry's first stored token (sliding layers of a long state)
