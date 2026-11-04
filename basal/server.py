@@ -1178,6 +1178,27 @@ def two_way_refused(kind, a):
     return None
 
 
+def prefix_refused(kind, a, dual=False):
+    """Why a prefix-bidirectional model (basal.json "prefix_bidir"; dual: also "two_way") cannot be served with these
+    options, or None. Its state prefix is read both ways as a whole: the state cache keeps it whole, a template prefix
+    cannot be cached alone; the engine's own eager Gemma 4 forward and the CUDA graph engine read it."""
+    if getattr(a, "prefix_cache", "off") == "on":
+        return ("--prefix-cache keeps a template prefix read before its state; a prefix-bidirectional model reads them "
+                "both ways together (--state-cache-gb keeps the whole prefix)")
+    if kind not in ("eager", "graph"):
+        return ("a prefix-bidirectional model (basal.json \"prefix_bidir\") is served with --mode eager, fast or "
+                "fast-nocompile in this version")
+    if getattr(a, "eager_forward", None) == "hf":
+        return "a prefix-bidirectional model needs the engine's own Gemma 4 forward (--eager-forward basal)"
+    if getattr(a, "reread", None) is not None:
+        return ("--reread reads the state twice (the state_twice layout), which a prefix-bidirectional model was not "
+                "trained on")
+    if not dual and getattr(a, "media", "off") == "on":
+        return ("--media on: a prefix-bidirectional model reads text requests only in this version (a dual model reads "
+                "requests with media two-way)")
+    return None
+
+
 def option_isolation_refused(kind, a):
     """Why a model trained with isolated options (basal.json "option_isolation") cannot be served with these options,
     or None. Its prompts are read whole by the engine's own eager Gemma 4 forward (nothing shared or cached before the
@@ -1610,7 +1631,7 @@ def refuse_graph_options(a, quant, comp, attn, md):
                       getattr(a, "readout_layer", "off"), getattr(a, "template_prefix", "off"),
                       getattr(a, "gemma_attn", "auto"), getattr(a, "fp8_scaling", "auto"),
                       getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS), nvfp4_args(a, md, quant).get("nvfp4_amax"),
-                      getattr(a, "quant_load", "gpu"))
+                      getattr(a, "quant_load", "gpu"), getattr(a, "global_attn", "flex"))
     except ValueError as e:
         raise SystemExit(f"{a.model}: {e}") from None
 
@@ -1692,22 +1713,35 @@ class Server:
         self.layout = getattr(a, "layout", None) or model_layout(md)
         if self.layout != "canonical" and self.fmt != 2:
             raise SystemExit(f"layout {self.layout} needs a prompt-format-2 model (basal.json \"prompt\": 2)")
-        if self.layout != "canonical":
+        # prefix-bidirectional reading (basal.json "prefix_bidir"): every request carries its state cut (the
+        # prefix the engine reads both ways, once); the questions share it, so SOAM stays on, and the state cache keeps
+        # the prefix as a whole (with the header layout: the question list and the state)
+        self.prefix_bidir = model_prefix_bidir(md)
+        if self.layout != "canonical" and not (self.prefix_bidir and self.layout == "header"):
             refuse_layout_caches(self.layout, a)
         # two-way reading (basal.json "two_way"): each prompt read whole, so SOAM is off (its default) and no cache
         self.two_way = model_two_way(md)
-        if self.two_way and two_way_refused(kind, a):
-            raise SystemExit(f"{a.model}: {two_way_refused(kind, a)}")
+        # a dual model (both readings): a request of one question read two-way in the canonical layout, of several
+        # questions prefix-bidirectionally in the model's layout (header); --dual-reading forces one of them
+        self.dual = bool(self.two_way and self.prefix_bidir)
+        self.reading = getattr(a, "dual_reading", "auto") or "auto"
+        if self.reading != "auto" and not self.dual:
+            raise SystemExit(f"--dual-reading {self.reading}: {a.model} is not a dual model (basal.json \"two_way\" "
+                             "and \"prefix_bidir\")")
+        self.prefix_layout = self.layout
+        if self.dual:
+            self.layout = "canonical"
+        why = prefix_refused(kind, a, self.dual) if self.prefix_bidir else (
+            two_way_refused(kind, a) if self.two_way else None)
+        if why:
+            raise SystemExit(f"{a.model}: {why}")
         # isolated options (basal.json "option_isolation"): prompts tokenized piece by piece and read whole
         self.iso = model_option_isolation(md)
         if self.iso and (self.two_way or self.fmt != 2):
             raise SystemExit(f"{a.model}: isolated options need prompt format 2 and one-way reading")
         if self.iso and option_isolation_refused(kind, a):
             raise SystemExit(f"{a.model}: {option_isolation_refused(kind, a)}")
-        self.soam = (a.soam or ("off" if self.two_way or self.iso else "on")) == "on"
-        # prefix-bidirectional reading (basal.json "prefix_bidir"): every request carries its state cut (the
-        # prefix the engine reads both ways, once); the questions share it, so SOAM stays on
-        self.prefix_bidir = model_prefix_bidir(md)
+        self.soam = (a.soam or ("off" if self.two_way and not self.dual or self.iso else "on")) == "on"
         self.tau, self.band = a.auto_tau, tuple(a.auto_band)
         # --reread T (2.5): a choice or yes / no answer of a short request whose top probability is below T is read again
         # in the state_twice layout and the two readouts are combined (reread_pass, combined)
@@ -1892,7 +1926,7 @@ class Server:
         jobs = []
         for perm in perms:
             prompt = render(self.tok, q["state"], question, [options[c] for c in perm], q["lang"], self.fmt,
-                            layout or getattr(self, "layout", "canonical"), q.get("header"))
+                            layout or q.get("layout") or getattr(self, "layout", "canonical"), q.get("header"))
             if getattr(self, "iso", False):  # its options go with it: the engine tokenizes it piece by piece
                 prompt = OptionPrompt(prompt)
                 prompt.options = [options[c] for c in perm]
@@ -2206,11 +2240,28 @@ class Server:
 
     HEADER_K = 4  # most questions in a header, as the model was trained (a row lists itself and up to 3 others)
 
+    def prepare(self, qs, media=False):
+        """The reading of a request: a dual model's mode (--dual-reading auto: two-way for one question or with media,
+        prefix + header for several; each question's "mode" and "layout"), then the header (set_header)."""
+        if getattr(self, "dual", False):
+            mode = self.reading if self.reading != "auto" else "prefix" if len(qs) > 1 and not media else "two-way"
+            if media:
+                mode = "two-way"  # media are read in the canonical layout only
+            for q in qs:
+                q["mode"], q["layout"] = mode, self.prefix_layout if mode == "prefix" else "canonical"
+            self.set_header(qs)
+            if mode == "prefix" and qs and self.state_cut(qs[0]) is None:  # no state prefix to read both ways (an
+                for q in qs:  # empty state): two-way, as a request of one question
+                    q["mode"], q["layout"] = "two-way", "canonical"
+                    q.pop("header", None)
+            return
+        self.set_header(qs)
+
     def set_header(self, qs):
         """The header layout: every question of the request lists the request's questions (each question's own text
         once, a multi question's labels not one by one), the first HEADER_K of them in request order, so all prompts
         of the request share one prefix."""
-        if getattr(self, "layout", "canonical") == "header":
+        if ((qs[0].get("layout") if qs else None) or getattr(self, "layout", "canonical")) == "header":
             hdr = list(dict.fromkeys(q["question"] for q in qs))[: self.HEADER_K]
             for q in qs:
                 q["header"] = hdr
@@ -2221,8 +2272,8 @@ class Server:
         everything below it is short (all prompts together at most the engine's PREFIX_SFX[-1] tokens past the
         prefix), unless the request's state is cached itself. A Qwen3.5 engine (one recurrent state per pass-2 row:
         below the cut it would read the state once per prompt) cuts single-prompt requests only."""
-        if getattr(self, "prefix_bidir", None):
-            return self.state_cut(q)
+        if getattr(self, "prefix_bidir", None):  # (a dual model's two-way request: no cut, nothing cached)
+            return None if q.get("mode") == "two-way" else self.state_cut(q)
         cache = getattr(self.backend, "state_cache", None)
         if cache is None:
             return None
@@ -2270,7 +2321,7 @@ class Server:
         + the ids of the rest from that newline on without the newline's own (prompt.tokens_once's property). Without
         first, or where that property cannot be applied, the prefix is tokenized whole as before. The header layout:
         the head lists the request's questions (as rendered, special tokens broken)."""
-        layout = getattr(self, "layout", "canonical")
+        layout = q.get("layout") or getattr(self, "layout", "canonical")
         head = user_template(self.fmt, q["lang"], layout).split("{state}")[0].format(
             q=defang(self.tok, q["question"]),
             qs=header_block([defang(self.tok, x) for x in q.get("header") or [q["question"]]]))
@@ -2617,7 +2668,7 @@ class Server:
         gates = ask_gates(orig["questions"], qs)
         for q in qs:
             stored_fallback(self.cal, q)
-        self.set_header(qs)  # (the header layout: every prompt lists the request's questions)
+        self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
         big = self.check_prompts(qs) > PREP_INLINE  # (counted before any prompt is rendered)
         truncation, cut, lane, n_media = None, None, "main", 0
         if m is not None:  # media: one forward per prompt (eager) or one vLLM call per request; no queue or truncation
@@ -2752,7 +2803,7 @@ class Server:
             for q in qs:
                 q["lang"] = langs[q["name"]]  # the language of the whole state
                 stored_fallback(self.cal, q)
-            self.set_header(qs)
+            self.prepare(qs)
             branches = [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
             n_tok, longest = self.encode(branches)
         if truncation and any(body["questions"][q["name"]].get("evidence") for q in qs):
@@ -2959,6 +3010,11 @@ def add_engine_args(ap):
     ap.add_argument("--soam", choices=["on", "off"], default=None,
                     help="on = the whole request (every question and option order) is one packed row over the state "
                          "(default; off for a two-way model, basal.json \"two_way\")")
+    ap.add_argument("--dual-reading", dest="dual_reading", choices=["auto", "two-way", "prefix"], default="auto",
+                    help="a dual model (basal.json \"two_way\" and \"prefix_bidir\"): auto (default) = a request of "
+                         "one question (or with media) read two-way in the canonical layout, of several questions "
+                         "with its state prefix read both ways once in the model's layout (header) and every question "
+                         "over it; two-way / prefix = every request that way")
     ap.add_argument("--gpu-memory", dest="gpu_memory", type=float, default=0.6, help="vLLM memory fraction")
     ap.add_argument("--vllm-preset", dest="vllm_preset", choices=list(VLLM_PRESETS), default="default",
                     help="--mode vllm: default = as 2.2; deterministic = batch-invariant kernels without the prefix "

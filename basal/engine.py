@@ -1073,8 +1073,15 @@ def causal_sdpa(model):
 
 
 class _Rows(tuple):
-    """A packed unit (GraphBackend._pack) that carries whether its prompt is read two-way (attribute two_way)."""
+    """A packed unit (GraphBackend._pack) that carries whether its prompt is read two-way (attribute two_way), or, of a
+    prefix-bidirectional model, how many of its first tokens (the state prefix) are read both ways (bidir; 0: none)."""
     two_way = False
+    bidir = 0
+
+    @property
+    def twl(self):
+        """The last token the unit's root (or single prompt) reads both ways in the global layers, -1: none."""
+        return len(self[0]) - 1 if self.two_way else self.bidir - 1
 
 
 def two_way_rows(toks, limits):
@@ -1083,6 +1090,23 @@ def two_way_rows(toks, limits):
     P = len(os.path.commonprefix(toks))
     record = P + sum(len(t) - P for t in toks)
     return [record <= limits["max_record"] and len(t) <= limits["max_prompt"] for t in toks]
+
+
+def graph_prefix_refused(model_dir, prefix=False, batches="default", readout_layer="off", template="off",
+                         global_attn="flex"):
+    """Why the CUDA graph engine cannot serve a prefix-bidirectional model (basal.json "prefix_bidir") with these
+    settings, or None: Gemma 4 models only; nothing cached or packed before the state prefix is complete (its tokens
+    read each other both ways), and the global layers' kernel takes a block mask (math or flex)."""
+    from .gemma4_graph import is_gemma4_dir
+    if not is_gemma4_dir(model_dir):
+        return "prefix-bidirectional reading (basal.json \"prefix_bidir\") runs for Gemma 4 models only"
+    opts = [name for name, on in (("--prefix-cache on", prefix), ("--batches compact", batches == "compact"),
+                                  ("--readout-layer on", readout_layer == "on"), ("--template-prefix on", template == "on"),
+                                  ("--global-attn triton", global_attn == "triton")) if on]
+    if opts:
+        return (f"{', '.join(opts)}: not with a prefix-bidirectional model (its state prefix is read both ways as a "
+                "whole: a template prefix cannot be cached alone, and its prompts are not packed back to back)")
+    return None
 
 
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
@@ -1154,26 +1178,33 @@ class GraphOptions(NamedTuple):
     fp8_checkpoint: bool    # a ModelOpt FP8 checkpoint (its weights are FP8 as stored)
     fp8_scaling: str
     attn: str               # the kernel of the causal forwards (resolve_attention)
+    pb: dict = None         # basal.json "prefix_bidir" limits ({"max_prefix"}), or None
 
 
 def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="auto", lean=False, tree="dense",
                   state_cache_gb=0, prefix=False, batches="default", readout_layer="off", template="off",
-                  gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=None, nvfp4_amax=None, quant_load="gpu"):
+                  gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=None, nvfp4_amax=None, quant_load="gpu",
+                  global_attn="flex"):
     """Every check of GraphBackend's options that needs no weights, in one pure function (ValueError with the reason;
-    only the model's config / basal.json and what this machine runs are read): recurrent models, two-way reading, the
-    quantisations, --compile-scope layer, --fp8-scaling / --fp8-bf16-layers, --quant-load, --attn, --batches compact and
-    --gemma-attn. -> GraphOptions, the values the engine then applies."""
+    only the model's config / basal.json and what this machine runs are read): recurrent models, two-way and
+    prefix-bidirectional reading (with --global-attn), the quantisations, --compile-scope layer, --fp8-scaling /
+    --fp8-bf16-layers, --quant-load, --attn, --batches compact and --gemma-attn. -> GraphOptions, the values the engine
+    then applies."""
     from . import gemma4_graph
     what = recurrent_layers(model_dir)
     if what:
         from .gdn_graph import is_gdn
         raise ValueError(recurrent_refused(model_dir, what, is_gdn(model_dir)))
-    if model_prefix_bidir(model_dir):
-        raise ValueError(f"{model_dir}: prefix-bidirectional reading (basal.json \"prefix_bidir\") is served "
-                         "by --mode eager only")
+    pb = model_prefix_bidir(model_dir)  # (a dual model: both keys; its prefix is cacheable as a whole)
+    if pb:
+        why = graph_prefix_refused(model_dir, prefix, batches, readout_layer, template, global_attn)
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
+        batches = "default" if batches == "auto" else batches
     two_way = model_two_way(model_dir)
     if two_way:
-        why = graph_two_way_refused(model_dir, state_cache_gb, prefix, batches, lean, tree, readout_layer, template)
+        why = graph_two_way_refused(model_dir, 0 if pb else state_cache_gb, prefix, batches, lean, tree, readout_layer,
+                                    template)
         if why:
             raise ValueError(f"{model_dir}: {why}")
         batches = "default" if batches == "auto" else batches
@@ -1212,7 +1243,7 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
             raise ValueError(compact_refused(why))
     if gemma_attn in ("flex", "fa3") and attention_available("flex") and gemma:
         raise ValueError(f"--gemma-attn {gemma_attn}: {attention_available('flex')}")  # fa3: flex in global layers
-    return GraphOptions(two_way, batches, ckpt, fp8_scaling, impl)
+    return GraphOptions(two_way, batches, ckpt, fp8_scaling, impl, pb)
 
 
 class StateCache:
@@ -1443,7 +1474,8 @@ class GraphBackend(EagerBackend):
     state_cache = None            # StateCache: keys / values of request states, reused across requests
     gemma = None                  # basal/gemma4_graph.py: the forward of a Gemma 4 model (basal-omni)
     shared = True                 # prompts sharing a prefix packed together (the prefix trie, SOAM)
-    two_way = None                # basal.json "two_way" of a two-way model: each prompt a row of its own
+    pb = None                     # basal.json "prefix_bidir": {"max_prefix"} of a prefix-bidirectional model
+    two_way = None                # basal.json "two_way": {"max_prompt", "max_record"} of a two-way model
     softcap = None                # the model's final logit softcap (Gemma), applied to the fp32 code logits
     _out = None                   # Llama graphs: the output buffers their captures share (_shared_out)
     _side = None                  # the stream the captures warm up on (one: each new stream pins a cuBLAS workspace)
@@ -1474,10 +1506,15 @@ class GraphBackend(EagerBackend):
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
         opt = graph_options(model_dir, dtype, quant, compile, attn, lean, tree, state_cache_gb, prefix, batches,
-                            readout_layer, template, gemma_attn, fp8_scaling, fp8_bf16_layers, nvfp4_amax, quant_load)
+                            readout_layer, template, gemma_attn, fp8_scaling, fp8_bf16_layers, nvfp4_amax, quant_load,
+                            global_attn)
         # basal.json "two_way" (a model trained with two-way reading): every prompt is a plain row of its own, read
         # two-way in the global layers where it fits the limits (Gemma4Graph._plain_masks), nothing shared or cached
-        self.two_way, batches = opt.two_way, opt.batches
+        # basal.json "prefix_bidir" (prefix-bidirectional reading): a request's state prefix (the server's cut) read
+        # both ways in the global layers, in pass 1 (the root) or in a plain row of a single prompt; every question
+        # causally over its keys in pass 2 (SOAM), and the prefix cacheable as a whole (the state cache). A dual model
+        # (both keys): a request with a cut is read this way, one without a cut two-way (_units)
+        self.two_way, self.pb, batches = opt.two_way, opt.pb, opt.batches
         torch.backends.cuda.enable_cudnn_sdp(False)  # before capture: a captured graph keeps its attention kernel
         from . import gemma4_graph
         # every captured graph keeps its own cuBLAS workspace (32 MB on an H100): basal-omni-1.1-max's ~400 graphs held
@@ -1522,7 +1559,7 @@ class GraphBackend(EagerBackend):
         else:
             causal_sdpa(self.model)
             self._llama_init(merge, quant, lean, tree, compile)
-        self.shared = shared and not self.two_way
+        self.shared = shared and (not self.two_way or bool(self.pb))
         self._wrows = {}
         if batches == "fine":
             self.BATCHES = self.FINE_BATCHES
@@ -1604,7 +1641,8 @@ class GraphBackend(EagerBackend):
                              "except --mode fp8 --fp8-scaling block; or serve its -FP8 checkpoint")
         if kernels == "auto":
             kernels = (gemma_fast_kernels() if compile else None) or "math"
-        if self.two_way:  # two-way rows: the math kernel in the global layers (their mask is not causal)
+        if self.two_way and not self.pb:  # two-way rows: the math kernel in the global layers (their mask is not
+            # causal); a prefix-bidirectional or dual model keeps flex there (Gemma4Graph._twoway_block)
             kernels = {"fa3": "fa3+math", "flex": {"sliding_attention": "flex", "full_attention": "math"}}.get(
                 kernels, kernels)
         if merge == "auto":
@@ -2185,6 +2223,8 @@ class GraphBackend(EagerBackend):
                 continue
             if m < self.state_cache.BLOCK or m >= len(root):
                 continue
+            if self.pb and (getattr(pk, "bidir", 0) or n <= self.pb["max_prefix"]):  # a prefix read both ways: its
+                continue  # keys depend on every token of it, so it is neither continued nor a continuation
             prefix = []
             for (ck, cv), t in zip(kv, self.gemma.kv_lens(n) if self.gemma is not None else [n] * len(kv)):
                 o = n - ck.shape[1]  # position of the entry's first stored token (sliding layers of a long state)
@@ -2199,14 +2239,14 @@ class GraphBackend(EagerBackend):
             hits[k] = new
 
     @torch.no_grad()
-    def _forward_layered(self, ids, kv=None, between=None, step=None):
+    def _forward_layered(self, ids, kv=None, between=None, step=None, twl=None):
         """The plain causal forward (`_forward`, uncompiled) one decoder layer at a time, calling between(i) before
         layer i (the long lane gives the GPU to the main lane there): the transformers model's own loop, the same
         modules with the same arguments, so the same result. step: run each layer as step(layer, hidden states, mask,
         rotary embeddings, positions, this layer's (K, V)) (_layer_call compiled: --compile-scope layer). Gemma 4: its
-        own forward, uncompiled."""
+        own forward, uncompiled; twl: the rows' last tokens read both ways (Gemma4Graph.forward)."""
         if self.gemma is not None:
-            return self.gemma.forward(ids, kv, between=between, compiled=False)
+            return self.gemma.forward(ids, kv, between=between, compiled=False, twl=twl)
         from transformers.masking_utils import create_causal_mask
         m = self.model.model
         h = m.embed_tokens(ids)
@@ -2362,7 +2402,7 @@ class GraphBackend(EagerBackend):
         ids = torch.full((b, L), self.tok.pad_token_id, dtype=torch.long, device=self.dev)
         if self.gemma is not None:
             ro = torch.zeros((b, 1), dtype=torch.long, device=self.dev)
-            if self.two_way:  # and each row's last token when it is read two-way, else -1
+            if self.two_way or self.pb:  # and each row's last token read both ways (_Rows.twl), else -1
                 twl = torch.full((b,), -1, dtype=torch.long, device=self.dev)
                 gemma = self.gemma
                 return self._capture(key, lambda i, kv, r, w: gemma.forward(i, kv, r, twl=w), ids,
@@ -2583,20 +2623,21 @@ class GraphBackend(EagerBackend):
         if n > self.PLAIN_LENS[-1]:
             assert len(idx) == 1
             t, _, _, last, _ = packs[idx[0]]
+            both = getattr(packs[idx[0]], "twl", -1) >= 0  # read two-way, or a prefix read both ways
             # in chunks (_continue); a prompt read two-way is read whole (its tokens see the later ones)
-            if n > self.one_forward and not getattr(packs[idx[0]], "two_way", False):
+            if n > self.one_forward and not both:
                 assert all(i == len(t) - 1 for i in last)  # a single prompt (or duplicates) reads out at its last token
                 h = self._continue(list(t))[1][None].expand(len(last), -1).clone()
                 torch.cuda.empty_cache()
                 return h
             try:
                 if self.gemma is not None:  # a single prompt (or duplicates) reads out at its last token
-                    tw = self._to_dev(torch.tensor([last[0]])) if getattr(packs[idx[0]], "two_way", False) else None
+                    tw = self._to_dev(torch.tensor([packs[idx[0]].twl])) if both else None
                     return self._forward(self._to_dev(torch.tensor([t])), ro=self._to_dev(torch.tensor([[last[0]]])),
                                          twl=tw)[0, [0] * len(last)]
                 return self._forward(self._to_dev(torch.tensor([t])))[0, last]
             except torch.OutOfMemoryError as e:  # beyond what the estimate allowed for: in chunks after all
-                if getattr(packs[idx[0]], "two_way", False):  # (a prompt read two-way cannot run in chunks)
+                if both:  # (a prompt read two-way cannot run in chunks)
                     raise
                 traceback.clear_frames(e.__traceback__)  # (the failed forward's tensors, held by the error until then)
                 torch.cuda.empty_cache()
@@ -2611,11 +2652,13 @@ class GraphBackend(EagerBackend):
             for r, c in zip(rows, cols):
                 h_ro[r, 0] = c
             ro[0].copy_(self._to_dev(h_ro), non_blocking=True)
-            if len(ro) > 1:  # two-way rows: the last token of each row read two-way, else -1
+            if len(ro) > 1:  # each row's last token read both ways (two-way: its last; a prefix: the prefix's), else -1
                 h_tw = np.full(b, -1, dtype=np.int64)
                 for r, c in zip(rows, cols):
                     if getattr(packs[idx[r]], "two_way", False):
                         h_tw[r] = c
+                    elif getattr(packs[idx[r]], "bidir", 0):
+                        h_tw[r] = packs[idx[r]].bidir - 1
                 ro[1].copy_(self._to_dev(h_tw), non_blocking=True)
             cols = [0] * len(rows)
         g.replay()
@@ -2733,15 +2776,19 @@ class GraphBackend(EagerBackend):
             # uncompiled one costs a few percent of a forward that is rare and long anyway
             assert b == 1
             L, B = P[0], 1
-            if L > self.one_forward:  # in chunks (_continue); pass 1 holds the root's last token only
+            bidir = getattr(packs[idx[0]], "bidir", 0)  # (a prefix read both ways is read whole)
+            if L > self.one_forward and not bidir:  # in chunks (_continue); pass 1 holds the root's last token only
                 kv, h1 = self._continue(list(packs[idx[0]][0][:L]))
                 kv, h1 = [(k[None], v[None]) for k, v in kv], h1[None, None]
             else:
                 try:
                     kv = self._kv_new(L)
                     ro = self._to_dev(torch.tensor([[L - 1]])) if self.gemma is not None else None
-                    h1 = self._forward(self._to_dev(torch.tensor([packs[idx[0]][0][:L]])), kv, ro)
+                    tw = self._to_dev(torch.tensor([bidir - 1])) if bidir else None
+                    h1 = self._forward(self._to_dev(torch.tensor([packs[idx[0]][0][:L]])), kv, ro, tw)
                 except torch.OutOfMemoryError as e:  # beyond what the estimate allowed for: in chunks after all
+                    if bidir:
+                        raise
                     kv = None
                     traceback.clear_frames(e.__traceback__)  # (the failed forward's tensors, held by the error)
                     torch.cuda.empty_cache()
@@ -2757,6 +2804,9 @@ class GraphBackend(EagerBackend):
             if ro:
                 ro[0].copy_(self._to_dev(np.array([[p - 1] for p in P] + [[0]] * (B - b), dtype=np.int64)),
                             non_blocking=True)
+                if len(ro) > 1:  # a prefix-bidirectional model's roots: the last token of the prefix read both ways
+                    tw = [getattr(packs[k], "bidir", 0) - 1 for k in idx] + [-1] * (B - b)
+                    ro[1].copy_(self._to_dev(np.array(tw, dtype=np.int64)), non_blocking=True)
             g.replay()
         if h1 is not None and self.state_cache is not None:  # store the roots computed here
             for r, key in enumerate(keys):
@@ -2943,6 +2993,9 @@ class GraphBackend(EagerBackend):
             prompts, lids = g[0], g[1]
             cut = g[2] if len(g) > 2 and self.state_cache is not None else None
             toks = self.encode(prompts)
+            if self.pb and (len(g) > 2 and g[2] or not self.two_way):  # a dual model: a request with a cut only
+                units += self._prefix_units(toks, lids, g[2] if len(g) > 2 else None, k)
+                continue
             if self.two_way:  # each prompt alone, flagged where it is read two-way
                 for a, (tk, x, tw) in enumerate(zip(toks, lids, two_way_rows(toks, self.two_way))):
                     pk = _Rows(self._pack([tk]))
@@ -2961,6 +3014,33 @@ class GraphBackend(EagerBackend):
                     todo += [(m, b), (a, m)]
                 else:
                     units.append((pk, lids[a:b], k, a))
+        return units
+
+    def _prefix_units(self, toks, lids, cut, k):
+        """A prefix-bidirectional model's group (a request, or one branch with --soam off): its prompts packed as
+        usual, their first `cut` tokens (the state prefix) read both ways where the cut holds for every prompt (each
+        longer, all equal over it) and has at most max_prefix tokens (as Gemma4Forward._prefix_bidir; otherwise one
+        way, as trained). Read both ways, the root is the prefix itself (packed at the cut: the state cache's unit, and
+        pass 2 reads every question causally over it), except a single prompt within the largest plain graph without
+        the state cache: one plain row whose prefix is read both ways."""
+        ok = bool(cut) and cut <= self.pb["max_prefix"] and all(len(t) > cut for t in toks) \
+            and len({tuple(t[:cut]) for t in toks}) == 1
+        cache = getattr(self, "state_cache", None) is not None
+        if ok and not cache and len(toks) == 1 and len(toks[0]) <= self.PLAIN_LENS[-1]:
+            pk = _Rows(self._pack(toks))
+            pk.bidir = cut
+            return [(pk, lids, k, 0)]
+        at = cut if ok or cache else None
+        units, todo = [], [(0, len(toks))]
+        while todo:
+            a, b = todo.pop()
+            pk = _Rows(self._pack(toks[a:b], at))
+            if self._oversize(pk, b - a) and b - a > 1:
+                m = (a + b) // 2
+                todo += [(m, b), (a, m)]
+            else:
+                pk.bidir = cut if ok else 0
+                units.append((pk, lids[a:b], k, a))
         return units
 
     @staticmethod
@@ -3095,15 +3175,17 @@ class GraphBackend(EagerBackend):
         a branched unit in the two passes over fresh key / value buffers (pass 1 layered, or the cached state; pass 2
         uncompiled). The static buffers of the main lane's graphs are never touched."""
         t, pp, sg, last, par = pack
+        tw = getattr(pack, "twl", -1)  # a two-way prompt or a prefix read both ways (dual / prefix models)
+        tw = self._to_dev(torch.tensor([tw])) if tw >= 0 else None
         if len(par) == 1:
-            return self._forward_layered(self._to_dev(torch.tensor([t])), None, between)[0, last]
+            return self._forward_layered(self._to_dev(torch.tensor([t])), None, between, twl=tw)[0, last]
         P = sg.index(1)  # block 0 (the root) comes first and is contiguous
         h1 = None
         if hit is not None:
             kv = [(k[None], v[None]) for k, v in hit]
         else:
             kv = self._kv_new(P)
-            h1 = self._forward_layered(self._to_dev(torch.tensor([t[:P]])), kv, between)[0]
+            h1 = self._forward_layered(self._to_dev(torch.tensor([t[:P]])), kv, between, twl=tw)[0]
             if key is not None and self.state_cache is not None:
                 self.state_cache.put(key, [(k[0].clone(), v[0].clone()) for k, v in kv], tokens=t[:P])
         n = len(t) - P

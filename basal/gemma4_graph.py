@@ -155,6 +155,15 @@ def _pack(sel):
     return sel.sum(1).to(torch.int32)[None, None], idx.to(torch.int32)[None, None]
 
 
+def _pack_rows(sel):
+    """_pack per row: a [rows, query blocks, key blocks] selection -> the counts [rows, 1, n] and the key blocks
+    [rows, 1, n, n], selected first, ascending."""
+    n = sel.shape[-1]
+    cols = torch.arange(n, device=sel.device)
+    idx = torch.where(sel, cols, n).sort(-1).values.clamp(max=n - 1)
+    return sel.sum(-1).to(torch.int32)[:, None], idx.to(torch.int32)[:, None]
+
+
 def _pre(h, P, C, cos, sin, kb=None, vb=None, pk=None, pv=None):
     """A decoder layer up to attention: the input norm and the projections -> (q [b, L, heads x d] as projected,
     k, v [b, kv heads, P + L, d]: normed, keys rotated, written to kb / vb and after the prefix pk / pv; None for a
@@ -672,14 +681,38 @@ class Gemma4Graph:
             out["pos"] = F.pad(pos, (0, Bk))
         return out
 
-    def _rows_block(self, rop, R, L, t):
-        """Block mask of the readout rows (rop: their positions, padded) of plain causal rows of length L."""
+    def _twoway_block(self, L, twl):
+        """FlexAttention block mask of plain rows of length L in a global layer where every query of row b also sees
+        the keys up to twl[b] (a two-way row: its last real token; a prefix-bidirectional model's row: the last token
+        of its state prefix; -1: causal): key block j is visible from query block i when j <= i or it starts at or
+        before twl[b], and full (no mask evaluated) when j < i or it ends at or before twl[b]. Built from twl inside
+        the forward, so a captured graph computes the lists of each replay's rows."""
+        from torch.nn.attention.flex_attention import BlockMask
+        Bk = self.BLOCK
+        n = -(-L // Bk)
+        blk = torch.arange(n, device=twl.device)
+        d = blk[:, None] - blk[None]                                     # [n, n]: query block - key block
+        tw = twl[:, None, None]
+        vis = (d >= 0)[None] | (blk * Bk <= tw)                          # [rows, n, n]
+        full = (d >= 1)[None] | ((blk + 1) * Bk - 1 <= tw)
+
+        def mod(b, h, q, kv):
+            return (q >= kv) | (kv <= twl[b])
+        return BlockMask.from_kv_blocks(*_pack_rows(vis & ~full), *_pack_rows(full), BLOCK_SIZE=Bk, mask_mod=mod,
+                                        seq_lengths=(L, L))
+
+    def _rows_block(self, rop, R, L, t, twl=None):
+        """Block mask of the readout rows (rop: their positions, padded) of plain causal rows of length L; twl: the
+        two-way part of each row in a global layer (_twoway_block)."""
         W = self._window(t)
 
         def mod(b, h, q, kv):
             p = rop[b, q]
             return (p >= kv) & (p - kv < W) if W else p >= kv
-        return self._dense_block(rop.shape[0], R, L, mod, rop.device)
+
+        def mod_tw(b, h, q, kv):
+            return (rop[b, q] >= kv) | (kv <= twl[b])
+        return self._dense_block(rop.shape[0], R, L, mod if twl is None or W else mod_tw, rop.device)
 
     def _tree_block(self, tm, pads, S, P, t, R=None, off=0):
         """Block mask of pass 2 (the TreeMask of basal/lean.py: root tokens per row, block of every branch token,
@@ -745,27 +778,31 @@ class Gemma4Graph:
     def _masks(self, kernels, L, pos, prefix, mask, ro, pads, twl=None):
         """The attention masks of one forward per layer type, for every query and for the readout rows ro: boolean
         masks for "math", block masks for "flex" (reading pads), ("fa3", window) for FlashAttention 3 over plain
-        rows. twl: the two-way rows of plain rows (_plain_masks; the global layers then need the math kernel)."""
+        rows. twl: the two-way part of plain rows (_plain_masks; in global layers with the flex kernel _twoway_block)."""
         from .lean import TreeMask
         dev, types = pos.device, set(self.types)
         math = [t for t in types if kernels[t] == "math"]
         flex = [t for t in types if kernels[t] != "math"]  # fa3: FlashAttention 3 for every query of plain rows
         m_all, m_ro = {}, {}
         if prefix is None:
-            if twl is not None and any(kernels[t] != "math" for t in types if self._window(t) is None):
-                raise ValueError("two-way rows need the math kernel in the global layers")
+            if twl is not None and any(kernels[t] == "fa3" or self.global_attn == "triton"
+                                       for t in types if self._window(t) is None):
+                raise ValueError("two-way rows need the math or flex kernel in the global layers")
             if math:
                 m_all = self._plain_masks(L, pos, dev, twl)
                 m_ro = self._plain_masks(L, ro, dev, twl) if ro is not None else {}
             for t in flex:
+                tw = twl if self._window(t) is None else None  # the sliding-window layers stay causal
                 if kernels[t] == "fa3":
                     m_all[t] = ("fa3", self._window(t))
                 elif self.global_attn == "triton" and self._window(t) is None:
                     m_all[t] = ("t512",)
+                elif tw is not None:
+                    m_all[t] = self._twoway_block(L, tw)
                 else:
                     m_all[t] = self._plain_block(L, t, dev)
                 if ro is not None:
-                    m_ro[t] = self._rows_block(pads["ro"], ro.shape[1], L, t)
+                    m_ro[t] = self._rows_block(pads["ro"], ro.shape[1], L, t, tw)
             return m_all, m_ro
         lens = {self.types[i]: prefix[i][0].shape[2] for i in range(self.n_kv)}  # root keys per layer type
         P = max(lens.values())                     # the root (its global layers keep every key)
@@ -845,8 +882,9 @@ class Gemma4Graph:
         (K, V) buffers [b, kv heads, L, d] that receive the keys and values (pass 1); ro [b, R]: readout positions ->
         [b, R, D] (None: [b, L, D]); between(i) before layer i (the long lane: uncompiled, one layer at a time).
         compiled: through the compiled forward (when the engine compiles; shapes without a graph run uncompiled).
-        twl [b]: per row its last real token when it is read two-way, else -1 (a model trained with two-way
-        reading; the global layers' kernel is then math)."""
+        twl [b]: per row the last token its global layers read both ways (a two-way row: its last real token; a
+        prefix-bidirectional model: the last token of the state prefix), else -1; the global layers' kernel is then
+        math or flex (_twoway_block)."""
         L = ids.shape[1]
         pos = torch.arange(L, device=ids.device)[None].expand(ids.shape[0], L)
         compiled = compiled and between is None

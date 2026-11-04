@@ -632,16 +632,33 @@ class Gemma4Forward:
         tokens}, media_features) are those of every prompt (one request). A two-way model: each group is a request;
         its two-way prompts are read whole, one by one (nothing shared: their state depends on the question), the
         others one way as below. Isolated options: every prompt (OptionIds) whole, nothing shared. A
-        prefix-bidirectional model: cuts [P per group] (the server's state cuts) -> _prefix_bidir."""
+        prefix-bidirectional model: cuts [P per group] (the server's state cuts) -> _prefix_bidir. A dual model (both
+        readings): the groups with a cut (requests of several questions) _prefix_bidir, the others two-way."""
         if self.iso:
             assert not media, "isolated options: text prompts only"
             out = [[None] * len(g) for g in groups]
             self._singles([(gi, j) for gi, g in enumerate(groups) for j in range(len(g))], groups, out, iso=True)
             return out
+        cuts = cuts or [None] * len(groups)
+        if self.prefix and self.two_way:
+            out = [None] * len(groups)
+            for want, fn in ((True, self._prefix_bidir), (False, None)):
+                gis = [gi for gi, c in enumerate(cuts) if bool(c) == want]
+                if not gis:
+                    continue
+                part = [groups[gi] for gi in gis]
+                hs = fn(part, [cuts[gi] for gi in gis], media) if fn else self._two_way(part, media)
+                for gi, h in zip(gis, hs):
+                    out[gi] = h
+            return out
         if self.prefix:
-            return self._prefix_bidir(groups, cuts or [None] * len(groups), media)
+            return self._prefix_bidir(groups, cuts, media)
         if not self.two_way:
             return self._one_way(groups, media)
+        return self._two_way(groups, media)
+
+    def _two_way(self, groups, media=None):
+        """A two-way model's groups: the prompts within the limits read whole, one by one, the others one way."""
         out = [[None] * len(g) for g in groups]
         both, rest = [], []
         for gi, toks in enumerate(groups):

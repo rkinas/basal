@@ -211,12 +211,15 @@ def ref_masks_g(m, n):
             "sliding_attention": (causal & (i[:, None] - i[None] < m.config.sliding_window))[None, None]}
 
 
-def test_graph_two_way_needs_math_in_global_layers():
+def test_graph_two_way_needs_math_or_flex_in_global_layers():
+    """Two-way rows take a mask in the global layers: the math kernel's, or flex's block mask (test_prefix_graph);
+    the causal-only kernels are refused."""
     from test_gemma4_graph import tiny as gtiny
     from basal.gemma4_graph import Gemma4Graph
-    gg = Gemma4Graph(gtiny("e4b", torch.float32), kernels={"sliding_attention": "math", "full_attention": "flex"})
+    gg = Gemma4Graph(gtiny("e4b", torch.float32))
+    gg.kernels = {"sliding_attention": "math", "full_attention": "fa3"}
     ids = torch.tensor([[1, 2, 3, 4]])
-    with pytest.raises(ValueError, match="math kernel in the global layers"):
+    with pytest.raises(ValueError, match="math or flex kernel in the global layers"):
         gg.forward(ids, ro=torch.tensor([[3]]), compiled=False, twl=torch.tensor([3]))
 
 
