@@ -61,10 +61,10 @@ from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import default_fast as gdn_default_fast, is_gdn, refused as gdn_refused
 from . import rank, tasks
 from .request import MAX_BODY_BYTES, check_json, limit_body, named_options, request_json, text_of
-from .prompt import (FORMATS, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block, lang_of,
-                     letter_ids, max_options, media_messages, model_format, model_layout, model_option_isolation,
-                     model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request, render, tokens_once,
-                     user_template)
+from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
+                     lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
+                     model_option_isolation, model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request,
+                     render, tokens_once, user_template)
 from .sets import label_set_id
 from .sets import select as select_set
 from .sets import validate as validate_set
@@ -1729,6 +1729,10 @@ class Server:
             raise SystemExit(f"--dual-reading {self.reading}: {a.model} is not a dual model (basal.json \"two_way\" "
                              "and \"prefix_bidir\")")
         self.prefix_layout = self.layout
+        dual = model_dual(md)  # basal.json "dual" (the trainer's form): the prefix reading's layout and header size
+        if dual and self.dual:
+            self.prefix_layout = getattr(a, "layout", None) or dual["layout"]
+            self.HEADER_K = dual["header_k"]
         if self.dual:
             self.layout = "canonical"
         why = prefix_refused(kind, a, self.dual) if self.prefix_bidir else (
@@ -2205,8 +2209,16 @@ class Server:
         # SOAM: the whole request is one queue entry (one packed row: state once, every branch after it);
         # otherwise one entry per branch (all option orders of one question share the prefix). A two-way model: one
         # entry, so the engine sees the request's record (its one-way fallback above max_record tokens)
-        entries = [branches] if self.soam or lane == "long" or getattr(self, "two_way", None) \
-            else [[b] for b in branches]
+        whole = self.soam or lane == "long" or getattr(self, "two_way", None)
+        if isinstance(cut, dict):  # header groups (header_cuts): one entry (or one per branch) per group, its own cut
+            k, parts = self.HEADER_K, {}
+            for b in branches:
+                parts.setdefault(b[0] // k, []).append(b)
+            entries = [bs for bs in parts.values()] if whole else [[b] for b in branches]
+            cuts = [cut[e[0][0] // k] for e in entries]
+        else:
+            entries = [branches] if whole else [[b] for b in branches]
+            cuts = [cut] * len(entries)
         futs, wait = [], [True, time.perf_counter(), lane]  # this call waits (queued) until one of its entries starts an
         # engine call (and since when, and in which lane)
         if self.waiting is None:
@@ -2216,24 +2228,25 @@ class Server:
             self.long_queued += 1
         if lane == "main" and getattr(self, "gate", None) is not None:
             self.gate.main_add(len(entries))
-        for e in entries:
+        for e, c in zip(entries, cuts):
             fut = loop.create_future()
             self.waiting[fut] = wait
-            entry = ([p for b in e for p in b[3]], [x for b in e for x in b[4]], fut, pol, cut)
+            entry = ([p for b in e for p in b[3]], [x for b in e for x in b[4]], fut, pol, c)
             if lane == "long":
                 lens = [len(p) for p in entry[0]]
-                shared = cut or 0  # the state once, then every prompt's own tokens
+                shared = c or 0  # the state once, then every prompt's own tokens
                 self.long_entries.append(entry + (time.perf_counter(), shared + sum(n - shared for n in lens)))
                 self.long_ready.set()
             else:
                 await self.queue.put(entry)
             futs.append(fut)
-        outs = []
+        got = {}
         try:
             for e, fut in zip(entries, futs):
                 res, j = await fut, 0
                 for b in e:
-                    outs.append(res[j: j + len(b[3])]); j += len(b[3])
+                    got[id(b)] = res[j: j + len(b[3])]; j += len(b[3])
+            outs = [got[id(b)] for b in branches]
         finally:
             for fut in futs:
                 self.waiting.pop(fut, None)
@@ -2247,7 +2260,7 @@ class Server:
                 self.long_running -= 1
         return outs
 
-    HEADER_K = 4  # most questions in a header, as the model was trained (a row lists itself and up to 3 others)
+    HEADER_K = HEADER_K  # most questions in a header, as the model was trained (a row lists itself and up to 3 others)
 
     def prepare(self, qs, media=False):
         """The reading of a request: a dual model's mode (--dual-reading auto: two-way for one question or with media,
@@ -2267,13 +2280,24 @@ class Server:
         self.set_header(qs)
 
     def set_header(self, qs):
-        """The header layout: every question of the request lists the request's questions (each question's own text
-        once, a multi question's labels not one by one), the first HEADER_K of them in request order, so all prompts
-        of the request share one prefix."""
+        """The header layout: the request's questions in groups of HEADER_K in request order (question i in group
+        i // HEADER_K); every question of a group lists the group's questions (each text once, a multi question's
+        labels not one by one), so each question sees its own text in its header, as trained, and a group's prompts
+        share one prefix (header_cuts: one state prefix per group)."""
         if ((qs[0].get("layout") if qs else None) or getattr(self, "layout", "canonical")) == "header":
-            hdr = list(dict.fromkeys(q["question"] for q in qs))[: self.HEADER_K]
-            for q in qs:
-                q["header"] = hdr
+            k = self.HEADER_K
+            for g in range(0, len(qs), k):
+                hdr = list(dict.fromkeys(q["question"] for q in qs[g: g + k]))
+                for q in qs[g: g + k]:
+                    q["header"] = hdr
+
+    def header_cuts(self, qs, branches):
+        """The engine cut of a request: cut_of its first question, or, with the header layout and more than HEADER_K
+        questions, {group: cut} (one state prefix per header group; ask splits the request by group)."""
+        if len(qs) > self.HEADER_K and qs[0].get("header") is not None:
+            k = self.HEADER_K
+            return {g // k: self.cut_of(qs[g], branches) for g in range(0, len(qs), k)}
+        return self.cut_of(qs[0], branches)
 
     def cut_of(self, q, branches):
         """Where the engine's state cache cuts a request's prompts (None: no cut). --state-cache-gb: after the state.
@@ -2825,8 +2849,9 @@ class Server:
         if truncation and any(body["questions"][q["name"]].get("evidence") for q in qs):
             raise RequestError("evidence is not available for a state truncated to the context (shorten the state)")
         self.check_context(qs, branches, longest)
-        cut = self.cut_of(qs[0], branches)
-        return qs, branches, n_tok, longest, truncation, cut, self.lane_of(branches, longest, cut)
+        cut = self.header_cuts(qs, branches)  # (header groups: {group: cut})
+        return qs, branches, n_tok, longest, truncation, cut, self.lane_of(branches, longest,
+                                                                          cut[0] if isinstance(cut, dict) else cut)
 
     async def assemble(self, body, qs, branches, outs, m, n_tok, n_media, longest, second, truncation, lane, t0,
                        reread=None):

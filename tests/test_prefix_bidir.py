@@ -71,18 +71,28 @@ def test_server_cuts_every_request_of_a_prefix_model():
     assert Server.cut_of(ns, {"state": "s"}, []) is None  # other models: only with the state cache, as before
 
 
-def test_header_lists_questions_once_and_at_most_header_k():
-    """A request's header: each question's text once (a multi question's label branches are not listed one by one), the
-    first HEADER_K in request order, the same list for every question (one shared prefix)."""
+def test_header_groups_of_header_k_questions():
+    """A request's questions in groups of HEADER_K in request order: each group's header lists its questions (each text
+    once, a multi question's label branches not one by one), so every question sees its own text in its header."""
     qs = [dict(question=f"q{i}", branches=[(f"q{i} label {j}?", ["Yes", "No"]) for j in range(50)]) for i in range(6)]
-    qs.append(dict(question="q1", branches=[("q1", ["a", "b"])]))  # a repeated text is listed once
+    qs.append(dict(question="q1", branches=[("q1", ["a", "b"])]))  # a repeated text: once in its group's header
     ns = SimpleNamespace(layout="header", HEADER_K=Server.HEADER_K)
     Server.set_header(ns, qs)
-    assert Server.HEADER_K == 4 and all(q["header"] == ["q0", "q1", "q2", "q3"] for q in qs)
+    assert Server.HEADER_K == 4
+    assert all(q["header"] == ["q0", "q1", "q2", "q3"] for q in qs[:4])
+    assert all(q["header"] == ["q4", "q5", "q1"] for q in qs[4:])
+    assert all(q["question"] in q["header"] for q in qs)
     ns.layout = "canonical"
     fresh = [dict(question="a", branches=[("a", ["x", "y"])])]
     Server.set_header(ns, fresh)
     assert "header" not in fresh[0]
+
+
+def test_header_cuts_one_per_group():
+    qs = [dict(question=f"q{i}", header=["h"]) for i in range(9)]
+    ns = SimpleNamespace(HEADER_K=4, cut_of=lambda q, b: 100 + int(q["question"][1:]))
+    assert Server.header_cuts(ns, qs, []) == {0: 100, 1: 104, 2: 108}
+    assert Server.header_cuts(ns, qs[:4], []) == 100  # up to HEADER_K questions: one prefix
 
 
 # -- dual models (basal.json "two_way" and "prefix_bidir"): the reading per request -----------------------------------
@@ -202,3 +212,72 @@ def test_dual_server_loads_the_prefix_layouts_calibration(tmp_path):
     assert calibration_file(tmp_path, "graph", layout="header") == tmp_path / "CALIBRATION.json"  # none of its own
     (tmp_path / "CALIBRATION.header.json").write_text("{}")
     assert calibration_file(tmp_path, "graph", layout="header") == tmp_path / "CALIBRATION.header.json"
+
+
+@pytest.mark.parametrize("n", [4, 5, 16])
+@pytest.mark.parametrize("soam", [True, False])
+def test_dual_request_of_n_questions_in_header_groups(n, soam):
+    """A prefix + header request of n questions goes to the engine as ceil(n / 4) groups, each with its own header and
+    state cut; every prompt lists its own question; the answers come back in
+    the request's order."""
+    import asyncio
+    srv = dual_server(soam=soam)
+    srv.sent = []
+    state = "Paczka dotarła uszkodzona, klient żąda zwrotu pieniędzy albo wymiany."
+    qs = {f"q{i}": {"type": "noul", "instructions": f"Czy pytanie {i} dotyczy paczki?"} for i in range(n)}
+    seen = []
+
+    def probs_for(p, ids):  # P(first option) = 0.5 + 0.01 x the question's number, read from the prompt itself
+        p = p if isinstance(p, str) else "".join(map(chr, p))
+        seen.append(p)
+        i = int(p.split("Pytanie: Czy pytanie ")[1].split()[0])
+        return [0.5 + 0.01 * i, 0.5 - 0.01 * i]
+    srv.probs_for = probs_for
+    out = asyncio.wait_for(srv._run({"state": state, "questions": qs}), 30)
+    out = asyncio.run(out)
+    groups = -(-n // 4)
+    assert len(srv.sent) == 1 and isinstance(srv.sent[0][1], dict) == (n > 4)
+    assert srv.entries == groups  # (a dual model: one entry per group with --soam off too, as a two-way model)
+    for p in seen:
+        own = p.split("Pytanie: ")[-1].split("\n")[0]
+        header = p.split("Pytania:\n")[1].split("\n\n")[0]
+        assert f"- {own}" in header.split("\n") and len(header.split("\n")) <= 4
+    for i in range(n):  # answers in order, each from its own prompt
+        assert abs(list(out["answers"][f"q{i}"]["probabilities"].values())[0] - (0.5 + 0.01 * i)) < 1e-6
+
+
+def test_prefix_model_soam_off_sends_each_branch_with_its_groups_cut():
+    import asyncio
+    srv = dual_server(soam=False)
+    srv.two_way, srv.dual, srv.layout = None, False, "header"  # a prefix + header model (not dual)
+    cuts = []
+    ask = Server.ask
+
+    async def spy(self, branches, pol, cut=None, lane="main"):
+        cuts.append(cut)
+        return await ask(self, branches, pol, cut, lane)
+    srv.ask = spy.__get__(srv)
+    qs = {f"q{i}": {"type": "noul", "instructions": f"Pytanie numer {i}?"} for i in range(6)}
+    asyncio.run(srv._run({"state": "Stan zgłoszenia klienta.", "questions": qs}))
+    assert srv.entries == 6 and isinstance(cuts[0], dict) and set(cuts[0]) == {0, 1}
+    assert cuts[0][0] != cuts[0][1]  # the second group's header is shorter: another prefix
+
+
+def test_model_dual_reads_the_trainers_basal_json(tmp_path):
+    """The trainer's form: two-way at the top level (the default an engine without dual reading serves), both readings
+    under "dual"; prefix_bidir, the layout and header_k come from modes.prefix_header."""
+    from basal.prompt import model_dual, model_layout, model_two_way
+    meta = {"prompt": 2, "two_way": {"max_prompt": 4096, "max_record": 8192},
+            "dual": {"default": "two_way", "share_prefix_header": 0.5, "seed": 0,
+                     "modes": {"two_way": {"two_way": {"max_prompt": 4096, "max_record": 8192}},
+                               "prefix_header": {"prefix_bidir": {"max_prefix": 4096}, "layout": "header",
+                                                 "header_k": 4}}}}
+    (tmp_path / "basal.json").write_text(json.dumps(meta), encoding="utf-8")
+    assert model_dual(tmp_path) == {"layout": "header", "header_k": 4}
+    assert model_prefix_bidir(tmp_path) == {"max_prefix": 4096}
+    assert model_two_way(tmp_path) == {"max_prompt": 4096, "max_record": 8192}
+    assert model_layout(tmp_path) == "canonical"
+    meta["dual"]["modes"]["prefix_header"].pop("prefix_bidir")
+    (tmp_path / "basal.json").write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="prefix_bidir"):
+        model_dual(tmp_path)

@@ -136,13 +136,37 @@ TWO_WAY = {"max_prompt": 4096, "max_record": 8192}
 PREFIX_BIDIR = {"max_prefix": 4096}
 
 
+HEADER_K = 4  # most questions in one header (a trained row lists its own question and up to 3 others)
+
+
+def model_dual(model_dir):
+    """A dual model (trained in two readings, chosen per request): basal.json "dual" -> {"layout", "header_k"} of its
+    prefix + header reading (modes.prefix_header), or None. Its top level holds the two-way reading (the default, what an
+    engine without dual reading serves) and modes.prefix_header its "prefix_bidir" (model_prefix_bidir reads it)."""
+    p = Path(model_dir) / "basal.json"
+    d = json.loads(p.read_text(encoding="utf-8")).get("dual") if p.exists() else None
+    if not isinstance(d, dict):
+        return None
+    ph = (d.get("modes") or {}).get("prefix_header")
+    if not isinstance(ph, dict) or not ph.get("prefix_bidir"):
+        raise ValueError(f"{p}: \"dual\" needs modes.prefix_header with \"prefix_bidir\"")
+    layout, k = ph.get("layout", "header"), ph.get("header_k", HEADER_K)
+    if layout not in LAYOUTS or not isinstance(k, int) or k < 1:
+        raise ValueError(f"{p}: dual modes.prefix_header: layout {layout!r}, header_k {k!r}")
+    return {"layout": layout, "header_k": k}
+
+
 def model_prefix_bidir(model_dir):
     """Prefix-bidirectional reading of a model trained with it (trained with a prefix-bidirectional mask): `"prefix_bidir"` in its
-    basal.json -> {"max_prefix"} or None. The global layers read a request's state prefix (the chat template up to the
-    end of the state, as the state cache cuts it) both ways when it has at most max_prefix tokens; the questions read
-    causally over its keys, so it is computed once per request. Longer prefixes are read one way, as in training."""
+    basal.json (a dual model: in "dual".modes.prefix_header) -> {"max_prefix"} or None. The global layers read a
+    request's state prefix (the chat template up to the end of the state, as the state cache cuts it) both ways when it
+    has at most max_prefix tokens; the questions read causally over its keys, so it is computed once per request.
+    Longer prefixes are read one way, as in training."""
     p = Path(model_dir) / "basal.json"
-    pb = json.loads(p.read_text(encoding="utf-8")).get("prefix_bidir") if p.exists() else None
+    meta = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    pb = meta.get("prefix_bidir")
+    if pb in (None, False) and isinstance(meta.get("dual"), dict):
+        pb = ((meta["dual"].get("modes") or {}).get("prefix_header") or {}).get("prefix_bidir")
     if pb in (None, False):
         return None
     return dict(PREFIX_BIDIR) if pb is True else {**PREFIX_BIDIR, **pb}
