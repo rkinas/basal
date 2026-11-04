@@ -24,11 +24,14 @@ from .cli import add_api_key, headers, refused
 
 
 def body(q, early_exit=None, questions=1):
-    """One request: the item's question, or (questions > 1) that many fixed questions over the item's state (SOAM)."""
+    """One request: the item's question, or (questions > 1) that many fixed questions over the item's state (SOAM);
+    past the 5 fixed ones they repeat, numbered ("... (2)"), so every question of a request has its own text."""
     if questions > 1:
         from .identity import QUESTIONS
         from .prompt import lang_of
-        qs = QUESTIONS[lang_of(q["state"])][:questions]
+        bank = QUESTIONS[lang_of(q["state"])]
+        qs = [(t if i < len(bank) else f"{t} ({i // len(bank) + 1})", o)
+              for i, (t, o) in ((i, bank[i % len(bank)]) for i in range(questions))]
     else:
         qs = [(q["question"], q["options"])]
     b = {"state": q["state"], "questions": {
@@ -151,8 +154,10 @@ def main():
     ap.add_argument("--seed", type=int, default=0,
                     help="--synthetic: the items' seed (a repeated run with another seed asks states that a server "
                          "with a prefix cache has not seen)")
-    ap.add_argument("--questions-per-request", dest="questions_per_request", type=int, default=1, choices=range(1, 6),
-                    help="2-5: that many fixed questions over each item's state in one request (SOAM)")
+    ap.add_argument("--questions-per-request", dest="questions_per_request", type=int, default=1,
+                    choices=range(1, 65), metavar="1-64",
+                    help="2-64: that many fixed questions over each item's state in one request (SOAM; past 5 the "
+                         "fixed questions repeat, numbered)")
     ap.add_argument("--n-seq", dest="n_seq", type=int, default=200)
     ap.add_argument("--n-conc", dest="n_conc", type=nonnegative, default=1000)
     ap.add_argument("--concurrency", type=int, default=32)

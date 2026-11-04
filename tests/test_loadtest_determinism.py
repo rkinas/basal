@@ -87,3 +87,15 @@ def test_negative_counts_are_refused(monkeypatch, flag, capsys):
     with pytest.raises(SystemExit) as e:
         loadtest.main()
     assert e.value.code == 2 and "must be 0 or more" in capsys.readouterr().err
+
+
+def test_many_questions_per_request_have_distinct_texts():
+    """--questions-per-request up to 64: the 5 fixed questions as before, then repeated with a number, each text once."""
+    from basal.loadtest import body
+    q = {"state": "Klient zgłosił uszkodzoną paczkę.", "question": "x", "options": ["a", "b"]}
+    five = body(q, questions=5)["questions"]
+    assert len(five) == 5 and "(2)" not in json.dumps(five, ensure_ascii=False)
+    many = body(q, questions=16)["questions"]
+    texts = [v["instructions"] for v in many.values()]
+    assert len(many) == 16 and len(set(texts)) == 16 and texts[:5] == [v["instructions"] for v in five.values()]
+    assert texts[5].endswith(" (2)") and texts[15].endswith(" (4)")
