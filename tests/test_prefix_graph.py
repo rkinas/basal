@@ -243,3 +243,22 @@ def test_graph_prefix_refusals(tmp_path):
     assert graph_prefix_refused(tmp_path) is None
     why = graph_prefix_refused(tmp_path, prefix=True, batches="compact", global_attn="triton")
     assert "--prefix-cache on, --batches compact" in why and "--global-attn triton" in why
+
+
+@pytest.mark.parametrize("kind", ["e4b", "31b"])
+def test_dual_model_reads_a_prefix_past_max_prefix_one_way(kind):
+    """A dual model's request of several questions whose state prefix is longer than max_prefix is read one way (as the
+    trainer reads such a prefix + header row), neither both ways nor two-way; eager and the graph engine alike."""
+    from basal.gemma4 import Gemma4Forward
+    m = tiny(kind, torch.float32)
+    caps = dict(pb={"max_prefix": 32}, two_way={"max_prompt": 64, "max_record": 256})
+    toks, lids, cut, P = requests()[2]  # cut 40 > 32
+    assert cut > 32 and P == 0
+    got = GStub(m, **caps).run_shared([(toks, lids, cut)])[0]
+    hs = Gemma4Forward(m, two_way=caps["two_way"], prefix=caps["pb"]).hidden([toks], cuts=[cut])[0]
+    for t, ids, p, h in zip(toks, lids, got, hs):
+        want = ref_probs(m, t, 0, ids)
+        assert torch.allclose(torch.tensor(p), want, atol=1e-6)
+        z = m.lm_head(h)
+        z = torch.tanh(z / m.config.final_logit_softcapping) * m.config.final_logit_softcapping
+        assert torch.allclose(torch.softmax(z[ids].float(), -1), want, atol=1e-5)
