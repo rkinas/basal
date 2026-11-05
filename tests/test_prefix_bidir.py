@@ -293,3 +293,24 @@ def test_prompt_text_limit_counts_the_header():
     ns.max_prompt = 4 * (10 + 301 + 2) + 1  # the prompts without their headers would fit
     with pytest.raises(RequestError, match="--max-prompt-mb"):
         Server.check_prompts(ns, qs)
+
+
+def test_dual_prefix_calibration_follows_the_served_orders_and_the_adapter(tmp_path):
+    """A dual model's prefix-reading calibration is chosen by load_calibration's rules: the file of the served option
+    orders (CALIBRATION.header.o<orders>.json), and under --adapter the base model's file is kept for its temperatures
+    only, unvalidated; no file of its own: None (CALIBRATION.json serves both readings)."""
+    from basal.server import prefix_calibration
+    (tmp_path / "CALIBRATION.json").write_text(json.dumps({"layout": "canonical", "orders": 1}))
+    assert prefix_calibration(tmp_path, "graph", None, 1, None, "header", None) == (None, None, None)
+    two = {"layout": "header", "orders": 2, "temperature": {"choice": 1.5}, "thresholds": {"choice": 0.9}}
+    one = {"layout": "header", "orders": 1, "temperature": {"choice": 1.2}, "thresholds": {"choice": 0.8}}
+    (tmp_path / "CALIBRATION.header.json").write_text(json.dumps(two))
+    (tmp_path / "CALIBRATION.header.o1.json").write_text(json.dumps(one))
+    data, path, why = prefix_calibration(tmp_path, "graph", None, 1, None, "header", None)
+    assert path == tmp_path / "CALIBRATION.header.o1.json" and data == one and why is None
+    data, path, why = prefix_calibration(tmp_path, "graph", None, 2, None, "header", None)
+    assert path == tmp_path / "CALIBRATION.header.json" and data == two and why is None
+    ad = SimpleNamespace(path=tmp_path / "adapter", name="ad")
+    ad.path.mkdir()
+    data, path, why = prefix_calibration(tmp_path, "graph", None, 2, None, "header", ad)
+    assert path == tmp_path / "CALIBRATION.header.json" and "thresholds" not in data and "base model" in why

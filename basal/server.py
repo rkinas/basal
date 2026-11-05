@@ -1495,6 +1495,17 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
 
 
+def prefix_calibration(md, kind, quant, orders, preset, layout, adapter):
+    """A dual model's calibration of its prefix reading (requests of several questions): the model's file for that
+    layout (CALIBRATION[.<engine>].<layout>.json; the adapter's own first) when it ships one, by load_calibration's
+    rules (the served orders' file; the base model's under --adapter for its temperatures only) -> (calibration, file,
+    None or why it is unvalidated); (None, None, None) when it ships none (the main file serves both readings)."""
+    f = calibration_file(md, kind, None, quant, preset, layout, adapter.path if adapter else None)
+    if f"{layout}." not in f.name or not f.exists():
+        return None, None, None
+    return load_calibration(md, kind, None, quant, orders, False, preset, layout, adapter)
+
+
 def calibration_file(md, kind, path=None, quant=None, preset=None, layout="canonical", adapter_dir=None):
     """The calibration file basal-serve loads: `path` (--calibration), else CALIBRATION.<engine>.json when the model
     ships one for the engine (calibration_name; a --vllm-preset without a file of its own: CALIBRATION.vllm.json),
@@ -1857,11 +1868,11 @@ class Server:
         # that layout (CALIBRATION[.<engine>].<layout>.json) when it ships one; else the file above serves both readings
         self.cal_prefix = None
         if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
-            alt = calibration_file(md, kind, None, quant, getattr(a, "vllm_preset", None), self.prefix_layout,
-                                   self.adapter.path if self.adapter else None)
-            if alt != cal and alt.exists():
-                self.cal_prefix = json.loads(alt.read_text(encoding="utf-8"))
+            self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders, getattr(a, "vllm_preset", None),
+                                                           self.prefix_layout, self.adapter)
+            if alt is not None:
                 check_calibration(self.cal_prefix, self.fmt, alt)
+                self.cal_unvalidated = self.cal_unvalidated or why  # (marks the answers, as the main file's does)
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
