@@ -57,3 +57,7 @@ def test_dual_model_options(tmp_path):
     assert opt.pb == {"max_prefix": 4096} and opt.two_way == {"max_prompt": 4096, "max_record": 8192}
     assert opt.batches == "default"
     assert graph_options(model(tmp_path, GEMMA, {"two_way": True})).pb is None
+    trainer = {"two_way": {"max_prompt": 4096, "max_record": 8192}, "dual": {"modes": {"prefix_header": {
+        "prefix_bidir": {"max_prefix": 4096}, "layout": "header", "header_k": 4}}}}  # the trainer's form
+    opt = graph_options(model(tmp_path, GEMMA, trainer), state_cache_gb=2)
+    assert opt.pb == {"max_prefix": 4096} and opt.two_way == {"max_prompt": 4096, "max_record": 8192}

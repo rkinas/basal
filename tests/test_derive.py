@@ -66,9 +66,13 @@ def test_interpolated_checkpoint_keeps_the_calibrations_only(tmp_path):
     assert not got & set(FITTED + DESCRIBES)  # (exit_heads/thresholds.json was copied without its heads.pt)
 
 
-@pytest.mark.parametrize("key", ["two_way", "option_isolation"])
-def test_plain_forward_tools_refuse_the_same_models(tmp_path, key):
-    (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "canonical", key: True}))
+@pytest.mark.parametrize("key, meta", [
+    ("two_way", {"two_way": True}), ("option_isolation", {"option_isolation": True}),
+    ("prefix_bidir", {"prefix_bidir": True}),
+    ("prefix_bidir", {"dual": {"modes": {"prefix_header": {"prefix_bidir": {"max_prefix": 4096}}}}}),  # dual
+])
+def test_plain_forward_tools_refuse_the_same_models(tmp_path, key, meta):
+    (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "canonical", **meta}))
     assert key in derive.reading_refused(tmp_path) and key in finetune.refused(tmp_path)
     with pytest.raises(ValueError, match="read one way"):
         gguf_export.systemone_metadata(tmp_path)
