@@ -2054,15 +2054,16 @@ class Server:
 
     def check_prompts(self, qs):
         """--max-prompt-mb: the text of a request's prompts, counted before any is rendered (each prompt holds the
-        state, its question and its options, once per option order of the first pass) -> RequestError above it; else
-        the count."""
+        state, its question and its options, once per option order of the first pass; the header layout: and the
+        question list of its header) -> RequestError above it; else the count."""
         limit = getattr(self, "max_prompt", MAX_PROMPT_MB * 2**20)
         n = prompts = 0
         for q in qs:
+            head = sum(map(len, q.get("header") or ()))
             for question, options in q["branches"]:
                 k = orders_for(self.orders, len(options))
                 prompts += k
-                n += k * (len(q["state"]) + len(question) + sum(map(len, options)))
+                n += k * (len(q["state"]) + len(question) + sum(map(len, options)) + head)
         if n > limit:
             raise RequestError(f"the request's {prompts} prompts would hold {n / 2**20:.0f} MiB of text (each holds the "
                                f"state), more than this server's --max-prompt-mb {limit / 2**20:g}: shorten the state "

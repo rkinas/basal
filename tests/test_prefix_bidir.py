@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from basal.gemma4 import Gemma4Forward
-from basal.prompt import PREFIX_BIDIR, model_prefix_bidir
+from basal.prompt import PREFIX_BIDIR, RequestError, model_prefix_bidir
 from basal.server import Server
 from test_gemma4 import tiny
 
@@ -281,3 +281,15 @@ def test_model_dual_reads_the_trainers_basal_json(tmp_path):
     (tmp_path / "basal.json").write_text(json.dumps(meta), encoding="utf-8")
     with pytest.raises(ValueError, match="prefix_bidir"):
         model_dual(tmp_path)
+
+
+def test_prompt_text_limit_counts_the_header():
+    """--max-prompt-mb counts a header-layout prompt's question list too: every prompt of a group lists the group's
+    questions before the state."""
+    qs = [dict(state="s" * 10, question=f"{'q' * 300}{i}", branches=[(f"{'q' * 300}{i}", ["a", "b"])],
+               header=[f"{'q' * 300}{j}" for j in range(4)]) for i in range(4)]
+    ns = SimpleNamespace(orders=1, max_prompt=10**9)
+    assert Server.check_prompts(ns, qs) == 4 * (10 + 301 + 2 + 4 * 301)
+    ns.max_prompt = 4 * (10 + 301 + 2) + 1  # the prompts without their headers would fit
+    with pytest.raises(RequestError, match="--max-prompt-mb"):
+        Server.check_prompts(ns, qs)
