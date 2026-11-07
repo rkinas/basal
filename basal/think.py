@@ -223,7 +223,7 @@ class ThinkServer(Server):
             raise RequestError('think must be "off", "auto" or "force"')
         return super().admit(body)
 
-    async def second_readout(self, body, out, qs):
+    async def second_readout(self, body, out, qs, log=True):
         if self.think == "off":
             return out
         mode = body.get("think", self.think)
@@ -263,7 +263,7 @@ class ThinkServer(Server):
             th = a.get("think") or {}
             a.setdefault("meta", {})["think"] = {"used": "tokens" in th, "tokens": th.get("tokens", 0)}
         out["usage"]["latency_ms"] = round(out["usage"]["latency_ms"] + (time.perf_counter() - t0) * 1000, 2)
-        if self.think_log:
+        if self.think_log and log:  # (not a task's second round: its request has the line)
             self.log = self.think_log
             self.log_decision(body, out)
             self.log = None

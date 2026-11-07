@@ -2702,7 +2702,9 @@ class Server:
         o2 = await self.ask(again, pol, None, lane)  # (no state-cache cut: the state comes twice)
         return {j: (b2[2], o) for j, b2, o in zip(redo, again, o2)}, n_tok
 
-    async def decide(self, body):
+    async def decide(self, body, log=True):
+        """A request's response. log: write its line of --log-decisions (False: a task's second round, whose decisions
+        go on the client request's line; one line per request the server is sent)."""
         t0 = time.perf_counter()
         orig = body
         body, plans = self.admit(body)  # (every check that needs no engine work, before any)
@@ -2758,26 +2760,31 @@ class Server:
             n_tok, n_media = n_tok + n2, n_media + nm2
         out = await self.assemble(body, qs, branches, outs, m, n_tok, n_media, longest, second, truncation, lane, t0,
                                   reread)
-        if plans:  # the task answers from their decision answers; extract's spans need a second round of decisions
-            r2, a2 = tasks.second_round(out, orig, plans, self.max_options), None
+        a2 = None
+        if plans:  # extract's spans need a second round of decisions
+            r2 = tasks.second_round(out, orig, plans, self.max_options)
             if r2 is not None:
-                out2 = await self.decide(r2)
+                out2 = await self.decide(r2, log=False)
                 a2 = out2["answers"]
                 for k in ("input_tokens", "branches"):
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
+        if self.log and log:  # (before finish, which turns the decisions into the task answers)
+            self.log_decision(body, {"answers": {**out["answers"], **(a2 or {})}})
+        if plans:  # the task answers from their decision answers
             out = tasks.finish(out, orig, plans, self.cal, a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-        out = await self.second_readout(orig, out, qs)
+        out = await self.second_readout(orig, out, qs, log)
         if gates:  # (after a second readout: the gates read the answers the request gets)
             skipped = skip_answers(out["answers"], gates, qs)
             if skipped:
                 out["usage"]["skipped"] = skipped
         return out
 
-    async def second_readout(self, body, out, qs):
+    async def second_readout(self, body, out, qs, log=True):
         """The answers of a request after its readout, before ask_if decides which are skipped: as they are here; the
-        think server (basal/think.py) reads its routed questions again. qs: the questions as the readout read them
-        (to_items over the state it saw: facts appended, task questions expanded)."""
+        think server (basal/think.py) reads its routed questions again (and writes the request's log line when log).
+        qs: the questions as the readout read them (to_items over the state it saw: facts appended, task questions
+        expanded)."""
         return out
 
     @reads_request
@@ -2940,8 +2947,6 @@ class Server:
             out["usage"]["truncated"] = truncation
         if getattr(self, "long_tokens", None) is not None and (lane == "long" or not self.long_auto):
             out["usage"]["lane"] = lane  # (auto: only when it took the long lane; the main lane's answer is as off's)
-        if self.log:
-            self.log_decision(body, out)
         return out
 
     def log_decision(self, body, out):

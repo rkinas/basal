@@ -239,6 +239,11 @@ benchmarking a GPU.
   its `type`, answer, `probabilities` and `confidence`. Each line is strict JSON: a NaN or infinite number is written
   as null. `request_sha256` is the sha256 of the request's state and questions and, from 2.8, of its media (each
   item's sha256) and `lang` when the request has them; a request without either keeps the key of earlier releases.
+  A task question is logged as the decisions it is answered from (`<name>::<part>`; with `--think auto`, as the task
+  answer served). From 3.0 a request with an `extract` text field is one line too: its second round of decisions
+  (which span of the chosen line is the value, `<name>::s::<field>`) goes on the request's line, after the line
+  decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
+  ([NAVIGATE.md](NAVIGATE.md)).
 - `--rank-max-candidates N` (default 10,000): the most candidates of `rank` questions in one request (HTTP 422 above);
   every 50 of them are one engine request through the queue all clients share. [NAVIGATE.md](NAVIGATE.md)
 - **Status codes and load (2.3.1)**: an invalid request answers HTTP 422, the GPU out of memory 503 (retry later or

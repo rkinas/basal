@@ -1,10 +1,14 @@
-"""--log-decisions: the request key covers the media and the language of a request, and every line is strict JSON."""
+"""--log-decisions: the request key covers the media and the language of a request, every line is strict JSON, and a
+request is one line (a task's second round of decisions goes on it)."""
 import asyncio
 import json
 import math
+import re
 
+from basal import think as T
 from basal.server import Server, parser
 from tests.test_calibrate import engine  # noqa: F401 (fixture)
+from tests.test_server import FakeServer
 
 
 class Log:
@@ -99,3 +103,45 @@ def test_a_served_request_is_logged_with_its_language(tmp_path, engine):  # noqa
     keys = [json.loads(line, parse_constant=refuse)["request_sha256"]
             for line in log.read_text(encoding="utf-8").splitlines()]
     assert len(keys) == 4 and len(set(keys[:3])) == 3 and keys[3] == keys[0]
+
+
+STATE = "Invoice no: FV/12\nSeller: ACME Ltd\nTotal: 120.50 EUR"
+EXTRACT = {"x": {"type": "extract", "schema": {"type": "object", "properties": {"seller": {"type": "string"}}}}}
+
+
+def seller(prompt, ids):
+    """Position probabilities that pick the seller's line, then "ACME Ltd" among its spans (an extract text field: a
+    line decision, then a second round of span decisions over that line)."""
+    s = "".join(map(chr, prompt))
+    opts = re.findall(r"^[A-J]\. (.*)$", s, re.M)[-len(ids):]
+    line = "Which line" in s.split("<user>")[-1]
+    w = [9 if (line and "ACME" in o) or (not line and o == "ACME Ltd") else 1 for o in opts]
+    return [x / sum(w) for x in w]
+
+
+def test_a_task_request_with_a_second_round_is_one_line():
+    """The client's request is one line of the log: its second round (the span decisions of an extract text field)
+    adds its decisions to that line, not a line of its own."""
+    srv = FakeServer(seller)
+    srv.log = Log()
+    out = asyncio.run(srv._run({"state": STATE, "questions": EXTRACT}))
+    assert out["answers"]["x"]["data"] == {"seller": "ACME Ltd"}  # (the second round ran)
+    assert len(srv.log.lines) == 1
+    rec = json.loads(srv.log.lines[0], parse_constant=refuse)
+    assert list(rec["answers"]) == ["x::f::seller", "x::s::seller"]  # the line decision, then the span decision
+    assert rec["answers"]["x::s::seller"]["type"] == "choice" and rec["answers"]["x::s::seller"]["probabilities"]
+
+
+def test_a_think_server_logs_a_task_request_once():
+    """--think auto logs the served answers of the request as it came: one line, not one more for the second round."""
+    class Probe(T.ThinkServer, FakeServer):
+        def __init__(self):
+            FakeServer.__init__(self, seller)
+            self.think, self.think_cal, self.think_cal_name, self.think_log = "auto", {}, "off", Log()
+
+        async def think_one(self, q):
+            return None, "context"  # (readout 1's answers stay)
+    srv = Probe()
+    out = asyncio.run(srv._run({"state": STATE, "questions": EXTRACT}))
+    assert out["answers"]["x"]["data"] == {"seller": "ACME Ltd"} and len(srv.think_log.lines) == 1
+    assert list(json.loads(srv.think_log.lines[0], parse_constant=refuse)["answers"]) == ["x"]
