@@ -1867,10 +1867,11 @@ class Server:
         self.cal_file = cal  # --ui on: named in the configuration view
         # a dual model: the temperatures of its prefix reading (requests of several questions) from the model's file for
         # that layout (CALIBRATION[.<engine>].<layout>.json) when it ships one; else the file above serves both readings
-        self.cal_prefix = None
+        self.cal_prefix = self.cal_prefix_file = None
         if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
             self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders, getattr(a, "vllm_preset", None),
                                                            self.prefix_layout, self.adapter)
+            self.cal_prefix_file = alt
             if alt is not None:
                 check_calibration(self.cal_prefix, self.fmt, alt)
                 self.cal_unvalidated = self.cal_unvalidated or why  # (marks the answers, as the main file's does)
@@ -1902,12 +1903,17 @@ class Server:
         # served as it is (--strict-calibration refuses it)
         self.cal_foreign = foreign_calibration(self.cal, a.model, md, kind) \
             if not own and not self.adapter and not a.no_calibration and self.cal else None
-        if self.cal_foreign:
+        # a dual model's file for its prefix reading (CALIBRATION[.<engine>].<layout>.json), in the model's own folder
+        # too: the same check
+        self.cal_prefix_foreign = foreign_calibration(self.cal_prefix, a.model, md, kind) \
+            if self.cal_prefix and not self.adapter else None
+        for f, why in ((cal, self.cal_foreign), (self.cal_prefix_file, self.cal_prefix_foreign)):
+            if not why:
+                continue
             if getattr(a, "strict_calibration", False):
-                raise SystemExit(f"{cal}: {self.cal_foreign} (--strict-calibration)")
-            print(f"basal: warning: {cal.name}: {self.cal_foreign}; its temperatures and certified thresholds may not "
-                  "hold for this model: fit its own file with basal-calibrate (--strict-calibration refuses such a "
-                  "file)", flush=True)
+                raise SystemExit(f"{f}: {why} (--strict-calibration)")
+            print(f"basal: warning: {f.name}: {why}; its temperatures and certified thresholds may not hold for this "
+                  "model: fit its own file with basal-calibrate (--strict-calibration refuses such a file)", flush=True)
         self.temps = self.cal.get("temperature_per_prim", {})
         self.log = open(a.log_decisions, "a", buffering=1, encoding="utf-8") if a.log_decisions else None
         self.letters = {}

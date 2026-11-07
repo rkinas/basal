@@ -73,3 +73,27 @@ def test_a_shipped_file_follows_the_model_files_across_a_revision(tmp_path, monk
     cal = json.loads(shipped)
     assert foreign_calibration(cal, str(hub[R2]), hub[R2]) is None
     assert f"the served revision is {R2[:12]}" in foreign_calibration(cal, str(hub[R2]), hub[R2], "gguf")
+
+
+DUAL = {"prompt": 2, "two_way": True,
+        "dual": {"modes": {"prefix_header": {"prefix_bidir": True, "layout": "header", "header_k": 4}}}}
+
+
+@pytest.mark.parametrize("fitted,warns", [({"model": "Remek/basal-2.0-mini"}, True), (None, False)])
+def test_a_dual_models_prefix_file_is_checked_as_its_main_file(tmp_path, monkeypatch, capsys, fitted, warns):
+    """A dual model's file for its prefix reading (CALIBRATION.header.json, the temperatures of requests of several
+    questions) in its own folder: fitted on another model, it warns as the main file does (--strict-calibration
+    refuses it); its own starts quietly."""
+    md = model(tmp_path, monkeypatch, SHIPPED, DUAL)
+    header = dict(SHIPPED, layout="header", **({"fitted_on": fitted} if fitted else {}))
+    (md / "CALIBRATION.header.json").write_text(json.dumps(header), encoding="utf-8")
+    srv = Server(parser().parse_args(["--mode", "eager", "--model", "merged"]))
+    out = capsys.readouterr().out
+    assert srv.dual and srv.cal_prefix is not None and srv.cal_foreign is None
+    assert "warning: CALIBRATION.json" not in out
+    assert ("warning: CALIBRATION.header.json" in out) == warns
+    assert ("fitted on Remek/basal-2.0-mini" in out) == warns
+    assert bool(getattr(srv, "cal_prefix_foreign", None)) == warns
+    if warns:
+        with pytest.raises(SystemExit, match="CALIBRATION.header.json"):
+            Server(parser().parse_args(["--mode", "eager", "--model", "merged", "--strict-calibration"]))
