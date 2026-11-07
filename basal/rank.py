@@ -217,6 +217,11 @@ async def sub(srv, body):
 
 async def screen(srv, state, spec, fields):
     """Every candidate's P(yes) -> (scores, the requests' bodies and lists, their responses)."""
+    if not spec["chunk"] and getattr(srv, "dual", False):
+        # a dual model reads a request of several questions in header groups of at most 4, each reading the whole
+        # state again (its trained reading): one shared context of a long list would be read once per 4 candidates,
+        # so chunk 0 reads requests of CHUNK there (a chunk the client sets is kept)
+        spec = dict(spec, chunk=CHUNK)
     size = spec["chunk"] or (len(spec["cands"]) if fits(srv, state, spec) else CHUNK)
     parts, bodies = [], []
     for idx in chunks(spec["cands"], size):

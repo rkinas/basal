@@ -144,6 +144,22 @@ def test_rank_chunk_zero_falls_back_to_requests_of_50_beyond_the_context():
     assert [len(b["questions"]) for b in srv.calls] == [120]
 
 
+@pytest.mark.parametrize("chunk,sizes", [(0, [50, 50, 20]), (None, [50, 50, 20]), (80, [80, 40]), (120, [120])])
+def test_rank_on_a_dual_model_never_reads_one_shared_context(chunk, sizes):
+    """A dual model reads a request of several questions in header groups of at most 4, each re-reading the whole
+    state (its trained reading), so one shared context of a long list costs a read of it per 4 candidates: chunk 0
+    reads requests of 50 there (as the default does), a chunk the client sets is kept. One-way models: the test
+    above (chunk 0 within the context: one request)."""
+    srv = server(lambda t: 1.0)
+    srv.context, srv.dual = (20000, "the model's context"), True
+    srv.prefix_layout = "canonical"  # (the stand-in's prompts stay readable by relevance(); rank reads srv.dual)
+    q = {"type": "rank", "instructions": INSTR, "top": 0, "candidates": [f"candidate text number {i}" for i in range(120)]}
+    if chunk is not None:
+        q["chunk"] = chunk
+    out = run(srv, {"state": "Q?", "questions": {"r": q}})
+    assert [len(b["questions"]) for b in srv.calls] == sizes and len(out["answers"]["r"]["ranking"]) == 120
+
+
 def test_rank_in_flight_counts_its_requests():
     srv = server(lambda t: 1.0)
     seen = []
