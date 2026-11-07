@@ -48,6 +48,8 @@ def shown(name, value):
     own (the whole value parses as no URL: its user, password and query would be shown)."""
     if name == "fallback_extra":
         return "(set)" if value else value
+    if name == "max_requests_per_key":  # (a number, not a key: "key" in its name made redact hide it)
+        return value
     if name == "route" and isinstance(value, list):
         return [x.partition("=")[0] + "=" + ",".join(redact("url", u) for u in x.partition("=")[2].split(","))
                 if isinstance(x, str) and "=" in x else redact(name, x) for x in value]

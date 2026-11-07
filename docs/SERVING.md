@@ -311,8 +311,13 @@ benchmarking a GPU.
     request may need minutes); connecting to a replica is bounded by 10 s either way.
   - **Body size:** `--max-body-mb` (256 MiB by default, as basal-serve's) answers 413 before the router reads a larger
     body whole.
-  - **API keys:** a client's key header goes on to the replicas, which check it with `--api-keys`
-    ([API access](#api-access)).
+  - **Requests in flight (3.0):** `--max-requests N` (1,024 per replica of `--replicas` / `--gpus` by default,
+    basal-serve's own cap for each) answers a decision request beyond N in flight at the router with 503 (`code`
+    `OVERLOADED`, `Retry-After: 1`; the Python client's `NotReady`, retried) before its body is read, as basal-serve
+    does. A request admitted keeps its place until its answer, whatever ends it (an error, a client that leaves).
+  - **API keys:** a client's key header goes on to the replicas, which check it with `--api-keys`. With `--api-keys`
+    of its own (3.0; the same key file) the router checks the key first, and `--max-requests-per-key N` caps the
+    requests one key has in flight, so one key cannot take every place ([API access](#api-access)).
   - **Replicas it starts** (`--gpus`) end with the router: each runs in its own process group, which the router
     ends when it stops (SIGTERM, SIGINT, SIGHUP, an error; SIGKILL after 30 s); on Linux a replica also gets
     SIGTERM when the router is killed. When every replica has exited, the router exits with status 1. They listen on
@@ -492,7 +497,9 @@ state cache is read without waiting for its lock; while the engine holds it, the
 `basal_state_cache_snapshot_timestamp_seconds` gives their Unix time (0 before the first read; the cache values are
 left out until then). Counters start at 0 when the server starts. The endpoint is open to whoever can reach the HTTP API
 (with `--api-keys`, it needs a key like every route but `GET /health`). basal-router's own metrics are per replica:
-readiness, requests in flight, requests routed by state and by load, failures; with `--escalate`, answers by the first
+readiness, requests in flight, requests routed by state and by load, failures; the decision requests the router holds
+(`basal_router_requests_in_flight`) and those it refused with 503 `OVERLOADED`, by limit
+(`basal_router_overloaded_total{limit="max_requests" | "per_key"}`); with `--escalate`, answers by the first
 replica and escalated (with several levels also per level); with `--blend`, blended answers by the number of models;
 with `--fallback`, LLM calls by result; with `--route`, requests by script.
 
@@ -583,8 +590,9 @@ page or without it: 98 of the 153 responses (median) were byte-identical to a `-
 two `--ui off` starts, with at most 2 top-1 changes per pass in both.
 
 Like the router's `/metrics`, its page and its own numbers are open to whoever reaches its port (it listens on
-127.0.0.1 unless `--host` says otherwise). With replicas started with `--api-keys`, the page asks for a key for their
-parts: it stays in that browser tab and goes to the router, which passes it on to the replicas.
+127.0.0.1 unless `--host` says otherwise), unless the router runs with `--api-keys`: then the page asks for a key
+before it shows anything. With replicas started with `--api-keys`, the page asks for a key for their parts: it stays
+in that browser tab and goes to the router, which passes it on to the replicas.
 
 ## API access
 
@@ -627,9 +635,24 @@ unless `--allowed-hosts` is given. basal-router, bound to 127.0.0.1 by default, 
 
 basal-router passes a client's `Authorization` / `X-API-Key` header on, as it came, to every replica the request
 reaches (`--replicas`, `--escalate`, `--blend`, `--route`; never to the `--fallback` LLM, which gets
-`BASAL_FALLBACK_API_KEY` if set). Give every replica the same `--api-keys` file (with `--gpus`, after `--`). The router
-checks no key itself: its `GET /health` and `/metrics` stay open (replica URLs and counters, no answers), and the key
-goes to the replicas over plain HTTP unless their URLs are HTTPS, so keep them on loopback or a private network.
+`BASAL_FALLBACK_API_KEY` if set). Give every replica the same `--api-keys` file (with `--gpus`, after `--`). Without
+`--api-keys` of its own the router checks no key: its `GET /health` and `/metrics` stay open (replica URLs and
+counters, no answers), and the key goes to the replicas over plain HTTP unless their URLs are HTTPS, so keep them on
+loopback or a private network.
+
+`basal-router --api-keys PATH` (3.0) checks the key at the router too, with the same file and rules as basal-serve: a
+missing or unknown key answers 401 before the router reads the request or calls a replica, every route but `GET
+/health` needs a key (`/metrics`, `/v1/models`, the `--ui on` page's state), `GET /v1/keys` needs an admin key, and
+the file is re-read when it changes. The key still goes on to the replicas as it came. With it,
+`--max-requests-per-key N` caps the decision requests one key has in flight at the router (no cap of its own by
+default): a key's request beyond N answers 503 (`OVERLOADED`, `Retry-After: 1`) while the other keys' requests are
+still admitted, up to `--max-requests`. The router counts only the keys it checks (a key it only passed on could be any
+text), so `--max-requests-per-key` needs `--api-keys`.
+
+```bash
+basal-router --gpus 0,1 --api-keys ./api-keys.json --max-requests-per-key 256 -- --model Remek/basal-2.0-mini \
+  --api-keys ./api-keys.json
+```
 The router also passes the request's `X-Request-Id` (the client's, or a `req_<hex>` it makes) to every replica the
 request reaches and answers with it as `x-request-id`, so one request has one id in the client's and the replicas'
 logs.

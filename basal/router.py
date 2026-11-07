@@ -50,6 +50,15 @@ Off by default (the replicas' answers then pass through untouched):
                                           arabic, hebrew, cjk) go to those replicas instead
   --max-body-mb MB                        a request body over MB MiB (256, basal-serve's default) answers 413 before
                                           the router reads it whole
+  --max-requests N                        decision requests in flight at the router at once (1,024 per replica of
+                                          --replicas / --gpus by default, basal-serve's own cap for each); one beyond
+                                          them answers 503 (code OVERLOADED, Retry-After: 1) before its body is read
+  --api-keys PATH                         the router checks a client's key itself (basal-serve's key file): 401
+                                          before anything else, every route but GET /health needs a key, and the key
+                                          still goes on to the replicas
+  --max-requests-per-key N                with --api-keys: one key's requests in flight at once (default: no cap of
+                                          its own); one beyond them answers 503 OVERLOADED, so a key cannot take every
+                                          place of --max-requests
   --replica-timeout S                     a call to a replica that has not answered in S seconds ends: the client
                                           gets 504 (a cascade level or a blend model that times out leaves the
                                           previous answers, as one that is down). Off: no deadline, as a long rank
@@ -79,7 +88,9 @@ name one request alike.
 
 API keys: a client's Authorization / X-API-Key header is passed on, as it came, to every replica its request reaches
 (--replicas, --escalate, --blend, --route; never to --fallback), so replicas started with --api-keys (the same key file
-on each) check it as if called directly. The router checks no key itself: its /health and /metrics stay open.
+on each) check it as if called directly. Without --api-keys of its own the router checks no key: its /health and
+/metrics stay open. With it, the router answers 401 to a missing or unknown key before it reads the request, as
+basal-serve does (GET /health stays open; GET /v1/keys needs an admin key).
 
 POST /v1/decisions (OpenAI's Decisions API) goes to a replica of --replicas / --gpus routed by its input, and its
 response comes back as the replica gave it: the cascade, blend and fallback apply to /v1/systemone and /v1/basal.
@@ -109,6 +120,39 @@ VNODES = 64
 POLL_S = 2.0
 CONNECT_S = 10.0  # connecting to a replica (TCP): an unreachable host fails the call (502) instead of waiting forever
 SERVE = [sys.executable, "-m", "basal.server"]  # what --gpus starts per GPU (spawn)
+MAX_REQUESTS = 1024  # --max-requests: per replica of the main pool by default (basal-serve's own --max-requests)
+LIMITS = ("max_requests", "per_key")  # what an OVERLOADED answer was refused by (/metrics)
+
+
+class Overloaded(RuntimeError):
+    """A request beyond --max-requests in flight at the router, or beyond --max-requests-per-key for its key: 503
+    OVERLOADED with Retry-After, before its body is read (a retry may succeed)."""
+
+    def __init__(self, message, limit):
+        super().__init__(message)
+        self.limit = limit
+
+
+class Admitted:
+    """A request's place under the router's --max-requests (and its key's under --max-requests-per-key), from before
+    its body is read to its answer; release gives it back once."""
+
+    def __init__(self, router, key):
+        self.router, self.key, self.held = router, key, True
+        router.in_flight += 1
+        if key is not None:
+            router.by_key[key] = router.by_key.get(key, 0) + 1
+
+    def release(self):
+        if not self.held:
+            return
+        self.held = False
+        rt = self.router
+        rt.in_flight -= 1
+        if self.key is not None:
+            rt.by_key[self.key] -= 1
+            if not rt.by_key[self.key]:
+                del rt.by_key[self.key]  # (a key with nothing in flight takes no memory)
 
 
 def state_key(body):
@@ -385,12 +429,18 @@ class Ring:
 
 class Router:
     def __init__(self, replicas, transport=None, factor=LOAD_FACTOR, seed=0, escalate=(), below=0.0, routes=None,
-                 levels=None, blend=None, blend_weight=1.0, fallback=None, timeout=None):
+                 levels=None, blend=None, blend_weight=1.0, fallback=None, timeout=None, max_requests=None,
+                 max_per_key=None):
         """escalate, below: one cascade level; levels: [(URLs, threshold), ...] for levels 2, 3, ... instead;
         blend: [(URLs, weight), ...] asked beside the replicas (weight blend_weight); fallback: {url, model, below,
         timeout, extra} of the LLM after the last level; timeout: seconds of a replica call (--replica-timeout,
-        None: no deadline)."""
+        None: no deadline); max_requests: decision requests in flight at once (--max-requests; None: MAX_REQUESTS
+        per replica of replicas); max_per_key: one API key's (--max-requests-per-key; None: no cap of its own)."""
         import httpx
+        self.max_requests = MAX_REQUESTS * max(1, len(replicas)) if max_requests is None else max_requests
+        self.max_per_key = max_per_key
+        self.in_flight, self.by_key = 0, {}  # decision requests the router holds, and per API key name
+        self.overloaded = dict.fromkeys(LIMITS, 0)
         levels = [(list(u), b) for u, b in (levels if levels is not None else [(escalate, below)]) if u]
         self.levels = [(f"level:{k}", b) for k, (_, b) in enumerate(levels, start=2)]  # (level k's pool, k - 1's threshold)
         blend = [(list(u), w) for u, w in (blend or []) if u]
@@ -419,6 +469,19 @@ class Router:
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=CONNECT_S if timeout is None else min(CONNECT_S, timeout)),
             transport=transport, limits=httpx.Limits(max_connections=None, max_keepalive_connections=256))
+
+    def admit(self, key=None):
+        """A decision request's place (Admitted), or Overloaded: --max-requests in flight at the router, or key (the
+        name of the API key the router checked; None without --api-keys) at --max-requests-per-key."""
+        if self.in_flight >= self.max_requests:
+            self.overloaded["max_requests"] += 1
+            raise Overloaded(f"this router has {self.in_flight} requests in flight, the most it takes at once "
+                             f"(--max-requests {self.max_requests}); retry later", "max_requests")
+        if key is not None and self.max_per_key is not None and self.by_key.get(key, 0) >= self.max_per_key:
+            self.overloaded["per_key"] += 1
+            raise Overloaded(f"this API key has {self.by_key[key]} requests in flight at this router, the most one key "
+                             f"takes at once (--max-requests-per-key {self.max_per_key}); retry later", "per_key")
+        return Admitted(self, key)
 
     def choose(self, key, pool="main"):
         """(replica, how) for a request with routing key key (None: by load), among the replicas of pool."""
@@ -715,7 +778,12 @@ class Router:
             ("basal_router_routed_total", "requests routed, by the state's hash or by load", "counter",
              [({"replica": r, "by": how}, n) for (r, how), n in self.routed.items()]),
             ("basal_router_failed_total", "requests the replica answered with 5xx or not at all", "counter",
-             [({"replica": r}, n) for r, n in self.failed.items()])]
+             [({"replica": r}, n) for r, n in self.failed.items()]),
+            ("basal_router_requests_in_flight", "decision requests the router holds, from before their body is read to "
+             f"their answer (--max-requests {self.max_requests})", "gauge", [({}, self.in_flight)]),
+            ("basal_router_overloaded_total", "requests answered 503 OVERLOADED, by the limit that refused them "
+             "(max_requests: --max-requests; per_key: --max-requests-per-key)", "counter",
+             [({"limit": k}, n) for k, n in self.overloaded.items()])]
             + ([("basal_router_answers_total", "answers by the first replica / escalated (--escalate)", "counter",
                  [({"answered_by": k}, n) for k, n in self.answered.items()])] if self.levels else [])
             + ([("basal_router_level_answers_total", "answers by cascade level (1: the first replica)", "counter",
@@ -729,12 +797,21 @@ class Router:
                  [({"script": k}, n) for k, n in sorted(self.scripts.items())])] if self.scripts else []))
 
 
+def overloaded_body(path, e):
+    """The 503 body of a request the router refused (Overloaded): basal-serve's {"error", "code": "OVERLOADED"}, and
+    OpenAI's error object on /v1/decisions, as basal-serve answers each."""
+    if path == "/v1/decisions":
+        return {"error": {"message": str(e), "type": "server_error", "param": None, "code": None}}
+    return {"error": str(e), "code": "OVERLOADED"}
+
+
 def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signal.SIGTERM), on_stop=None, ui=None,
-        max_body=MAX_BODY_BYTES, hosts=None):
+        max_body=MAX_BODY_BYTES, hosts=None, keys=None):
     """The router's app. procs: the replicas it started (--gpus); on_stop: called at shutdown (main: Replicas.stop);
     ui: the basal.router_ui.RouterUI of --ui on (its decision routes recorded, GET /ui/state, and the page at /ui);
     max_body: --max-body-mb in bytes (a larger body answers 413 before the router reads it whole, as basal-serve);
-    hosts: the Host names a request may give (auth.allowed_hosts; None: not checked)."""
+    hosts: the Host names a request may give (auth.allowed_hosts; None: not checked); keys: the auth.ApiKeys of
+    --api-keys (None: the router checks no key, the replicas do)."""
     from contextlib import asynccontextmanager
     poll_s = POLL_S if poll_s is None else poll_s
 
@@ -748,19 +825,29 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     async def post(request):
         """A client that disconnects (a timeout, a retry) cancels the request: every call it has made to a replica is
         cancelled, which closes that connection, so the replica cancels its own request in turn (its queued work is
-        dropped). Without it the router held the replica's connection until the replica answered nobody."""
-        headers = {"content-type": "application/json", **key_headers(request.headers.raw)}
-        if request.scope.get("basal.request_id"):  # (request_ids below: the client's, or one it made)
-            headers["x-request-id"] = request.scope["basal.request_id"]
+        dropped). Without it the router held the replica's connection until the replica answered nobody. The request
+        is admitted first (--max-requests, --max-requests-per-key for the key protect checked): one beyond them
+        answers 503 OVERLOADED before its body is read, and one admitted keeps its place to its answer."""
+        record = request.scope.get("basal.api_key")
         try:
-            body = await request.body()
-        except ClientDisconnect:  # the client left while sending the body
-            return JSONResponse(*CLIENT_GONE)
-        out = await until_disconnect(request, router.forward(request.url.path, body, headers))
-        if out is None:  # the client is gone
-            return JSONResponse(*CLIENT_GONE)
-        status, content, ctype = out
-        return Response(content, status_code=status, media_type=ctype)
+            place = router.admit(record["name"] if isinstance(record, dict) else None)
+        except Overloaded as e:
+            return JSONResponse(overloaded_body(request.url.path, e), status_code=503, headers={"Retry-After": "1"})
+        try:
+            headers = {"content-type": "application/json", **key_headers(request.headers.raw)}
+            if request.scope.get("basal.request_id"):  # (request_ids below: the client's, or one it made)
+                headers["x-request-id"] = request.scope["basal.request_id"]
+            try:
+                body = await request.body()
+            except ClientDisconnect:  # the client left while sending the body
+                return JSONResponse(*CLIENT_GONE)
+            out = await until_disconnect(request, router.forward(request.url.path, body, headers))
+            if out is None:  # the client is gone
+                return JSONResponse(*CLIENT_GONE)
+            status, content, ctype = out
+            return Response(content, status_code=status, media_type=ctype)
+        finally:
+            place.release()
 
     def main_ready():
         """The ready replicas of the pool of ordinary requests: an escalation or blend pool alone serves none."""
@@ -805,8 +892,9 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
 
     from starlette.middleware import Middleware
 
-    from .auth import host_check, request_ids
+    from .auth import host_check, protect, request_ids
     ids = [Middleware(request_ids),  # x-request-id on every response, passed on to the replicas
+           *([Middleware(protect, keys)] if keys is not None else []),  # (401 before anything reads the request)
            Middleware(limit_body, max_body)]  # (413 before a body is read whole)
     if hosts is not None:  # (outermost: DNS rebinding and other sites' pages are refused first)
         ids.insert(0, Middleware(host_check, hosts))
@@ -976,6 +1064,17 @@ def fallback_config(a, blend):
             "extra": extra}
 
 
+def _positive(text):
+    """argparse type: a whole number >= 1."""
+    try:
+        n = int(text)
+    except ValueError:
+        n = 0
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number >= 1")
+    return n
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     serve_args = argv[argv.index("--") + 1:] if "--" in argv else []
@@ -1000,6 +1099,17 @@ def main(argv=None):
     ap.add_argument("--max-body-mb", dest="max_body_mb", type=float, default=MAX_BODY_BYTES / 2**20, metavar="MB",
                     help="a request body over MB MiB answers 413 before the router reads it whole (basal-serve's "
                          "default, %(default)s)")
+    ap.add_argument("--max-requests", dest="max_requests", type=_positive, default=None, metavar="N",
+                    help="decision requests in flight at the router at once (default: 1,024 per replica of --replicas "
+                         "/ --gpus); one beyond them answers 503 (code OVERLOADED, Retry-After: 1) before its body is "
+                         "read")
+    ap.add_argument("--api-keys", dest="api_keys", default=None, metavar="PATH",
+                    help="check a client's API key at the router (basal-serve's key file of SHA-256 digests, re-read "
+                         "when it changes): 401 without a valid one; GET /health stays open, GET /v1/keys needs an "
+                         "admin key; the key still goes on to the replicas")
+    ap.add_argument("--max-requests-per-key", dest="max_requests_per_key", type=_positive, default=None, metavar="N",
+                    help="with --api-keys: one key's requests in flight at once (default: no cap of its own); one "
+                         "beyond them answers 503 OVERLOADED, so a key cannot take every place of --max-requests")
     ap.add_argument("--replica-timeout", dest="replica_timeout", type=float, default=None,
                     help="seconds a replica has to answer a call (then 504; a cascade level or a blend model keeps the "
                          "previous answers); default: no deadline")
@@ -1032,6 +1142,11 @@ def main(argv=None):
         raise SystemExit("basal-router: --replica-timeout must be a number of seconds > 0")
     if not (math.isfinite(a.max_body_mb) and a.max_body_mb > 0):
         raise SystemExit("basal-router: --max-body-mb must be a number above 0")
+    if a.max_requests_per_key is not None and not a.api_keys:
+        raise SystemExit("basal-router: --max-requests-per-key needs --api-keys (the router counts the keys it checks; "
+                         "a key it only passes on could be any text)")
+    if a.api_keys and not os.path.isfile(a.api_keys):  # (re-read while running, as basal-serve: only a warning)
+        print(f"warning: --api-keys {a.api_keys}: no such file; every request gets 401 until it exists", file=sys.stderr)
     cascade = levels(a.escalate, a.escalate_below)
     first, blend = blends(a.blend, a.blend_weights, cascade)
     fallback = fallback_config(a, blend)
@@ -1052,13 +1167,16 @@ def main(argv=None):
             raise SystemExit(f"basal-router: --route {x!r}: SCRIPT=URL[,URL], SCRIPT one of {', '.join(SCRIPTS)}, other")
         routes[k] = v.split(",")
     router = Router(urls, factor=a.load_factor, levels=cascade, routes=routes, blend=blend, blend_weight=first,
-                    fallback=fallback, timeout=a.replica_timeout)
+                    fallback=fallback, timeout=a.replica_timeout, max_requests=a.max_requests,
+                    max_per_key=a.max_requests_per_key)
     ui = None
     if a.ui == "on":  # basal/router_ui.py: the page at /ui, its state at /ui/state
         from .router_ui import RouterUI
         ui = RouterUI(router, a, vars(ap.parse_args([])))
-        print(f"basal-router: web UI at http://{a.host}:{a.port}/ui (open to whoever reaches this port, as /metrics "
-              "is; replicas started with --api-keys need the key on the page)", flush=True)
+        print(f"basal-router: web UI at http://{a.host}:{a.port}/ui " + (
+              "(its state needs an API key, as every route but /health)" if a.api_keys else
+              "(open to whoever reaches this port, as /metrics is; replicas started with --api-keys need the key on "
+              "the page)"), flush=True)
 
     def ended(sig, _frame):
         """SIGTERM / SIGINT / SIGHUP outside uvicorn, or re-raised by it after its shutdown: the replicas end first."""
@@ -1071,10 +1189,11 @@ def main(argv=None):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), ended)
     try:
-        from .auth import allowed_hosts
-        hosts = allowed_hosts(a.host, a.allowed_hosts)
+        from .auth import ApiKeys, allowed_hosts
+        hosts = allowed_hosts(a.host, a.allowed_hosts, a.api_keys)
         uvicorn.run(app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
-                        hosts=hosts), host=a.host, port=a.port, log_level="warning")
+                        hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None), host=a.host, port=a.port,
+                    log_level="warning")
     finally:
         replicas.stop()
     if router.dead:

@@ -477,8 +477,8 @@ pre.json{margin:0;padding:14px 16px;background:#0c121a;border:1px solid var(--li
 <div class="login" id="login" hidden>
   <form id="login-form" autocomplete="off">
     <div class="kicker purple"><svg class="ic" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></svg>API key</div>
-    <h2>The replicas ask for a key</h2>
-    <p>The replicas behind this router were started with <code>--api-keys</code>. The key is kept in this tab only and sent only to this router, which passes it on to the replicas when it reads their state, as it does for requests. Without a key the page shows the router's own numbers.</p>
+    <h2 id="login-title">The replicas ask for a key</h2>
+    <p>The router or the replicas behind it were started with <code>--api-keys</code>. The key is kept in this tab only and sent only to this router, which passes it on to the replicas when it reads their state, as it does for requests. Without a key the page shows the router's own numbers, unless the router itself asks for one.</p>
     <label for="key" class="toggle" style="margin-bottom:8px">API key</label>
     <input id="key" type="password" spellcheck="false" autocomplete="off">
     <div class="row"><button class="btn primary" type="submit">Connect</button><button class="btn ghost" type="button" id="nokey">Without a key</button></div>
@@ -533,6 +533,10 @@ pre.json{margin:0;padding:14px 16px;background:#0c121a;border:1px solid var(--li
     try {
       r = await fetch('ui/state', {cache: 'no-store', headers: S.key ? {Authorization: 'Bearer ' + S.key} : {}});
     } catch (e) { conn('offline', 'Unreachable'); return later(2000); }
+    if (r.status === 401) {  // the router's own --api-keys: nothing to show without a key
+      conn('locked', 'Key needed'); $('keybtn').hidden = false;
+      return login(S.key ? 'The router did not accept this key.' : '', true);
+    }
     if (!r.ok) { conn('offline', 'HTTP ' + r.status); return later(2000); }
     let s;
     try { s = await r.json(); } catch (e) { conn('offline', 'Bad reply'); return later(2000); }
@@ -548,7 +552,8 @@ pre.json{margin:0;padding:14px 16px;background:#0c121a;border:1px solid var(--li
     later(1000);
   }
 
-  function login(msg) {
+  function login(msg, router) {
+    set('login-title', router ? 'The router asks for a key' : 'The replicas ask for a key');
     $('login').hidden = false;
     set('login-err', msg || '');
     $('key').value = '';
