@@ -611,15 +611,11 @@ class Gemma4Forward:
                 jobs.append((gi, list(range(len(toks))), P))
             else:
                 rest.append(gi)
-        jobs.sort(key=lambda jb: jb[2])
-        cur = []
-        for jb in jobs + [None]:
-            if jb is not None and (not cur or (len(cur) + 1) * jb[2] <= self.MAX_BATCH_TOKENS):
-                cur.append(jb)
-                continue
-            if cur:
-                self._shared(cur, groups, out, media, bidir=True)
-            cur = [jb] if jb is not None else []
+        for jb in sorted(jobs, key=lambda jb: jb[2]):
+            # each prefix alone: its two-way pass and its questions' rows in forwards of their own, so a group's numbers
+            # do not depend on the other groups of the engine call (padded bf16 forwards of other shapes move them, and
+            # which groups share a call depends on timing: a rank request's concurrent sub-requests)
+            self._shared([jb], groups, out, media, bidir=True)
         if rest:
             for gi, hs in zip(rest, self._one_way([groups[gi] for gi in rest], media)):
                 out[gi] = hs

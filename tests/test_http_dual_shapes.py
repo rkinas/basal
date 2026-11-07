@@ -188,3 +188,23 @@ def test_the_counts_of_a_dual_server_stay_numbers(dual):
         r = c.post("/v1/systemone", json=requests(ENGINE_SCALE)["single_pl"])
         srv.in_flight -= 1
     assert r.status_code == 503 and r.json()["code"] == "OVERLOADED" and srv.reading == 0
+
+
+@pytest.mark.parametrize("name", ["10_questions_pl_1500", "40_questions_en_1500", "compress_pl_1500"])
+def test_a_dual_request_sent_again_answers_the_same(dual, name):
+    """The real eager engine: a dual request read in header groups, sent alone 3 times and to a fresh server, answers
+    byte-identical (its groups read on their own, whatever shares their engine call)."""
+    body = requests(ENGINE_SCALE)[name]
+
+    def answers(n):
+        srv, c = serve(dual)
+        out = []
+        with c:
+            for _ in range(n):
+                r = c.post("/v1/systemone", json=body)
+                assert r.status_code == 200, r.text[:300]
+                a = r.json()
+                a["usage"].pop("latency_ms", None)
+                out.append(json.dumps(a, sort_keys=True))
+        return out
+    assert len(set(answers(3) + answers(1))) == 1

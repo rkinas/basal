@@ -177,6 +177,24 @@ def test_dual_reading_flag():
 
 
 @pytest.mark.parametrize("name", ["e4b", "31b"])
+def test_a_prefix_group_reads_the_same_with_other_groups(name):
+    """The eager forward of a prefix-bidirectional or dual model reads each group's prefix job on its own: a group's
+    hidden states are the same, bit for bit, read alone or with other groups in the same call. Which groups share an
+    engine call depends on timing (a rank request's concurrent sub-requests), and forwards padded to other shapes moved
+    the numbers (on a GPU, a rank request sent alone answered two ways)."""
+    m = tiny(name)
+    PA, A = request(seed=3, n=(5, 9, 2), P=20)
+    PB, B = request(seed=4, n=(3, 7), P=28)
+    PC, C = request(seed=5, n=(4,), P=12)
+    for fw in (Gemma4Forward(m, two_way={"max_prompt": 64, "max_record": 256}, prefix={"max_prefix": 32}),
+               Gemma4Forward(m, prefix={"max_prefix": 32})):
+        alone = fw.hidden([A], cuts=[PA])[0]
+        for others, cuts in (([B], [PB]), ([C, B], [PC, PB]), ([B, C], [PB, PC])):
+            together = fw.hidden([A] + others, cuts=[PA] + cuts)[0]
+            assert all(torch.equal(x, y) for x, y in zip(alone, together)), (name, len(others))
+
+
+@pytest.mark.parametrize("name", ["e4b", "31b"])
 def test_eager_dual_reads_each_group_its_way(name):
     """The eager forward of a dual model: a group with a cut (a request of several questions) reads its prefix both
     ways and its questions over it; a group without one (a request of one question) is read two-way, whole."""
