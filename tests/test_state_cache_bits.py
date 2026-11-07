@@ -36,6 +36,35 @@ def test_keys_per_channel_keep_small_channels():
     assert (y[..., 0] - c).abs().max() <= (c.max() - c.min()) / 30 * 1.01
 
 
+@pytest.mark.parametrize("bits", [8, 4])
+@pytest.mark.parametrize("T", [37, 300])
+@pytest.mark.parametrize("chunk", [None, 1])
+def test_an_entry_comes_back_as_each_layer_quantised_alone(bits, T, chunk, monkeypatch):
+    """The cache quantises the layers of one shape together (one call per KV_STACK_BYTES, not 16-18 kernels per
+    tensor and layer); every layer it gives back, all of them, equals that layer's own kv_quant / kv_dequant round
+    trip, with layers of two shapes (Gemma 4's layer types) interleaved, in one chunk per shape or (chunk 1: a limit
+    of one layer and a half) in several; and longest()'s usable() check reads each layer's own shape."""
+    import basal.engine as E
+    torch.manual_seed(0)
+    shapes = [(2, T, 128), (1, T // 2 + 1, 64)] * 3
+    kv = [((torch.randn(s) * (i + 1)).bfloat16(), torch.randn(s).bfloat16()) for i, s in enumerate(shapes)]
+    if chunk:
+        monkeypatch.setattr(E, "KV_STACK_BYTES", kv[0][0].numel() * 3)  # 1.5 layers of the larger shape (bf16)
+    c = StateCache(1 << 30, bits=bits)
+    c.put(b"k", kv)
+    got = c.get(b"k")
+    assert len(got) == len(kv)
+    for (k, v), (gk, gv) in zip(kv, got):
+        assert torch.equal(gk, kv_dequant(kv_quant(k, bits, True), bits, True))
+        assert torch.equal(gv, kv_dequant(kv_quant(v, bits, False), bits, False))
+    if chunk:
+        assert len(c.entries[b"k"][0][1]) > 2  # more chunks than shapes
+    seen, c.BLOCK = [], 4
+    c.put(b"t", kv, tokens=list(range(T)))
+    c.longest(list(range(T)) + [0], usable=lambda kv, m, n: seen.append([(k.shape, v.shape) for k, v in kv]) or True)
+    assert seen == [[(tuple(k.shape), tuple(v.shape)) for k, v in kv]]
+
+
 def test_low_bit_entries_take_less_of_the_budget():
     kv = [(torch.randn(2, 256, 128).bfloat16(), torch.randn(2, 256, 128).bfloat16()) for _ in range(3)]
     sizes = {}
@@ -119,3 +148,54 @@ def test_longest_dequantises_only_the_winner_outside_the_lock(monkeypatch):
     assert found is not None and found[2] == 7 and found[1][0][0].shape == (2, 8, 8)
     assert calls == [False, False]  # keys and values of the winner, outside the lock
     assert seen == [(2, 8, 8)] * 3  # every improving candidate checked on its shape
+
+
+def _layers(name, T):
+    """The [(heads, tokens, head size)] of each layer a model's state cache entry holds for a state of T tokens: its own
+    KV layers (Gemma 4: the first num_hidden_layers - num_kv_shared_layers; a sliding layer keeps its window + MARGIN
+    tokens, Gemma4Graph.kv_lens), from the models' config.json."""
+    if name == "basal-2.0-4.5B":
+        return [(2, T, 128)] * 60
+    if name == "basal-2.0-mini":
+        return [(2, T, 128)] * 32
+    if name == "basal-omni-1.0-mini":  # 42 layers, 18 share KV: 24 own, every 6th full (head size 512)
+        return [(2, T, 512) if i % 6 == 5 else (2, min(T, 512 + 256), 256) for i in range(24)]
+    if name == "basal-omni-1.0-max":  # 48 own: sliding 8 KV heads of 256, full 1 KV head of 512
+        return [(1, T, 512) if i % 6 == 5 else (8, min(T, 1024 + 256), 256) for i in range(48)]
+    if name == "basal-omni-pico":  # Qwen3.5: 6 attention layers (its Gated DeltaNet states are not quantised)
+        return [(2, T, 256)] * 6
+    raise KeyError(name)
+
+
+@pytest.mark.parametrize("name, T, bits", [
+    ("basal-2.0-4.5B", 300, 8), ("basal-2.0-4.5B", 1500, 8), ("basal-2.0-4.5B", 1500, 4), ("basal-2.0-mini", 1500, 8),
+    ("basal-omni-1.0-mini", 300, 8), ("basal-omni-1.0-mini", 1500, 8), ("basal-omni-1.0-mini", 1500, 4),
+    ("basal-omni-1.0-max", 1300, 8), ("basal-omni-pico", 1500, 8)])
+def test_the_stacked_entry_is_each_layers_own_quantisation_for_every_served_layer_shape(name, T, bits):
+    """For the layer shapes of the 4.5B, Gemma 4 (mini, max: two head sizes, sliding layers shorter than a long state)
+    and Qwen3.5: the codes, steps and lows the cache stores for a stack of layers are exactly every layer's own
+    kv_quant, one after another; every layer comes back bit-identical to its own round trip; usable() reads each
+    layer's own shape; and the entry takes the bytes of the per-layer entry from the budget. 16 MB stacks: the 4.5B's
+    60 layers of a 1.5k-token state go in 3 per tensor, not 1."""
+    import basal.engine as E
+    torch.manual_seed(0)
+    shapes = _layers(name, T)
+    kv = [((torch.randn(s) * (1 + i % 5)).bfloat16(), (torch.randn(s) + i).bfloat16()) for i, s in enumerate(shapes)]
+    c = StateCache(1 << 34, bits=bits)
+    c.put(b"k", kv)
+    n, stacks = c.entries[b"k"][0]
+    assert n == len(kv) and sorted(i for idx, _, _ in stacks for i in idx) == list(range(len(kv)))
+    for idx, kq, vq in stacks:
+        for stacked, keys in ((kq, True), (vq, False)):
+            own = [kv_quant(kv[i][0 if keys else 1], bits, keys) for i in idx]
+            for part in range(3):  # codes, steps, lows: the layers' own, concatenated
+                assert torch.equal(stacked[part].flatten(), torch.cat([o[part].flatten() for o in own]))
+    for (k, v), (gk, gv) in zip(kv, c.get(b"k")):
+        assert torch.equal(gk, kv_dequant(kv_quant(k, bits, True), bits, True))
+        assert torch.equal(gv, kv_dequant(kv_quant(v, bits, False), bits, False))
+    assert [(tuple(k.shape), tuple(v.shape)) for k, v in c._shapes(c.entries[b"k"][0])] == [(s, s) for s in shapes]
+    own_size = sum(t.numel() * t.element_size() for k, v in kv for e in (kv_quant(k, bits, True), kv_quant(v, bits, False))
+                   for t in e[:3])
+    assert c.entries[b"k"][1] == own_size
+    per = {s: 2 * s[0] * s[1] * s[2] for s in shapes}  # bf16 bytes of one layer's keys
+    assert len(stacks) == sum(-(-shapes.count(s) // max(1, E.KV_STACK_BYTES // b)) for s, b in per.items())

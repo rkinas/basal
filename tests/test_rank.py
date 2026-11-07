@@ -144,16 +144,39 @@ def test_rank_chunk_zero_falls_back_to_requests_of_50_beyond_the_context():
     assert [len(b["questions"]) for b in srv.calls] == [120]
 
 
+CANDS = [f"candidate text number {i}" for i in range(120)]
+
+
+def test_rank_chunk_zero_falls_back_to_requests_of_50_beyond_max_prompt():
+    """A list that fits the context but not --max-prompt-mb as one shared context (every prompt holds the state):
+    answered in requests of 50, not refused. basal-navigate's final stage (chunk 0, one shared context of its
+    passages) was refused with 422 on basal-serve's defaults."""
+    srv = server(lambda t: 1.0)
+    srv.context, srv.max_prompt = (20000, "the model's context"), 400 * 1024  # (2 orders) 120: ~1 MiB; 50: ~190 KB
+    out = run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 0,
+                                                       "candidates": CANDS}}})
+    assert [len(b["questions"]) for b in srv.calls] == [50, 50, 20]
+    assert len(out["answers"]["r"]["ranking"]) == 120
+
+
+def test_rank_chunk_zero_keeps_one_shared_context_within_max_prompt():
+    srv = server(lambda t: 1.0)
+    srv.context, srv.max_prompt = (20000, "the model's context"), 4 * 2**20
+    run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 0,
+                                                 "candidates": CANDS}}})
+    assert [len(b["questions"]) for b in srv.calls] == [120]
+
+
 @pytest.mark.parametrize("chunk,sizes", [(0, [50, 50, 20]), (None, [50, 50, 20]), (80, [80, 40]), (120, [120])])
 def test_rank_on_a_dual_model_never_reads_one_shared_context(chunk, sizes):
     """A dual model reads a request of several questions in header groups of at most 4, each re-reading the whole
     state (its trained reading), so one shared context of a long list costs a read of it per 4 candidates: chunk 0
-    reads requests of 50 there (as the default does), a chunk the client sets is kept. One-way models: the test
-    above (chunk 0 within the context: one request)."""
+    reads requests of 50 there (as the default does), a chunk the client sets is kept. One-way models: the tests
+    above (chunk 0 within the context and --max-prompt-mb: one request)."""
     srv = server(lambda t: 1.0)
     srv.context, srv.dual = (20000, "the model's context"), True
     srv.prefix_layout = "canonical"  # (the stand-in's prompts stay readable by relevance(); rank reads srv.dual)
-    q = {"type": "rank", "instructions": INSTR, "top": 0, "candidates": [f"candidate text number {i}" for i in range(120)]}
+    q = {"type": "rank", "instructions": INSTR, "top": 0, "candidates": CANDS}
     if chunk is not None:
         q["chunk"] = chunk
     out = run(srv, {"state": "Q?", "questions": {"r": q}})
