@@ -104,7 +104,7 @@ def dual_server(reading="auto", soam=True):
     srv = FakeServer(lambda p, ids: [1.0 / len(ids)] * len(ids), soam=soam)
     srv.fmt, srv.max_options, srv.orders = 2, 255, 1
     srv.two_way, srv.prefix_bidir, srv.dual = {"max_prompt": 4096, "max_record": 8192}, dict(PREFIX_BIDIR), True
-    srv.layout, srv.prefix_layout, srv.reading = "canonical", "header", reading
+    srv.layout, srv.prefix_layout, srv.dual_reading = "canonical", "header", reading
     srv.sent = []
     ask = srv.ask
 

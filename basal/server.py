@@ -1735,10 +1735,11 @@ class Server:
         # a dual model (both readings): a request of one question read two-way in the canonical layout, of several
         # questions prefix-bidirectionally in the model's layout (header); --dual-reading forces one of them
         self.dual = bool(self.two_way and self.prefix_bidir)
-        self.reading = getattr(a, "dual_reading", "auto") or "auto"
-        if self.reading != "auto" and not self.dual:
-            raise SystemExit(f"--dual-reading {self.reading}: {a.model} is not a dual model (basal.json \"two_way\" "
-                             "and \"prefix_bidir\")")
+        # (not self.reading: that is the count of request bodies being read, which --max-requests adds up)
+        self.dual_reading = getattr(a, "dual_reading", "auto") or "auto"
+        if self.dual_reading != "auto" and not self.dual:
+            raise SystemExit(f"--dual-reading {self.dual_reading}: {a.model} is not a dual model (basal.json "
+                             "\"two_way\" and \"prefix_bidir\")")
         self.prefix_layout = self.layout
         dual = model_dual(md)  # basal.json "dual" (the trainer's form): the prefix reading's layout and header size
         if dual and self.dual:
@@ -2278,7 +2279,8 @@ class Server:
         """The reading of a request: a dual model's mode (--dual-reading auto: two-way for one question or with media,
         prefix + header for several; each question's "mode" and "layout"), then the header (set_header)."""
         if getattr(self, "dual", False):
-            mode = self.reading if self.reading != "auto" else "prefix" if len(qs) > 1 and not media else "two-way"
+            reading = getattr(self, "dual_reading", "auto")
+            mode = reading if reading != "auto" else "prefix" if len(qs) > 1 and not media else "two-way"
             if media:
                 mode = "two-way"  # media are read in the canonical layout only
             for q in qs:
