@@ -2998,12 +2998,29 @@ class Server:
                     _answer(e[2], o)
                 self.long_rate = 0.8 * self.long_rate + 0.2 * (time.perf_counter() - t0) / max(total, 1)
             except Exception as ex:  # noqa: BLE001
-                if self.long_auto and not out_of_memory(ex):  # the default's long lane must not fail requests that the
-                    self.long_to_main(batch, ex)              # main lane answers: they, and later ones, go there
+                if out_of_memory(ex):  # the main lane retries a state that does not fit in chunks (_tree_hidden)
+                    self.long_oom(batch, ex)
+                elif self.long_auto:  # the default's long lane must not fail requests that the main lane answers:
+                    self.long_to_main(batch, ex)  # they, and later ones, go there
                 else:
                     _fail([e[2] for e in batch], ex)
             finally:
                 self.unwatch(call)
+
+    long_ooms = 0  # --long-lane: engine calls of the long lane that ran out of GPU memory (their requests: main lane)
+
+    def long_oom(self, batch, ex):
+        """The long lane ran out of GPU memory (a long state beside the main lane's work: Gemma 4 31B, 33k tokens, an
+        80 GB H100): its requests go to the main lane, which retries a state that does not fit in chunks, instead of
+        failing with 503 (every such request did). The long lane stays on; the first time is logged in one line."""
+        traceback.clear_frames(ex.__traceback__)  # (the failed forward's tensors, held by the error)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if not self.long_ooms:
+            print(f"basal: the long lane ran out of GPU memory ({str(ex)[:160]}); its requests go to the main lane, "
+                  "which computes such states in chunks (logged once)", file=sys.stderr, flush=True)
+        self.long_ooms += 1
+        self.long_to_main(batch)
 
     def long_to_main(self, batch, ex=None):
         """--long-lane auto: its engine call failed (ex, not out of memory). Its requests go to the main queue, as

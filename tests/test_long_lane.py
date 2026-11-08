@@ -169,7 +169,7 @@ class Timed:
     """An engine whose calls take time as a GPU's would: a long prompt 0.4 s in the main lane's call (which nothing
     interrupts), and eight layers of 0.05 s in the long lane's (between them it gives the GPU to the main lane). The
     long lane answers other probabilities (of the prompt with one token more), so an answer shows the lane it came
-    from; fail: its calls raise."""
+    from; fail: its calls raise ("oom": out of GPU memory, as CUDA says it)."""
     policies, state_cache = {}, None
 
     def __init__(self, long_tokens, fail=False):
@@ -182,6 +182,8 @@ class Timed:
 
     def run_long(self, groups, policy=None, between=None):
         self.calls["long"] += 1
+        if self.fail == "oom":
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1.34 GiB. GPU 0 has a total capacity of 79.18 GiB")
         if self.fail:
             raise RuntimeError("a kernel the long lane has no build of")
         for i in range(8):
@@ -302,6 +304,34 @@ def test_a_failing_long_lane_of_the_default_leaves_its_requests_to_the_main_lane
         except RuntimeError as e:
             return str(e)
     assert asyncio.run(serving(on, go_on)) == "a kernel the long lane has no build of"
+
+
+def test_a_long_lane_out_of_memory_leaves_its_requests_to_the_main_lane(capsys):
+    """The long lane out of GPU memory (Gemma 4 31B, a 33k-token state beside other requests on an 80 GB H100): its
+    requests are answered by the main lane, which computes such a state in chunks, instead of 503 (as every such
+    request got); the long lane stays on (the next long request takes it again), and the first time is logged once.
+    With --long-lane on too."""
+    for mode in ("auto", "on"):
+        srv = lane_server(mode, fail="oom")
+
+        async def contended(body):
+            first = asyncio.create_task(srv.serve(SHORT))
+            while srv.clients < 1:
+                await asyncio.sleep(0.001)
+            out = await srv.serve(body)
+            await first
+            return out
+
+        async def go():
+            return [await contended(LONG), await contended(LONG)]
+
+        outs = asyncio.run(serving(srv, go))
+        off = sequential(lane_server("off"), [LONG])[0]
+        assert all(o["answers"] == off["answers"] for o in outs), mode
+        assert srv.backend.calls["long"] == 2 and not srv.long_failed and srv.long_ooms == 2, mode
+        assert srv.load() == {"running": 0, "queued": 0}
+        err = capsys.readouterr().err
+        assert err.count("the long lane ran out of GPU memory") == 1 and "Traceback" not in err, mode
 
 
 # -- GET /health and /metrics by lane (2.8) ----------------------------------------------------------------------------

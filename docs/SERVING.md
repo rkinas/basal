@@ -228,6 +228,14 @@ benchmarking a GPU.
       client gets, so their answers change in the last digits, toward the one-client answers.
     - **`eager`** is 2.8's `auto`: every long request takes the long lane under load. Choose it where short requests
       must stay fastest next to long ones and the throughput of the long ones matters less.
+  - **Which lane serves a long request can change its probabilities beyond rounding.** The long lane's uncompiled,
+    layered forward and the main lane's graphs compute differently in bf16; under concurrency the lane depends on the
+    load. On the uncalibrated Gemma 4 31B (H100), the same 27 decision requests differed by up to 0.21 in a probability
+    between the two (their top answers the same). For reproducible evaluation runs, send the requests from one client
+    (each is then answered by the main lane, as with `--long-lane off`), or serve with `--deterministic`.
+  - **Out of GPU memory in the long lane** (3.0): a long state that does not fit beside the main lane's work (Gemma 4
+    31B, 33k tokens, on an 80 GB H100) goes to the main lane, which computes it in chunks; before, it failed with 503
+    (every such request under load). The long lane stays on; the first time is logged in one line.
   - Answers are not bit-identical to engine v1.5.0's (other GEMM row counts); `--deterministic` stays reproducible on a
     given GPU.
 - **Kernels of the CUDA graph engine** (`fast`, `fast-nocompile`, `fp8`, `nvfp4`, `fast-exit`):
