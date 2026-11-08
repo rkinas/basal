@@ -101,9 +101,11 @@ def _compile(fn):
     cached, so another process can time it again: basal-omni-1.0-mini on an H100, 2.3.3, two runs on fresh compile
     caches differed in 485 of 840 identity readouts (top answer in 7), a cold and a warm cache in 400 (top answer in
     4; 22 Oct). In this mode every such kernel has one config, chosen without timing. Set per compile: Dynamo resets the
-    global switch after every frame it traces (it restores torch.use_deterministic_algorithms, which sets it)."""
-    import os
-    return torch.compile(fn, options={"deterministic": os.environ.get("TORCHINDUCTOR_DETERMINISTIC", "1") == "1"})
+    global switch after every frame it traces (it restores torch.use_deterministic_algorithms, which sets it).
+    Pointwise kernels too (engine.compile_untimed): deterministic mode left them timed, and two cold starts of a dual
+    model picked other block shapes for 17 of 36 of them and answered its long rank requests differently (#311)."""
+    from .engine import compile_untimed
+    return compile_untimed(fn)
 
 
 def _flex_attention():

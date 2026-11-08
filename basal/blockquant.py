@@ -139,8 +139,9 @@ class BlockFormat:
         compiled forward Inductor fuses it with what precedes it; elsewhere on CUDA one compiled kernel (any shape)."""
         if torch.compiler.is_compiling() or not x.is_cuda:
             return self.act_quant_ops(x)
-        if not self._act:
-            self._act.append(torch.compile(self.act_quant_ops, dynamic=True))
+        if not self._act:  # (untimed: nothing Inductor would time at a first launch, engine.compile_untimed)
+            from .engine import compile_untimed
+            self._act.append(compile_untimed(self.act_quant_ops, dynamic=True))
         return self._act[0](x)
 
     def _build(self):

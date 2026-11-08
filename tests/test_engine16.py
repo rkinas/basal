@@ -808,6 +808,57 @@ def test_fp8_compiles_its_llama_forwards_in_inductors_deterministic_mode(monkeyp
         assert asked == want, (quant, lean, scope, asked)  # (--lean: its layer first, then the forward if it is ours)
 
 
+def test_basals_other_compiled_functions_time_nothing(monkeypatch):
+    """engine.compile_untimed, the torch.compile of basal-omni's (Gemma 4) forward pieces and flex_attention, Qwen3.5's
+    layer functions, the block-quantised activations and the FP8 checkpoints' cast: Inductor's deterministic mode,
+    pointwise autotuning off and coordinate-descent tuning off, so no kernel is timed at a first launch. With pointwise
+    autotuning on (deterministic mode alone), two cold starts of a dual basal-omni model kept other block shapes for 17
+    of 36 kernels and answered its long rank requests differently (#311). TORCHINDUCTOR_DETERMINISTIC=0 drops
+    deterministic mode only."""
+    import basal.engine as engine
+    import basal.gemma4_graph as g4
+    calls = []
+    monkeypatch.setattr(engine.torch, "compile", lambda fn, **kw: (calls.append(kw), fn)[1])
+    monkeypatch.delenv("TORCHINDUCTOR_DETERMINISTIC", raising=False)
+    untimed = {"triton.autotune_pointwise": False, "coordinate_descent_tuning": False, "deterministic": True}
+    engine.compile_untimed(lambda: 0, dynamic=True)
+    g4._compile(lambda: 0)
+    assert calls == [dict(options=untimed, dynamic=True), dict(options=untimed)]
+    monkeypatch.setenv("TORCHINDUCTOR_DETERMINISTIC", "0")
+    calls.clear()
+    g4._compile(lambda: 0)
+    assert calls == [dict(options={**untimed, "deterministic": False})]
+
+
+def test_every_torch_compile_in_basal_goes_through_its_untimed_wrappers():
+    """No compiled function of basal reaches torch.compile except through compile_llama (the Llama forwards: pointwise
+    autotuning off; --mode fp8 also deterministic) or compile_untimed (the rest): a bare torch.compile would time its
+    kernels at their first launch and could answer differently at every cold start (#176, #278, #311)."""
+    import ast
+    import pathlib
+
+    import basal
+    found = []
+    for path in sorted(pathlib.Path(basal.__file__).parent.glob("*.py")):
+        stack = []
+
+        class Calls(ast.NodeVisitor):
+            def visit_FunctionDef(self, node):
+                stack.append(node.name)
+                self.generic_visit(node)
+                stack.pop()
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+            def visit_Call(self, node):
+                f = node.func
+                if isinstance(f, ast.Attribute) and f.attr == "compile" and getattr(f.value, "id", None) == "torch":
+                    found.append((path.name, stack[0] if stack else "<module>"))
+                self.generic_visit(node)
+        Calls().visit(ast.parse(path.read_text(encoding="utf-8")))
+    assert sorted(set(found)) == [("engine.py", "compile_llama"), ("engine.py", "compile_untimed")], found
+
+
 def test_fp8_quantisation_leaves_inductors_settings_alone(monkeypatch):
     """--mode fp8: torchao's FP8 config is built with set_inductor_config=False. By default its transform calls torchao's
     recommended_inductor_config_setter, which switched Inductor's coordinate-descent tuning on for the whole process:

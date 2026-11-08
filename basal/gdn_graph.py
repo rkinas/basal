@@ -46,8 +46,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from . import adapter as adapter_module
 from .blockquant import fuse
 from .engine import (GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention, compact_refused,
-                     compiled_calls_beside_compiles, graph_memory_bytes, persist_compile_cache, set_attention,
-                     torch_varlen_available)
+                     compile_untimed, compiled_calls_beside_compiles, graph_memory_bytes, persist_compile_cache,
+                     set_attention, torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
@@ -544,9 +544,10 @@ class Qwen35Graph:
             inductor.emulate_precision_casts = True
             # Inductor's deterministic mode (TORCHINDUCTOR_DETERMINISTIC=0: without it), as basal-omni's forward since
             # 2.3.4: otherwise Inductor times some reduction kernels at their first launch and keeps the faster config,
-            # and what its cache holds then depends on its history, so two starts could round differently
-            det = os.environ.get("TORCHINDUCTOR_DETERMINISTIC", "1") == "1"
-            fns = {k: torch.compile(f, dynamic=True, options={"deterministic": det}) for k, f in fns.items()}
+            # and what its cache holds then depends on its history, so two starts could round differently; and pointwise
+            # autotuning off (engine.compile_untimed), which deterministic mode left on: each start timed the pointwise
+            # kernels' block shapes and kept its own (basal-omni, #311)
+            fns = {k: compile_untimed(f, dynamic=True) for k, f in fns.items()}
         if conv is not None:
             fns["conv"] = self.f_eager["conv"] = lambda qkv, w, c0: _conv_fla(qkv, w, c0, cs, conv)
         self.f = fns

@@ -1068,6 +1068,21 @@ def compile_llama(fn, deterministic=False, **kw):
     return torch.compile(fn, options=options, **kw)
 
 
+def compile_untimed(fn, **kw):
+    """torch.compile for basal's other compiled functions: basal-omni's (Gemma 4) forward pieces and its compiled
+    flex_attention, Qwen3.5's layer functions, the block-quantised activations (--mode fp8 / int8 on basal-omni) and
+    the FP8 checkpoints' input cast. Nothing in them is timed at a first launch: Inductor's deterministic mode (each
+    reduction one config; TORCHINDUCTOR_DETERMINISTIC=0: without it), pointwise autotuning off (each pointwise kernel
+    its first candidate config) and coordinate-descent tuning off. With pointwise autotuning on, each start timed the
+    pointwise kernels' block shapes and kept its own picks: two cold starts of a dual basal-omni model picked
+    differently for 17 of the 36 kernels they timed, and its long rank requests (states read in chunks, beyond the
+    graphs) answered differently from start to start (#311). compile_llama's note has why a block shape changes the
+    last bits (the rotary embeddings)."""
+    options = {"triton.autotune_pointwise": False, "coordinate_descent_tuning": False,
+               "deterministic": os.environ.get("TORCHINDUCTOR_DETERMINISTIC", "1") == "1"}
+    return torch.compile(fn, options=options, **kw)
+
+
 @functools.cache
 def _merge_fused():
     """_merge_attention compiled for _cascade_varlen (dynamic shapes; a GraphBackend that compiles, with Triton): one
@@ -5113,7 +5128,7 @@ def fp8_cast(x, scale):
     if not x.is_cuda:
         return _fp8_cast_ops(x, scale)
     if not _FP8_CAST:
-        _FP8_CAST.append(torch.compile(_fp8_cast_ops, dynamic=True))
+        _FP8_CAST.append(compile_untimed(_fp8_cast_ops, dynamic=True))
     return _FP8_CAST[0](x, scale)
 
 

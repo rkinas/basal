@@ -387,9 +387,10 @@ def test_warm_captures_largest_first_then_long_pass2():
 
 @pytest.mark.parametrize("env, want", [(None, True), ("1", True), ("0", False)])
 def test_compiled_layers_in_inductor_deterministic_mode(monkeypatch, env, want):
-    """The compiled layer functions ask Inductor for its deterministic mode per compile (no kernel config chosen by
-    timing, so a cold and a warm compile cache give the same probabilities); TORCHINDUCTOR_DETERMINISTIC=0 turns it
-    off."""
+    """The compiled layer functions ask Inductor for its deterministic mode per compile, with pointwise autotuning and
+    coordinate-descent tuning off (engine.compile_untimed: no kernel config chosen by timing, so two cold starts, and a
+    cold and a warm compile cache, give the same probabilities; #311); TORCHINDUCTOR_DETERMINISTIC=0 turns deterministic
+    mode off only."""
     seen = []
     monkeypatch.setattr(torch, "compile", lambda fn, **kw: seen.append(kw) or fn)
     if env is None:
@@ -397,7 +398,8 @@ def test_compiled_layers_in_inductor_deterministic_mode(monkeypatch, env, want):
     else:
         monkeypatch.setenv("TORCHINDUCTOR_DETERMINISTIC", env)
     Gemma4Graph(tiny("e4b"), compile=True)
-    assert len(seen) == 3 and all(kw == {"options": {"deterministic": want}} for kw in seen)
+    untimed = {"triton.autotune_pointwise": False, "coordinate_descent_tuning": False, "deterministic": want}
+    assert len(seen) == 3 and all(kw == {"options": untimed} for kw in seen)
 
 
 @pytest.mark.parametrize("kind", ["e4b", "31b"])
