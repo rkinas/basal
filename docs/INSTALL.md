@@ -333,6 +333,7 @@ basal-serve --model Remek/basal-2.0-4.5B --mode vllm --port 8000          # --ma
 uv venv --python 3.12 --allow-existing ~/basal-sglang && source ~/basal-sglang/bin/activate
 uv pip install --prerelease=allow "sglang[srt]==0.5.21"
 uv pip install --no-deps "basal-engine @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-sdk==2.8.0"   # the Python client (basal.client, presets, adapters) at the engine's version
 uv pip install starlette uvicorn httpx accelerate safetensors   # if missing
 basal-serve --model Remek/basal-2.0-4.5B --mode sglang --port 8000
 ```
