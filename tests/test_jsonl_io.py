@@ -48,16 +48,20 @@ def test_records_number_the_lines_as_read_lines_does(tmp_path):
     assert [n for n, x in enumerate(jsonl.read_lines(f), 1) if x.strip()] == [1, 4, 5, 6]
 
 
-@pytest.mark.parametrize("line,why", [('{"a": 1,}', "Expecting property name enclosed in double quotes at column 9"),
-                                      ("{'a': 1}", "Expecting property name enclosed in double quotes at column 2"),
-                                      ('{"a": 1} {"b": 2}', "Extra data at column 10"),
+@pytest.mark.parametrize("line,why", [('{"a": 1,}', None), ("{'a': 1}", None), ('{"a": 1} {"b": 2}', None),
                                       ("[" * 100000, "nested too deep")])
 def test_a_line_that_is_not_json_names_its_file_and_line(tmp_path, line, why):
+    """why: basal's own words; None: the json module's message and its column, which basal passes on as "<message> at
+    column <n>". Those differ between Python versions ('{"a": 1,}': "Expecting property name enclosed in double quotes
+    at column 9" up to 3.12, "Illegal trailing comma before end of object at column 8" in 3.13), so only basal's part
+    of them is checked."""
     f = tmp_path / "q.jsonl"
     f.write_text('{"ok": 1}\n\n' + line + "\n", encoding="utf-8")
     with pytest.raises(JSONLError) as e:
         list(records(f))
-    assert str(e.value) == f"{f}:3: not JSON ({why})" and isinstance(e.value, ValueError)
+    inner = re.escape(why) if why else r"\S.* column [1-9][0-9]*"
+    assert re.fullmatch(re.escape(f"{f}:3: not JSON (") + inner + r"\)", str(e.value)), str(e.value)
+    assert isinstance(e.value, ValueError)
 
 
 def test_objects_only(tmp_path):
