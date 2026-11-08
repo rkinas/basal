@@ -1786,15 +1786,18 @@ class GraphBackend(EagerBackend):
     def _state_check(self, n, kv):
         """Raises ValueError unless kv (per layer (K, V) [kv heads, tokens, head size], read from disk) is what this
         engine stores for a state of n tokens: a layer per own layer, its heads, head size and dtype, and all n tokens
-        or (Gemma 4's sliding layers of a long state, _kv_new) the last kv_lens of them."""
+        or (Gemma 4's sliding layers of a long state) its last kv_lens (_kv_new), or fewer of them down to a window (a
+        state continued from a cached one, _continue: the tokens of the prefix it read and its own)."""
         keep = self.gemma.kv_lens(n) if self.gemma is not None else [n] * len(self.kv_shapes)
         if len(kv) != len(self.kv_shapes):
             raise ValueError(f"{len(kv)} layers, not {len(self.kv_shapes)}")
         for i, ((k, v), (H, D), t) in enumerate(zip(kv, self.kv_shapes, keep)):
+            lo = n if t >= n else min(n, self.gemma.window)
             for x in (k, v):
                 if x.dtype != self._dtype or x.dim() != 3 or x.shape[0] != H or x.shape[2] != D \
-                        or x.shape[1] not in (n, min(n, t)):
-                    raise ValueError(f"layer {i}: {tuple(x.shape)} {x.dtype}, not [{H}, {n}, {D}] {self._dtype}")
+                        or not (x.shape[1] == n or lo <= x.shape[1] <= t):
+                    want = n if lo >= n else f"{n} or {lo}..{t}"
+                    raise ValueError(f"layer {i}: {tuple(x.shape)} {x.dtype}, not [{H}, {want}, {D}] {self._dtype}")
 
     def _init_packing(self, dev, shared=True):
         """The packing state of an engine that runs its own forwards over GraphBackend's packing (the prefix trie, SOAM,

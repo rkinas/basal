@@ -814,3 +814,41 @@ def test_a_file_read_is_touched(model_dir, tmp_path):
     check(be2, g)
     be2.state_cache.disk.flush()
     assert be2.state_cache.stats()["disk_loads"] == 1 and f.stat().st_mtime > 10
+
+
+def test_a_gemma_state_continued_from_a_prefix_is_read_back(model_dir, tmp_path, monkeypatch):
+    """Gemma 4: a state continued from a cached prefix keeps in its sliding layers the tokens of the prefix it read
+    and its own, which can be fewer than a computed state's window + MARGIN (still a window back, as _usable asks).
+    After a restart its file is read back and answers as the state did in memory; it was refused as of a wrong shape
+    (counted in basal_state_cache_disk_errors_total and removed), so every state on Gemma that continued another one
+    (a growing trace, navigate's listings with candidates_first) was computed again."""
+    from basal.gemma4_graph import Gemma4Graph
+    from tests.test_gemma4_graph import Stub as GemmaStub
+    from tests.test_gemma4_graph import tiny as gemma_tiny
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    monkeypatch.setattr(Gemma4Graph, "MARGIN", 3)  # sliding layers keep window 5 + 3 tokens of a longer state
+    rnd, root = random.Random(21), tmp_path / "states"
+    s1 = [1] + [rnd.randrange(3, 50) for _ in range(19)]  # 20 tokens: sliding layers keep its last 8
+    s2 = s1[:18] + [50]  # continues s1's first 18: 6 of them in its sliding layers, + 1 of its own = 7 (< 8)
+    g1, g2 = [([s1 + [10, 11]], [[7, 8]], len(s1))], [([s2 + [10, 11]], [[7, 8]], len(s2))]
+
+    def gemma():
+        be = GemmaStub(gemma_tiny("e4b", torch.float32))
+        be._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+        return be
+
+    first = gemma()
+    first.run_shared(g1)
+    first.run_shared(g2)
+    assert first.state_cache.stats()["prefix_hits"] == 1
+    kv = first.state_cache.get(first.state_cache.key(s2))
+    assert min(k.shape[1] for k, _ in kv) == 7 < min(first.gemma.kv_lens(len(s2)))
+    hit = first.run_shared(g2)
+    first.state_cache.close()
+    again = gemma()
+    assert again.run_shared(g2) == hit
+    st = again.state_cache.stats()
+    assert st["disk_loads"] == 1 and st["disk_errors"] == 0 and st["misses"] == 0
+    with pytest.raises(ValueError, match=r"not \[2, 19 or 5\.\.8, 8\]"):  # less than a window back: not this engine's
+        again._state_check(len(s2), [(k[:, -4:], v[:, -4:]) if k.shape[1] < len(s2) else (k, v) for k, v in kv])
+    again.state_cache.close()
