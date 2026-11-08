@@ -61,8 +61,8 @@ from .textio import read_text
 from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import default_fast as gdn_default_fast, is_gdn, refused as gdn_refused
 from . import decision_log, rank, tasks
-from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, named_options,
-                      request_json, text_of)
+from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
+                      named_options, read_multipart, request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
                      lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
                      model_option_isolation, model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request,
@@ -3870,7 +3870,8 @@ def parser():
                          "server that must draw the same sample; default: random at every start")
     ap.add_argument("--response-cache-mb", dest="response_cache_mb", type=_positive(float), default=None, metavar="MB",
                     help="keep the responses of decision requests in memory, at most MB MiB: a request whose path "
-                         "and body bytes were answered before (HTTP 200) gets that response again, byte for byte, "
+                         "and body bytes (a multipart/form-data request: its parts, with any boundary) were answered "
+                         "before (HTTP 200) gets that response again, byte for byte, "
                          "without the engine (header x-basal-cache: hit / miss; counted in /metrics). Per API key with "
                          "--api-keys; without it shared by every client, so a client can tell whether the same request "
                          "was answered before: keep it off where clients must not learn of each other's requests. Off "
@@ -4079,18 +4080,22 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             try:
                 slot = Slot(srv) if hasattr(srv, "overloaded") else None  # (a server stand-in without the cap)
                 ctype = request.headers.get("content-type", "")
+                parts = None  # (a multipart request's parts, read once: its body and its response cache key)
                 if is_multipart(ctype):  # (3.0: the JSON request and its media as parts, /v1/systemone and /v1/basal)
                     if not multipart:
                         raise RequestError("multipart/form-data is taken on /v1/systemone and /v1/basal; this route "
                                            "takes JSON")
-                    body = request._json = multipart_body(await request.body(), ctype)  # (--ui reads it there)
+                    raw = await request.body()
+                    parts = read_multipart(raw, ctype)
+                    body = request._json = multipart_body(raw, ctype, parts)  # (--ui reads it there)
                 else:
                     body = await request_json(request)
                 cache = getattr(srv, "response_cache", None) if cached else None
                 if cache is not None:  # --response-cache-mb: the bytes of the same request answered before
                     record = request.scope.get("basal.api_key")  # (--api-keys: the key protect matched; never shared)
                     client = record.get("sha256", "").lower() if isinstance(record, dict) else ""
-                    key = cache.key(request.url.path, await request.body(), client)
+                    key = cache.key(request.url.path, await request.body(), client,
+                                    None if parts is None else multipart_key(parts))  # (not its random boundary)
                     hit = cache.get(key)
                     if hit is not None:
                         if getattr(srv, "log", None) or getattr(srv, "think_log", None):

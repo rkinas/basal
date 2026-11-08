@@ -336,8 +336,10 @@ benchmarking a GPU.
   gets **the same response bytes again**, without the engine, `usage` included (its `latency_ms` is that of the
   request that computed it); the header `x-basal-cache` says `hit` or `miss`. The key is the sha256 of the path, the
   body as sent and the server's identity (served model, revision and files, adapter, calibration, every option), so
-  every field of the request counts and the same request written with other spacing is another key. Errors are not
-  kept. A hit writes the request's `--log-decisions` lines again, with the time of the hit. `/metrics` counts hits,
+  every field of the request counts and the same request written with other spacing is another key. A
+  `multipart/form-data` request is keyed by its parts as the server reads them (the `request` part as sent, and each
+  media part's kind and bytes), not by its boundary or file names, which a client picks (the boundary at random for
+  each request), so the same upload sent again is a hit. Errors are not kept. A hit writes the request's `--log-decisions` lines again, with the time of the hit. `/metrics` counts hits,
   misses, entries, bytes and evictions (`basal_response_cache_...`). Answers under load can move by ~1e-3 with the
   batch they were in (bf16); a cached response repeats the one computed first. **Who shares it:** with `--api-keys`
   the key the client presented is part of the entry's key, so clients of different keys never share an entry.

@@ -200,3 +200,44 @@ def test_options():
     a = S.parser().parse_args(["--mode", "eager", "--response-cache-ttl", "5"])
     with pytest.raises(SystemExit, match="--response-cache-ttl needs --response-cache-mb"):
         S.serve_options(a)
+
+
+# multipart/form-data (3.0): keyed by its parts as the server reads them, not by its boundary
+
+def form(boundary, request, image, name="photo.png"):
+    """A multipart body with this boundary: the request part, then one image part."""
+    b = boundary.encode()
+    return (b"--" + b + b'\r\nContent-Disposition: form-data; name="request"\r\nContent-Type: application/json\r\n\r\n'
+            + json.dumps(request).encode() + b"\r\n--" + b
+            + f'\r\nContent-Disposition: form-data; name="media"; filename="{name}"\r\nContent-Type: image/png\r\n\r\n'
+            .encode() + image + b"\r\n--" + b + b"--\r\n")
+
+
+def test_the_same_multipart_request_with_another_boundary_is_a_hit():
+    import base64
+
+    import httpx
+    from test_media import png
+    from test_multipart import MediaApp
+    image = base64.b64decode(png())
+    request = {"state": "", "lang": "en", "questions": {"q": {"type": "noul", "instructions": "A receipt?"}}}
+    srv = MediaApp()
+    srv.response_cache = ResponseCache(2**20, 600.0, "test", Clock())
+    sent = [("b1", request, image, "photo.png"), ("b2", request, image, "photo.png"),
+            ("b3", request, image, "other-name.png"),                       # (a file name does not count)
+            ("b4", dict(request, lang="pl"), image, "photo.png"),           # another request part: another key
+            ("b5", request, base64.b64decode(png(w=12)), "photo.png")]      # another image: another key
+
+    async def go():
+        worker = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=S.http_app(srv, "eager")),
+                                         base_url="http://basal") as c:
+                return [await c.post("/v1/systemone", content=form(*s),
+                                     headers={"content-type": f"multipart/form-data; boundary={s[0]}"}) for s in sent]
+        finally:
+            worker.cancel()
+    r = asyncio.run(go())
+    assert [x.status_code for x in r] == [200] * 5, [x.text for x in r]
+    assert [x.headers["x-basal-cache"] for x in r] == ["miss", "hit", "hit", "miss", "miss"]
+    assert r[1].content == r[2].content == r[0].content and len(srv.calls) == 3

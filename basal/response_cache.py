@@ -5,7 +5,9 @@ model, adapter and calibration, were answered before (HTTP 200) within --respons
 that response again, byte for byte, without the engine; the response header x-basal-cache says hit or miss. The key
 is the sha256 of the server's identity, the path and the body as sent (so every field of the request counts: the
 state, the questions, lang, facts, media, think, trace, errors, ...; the same request written with other spacing is
-another key) and, with --api-keys, of the key the client presented: clients of different keys never share an entry.
+another key; a multipart/form-data request: its request part as sent and each media part's kind and bytes, not its
+boundary, which a client picks at random for each request) and, with --api-keys, of the key the client presented:
+clients of different keys never share an entry.
 Without --api-keys the cache is shared by every client, so a client can tell (x-basal-cache, and the time) whether the
 same request was answered before: keep it off where clients must not learn about each other's requests. At most --response-cache-mb MiB of responses are kept, the least recently used dropped first. A hit
 writes the --log-decisions lines of the request that computed it again (with the time of the hit), so the log still
@@ -28,13 +30,20 @@ class ResponseCache:
         self.hits = self.misses = 0
         self.evicted = {"size": 0, "ttl": 0}
 
-    def key(self, path, raw, client=""):
+    def key(self, path, raw, client="", parts=None):
         """The entry of a request: path and body bytes, under the server's identity and, with --api-keys, the client's
-        key (client: the sha256 hex of the key it presented), so clients of different keys never share an entry."""
+        key (client: the sha256 hex of the key it presented), so clients of different keys never share an entry.
+        parts: a multipart/form-data request's parts (request.multipart_key), keyed instead of its body bytes."""
         h = hashlib.sha256(self.identity)
         h.update(client.encode("ascii", "replace") + b"\0")
         h.update(path.encode() + b"\0")
-        h.update(raw)
+        if parts is None:
+            h.update(raw)
+        else:  # (a marker first: no JSON body starts with a NUL)
+            h.update(b"\0multipart/form-data\0")
+            for head, data in parts:
+                h.update(head)
+                h.update(data)
         return h.digest()
 
     def get(self, key):

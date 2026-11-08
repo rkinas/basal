@@ -104,8 +104,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   threshold instead ([Using the confidence](#using-the-confidence)).
 - `score` is the expected level (0 = first level); `legend` maps level keys to their texts.
 - **Cached responses (3.0)**: a server started with `--response-cache-mb` may answer a request it answered before
-  (the same path and body bytes, within `--response-cache-ttl`) from memory: the response is the same bytes as the
-  first, `usage.latency_ms` included, and its header `x-basal-cache` says `hit` (else `miss`). With `--api-keys`
+  (the same path and body bytes, or for `multipart/form-data` the same parts with any boundary, within
+  `--response-cache-ttl`) from memory: the response is the same bytes as the first, `usage.latency_ms` included,
+  and its header `x-basal-cache` says `hit` (else `miss`). With `--api-keys`
   each key has its own entries; without it the cache is shared by every client. A request is refused at
   `--max-requests` whether or not it would be a hit (its place is taken before its body is read); a hit holds it only
   while its body is read and looked up ([SERVING.md](SERVING.md)).

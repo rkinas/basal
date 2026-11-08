@@ -190,8 +190,9 @@ def test_the_router_passes_a_multipart_body_on_as_it_came():
     assert r.status_code == 200 and seen == [(ctype, raw)]  # (by load, no cascade: the router reads no parts)
 
 
-def test_the_response_cache_keys_a_multipart_request_by_its_bytes():
-    """--response-cache-mb: the same multipart bytes again are a hit, the same request with another boundary a miss."""
+def test_the_response_cache_keys_a_multipart_request_by_its_parts():
+    """--response-cache-mb: the same multipart bytes again are a hit, and so is the same request with another boundary
+    (httpx picks one at random for each request), as it reads into the same request (tests/test_response_cache.py)."""
     from basal.response_cache import ResponseCache
     srv = MediaApp()
     srv.response_cache = ResponseCache(2**20, 600, "test")
@@ -200,5 +201,6 @@ def test_the_response_cache_keys_a_multipart_request_by_its_bytes():
     send = {"content": raw, "headers": {"content-type": ctype}}
     a, b, c = call(srv, ("/v1/systemone", send), ("/v1/systemone", send),
                    ("/v1/systemone", {"content": other, "headers": {"content-type": ctype2}}))
-    assert [x.headers["x-basal-cache"] for x in (a, b, c)] == ["miss", "hit", "miss"] and b.content == a.content
-    assert len(srv.calls) == 2
+    assert ctype != ctype2  # (two boundaries)
+    assert [x.headers["x-basal-cache"] for x in (a, b, c)] == ["miss", "hit", "hit"]
+    assert b.content == a.content == c.content and len(srv.calls) == 1

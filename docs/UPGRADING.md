@@ -146,10 +146,10 @@ Each is off, or keeps 2.8's behaviour, until you use it, except `--stall-s auto`
 the long lane's `auto` ([above](#the-long-lane)).
 
 **basal-serve:**
-- `--response-cache-mb MB`, `--response-cache-ttl S` (600): a request whose path and body bytes were answered before
-  gets the same response bytes from memory, header `x-basal-cache: hit` or `miss`. Per key with `--api-keys`; without
-  keys the cache is shared, so a client can tell that another sent the same request: keep it off where that matters
-  ([API](API.md#response)).
+- `--response-cache-mb MB`, `--response-cache-ttl S` (600): a request whose path and body bytes (a multipart request:
+  its parts, with any boundary) were answered before gets the same response bytes from memory, header
+  `x-basal-cache: hit` or `miss`. Per key with `--api-keys`; without keys the cache is shared, so a client can tell
+  that another sent the same request: keep it off where that matters ([API](API.md#response)).
 - `--state-cache-dir DIR`, `--state-cache-disk-gb GB` (20): the state cache on disk too, read back after a restart
   (models read one way, not Qwen3.5). DIR holds data derived from the prompts: keep it on a local disk only the
   server's user can read ([SERVING](SERVING.md#the-state-caches-disk-tier-30)).

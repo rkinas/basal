@@ -182,14 +182,15 @@ def read_multipart(raw, content_type):
     return parts
 
 
-def multipart_body(raw, content_type):
+def multipart_body(raw, content_type, parts=None):
     """A multipart/form-data decision request (3.0) -> the JSON body it stands for: the part named "request" is the
     request as JSON (application/json; without "media", or with media items that come first), and every part named
     "media" is one media item, its type from its Content-Type (image/... or audio/...), its bytes base64-encoded as
-    in a JSON request, so every check, limit and the decision log key are those of the same request sent as JSON."""
+    in a JSON request, so every check, limit and the decision log key are those of the same request sent as JSON.
+    parts: read_multipart(raw, content_type), when the caller has read them."""
     import base64
     body, media = None, []
-    for name, ctype, data in read_multipart(raw, content_type):
+    for name, ctype, data in read_multipart(raw, content_type) if parts is None else parts:
         if name == "request":
             if body is not None:
                 raise RequestError('a multipart request has one part named "request"')
@@ -216,6 +217,18 @@ def multipart_body(raw, content_type):
             raise RequestError('"media" must be a list')
         body["media"] = list(body.get("media") or []) + media
     return body
+
+
+def multipart_key(parts):
+    """What --response-cache-mb keys a multipart/form-data request by (3.0): its parts as multipart_body reads them,
+    [(head, bytes)] in order, each head the part's name, the media kind of a media part and the length of its bytes;
+    not the boundary or the part headers that do not count (a file name), which a client picks (the boundary at random
+    for each request), so the same request sent again is the same entry."""
+    out = []
+    for name, ctype, data in parts:
+        kind = MEDIA_TYPES.get((ctype or "").split("/")[0].strip().lower(), "") if name == "media" else ""
+        out.append((f"{name}\0{kind}\0{len(data)}\0".encode("utf-8", "surrogatepass"), data))
+    return out
 
 
 def parse_body(raw):
