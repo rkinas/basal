@@ -192,9 +192,12 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   `lang`, `trace` and `errors`; an empty list means the server does not take the field) and `limits`
   (`max_branches`, `max_body_bytes`, `max_prompt_bytes`, `max_requests`, `request_timeout_s`, `rank_max_candidates`,
   `context_tokens`, `max_depth`, `decisions_max_questions`, and `response_cache`: `{"max_bytes", "ttl_s"}` with
-  `--response-cache-mb`, else null). It holds no path, key or host name;
-  with `--api-keys` it needs a key like every route but `GET /health`. basal-router answers it from a ready replica, as
-  `/v1/models`. In Python: `Basal(url).capabilities()`; in TypeScript: `basal.capabilities()`.
+  `--response-cache-mb`, else null). It holds no path, key or host name; with `--api-keys` it needs a key like every
+  route but `GET /health`. basal-router answers it from a ready replica, as `/v1/models`, and adds `"router"` (3.0):
+  its own limits, which apply first, and options (`replicas`, `ready`, `max_requests`, `max_requests_per_key`,
+  `max_body_bytes`, `api_keys`, `replica_timeout_s`, `load_factor`, `prefix_affinity`, `state_holders`,
+  `cascade_levels`, `blend_models`, `fallback`, `routes`; no URL, path or key). In Python:
+  `Basal(url).capabilities()`; in TypeScript: `basal.capabilities()`.
 
   ```jsonc
   {"version": "3.0.0", "model": "basal-2.0-mini", "mode": "fast",

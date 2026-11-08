@@ -124,3 +124,38 @@ def test_the_router_answers_it_from_a_ready_replica():
         b = c.get("/capabilities")
     assert a.status_code == b.status_code == 200 and a.json()["model"] == "m"
     assert seen == [("/v1/capabilities", "k"), ("/capabilities", None)]  # (the client's key passed on, as for models)
+
+
+def test_the_router_adds_its_own_limits_and_options(tmp_path):
+    """Through basal-router the replica's capabilities gain "router": the router's limits (which apply first) and its
+    options, with no URL, path or key; /v1/models stays the replica's as it came."""
+    import hashlib
+
+    from basal.auth import ApiKeys
+
+    def handler(req):
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, content=b'{"models": [{"name": "m"}]}')
+        return httpx.Response(200, json={"model": "m", "limits": {"max_requests": 1024}})
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps({"keys": [{"name": "a", "sha256": hashlib.sha256(b"ka").hexdigest()}]}))
+    rt = R.Router(["http://a", "http://b"], transport=httpx.MockTransport(handler), max_requests=7, max_per_key=2,
+                  prefix_affinity=True, escalate=["http://big"], below=0.8, timeout=30.0)
+    with TestClient(R.app(rt, poll_s=60, max_body=1000, keys=ApiKeys(path))) as c:
+        asyncio.run(rt.poll())
+        caps = c.get("/v1/capabilities", headers={"X-API-Key": "ka"}).json()
+        models = c.get("/v1/models", headers={"X-API-Key": "ka"})
+    assert caps["model"] == "m" and caps["limits"] == {"max_requests": 1024}  # (the replica's, kept)
+    assert caps["router"] == {"replicas": 2, "ready": 2, "max_requests": 7, "max_requests_per_key": 2,
+                              "max_body_bytes": 1000, "api_keys": True, "replica_timeout_s": 30.0, "load_factor": 1.25,
+                              "prefix_affinity": True, "state_holders": False, "cascade_levels": 2,
+                              "blend_models": None, "fallback": False, "routes": []}
+    assert "http" not in json.dumps(caps["router"]) and models.content == b'{"models": [{"name": "m"}]}'
+    plain = R.Router(["http://a"], transport=httpx.MockTransport(handler))
+    with TestClient(R.app(plain, poll_s=60)) as c:
+        asyncio.run(plain.poll())
+        r = c.get("/capabilities").json()["router"]
+    assert r["api_keys"] is False and r["prefix_affinity"] is False and r["cascade_levels"] is None
+    assert r["max_requests"] == 1024 and r["max_requests_per_key"] is None

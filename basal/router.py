@@ -1018,14 +1018,35 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                 "pools": {name: sum(r in router.ready for r in urls) for name, urls in router.pools.items()}}
         return JSONResponse(body, status_code=200 if up else 503)
 
+    def router_info():
+        """The router's part of GET /v1/capabilities: its own limits and options, which apply before a replica's
+        (counts and switches only: no URL, path or key)."""
+        return {"replicas": len(router.pools["main"]), "ready": len(main_ready()),
+                "max_requests": router.max_requests, "max_requests_per_key": router.max_per_key,
+                "max_body_bytes": max_body, "api_keys": keys is not None, "replica_timeout_s": router.timeout,
+                "load_factor": router.factor, "prefix_affinity": router.prefix, "state_holders": router.holding,
+                "cascade_levels": len(router.levels) + 1 if router.levels else None,
+                "blend_models": len(router.blends) + 1 if router.blends else None,
+                "fallback": router.fallback is not None,
+                "routes": sorted(name.split(":", 1)[1] for name in router.rings if name.startswith("script:"))}
+
     async def models(request):
-        """GET /v1/models, /v1/capabilities (and /capabilities): the first ready replica's of the main pool."""
+        """GET /v1/models, /v1/capabilities (and /capabilities): the first ready replica's of the main pool; the
+        capabilities with the router's own part added ("router", router_info)."""
+        caps = request.url.path in ("/v1/capabilities", "/capabilities")
         for r in main_ready():
             try:
                 resp = await router.client.get(r + request.url.path, timeout=10, headers=key_headers(request.headers.raw))
-                return Response(resp.content, status_code=resp.status_code, media_type="application/json")
             except Exception:  # noqa: BLE001
                 continue
+            if caps and resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = None
+                if isinstance(data, dict):
+                    return JSONResponse(dict(data, router=router_info()))
+            return Response(resp.content, status_code=resp.status_code, media_type="application/json")
         return JSONResponse({"error": "no basal replica is ready"}, status_code=503)
 
     async def metrics(_):
