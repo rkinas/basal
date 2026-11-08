@@ -1456,6 +1456,22 @@ class StateCache:
             self.lock.release()
 
 
+def compiled_calls_beside_compiles():
+    """A graph engine runs compiled functions from several threads (its two engine calls in flight, its lanes) while
+    one of them may compile (a cached state continued at a new length, a shape no graph has). torch 2.11's FX tracing
+    flag, which AOTAutograd sets while it traces a new graph, is one for the whole process, and while it was set Dynamo
+    refused every other thread's compiled calls ("Detected that you are using FX to symbolically trace a
+    dynamo-optimized function"): the rare HTTP 500 under --mode fast with --state-cache-gb, about 1 in 8,000 requests
+    (2.5). Dynamo's force_compile_during_fx_trace runs those calls' compiled code instead, as when nothing compiles;
+    basal traces no compiled function with torch.fx itself (CPU, torch 2.11: of a compiled function's calls beside a
+    compile loop 6,416 of 66,668 failed, 0 of 70,464 with it, the results bit-identical). It also skips AOTAutograd's
+    check of custom operators' aliasing at a compiled function's first call (a warning outside torch's CI). No lock,
+    so nothing waits: --state-cache-lock on's cost (8.19 instead of 8.88 requests/s, 2.5) is not paid. Process-wide,
+    as Dynamo's cache_size_limit."""
+    import torch._dynamo
+    torch._dynamo.config.force_compile_during_fx_trace = True
+
+
 class GraphBackend(EagerBackend):
     """Fast path. Inputs are padded on the RIGHT into a small set of static shapes, one CUDA graph per shape, all graphs
     in one memory pool, captured at start-up (lazy capture under load would stall the server). Every group of prompts
@@ -1562,6 +1578,7 @@ class GraphBackend(EagerBackend):
         # (both keys): a request with a cut is read this way, one without a cut two-way (_units)
         self.two_way, self.pb, batches = opt.two_way, opt.pb, opt.batches
         torch.backends.cuda.enable_cudnn_sdp(False)  # before capture: a captured graph keeps its attention kernel
+        compiled_calls_beside_compiles()  # no compiled call fails while another thread compiles
         from . import gemma4_graph
         # every captured graph keeps its own cuBLAS workspace (32 MB on an H100): basal-omni-1.1-max's ~400 graphs held
         # 37 GB of graph pool and ran out of memory in warm-up; 8 MB workspaces made no difference to its forwards
@@ -2281,9 +2298,9 @@ class GraphBackend(EagerBackend):
                 o = n - ck.shape[1]  # position of the entry's first stored token (sliding layers of a long state)
                 prefix.append((ck[:, : m - o], cv[:, : m - o]))
             # --state-cache-lock on: the continuation (uncompiled) not beside the other call's forwards, as
-            # GDNGraphBackend's always is: a torch.compile in one thread failed the other's compiled calls (a rare
-            # HTTP 500, "FX to symbolically trace"). Off by default: it cost ~8% of the requests per second at 8
-            # clients (basal-omni-1.0-max, H100)
+            # GDNGraphBackend's always is. It removed a rare HTTP 500 (a torch.compile in one thread failed the other's
+            # compiled calls, "FX to symbolically trace") that compiled_calls_beside_compiles now fixes without a
+            # lock; off by default: it cost ~8% of the requests per second at 8 clients (basal-omni-1.0-max, H100)
             with self._launch if self.state_cache_lock else nullcontext():
                 new, _ = self._continue(root, prefix, m)
             self.state_cache.put(key, new, tokens=root, replaces=old if m == n else None)

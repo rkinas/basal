@@ -186,6 +186,62 @@ def test_state_cache_lock_flag():
         Server(parser().parse_args(["--mode", "eager", "--state-cache-gb", "4", "--state-cache-lock", "on"]))
 
 
+@pytest.mark.parametrize("qwen35", [False, True])
+def test_compiled_calls_run_beside_a_compile_in_another_thread(tmp_path, qwen35):
+    """A graph engine calls compiled functions from several threads (two engine calls in flight, the lanes) while one
+    of them may compile (a cached state continued at a new length, a shape no graph has). torch 2.11's FX tracing flag,
+    which AOTAutograd sets while it traces a new graph, is one for the whole process, and while it was set Dynamo
+    refused every other thread's compiled calls ("FX to symbolically trace a dynamo-optimized function"): the rare
+    HTTP 500 under --mode fast with --state-cache-gb. A graph engine (Llama / Gemma 4, Qwen3.5) lets those calls run
+    their compiled code, without a lock: none fails beside a compile loop, and each gives the same result."""
+    import json
+    import threading
+    import types
+
+    import torch._dynamo
+    if qwen35:
+        (tmp_path / "config.json").write_text(json.dumps(
+            {"model_type": "qwen3_5_text", "layer_types": ["linear_attention", "full_attention"]}))
+    with torch._dynamo.config.patch(force_compile_during_fx_trace=False):  # as in a new process (undone after)
+        try:
+            GraphBackend(str(tmp_path))  # no model there: it stops after the process-wide settings
+        except Exception:
+            pass
+        forced = torch._dynamo.config.force_compile_during_fx_trace
+
+        @torch.compile(backend="aot_eager")
+        def warm(x):
+            return torch.sin(x) * 2 + 1
+
+        x = torch.randn(64)
+        ref = warm(x).clone()
+        done, results = threading.Event(), []
+
+        def calls():
+            while not done.is_set():
+                try:
+                    results.append(torch.equal(warm(x), ref))
+                except RuntimeError as e:
+                    results.append(str(e))
+
+        def new(y):
+            return torch.cos(y) * 2 - y
+
+        t = threading.Thread(target=calls)
+        t.start()
+        try:
+            for i in range(4):  # a new code object each time, so a new graph: AOTAutograd traces it with torch.fx
+                code = new.__code__.replace(co_name=f"new{i}")
+                torch.compile(types.FunctionType(code, new.__globals__, closure=new.__closure__),
+                              backend="aot_eager")(torch.randn(8))
+        finally:
+            done.set()
+            t.join()
+    failed = [r for r in results if r is not True]
+    assert results and not failed, f"{len(failed)} of {len(results)} calls failed: {failed[:1]}"
+    assert forced  # (this loop fails no call on torch 2.13; set there all the same)
+
+
 def test_longest_chooses_best_cached_prefix():
     cache = StateCache(budget_bytes=1024)
     prefix = list(range(cache.BLOCK))

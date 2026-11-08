@@ -46,7 +46,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from . import adapter as adapter_module
 from .blockquant import fuse
 from .engine import (GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention, compact_refused,
-                     graph_memory_bytes, persist_compile_cache, set_attention, torch_varlen_available)
+                     compiled_calls_beside_compiles, graph_memory_bytes, persist_compile_cache, set_attention,
+                     torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
@@ -762,6 +763,7 @@ class GDNGraphBackend(GraphBackend):
                              "code is per layer kind already)")
         if compile:
             persist_compile_cache()  # before anything compiles (GraphBackend.__init__)
+        compiled_calls_beside_compiles()  # (GraphBackend.__init__)
         why = refused(quant, state_cache_gb, prefix, batches, lean, tree, readout_layer, template,
                       device is None)  # before loading
         if state_cache_bits != 16 and not why:
