@@ -117,6 +117,40 @@ corpus.
   "requests", "ms"}], "latency_ms"}`. `basal-navigate search --queries q.jsonl` runs a file of queries (`{"id",
   "query" | "turns", "pin"?, "extra"?}` per line) and writes one JSON line per query.
 
+### A calibrated cut-off: how many pages to open (3.0)
+
+A fixed `keep` opens the same number of pages for every query: too many for an easy one, sometimes too few for a hard
+one. `basal-navigate calibrate` fits, on your labelled queries, the score a branch needs at each level to be opened,
+so that the page with the answer is opened with at least the probability you ask for:
+
+```bash
+basal-navigate calibrate tree.jsonl labels.jsonl --url http://127.0.0.1:8000 --coverage 0.9 -o cutoff.json
+basal-navigate search tree.jsonl "How long does a visa take?" --levels @cutoff.json
+```
+
+- **Labels** (JSONL): `{"id"?, "query" | "turns", "pages": [page ids] | "passages": [passage ids]}` per line: the
+  pages that hold the answer (a passage counts its page). It needs labelled queries of your own, like those the search
+  will get: the guarantee is for queries drawn the same way, on this tree, with this model and these settings. A few
+  hundred is a good start; the tool says how many a level needs.
+- **Method**: the queries are split into FIT and CERT (`--cert-share`, 0.5; `--seed`). From the top, level by level,
+  each FIT query whose answer can still be reached is searched down to that level, with the levels above it already
+  cut, and the score of its answer's branch there is kept. With n scores and `alpha = (1 - coverage) / L` for the L
+  levels down to the deepest answer page, the level's cut-off is the `floor((n + 1) * alpha)`-th smallest score
+  (split conformal). A new query's answer branch then scores at least that with probability at least `1 - alpha`, so
+  every level keeps it with probability at least `coverage` (a union bound: conservative). When `n < 1 / alpha - 1`
+  that quantile does not exist, and the tool stops and says how many queries the level needs, rather than rounding.
+- **The levels it writes**: `{"min_p": <cut-off>, "keep": --max-keep}` for each level down to the answer pages (at
+  least one branch, at most `--max-keep`, 50; the cap can only cost coverage, and CERT measures it with the cap), then
+  `--levels` for the levels inside the pages (default `keep` 10).
+- **The report**, also in the file: per level the n, alpha and cut-off; on CERT, the share of queries whose answer
+  page was opened and the pages opened (mean, 90th percentile, max), and the same for the given `--levels`. On a stub
+  tree of 30 pages (`tests/test_navcut.py`, 8 seeds of 160 synthetic queries) `--coverage 0.9` opened 2.4 pages on
+  average with a CERT coverage of 0.92, where `keep` 10 opened 10.
+- **`--levels @cutoff.json`** checks the file against the server: a cut-off fitted on another model (name or revision
+  in `GET /v1/models`) stops the search unless `--force`, since its scores are that model's; another mode or noul
+  temperature, another tree (its sha256) or other settings (`--style`, `--lang`, `--chunk`, `--order`) warn. `@FILE`
+  may also hold a plain list of levels.
+
 ### The tree
 
 A JSONL file, one node per line, children in reading order: `{"id", "parent" (null at the top), "kind" ("topic",

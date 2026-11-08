@@ -10,6 +10,8 @@ reads the same state again, which basal-serve --state-cache-gb keeps.
 
   basal-navigate build docs/ -o tree.jsonl                 (basal/navtree.py; Markdown, HTML, text or JSONL documents)
   basal-navigate search tree.jsonl "How do I renew my licence?" --url http://127.0.0.1:8000
+  basal-navigate calibrate tree.jsonl labels.jsonl -o cutoff.json   (basal/navcut.py: how many pages to open, from your
+                                                                     labelled queries; then search --levels @cutoff.json)
 
   from basal.client import Basal
   from basal.navigate import Navigator, Tree
@@ -298,9 +300,12 @@ class Navigator:
                 used[p] = used.get(p, 0) + 1
         return out
 
-    def search(self, query, k=10, pin=(), extra=()):
+    def search(self, query, k=10, pin=(), extra=(), trace=None, depth_limit=None):
         """The best passages for a query (a question, or a conversation: a list of turns {"role", "text"} or strings)
-        -> {"passages": [{"id", "score", "choice"?, "text"}], "stages": [...], "latency_ms"}."""
+        -> {"passages": [{"id", "score", "choice"?, "text"}], "stages": [...], "latency_ms"}. trace: a list that gets
+        each level's {"depth", "ranking": [(id, score)] best first (None when the level fitted its budget, unasked),
+        "kept"}; depth_limit: stop after that depth's level, with no last stage (no passages): basal/navcut.py's
+        calibration reads the levels as a search makes them."""
         t0 = time.perf_counter()
         tree = self.tree
         lang = self.lang or lang_of(_text_of(query))
@@ -320,6 +325,7 @@ class Navigator:
                 break
             b = self.levels[min(depth, len(self.levels) - 1)]
             t1, n_req = time.perf_counter(), 0
+            ranking = None
             if len(inner) <= b.get("keep", LEVEL["keep"]) and b.get("min_p") is None and b.get("sure") is None:
                 kept = inner  # the whole level fits the budget: no request
             else:
@@ -333,6 +339,11 @@ class Navigator:
             kept = sorted(set(kept) | (set(pin) & set(inner)), key=tree.pos.get)
             stages.append({"depth": depth, "candidates": len(inner), "kept": kept, "requests": n_req,
                            "ms": round((time.perf_counter() - t1) * 1000, 2)})
+            if trace is not None:
+                trace.append({"depth": depth, "ranking": None if ranking is None else [(i, s) for i, s, _ in ranking],
+                              "kept": kept})
+            if depth_limit is not None and depth >= depth_limit:
+                return {"passages": [], "stages": stages, "latency_ms": round((time.perf_counter() - t0) * 1000, 2)}
             frontier = [c for i in kept for c in tree.children[i]]
             depth += 1
         if self.final.get("per_page"):  # passages per page by the page's rank: [[up to rank, at most n (0 = all)]]
@@ -404,7 +415,9 @@ def parser():
     s.add_argument("--k", type=int, default=10, help="passages returned (default 10)")
     s.add_argument("--keep", type=int, default=None, help="branches kept at every level (default 10)")
     s.add_argument("--levels", default=None, help='budgets per depth as JSON, e.g. \'[{"keep": 2, "sure": 0.8}, '
-                   '{"keep": 10}]\'')
+                   '{"keep": 10}]\', or @FILE: such a list, or the cut-off of basal-navigate calibrate')
+    s.add_argument("--force", action="store_true",
+                   help="use a --levels @FILE cut-off fitted on another model (its scores are that model's)")
     s.add_argument("--top", type=int, default=FINAL["top"], help="the final choice shortlist (0 = none)")
     s.add_argument("--final-chunk", type=int, default=FINAL["chunk"],
                    help="passages per request in the last stage (0 = one shared context when it fits)")
@@ -421,7 +434,67 @@ def parser():
     s.add_argument("--style", choices=["question", "dialog"], default=None)
     s.add_argument("--lang", choices=["en", "pl"], default=None)
     s.add_argument("--json", action="store_true", help="print the whole result as JSON")
+    c = sub.add_parser("calibrate", help="a cut-off for how many pages a search opens, fitted on labelled queries so "
+                       "that the answer's page is opened with a stated probability (basal/navcut.py)")
+    c.add_argument("tree", help="the tree file (JSONL)")
+    c.add_argument("labels", help='JSONL: {"id"?, "query" | "turns", "pages": [page ids] | "passages": [ids]} per line')
+    c.add_argument("-o", "--out", required=True, help="the cut-off file to write (for search --levels @FILE)")
+    c.add_argument("--coverage", type=float, default=0.9,
+                   help="the probability that a query's answer page is opened (default %(default)s)")
+    c.add_argument("--max-keep", dest="max_keep", type=int, default=50,
+                   help="at most this many branches opened at a calibrated level (default %(default)s)")
+    c.add_argument("--cert-share", dest="cert_share", type=float, default=0.5,
+                   help="the share of the labelled queries kept out of the fit to measure it (default %(default)s)")
+    c.add_argument("--seed", type=int, default=0, help="of the FIT / CERT split")
+    c.add_argument("--levels", default=None,
+                   help="the levels below the answer pages, and the budget the report compares with, as JSON "
+                        "(default: keep 10)")
+    for p in (c,):
+        p.add_argument("--url", default="http://127.0.0.1:8000", help="basal-serve (default %(default)s)")
+        p.add_argument("--api-key", default=None)
+        p.add_argument("--timeout", type=float, default=600)
+        p.add_argument("--chunk", type=int, default=50, help="candidates per request at the levels")
+        p.add_argument("--order", choices=["state_first", "candidates_first"], default="state_first")
+        p.add_argument("--style", choices=["question", "dialog"], default=None)
+        p.add_argument("--lang", choices=["en", "pl"], default=None)
     return ap
+
+
+def _tree(path):
+    """The tree file, or SystemExit with what is wrong in it."""
+    try:
+        return Tree.load(path)
+    except JSONLError as e:
+        raise SystemExit(f"basal-navigate: {e}") from None
+    except ValueError as e:  # a node without an id or a text, a duplicate id, a cycle
+        raise SystemExit(f"basal-navigate: {path}: {e}") from None
+
+
+def _calibrate(a):
+    from .client import Basal
+    from .navcut import CutoffError, calibrate, load_levels, model_entry, read_labels, write_file
+    tree = _tree(a.tree)
+    settings = {"style": a.style, "lang": a.lang, "chunk": a.chunk, "order": a.order}
+    try:
+        labels = read_labels(a.labels, tree)
+        base = load_levels(a.levels) if a.levels else None
+        with Basal(a.url, timeout=a.timeout, api_key=a.api_key) as client:
+            model = model_entry(client)
+            result = calibrate(client, tree, labels, a.coverage, a.max_keep, base, settings, a.cert_share, a.seed)
+    except (CutoffError, ValueError) as e:
+        raise SystemExit(f"basal-navigate calibrate: {e}") from None
+    write_file(a.out, result, a.coverage, a.labels, a.tree, model, settings, a.seed, a.cert_share)
+    for f in result["fitted"]:
+        print(f"depth {f['depth']}: {f['n']} FIT queries, cut-off {f['threshold']:.4f} (the {f['k']}-th smallest "
+              f"answer score, miscoverage {f['alpha']:.4g})", file=sys.stderr)
+    r = result["report"]
+    for name in ("cert_cutoff", "cert_given_levels"):
+        if name in r:
+            x = r[name]
+            print(f"{'CERT, cut-off' if name == 'cert_cutoff' else 'CERT, the given levels'}: coverage "
+                  f"{x['coverage']:.3f} over {x['queries']} queries, pages opened mean {x['pages_mean']}, p90 "
+                  f"{x['pages_p90']}, max {x['pages_max']}", file=sys.stderr)
+    print(f"{a.out}: levels {json.dumps(result['levels'])}", file=sys.stderr)
 
 
 def main(argv=None):
@@ -442,19 +515,23 @@ def main(argv=None):
             kinds[x.get("kind")] = kinds.get(x.get("kind"), 0) + 1
         print(f"{a.out}: " + ", ".join(f"{n} {k}" for k, n in kinds.items()), file=sys.stderr)
         return
+    if a.cmd == "calibrate":
+        return _calibrate(a)
     from .client import Basal
+    from .navcut import CutoffError, load_levels
     if (a.query is None) == (a.queries is None):
         raise SystemExit("give a query or --queries")
-    levels = json.loads(a.levels) if a.levels else [{"keep": a.keep or LEVEL["keep"]}]
     final = {"top": a.top, "chunk": a.final_chunk, "multiply": a.multiply, "choice_context": a.choice_context,
              **({"per_page": json.loads(a.per_page)} if a.per_page else {})}
-    try:
-        tree = Tree.load(a.tree)
-    except JSONLError as e:
-        raise SystemExit(f"basal-navigate: {e}") from None
-    except ValueError as e:  # a node without an id or a text, a duplicate id, a cycle
-        raise SystemExit(f"basal-navigate: {a.tree}: {e}") from None
+    tree = _tree(a.tree)
     with Basal(a.url, timeout=a.timeout, api_key=a.api_key) as client:
+        try:  # (a cut-off file is checked against the served model, the tree and these settings)
+            levels = load_levels(a.levels, client, a.tree, {"style": a.style, "lang": a.lang, "chunk": a.chunk,
+                                                            "order": a.order}, a.force,
+                                 warn=lambda m: print(m, file=sys.stderr)) if a.levels else \
+                [{"keep": a.keep or LEVEL["keep"]}]
+        except (CutoffError, ValueError) as e:
+            raise SystemExit(f"basal-navigate: {e}") from None
         nav = Navigator(client, tree, levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
                         split_at=a.split_at)
         if a.query is not None:
