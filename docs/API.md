@@ -38,7 +38,8 @@ URL (the official SDK was not tested). `POST /v1/basal` is the same endpoint; th
   "media": [{"type": "image" | "audio", "data": "<base64>"}],  // optional, --media on servers only (basal-omni)
   "detail": "default" | "high",                     // optional, image tokens 280 / 1,120 (with media)
   "lang": "pl" | "en",                              // optional, the prompt language when the state text does not show it
-  "errors": "request" | "per_question"              // optional (3.0), default "request": see "Errors per question"
+  "errors": "request" | "per_question",             // optional (3.0), default "request": see "Errors per question"
+  "trace": true                                     // optional (3.0): why each question got its answer, see "Trace"
 }
 ```
 
@@ -105,6 +106,16 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   Every error body also has a `code`: `INVALID_REQUEST` (422), `OUT_OF_MEMORY` or `OVERLOADED` (503), `TIMEOUT` (504),
   `INTERNAL_ERROR` (500) or `CLIENT_DISCONNECTED` (499).
   A 422 adds `detail`, a one-item body-location validation error; `error` retains the message.
+- **Trace (3.0)**: with `"trace": true` the response gains `"trace": {"<question>": {"candidates", "probabilities",
+  "chosen", "threshold", "action", "reason"}}`, one object per question of the request, and its `answers` are the same
+  bytes as without it. `candidates` are the options in order and `probabilities` the answer's; `chosen` the option,
+  label set, action or tool; `threshold` the confidence `max_error` applied (the threshold certified for the
+  question's type at that target; null without `max_error` or without a certificate) or a `multi` question's label
+  threshold; `action` one of `answer`, `abstain`, `defer`, `act`, `select`, `skip` (`ask_if`), `error`
+  (`"errors": "per_question"`); `reason` says it in a sentence, for example `"confidence 0.8000 is below the
+  threshold 0.9500 certified for noul at max_error 0.05: abstain"`. Task and rank answers have an `action` and a
+  `reason` only. `trace` must be `true` or `false` (else 422). On `/v1/systemone` and `/v1/basal`; behind
+  basal-router with `--escalate`, `--blend` or `--fallback` it describes the first replica's answers.
 - **Errors per question (3.0)**: by default one invalid question fails its whole request (422). With `"errors":
   "per_question"`, a question that would fail it is answered with `{"error": "<the message of that 422>", "code":
   "INVALID_REQUEST"}`, the other questions are answered as the same request without it, and the response is 200 with

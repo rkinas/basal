@@ -259,6 +259,8 @@ class Slot:
             self.srv.reading -= 1
 
 
+LOGGED = contextvars.ContextVar("basal_logged", default=None)  # a list: the --log-decisions lines of the HTTP request
+#                                                                 being served (without their time), for the cache
 ADMITTED = contextvars.ContextVar("basal_admitted", default=None)  # the Slot of the HTTP request being served (its
 #                                                                     serve task copies the route's context)
 
@@ -1039,6 +1041,20 @@ def default_orders(orders, fmt):
     return orders if orders == "auto" or str(orders).startswith("2le") else int(orders)
 
 
+def response_cache(srv, a):
+    """--response-cache-mb: the server's ResponseCache (basal/response_cache.py), its key under the served model, its
+    revision and files, the adapter, the calibration and every option of this start; None without it."""
+    mb = getattr(a, "response_cache_mb", None)
+    if not mb:
+        return None
+    from .response_cache import TTL_S, ResponseCache
+    adapter = getattr(srv, "adapter", None)
+    identity = json.dumps([srv.name, getattr(srv, "revision", None), getattr(srv, "model_files", None),
+                           adapter.identity if adapter else None, srv.cal, vars(a)], sort_keys=True, default=str)
+    ttl = getattr(a, "response_cache_ttl", None)
+    return ResponseCache(int(mb * 2**20), TTL_S if ttl is None else ttl, identity)
+
+
 def served_orders(a, fmt):
     """The option orders served: --order-average K (K orders, their mean), else --orders (default_orders)."""
     k = getattr(a, "order_average", None)
@@ -1634,6 +1650,8 @@ def serve_options(a):
         raise SystemExit("--mode gguf needs --gguf <file.gguf> (--model gives tokenizer and calibration)")
     if a.calibration and not a.no_calibration and not Path(a.calibration).exists():
         raise SystemExit(f"--calibration {a.calibration}: no such file")  # a typo must not serve uncalibrated
+    if getattr(a, "response_cache_ttl", None) is not None and not getattr(a, "response_cache_mb", None):
+        raise SystemExit("--response-cache-ttl needs --response-cache-mb")
     why = lanes_refused(a, kind)  # before any model is read
     if why:
         raise SystemExit(why)
@@ -1984,6 +2002,7 @@ class Server:
                   "model: fit its own file with basal-calibrate (--strict-calibration refuses such a file)", flush=True)
         self.temps = self.cal.get("temperature_per_prim", {})
         self.log = open(a.log_decisions, "a", buffering=1, encoding="utf-8") if a.log_decisions else None
+        self.response_cache = response_cache(self, a)  # --response-cache-mb (None: off)
         self.letters = {}
         self.queue, self.max_batch, self.wait = asyncio.Queue(), a.max_batch, a.wait_ms / 1000
         self.window = a.batch_window_ms / 1000
@@ -2112,8 +2131,9 @@ class Server:
         self.clients += 1
         try:
             timeout = getattr(self, "request_timeout", None)
-            # ("errors": a client request's own field; decide_each strips it and decides the request as before)
-            deciding = self.decide_each(body) if isinstance(body, dict) and "errors" in body else self.decide(body)
+            # ("errors", "trace": a client request's own fields; the request is decided as without them)
+            own = isinstance(body, dict) and ("errors" in body or "trace" in body)
+            deciding = self.respond(body) if own else self.decide(body)
             if timeout is None:
                 return await deciding
             try:
@@ -2123,6 +2143,20 @@ class Server:
         finally:
             self.in_flight -= 1
             self.clients -= 1
+
+    async def respond(self, body):
+        """A request with "errors" or "trace" (3.0), decided as without them: "errors" by decide_each, and "trace":
+        true adds the response's "trace" (basal/trace.py: candidates, probabilities, threshold, action and reason per
+        question), its answers unchanged."""
+        want = body.get("trace", False)
+        if not isinstance(want, bool):
+            raise RequestError("trace must be true or false")
+        rest = {k: v for k, v in body.items() if k != "trace"}
+        out = await (self.decide_each(rest) if "errors" in rest else self.decide(rest))
+        if want and isinstance(rest.get("questions"), dict):
+            from .trace import trace
+            out["trace"] = trace(rest["questions"], out["answers"], self.cal, getattr(self, "think_cal", None))
+        return out
 
     async def decide_each(self, body):
         """A request with "errors" (3.0): "request" (the default) decides it as without the field, so one invalid
@@ -3142,7 +3176,11 @@ class Server:
                "answers": {k: {f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
                                                                     "tools", "probabilities", "confidence")}
                            for k, a in out["answers"].items()}}
-        self.log.write(json.dumps(finite(rec), ensure_ascii=False) + "\n")
+        line = finite(rec)
+        kept = LOGGED.get()
+        if kept is not None:  # (--response-cache-mb: a hit writes the line again)
+            kept.append({k: v for k, v in line.items() if k != "ts"})
+        self.log.write(json.dumps(line, ensure_ascii=False) + "\n")
 
 
 def add_engine_args(ap):
@@ -3456,6 +3494,15 @@ def parser():
                          "with other model files (a commit to the card alone keeps it) or with another adapter "
                          "(default: a warning, and its thresholds are not applied)")
     ap.add_argument("--log-decisions", dest="log_decisions", default=None, help="append a propensity log (JSONL)")
+    ap.add_argument("--response-cache-mb", dest="response_cache_mb", type=_positive(float), default=None, metavar="MB",
+                    help="keep the responses of decision requests in memory, at most MB MiB: a request whose path "
+                         "and body bytes were answered before (HTTP 200) gets that response again, byte for byte, "
+                         "without the engine (header x-basal-cache: hit / miss; counted in /metrics). Per API key with "
+                         "--api-keys; without it shared by every client, so a client can tell whether the same request "
+                         "was answered before: keep it off where clients must not learn of each other's requests. Off "
+                         "by default")
+    ap.add_argument("--response-cache-ttl", dest="response_cache_ttl", type=_positive(float), default=None,
+                    metavar="S", help="--response-cache-mb: a response is kept at most S seconds (default 600)")
     ap.add_argument("--max-body-mb", dest="max_body_mb", type=_positive(float), default=MAX_BODY_BYTES / 2**20,
                     metavar="MB", help="a request body over MB megabytes (MiB) answers 413 before it is read whole. "
                                        "Default %(default)g: the largest media request (8 items of 20 MB) fits")
@@ -3595,10 +3642,11 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
     from starlette.applications import Starlette
     from starlette.middleware import Middleware
     from starlette.requests import ClientDisconnect
-    from starlette.responses import JSONResponse, PlainTextResponse
+    from starlette.responses import JSONResponse, PlainTextResponse, Response
     from starlette.routing import Route
     from . import __version__
     from . import decisions as dec
+    from .response_cache import relog
     counts = {"requests": 0, "failed": 0, "seconds": 0.0}  # GET /metrics
     failures = dict.fromkeys(ERROR_CODES, 0)  # failed requests by error_code (an invalid request, overload, the engine)
     cache_seen = {"stats": None, "at": 0}  # the last state-cache snapshot /metrics read, and its Unix time
@@ -3636,9 +3684,26 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             try:
                 slot = Slot(srv) if hasattr(srv, "overloaded") else None  # (a server stand-in without the cap)
                 body = await request_json(request)
+                cache = getattr(srv, "response_cache", None)
+                if cache is not None:  # --response-cache-mb: the bytes of the same request answered before
+                    record = request.scope.get("basal.api_key")  # (--api-keys: the key protect matched; never shared)
+                    client = record.get("sha256", "").lower() if isinstance(record, dict) else ""
+                    key = cache.key(request.url.path, await request.body(), client)
+                    hit = cache.get(key)
+                    if hit is not None:
+                        if getattr(srv, "log", None) or getattr(srv, "think_log", None):
+                            relog(srv.log or srv.think_log, hit[1])
+                        return Response(hit[0], media_type="application/json", headers={"x-basal-cache": "hit"})
+                    LOGGED.set([])
                 ADMITTED.set(slot)  # (this request's task: its serve task copies it)
                 out = await until_disconnect(request, answer(body))
-                return JSONResponse(*CLIENT_GONE) if out is None else JSONResponse(out)
+                if out is None:
+                    return JSONResponse(*CLIENT_GONE)
+                response = JSONResponse(out)
+                if cache is not None:
+                    cache.put(key, response.body, LOGGED.get())
+                    response.headers["x-basal-cache"] = "miss"
+                return response
             except ClientDisconnect:  # the client left while sending the body: as when it leaves later (not a 500)
                 return JSONResponse(*CLIENT_GONE)
             except Exception as e:  # noqa: BLE001
@@ -3749,6 +3814,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                        [({}, st["evictions"])])]
             m.append(("basal_state_cache_snapshot_timestamp_seconds", "Unix time of the cache values above (0: none "
                       "read yet)", "gauge", [({}, cache_seen["at"])]))
+        if getattr(srv, "response_cache", None) is not None:  # --response-cache-mb
+            m += srv.response_cache.metrics()
         return PlainTextResponse(prometheus(m), media_type="text/plain; version=0.0.4")
 
     mcp_routes, mcp_run = mcp or ([], None)

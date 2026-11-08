@@ -248,6 +248,20 @@ benchmarking a GPU.
   (which span of the chosen line is the value, `<name>::s::<field>`) goes on the request's line, after the line
   decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
   ([NAVIGATE.md](NAVIGATE.md)).
+- `--response-cache-mb MB` (3.0; off by default) keeps the responses of decision requests (`/v1/systemone`,
+  `/v1/basal`, `/v1/decisions`) in memory, at most MB MiB, the least recently used dropped first, each at most
+  `--response-cache-ttl S` seconds (default 600). A request whose path and body bytes were answered before (HTTP 200)
+  gets **the same response bytes again**, without the engine, `usage` included (its `latency_ms` is that of the
+  request that computed it); the header `x-basal-cache` says `hit` or `miss`. The key is the sha256 of the path, the
+  body as sent and the server's identity (served model, revision and files, adapter, calibration, every option), so
+  every field of the request counts and the same request written with other spacing is another key. Errors are not
+  kept. A hit writes the request's `--log-decisions` lines again, with the time of the hit. `/metrics` counts hits,
+  misses, entries, bytes and evictions (`basal_response_cache_...`). Answers under load can move by ~1e-3 with the
+  batch they were in (bf16); a cached response repeats the one computed first. **Who shares it:** with `--api-keys`
+  the key the client presented is part of the entry's key, so clients of different keys never share an entry.
+  Without `--api-keys` the cache is shared by every client, and a client can tell (from `x-basal-cache` and the
+  time) whether the same request was answered before: keep it off where clients must not learn about each other's
+  requests.
 - `--rank-max-candidates N` (default 10,000): the most candidates of `rank` questions in one request (HTTP 422 above);
   every 50 of them are one engine request through the queue all clients share. [NAVIGATE.md](NAVIGATE.md)
 - **Status codes and load (2.3.1)**: an invalid request answers HTTP 422, the GPU out of memory 503 (retry later or
@@ -499,7 +513,9 @@ basal-serve exports:
   above it) and `basal_queue_oldest_seconds` (the oldest request waiting now);
 - with `--state-cache-gb` or `--prefix-cache on`: `basal_state_cache_bytes`, `_budget_bytes`, `_entries`,
   `_hits_total`, `_misses_total`, `_prefix_hits_total` and `_evictions_total` (all `basal_state_cache_...`). They
-  count cache lookups, not client requests.
+  count cache lookups, not client requests;
+- with `--response-cache-mb`: `basal_response_cache_hits_total`, `_misses_total`, `_entries`, `_bytes` and
+  `_evictions_total{reason="size" | "ttl"}` (client requests answered from the response cache, and the cache itself).
 
 The values are read when Prometheus scrapes: nothing is added to the request path, and nothing waits for the GPU. The
 state cache is read without waiting for its lock; while the engine holds it, the last values are reported again, and
