@@ -293,12 +293,15 @@ def check_body(body, max_branches=MAX_BRANCHES):
     check_branches(body["questions"], max_branches)
 
 
-def check_branches(questions, max_branches=MAX_BRANCHES, tasks_of=None):
+def check_branches(questions, max_branches=MAX_BRANCHES, tasks_of=None, later=0):
     """At most max_branches branches (branch_count) in a request's questions; tasks_of: the task questions they were
-    expanded from (each claim, unit or field a question of its own), named in the message."""
-    n = sum(branch_count(q) for q in questions.values())
+    expanded from (each claim, unit or field a question of its own), named in the message; later: the most decisions
+    the items of its extract list fields can take in their second round (3.0), counted with them before the run."""
+    n = sum(branch_count(q) for q in questions.values()) + later
     if n > max_branches:
         how = " (its task questions expanded)" if tasks_of else ""
+        if later:
+            how = f" (its task questions expanded, {later} of them the most decisions its list items can take)"
         raise RequestError(f"{n} branches{how} (a question counts 1, a multi question or a tool set one per label): "
                            f"more than this server's --max-branches {max_branches}")
 
@@ -2284,7 +2287,8 @@ class Server:
         orig, plans = body, None
         if any(tasks.is_task(q) for q in body["questions"].values()):  # classify / verify / compress / extract
             body, plans = tasks.expand(body, self.max_options)  # (each claim, unit or field: a question of its own)
-            check_branches(body["questions"], max_branches, tasks_of=plans)
+            check_branches(body["questions"], max_branches, tasks_of=plans,
+                           later=sum(p.get("later", 0) for p in plans.values()))
         qs = to_items("", body["questions"], self.max_options, force_lang=lang or "en")  # (read, nothing rendered)
         ask_gates(orig["questions"], qs)
         cap = getattr(self.backend, "max_codes", None)  # an engine that reads fewer option codes (Ollama: 20)

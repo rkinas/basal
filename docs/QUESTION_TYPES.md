@@ -138,9 +138,10 @@ for another model. Details: [TASKS.md](TASKS.md#compress).
    "fields": {"invoice_number": {"value": "FV/309/02/2026", "start": 15, "end": 29, "confidence": 0.96, ...}, ...}}
 ```
 JSON schema: nested objects, `string`, `number`, `integer`, `boolean`, `enum` / `oneOf` with `const`, arrays of enum
-values. Text fields are two decisions (the line, then the exact span), so values are always exact text of the document
-with character offsets; any field can be `null` (not stated). Not yet: arrays of strings or objects.
-Details: [TASKS.md](TASKS.md#extract).
+values, and (3.0) list fields: arrays of strings, numbers or objects, such as invoice lines. Text fields are two
+decisions (the line, then the exact span), so values are always exact text of the document with character offsets;
+any field can be `null` (not stated). A list field is a yes / no per line (is it an item?), then each item's fields
+over its line. Details: [TASKS.md](TASKS.md#extract), [list fields](TASKS.md#list-fields-line-items-30).
 
 ## rank
 ```json

@@ -80,7 +80,7 @@ def test_schema_leaves():
     assert [(p, k) for p, k, _ in leaves(schema)] == [
         ("number", "string"), ("seller.name", "string"), ("seller.vat_id", "string"), ("method", "enum"),
         ("risk", "enum"), ("paid", "boolean"), ("total", "number"), ("tags", "enum_list")]
-    with pytest.raises(ValueError, match="arrays are supported only with enum items"):
+    with pytest.raises(ValueError, match="its items are objects without properties"):
         list(leaves({"type": "object", "properties": {"lines": {"type": "array", "items": {"type": "object"}}}}))
 
 

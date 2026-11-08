@@ -311,7 +311,7 @@ def task_units(name, q, gold, state, lang=None):
     keys = task_types.field_keys(q.get("schema") or {})
     for path, kind, spec in task_types.leaves(q.get("schema") or {}):
         found, v = _at(gold, keys[path])
-        if found and kind != "enum_list":  # a label set has no certified threshold
+        if found and kind not in ("enum_list", "list"):  # (a label set or a list: no certified threshold)
             out.append((path, (kind, field_gold(path, kind, spec, v, lang))))
     if not out:
         raise ValueError("gold labels no field (enum, boolean, string, number or integer) of the schema")

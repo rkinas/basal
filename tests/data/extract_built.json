@@ -1,0 +1,1749 @@
+[
+ {
+  "round1": {
+   "inv::f::invoice_number": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: invoice number (the invoice number)?"
+   },
+   "inv::f::issue_date": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: issue date (the date of issue)?"
+   },
+   "inv::f::gross_total": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: gross total?"
+   },
+   "inv::f::items_count": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: items count?"
+   },
+   "inv::f::payment_method": {
+    "type": "choice",
+    "criteria": {
+     "transfer": "transfer",
+     "card": "card",
+     "cash": "cash",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "Jaka jest wartość pola: payment method?"
+   },
+   "inv::f::risk": {
+    "type": "choice",
+    "criteria": {
+     "low": "low (routine)",
+     "high": "high (check)",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "Jaka jest wartość pola: risk?"
+   },
+   "inv::f::paid": {
+    "type": "choice",
+    "instructions": "Jaka jest wartość pola: paid?",
+    "criteria": {
+     "true": "Tak",
+     "false": "Nie",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide"
+   },
+   "inv::f::tags": {
+    "type": "multi",
+    "criteria": {
+     "urgent": "urgent",
+     "foreign": "foreign",
+     "1": "1",
+     "\"1\"": "1"
+    },
+    "instructions": "Które wartości ma pole: tags?"
+   },
+   "inv::f::seller.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: seller / name?"
+   },
+   "inv::f::seller.tax_id": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: seller / tax id?"
+   },
+   "inv::f::customer.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: customer / name?"
+   }
+  },
+  "round2": {
+   "state": "FAKTURA VAT nr FV/309/02/2026\nData wystawienia: 03.02.2026\nSprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67\nNabywca: Kowalski i Syn s.c., NIP 7740001122\nRazem netto: 1 000,00 zł\nVAT 23%: 230,00 zł\nRazem brutto: 1 230,00 zł\nForma płatności: przelew\nTermin płatności: 14 dni\nNr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+   "questions": {
+    "inv::s::invoice_number": {
+     "type": "choice",
+     "criteria": {
+      "S0": "FAKTURA VAT nr FV/309/02/2026",
+      "S1": "FAKTURA",
+      "S2": "FAKTURA VAT",
+      "S3": "FAKTURA VAT nr",
+      "S4": "VAT",
+      "S5": "VAT nr",
+      "S6": "VAT nr FV/309/02/2026",
+      "S7": "nr",
+      "S8": "nr FV/309/02/2026",
+      "S9": "FV/309/02/2026",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „FAKTURA VAT nr FV/309/02/2026”\nKtóry fragment tej linii to dokładnie wartość pola: invoice number (the invoice number)?"
+    },
+    "inv::s::issue_date": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Nabywca: Kowalski i Syn s.c.",
+      "S1": "Kowalski i Syn s.c.",
+      "S2": "NIP 7740001122",
+      "S3": "Nabywca",
+      "S4": "Nabywca: Kowalski",
+      "S5": "Nabywca: Kowalski i",
+      "S6": "Nabywca: Kowalski i Syn",
+      "S7": "Nabywca: Kowalski i Syn s.c., NIP",
+      "S8": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+      "S9": "Kowalski",
+      "S10": "Kowalski i",
+      "S11": "Kowalski i Syn",
+      "S12": "Kowalski i Syn s.c., NIP",
+      "S13": "Kowalski i Syn s.c., NIP 7740001122",
+      "S14": "i",
+      "S15": "i Syn",
+      "S16": "i Syn s.c.",
+      "S17": "i Syn s.c., NIP",
+      "S18": "i Syn s.c., NIP 7740001122",
+      "S19": "Syn",
+      "S20": "Syn s.c.",
+      "S21": "Syn s.c., NIP",
+      "S22": "Syn s.c., NIP 7740001122",
+      "S23": "s.c.",
+      "S24": "s.c., NIP",
+      "S25": "s.c., NIP 7740001122",
+      "S26": "NIP",
+      "S27": "7740001122",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Nabywca: Kowalski i Syn s.c., NIP 7740001122”\nKtóry fragment tej linii to dokładnie wartość pola: issue date (the date of issue)?"
+    },
+    "inv::s::gross_total": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Razem brutto: 1 230",
+      "S1": "1 230",
+      "S2": "00 zł",
+      "S3": "Razem",
+      "S4": "Razem brutto",
+      "S5": "Razem brutto: 1",
+      "S6": "Razem brutto: 1 230,00",
+      "S7": "Razem brutto: 1 230,00 zł",
+      "S8": "brutto",
+      "S9": "brutto: 1",
+      "S10": "brutto: 1 230,00",
+      "S11": "brutto: 1 230,00 zł",
+      "S12": "1",
+      "S13": "1 230,00",
+      "S14": "1 230,00 zł",
+      "S15": "230,00",
+      "S16": "230,00 zł",
+      "S17": "zł",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Razem brutto: 1 230,00 zł”\nKtóry fragment tej linii to dokładnie wartość pola: gross total?"
+    },
+    "inv::s::seller.tax_id": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Razem netto: 1 000",
+      "S1": "1 000",
+      "S2": "00 zł",
+      "S3": "Razem",
+      "S4": "Razem netto",
+      "S5": "Razem netto: 1",
+      "S6": "Razem netto: 1 000,00",
+      "S7": "Razem netto: 1 000,00 zł",
+      "S8": "netto",
+      "S9": "netto: 1",
+      "S10": "netto: 1 000,00",
+      "S11": "netto: 1 000,00 zł",
+      "S12": "1",
+      "S13": "1 000,00",
+      "S14": "1 000,00 zł",
+      "S15": "000,00",
+      "S16": "000,00 zł",
+      "S17": "zł",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Razem netto: 1 000,00 zł”\nKtóry fragment tej linii to dokładnie wartość pola: seller / tax id?"
+    },
+    "inv::s::customer.name": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Forma płatności: przelew",
+      "S1": "przelew",
+      "S2": "Forma",
+      "S3": "Forma płatności",
+      "S4": "płatności",
+      "S5": "płatności: przelew",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Forma płatności: przelew”\nKtóry fragment tej linii to dokładnie wartość pola: customer / name?"
+    }
+   }
+  }
+ },
+ {
+  "round1": {
+   "inv::f::invoice_number": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhich line of the document gives the value of the field: invoice number (the invoice number)?"
+   },
+   "inv::f::issue_date": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhich line of the document gives the value of the field: issue date (the date of issue)?"
+   },
+   "inv::f::gross_total": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhich line of the document gives the value of the field: gross total?"
+   },
+   "inv::f::items_count": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhich line of the document gives the value of the field: items count?"
+   },
+   "inv::f::payment_method": {
+    "type": "choice",
+    "criteria": {
+     "transfer": "transfer",
+     "card": "card",
+     "cash": "cash",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhat is the value of the field: payment method?"
+   },
+   "inv::f::risk": {
+    "type": "choice",
+    "criteria": {
+     "low": "low (routine)",
+     "high": "high (check)",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhat is the value of the field: risk?"
+   },
+   "inv::f::paid": {
+    "type": "choice",
+    "instructions": "Read the invoice.\nWhat is the value of the field: paid?",
+    "criteria": {
+     "true": "Yes",
+     "false": "No",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide"
+   },
+   "inv::f::tags": {
+    "type": "multi",
+    "criteria": {
+     "urgent": "urgent",
+     "foreign": "foreign",
+     "1": "1",
+     "\"1\"": "1"
+    },
+    "instructions": "Read the invoice.\nWhich values does the field have: tags?"
+   },
+   "inv::f::seller.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhich line of the document gives the value of the field: seller / name?"
+   },
+   "inv::f::seller.tax_id": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhich line of the document gives the value of the field: seller / tax id?"
+   },
+   "inv::f::customer.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Read the invoice.\nWhich line of the document gives the value of the field: customer / name?"
+   }
+  },
+  "round2": {
+   "state": "Invoice no: INV-2026-0042\nDate: 2026-02-03\nSeller: Northwind Ltd, 12 High St, London\nBuyer: Contoso plc\nSubtotal: 1,000.00 GBP\nVAT 20%: 200.00\nTotal: 1,200.00 GBP\nPaid by card | Ref 88231\nThank you!",
+   "questions": {
+    "inv::s::invoice_number": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Invoice no: INV-2026-0042",
+      "S1": "INV-2026-0042",
+      "S2": "Invoice",
+      "S3": "Invoice no",
+      "S4": "no",
+      "S5": "no: INV-2026-0042",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Read the invoice.\nLine: \"Invoice no: INV-2026-0042\"\nWhich part of this line is exactly the value of the field: invoice number (the invoice number)?"
+    },
+    "inv::s::issue_date": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Buyer: Contoso plc",
+      "S1": "Contoso plc",
+      "S2": "Buyer",
+      "S3": "Buyer: Contoso",
+      "S4": "Contoso",
+      "S5": "plc",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Read the invoice.\nLine: \"Buyer: Contoso plc\"\nWhich part of this line is exactly the value of the field: issue date (the date of issue)?"
+    },
+    "inv::s::gross_total": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Total: 1",
+      "S1": "1",
+      "S2": "200.00 GBP",
+      "S3": "Total",
+      "S4": "Total: 1,200.00",
+      "S5": "Total: 1,200.00 GBP",
+      "S6": "1,200.00",
+      "S7": "1,200.00 GBP",
+      "S8": "GBP",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Read the invoice.\nLine: \"Total: 1,200.00 GBP\"\nWhich part of this line is exactly the value of the field: gross total?"
+    },
+    "inv::s::seller.tax_id": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Total: 1",
+      "S1": "1",
+      "S2": "200.00 GBP",
+      "S3": "Total",
+      "S4": "Total: 1,200.00",
+      "S5": "Total: 1,200.00 GBP",
+      "S6": "1,200.00",
+      "S7": "1,200.00 GBP",
+      "S8": "GBP",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Read the invoice.\nLine: \"Total: 1,200.00 GBP\"\nWhich part of this line is exactly the value of the field: seller / tax id?"
+    },
+    "inv::s::customer.name": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Invoice no: INV-2026-0042",
+      "S1": "INV-2026-0042",
+      "S2": "Invoice",
+      "S3": "Invoice no",
+      "S4": "no",
+      "S5": "no: INV-2026-0042",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Read the invoice.\nLine: \"Invoice no: INV-2026-0042\"\nWhich part of this line is exactly the value of the field: customer / name?"
+    }
+   }
+  }
+ },
+ {
+  "round1": {
+   "inv::f::invoice_number": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: invoice number (the invoice number)?"
+   },
+   "inv::f::issue_date": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: issue date (the date of issue)?"
+   },
+   "inv::f::gross_total": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: gross total?"
+   },
+   "inv::f::items_count": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: items count?"
+   },
+   "inv::f::payment_method": {
+    "type": "choice",
+    "criteria": {
+     "transfer": "transfer",
+     "card": "card",
+     "cash": "cash",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "Jaka jest wartość pola: payment method?"
+   },
+   "inv::f::risk": {
+    "type": "choice",
+    "criteria": {
+     "low": "low (routine)",
+     "high": "high (check)",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "Jaka jest wartość pola: risk?"
+   },
+   "inv::f::paid": {
+    "type": "choice",
+    "instructions": "Jaka jest wartość pola: paid?",
+    "criteria": {
+     "true": "Tak",
+     "false": "Nie",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide"
+   },
+   "inv::f::tags": {
+    "type": "multi",
+    "criteria": {
+     "urgent": "urgent",
+     "foreign": "foreign",
+     "1": "1",
+     "\"1\"": "1"
+    },
+    "instructions": "Które wartości ma pole: tags?"
+   },
+   "inv::f::seller.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: seller / name?"
+   },
+   "inv::f::seller.tax_id": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: seller / tax id?"
+   },
+   "inv::f::customer.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: customer / name?"
+   }
+  },
+  "round2": {
+   "state": "Invoice no: INV-2026-0042\nDate: 2026-02-03\nSeller: Northwind Ltd, 12 High St, London\nBuyer: Contoso plc\nSubtotal: 1,000.00 GBP\nVAT 20%: 200.00\nTotal: 1,200.00 GBP\nPaid by card | Ref 88231\nThank you!",
+   "lang": "pl",
+   "questions": {
+    "inv::s::invoice_number": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Invoice no: INV-2026-0042",
+      "S1": "INV-2026-0042",
+      "S2": "Invoice",
+      "S3": "Invoice no",
+      "S4": "no",
+      "S5": "no: INV-2026-0042",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Invoice no: INV-2026-0042”\nKtóry fragment tej linii to dokładnie wartość pola: invoice number (the invoice number)?"
+    },
+    "inv::s::issue_date": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Buyer: Contoso plc",
+      "S1": "Contoso plc",
+      "S2": "Buyer",
+      "S3": "Buyer: Contoso",
+      "S4": "Contoso",
+      "S5": "plc",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Buyer: Contoso plc”\nKtóry fragment tej linii to dokładnie wartość pola: issue date (the date of issue)?"
+    },
+    "inv::s::gross_total": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Total: 1",
+      "S1": "1",
+      "S2": "200.00 GBP",
+      "S3": "Total",
+      "S4": "Total: 1,200.00",
+      "S5": "Total: 1,200.00 GBP",
+      "S6": "1,200.00",
+      "S7": "1,200.00 GBP",
+      "S8": "GBP",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Total: 1,200.00 GBP”\nKtóry fragment tej linii to dokładnie wartość pola: gross total?"
+    },
+    "inv::s::seller.tax_id": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Total: 1",
+      "S1": "1",
+      "S2": "200.00 GBP",
+      "S3": "Total",
+      "S4": "Total: 1,200.00",
+      "S5": "Total: 1,200.00 GBP",
+      "S6": "1,200.00",
+      "S7": "1,200.00 GBP",
+      "S8": "GBP",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Total: 1,200.00 GBP”\nKtóry fragment tej linii to dokładnie wartość pola: seller / tax id?"
+    },
+    "inv::s::customer.name": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Invoice no: INV-2026-0042",
+      "S1": "INV-2026-0042",
+      "S2": "Invoice",
+      "S3": "Invoice no",
+      "S4": "no",
+      "S5": "no: INV-2026-0042",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Invoice no: INV-2026-0042”\nKtóry fragment tej linii to dokładnie wartość pola: customer / name?"
+    }
+   }
+  }
+ },
+ {
+  "round1": {
+   "x::f::first_item": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Row 0: item 0, qty 1, price 0.50 Row 1: item 1, qty 2, price 3.50",
+     "L1": "Row 2: item 2, qty 3, price 6.50 Row 3: item 3, qty 4, price 9.50",
+     "L2": "Row 4: item 4, qty 5, price 12.50 Row 5: item 5, qty 1, price 15.50",
+     "L3": "Row 6: item 6, qty 2, price 18.50 Row 7: item 0, qty 3, price 21.50",
+     "L4": "Row 8: item 1, qty 4, price 24.50 Row 9: item 2, qty 5, price 27.50",
+     "L5": "Row 10: item 3, qty 1, price 30.50 Row 11: item 4, qty 2, price 33.50",
+     "L6": "Row 12: item 5, qty 3, price 36.50 Row 13: item 6, qty 4, price 39.50",
+     "L7": "Row 14: item 0, qty 5, price 42.50 Row 15: item 1, qty 1, price 45.50",
+     "L8": "Row 16: item 2, qty 2, price 48.50 Row 17: item 3, qty 3, price 51.50",
+     "L9": "Row 18: item 4, qty 4, price 54.50 Row 19: item 5, qty 5, price 57.50",
+     "L10": "Row 20: item 6, qty 1, price 60.50 Row 21: item 0, qty 2, price 63.50",
+     "L11": "Row 22: item 1, qty 3, price 66.50 Row 23: item 2, qty 4, price 69.50",
+     "L12": "Row 24: item 3, qty 5, price 72.50 Row 25: item 4, qty 1, price 75.50",
+     "L13": "Row 26: item 5, qty 2, price 78.50 Row 27: item 6, qty 3, price 81.50",
+     "L14": "Row 28: item 0, qty 4, price 84.50 Row 29: item 1, qty 5, price 87.50",
+     "L15": "Row 30: item 2, qty 1, price 90.50 Row 31: item 3, qty 2, price 93.50",
+     "L16": "Row 32: item 4, qty 3, price 96.50 Row 33: item 5, qty 4, price 99.50",
+     "L17": "Row 34: item 6, qty 5, price 102.50 Row 35: item 0, qty 1, price 105.50",
+     "L18": "Row 36: item 1, qty 2, price 108.50 Row 37: item 2, qty 3, price 111.50",
+     "L19": "Row 38: item 3, qty 4, price 114.50 Row 39: item 4, qty 5, price 117.50",
+     "L20": "Row 40: item 5, qty 1, price 120.50 Row 41: item 6, qty 2, price 123.50",
+     "L21": "Row 42: item 0, qty 3, price 126.50 Row 43: item 1, qty 4, price 129.50",
+     "L22": "Row 44: item 2, qty 5, price 132.50 Row 45: item 3, qty 1, price 135.50",
+     "L23": "Row 46: item 4, qty 2, price 138.50 Row 47: item 5, qty 3, price 141.50",
+     "L24": "Row 48: item 6, qty 4, price 144.50 Row 49: item 0, qty 5, price 147.50",
+     "L25": "Row 50: item 1, qty 1, price 150.50 Row 51: item 2, qty 2, price 153.50",
+     "L26": "Row 52: item 3, qty 3, price 156.50 Row 53: item 4, qty 4, price 159.50",
+     "L27": "Row 54: item 5, qty 5, price 162.50 Row 55: item 6, qty 1, price 165.50",
+     "L28": "Row 56: item 0, qty 2, price 168.50 Row 57: item 1, qty 3, price 171.50",
+     "L29": "Row 58: item 2, qty 4, price 174.50 Row 59: item 3, qty 5, price 177.50",
+     "L30": "Row 60: item 4, qty 1, price 180.50 Row 61: item 5, qty 2, price 183.50",
+     "L31": "Row 62: item 6, qty 3, price 186.50 Row 63: item 0, qty 4, price 189.50",
+     "L32": "Row 64: item 1, qty 5, price 192.50 Row 65: item 2, qty 1, price 195.50",
+     "L33": "Row 66: item 3, qty 2, price 198.50 Row 67: item 4, qty 3, price 201.50",
+     "L34": "Row 68: item 5, qty 4, price 204.50 Row 69: item 6, qty 5, price 207.50",
+     "L35": "Row 70: item 0, qty 1, price 210.50 Row 71: item 1, qty 2, price 213.50",
+     "L36": "Row 72: item 2, qty 3, price 216.50 Row 73: item 3, qty 4, price 219.50",
+     "L37": "Row 74: item 4, qty 5, price 222.50 Row 75: item 5, qty 1, price 225.50",
+     "L38": "Row 76: item 6, qty 2, price 228.50 Row 77: item 0, qty 3, price 231.50",
+     "L39": "Row 78: item 1, qty 4, price 234.50 Row 79: item 2, qty 5, price 237.50",
+     "L40": "Row 80: item 3, qty 1, price 240.50 Row 81: item 4, qty 2, price 243.50",
+     "L41": "Row 82: item 5, qty 3, price 246.50 Row 83: item 6, qty 4, price 249.50",
+     "L42": "Row 84: item 0, qty 5, price 252.50 Row 85: item 1, qty 1, price 255.50",
+     "L43": "Row 86: item 2, qty 2, price 258.50 Row 87: item 3, qty 3, price 261.50",
+     "L44": "Row 88: item 4, qty 4, price 264.50 Row 89: item 5, qty 5, price 267.50",
+     "L45": "Row 90: item 6, qty 1, price 270.50 Row 91: item 0, qty 2, price 273.50",
+     "L46": "Row 92: item 1, qty 3, price 276.50 Row 93: item 2, qty 4, price 279.50",
+     "L47": "Row 94: item 3, qty 5, price 282.50 Row 95: item 4, qty 1, price 285.50",
+     "L48": "Row 96: item 5, qty 2, price 288.50 Row 97: item 6, qty 3, price 291.50",
+     "L49": "Row 98: item 0, qty 4, price 294.50 Row 99: item 1, qty 5, price 297.50",
+     "L50": "Row 100: item 2, qty 1, price 300.50 Row 101: item 3, qty 2, price 303.50",
+     "L51": "Row 102: item 4, qty 3, price 306.50 Row 103: item 5, qty 4, price 309.50",
+     "L52": "Row 104: item 6, qty 5, price 312.50 Row 105: item 0, qty 1, price 315.50",
+     "L53": "Row 106: item 1, qty 2, price 318.50 Row 107: item 2, qty 3, price 321.50",
+     "L54": "Row 108: item 3, qty 4, price 324.50 Row 109: item 4, qty 5, price 327.50",
+     "L55": "Row 110: item 5, qty 1, price 330.50 Row 111: item 6, qty 2, price 333.50",
+     "L56": "Row 112: item 0, qty 3, price 336.50 Row 113: item 1, qty 4, price 339.50",
+     "L57": "Row 114: item 2, qty 5, price 342.50 Row 115: item 3, qty 1, price 345.50",
+     "L58": "Row 116: item 4, qty 2, price 348.50 Row 117: item 5, qty 3, price 351.50",
+     "L59": "Row 118: item 6, qty 4, price 354.50 Row 119: item 0, qty 5, price 357.50",
+     "L60": "Row 120: item 1, qty 1, price 360.50 Row 121: item 2, qty 2, price 363.50",
+     "L61": "Row 122: item 3, qty 3, price 366.50 Row 123: item 4, qty 4, price 369.50",
+     "L62": "Row 124: item 5, qty 5, price 372.50 Row 125: item 6, qty 1, price 375.50",
+     "L63": "Row 126: item 0, qty 2, price 378.50 Row 127: item 1, qty 3, price 381.50",
+     "L64": "Row 128: item 2, qty 4, price 384.50 Row 129: item 3, qty 5, price 387.50",
+     "L65": "Row 130: item 4, qty 1, price 390.50 Row 131: item 5, qty 2, price 393.50",
+     "L66": "Row 132: item 6, qty 3, price 396.50 Row 133: item 0, qty 4, price 399.50",
+     "L67": "Row 134: item 1, qty 5, price 402.50 Row 135: item 2, qty 1, price 405.50",
+     "L68": "Row 136: item 3, qty 2, price 408.50 Row 137: item 4, qty 3, price 411.50",
+     "L69": "Row 138: item 5, qty 4, price 414.50 Row 139: item 6, qty 5, price 417.50",
+     "L70": "Row 140: item 0, qty 1, price 420.50 Row 141: item 1, qty 2, price 423.50",
+     "L71": "Row 142: item 2, qty 3, price 426.50 Row 143: item 3, qty 4, price 429.50",
+     "L72": "Row 144: item 4, qty 5, price 432.50 Row 145: item 5, qty 1, price 435.50",
+     "L73": "Row 146: item 6, qty 2, price 438.50 Row 147: item 0, qty 3, price 441.50",
+     "L74": "Row 148: item 1, qty 4, price 444.50 Row 149: item 2, qty 5, price 447.50",
+     "L75": "Row 150: item 3, qty 1, price 450.50 Row 151: item 4, qty 2, price 453.50",
+     "L76": "Row 152: item 5, qty 3, price 456.50 Row 153: item 6, qty 4, price 459.50",
+     "L77": "Row 154: item 0, qty 5, price 462.50 Row 155: item 1, qty 1, price 465.50",
+     "L78": "Row 156: item 2, qty 2, price 468.50 Row 157: item 3, qty 3, price 471.50",
+     "L79": "Row 158: item 4, qty 4, price 474.50 Row 159: item 5, qty 5, price 477.50",
+     "L80": "Row 160: item 6, qty 1, price 480.50 Row 161: item 0, qty 2, price 483.50",
+     "L81": "Row 162: item 1, qty 3, price 486.50 Row 163: item 2, qty 4, price 489.50",
+     "L82": "Row 164: item 3, qty 5, price 492.50 Row 165: item 4, qty 1, price 495.50",
+     "L83": "Row 166: item 5, qty 2, price 498.50 Row 167: item 6, qty 3, price 501.50",
+     "L84": "Row 168: item 0, qty 4, price 504.50 Row 169: item 1, qty 5, price 507.50",
+     "L85": "Row 170: item 2, qty 1, price 510.50 Row 171: item 3, qty 2, price 513.50",
+     "L86": "Row 172: item 4, qty 3, price 516.50 Row 173: item 5, qty 4, price 519.50",
+     "L87": "Row 174: item 6, qty 5, price 522.50 Row 175: item 0, qty 1, price 525.50",
+     "L88": "Row 176: item 1, qty 2, price 528.50 Row 177: item 2, qty 3, price 531.50",
+     "L89": "Row 178: item 3, qty 4, price 534.50 Row 179: item 4, qty 5, price 537.50",
+     "L90": "Row 180: item 5, qty 1, price 540.50 Row 181: item 6, qty 2, price 543.50",
+     "L91": "Row 182: item 0, qty 3, price 546.50 Row 183: item 1, qty 4, price 549.50",
+     "L92": "Row 184: item 2, qty 5, price 552.50 Row 185: item 3, qty 1, price 555.50",
+     "L93": "Row 186: item 4, qty 2, price 558.50 Row 187: item 5, qty 3, price 561.50",
+     "L94": "Row 188: item 6, qty 4, price 564.50 Row 189: item 0, qty 5, price 567.50",
+     "L95": "Row 190: item 1, qty 1, price 570.50 Row 191: item 2, qty 2, price 573.50",
+     "L96": "Row 192: item 3, qty 3, price 576.50 Row 193: item 4, qty 4, price 579.50",
+     "L97": "Row 194: item 5, qty 5, price 582.50 Row 195: item 6, qty 1, price 585.50",
+     "L98": "Row 196: item 0, qty 2, price 588.50 Row 197: item 1, qty 3, price 591.50",
+     "L99": "Row 198: item 2, qty 4, price 594.50 Row 199: item 3, qty 5, price 597.50",
+     "L100": "Row 200: item 4, qty 1, price 600.50 Row 201: item 5, qty 2, price 603.50",
+     "L101": "Row 202: item 6, qty 3, price 606.50 Row 203: item 0, qty 4, price 609.50",
+     "L102": "Row 204: item 1, qty 5, price 612.50 Row 205: item 2, qty 1, price 615.50",
+     "L103": "Row 206: item 3, qty 2, price 618.50 Row 207: item 4, qty 3, price 621.50",
+     "L104": "Row 208: item 5, qty 4, price 624.50 Row 209: item 6, qty 5, price 627.50",
+     "L105": "Row 210: item 0, qty 1, price 630.50 Row 211: item 1, qty 2, price 633.50",
+     "L106": "Row 212: item 2, qty 3, price 636.50 Row 213: item 3, qty 4, price 639.50",
+     "L107": "Row 214: item 4, qty 5, price 642.50 Row 215: item 5, qty 1, price 645.50",
+     "L108": "Row 216: item 6, qty 2, price 648.50 Row 217: item 0, qty 3, price 651.50",
+     "L109": "Row 218: item 1, qty 4, price 654.50 Row 219: item 2, qty 5, price 657.50",
+     "L110": "Row 220: item 3, qty 1, price 660.50 Row 221: item 4, qty 2, price 663.50",
+     "L111": "Row 222: item 5, qty 3, price 666.50 Row 223: item 6, qty 4, price 669.50",
+     "L112": "Row 224: item 0, qty 5, price 672.50 Row 225: item 1, qty 1, price 675.50",
+     "L113": "Row 226: item 2, qty 2, price 678.50 Row 227: item 3, qty 3, price 681.50",
+     "L114": "Row 228: item 4, qty 4, price 684.50 Row 229: item 5, qty 5, price 687.50",
+     "L115": "Row 230: item 6, qty 1, price 690.50 Row 231: item 0, qty 2, price 693.50",
+     "L116": "Row 232: item 1, qty 3, price 696.50 Row 233: item 2, qty 4, price 699.50",
+     "L117": "Row 234: item 3, qty 5, price 702.50 Row 235: item 4, qty 1, price 705.50",
+     "L118": "Row 236: item 5, qty 2, price 708.50 Row 237: item 6, qty 3, price 711.50",
+     "L119": "Row 238: item 0, qty 4, price 714.50 Row 239: item 1, qty 5, price 717.50",
+     "L120": "Row 240: item 2, qty 1, price 720.50 Row 241: item 3, qty 2, price 723.50",
+     "L121": "Row 242: item 4, qty 3, price 726.50 Row 243: item 5, qty 4, price 729.50",
+     "L122": "Row 244: item 6, qty 5, price 732.50 Row 245: item 0, qty 1, price 735.50",
+     "L123": "Row 246: item 1, qty 2, price 738.50 Row 247: item 2, qty 3, price 741.50",
+     "L124": "Row 248: item 3, qty 4, price 744.50 Row 249: item 4, qty 5, price 747.50",
+     "L125": "Row 250: item 5, qty 1, price 750.50 Row 251: item 6, qty 2, price 753.50",
+     "L126": "Row 252: item 0, qty 3, price 756.50 Row 253: item 1, qty 4, price 759.50",
+     "L127": "Row 254: item 2, qty 5, price 762.50 Row 255: item 3, qty 1, price 765.50",
+     "L128": "Row 256: item 4, qty 2, price 768.50 Row 257: item 5, qty 3, price 771.50",
+     "L129": "Row 258: item 6, qty 4, price 774.50 Row 259: item 0, qty 5, price 777.50",
+     "L130": "Row 260: item 1, qty 1, price 780.50 Row 261: item 2, qty 2, price 783.50",
+     "L131": "Row 262: item 3, qty 3, price 786.50 Row 263: item 4, qty 4, price 789.50",
+     "L132": "Row 264: item 5, qty 5, price 792.50 Row 265: item 6, qty 1, price 795.50",
+     "L133": "Row 266: item 0, qty 2, price 798.50 Row 267: item 1, qty 3, price 801.50",
+     "L134": "Row 268: item 2, qty 4, price 804.50 Row 269: item 3, qty 5, price 807.50",
+     "L135": "Row 270: item 4, qty 1, price 810.50 Row 271: item 5, qty 2, price 813.50",
+     "L136": "Row 272: item 6, qty 3, price 816.50 Row 273: item 0, qty 4, price 819.50",
+     "L137": "Row 274: item 1, qty 5, price 822.50 Row 275: item 2, qty 1, price 825.50",
+     "L138": "Row 276: item 3, qty 2, price 828.50 Row 277: item 4, qty 3, price 831.50",
+     "L139": "Row 278: item 5, qty 4, price 834.50 Row 279: item 6, qty 5, price 837.50",
+     "L140": "Row 280: item 0, qty 1, price 840.50 Row 281: item 1, qty 2, price 843.50",
+     "L141": "Row 282: item 2, qty 3, price 846.50 Row 283: item 3, qty 4, price 849.50",
+     "L142": "Row 284: item 4, qty 5, price 852.50 Row 285: item 5, qty 1, price 855.50",
+     "L143": "Row 286: item 6, qty 2, price 858.50 Row 287: item 0, qty 3, price 861.50",
+     "L144": "Row 288: item 1, qty 4, price 864.50 Row 289: item 2, qty 5, price 867.50",
+     "L145": "Row 290: item 3, qty 1, price 870.50 Row 291: item 4, qty 2, price 873.50",
+     "L146": "Row 292: item 5, qty 3, price 876.50 Row 293: item 6, qty 4, price 879.50",
+     "L147": "Row 294: item 0, qty 5, price 882.50 Row 295: item 1, qty 1, price 885.50",
+     "L148": "Row 296: item 2, qty 2, price 888.50 Row 297: item 3, qty 3, price 891.50",
+     "L149": "Row 298: item 4, qty 4, price 894.50 Row 299: item 5, qty 5, price 897.50",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Which line of the document gives the value of the field: first item?"
+   },
+   "x::f::price": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Row 0: item 0, qty 1, price 0.50 Row 1: item 1, qty 2, price 3.50",
+     "L1": "Row 2: item 2, qty 3, price 6.50 Row 3: item 3, qty 4, price 9.50",
+     "L2": "Row 4: item 4, qty 5, price 12.50 Row 5: item 5, qty 1, price 15.50",
+     "L3": "Row 6: item 6, qty 2, price 18.50 Row 7: item 0, qty 3, price 21.50",
+     "L4": "Row 8: item 1, qty 4, price 24.50 Row 9: item 2, qty 5, price 27.50",
+     "L5": "Row 10: item 3, qty 1, price 30.50 Row 11: item 4, qty 2, price 33.50",
+     "L6": "Row 12: item 5, qty 3, price 36.50 Row 13: item 6, qty 4, price 39.50",
+     "L7": "Row 14: item 0, qty 5, price 42.50 Row 15: item 1, qty 1, price 45.50",
+     "L8": "Row 16: item 2, qty 2, price 48.50 Row 17: item 3, qty 3, price 51.50",
+     "L9": "Row 18: item 4, qty 4, price 54.50 Row 19: item 5, qty 5, price 57.50",
+     "L10": "Row 20: item 6, qty 1, price 60.50 Row 21: item 0, qty 2, price 63.50",
+     "L11": "Row 22: item 1, qty 3, price 66.50 Row 23: item 2, qty 4, price 69.50",
+     "L12": "Row 24: item 3, qty 5, price 72.50 Row 25: item 4, qty 1, price 75.50",
+     "L13": "Row 26: item 5, qty 2, price 78.50 Row 27: item 6, qty 3, price 81.50",
+     "L14": "Row 28: item 0, qty 4, price 84.50 Row 29: item 1, qty 5, price 87.50",
+     "L15": "Row 30: item 2, qty 1, price 90.50 Row 31: item 3, qty 2, price 93.50",
+     "L16": "Row 32: item 4, qty 3, price 96.50 Row 33: item 5, qty 4, price 99.50",
+     "L17": "Row 34: item 6, qty 5, price 102.50 Row 35: item 0, qty 1, price 105.50",
+     "L18": "Row 36: item 1, qty 2, price 108.50 Row 37: item 2, qty 3, price 111.50",
+     "L19": "Row 38: item 3, qty 4, price 114.50 Row 39: item 4, qty 5, price 117.50",
+     "L20": "Row 40: item 5, qty 1, price 120.50 Row 41: item 6, qty 2, price 123.50",
+     "L21": "Row 42: item 0, qty 3, price 126.50 Row 43: item 1, qty 4, price 129.50",
+     "L22": "Row 44: item 2, qty 5, price 132.50 Row 45: item 3, qty 1, price 135.50",
+     "L23": "Row 46: item 4, qty 2, price 138.50 Row 47: item 5, qty 3, price 141.50",
+     "L24": "Row 48: item 6, qty 4, price 144.50 Row 49: item 0, qty 5, price 147.50",
+     "L25": "Row 50: item 1, qty 1, price 150.50 Row 51: item 2, qty 2, price 153.50",
+     "L26": "Row 52: item 3, qty 3, price 156.50 Row 53: item 4, qty 4, price 159.50",
+     "L27": "Row 54: item 5, qty 5, price 162.50 Row 55: item 6, qty 1, price 165.50",
+     "L28": "Row 56: item 0, qty 2, price 168.50 Row 57: item 1, qty 3, price 171.50",
+     "L29": "Row 58: item 2, qty 4, price 174.50 Row 59: item 3, qty 5, price 177.50",
+     "L30": "Row 60: item 4, qty 1, price 180.50 Row 61: item 5, qty 2, price 183.50",
+     "L31": "Row 62: item 6, qty 3, price 186.50 Row 63: item 0, qty 4, price 189.50",
+     "L32": "Row 64: item 1, qty 5, price 192.50 Row 65: item 2, qty 1, price 195.50",
+     "L33": "Row 66: item 3, qty 2, price 198.50 Row 67: item 4, qty 3, price 201.50",
+     "L34": "Row 68: item 5, qty 4, price 204.50 Row 69: item 6, qty 5, price 207.50",
+     "L35": "Row 70: item 0, qty 1, price 210.50 Row 71: item 1, qty 2, price 213.50",
+     "L36": "Row 72: item 2, qty 3, price 216.50 Row 73: item 3, qty 4, price 219.50",
+     "L37": "Row 74: item 4, qty 5, price 222.50 Row 75: item 5, qty 1, price 225.50",
+     "L38": "Row 76: item 6, qty 2, price 228.50 Row 77: item 0, qty 3, price 231.50",
+     "L39": "Row 78: item 1, qty 4, price 234.50 Row 79: item 2, qty 5, price 237.50",
+     "L40": "Row 80: item 3, qty 1, price 240.50 Row 81: item 4, qty 2, price 243.50",
+     "L41": "Row 82: item 5, qty 3, price 246.50 Row 83: item 6, qty 4, price 249.50",
+     "L42": "Row 84: item 0, qty 5, price 252.50 Row 85: item 1, qty 1, price 255.50",
+     "L43": "Row 86: item 2, qty 2, price 258.50 Row 87: item 3, qty 3, price 261.50",
+     "L44": "Row 88: item 4, qty 4, price 264.50 Row 89: item 5, qty 5, price 267.50",
+     "L45": "Row 90: item 6, qty 1, price 270.50 Row 91: item 0, qty 2, price 273.50",
+     "L46": "Row 92: item 1, qty 3, price 276.50 Row 93: item 2, qty 4, price 279.50",
+     "L47": "Row 94: item 3, qty 5, price 282.50 Row 95: item 4, qty 1, price 285.50",
+     "L48": "Row 96: item 5, qty 2, price 288.50 Row 97: item 6, qty 3, price 291.50",
+     "L49": "Row 98: item 0, qty 4, price 294.50 Row 99: item 1, qty 5, price 297.50",
+     "L50": "Row 100: item 2, qty 1, price 300.50 Row 101: item 3, qty 2, price 303.50",
+     "L51": "Row 102: item 4, qty 3, price 306.50 Row 103: item 5, qty 4, price 309.50",
+     "L52": "Row 104: item 6, qty 5, price 312.50 Row 105: item 0, qty 1, price 315.50",
+     "L53": "Row 106: item 1, qty 2, price 318.50 Row 107: item 2, qty 3, price 321.50",
+     "L54": "Row 108: item 3, qty 4, price 324.50 Row 109: item 4, qty 5, price 327.50",
+     "L55": "Row 110: item 5, qty 1, price 330.50 Row 111: item 6, qty 2, price 333.50",
+     "L56": "Row 112: item 0, qty 3, price 336.50 Row 113: item 1, qty 4, price 339.50",
+     "L57": "Row 114: item 2, qty 5, price 342.50 Row 115: item 3, qty 1, price 345.50",
+     "L58": "Row 116: item 4, qty 2, price 348.50 Row 117: item 5, qty 3, price 351.50",
+     "L59": "Row 118: item 6, qty 4, price 354.50 Row 119: item 0, qty 5, price 357.50",
+     "L60": "Row 120: item 1, qty 1, price 360.50 Row 121: item 2, qty 2, price 363.50",
+     "L61": "Row 122: item 3, qty 3, price 366.50 Row 123: item 4, qty 4, price 369.50",
+     "L62": "Row 124: item 5, qty 5, price 372.50 Row 125: item 6, qty 1, price 375.50",
+     "L63": "Row 126: item 0, qty 2, price 378.50 Row 127: item 1, qty 3, price 381.50",
+     "L64": "Row 128: item 2, qty 4, price 384.50 Row 129: item 3, qty 5, price 387.50",
+     "L65": "Row 130: item 4, qty 1, price 390.50 Row 131: item 5, qty 2, price 393.50",
+     "L66": "Row 132: item 6, qty 3, price 396.50 Row 133: item 0, qty 4, price 399.50",
+     "L67": "Row 134: item 1, qty 5, price 402.50 Row 135: item 2, qty 1, price 405.50",
+     "L68": "Row 136: item 3, qty 2, price 408.50 Row 137: item 4, qty 3, price 411.50",
+     "L69": "Row 138: item 5, qty 4, price 414.50 Row 139: item 6, qty 5, price 417.50",
+     "L70": "Row 140: item 0, qty 1, price 420.50 Row 141: item 1, qty 2, price 423.50",
+     "L71": "Row 142: item 2, qty 3, price 426.50 Row 143: item 3, qty 4, price 429.50",
+     "L72": "Row 144: item 4, qty 5, price 432.50 Row 145: item 5, qty 1, price 435.50",
+     "L73": "Row 146: item 6, qty 2, price 438.50 Row 147: item 0, qty 3, price 441.50",
+     "L74": "Row 148: item 1, qty 4, price 444.50 Row 149: item 2, qty 5, price 447.50",
+     "L75": "Row 150: item 3, qty 1, price 450.50 Row 151: item 4, qty 2, price 453.50",
+     "L76": "Row 152: item 5, qty 3, price 456.50 Row 153: item 6, qty 4, price 459.50",
+     "L77": "Row 154: item 0, qty 5, price 462.50 Row 155: item 1, qty 1, price 465.50",
+     "L78": "Row 156: item 2, qty 2, price 468.50 Row 157: item 3, qty 3, price 471.50",
+     "L79": "Row 158: item 4, qty 4, price 474.50 Row 159: item 5, qty 5, price 477.50",
+     "L80": "Row 160: item 6, qty 1, price 480.50 Row 161: item 0, qty 2, price 483.50",
+     "L81": "Row 162: item 1, qty 3, price 486.50 Row 163: item 2, qty 4, price 489.50",
+     "L82": "Row 164: item 3, qty 5, price 492.50 Row 165: item 4, qty 1, price 495.50",
+     "L83": "Row 166: item 5, qty 2, price 498.50 Row 167: item 6, qty 3, price 501.50",
+     "L84": "Row 168: item 0, qty 4, price 504.50 Row 169: item 1, qty 5, price 507.50",
+     "L85": "Row 170: item 2, qty 1, price 510.50 Row 171: item 3, qty 2, price 513.50",
+     "L86": "Row 172: item 4, qty 3, price 516.50 Row 173: item 5, qty 4, price 519.50",
+     "L87": "Row 174: item 6, qty 5, price 522.50 Row 175: item 0, qty 1, price 525.50",
+     "L88": "Row 176: item 1, qty 2, price 528.50 Row 177: item 2, qty 3, price 531.50",
+     "L89": "Row 178: item 3, qty 4, price 534.50 Row 179: item 4, qty 5, price 537.50",
+     "L90": "Row 180: item 5, qty 1, price 540.50 Row 181: item 6, qty 2, price 543.50",
+     "L91": "Row 182: item 0, qty 3, price 546.50 Row 183: item 1, qty 4, price 549.50",
+     "L92": "Row 184: item 2, qty 5, price 552.50 Row 185: item 3, qty 1, price 555.50",
+     "L93": "Row 186: item 4, qty 2, price 558.50 Row 187: item 5, qty 3, price 561.50",
+     "L94": "Row 188: item 6, qty 4, price 564.50 Row 189: item 0, qty 5, price 567.50",
+     "L95": "Row 190: item 1, qty 1, price 570.50 Row 191: item 2, qty 2, price 573.50",
+     "L96": "Row 192: item 3, qty 3, price 576.50 Row 193: item 4, qty 4, price 579.50",
+     "L97": "Row 194: item 5, qty 5, price 582.50 Row 195: item 6, qty 1, price 585.50",
+     "L98": "Row 196: item 0, qty 2, price 588.50 Row 197: item 1, qty 3, price 591.50",
+     "L99": "Row 198: item 2, qty 4, price 594.50 Row 199: item 3, qty 5, price 597.50",
+     "L100": "Row 200: item 4, qty 1, price 600.50 Row 201: item 5, qty 2, price 603.50",
+     "L101": "Row 202: item 6, qty 3, price 606.50 Row 203: item 0, qty 4, price 609.50",
+     "L102": "Row 204: item 1, qty 5, price 612.50 Row 205: item 2, qty 1, price 615.50",
+     "L103": "Row 206: item 3, qty 2, price 618.50 Row 207: item 4, qty 3, price 621.50",
+     "L104": "Row 208: item 5, qty 4, price 624.50 Row 209: item 6, qty 5, price 627.50",
+     "L105": "Row 210: item 0, qty 1, price 630.50 Row 211: item 1, qty 2, price 633.50",
+     "L106": "Row 212: item 2, qty 3, price 636.50 Row 213: item 3, qty 4, price 639.50",
+     "L107": "Row 214: item 4, qty 5, price 642.50 Row 215: item 5, qty 1, price 645.50",
+     "L108": "Row 216: item 6, qty 2, price 648.50 Row 217: item 0, qty 3, price 651.50",
+     "L109": "Row 218: item 1, qty 4, price 654.50 Row 219: item 2, qty 5, price 657.50",
+     "L110": "Row 220: item 3, qty 1, price 660.50 Row 221: item 4, qty 2, price 663.50",
+     "L111": "Row 222: item 5, qty 3, price 666.50 Row 223: item 6, qty 4, price 669.50",
+     "L112": "Row 224: item 0, qty 5, price 672.50 Row 225: item 1, qty 1, price 675.50",
+     "L113": "Row 226: item 2, qty 2, price 678.50 Row 227: item 3, qty 3, price 681.50",
+     "L114": "Row 228: item 4, qty 4, price 684.50 Row 229: item 5, qty 5, price 687.50",
+     "L115": "Row 230: item 6, qty 1, price 690.50 Row 231: item 0, qty 2, price 693.50",
+     "L116": "Row 232: item 1, qty 3, price 696.50 Row 233: item 2, qty 4, price 699.50",
+     "L117": "Row 234: item 3, qty 5, price 702.50 Row 235: item 4, qty 1, price 705.50",
+     "L118": "Row 236: item 5, qty 2, price 708.50 Row 237: item 6, qty 3, price 711.50",
+     "L119": "Row 238: item 0, qty 4, price 714.50 Row 239: item 1, qty 5, price 717.50",
+     "L120": "Row 240: item 2, qty 1, price 720.50 Row 241: item 3, qty 2, price 723.50",
+     "L121": "Row 242: item 4, qty 3, price 726.50 Row 243: item 5, qty 4, price 729.50",
+     "L122": "Row 244: item 6, qty 5, price 732.50 Row 245: item 0, qty 1, price 735.50",
+     "L123": "Row 246: item 1, qty 2, price 738.50 Row 247: item 2, qty 3, price 741.50",
+     "L124": "Row 248: item 3, qty 4, price 744.50 Row 249: item 4, qty 5, price 747.50",
+     "L125": "Row 250: item 5, qty 1, price 750.50 Row 251: item 6, qty 2, price 753.50",
+     "L126": "Row 252: item 0, qty 3, price 756.50 Row 253: item 1, qty 4, price 759.50",
+     "L127": "Row 254: item 2, qty 5, price 762.50 Row 255: item 3, qty 1, price 765.50",
+     "L128": "Row 256: item 4, qty 2, price 768.50 Row 257: item 5, qty 3, price 771.50",
+     "L129": "Row 258: item 6, qty 4, price 774.50 Row 259: item 0, qty 5, price 777.50",
+     "L130": "Row 260: item 1, qty 1, price 780.50 Row 261: item 2, qty 2, price 783.50",
+     "L131": "Row 262: item 3, qty 3, price 786.50 Row 263: item 4, qty 4, price 789.50",
+     "L132": "Row 264: item 5, qty 5, price 792.50 Row 265: item 6, qty 1, price 795.50",
+     "L133": "Row 266: item 0, qty 2, price 798.50 Row 267: item 1, qty 3, price 801.50",
+     "L134": "Row 268: item 2, qty 4, price 804.50 Row 269: item 3, qty 5, price 807.50",
+     "L135": "Row 270: item 4, qty 1, price 810.50 Row 271: item 5, qty 2, price 813.50",
+     "L136": "Row 272: item 6, qty 3, price 816.50 Row 273: item 0, qty 4, price 819.50",
+     "L137": "Row 274: item 1, qty 5, price 822.50 Row 275: item 2, qty 1, price 825.50",
+     "L138": "Row 276: item 3, qty 2, price 828.50 Row 277: item 4, qty 3, price 831.50",
+     "L139": "Row 278: item 5, qty 4, price 834.50 Row 279: item 6, qty 5, price 837.50",
+     "L140": "Row 280: item 0, qty 1, price 840.50 Row 281: item 1, qty 2, price 843.50",
+     "L141": "Row 282: item 2, qty 3, price 846.50 Row 283: item 3, qty 4, price 849.50",
+     "L142": "Row 284: item 4, qty 5, price 852.50 Row 285: item 5, qty 1, price 855.50",
+     "L143": "Row 286: item 6, qty 2, price 858.50 Row 287: item 0, qty 3, price 861.50",
+     "L144": "Row 288: item 1, qty 4, price 864.50 Row 289: item 2, qty 5, price 867.50",
+     "L145": "Row 290: item 3, qty 1, price 870.50 Row 291: item 4, qty 2, price 873.50",
+     "L146": "Row 292: item 5, qty 3, price 876.50 Row 293: item 6, qty 4, price 879.50",
+     "L147": "Row 294: item 0, qty 5, price 882.50 Row 295: item 1, qty 1, price 885.50",
+     "L148": "Row 296: item 2, qty 2, price 888.50 Row 297: item 3, qty 3, price 891.50",
+     "L149": "Row 298: item 4, qty 4, price 894.50 Row 299: item 5, qty 5, price 897.50",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Which line of the document gives the value of the field: price?"
+   }
+  },
+  "round2": {
+   "state": "Row 0: item 0, qty 1, price 0.50\nRow 1: item 1, qty 2, price 3.50\nRow 2: item 2, qty 3, price 6.50\nRow 3: item 3, qty 4, price 9.50\nRow 4: item 4, qty 5, price 12.50\nRow 5: item 5, qty 1, price 15.50\nRow 6: item 6, qty 2, price 18.50\nRow 7: item 0, qty 3, price 21.50\nRow 8: item 1, qty 4, price 24.50\nRow 9: item 2, qty 5, price 27.50\nRow 10: item 3, qty 1, price 30.50\nRow 11: item 4, qty 2, price 33.50\nRow 12: item 5, qty 3, price 36.50\nRow 13: item 6, qty 4, price 39.50\nRow 14: item 0, qty 5, price 42.50\nRow 15: item 1, qty 1, price 45.50\nRow 16: item 2, qty 2, price 48.50\nRow 17: item 3, qty 3, price 51.50\nRow 18: item 4, qty 4, price 54.50\nRow 19: item 5, qty 5, price 57.50\nRow 20: item 6, qty 1, price 60.50\nRow 21: item 0, qty 2, price 63.50\nRow 22: item 1, qty 3, price 66.50\nRow 23: item 2, qty 4, price 69.50\nRow 24: item 3, qty 5, price 72.50\nRow 25: item 4, qty 1, price 75.50\nRow 26: item 5, qty 2, price 78.50\nRow 27: item 6, qty 3, price 81.50\nRow 28: item 0, qty 4, price 84.50\nRow 29: item 1, qty 5, price 87.50\nRow 30: item 2, qty 1, price 90.50\nRow 31: item 3, qty 2, price 93.50\nRow 32: item 4, qty 3, price 96.50\nRow 33: item 5, qty 4, price 99.50\nRow 34: item 6, qty 5, price 102.50\nRow 35: item 0, qty 1, price 105.50\nRow 36: item 1, qty 2, price 108.50\nRow 37: item 2, qty 3, price 111.50\nRow 38: item 3, qty 4, price 114.50\nRow 39: item 4, qty 5, price 117.50\nRow 40: item 5, qty 1, price 120.50\nRow 41: item 6, qty 2, price 123.50\nRow 42: item 0, qty 3, price 126.50\nRow 43: item 1, qty 4, price 129.50\nRow 44: item 2, qty 5, price 132.50\nRow 45: item 3, qty 1, price 135.50\nRow 46: item 4, qty 2, price 138.50\nRow 47: item 5, qty 3, price 141.50\nRow 48: item 6, qty 4, price 144.50\nRow 49: item 0, qty 5, price 147.50\nRow 50: item 1, qty 1, price 150.50\nRow 51: item 2, qty 2, price 153.50\nRow 52: item 3, qty 3, price 156.50\nRow 53: item 4, qty 4, price 159.50\nRow 54: item 5, qty 5, price 162.50\nRow 55: item 6, qty 1, price 165.50\nRow 56: item 0, qty 2, price 168.50\nRow 57: item 1, qty 3, price 171.50\nRow 58: item 2, qty 4, price 174.50\nRow 59: item 3, qty 5, price 177.50\nRow 60: item 4, qty 1, price 180.50\nRow 61: item 5, qty 2, price 183.50\nRow 62: item 6, qty 3, price 186.50\nRow 63: item 0, qty 4, price 189.50\nRow 64: item 1, qty 5, price 192.50\nRow 65: item 2, qty 1, price 195.50\nRow 66: item 3, qty 2, price 198.50\nRow 67: item 4, qty 3, price 201.50\nRow 68: item 5, qty 4, price 204.50\nRow 69: item 6, qty 5, price 207.50\nRow 70: item 0, qty 1, price 210.50\nRow 71: item 1, qty 2, price 213.50\nRow 72: item 2, qty 3, price 216.50\nRow 73: item 3, qty 4, price 219.50\nRow 74: item 4, qty 5, price 222.50\nRow 75: item 5, qty 1, price 225.50\nRow 76: item 6, qty 2, price 228.50\nRow 77: item 0, qty 3, price 231.50\nRow 78: item 1, qty 4, price 234.50\nRow 79: item 2, qty 5, price 237.50\nRow 80: item 3, qty 1, price 240.50\nRow 81: item 4, qty 2, price 243.50\nRow 82: item 5, qty 3, price 246.50\nRow 83: item 6, qty 4, price 249.50\nRow 84: item 0, qty 5, price 252.50\nRow 85: item 1, qty 1, price 255.50\nRow 86: item 2, qty 2, price 258.50\nRow 87: item 3, qty 3, price 261.50\nRow 88: item 4, qty 4, price 264.50\nRow 89: item 5, qty 5, price 267.50\nRow 90: item 6, qty 1, price 270.50\nRow 91: item 0, qty 2, price 273.50\nRow 92: item 1, qty 3, price 276.50\nRow 93: item 2, qty 4, price 279.50\nRow 94: item 3, qty 5, price 282.50\nRow 95: item 4, qty 1, price 285.50\nRow 96: item 5, qty 2, price 288.50\nRow 97: item 6, qty 3, price 291.50\nRow 98: item 0, qty 4, price 294.50\nRow 99: item 1, qty 5, price 297.50\nRow 100: item 2, qty 1, price 300.50\nRow 101: item 3, qty 2, price 303.50\nRow 102: item 4, qty 3, price 306.50\nRow 103: item 5, qty 4, price 309.50\nRow 104: item 6, qty 5, price 312.50\nRow 105: item 0, qty 1, price 315.50\nRow 106: item 1, qty 2, price 318.50\nRow 107: item 2, qty 3, price 321.50\nRow 108: item 3, qty 4, price 324.50\nRow 109: item 4, qty 5, price 327.50\nRow 110: item 5, qty 1, price 330.50\nRow 111: item 6, qty 2, price 333.50\nRow 112: item 0, qty 3, price 336.50\nRow 113: item 1, qty 4, price 339.50\nRow 114: item 2, qty 5, price 342.50\nRow 115: item 3, qty 1, price 345.50\nRow 116: item 4, qty 2, price 348.50\nRow 117: item 5, qty 3, price 351.50\nRow 118: item 6, qty 4, price 354.50\nRow 119: item 0, qty 5, price 357.50\nRow 120: item 1, qty 1, price 360.50\nRow 121: item 2, qty 2, price 363.50\nRow 122: item 3, qty 3, price 366.50\nRow 123: item 4, qty 4, price 369.50\nRow 124: item 5, qty 5, price 372.50\nRow 125: item 6, qty 1, price 375.50\nRow 126: item 0, qty 2, price 378.50\nRow 127: item 1, qty 3, price 381.50\nRow 128: item 2, qty 4, price 384.50\nRow 129: item 3, qty 5, price 387.50\nRow 130: item 4, qty 1, price 390.50\nRow 131: item 5, qty 2, price 393.50\nRow 132: item 6, qty 3, price 396.50\nRow 133: item 0, qty 4, price 399.50\nRow 134: item 1, qty 5, price 402.50\nRow 135: item 2, qty 1, price 405.50\nRow 136: item 3, qty 2, price 408.50\nRow 137: item 4, qty 3, price 411.50\nRow 138: item 5, qty 4, price 414.50\nRow 139: item 6, qty 5, price 417.50\nRow 140: item 0, qty 1, price 420.50\nRow 141: item 1, qty 2, price 423.50\nRow 142: item 2, qty 3, price 426.50\nRow 143: item 3, qty 4, price 429.50\nRow 144: item 4, qty 5, price 432.50\nRow 145: item 5, qty 1, price 435.50\nRow 146: item 6, qty 2, price 438.50\nRow 147: item 0, qty 3, price 441.50\nRow 148: item 1, qty 4, price 444.50\nRow 149: item 2, qty 5, price 447.50\nRow 150: item 3, qty 1, price 450.50\nRow 151: item 4, qty 2, price 453.50\nRow 152: item 5, qty 3, price 456.50\nRow 153: item 6, qty 4, price 459.50\nRow 154: item 0, qty 5, price 462.50\nRow 155: item 1, qty 1, price 465.50\nRow 156: item 2, qty 2, price 468.50\nRow 157: item 3, qty 3, price 471.50\nRow 158: item 4, qty 4, price 474.50\nRow 159: item 5, qty 5, price 477.50\nRow 160: item 6, qty 1, price 480.50\nRow 161: item 0, qty 2, price 483.50\nRow 162: item 1, qty 3, price 486.50\nRow 163: item 2, qty 4, price 489.50\nRow 164: item 3, qty 5, price 492.50\nRow 165: item 4, qty 1, price 495.50\nRow 166: item 5, qty 2, price 498.50\nRow 167: item 6, qty 3, price 501.50\nRow 168: item 0, qty 4, price 504.50\nRow 169: item 1, qty 5, price 507.50\nRow 170: item 2, qty 1, price 510.50\nRow 171: item 3, qty 2, price 513.50\nRow 172: item 4, qty 3, price 516.50\nRow 173: item 5, qty 4, price 519.50\nRow 174: item 6, qty 5, price 522.50\nRow 175: item 0, qty 1, price 525.50\nRow 176: item 1, qty 2, price 528.50\nRow 177: item 2, qty 3, price 531.50\nRow 178: item 3, qty 4, price 534.50\nRow 179: item 4, qty 5, price 537.50\nRow 180: item 5, qty 1, price 540.50\nRow 181: item 6, qty 2, price 543.50\nRow 182: item 0, qty 3, price 546.50\nRow 183: item 1, qty 4, price 549.50\nRow 184: item 2, qty 5, price 552.50\nRow 185: item 3, qty 1, price 555.50\nRow 186: item 4, qty 2, price 558.50\nRow 187: item 5, qty 3, price 561.50\nRow 188: item 6, qty 4, price 564.50\nRow 189: item 0, qty 5, price 567.50\nRow 190: item 1, qty 1, price 570.50\nRow 191: item 2, qty 2, price 573.50\nRow 192: item 3, qty 3, price 576.50\nRow 193: item 4, qty 4, price 579.50\nRow 194: item 5, qty 5, price 582.50\nRow 195: item 6, qty 1, price 585.50\nRow 196: item 0, qty 2, price 588.50\nRow 197: item 1, qty 3, price 591.50\nRow 198: item 2, qty 4, price 594.50\nRow 199: item 3, qty 5, price 597.50\nRow 200: item 4, qty 1, price 600.50\nRow 201: item 5, qty 2, price 603.50\nRow 202: item 6, qty 3, price 606.50\nRow 203: item 0, qty 4, price 609.50\nRow 204: item 1, qty 5, price 612.50\nRow 205: item 2, qty 1, price 615.50\nRow 206: item 3, qty 2, price 618.50\nRow 207: item 4, qty 3, price 621.50\nRow 208: item 5, qty 4, price 624.50\nRow 209: item 6, qty 5, price 627.50\nRow 210: item 0, qty 1, price 630.50\nRow 211: item 1, qty 2, price 633.50\nRow 212: item 2, qty 3, price 636.50\nRow 213: item 3, qty 4, price 639.50\nRow 214: item 4, qty 5, price 642.50\nRow 215: item 5, qty 1, price 645.50\nRow 216: item 6, qty 2, price 648.50\nRow 217: item 0, qty 3, price 651.50\nRow 218: item 1, qty 4, price 654.50\nRow 219: item 2, qty 5, price 657.50\nRow 220: item 3, qty 1, price 660.50\nRow 221: item 4, qty 2, price 663.50\nRow 222: item 5, qty 3, price 666.50\nRow 223: item 6, qty 4, price 669.50\nRow 224: item 0, qty 5, price 672.50\nRow 225: item 1, qty 1, price 675.50\nRow 226: item 2, qty 2, price 678.50\nRow 227: item 3, qty 3, price 681.50\nRow 228: item 4, qty 4, price 684.50\nRow 229: item 5, qty 5, price 687.50\nRow 230: item 6, qty 1, price 690.50\nRow 231: item 0, qty 2, price 693.50\nRow 232: item 1, qty 3, price 696.50\nRow 233: item 2, qty 4, price 699.50\nRow 234: item 3, qty 5, price 702.50\nRow 235: item 4, qty 1, price 705.50\nRow 236: item 5, qty 2, price 708.50\nRow 237: item 6, qty 3, price 711.50\nRow 238: item 0, qty 4, price 714.50\nRow 239: item 1, qty 5, price 717.50\nRow 240: item 2, qty 1, price 720.50\nRow 241: item 3, qty 2, price 723.50\nRow 242: item 4, qty 3, price 726.50\nRow 243: item 5, qty 4, price 729.50\nRow 244: item 6, qty 5, price 732.50\nRow 245: item 0, qty 1, price 735.50\nRow 246: item 1, qty 2, price 738.50\nRow 247: item 2, qty 3, price 741.50\nRow 248: item 3, qty 4, price 744.50\nRow 249: item 4, qty 5, price 747.50\nRow 250: item 5, qty 1, price 750.50\nRow 251: item 6, qty 2, price 753.50\nRow 252: item 0, qty 3, price 756.50\nRow 253: item 1, qty 4, price 759.50\nRow 254: item 2, qty 5, price 762.50\nRow 255: item 3, qty 1, price 765.50\nRow 256: item 4, qty 2, price 768.50\nRow 257: item 5, qty 3, price 771.50\nRow 258: item 6, qty 4, price 774.50\nRow 259: item 0, qty 5, price 777.50\nRow 260: item 1, qty 1, price 780.50\nRow 261: item 2, qty 2, price 783.50\nRow 262: item 3, qty 3, price 786.50\nRow 263: item 4, qty 4, price 789.50\nRow 264: item 5, qty 5, price 792.50\nRow 265: item 6, qty 1, price 795.50\nRow 266: item 0, qty 2, price 798.50\nRow 267: item 1, qty 3, price 801.50\nRow 268: item 2, qty 4, price 804.50\nRow 269: item 3, qty 5, price 807.50\nRow 270: item 4, qty 1, price 810.50\nRow 271: item 5, qty 2, price 813.50\nRow 272: item 6, qty 3, price 816.50\nRow 273: item 0, qty 4, price 819.50\nRow 274: item 1, qty 5, price 822.50\nRow 275: item 2, qty 1, price 825.50\nRow 276: item 3, qty 2, price 828.50\nRow 277: item 4, qty 3, price 831.50\nRow 278: item 5, qty 4, price 834.50\nRow 279: item 6, qty 5, price 837.50\nRow 280: item 0, qty 1, price 840.50\nRow 281: item 1, qty 2, price 843.50\nRow 282: item 2, qty 3, price 846.50\nRow 283: item 3, qty 4, price 849.50\nRow 284: item 4, qty 5, price 852.50\nRow 285: item 5, qty 1, price 855.50\nRow 286: item 6, qty 2, price 858.50\nRow 287: item 0, qty 3, price 861.50\nRow 288: item 1, qty 4, price 864.50\nRow 289: item 2, qty 5, price 867.50\nRow 290: item 3, qty 1, price 870.50\nRow 291: item 4, qty 2, price 873.50\nRow 292: item 5, qty 3, price 876.50\nRow 293: item 6, qty 4, price 879.50\nRow 294: item 0, qty 5, price 882.50\nRow 295: item 1, qty 1, price 885.50\nRow 296: item 2, qty 2, price 888.50\nRow 297: item 3, qty 3, price 891.50\nRow 298: item 4, qty 4, price 894.50\nRow 299: item 5, qty 5, price 897.50",
+   "questions": {
+    "x::s::first_item": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Row 0: item 0",
+      "S1": "item 0",
+      "S2": "qty 1",
+      "S3": "price 0.50",
+      "S4": "Row 1: item 1",
+      "S5": "item 1",
+      "S6": "qty 2",
+      "S7": "price 3.50",
+      "S8": "Row",
+      "S9": "Row 0",
+      "S10": "Row 0: item",
+      "S11": "Row 0: item 0, qty",
+      "S12": "Row 0: item 0, qty 1",
+      "S13": "Row 0: item 0, qty 1, price",
+      "S14": "Row 0: item 0, qty 1, price 0.50",
+      "S15": "0",
+      "S16": "0: item",
+      "S17": "0: item 0",
+      "S18": "0: item 0, qty",
+      "S19": "0: item 0, qty 1",
+      "S20": "0: item 0, qty 1, price",
+      "S21": "0: item 0, qty 1, price 0.50",
+      "S22": "0: item 0, qty 1, price 0.50\nRow",
+      "S23": "item",
+      "S24": "item 0, qty",
+      "S25": "item 0, qty 1",
+      "S26": "item 0, qty 1, price",
+      "S27": "item 0, qty 1, price 0.50",
+      "S28": "item 0, qty 1, price 0.50\nRow",
+      "S29": "item 0, qty 1, price 0.50\nRow 1",
+      "S30": "0, qty",
+      "S31": "0, qty 1",
+      "S32": "0, qty 1, price",
+      "S33": "0, qty 1, price 0.50",
+      "S34": "0, qty 1, price 0.50\nRow",
+      "S35": "0, qty 1, price 0.50\nRow 1",
+      "S36": "0, qty 1, price 0.50\nRow 1: item",
+      "S37": "qty",
+      "S38": "qty 1, price",
+      "S39": "qty 1, price 0.50",
+      "S40": "qty 1, price 0.50\nRow",
+      "S41": "qty 1, price 0.50\nRow 1",
+      "S42": "qty 1, price 0.50\nRow 1: item",
+      "S43": "qty 1, price 0.50\nRow 1: item 1",
+      "S44": "1",
+      "S45": "1, price",
+      "S46": "1, price 0.50",
+      "S47": "1, price 0.50\nRow",
+      "S48": "1, price 0.50\nRow 1",
+      "S49": "1, price 0.50\nRow 1: item",
+      "S50": "1, price 0.50\nRow 1: item 1",
+      "S51": "1, price 0.50\nRow 1: item 1, qty",
+      "S52": "price",
+      "S53": "price 0.50\nRow",
+      "S54": "price 0.50\nRow 1",
+      "S55": "price 0.50\nRow 1: item",
+      "S56": "price 0.50\nRow 1: item 1",
+      "S57": "price 0.50\nRow 1: item 1, qty",
+      "S58": "price 0.50\nRow 1: item 1, qty 2",
+      "S59": "0.50",
+      "S60": "0.50\nRow",
+      "S61": "0.50\nRow 1",
+      "S62": "0.50\nRow 1: item",
+      "S63": "0.50\nRow 1: item 1",
+      "S64": "0.50\nRow 1: item 1, qty",
+      "S65": "0.50\nRow 1: item 1, qty 2",
+      "S66": "0.50\nRow 1: item 1, qty 2, price",
+      "S67": "Row 1",
+      "S68": "Row 1: item",
+      "S69": "Row 1: item 1, qty",
+      "S70": "Row 1: item 1, qty 2",
+      "S71": "Row 1: item 1, qty 2, price",
+      "S72": "Row 1: item 1, qty 2, price 3.50",
+      "S73": "1: item",
+      "S74": "1: item 1",
+      "S75": "1: item 1, qty",
+      "S76": "1: item 1, qty 2",
+      "S77": "1: item 1, qty 2, price",
+      "S78": "1: item 1, qty 2, price 3.50",
+      "S79": "item 1, qty",
+      "S80": "item 1, qty 2",
+      "S81": "item 1, qty 2, price",
+      "S82": "item 1, qty 2, price 3.50",
+      "S83": "1, qty",
+      "S84": "1, qty 2",
+      "S85": "1, qty 2, price",
+      "S86": "1, qty 2, price 3.50",
+      "S87": "qty 2, price",
+      "S88": "qty 2, price 3.50",
+      "S89": "2",
+      "S90": "2, price",
+      "S91": "2, price 3.50",
+      "S92": "3.50",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Line: \"Row 0: item 0, qty 1, price 0.50 Row 1: item 1, qty 2, price 3.50\"\nWhich part of this line is exactly the value of the field: first item?"
+    },
+    "x::s::price": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Row 6: item 6",
+      "S1": "item 6",
+      "S2": "qty 2",
+      "S3": "price 18.50",
+      "S4": "Row 7: item 0",
+      "S5": "item 0",
+      "S6": "qty 3",
+      "S7": "price 21.50",
+      "S8": "Row",
+      "S9": "Row 6",
+      "S10": "Row 6: item",
+      "S11": "Row 6: item 6, qty",
+      "S12": "Row 6: item 6, qty 2",
+      "S13": "Row 6: item 6, qty 2, price",
+      "S14": "Row 6: item 6, qty 2, price 18.50",
+      "S15": "6",
+      "S16": "6: item",
+      "S17": "6: item 6",
+      "S18": "6: item 6, qty",
+      "S19": "6: item 6, qty 2",
+      "S20": "6: item 6, qty 2, price",
+      "S21": "6: item 6, qty 2, price 18.50",
+      "S22": "6: item 6, qty 2, price 18.50\nRow",
+      "S23": "item",
+      "S24": "item 6, qty",
+      "S25": "item 6, qty 2",
+      "S26": "item 6, qty 2, price",
+      "S27": "item 6, qty 2, price 18.50",
+      "S28": "item 6, qty 2, price 18.50\nRow",
+      "S29": "item 6, qty 2, price 18.50\nRow 7",
+      "S30": "6, qty",
+      "S31": "6, qty 2",
+      "S32": "6, qty 2, price",
+      "S33": "6, qty 2, price 18.50",
+      "S34": "6, qty 2, price 18.50\nRow",
+      "S35": "6, qty 2, price 18.50\nRow 7",
+      "S36": "6, qty 2, price 18.50\nRow 7: item",
+      "S37": "qty",
+      "S38": "qty 2, price",
+      "S39": "qty 2, price 18.50",
+      "S40": "qty 2, price 18.50\nRow",
+      "S41": "qty 2, price 18.50\nRow 7",
+      "S42": "qty 2, price 18.50\nRow 7: item",
+      "S43": "qty 2, price 18.50\nRow 7: item 0",
+      "S44": "2",
+      "S45": "2, price",
+      "S46": "2, price 18.50",
+      "S47": "2, price 18.50\nRow",
+      "S48": "2, price 18.50\nRow 7",
+      "S49": "2, price 18.50\nRow 7: item",
+      "S50": "2, price 18.50\nRow 7: item 0",
+      "S51": "2, price 18.50\nRow 7: item 0, qty",
+      "S52": "price",
+      "S53": "price 18.50\nRow",
+      "S54": "price 18.50\nRow 7",
+      "S55": "price 18.50\nRow 7: item",
+      "S56": "price 18.50\nRow 7: item 0",
+      "S57": "price 18.50\nRow 7: item 0, qty",
+      "S58": "price 18.50\nRow 7: item 0, qty 3",
+      "S59": "18.50",
+      "S60": "18.50\nRow",
+      "S61": "18.50\nRow 7",
+      "S62": "18.50\nRow 7: item",
+      "S63": "18.50\nRow 7: item 0",
+      "S64": "18.50\nRow 7: item 0, qty",
+      "S65": "18.50\nRow 7: item 0, qty 3",
+      "S66": "18.50\nRow 7: item 0, qty 3, price",
+      "S67": "Row 7",
+      "S68": "Row 7: item",
+      "S69": "Row 7: item 0, qty",
+      "S70": "Row 7: item 0, qty 3",
+      "S71": "Row 7: item 0, qty 3, price",
+      "S72": "Row 7: item 0, qty 3, price 21.50",
+      "S73": "7",
+      "S74": "7: item",
+      "S75": "7: item 0",
+      "S76": "7: item 0, qty",
+      "S77": "7: item 0, qty 3",
+      "S78": "7: item 0, qty 3, price",
+      "S79": "7: item 0, qty 3, price 21.50",
+      "S80": "item 0, qty",
+      "S81": "item 0, qty 3",
+      "S82": "item 0, qty 3, price",
+      "S83": "item 0, qty 3, price 21.50",
+      "S84": "0",
+      "S85": "0, qty",
+      "S86": "0, qty 3",
+      "S87": "0, qty 3, price",
+      "S88": "0, qty 3, price 21.50",
+      "S89": "qty 3, price",
+      "S90": "qty 3, price 21.50",
+      "S91": "3",
+      "S92": "3, price",
+      "S93": "3, price 21.50",
+      "S94": "21.50",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Line: \"Row 6: item 6, qty 2, price 18.50 Row 7: item 0, qty 3, price 21.50\"\nWhich part of this line is exactly the value of the field: price?"
+    }
+   }
+  }
+ },
+ {
+  "round1": {
+   "root::f::": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Which line of the document gives the value of the field: ?"
+   },
+   "none::f::": {
+    "type": "choice",
+    "criteria": {
+     "L0": "Invoice no: INV-2026-0042",
+     "L1": "Date: 2026-02-03",
+     "L2": "Seller: Northwind Ltd, 12 High St, London",
+     "L3": "Buyer: Contoso plc",
+     "L4": "Subtotal: 1,000.00 GBP",
+     "L5": "VAT 20%: 200.00",
+     "L6": "Total: 1,200.00 GBP",
+     "L7": "Paid by card | Ref 88231",
+     "L8": "Thank you!",
+     "__missing__": "Not stated in the document"
+    },
+    "option_keys": "hide",
+    "instructions": "Which line of the document gives the value of the field: ?"
+   }
+  },
+  "round2": {
+   "state": "Invoice no: INV-2026-0042\nDate: 2026-02-03\nSeller: Northwind Ltd, 12 High St, London\nBuyer: Contoso plc\nSubtotal: 1,000.00 GBP\nVAT 20%: 200.00\nTotal: 1,200.00 GBP\nPaid by card | Ref 88231\nThank you!",
+   "questions": {
+    "root::s::": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Invoice no: INV-2026-0042",
+      "S1": "INV-2026-0042",
+      "S2": "Invoice",
+      "S3": "Invoice no",
+      "S4": "no",
+      "S5": "no: INV-2026-0042",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Line: \"Invoice no: INV-2026-0042\"\nWhich part of this line is exactly the value of the field: ?"
+    },
+    "none::s::": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Buyer: Contoso plc",
+      "S1": "Contoso plc",
+      "S2": "Buyer",
+      "S3": "Buyer: Contoso",
+      "S4": "Contoso",
+      "S5": "plc",
+      "__missing__": "Not stated in the document"
+     },
+     "option_keys": "hide",
+     "instructions": "Line: \"Buyer: Contoso plc\"\nWhich part of this line is exactly the value of the field: ?"
+    }
+   }
+  }
+ },
+ {
+  "round1": {
+   "kind::labels": {
+    "type": "choice",
+    "criteria": {
+     "invoice": null,
+     "receipt": null
+    },
+    "instructions": "Która kategoria najlepiej opisuje ten tekst?",
+    "option_keys": "show"
+   },
+   "check::c::0": {
+    "type": "choice",
+    "instructions": "Twierdzenie: The total is 1230 zł.\nCo źródło mówi o tym twierdzeniu?",
+    "criteria": {
+     "supported": "Źródło to potwierdza",
+     "contradicted": "Źródło temu przeczy",
+     "not_stated": "Źródło tego nie mówi"
+    },
+    "option_keys": "hide"
+   },
+   "short::u::0": {
+    "type": "noul",
+    "instructions": "Fragment: „FAKTURA VAT nr FV/309/02/2026”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::1": {
+    "type": "noul",
+    "instructions": "Fragment: „Data wystawienia: 03.02.2026”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::2": {
+    "type": "noul",
+    "instructions": "Fragment: „Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::3": {
+    "type": "noul",
+    "instructions": "Fragment: „Nabywca: Kowalski i Syn s.c., NIP 7740001122”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::4": {
+    "type": "noul",
+    "instructions": "Fragment: „Razem netto: 1 000,00 zł”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::5": {
+    "type": "noul",
+    "instructions": "Fragment: „VAT 23%: 230,00 zł”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::6": {
+    "type": "noul",
+    "instructions": "Fragment: „Razem brutto: 1 230,00 zł”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::7": {
+    "type": "noul",
+    "instructions": "Fragment: „Forma płatności: przelew”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::8": {
+    "type": "noul",
+    "instructions": "Fragment: „Termin płatności: 14 dni”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "short::u::9": {
+    "type": "noul",
+    "instructions": "Fragment: „Nr rachunku: PL61 1090 1014 0000 0712 1981 2874”\nCzy ten fragment zawiera ważną informację z dokumentu?"
+   },
+   "plain": {
+    "type": "noul",
+    "instructions": "Is it paid?"
+   },
+   "inv::f::nip": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: nip?"
+   },
+   "inv::f::net": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026",
+     "L1": "Data wystawienia: 03.02.2026",
+     "L2": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67",
+     "L3": "Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L4": "Razem netto: 1 000,00 zł",
+     "L5": "VAT 23%: 230,00 zł",
+     "L6": "Razem brutto: 1 230,00 zł",
+     "L7": "Forma płatności: przelew",
+     "L8": "Termin płatności: 14 dni",
+     "L9": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: net?"
+   }
+  },
+  "round2": {
+   "state": "FAKTURA VAT nr FV/309/02/2026\nData wystawienia: 03.02.2026\nSprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67\nNabywca: Kowalski i Syn s.c., NIP 7740001122\nRazem netto: 1 000,00 zł\nVAT 23%: 230,00 zł\nRazem brutto: 1 230,00 zł\nForma płatności: przelew\nTermin płatności: 14 dni\nNr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+   "questions": {
+    "inv::s::nip": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Razem brutto: 1 230",
+      "S1": "1 230",
+      "S2": "00 zł",
+      "S3": "Razem",
+      "S4": "Razem brutto",
+      "S5": "Razem brutto: 1",
+      "S6": "Razem brutto: 1 230,00",
+      "S7": "Razem brutto: 1 230,00 zł",
+      "S8": "brutto",
+      "S9": "brutto: 1",
+      "S10": "brutto: 1 230,00",
+      "S11": "brutto: 1 230,00 zł",
+      "S12": "1",
+      "S13": "1 230,00",
+      "S14": "1 230,00 zł",
+      "S15": "230,00",
+      "S16": "230,00 zł",
+      "S17": "zł",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Razem brutto: 1 230,00 zł”\nKtóry fragment tej linii to dokładnie wartość pola: nip?"
+    }
+   }
+  }
+ },
+ {
+  "round1": {
+   "inv::f::invoice_number": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026",
+     "L1": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L2": "Razem netto: 1 000,00 zł VAT 23%: 230,00 zł",
+     "L3": "Razem brutto: 1 230,00 zł Forma płatności: przelew",
+     "L4": "Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: invoice number (the invoice number)?"
+   },
+   "inv::f::issue_date": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026",
+     "L1": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L2": "Razem netto: 1 000,00 zł VAT 23%: 230,00 zł",
+     "L3": "Razem brutto: 1 230,00 zł Forma płatności: przelew",
+     "L4": "Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: issue date (the date of issue)?"
+   },
+   "inv::f::gross_total": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026",
+     "L1": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L2": "Razem netto: 1 000,00 zł VAT 23%: 230,00 zł",
+     "L3": "Razem brutto: 1 230,00 zł Forma płatności: przelew",
+     "L4": "Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: gross total?"
+   },
+   "inv::f::items_count": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026",
+     "L1": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L2": "Razem netto: 1 000,00 zł VAT 23%: 230,00 zł",
+     "L3": "Razem brutto: 1 230,00 zł Forma płatności: przelew",
+     "L4": "Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: items count?"
+   },
+   "inv::f::payment_method": {
+    "type": "choice",
+    "criteria": {
+     "transfer": "transfer",
+     "card": "card",
+     "cash": "cash",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "Jaka jest wartość pola: payment method?"
+   },
+   "inv::f::risk": {
+    "type": "choice",
+    "criteria": {
+     "low": "low (routine)",
+     "high": "high (check)",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "Jaka jest wartość pola: risk?"
+   },
+   "inv::f::paid": {
+    "type": "choice",
+    "instructions": "Jaka jest wartość pola: paid?",
+    "criteria": {
+     "true": "Tak",
+     "false": "Nie",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide"
+   },
+   "inv::f::tags": {
+    "type": "multi",
+    "criteria": {
+     "urgent": "urgent",
+     "foreign": "foreign",
+     "1": "1",
+     "\"1\"": "1"
+    },
+    "instructions": "Które wartości ma pole: tags?"
+   },
+   "inv::f::seller.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026",
+     "L1": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L2": "Razem netto: 1 000,00 zł VAT 23%: 230,00 zł",
+     "L3": "Razem brutto: 1 230,00 zł Forma płatności: przelew",
+     "L4": "Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: seller / name?"
+   },
+   "inv::f::seller.tax_id": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026",
+     "L1": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L2": "Razem netto: 1 000,00 zł VAT 23%: 230,00 zł",
+     "L3": "Razem brutto: 1 230,00 zł Forma płatności: przelew",
+     "L4": "Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: seller / tax id?"
+   },
+   "inv::f::customer.name": {
+    "type": "choice",
+    "criteria": {
+     "L0": "FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026",
+     "L1": "Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122",
+     "L2": "Razem netto: 1 000,00 zł VAT 23%: 230,00 zł",
+     "L3": "Razem brutto: 1 230,00 zł Forma płatności: przelew",
+     "L4": "Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+     "__missing__": "Nie podano w dokumencie"
+    },
+    "option_keys": "hide",
+    "instructions": "W której linii dokumentu jest wartość pola: customer / name?"
+   }
+  },
+  "round2": {
+   "state": "FAKTURA VAT nr FV/309/02/2026\nData wystawienia: 03.02.2026\nSprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67\nNabywca: Kowalski i Syn s.c., NIP 7740001122\nRazem netto: 1 000,00 zł\nVAT 23%: 230,00 zł\nRazem brutto: 1 230,00 zł\nForma płatności: przelew\nTermin płatności: 14 dni\nNr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+   "questions": {
+    "inv::s::invoice_number": {
+     "type": "choice",
+     "criteria": {
+      "S0": "FAKTURA VAT nr FV/309/02/2026",
+      "S1": "Data wystawienia: 03.02.2026",
+      "S2": "03.02.2026",
+      "S3": "FAKTURA",
+      "S4": "VAT",
+      "S5": "nr",
+      "S6": "FV/309/02/2026",
+      "S7": "Data",
+      "S8": "wystawienia",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „FAKTURA VAT nr FV/309/02/2026 Data wystawienia: 03.02.2026”\nKtóry fragment tej linii to dokładnie wartość pola: invoice number (the invoice number)?"
+    },
+    "inv::s::issue_date": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Razem brutto: 1 230",
+      "S1": "1 230",
+      "S2": "00 zł",
+      "S3": "Forma płatności: przelew",
+      "S4": "przelew",
+      "S5": "Razem",
+      "S6": "brutto",
+      "S7": "1",
+      "S8": "230,00",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Razem brutto: 1 230,00 zł Forma płatności: przelew”\nKtóry fragment tej linii to dokładnie wartość pola: issue date (the date of issue)?"
+    },
+    "inv::s::gross_total": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Sprzedawca: Med Energia Sp. z o.o.",
+      "S1": "Med Energia Sp. z o.o.",
+      "S2": "ul. Długa 5",
+      "S3": "00-001 Warszawa",
+      "S4": "NIP 525-123-45-67",
+      "S5": "Nabywca: Kowalski i Syn s.c.",
+      "S6": "Kowalski i Syn s.c.",
+      "S7": "NIP 7740001122",
+      "S8": "Sprzedawca",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Sprzedawca: Med Energia Sp. z o.o., ul. Długa 5, 00-001 Warszawa, NIP 525-123-45-67 Nabywca: Kowalski i Syn s.c., NIP 7740001122”\nKtóry fragment tej linii to dokładnie wartość pola: gross total?"
+    },
+    "inv::s::seller.tax_id": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Termin płatności: 14 dni",
+      "S1": "14 dni",
+      "S2": "Nr rachunku: PL61 1090 1014 0000 0712 1981 2874",
+      "S3": "PL61 1090 1014 0000 0712 1981 2874",
+      "S4": "Termin",
+      "S5": "płatności",
+      "S6": "14",
+      "S7": "dni",
+      "S8": "Nr",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Termin płatności: 14 dni Nr rachunku: PL61 1090 1014 0000 0712 1981 2874”\nKtóry fragment tej linii to dokładnie wartość pola: seller / tax id?"
+    },
+    "inv::s::customer.name": {
+     "type": "choice",
+     "criteria": {
+      "S0": "Razem netto: 1 000",
+      "S1": "1 000",
+      "S2": "00 zł",
+      "S3": "VAT 23%: 230",
+      "S4": "230",
+      "S5": "Razem",
+      "S6": "netto",
+      "S7": "1",
+      "S8": "000,00",
+      "__missing__": "Nie podano w dokumencie"
+     },
+     "option_keys": "hide",
+     "instructions": "Linia: „Razem netto: 1 000,00 zł VAT 23%: 230,00 zł”\nKtóry fragment tej linii to dokładnie wartość pola: customer / name?"
+    }
+   }
+  }
+ }
+]

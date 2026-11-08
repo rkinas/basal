@@ -8,8 +8,13 @@ spans is the value (second_round), so a value is always exact source text, with 
   classify  {"labels": {key: rubric} | [keys], "multi_label": false, "none": false, "max_error": [0.01, 0.05]}
   verify    {"claims": {key: claim} | [claims], "binary": false}
   compress  {"instructions": "<query>", "unit": "sentence" | "line" | "paragraph", "keep_ratio": 0.4 | "threshold": 0.5}
-  extract   {"schema": <JSON schema: object properties, enum / oneOf const, boolean, string, number, integer, arrays of enum>,
-             "max_error": [0.01, 0.05]}
+  extract   {"schema": <JSON schema: object properties, enum / oneOf const, boolean, string, number, integer, arrays of enum,
+             arrays of strings / numbers / objects (line items, 3.0)>, "max_error": [0.01, 0.05]}
+
+A list field (an array of strings, numbers or objects: the lines of an invoice or an order) is one yes / no per line
+of the state (is this line one item of the list?), then, for each line taken as an item, the decisions of its fields
+over that line (second_round): the span of a text or number field among the line's candidate spans, the value of an
+enum or boolean field. Every item is one line of the document; at most `maxItems` items (default MAX_ITEMS).
 
 `automated` (classify, each verify claim, each extract field) needs a threshold certified for the task in the
 calibration file ("task_thresholds"); basal-calibrate fits them on labelled task questions.
@@ -39,6 +44,8 @@ W = {
         line="W której linii dokumentu jest wartość pola: {field}?", enum="Jaka jest wartość pola: {field}?",
         span="Linia: „{line}”\nKtóry fragment tej linii to dokładnie wartość pola: {field}?",
         enum_multi="Które wartości ma pole: {field}?", missing="Nie podano w dokumencie", yes="Tak", no="Nie",
+        item="Linia: „{line}”\nCzy ta linia to jedna pozycja listy: {field}?",
+        item_value="Linia: „{line}”\nJaka jest wartość pola: {field}?",
 ),
     "en": dict(
         classify="Which label best describes this text?", none="None of the labels above",
@@ -52,7 +59,8 @@ W = {
         enum="What is the value of the field: {field}?",
         span="Line: \"{line}\"\nWhich part of this line is exactly the value of the field: {field}?",
         enum_multi="Which values does the field have: {field}?", missing="Not stated in the document", yes="Yes",
-        no="No"),
+        no="No", item="Line: \"{line}\"\nIs this line one item of the list: {field}?",
+        item_value="Line: \"{line}\"\nWhat is the value of the field: {field}?"),
 }
 
 
@@ -193,15 +201,48 @@ def _leaves(schema, keys=()):
         yield path, keys, "boolean", schema
     elif t == "array":
         items = schema.get("items") or {}
+        if not isinstance(items, dict):
+            raise ValueError(f"extract: field {path!r}: an array's items must be one schema (an object)")
         if _consts(items):
             enum_keys([v for v, _ in _consts(items)], path)
             yield path, keys, "enum_list", schema
         else:
-            raise ValueError(f"extract: field {path!r}: arrays are supported only with enum items (experimental)")
+            item_fields(schema, path)  # (the items' own checks)
+            yield path, keys, "list", schema
     elif t in ("string", "number", "integer", None):
         yield path, keys, t or "string", schema
     else:
         raise ValueError(f"extract: field {path!r}: type {t!r} is not supported")
+
+
+MAX_ITEMS = 50  # items of a list field without maxItems (each line taken as an item costs a decision per item field)
+TEXT_KINDS = ("string", "number", "integer")
+
+
+def max_items(spec):
+    """The most items of a list field: its schema's maxItems (a whole number >= 1), else MAX_ITEMS."""
+    n = spec.get("maxItems")
+    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else MAX_ITEMS
+
+
+def item_fields(spec, path=""):
+    """The fields of one item of a list field -> [(path in the item, kind, spec)]: an object's fields (enum, boolean,
+    string, number, integer; nested objects), or [("", kind, items)] for items that are one value. Arrays inside an
+    item are refused."""
+    items = spec.get("items") or {}
+    if (_type(items) == "object" or "properties" in items) and not items.get("properties"):
+        raise ValueError(f"extract: field {path!r}: its items are objects without properties")
+    try:
+        fields = list(leaves(items))
+    except ValueError as e:
+        raise ValueError(f"extract: field {path!r}: its items: {str(e).removeprefix('extract: ')}") from None
+    for p, kind, _ in fields:
+        if kind in ("list", "enum_list"):
+            raise ValueError(f"extract: field {path!r}: an array inside its items ({p!r}) is not supported")
+    if len(fields) == 1 and fields[0][:2] == ("", "boolean"):
+        raise ValueError(f"extract: field {path!r}: an array of booleans is not supported (ask a boolean field per "
+                         "case, or an array of enum values)")
+    return fields
 
 
 MAX_CODES = 254  # option codes left for candidates (one is "not stated")
@@ -258,7 +299,8 @@ def span_candidates(text, a, b, cap=None):
 
 def second_round(out, body, plans, max_options=255):
     """Extract's text fields after the line decisions -> the request of span decisions (one choice per field over
-    the candidates of its chosen line), or None. The candidates are kept in the plans for finish()."""
+    the candidates of its chosen line), and of the decisions of each list field's items (item_questions), or None.
+    The candidates and the items are kept in the plans for finish()."""
     state = body.get("state") if isinstance(body.get("state"), str) else ""
     qs = {}
     for name, p in plans.items():
@@ -267,6 +309,11 @@ def second_round(out, body, plans, max_options=255):
         w = W[p["lang"]]
         p["cands"] = {}
         for path, kind, spec in p["fields"]:
+            if kind == "list":
+                x = p["lists"][path]
+                x["chosen"], x["p"], x["dropped"] = list_items(out["answers"].__getitem__, name, p, path)
+                qs.update(item_questions(name, p, path, state, w, max_options))
+                continue
             if kind not in ("string", "number", "integer"):
                 continue
             c = out["answers"][f"{name}{SEP}f{SEP}{path}"]["choice"]
@@ -293,6 +340,87 @@ def _field_text(path, spec):
     name = path.replace("_", " ").replace(".", " / ")
     d = spec.get("description") or spec.get("title")
     return f"{name} ({d})" if d else name
+
+
+def list_text(path, spec, props):
+    """A list field as its questions name it: its name, with its description and the fields of an item in brackets
+    ("items (the invoice lines; name, qty, price)")."""
+    name = path.replace("_", " ").replace(".", " / ")
+    inside = [x for x in (spec.get("description") or spec.get("title"),
+                          ", ".join(p.replace("_", " ").replace(".", " / ") for p, _, _ in props if p)) if x]
+    return f"{name} ({'; '.join(inside)})" if inside else name
+
+
+def _value_criteria(kind, spec, path, w):
+    """The options of an enum or boolean field's decision: its values (an enum value with its description), then "not
+    stated"."""
+    if kind == "boolean":
+        return {"true": w["yes"], "false": w["no"], MISSING: w["missing"]}
+    vals = _consts(spec)
+    crit = {k: f"{v} ({d})" if d else str(v) for k, (v, d) in zip(enum_keys([v for v, _ in vals], path), vals)}
+    crit[MISSING] = w["missing"]
+    return crit
+
+
+def list_items(answer, name, p, path):
+    """The lines a list field takes as its items, from the yes / no of each line (answer: the decision answer of an
+    expanded question name) -> (their indices in document order, P(item) of every line, items dropped): the lines with
+    P >= 0.5, at most maxItems of them (the most probable; the others are dropped)."""
+    x = p["lists"][path]
+    pr = [answer(f"{name}{SEP}l{SEP}{x['index']}{SEP}{r}")["noul"] for r in range(len(x["lines"]))]
+    chosen = [r for r, v in enumerate(pr) if v >= 0.5]
+    dropped = max(0, len(chosen) - x["max"])
+    if dropped:
+        chosen = sorted(sorted(chosen, key=lambda r: -pr[r])[:x["max"]])
+    return chosen, pr, dropped
+
+
+MARKER = re.compile(r"(?:[-•*–·]|\d{1,3}[.)])\s+")  # a list marker at the start of an item's line ("- ", "2. ")
+
+
+PAIRS = {"(": ")", "[": "]", "„": "”", "«": "»", "\"": "\""}  # a closer the trim cut, kept when its opener is in
+
+
+def item_cands(state, a, b, cap):
+    """The candidate spans of an item's line: span_candidates after its list marker, if it has one, each with the
+    closing bracket or quote the trim cut when its opener is inside ("Paper cups (pack of 50)", not "... of 50")."""
+    m = MARKER.match(state, a, b)
+    out, seen = [], set()
+    for s, e in span_candidates(state, m.end() if m and m.end() < b else a, b, cap):
+        t = state[s:e]
+        for o, c in PAIRS.items():  # (a quote is open when the span holds an odd number of it)
+            if e < b and state[e] == c and (t.count(c) % 2 == 1 if o == c else t.count(o) > t.count(c)):
+                e += 1
+                break
+        if state[s:e] not in seen:
+            seen.add(state[s:e])
+            out.append((s, e))
+    return out
+
+
+def item_questions(name, p, path, state, w, max_options):
+    """The second-round decisions of a list field's items (list_items chose them): per item and field of an item, the
+    span of a text / number field among the line's candidate spans (none when it has one candidate or none), or the
+    value of an enum / boolean field, both asked about that line."""
+    x, qs = p["lists"][path], {}
+    x["cands"] = {}
+    for j, r in enumerate(x["chosen"]):
+        a, b = x["lines"][r]
+        line, cands = _shown(state[a:b]), item_cands(state, a, b, x["cap"])
+        x["cands"][j] = cands
+        for k, (ip, kind, spec) in enumerate(x["props"]):
+            key = f"{name}{SEP}i{SEP}{x['index']}{SEP}{j}{SEP}{k}"
+            f = _field_text(".".join(s for s in (path, ip) if s), spec)
+            if kind in TEXT_KINDS:
+                if len(cands) > 1:
+                    crit = {f"S{c}": state[s:e] for c, (s, e) in enumerate(cands)}
+                    crit[MISSING] = w["missing"]
+                    qs[key] = {"type": "choice", "criteria": crit, "option_keys": "hide",
+                               "instructions": p["pre"] + w["span"].format(line=line, field=f)}
+            else:
+                qs[key] = {"type": "choice", "criteria": _value_criteria(kind, spec, ip or path, w),
+                           "option_keys": "hide", "instructions": p["pre"] + w["item_value"].format(line=line, field=f)}
+    return qs
 
 
 def enum_keys(values, path=""):
@@ -424,10 +552,26 @@ def expand(body, max_options=255):
             plans[name] = dict(type=t, spans=spans, unit=unit, keep_ratio=keep_ratio, threshold=thr,
                                min_keep=int(q.get("min_keep", 1)))
         elif t == "extract":
-            fields, regions = list(leaves(q.get("schema") or {})), None
+            fields, regions, lists = list(leaves(q.get("schema") or {})), None, {}
             pre = (str(q["instructions"]) + "\n") if q.get("instructions") else ""
-            for path, kind, spec in fields:
+            for fi, (path, kind, spec) in enumerate(fields):
                 f = _field_text(path, spec)
+                if kind == "list":  # one yes / no per line: is it an item? (its fields: second_round, per item)
+                    if not text:
+                        raise ValueError(f"question {name!r}: list field {path!r} is taken from the state's text, "
+                                         "which is empty")
+                    lines = units(text, "line")
+                    if len(lines) > MAX_UNITS:
+                        raise ValueError(f"question {name!r}: list field {path!r} reads the state line by line, and it "
+                                         f"has {len(lines)} lines (at most {MAX_UNITS}); split the document")
+                    props = item_fields(spec, path)
+                    f = list_text(path, spec, props)
+                    for r, (a, b) in enumerate(lines):
+                        sub[f"l{SEP}{fi}{SEP}{r}"] = {"type": "noul", "instructions": pre + w["item"].format(
+                            line=_shown(text[a:b]), field=f)}
+                    lists[path] = dict(index=fi, lines=lines, props=props, items=spec.get("items") or {},
+                                       max=max_items(spec), cap=max_options - 1)
+                    continue
                 if kind in ("enum", "enum_list"):
                     vals = _consts(spec if kind == "enum" else spec["items"])
                     crit = {k: f"{v} ({d})" if d else str(v)  # shown: the value (+ its description)
@@ -454,6 +598,9 @@ def expand(body, max_options=255):
                                             "instructions": pre + w["line"].format(field=f)}
             plans[name] = dict(type=t, fields=fields, lang=lang, pre=pre, regions=regions, risks=_risks(q),
                                keys=field_keys(q.get("schema") or {}))
+            if lists:  # (the most decisions their items can take in the second round: counted before the run)
+                plans[name].update(lists=lists, later=sum(min(x["max"], len(x["lines"])) * len(x["props"])
+                                                          for x in lists.values()))
         for k, v in sub.items():
             questions[f"{name}{SEP}{k}"] = v
     return dict(body, questions=questions), plans
@@ -472,6 +619,73 @@ def _automated(cal, task, conf, risks):
         thr = own.get(str(float(r)))
         out[str(r)] = None if thr is None else bool(conf >= float(thr))
     return out
+
+
+def _item_value(name, x, j, k, kind, spec, cands, second, state, lang):
+    """One field of one item of a list field, from its second-round decision (none: the line's only candidate, or no
+    candidate at all) -> its answer {"value", ...}."""
+    b2 = (second or {}).get(f"{name}{SEP}i{SEP}{x['index']}{SEP}{j}{SEP}{k}")
+    if kind not in TEXT_KINDS:  # enum / boolean: a choice over its values
+        if b2 is None:  # (finish without a second round)
+            return {"value": None, "confidence": None, "source": "choice"}
+        c = b2["choice"]
+        value = None if c == MISSING else (c == "true" if kind == "boolean" else enum_values(
+            [v for v, _ in _consts(spec)])[c])
+        return {"value": value, "probabilities": b2["probabilities"], "confidence": b2["confidence"],
+                "source": "choice"}
+    if not cands:
+        return {"value": None, "confidence": None, "source": "span"}
+    if b2 is None:  # one candidate: the line itself
+        c, p_span = 0, 1.0
+    elif b2["choice"] == MISSING:
+        return {"value": None, "span_probability": b2["probabilities"][MISSING],
+                "confidence": b2["probabilities"][MISSING], "source": "span"}
+    else:
+        c, p_span = int(b2["choice"][1:]), b2["confidence"]
+    s0, e0 = cands[c]
+    txt = state[s0:e0]
+    f = {"value": txt, "text": txt, "start": s0, "end": e0, "span_probability": p_span, "confidence": p_span,
+         "source": "span"}
+    if kind in ("number", "integer"):
+        f["value"] = parse_number(txt, kind == "integer", lang)
+        if f["value"] is None:
+            f["error"] = f"not a {kind}"
+    return f
+
+
+def list_answer(name, p, path, part, second, state):
+    """A list field's answer: "value" the items (each a value, or an object of its fields), "items" per item its line
+    (start, end, text, P(item)) and its fields' answers, "count", "confidence" the probability that the set of lines
+    taken is right (the product of every line's decision), "dropped" the lines past maxItems; automated is null (no
+    threshold is certified for a list)."""
+    x = p["lists"][path]
+    if "chosen" not in x:  # (no second round was asked: the items from the line decisions here)
+        x["chosen"], x["p"], x["dropped"] = list_items(lambda k: part[k[len(name) + len(SEP):]], name, p, path)
+        x["cands"] = {j: item_cands(state, *x["lines"][r], x["cap"]) for j, r in enumerate(x["chosen"])}
+    scalar = len(x["props"]) == 1 and x["props"][0][0] == ""
+    keys = None if scalar else field_keys(x["items"])
+    values, items = [], []
+    for j, r in enumerate(x["chosen"]):
+        a, b = x["lines"][r]
+        got = {ip: _item_value(name, x, j, k, kind, spec, x["cands"].get(j) or [], second, state, p["lang"])
+               for k, (ip, kind, spec) in enumerate(x["props"])}
+        if scalar:
+            values.append(got[""]["value"])
+        else:
+            v = {}
+            for ip, g in got.items():
+                _set_path(v, keys[ip], g["value"])
+            values.append(v)
+        items.append({"start": a, "end": b, "text": state[a:b], "probability": x["p"][r], "fields": got})
+    chosen, conf = set(x["chosen"]), 1.0
+    for r, v in enumerate(x["p"]):
+        conf *= v if r in chosen else 1 - v
+    f = {"value": values, "items": items, "count": len(items), "confidence": conf, "source": "list"}
+    if x["dropped"]:
+        f["dropped"] = x["dropped"]
+    f["automated"] = {str(r): None for r in p["risks"]}
+    f["calibration"] = "per decision"
+    return f
 
 
 def finish(out, body, plans, cal, second=None):
@@ -529,6 +743,10 @@ def finish(out, body, plans, cal, second=None):
         else:  # extract
             data, fields = {}, {}
             for path, kind, spec in p["fields"]:
+                if kind == "list":
+                    fields[path] = list_answer(name, p, path, part, second, state)
+                    _set_path(data, p["keys"][path], fields[path]["value"])
+                    continue
                 a = part[f"f{SEP}{path}"]
                 if kind == "enum":
                     vals = enum_values([v for v, _ in _consts(spec)])
