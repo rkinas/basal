@@ -1,0 +1,241 @@
+name: Release
+
+# Publishes a release from its tag: basal-engine and basal-sdk to PyPI (trusted publishing, no token), basal-client to
+# npm (with provenance) and the basal-serve image to ghcr.io. It runs on a v3.* tag pushed to rkinas/basal, and by hand
+# (dry_run, on by default: every build and check, no upload). A final version's tag push uploads; a pre-release's
+# (3.0.0rc1) is built and checked only, and uploads only by hand on its tag with dry_run off. Nothing uploads from a
+# branch, a pull request or another repository, and every upload job waits in the `pypi` environment until one of its
+# reviewers approves it.
+on:
+  push:
+    tags: ["v3.*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "build and check everything, upload nothing"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false  # (a release half uploaded must finish)
+
+jobs:
+  check:  # the tag is the version everywhere; test_versions (manifests, the Dockerfile's ARG and ENTRYPOINT flags)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      upload: ${{ steps.v.outputs.upload }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.10.9"
+          python-version: "3.13"
+      - id: v
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' basal/__init__.py)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          # a pre-release (3.0.0rc1): no upload on its tag push; by hand, npm's `next` tag, and the image's :3 stays
+          case $version in *[a-z]*) pre=true ;; *) pre=false ;; esac
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+          upload=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "::error::tag $GITHUB_REF_NAME, basal/__init__.py $version"; exit 1; }
+            # uploads: in the public repository only; a final version's tag push, or a dispatch on the tag with dry_run
+            # off (the only way a pre-release uploads: a deliberate act, behind the same approval)
+            if [ "$GITHUB_REPOSITORY" = rkinas/basal ]; then
+              if [ "$GITHUB_EVENT_NAME" = push ] && [ "$pre" = false ]; then
+                upload=true
+              elif [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && [ "$DRY_RUN" = false ]; then
+                upload=true
+              elif [ "$GITHUB_EVENT_NAME" = push ]; then
+                echo "::notice::pre-release $version: built and checked, nothing uploaded (to upload it: run this workflow on its tag with dry_run off)"
+              fi
+            fi
+          fi
+          echo "upload=$upload" >> "$GITHUB_OUTPUT"
+          echo "basal $version, ref $GITHUB_REF, event $GITHUB_EVENT_NAME, upload $upload, pre-release $pre"
+      # the CI test environment (uv.lock's versions, the CPU build of its torch): test_versions imports basal.server
+      - run: uv venv
+      - run: uv export --locked --extra test --no-emit-project --no-hashes -o locked.txt
+      - run: uv pip install "$(grep -E '^torch==' locked.txt | cut -d' ' -f1)" --index-url https://download.pytorch.org/whl/cpu
+      - run: grep -v -E '^(nvidia-|cuda-|triton==|torch==)' locked.txt > deps.txt && uv pip install -r deps.txt
+      - run: uv pip install --no-deps -e .
+      - run: uv run --no-sync pytest -q tests/test_versions.py tests/test_check_wheel.py
+
+  python:  # the sdists and wheels of both distributions, each checked
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.10.9"
+          python-version: "3.13"
+      # both distributions of the uv workspace (the root's basal-engine, clients/python's basal-sdk), sdist and wheel each;
+      # then one directory per distribution, so that PyPI gets basal-sdk before basal-engine
+      - run: uv build --all-packages --out-dir dist
+      - run: |
+          mkdir -p dist/engine dist/sdk
+          mv dist/basal_engine-* dist/engine/ && mv dist/basal_sdk-* dist/sdk/
+          left=$(find dist -maxdepth 1 -type f ! -name .gitignore)  # (uv build writes a .gitignore there)
+          [ -z "$left" ] || { echo "::error::unexpected files in dist/: $left"; exit 1; }
+      # each wheel against its own project (basal/, clients/python/basal_sdk), the engine's pin of basal-sdk included
+      - run: uv run --no-project python scripts/check_wheel.py dist/engine/*.whl dist/sdk/*.whl
+      - name: every file is of this version
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          ls dist/engine dist/sdk
+          for f in dist/*/*; do case $(basename "$f") in *-"$VERSION"-py3-none-any.whl|*-"$VERSION".tar.gz) ;; *) echo "::error::$f"; exit 1 ;; esac; done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: python-dists
+          path: dist/
+          if-no-files-found: error
+
+  pypi:  # basal-sdk first (basal-engine requires it at its own version), then basal-engine
+    needs: [check, python]
+    if: needs.check.outputs.upload == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/basal-engine/${{ needs.check.outputs.version }}/
+    permissions:
+      id-token: write  # trusted publishing: no token
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: python-dists
+          path: dist/
+      # (skip-existing: a run again after a partial failure uploads only what is missing)
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: dist/sdk/
+          skip-existing: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
+        with:
+          packages-dir: dist/engine/
+          skip-existing: true
+
+  npm-build:  # basal-client's package, as npm publish would pack it
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: clients/typescript
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - name: the package is this version
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: test "$(node -p 'require("./package.json").version')" = "$VERSION"
+      - run: npm pack
+      - run: tar -tzf basal-client-*.tgz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: npm-package
+          path: clients/typescript/basal-client-*.tgz
+          if-no-files-found: error
+
+  npm:
+    needs: [check, npm-build]
+    if: needs.check.outputs.upload == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://www.npmjs.com/package/basal-client/v/${{ needs.check.outputs.version }}
+    permissions:
+      id-token: write  # npm provenance
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: npm-package
+      - name: npm publish, skipped when the registry has this version already (a run again after a partial failure)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          DIST_TAG: ${{ needs.check.outputs.prerelease == 'true' && 'next' || 'latest' }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          if npm view "basal-client@$VERSION" version > /dev/null 2>&1; then
+            echo "basal-client $VERSION is on npm already"
+          else
+            npm publish basal-client-*.tgz --provenance --access public --tag "$DIST_TAG"
+          fi
+
+  image:  # the tag's Dockerfile; pushed as ghcr.io/rkinas/basal-serve:<version> and :3 (dry run: built and checked only)
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ needs.check.outputs.upload == 'true' && 'pypi' || '' }}
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/rkinas/basal-serve
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      # the image takes ~15 GB on disk and its build ~25 GB of cache besides (8 Nov 2026); the runner's Android, .NET,
+      # Haskell, Boost and tool-cache directories (none used by this job) take ~35 GB of its disk
+      - run: >-
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
+          /opt/hostedtoolcache
+      - run: df -h /
+      - run: docker build -t "$IMAGE:$VERSION" -t "$IMAGE:${VERSION%%.*}" .
+      # basal-serve as installed in the image takes every argument the image gives it: its ENTRYPOINT and CMD, parsed by
+      # its own parser (basal-serve --help would not tell: argparse prints the help before it rejects an unknown flag)
+      - name: the image's basal-serve takes the image's arguments
+        run: |
+          args=$(docker inspect -f '{{json .Config.Entrypoint}}|{{json .Config.Cmd}}' "$IMAGE:$VERSION")
+          docker run --rm --entrypoint python -e LD_LIBRARY_PATH=/usr/local/cuda/compat "$IMAGE:$VERSION" -c '
+          import json, sys
+          import basal
+          from basal.server import parser
+          entry, cmd = (json.loads(x) for x in sys.argv[1].split("|"))
+          assert entry[0] == "basal-serve", entry
+          parser().parse_args(entry[1:] + cmd)
+          assert basal.__version__ == sys.argv[2], (basal.__version__, sys.argv[2])
+          print("basal", basal.__version__, "takes", entry[1:] + cmd)' "$args" "$VERSION"
+      - run: docker run --rm --entrypoint id "$IMAGE:$VERSION"
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6  # v4.7.0
+        if: needs.check.outputs.upload == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - if: needs.check.outputs.upload == 'true'
+        env:
+          PRE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          docker push "$IMAGE:$VERSION"
+          if [ "$PRE" = false ]; then docker push "$IMAGE:${VERSION%%.*}"; fi

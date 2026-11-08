@@ -1,12 +1,10 @@
 name: Container image
 
-# Builds the basal-serve image of the Dockerfile and publishes nothing: no registry login, no push. It runs on a
-# release tag, on a pull request that changes the image, and by hand. The runner has no GPU, so the image is checked
-# by importing its GPU packages and running basal-serve --help; serving a model is checked on a GPU machine
-# (docs/INSTALL.md, "NVIDIA GPU in a container").
+# Builds the basal-serve image of the Dockerfile and publishes nothing: no registry login, no push. It runs on a pull
+# request that changes the image, and by hand; a release tag's image is built, checked and pushed by release.yml. The
+# runner has no GPU, so the image is checked by importing its GPU packages and by parsing its own arguments with the
+# basal-serve it installs; serving a model is checked on a GPU machine (docs/INSTALL.md, "NVIDIA GPU in a container").
 on:
-  push:
-    tags: ["v*"]
   pull_request:
     paths: ["Dockerfile", ".dockerignore", ".github/workflows/image.yml"]
   workflow_dispatch:
@@ -26,9 +24,6 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
-      - name: the tag is the release the image installs
-        if: github.ref_type == 'tag'
-        run: grep -F "archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" Dockerfile
       # the image is ~10 GB, its build needs about twice that; the runner's Android, .NET, Haskell and CodeQL tools
       # (none used here) take ~25 GB of its disk
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -42,5 +37,18 @@ jobs:
           "import basal, fla, flash_attn_interface, torch, torchao, torchvision;
           print('basal', basal.__version__, 'torch', torch.__version__, 'CUDA', torch.version.cuda,
           'torchvision', torchvision.__version__, 'torchao', torchao.__version__, 'fla', fla.__version__)"
+      # basal-serve as installed in the image takes the image's own ENTRYPOINT and CMD (--help alone would not tell:
+      # argparse prints the help before it rejects an unknown flag). Until the release commit moves the ARG, the image
+      # installs the last release, which lacks this tree's newer ENTRYPOINT flags: the step then says so, unfailed
+      - name: the image's basal-serve takes the image's arguments
+        run: |
+          args=$(docker inspect -f '{{json .Config.Entrypoint}}|{{json .Config.Cmd}}' basal-serve:ci)
+          docker run --rm --entrypoint python -e LD_LIBRARY_PATH=/usr/local/cuda/compat basal-serve:ci -c '
+          import json, sys
+          from basal.server import parser
+          entry, cmd = (json.loads(x) for x in sys.argv[1].split("|"))
+          parser().parse_args(entry[1:] + cmd)
+          print("basal-serve takes", entry[1:] + cmd)' "$args" ||
+            echo "::warning::the image's basal-serve refuses its arguments (the ARG installs an older release?)"
       - run: docker run --rm basal-serve:ci --help
       - run: docker inspect --format '{{.Config.User}} {{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.Healthcheck}}' basal-serve:ci

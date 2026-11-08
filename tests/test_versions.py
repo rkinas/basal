@@ -51,6 +51,18 @@ def test_the_container_image_installs_this_release():
         (released_name(__version__, name), "fp8,media", __version__)]
 
 
+def test_the_container_image_installs_this_release_s_client_from_its_archive():
+    """From 3.0.0 basal-engine requires basal-sdk at its own version: the image installs it from the same archive
+    (clients/python) in the same uv pip install, not from PyPI, so a release's image never waits for the upload of
+    basal-sdk (an archive install ignores the workspace's sources). Up to 2.x there is no basal-sdk: the ARG is
+    empty. The release script moves it with the tag."""
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    sdk = ("" if int(__version__.split(".")[0]) < 3 else "basal-sdk @ https://github.com/rkinas/basal/archive/refs/"
+           f"tags/v{__version__}.tar.gz#subdirectory=clients/python")
+    assert re.findall(r'^ARG BASAL_SDK="([^"]*)"$', docker, re.M) == [sdk]
+    assert '${BASAL_SDK:+"$BASAL_SDK"} "$BASAL"' in docker  # (installed together; nothing when empty)
+
+
 def test_a_release_s_archive_is_named_as_it_was_built():
     assert released_name("2.8.0", "basal-engine") == "basal" and released_name("3.0.0", "basal-engine") == "basal-engine"
     assert released_name("3.1.2", "basal-engine") == "basal-engine"

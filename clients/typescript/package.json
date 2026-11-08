@@ -3,6 +3,7 @@
   "version": "2.8.0",
   "description": "TypeScript client for basal-serve (POST /v1/systemone): typed decisions with calibrated probabilities",
   "license": "Apache-2.0",
+  "repository": {"type": "git", "url": "git+https://github.com/rkinas/basal.git", "directory": "clients/typescript"},
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
