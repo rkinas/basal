@@ -3,7 +3,8 @@
 The HTTP API implements the *System One* JSON interface (`POST /v1/systemone`, `GET /v1/models`); responses validate
 against the official OpenAPI schema (`tests/test_server.py`). Clients that use this subset work by changing the base
 URL (the official SDK was not tested). `POST /v1/basal` is the same endpoint; the extensions below (`multi`, `act`,
-`tool`, `evidence`, `facts`, `option_keys`, `think`, `early_exit`) are accepted on both.
+`tool`, `evidence`, `facts`, `option_keys`, `think`, `early_exit`, and from 3.0 `errors`, `trace` and media as
+`multipart/form-data` parts) are accepted on both.
 
 ## Request
 
@@ -88,7 +89,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     //   "evidence": [{"text": "...", "start": 102, "end": 153, "probability": 0.93}, ...]
   },
   "usage": {"input_tokens": n, "output_tokens": 0, "questions": n, "branches": n, "latency_ms": t}
-  // "truncated" when the state was cut to the context; with --orders auto also "second_order_branches": n
+  // "truncated" when the state was cut to the context; with --orders auto also "second_order_branches": n;
+  // "skipped": the questions ask_if skipped (null answers); with "errors": "per_question", "errors" (3.0)
+  // with "trace": true, beside "answers": "trace": {"<name>": {...}} (3.0, see "Trace")
 }
 ```
 
@@ -98,6 +101,12 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   such as "accept when the top answer has at least 0.9" is `confidence >= 0.9`; `max_error` gives a certified
   threshold instead ([Using the confidence](#using-the-confidence)).
 - `score` is the expected level (0 = first level); `legend` maps level keys to their texts.
+- **Cached responses (3.0)**: a server started with `--response-cache-mb` may answer a request it answered before
+  (the same path and body bytes, within `--response-cache-ttl`) from memory: the response is the same bytes as the
+  first, `usage.latency_ms` included, and its header `x-basal-cache` says `hit` (else `miss`). With `--api-keys`
+  each key has its own entries; without it the cache is shared by every client. A request is refused at
+  `--max-requests` whether or not it would be a hit (its place is taken before its body is read); a hit holds it only
+  while its body is read and looked up ([SERVING.md](SERVING.md)).
 - `branches` counts the question branches of the request: one per question, one per label of a `multi` and one per
   tool of a `tool` question with `"multi": true` (times the option orders).
 - Errors return `{"error": "..."}` with a status code (2.3.1; before, every error was 422):
@@ -109,6 +118,11 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     such as `"\udead"`, a NaN or an infinity among the questions' numbers). Every check that needs no engine work
     runs before any of it (the facts, media decoding, rendering, the queue); the context is checked once the prompts
     are tokenized, before the engine runs;
+  - **401**: with `--api-keys`, a request without a valid key (`code` `UNAUTHORIZED`, header `WWW-Authenticate:
+    Bearer`), on every route but `GET` / `HEAD /health`; refused before the request is read
+    ([SERVING.md](SERVING.md#api-access));
+  - **403** (`code` `FORBIDDEN`): `GET /v1/keys` without an admin key, or a request whose `Host` or `Origin` the
+    server does not answer (`--allowed-hosts`, `--cors-origins`), refused before it is read;
   - **413**: the body is larger than `--max-body-mb` (256 MiB by default; the largest media request, 8 items of 20 MB,
     is about 214 MB in base64), refused before it is read whole (`code` `PAYLOAD_TOO_LARGE`);
   - **503**: the GPU ran out of memory (CUDA, MPS or Metal). The server frees the failed request's memory, so a retry,
@@ -122,11 +136,14 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   - **499** (2.6): the client disconnected (a timeout, a closed connection) before its answer. The request is
     cancelled, so its work still waiting for the engine is dropped. Nobody reads this answer (the same body with
     every error format and on `/v1/decisions`); it shows in `--ui` and in the logs of a proxy in front of the server.
-  Every error body also has a `code`: `INVALID_REQUEST` (422), `OUT_OF_MEMORY` or `OVERLOADED` (503), `TIMEOUT` (504),
-  `INTERNAL_ERROR` (500) or `CLIENT_DISCONNECTED` (499). The Python and TypeScript clients retry 429, 502, 503 and 504
+  Every error body also has a `code`: `INVALID_REQUEST` (422), `UNAUTHORIZED` (401), `FORBIDDEN` (403),
+  `PAYLOAD_TOO_LARGE` (413), `OUT_OF_MEMORY` or `OVERLOADED` (503), `TIMEOUT` (504), `INTERNAL_ERROR` (500) or
+  `CLIENT_DISCONNECTED` (499). The Python and TypeScript clients retry 429, 502, 503 and 504
   with jittered backoff, after the `Retry-After` the server sends, when they are given `retries`
   ([INSTALL.md](INSTALL.md), [clients/typescript](../clients/typescript/README.md)).
   A 422 adds `detail`, a one-item body-location validation error; `error` retains the message.
+  `basal-serve --error-format openai` answers `{"error": {"message": "...", "type": "validation_error" |
+  "server_error", "code": 422}}` instead, with the same status codes, for clients of OpenAI-style servers.
 - **Trace (3.0)**: with `"trace": true` the response gains `"trace": {"<question>": {"candidates", "probabilities",
   "chosen", "threshold", "action", "reason"}}`, one object per question of the request, and its `answers` are the same
   bytes as without it. `candidates` are the options in order and `probabilities` the answer's; `chosen` the option,
@@ -146,7 +163,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   question it names that has an error), and a prompt over the context. The request's own checks still fail it as
   before: the body, `state`, `media`, `lang`, `facts`, `early_exit`, an `ask_if` cycle, `--max-branches` and
   `--max-prompt-mb`. `"errors": "request"` is the default; any other value answers 422. On `/v1/systemone` and
-  `/v1/basal` (and through basal-router); `/v1/decisions` keeps OpenAI's error shape.
+  `/v1/basal` (and through basal-router); `/v1/decisions` keeps OpenAI's error shape. A question's error object is
+  `{"error", "code"}` under `--error-format openai` too (it is an answer, not the response's error).
 
   ```jsonc
   // {"state": "...", "errors": "per_question", "questions": {"team": {...}, "x": {"type": "colour"}}}
@@ -156,9 +174,6 @@ one shared state (SOAM); asking them in one request is faster than separate requ
    "usage": {"input_tokens": 41, "output_tokens": 0, "questions": 1, "branches": 1, "latency_ms": 12.3,
              "errors": ["x"]}}
   ```
-
-  `basal-serve --error-format openai` answers `{"error": {"message": "...", "type": "validation_error" |
-  "server_error", "code": 422}}` instead, with the same status codes, for clients of OpenAI-style servers.
 - `GET /v1/models` returns `{"models": [{"name", "description", "release_date", "mode", "early_exit",
   "temperature_per_prim", "certified", "context"}]}`. `certified` maps each `max_error` target to certified confidence
   thresholds by question type (omitted when the calibration does not match); `context` reports the limit, overflow policy
@@ -196,9 +211,10 @@ one shared state (SOAM); asking them in one request is faster than separate requ
               "decisions_max_questions": 400, "response_cache": null}}
   ```
 - `GET /health` returns `{"status": "ok", "running": R, "queued": Q}` (2.3.1). The counts cover the decision requests
-  in flight (`/v1/systemone`, `/v1/basal` and MCP tool calls), from the moment the server has read a request until its
-  answer or error. `queued` counts those waiting for the engine: all their queue entries are still in the server's
-  queue (the main queue, the `--scheduler` backlog or the `--long-lane` queue). `running` counts the others: in an
+  in flight (`/v1/systemone`, `/v1/basal`, `/v1/decisions`, the chat endpoint of `--chat-classify on` and MCP tool
+  calls), from the moment the server has read a request until its answer or error. `queued` counts those waiting for
+  the engine: all their queue entries are still in the server's queue (the main queue, the `--scheduler` backlog or
+  the `--long-lane` queue). `running` counts the others: in an
   engine call, or in the server's own work before or after one (a request with a second pass, such as `--orders auto`,
   can be queued again). `running` and `queued` both 0 means that the server is idle. With `basal-serve --stall-s S`
   it answers 503 `{"status": "stalled", ..., "engine_call_s": T}` while an engine call (main lane) has run longer
@@ -261,10 +277,10 @@ raises `BadRequestError`), 5xx `server_error` otherwise.
 
 ## A gateway's classification prompt (`POST /v1/chat/completions`, 3.0)
 
-LLM gateways route, guard or tag text by asking a chat model to "pick 1..n, or 0 if none fits", which takes a
-generative model 0.3-1.9 s. `basal-serve --chat-classify on` (off by default) answers that call with one `choice`
-decision in tens of milliseconds, as an OpenAI chat completion whose message is the chosen number, so the gateway
-only changes its base URL:
+LLM gateways route, guard or tag text by asking a chat model to "pick 1..n, or 0 if none fits", a reply the model
+has to generate. `basal-serve --chat-classify on` (off by default) answers that call with one calibrated `choice`
+decision instead, as an OpenAI chat completion whose message is the chosen number, so the gateway only changes its
+base URL:
 
 ```python
 from openai import OpenAI

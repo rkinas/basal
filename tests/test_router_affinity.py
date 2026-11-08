@@ -151,7 +151,7 @@ def test_an_overloaded_affine_replica_is_passed_over_and_found_again():
 def test_a_key_hashes_and_records_a_bounded_number_of_blocks():
     huge = "x" * (10 * 2**20)  # (10 MiB: 40,960 blocks)
     hs = R.key_blocks(huge)
-    assert len(hs) == R.KEY_BLOCKS and R.KEY_ENTRIES <= 14
+    assert len(hs) == R.KEY_BLOCKS and R.KEY_ENTRIES == 13  # (blocks 1, 2, 4, ..., 4096: 13)
     fleet = Fleet()
     rt = router(fleet, prefix_affinity=True)
     rt._remember(huge, hs, "main", NAMES[0])

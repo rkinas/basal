@@ -255,7 +255,9 @@ benchmarking a GPU.
   answer served). From 3.0 a request with an `extract` text field is one line too: its second round of decisions
   (which span of the chosen line is the value, `<name>::s::<field>`) goes on the request's line, after the line
   decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
-  ([NAVIGATE.md](NAVIGATE.md)).
+  ([NAVIGATE.md](NAVIGATE.md)). A request with `"errors": "per_question"` is logged with the questions it answered;
+  one whose every question failed served no decision and writes no line. A response from `--response-cache-mb`
+  writes its request's lines again.
 - `--response-cache-mb MB` (3.0; off by default) keeps the responses of decision requests (`/v1/systemone`,
   `/v1/basal`, `/v1/decisions`) in memory, at most MB MiB, the least recently used dropped first, each at most
   `--response-cache-ttl S` seconds (default 600). A request whose path and body bytes were answered before (HTTP 200)
@@ -269,7 +271,8 @@ benchmarking a GPU.
   the key the client presented is part of the entry's key, so clients of different keys never share an entry.
   Without `--api-keys` the cache is shared by every client, and a client can tell (from `x-basal-cache` and the
   time) whether the same request was answered before: keep it off where clients must not learn about each other's
-  requests.
+  requests. A hit takes a place under `--max-requests` only while its body is read and looked up, but at the cap it
+  is refused like any request: the place is taken before the body is read, so before it can be known to be a hit.
 - `--rank-max-candidates N` (default 10,000): the most candidates of `rank` questions in one request (HTTP 422 above);
   every 50 of them are one engine request through the queue all clients share. [NAVIGATE.md](NAVIGATE.md)
 - **Status codes and load (2.3.1)**: an invalid request answers HTTP 422, the GPU out of memory 503 (retry later or
@@ -338,14 +341,14 @@ benchmarking a GPU.
     state-cache miss each time. `--prefix-affinity on` sends a state that begins with one answered before (a growing
     agent trace or chat, an edited document) to the replica that answered it, whose state cache holds that beginning:
     the router reads the state in 256-character blocks, each hash chained to the ones before (at most the first MiB
-    of a state is hashed, 14 blocks of it are kept, 2^18 per pool, the least recently used dropped first), and takes
-    the longest beginning it knows when that beginning is at least as long as the rest, so a shared letterhead does
-    not pin unrelated documents. Both choose only within `--load-factor` (a replica past it is passed over, and the
-    ring decides), remember only states a replica answered (200), and key a state given as a list or an object by its
-    JSON text (without them such a state goes by load). On stub replicas with 48 growing traces of 8 turns, the share
-    of state text computed drops from 0.31 (2 replicas) and 0.51 (4) to 0.17, the share of a single replica. `/metrics`
-    counts the requests routed `by="held"` and `by="prefix"`, and the entries kept (`basal_router_state_holders`,
-    `basal_router_affinity_blocks`).
+    of a state is hashed, at most 13 of its blocks are kept: blocks 1, 2, 4, ... and its last; 2^18 per pool, the
+    least recently used dropped first), and takes the longest beginning it knows when that beginning is at least as
+    long as the rest, so a shared letterhead does not pin unrelated documents. Both choose only within
+    `--load-factor` (a replica past it is passed over, and the ring decides), remember only states a replica answered
+    (200), and key a state given as a list or an object by its JSON text (without them such a state goes by load).
+    On stub replicas with 48 growing traces of 8 turns, the share of state text computed drops from 0.31 (2
+    replicas) and 0.51 (4) to 0.17, the share of a single replica. `/metrics` counts the requests routed
+    `by="held"` and `by="prefix"`, and the entries kept (`basal_router_state_holders`, `basal_router_affinity_blocks`).
   - **`POST /v1/decisions`** (OpenAI's Decisions API) goes to a replica routed by its `input`, and its response comes
     back as the replica gave it (the cascade, blend and fallback apply to `/v1/systemone` and `/v1/basal`).
   - **Requests without a state** go to the less loaded of two random replicas.
