@@ -1038,7 +1038,7 @@ def _cascade_varlen(q, k, v, kp, vp, tree, scale):
     return (_merge_fused() if tree.fused else _merge_attention)(o_r, l_r, o_b, l_b).view(B, S, H, d)
 
 
-def compile_llama(fn, **kw):
+def compile_llama(fn, deterministic=False, **kw):
     """torch.compile for the compiled functions of the graph engine's Llama forward (the forwards, the per-layer step,
     the lean layer, the early-exit segments, the cascade's merge), with Inductor's pointwise autotuning off: each
     pointwise kernel takes its first candidate config, untimed. Timed, a kernel's block shapes are within noise of each
@@ -1046,10 +1046,22 @@ def compile_llama(fn, **kw):
     (the fused rotary embeddings) changed a few elements with the block shape (H100, torch 2.11). So each cold start
     kept other shapes and could land in another answer set: 3 sets in 4 starts of basal-2.0-mini on an H100, and giving
     a start the configs another start had timed gave that start's answers byte for byte. BASAL_POINTWISE_AUTOTUNE=1:
-    timed, as before."""
+    timed, as before.
+
+    deterministic (--mode fp8, torchao's FP8 activations): Inductor's deterministic mode as well, so its reduction
+    kernels take one config too, untimed. Its activation quantisation (the down projection's input: the SiLU product,
+    each row's maximum and the scale) became reductions that Inductor timed at their first launch, and the block shape
+    it kept changed the last bits: every cold start of basal-2.0-mini in --mode fp8 answered differently (two starts
+    agreed on 0 of 36 gate answers on an H100). Untimed, two H100 starts answer the same byte for byte, and start
+    sooner (nothing is timed: 588-604 s instead of 1,039-1,057 s). bf16 has no timed reduction and keeps its options,
+    so its kernels and answers. An RTX PRO 6000 (Blackwell) has a second cause: its starts still land in one of two
+    answer sets (up to 0.05 apart)."""
     if os.environ.get("BASAL_POINTWISE_AUTOTUNE") == "1":
         return torch.compile(fn, **kw)
-    return torch.compile(fn, options={"triton.autotune_pointwise": False}, **kw)
+    options = {"triton.autotune_pointwise": False}
+    if deterministic:
+        options["deterministic"] = True
+    return torch.compile(fn, options=options, **kw)
 
 
 @functools.cache
@@ -1658,7 +1670,8 @@ class GraphBackend(EagerBackend):
         if self.compact and self.gemma is not None:  # its forward reads out at one row per prompt
             self.fwd_c, self.readout_layer = self.gemma.forward_compact, True
         elif self.compact:
-            self.fwd_c = compile_llama(self._forward_compact, dynamic=True) if compile else self._forward_compact
+            self.fwd_c = (compile_llama(self._forward_compact, dynamic=True, deterministic=quant == "fp8") if compile
+                          else self._forward_compact)
             last = self.model.model.layers[-1]
             self.readout_layer = readout_layer in ("on", "auto") and type(last).__name__ == "LlamaDecoderLayer" \
                 and type(last.self_attn).__name__ == "LlamaAttention" and type(last.mlp).__name__ == "LlamaMLP"
@@ -1757,7 +1770,7 @@ class GraphBackend(EagerBackend):
         if lean:  # one compiled layer function for every layer and shape (basal/lean.py): both passes, or pass 2 only
             from . import lean as lean_module
             if lean_module.supports(self.model):
-                self.lean = lean_module.Lean(self.model, compile=compile)
+                self.lean = lean_module.Lean(self.model, compile=compile, deterministic=quant == "fp8")
                 self.fwd_sfx = self.lean.forward_suffix
                 if lean != "pass2":
                     self.fwd = self.lean.forward
@@ -1770,11 +1783,12 @@ class GraphBackend(EagerBackend):
             dynamo.config.cache_size_limit = 64
             # pass 2 stays uncompiled: compiled graphs for its (rows, branch length, root length) grid took minutes
             # to capture; its graphs replay the normal forward
+            det = quant == "fp8"  # (compile_llama: torchao's FP8 activations time their reductions otherwise)
             if compile == "layer":  # --compile-scope layer: one compiled layer function (_forward_by_layer)
-                self._layer_step = compile_llama(_layer_call, dynamic=True)
+                self._layer_step = compile_llama(_layer_call, dynamic=True, deterministic=det)
                 self.fwd = self._forward_by_layer
             else:
-                self.fwd = compile_llama(self._forward, dynamic=True)
+                self.fwd = compile_llama(self._forward, dynamic=True, deterministic=det)
 
     @property
     def _dtype(self):

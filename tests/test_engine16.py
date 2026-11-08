@@ -774,3 +774,34 @@ def test_long_warm_up_runs_after_one_forward_is_set(monkeypatch):
     monkeypatch.setattr(Stub, "run_shared", spy)
     be.warm()
     assert seen and all(n == 1000 for n in seen)
+
+
+def test_fp8_compiles_its_llama_forwards_in_inductors_deterministic_mode(monkeypatch):
+    """--mode fp8 (torchao's FP8 activations): the compiled Llama forwards also run in Inductor's deterministic mode,
+    so the reduction kernels of the activation quantisation (amax per row, fused with the SiLU product and the scale)
+    take one config, untimed; timed, each cold start kept other picks and answered differently (RTX PRO 6000,
+    basal-2.0-mini: two cold starts 0 of 36 answers identical). The lean layer (--lean) gets the same. bf16 (no
+    quantisation) keeps its options, so its kernels and answers are those of before; pointwise autotuning stays off in
+    both."""
+    import basal.engine as engine
+    calls = []
+    monkeypatch.setattr(engine.torch, "compile", lambda fn, **kw: (calls.append(kw), fn)[1])
+    monkeypatch.delenv("BASAL_POINTWISE_AUTOTUNE", raising=False)
+    engine.compile_llama(lambda: 0, dynamic=True)
+    engine.compile_llama(lambda: 0, dynamic=True, deterministic=True)
+    assert calls[0] == dict(options={"triton.autotune_pointwise": False}, dynamic=True)
+    assert calls[1] == dict(options={"triton.autotune_pointwise": False, "deterministic": True}, dynamic=True)
+
+    asked = []
+    monkeypatch.setattr(engine, "compile_llama", lambda fn, **kw: (asked.append(kw.get("deterministic")), fn)[1])
+    monkeypatch.setattr(engine, "merge_projections", lambda model: 0)
+    monkeypatch.setattr(engine, "quantize", lambda model, quant: None)
+    for quant, lean, scope, want in ((None, False, True, [False]), ("fp8", False, True, [True]),
+                                     ("fp8", False, "layer", [True]), ("nvfp4", False, True, [False]),
+                                     ("fp8", "on", True, [True]), ("fp8", "pass2", True, [True, True]),
+                                     (None, "pass2", True, [False, False])):
+        be = GraphBackend.__new__(GraphBackend)
+        be.model, be.fp8_checkpoint = tiny(), False
+        asked.clear()
+        GraphBackend._llama_init(be, "off", quant, lean, "dense", scope)
+        assert asked == want, (quant, lean, scope, asked)  # (--lean: its layer first, then the forward if it is ours)

@@ -94,7 +94,7 @@ def linear(x, p):
 
 
 class Lean:
-    def __init__(self, model, compile=True):
+    def __init__(self, model, compile=True, deterministic=False):
         mm, cfg = model.model, model.config
         self.H, self.Hkv = cfg.num_attention_heads, cfg.num_key_value_heads
         self.d = getattr(cfg, "head_dim", None) or cfg.hidden_size // cfg.num_attention_heads
@@ -116,7 +116,7 @@ class Lean:
                                 tuple(_params(x) for x in qkv), _params(a.o_proj), tuple(_params(x) for x in gu),
                                 _params(m.down_proj)))
         from .engine import compile_llama  # (pointwise kernels untimed, as every compiled Llama function)
-        self.layer = compile_llama(self._layer, dynamic=True) if compile else self._layer
+        self.layer = compile_llama(self._layer, dynamic=True, deterministic=deterministic) if compile else self._layer
 
     def rms(self, x, w):
         xf = x.float()

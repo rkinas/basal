@@ -24,6 +24,23 @@ basal engine itself, the bf16 weights are quantised on the fly:
 | FP8 (on the fly) | `--mode fp8` (torchao dynamic FP8, per-row scales) | Hopper, Blackwell (Ada: FP8 compilation stalled on an RTX 4090) | ≈ 0.96–0.98 | not measured |
 | NVFP4 (on the fly) | `--mode nvfp4` (torchao, experimental) | Blackwell | 0.90–0.91 (−3 accuracy points) | not recommended |
 
+**basal-2.0 under FP8** (3.0): the decisions of 15 served requests (59 choice questions; compress requests over 1.5k-6k
+tokens, 370 sentences kept or dropped; single, five, ten and forty questions per request) against the same model in
+bf16 (`--mode fast`). "Confident changes" counts the changed choices that bf16 made by a margin of 0.05 or more; max
+\|dp\| is the largest move of a choice probability.
+
+| model | GPU | `--mode fp8` (on the fly): choices / compress sentences / all | confident changes | max \|dp\| | the `-FP8` checkpoint |
+|---|---|---|---|---|---|
+| basal-2.0-mini | H100 | 100% / 91.1% / 93.1% (4 starts, identical) | 0 | 0.082 | 100% / 88.1% / 91.1% |
+| basal-2.0-mini | RTX PRO 6000 Blackwell | 93.2-94.9% / 87.8-88.9% / 90.0-90.7% (6 starts) | 1-2 (margins up to 0.091) | 0.079-0.099 | 96.6% / 87.0% / 89.8% (2 confident changes) |
+| basal-2.0-4.5B | RTX PRO 6000 Blackwell | 76.3% / 83.2% / 84.6% (1 start) | 0 (every change at a margin under 0.015) | 0.037 | not measured |
+
+Small models lose more under FP8: FP8 moves basal-2.0-mini's probabilities by up to 0.08-0.10 and changes choices that
+bf16 made with a clear margin; the 4.5B moves by under 0.04 and changes only near-ties. The 4.5B's lower raw agreement
+on this set comes from its near-ties: on the ten- and forty-question requests it gives three options about 0.34 each,
+and FP8 flips which one is on top. A compress request keeps a sentence by its rank, so close sentences swap at both
+sizes. For decisions that must match bf16, serve bf16 (`--mode fast`).
+
 ## Engines
 
 The same table as in the README: which engine serves which format, and what is verified on basal-1.5.
