@@ -1890,7 +1890,13 @@ class Server:
     # requests' futures, lane, prompt tokens, found stalled]}, the lanes stalled now {lane: call}, the stalls found
     stall_s, stall_exit, watched, stalled, stalls = None, False, None, None, 0
     call_rate = long_rate = 1 / 30000  # seconds per prompt token of an engine call (main lane; the long lane's)
+    call_measured = False  # a main-lane call has ended, so call_rate is a measured speed, not the prior
     STALL_FLOOR_S, STALL_FACTOR, STALL_POLL_S = STALL_FLOOR_S, STALL_FACTOR, 1.0  # --stall-s auto (module constants)
+    # --stall-s auto before the first main-lane call ends: call_rate's prior (30k tokens/s) is the CUDA graph engine's;
+    # any other engine is taken to be as slow as CPU eager can be (20 tokens/s; a 4B model runs 20-100 there), so a
+    # long first request is not failed at the 300 s floor (#374). The first call that ends sets the measured speed
+    FAST_PRIOR_KINDS, SLOW_PRIOR = ("graph", "exit"), 1 / 20
+    kind = None  # the engine kind (MODES), set at start-up
     STALL_EXIT = 70  # --stall-exit on: the exit status of a stalled server
 
     def __init__(self, a):
@@ -2546,17 +2552,21 @@ class Server:
             dt = time.perf_counter() - t0
             self.engine_seconds += dt
             self.engine_calls_done += 1
-            if tokens:  # (--stall-s auto: the expected time of a call)
-                self.call_rate = 0.8 * self.call_rate + 0.2 * dt / tokens
+            if tokens:  # (--stall-s auto: the expected time of a call; the first measured one replaces the prior)
+                self.call_rate = 0.8 * self.call_rate + 0.2 * dt / tokens if self.call_measured else dt / tokens
+                self.call_measured = True
 
     def stall_limit(self, lane, tokens):
         """--stall-s: the seconds after which an engine call of `tokens` prompt tokens counts as stalled (None: never).
         auto: STALL_FACTOR times its expected time (tokens x the lane's measured seconds per token), at least
         STALL_FLOOR_S (a first compile, a long state on a slow GPU); a number S: /health answers 503 past S as before,
-        and the call is failed at the larger of S and the auto limit."""
+        and the call is failed at the larger of S and the auto limit. Before the first main-lane call ends, an engine
+        other than the CUDA graph engine is expected at SLOW_PRIOR or slower."""
         if self.stall_s is None:
             return None
         rate = self.long_rate if lane == "long" else self.call_rate
+        if lane != "long" and not self.call_measured and self.kind not in self.FAST_PRIOR_KINDS:
+            rate = max(rate, self.SLOW_PRIOR)
         auto = max(self.STALL_FLOOR_S, self.STALL_FACTOR * tokens * rate)
         return auto if self.stall_s == "auto" else max(float(self.stall_s), auto)
 

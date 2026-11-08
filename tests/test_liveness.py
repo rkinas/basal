@@ -112,7 +112,7 @@ def stalled_run(monkeypatch, exit_on=False):
     monkeypatch.setattr(Server, "STALL_POLL_S", 0.05)
     eng = Engine()
     srv = AppServer(eng)
-    srv.stall_s, srv.stall_exit = "auto", exit_on
+    srv.stall_s, srv.stall_exit, srv.kind = "auto", exit_on, "graph"  # (the CUDA graph engine's prior: the floor)
 
     async def go(c):
         eng.go.clear()
@@ -162,7 +162,7 @@ def test_the_stall_limit_follows_the_expected_time():
     """auto: STALL_FACTOR times the call's tokens at the lane's measured seconds per token, at least STALL_FLOOR_S; a
     number S fails the call at the larger of S and that; off: never."""
     srv = AppServer(Engine())
-    srv.stall_s, srv.call_rate, srv.long_rate = "auto", 1e-3, 1e-2
+    srv.stall_s, srv.call_rate, srv.long_rate, srv.kind = "auto", 1e-3, 1e-2, "graph"  # (the CUDA graph engine)
     assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S
     assert srv.stall_limit("main", 100_000) == srv.STALL_FACTOR * 100_000 * 1e-3 > srv.STALL_FLOOR_S
     assert srv.stall_limit("long", 10_000) == srv.STALL_FACTOR * 10_000 * 1e-2
@@ -170,6 +170,25 @@ def test_the_stall_limit_follows_the_expected_time():
     assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S and srv.stall_limit("main", 100_000) == 2000
     srv.stall_s = None
     assert srv.stall_limit("main", 100_000) is None
+
+
+def test_a_slow_engines_first_long_call_is_not_taken_for_a_stall():
+    """--stall-s auto on an engine other than the CUDA graph engine (CPU --mode eager, gguf, ...): before its first call
+    ends, the expected speed is SLOW_PRIOR (20 tokens/s), not the graph engine's 30k, so a 20k-token first request on a
+    CPU is not failed at the 300 s floor (#374); the first call that ends replaces the prior with its measured speed,
+    and later ones average into it. The CUDA graph engine keeps its prior."""
+    srv = AppServer(Engine())
+    srv.stall_s, srv.kind = "auto", "eager"
+    assert srv.stall_limit("main", 20_000) == srv.STALL_FACTOR * 20_000 * srv.SLOW_PRIOR == 20_000
+    assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S
+    call = srv.engine_started(1000)
+    srv.calls_running[call] -= 50.0  # it ran 50 s: 20 tokens/s
+    srv.engine_done(call, 1000)
+    assert srv.call_measured and abs(srv.call_rate - 0.05) < 1e-3  # (the measurement, not 0.8 x the prior + ...)
+    assert abs(srv.stall_limit("main", 20_000) - srv.STALL_FACTOR * 20_000 * srv.call_rate) < 1e-6
+    graph = AppServer(Engine())
+    graph.stall_s, graph.kind = "auto", "graph"
+    assert graph.stall_limit("main", 20_000) == graph.STALL_FLOOR_S  # (30k tokens/s: the floor)
 
 
 def test_a_stalled_long_lane_fails_its_requests_and_refuses_new_long_ones():
