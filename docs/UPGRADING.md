@@ -131,10 +131,10 @@ state: [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-260)).
   `--dual-reading two-way` or `prefix` reads every request that way, and a request with images or audio is read
   two-way. An evaluation that compares runs pins the reading it measured.
 - **Calibration files:** the prefix reading takes its own file when the model ships one,
-  `CALIBRATION[.<engine>].header.json`, chosen by the main file's rules (the file of the served `--orders` when the
-  model ships one; under `--adapter` the adapter's own file first, the base model's for its temperatures only), else
-  the main file serves both readings. The ready line at start names the calibration file; how basal-serve picks one:
-  [FORMATS](FORMATS.md#calibration-files).
+  `CALIBRATION[.<engine>].header.json` (its temperatures and its certified, fallback and task thresholds), chosen by
+  the main file's rules (the file of the served `--orders` when the model ships one; under `--adapter` the adapter's
+  own file first, the base model's for its temperatures only), else the main file serves both readings. The ready
+  line at start names the calibration file; how basal-serve picks one: [FORMATS](FORMATS.md#calibration-files).
 - **`rank` on a dual model** reads `"chunk": 0` in requests of 50, never as one shared context, which it would read
   again for every group of 4 candidates.
 - **Prefix-bidirectional models** (basal.json `"prefix_bidir"`, also with `"layout": "header"`) are served the way

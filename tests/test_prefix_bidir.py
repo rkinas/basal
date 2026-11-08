@@ -224,6 +224,51 @@ def test_dual_prefix_reading_takes_its_own_temperatures():
     assert srv.canonical("noul", perms, outs, {"mode": "prefix"}) == two
 
 
+def test_dual_prefix_reading_takes_its_own_certificates():
+    """The prefix reading's certified thresholds, fitted fallback and task thresholds and trace are its file's, as its
+    temperatures are: max_error, act, multi and task questions of a request of several questions read cal_prefix, a
+    request of one question the main file. They used to read the main file's (here 0.4: a confidence of 0.5 answered and acted
+    on where the prefix reading's 0.95 abstains and defers)."""
+    import asyncio
+
+    from basal.sets import label_set_id
+    from basal.server import to_items
+    from tests.test_http_status import AppServer, Engine, Q, on_app
+    s = AppServer(Engine())
+    s.dual, s.dual_reading, s.prefix_layout, s.prefix_bidir = True, "auto", "canonical", {"max_prefix": 4096}
+    crit = {"d": "Damage", "g": "General"}
+    sid = label_set_id(*[to_items("x", {"t": {"type": "multi", "criteria": crit, "fallback": "g"}})[0][k]
+                         for k in ("keys", "labels", "fallback")])
+
+    def cal(t, fb):
+        return {"thresholds": {"0.05": {"per_type": {"choice": {"confidence": t}}}},
+                "multi": {sid: {"fallback": "g", "fallback_threshold": fb}},
+                "task_thresholds": {"classify": {"0.05": t}}}
+    s.cal, s.cal_prefix = cal(0.4, 0.3), cal(0.95, 0.6)
+    act = dict(Q, type="act", costs={"go": {"a": 0, "b": 1}, "human": {"a": 1.5, "b": 1.5}}, defer="human",
+               max_error=0.05)
+    qs = {"q": dict(Q, max_error=0.05), "q2": dict(Q, max_error=0.05), "act": act,
+          "m": {"type": "multi", "instructions": "Which?", "criteria": crit, "fallback": "g"},
+          "i": {"type": "classify", "labels": ["refund", "track"]}}
+
+    async def go(c, questions):
+        r = await c.post("/v1/systemone", json={"state": "s", "questions": questions, "trace": True})
+        assert r.status_code == 200, r.text
+        return r.json()
+    out = asyncio.run(on_app(s, lambda c: go(c, qs)))
+    a, tr = out["answers"], out["trace"]
+    assert a["q"]["confidence"] == a["q2"]["confidence"] == 0.5
+    assert a["q"]["abstain"] is a["q2"]["abstain"] is True
+    assert tr["q"]["threshold"] == tr["q2"]["threshold"] == 0.95 and tr["q"]["action"] == "abstain"
+    assert a["act"]["action"] == "human" and a["act"]["refused"] == "go"
+    assert a["m"]["constraints_applied"]["fallback_threshold"] == 0.6
+    assert a["i"]["confidence"] == 0.5 and a["i"]["automated"]["0.05"] is False
+    one = asyncio.run(on_app(s, lambda c: go(c, {"q": dict(Q, max_error=0.05)})))  # (two-way: the main file)
+    assert one["answers"]["q"]["abstain"] is False and one["trace"]["q"]["threshold"] == 0.4
+    one = asyncio.run(on_app(s, lambda c: go(c, {"act": act})))
+    assert one["answers"]["act"]["action"] == "go"
+
+
 def test_dual_server_loads_the_prefix_layouts_calibration(tmp_path):
     from basal.server import calibration_file
     (tmp_path / "CALIBRATION.json").write_text("{}")

@@ -276,6 +276,8 @@ REQUEST_ID = contextvars.ContextVar("basal_request_id", default=None)  # the X-R
 #                                                                         served (auth.request_ids), for the log
 ADMITTED = contextvars.ContextVar("basal_admitted", default=None)  # the Slot of the HTTP request being served (its
 #                                                                     serve task copies the route's context)
+READING_CAL = contextvars.ContextVar("basal_reading_cal", default=None)  # the calibration of the reading the request
+#                                                                          being decided took (cal_of), for its trace
 
 
 class TimedOut(RuntimeError):
@@ -2100,6 +2102,8 @@ class Server:
                 raise SystemExit(f"{cal}: {self.cal_mismatch} (--strict-calibration)")
             # its thresholds were certified on that model: kept for the temperatures only, as a file of other orders
             self.cal = {k: v for k, v in self.cal.items() if k not in UNVALIDATED_OUT}
+            if self.cal_prefix:  # (the prefix reading's file came with it: its certificates are not applied either)
+                self.cal_prefix = {k: v for k, v in self.cal_prefix.items() if k not in UNVALIDATED_OUT}
             self.cal_unvalidated = unvalidated or f"{cal.name}: {self.cal_mismatch}"
             print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model, so "
                   "they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
@@ -2293,10 +2297,12 @@ class Server:
         if not isinstance(want, bool):
             raise RequestError("trace must be true or false")
         rest = {k: v for k, v in body.items() if k != "trace"}
+        READING_CAL.set(None)
         out = await (self.decide_each(rest) if "errors" in rest else self.decide(rest))
         if want and isinstance(rest.get("questions"), dict):
             from .trace import trace
-            out["trace"] = trace(rest["questions"], out["answers"], self.cal, getattr(self, "think_cal", None))
+            out["trace"] = trace(rest["questions"], out["answers"], READING_CAL.get() or self.cal,
+                                 getattr(self, "think_cal", None))
         return out
 
     async def decide_each(self, body):
@@ -3123,7 +3129,8 @@ class Server:
         return torch.tensor([sum(x) / len(canon) for x in zip(*canon)])
 
     def cal_of(self, q):
-        """The calibration whose temperatures a question takes: a dual model's prefix reading has its own file."""
+        """The calibration of a question's reading (its temperatures, certified thresholds, conformal levels, fitted
+        fallback and task thresholds): a dual model's prefix reading has its own file."""
         if q is not None and q.get("mode") == "prefix" and getattr(self, "cal_prefix", None):
             return self.cal_prefix
         return self.cal
@@ -3218,9 +3225,11 @@ class Server:
             await asyncio.get_running_loop().run_in_executor(None, self.media_of, body, pol)
         qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
         gates = ask_gates(orig["questions"], qs)
-        for q in qs:
-            stored_fallback(self.cal, q)
         self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
+        for q in qs:  # (the fitted fallback thresholds of that reading's calibration)
+            stored_fallback(self.cal_of(q), q)
+        if log:  # (not a task's second round, another request: the trace reads the client request's reading)
+            READING_CAL.set(self.cal_of(qs[0] if qs else None))
         big = self.check_prompts(qs) > PREP_INLINE  # (counted before any prompt is rendered)
         truncation, cut, lane, n_media = None, None, "main", 0
         if m is not None:  # media: one forward per prompt (eager) or one vLLM call per request; no queue or truncation
@@ -3261,7 +3270,7 @@ class Server:
         if self.log and log:  # (before finish, which turns the decisions into the task answers)
             self.log_decision(body, {"answers": {**out["answers"], **(a2 or {})}}, review, orig)
         if plans:  # the task answers from their decision answers
-            out = tasks.finish(out, orig, plans, self.cal, a2)
+            out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None), a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         out = await self.second_readout(orig, out, qs, log)
         if gates:  # (after a second readout: the gates read the answers the request gets)
@@ -3363,8 +3372,9 @@ class Server:
             qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), langs=langs)
             for q in qs:
                 q["lang"] = langs[q["name"]]  # the language of the whole state
-                stored_fallback(self.cal, q)
             self.prepare(qs)
+            for q in qs:
+                stored_fallback(self.cal_of(q), q)
             branches = [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
             n_tok, longest = self.encode(branches)
         if truncation and any(body["questions"][q["name"]].get("evidence") for q in qs):
@@ -3397,10 +3407,11 @@ class Server:
                 pl = self.canonical(q.get("base", q["type"]), perms, o, q)
             probs = {k: float(v) for k, v in zip(q["keys"], pl)}
             conf = float(max(pl))
+            cal = self.cal_of(q)  # (the certificates of the reading the question took, as its temperatures)
             if q["type"] == "act":
-                ans = act_answer(q, probs, conf, self.cal)
+                ans = act_answer(q, probs, conf, cal)
             elif q["type"] == "tool":
-                ans = tool_answer(q, probs, conf, self.cal)
+                ans = tool_answer(q, probs, conf, cal)
             elif q["type"] == "noul":
                 ans = {"type": "noul", "noul": probs["true"], "probabilities": probs, "confidence": conf}
             elif q["type"] == "score":
@@ -3411,7 +3422,7 @@ class Server:
             if qi in again:
                 ans["reread"] = True
             if q["type"] in ("choice", "noul", "score") and ("coverage" in q or "max_error" in q):
-                plain_limits(ans, q, probs, conf, self.cal)
+                plain_limits(ans, q, probs, conf, cal)
             answers[q["name"]] = ans
         ev_q = [q for q in qs if body["questions"][q["name"]].get("evidence")]
         if ev_q:  # evidence spans: character offsets into the request's state (facts block excluded; admitted: a
