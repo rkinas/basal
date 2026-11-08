@@ -522,21 +522,37 @@ def is_cert(group):
     return int(hashlib.sha256(group.encode()).hexdigest(), 16) % 10 < 3
 
 
-def fit_temperature(rows):
-    """Temperature minimising the NLL of the gold answers on a log grid over T_GRID."""
-    K = max(len(r["p"]) for r in rows)
+T_POINTS = np.exp(np.linspace(np.log(T_GRID[0]), np.log(T_GRID[1]), 241))  # the grid of fit_temperature
+
+
+def row_nll(rows, K):
+    """The NLL of each row's gold answer at every temperature of T_POINTS, the rows padded to K options with -inf
+    -> array (len(T_POINTS), len(rows)). A row's values depend only on the row and K (not on the other rows)."""
     L = np.full((len(rows), K), -np.inf)
     for i, r in enumerate(rows):
         L[i, : len(r["p"])] = np.log(np.clip(r["p"], 1e-12, 1))
     gold = np.array([r["gold"] for r in rows])
-    grid = np.exp(np.linspace(np.log(T_GRID[0]), np.log(T_GRID[1]), 241))
-    nll = []
-    for t in grid:
+    out = np.empty((len(T_POINTS), len(rows)))
+    for j, t in enumerate(T_POINTS):
         z = L / t
         m = z.max(1, keepdims=True)
-        lse = m[:, 0] + np.log(np.exp(z - m).sum(1))
-        nll.append(float(np.mean(lse - z[np.arange(len(rows)), gold])))
-    return float(grid[int(np.argmin(nll))])
+        out[j] = m[:, 0] + np.log(np.exp(z - m).sum(1)) - z[np.arange(len(rows)), gold]
+    return out
+
+
+def fit_temperature(rows, memo=None):
+    """Temperature minimising the mean NLL of the gold answers on the log grid T_POINTS over T_GRID (the first of
+    equal minima). memo: a dict kept by the caller across fits on overlapping rows (lofo: one fit per family left
+    out) with each row's NLLs at this fit's padding K, {(id(row), K): array}; the rows must stay alive and unchanged
+    while it is used. The means are the same bit for bit as without it."""
+    K = max(len(r["p"]) for r in rows)
+    memo = {} if memo is None else memo
+    new = [r for r in rows if (id(r), K) not in memo]
+    if new:
+        for r, v in zip(new, row_nll(new, K).T):
+            memo[id(r), K] = v
+    nll = np.stack([memo[id(r), K] for r in rows], axis=1).mean(1)
+    return float(T_POINTS[int(np.argmin(nll))])
 
 
 def buckets_cover(buckets, prim="choice", lo=2, hi=255):
@@ -903,18 +919,19 @@ def blend(T_fit, T_old, n, min_per_type):
     return float(math.exp(w * math.log(T_fit) + (1 - w) * math.log(T_old))), w
 
 
-def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND, keep=()):
+def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND, keep=(), memo=None):
     """Temperatures per type (and per choice bucket for format 2) fitted on FIT rows where there are enough decisions,
     blended with the shipped ones from min_blend decisions (0: never), else the shipped ones; the types in `keep`
-    (--keep-shipped) take the shipped ones as they are -> (temps, source, buckets, bucket source)."""
+    (--keep-shipped) take the shipped ones as they are -> (temps, source, buckets, bucket source). memo: see
+    fit_temperature."""
     temps, source = {}, {}
     min_per_type = max(1, min_per_type)  # 0 would fit a type that has no decision at all (max() of nothing)
     for t in PRIMS:
         rs = [r for r in fit_rows if r["prim"] == t]
         if len(rs) >= min_per_type:
-            temps[t], source[t] = fit_temperature(rs), f"fitted on {len(rs)} FIT decisions"
+            temps[t], source[t] = fit_temperature(rs, memo), f"fitted on {len(rs)} FIT decisions"
         elif min_blend and len(rs) >= min_blend:
-            temps[t], w = blend(fit_temperature(rs), shipped_T.get(t, 1.0), len(rs), min_per_type)
+            temps[t], w = blend(fit_temperature(rs, memo), shipped_T.get(t, 1.0), len(rs), min_per_type)
             source[t] = (f"blended: {w:.0%} fitted on {len(rs)} FIT decisions, {1 - w:.0%} "
                          + ("shipped" if t in shipped_T else "default 1.0"))
         elif t in shipped_T:
@@ -926,11 +943,11 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
             rs = [r for r in fit_rows if r["prim"] == "choice" and lo <= len(r["p"]) <= hi]
             old = (shipped_B.get("choice") or {}).get(name)
             if len(rs) >= min_per_type:
-                buckets.setdefault("choice", {})[name] = fit_temperature(rs)
+                buckets.setdefault("choice", {})[name] = fit_temperature(rs, memo)
                 bsource[name] = f"fitted on {len(rs)} FIT decisions"
             elif min_blend and len(rs) >= min_blend:
                 buckets.setdefault("choice", {})[name], w = blend(
-                    fit_temperature(rs), old if old is not None else temps.get("choice", 1.0), len(rs), min_per_type)
+                    fit_temperature(rs, memo), old if old is not None else temps.get("choice", 1.0), len(rs), min_per_type)
                 bsource[name] = (f"blended: {w:.0%} fitted on {len(rs)} FIT decisions, {1 - w:.0%} "
                                  + ("shipped bucket" if old is not None else "type temperature"))
             elif old is not None:
@@ -962,12 +979,13 @@ def lofo(fit_rows, cert_rows, shipped_T, shipped_B, min_per_type, fmt, min_famil
         return {t: dict(n=0, n_families=0, mean=None, pooled=None, reference=(reference or {}).get(t), regression=None,
                         reason='one family: give "family" on the lines or questions') for t in types}
     per, pooled, rng = defaultdict(list), defaultdict(list), np.random.default_rng(seed)
+    memo = {}  # each FIT row's NLLs, computed once for all the fits (fit_temperature)
     for f in fams:
         held = [r for r in cert_rows if fam(r) == f]
         if not held:
             continue
         temps, _, buckets, _ = fit_temps([r for r in fit_rows if fam(r) != f], shipped_T, shipped_B,
-                                         min_per_type, fmt, min_blend, keep)
+                                         min_per_type, fmt, min_blend, keep, memo)
         for t in types:
             cs = served([r for r in held if r["prim"] == t], temps, buckets)
             pooled[t] += cs
