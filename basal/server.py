@@ -1910,6 +1910,8 @@ class Server:
     stall_s, stall_exit, watched, stalled, stalls = None, False, None, None, 0
     call_rate = long_rate = 1 / 30000  # seconds per prompt token of an engine call (main lane; the long lane's)
     call_measured = False  # a main-lane call has ended, so call_rate is a measured speed, not the prior
+    media_rate = 2.0  # seconds per prompt of a media engine call (ask_media; measured as calls end)
+    media_futs = None  # the futures of the media requests waiting for or in the media engine call (--stall-s)
     STALL_FLOOR_S, STALL_FACTOR, STALL_POLL_S = STALL_FLOOR_S, STALL_FACTOR, 1.0  # --stall-s auto (module constants)
     # --stall-s auto before the first main-lane call ends: call_rate's prior (30k tokens/s) is the CUDA graph engine's;
     # any other engine is taken to be as slow as CPU eager can be (20 tokens/s; a 4B model runs 20-100 there), so a
@@ -2557,24 +2559,26 @@ class Server:
             raise RequestError(f"images and audio are read in the canonical layout only (this server: --layout "
                                f"{self.layout})")
 
-    def engine_started(self, tokens=0, futs=()):
-        """A main-lane engine call starts (tokens: its requests' prompt tokens, futs: their futures, for --stall-s) ->
-        its token for engine_done."""
+    def engine_started(self, tokens=0, futs=(), lane="main"):
+        """An engine call of the main lane, or of the media lane (ask_media), starts (tokens: its requests' prompt
+        tokens, a media call's prompts; futs: their futures, for --stall-s) -> its token for engine_done."""
         if self.calls_running is None:
             self.calls_running = {}
         token = object()
         self.calls_running[token] = time.perf_counter()
-        self.watch(token, "main", tokens, futs)
+        self.watch(token, lane, tokens, futs)
         return token
 
-    def engine_done(self, token, tokens=0):
+    def engine_done(self, token, tokens=0, lane="main"):
         t0 = self.calls_running.pop(token, None)
         self.unwatch(token)
         if t0 is not None:
             dt = time.perf_counter() - t0
             self.engine_seconds += dt
             self.engine_calls_done += 1
-            if tokens:  # (--stall-s auto: the expected time of a call; the first measured one replaces the prior)
+            if tokens and lane == "media":  # (--stall-s auto: the expected time of a call; media: per prompt)
+                self.media_rate = 0.8 * self.media_rate + 0.2 * dt / tokens
+            elif tokens:  # (the main lane: the first measured call replaces the prior)
                 self.call_rate = 0.8 * self.call_rate + 0.2 * dt / tokens if self.call_measured else dt / tokens
                 self.call_measured = True
 
@@ -2586,9 +2590,9 @@ class Server:
         other than the CUDA graph engine is expected at SLOW_PRIOR or slower."""
         if self.stall_s is None:
             return None
-        rate = self.long_rate if lane == "long" else self.call_rate
-        if lane != "long" and not self.call_measured and self.kind not in self.FAST_PRIOR_KINDS:
-            rate = max(rate, self.SLOW_PRIOR)
+        rate = self.long_rate if lane == "long" else self.media_rate if lane == "media" else self.call_rate
+        if lane == "main" and not self.call_measured and self.kind not in self.FAST_PRIOR_KINDS:
+            rate = max(rate, self.SLOW_PRIOR)  # (the main lane only: media has its own per-prompt rate)
         auto = max(self.STALL_FLOOR_S, self.STALL_FACTOR * tokens * rate)
         return auto if self.stall_s == "auto" else max(float(self.stall_s), auto)
 
@@ -2642,6 +2646,8 @@ class Server:
             _fail([e[2] for e in getattr(self, "long_entries", None) or ()], err)
             if getattr(self, "long_entries", None):
                 self.long_entries.clear()
+        elif lane == "media":  # the media requests waiting for the one media thread behind it
+            _fail(list(self.media_futs or ()), err)
         else:
             drained = 0
             while not self.queue.empty():
@@ -3376,7 +3382,12 @@ class Server:
 
     async def ask_media(self, qs, branches, m):
         """Position probabilities of every prompt of every branch, with the request's media -> (outs, prompt tokens,
-        the longest prompt of each branch, media tokens)."""
+        the longest prompt of each branch, media tokens). The engine call is a media-lane call (engine_started): counted
+        in the engine-call metrics and, with --stall-s, watched from when it starts in the media thread; a stalled one
+        fails its request and those waiting for the thread, and new media requests get 503 while it runs."""
+        if self.stalled and self.stalled.get("media") is not None:
+            raise EngineStalled("an engine call of this server's media lane is stalled (--stall-s); retry on another "
+                                "server")
         msgs, ids, where = [], [], []
         for j, b in enumerate(branches):
             q = qs[b[0]]
@@ -3387,8 +3398,39 @@ class Server:
                 ids.append(lid)
                 where.append(j)
         limit = getattr(self, "context", None)
-        res = await asyncio.get_running_loop().run_in_executor(self.media_pool(), functools.partial(
-            self.backend.run_media, msgs, ids, m["images"], m["audio"], m["max_soft_tokens"], limit[0] if limit else None))
+        loop, call = asyncio.get_running_loop(), {}
+        fut = loop.create_future()  # the request's answer: the call's result, or the stall watcher's 503
+        if self.media_futs is None:
+            self.media_futs = set()
+        self.media_futs.add(fut)
+        started = threading.Event()
+
+        def start():  # (on the event loop: the watch starts when the call does, not while it waits for the thread)
+            call["token"] = self.engine_started(len(msgs), [fut], "media")
+            started.set()
+
+        def run():
+            loop.call_soon_threadsafe(start)
+            started.wait()
+            return self.backend.run_media(msgs, ids, m["images"], m["audio"], m["max_soft_tokens"],
+                                          limit[0] if limit else None)
+
+        def ended(f):  # the call ended (after a stall too): its watch and metrics, then the answer if still awaited
+            if "token" in call:
+                self.engine_done(call["token"], len(msgs), "media")
+            if fut.done():
+                return
+            if f.cancelled():
+                fut.cancel()
+            elif f.exception() is not None:
+                fut.set_exception(f.exception())
+            else:
+                fut.set_result(f.result())
+        loop.run_in_executor(self.media_pool(), run).add_done_callback(ended)
+        try:
+            res = await fut
+        finally:
+            self.media_futs.discard(fut)
         outs, longest = [[] for _ in branches], [0] * len(branches)
         for j, (p, n, _) in zip(where, res):
             outs[j].append(p)
@@ -4271,9 +4313,10 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             call, waited = srv.liveness()
             m += [("basal_queue_wait_seconds_total", "time requests waited for the engine (until their first engine "
                    "call)", "counter", [({}, round(srv.queue_seconds, 6))]),
-                  ("basal_engine_seconds_total", "time in engine calls (main lane)", "counter",
+                  ("basal_engine_seconds_total", "time in engine calls (main lane and media calls)", "counter",
                    [({}, round(srv.engine_seconds, 6))]),
-                  ("basal_engine_calls_total", "engine calls (main lane)", "counter", [({}, srv.engine_calls_done)]),
+                  ("basal_engine_calls_total", "engine calls (main lane and media calls)", "counter",
+                   [({}, srv.engine_calls_done)]),
                   ("basal_engine_call_running_seconds", "how long the oldest engine call running now has run (0: "
                    "none; --stall-s S: GET /health answers 503 above it)", "gauge", [({}, round(call, 3))]),
                   ("basal_engine_stalls_total", "engine calls found stalled (--stall-s: their requests got 503 "

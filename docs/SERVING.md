@@ -665,12 +665,14 @@ basal-serve --model qwen3-4b-basal --mode eager --calibration CALIBRATION.custom
 ## A stalled engine call (3.0)
 
 An engine call that never returns (a hung GPU call, a deadlock) used to wedge the server without a word: `/health`
-answered "ok" while every request waited. `--stall-s auto` (the default) watches every engine call of both lanes:
+answered "ok" while every request waited. `--stall-s auto` (the default) watches every engine call: the main lane's,
+the long lane's, and the media calls of requests with images or audio (`--media on`), each from when it starts:
 
-- **The limit:** 20 times the call's expected time (its prompt tokens at the speed the lane has measured), at least
-  300 s, so a first compile or a long state on a slow GPU is not taken for a stall. Until the first call has ended,
-  the CUDA graph engine is expected at 30,000 tokens/s and any other engine at 20 tokens/s (CPU `--mode eager` can
-  be that slow), so a long first request on a CPU is not failed at 300 s.
+- **The limit:** 20 times the call's expected time (its prompt tokens at the speed the lane has measured; a media
+  call's prompts at its measured seconds per prompt), at least 300 s, so a first compile or a long state on a slow
+  GPU is not taken for a stall. Until the first main-lane call has ended, the CUDA graph engine is expected at
+  30,000 tokens/s and any other engine at 20 tokens/s (CPU `--mode eager` can be that slow), so a long first request
+  on a CPU is not failed at 300 s; a media call is expected at 2 s per prompt until one has ended.
 - **Past it, once per call:** one line and every thread's stack on stderr (what to send in a bug report), and the
   GPU's free memory. The call's requests and those waiting in its lane get 503 `ENGINE_STALLED` with `Retry-After: 5`,
   so clients retry on another server; new requests of that lane get the same while the call runs, and `/health`

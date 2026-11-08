@@ -255,3 +255,80 @@ def test_a_main_lane_stall_leaves_no_pending_entries_in_the_lane_gate(capfd):
     threading.Thread(target=lambda: (gate.between(0), done.set()), daemon=True).start()
     assert done.wait(2.0)  # it does not wait for a main-lane call
     assert "serving again" in capfd.readouterr().err
+
+
+def test_a_stalled_media_call_fails_its_request_and_those_waiting(monkeypatch, capfd):
+    """A media engine call (--media on) is a watched engine call too: past its limit it fails its request and the media
+    requests waiting for the media thread behind it (503 ENGINE_STALLED), /health answers 503, new media requests are
+    refused while it runs, and once it ends the server serves media again; the engine-call metrics count media calls.
+    Before, a hung media forward wedged the server silently (#370)."""
+    import threading
+
+    from test_media import MediaServer, png
+
+    from basal.server import EngineStalled, Server
+    monkeypatch.setattr(Server, "STALL_FLOOR_S", 0.3)
+    monkeypatch.setattr(Server, "STALL_POLL_S", 0.05)
+    srv = MediaServer([0.8, 0.2])
+    srv.stall_s, srv.stall_exit, srv.media_rate = "auto", False, 1e-3  # (a 0.3 s limit: the floor)
+    assert srv.stall_limit("media", 1) == 0.3
+    go, run = threading.Event(), srv.backend.run_media
+
+    def held(*a, **kw):  # the first media call hangs until go is set
+        if not go.is_set() and not getattr(held, "once", False):
+            held.once = True
+            go.wait(10)
+        return run(*a, **kw)
+    srv.backend.run_media = held
+    body = {"state": "", "lang": "pl", "media": [{"type": "image", "data": png()}],
+            "questions": {"q": {"type": "noul", "instructions": "Czy?"}}}
+
+    async def main():
+        watch = asyncio.get_running_loop().create_task(srv.stall_watch())
+        try:
+            a = asyncio.create_task(srv._run(body))
+            for _ in range(300):  # (the media call counts as a running engine call)
+                if srv.calls_running:
+                    break
+                await asyncio.sleep(0.01)
+            assert srv.calls_running, "the media call is not a watched engine call"
+            b = asyncio.create_task(srv._run(body))  # waits for the one media thread
+            ra, rb = await asyncio.gather(a, b, return_exceptions=True)
+            health = srv.health()
+            refused = (await asyncio.gather(srv._run(body), return_exceptions=True))[0]
+            go.set()
+            while srv.stalled:
+                await asyncio.sleep(0.02)
+            return ra, rb, health, refused, await srv._run(body), srv.engine_calls_done
+        finally:
+            go.set()
+            watch.cancel()
+    ra, rb, health, refused, rd, calls = asyncio.run(main())
+    assert all(isinstance(r, EngineStalled) for r in (ra, rb, refused)), (ra, rb, refused)
+    assert "past its limit" in str(ra) and "media lane is stalled" in str(refused)
+    assert health[1] == 503 and health[0]["status"] == "stalled"
+    assert rd["answers"]["q"]["type"] == "noul" and calls >= 2  # (the stalled call and the last one, at least)
+    err = capfd.readouterr().err
+    assert "(media lane, 1 queue entries" in err and "serving again" in err
+
+
+def test_the_media_lane_keeps_its_own_rate_and_no_slow_prior():
+    """The media lane's expected time is its prompts at media_rate (seconds per prompt), measured from media calls only:
+    SLOW_PRIOR and the first-call rule are the main lane's (an engine other than the CUDA graph engine before its first
+    main-lane call), so they neither raise a media call's limit nor are set by one, and a main-lane call does not
+    change media_rate."""
+    srv = AppServer(Engine())
+    srv.stall_s, srv.kind, srv.media_rate = "auto", "eager", 0.02  # (eager: SLOW_PRIOR on the main lane until measured)
+    assert srv.media_rate < srv.SLOW_PRIOR  # (so SLOW_PRIOR applied to media would raise its limit)
+    assert srv.stall_limit("media", 1000) == srv.STALL_FACTOR * 1000 * 0.02  # (400 s, not 1000 s at SLOW_PRIOR)
+    assert srv.stall_limit("main", 20_000) == srv.STALL_FACTOR * 20_000 * srv.SLOW_PRIOR
+    call = srv.engine_started(10, (), "media")
+    srv.calls_running[call] -= 5.0  # 10 prompts in 5 s
+    srv.engine_done(call, 10, "media")
+    assert abs(srv.media_rate - (0.8 * 0.02 + 0.2 * 0.5)) < 1e-3 and not srv.call_measured
+    assert srv.stall_limit("main", 20_000) == srv.STALL_FACTOR * 20_000 * srv.SLOW_PRIOR  # (still unmeasured)
+    rate = srv.media_rate
+    call = srv.engine_started(1000)
+    srv.calls_running[call] -= 2.0
+    srv.engine_done(call, 1000)
+    assert srv.call_measured and abs(srv.call_rate - 2e-3) < 1e-4 and srv.media_rate == rate
