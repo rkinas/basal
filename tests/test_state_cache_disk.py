@@ -428,8 +428,12 @@ def test_queued_writes_hold_host_copies_only(model_dir, tmp_path, monkeypatch):
     import gc
     import threading
     import weakref
-    hold, write = threading.Event(), state_disk.DiskTier._write
-    monkeypatch.setattr(state_disk.DiskTier, "_write", lambda self, *a: hold.wait() and write(self, *a))
+    hold, parked, write = threading.Event(), threading.Event(), state_disk.DiskTier._write
+
+    def held(self, *a):  # the writer stops in _write, after it took the first state off the queue
+        parked.set()
+        return hold.wait() and write(self, *a)
+    monkeypatch.setattr(state_disk.DiskTier, "_write", held)
     monkeypatch.setattr(state_disk.DiskTier, "QUEUE_BYTES", 2 * 2 * 4 * 64 * 16 * 4)  # an arena of two states
     cache = StateCache(2 * 4 * 64 * 16 * 4 * 1.5)  # room for one state
     cache.disk = state_disk.DiskTier(tmp_path / "s", 1 << 30, "sig", cache.key, cache._blocks, lambda n, kv: None)
@@ -439,6 +443,9 @@ def test_queued_writes_hold_host_copies_only(model_dir, tmp_path, monkeypatch):
         refs.append(weakref.ref(kv[0][0]))
         cache.put(cache.key([i] * 64), kv, tokens=[i] * 64)
         del kv
+    # (looked at once the writer is parked in _write, with the first state taken off the queue: on a loaded machine
+    # its thread had not taken it yet when the queue was listed, two states queued instead of one)
+    assert parked.wait(10)
     gc.collect()
     assert sum(r() is not None for r in refs) == 1  # (the one in memory; the queued writes hold copies)
     assert cache.stats()["disk_write_drops"] == 2 and len(cache.disk.regions) == 2  # (the arena holds two states)
