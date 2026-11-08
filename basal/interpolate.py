@@ -64,6 +64,13 @@ PROBES = ["Zażółć gęślą jaźń. Ala ma kota, 123 zł!", " leading space\n
           "emoji 🙂 and ünïcödé", "A) tak\nB) nie\nOdpowiedź:"]
 
 
+def outside(v, flavour=Path):
+    """A shard path of an index that leaves the model folder: absolute, with a drive, rooted or with a ".." part. On
+    Windows "/x" and "\\x" are rooted but not absolute (no drive), and model_dir / "/x" is <drive>:/x."""
+    p = flavour(v)
+    return bool(p.is_absolute() or p.drive or p.root or ".." in p.parts)
+
+
 def shards(model_dir):
     """tensor name -> safetensors file holding it."""
     from safetensors import safe_open
@@ -73,13 +80,12 @@ def shards(model_dir):
     if index.exists():
         out = {}
         for k, v in json.loads(index.read_text(encoding="utf-8"))["weight_map"].items():
-            p = Path(v)
             # the shard paths are reused under the output folder: nothing absolute, nothing that leaves the model.
             # Checked on the path as written, not on where it resolves to: the files of a Hugging Face snapshot are
             # symlinks into the cache's blobs/ folder, outside the snapshot, and are read like any other file
-            if p.is_absolute() or p.drive or ".." in p.parts:
+            if outside(v):
                 raise SystemExit(f"{index}: shard path {v!r} is outside the model folder")
-            out[k] = d / p
+            out[k] = d / v
         return out
     out = {}
     for f in sorted(d.glob("*.safetensors")):

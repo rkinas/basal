@@ -5,14 +5,14 @@ anything is written, a tokenizer serialized differently is accepted while one th
 import json
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 import pytest
 import torch
 from safetensors.torch import load_file, save_file
 from tokenizers import Tokenizer, models, normalizers, pre_tokenizers
 
-from basal.interpolate import interpolate, main
+from basal.interpolate import interpolate, main, outside
 
 VOCAB = {"<unk>": 0, "<s>": 1, "▁": 2, "a": 3, "b": 4, "ab": 5, "▁a": 6, "▁ab": 7}
 MERGES = [("a", "b"), ("▁", "a"), ("▁a", "b")]
@@ -164,6 +164,19 @@ def test_mismatch_refused_before_writing(tmp_path, old_kw, new_kw):
     with pytest.raises(SystemExit):
         interpolate(old, new, 0.5, tmp_path / "o")
     assert not (tmp_path / "o").exists() and not (tmp_path / ".o.partial").exists()
+
+
+@pytest.mark.parametrize("flavour", [PurePosixPath, PureWindowsPath])
+def test_shard_paths_that_leave_the_model_on_either_platform(flavour):
+    """On Windows "/x" and "\\x" have no drive, so they are not absolute, yet model_dir / "/x" is <drive>:/x: they
+    passed the check there and basal-interpolate read the file they named."""
+    for v in ("/tmp/evil.safetensors", "../evil.safetensors", "a/../../evil.safetensors"):
+        assert outside(v, flavour), v
+    if flavour is PureWindowsPath:
+        for v in ("\\evil.safetensors", "C:evil.safetensors", "C:\\x\\evil.safetensors", "..\\evil.safetensors"):
+            assert outside(v, flavour), v
+    for v in ("model-00001-of-00002.safetensors", "sub/model.safetensors", "a..b.safetensors"):
+        assert not outside(v, flavour), v
 
 
 @pytest.mark.parametrize("shard", ["../evil.safetensors", "/tmp/evil.safetensors"])
