@@ -100,8 +100,11 @@ benchmarking a GPU.
   the model's architecture (config.json; fine-tunes of one architecture share it), the mode, dtype and attention. The
   other engine flags are not in the key: preparing again with other flags adds their kernels to the same directory
   (one `inductor*.bin` per flag set, all loaded), and a start with flags it was not prepared with compiles what it
-  lacks. A model may ship its own under `prepared/<key>/`. Then the server compiles nothing it has not seen
-  and picks the same kernels in every start; CUDA graphs are still captured. `--prepared off` compiles as before;
+  lacks. A model may ship its own under `prepared/<key>/`. The basal models ship them for two GPUs: the H100 80GB HBM3
+  and, for the models released with 3.0, the RTX PRO 6000 Blackwell Max-Q. The key names the GPU exactly, so any other
+  GPU, the H100 PCIe or NVL and the other RTX PRO 6000 editions included, compiles at its first start (and keeps that
+  compiled code for the next ones). Then the server compiles nothing it has not seen and picks the same kernels in
+  every start; CUDA graphs are still captured. `--prepared off` compiles as before;
   `--prepared <dir>` loads that directory or refuses to start. Compiled kernels are code the compiler cache runs, so
   the ones a Hugging Face repository ships load only for trusted publishers: `BASAL_PREPARED_TRUST` (comma-separated
   owners, `*` for every one; default `Remek`). A local model directory, `--prepared <dir>` and what `basal-prepare`
