@@ -112,6 +112,20 @@ def test_without_the_sample_no_answer_changes(tmp_path, engine):  # noqa: F811
     assert strip[0] == strip[1] and "review" not in logged["answers"]["covered"]
 
 
+@pytest.mark.parametrize("missing", [True, False])
+def test_an_uncalibrated_server_logs_no_calibration(tmp_path, engine, missing):  # noqa: F811
+    """A model without a calibration file (missing) or served with --no-calibration starts with --log-decisions as it
+    did in 2.8, and its lines give no calibration: the hash is of the file a server applies, null when it applies
+    none (it raised FileNotFoundError at start for a missing file, and named the unused file with
+    --no-calibration)."""
+    if missing:
+        (engine / "CALIBRATION.json").unlink()
+    srv = served(tmp_path, *([] if missing else ["--no-calibration"]))
+    assert srv.cal == {}
+    decide(srv, BODY)
+    assert lines(tmp_path)[0]["serving"]["calibration_sha256"] is None
+
+
 def asgi(srv):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=request_ids(http_app(srv, "eager"))),
                              base_url="http://basal")

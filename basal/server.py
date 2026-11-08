@@ -2139,9 +2139,12 @@ class Server:
         self.log_requests = bool(getattr(a, "log_requests", False))
         self.review_rate = getattr(a, "review_sample", None)
         self.review_key = decision_log.secret(getattr(a, "review_secret", None)) if self.review_rate else None
+        # the calibration file this server applies, hashed; none (null) without one: load_calibration reads nothing
+        # with --no-calibration or when the file does not exist
+        applied = None if a.no_calibration or not Path(self.cal_file).exists() else self.cal_file
         self.log_serving = decision_log.serving(
             self.name, self.revision, self.adapter.identity if self.adapter else None, a.mode, self.layout,
-            self.orders, self.cal_file) if self.log else None
+            self.orders, applied) if self.log else None
         self.response_cache = response_cache(self, a)  # --response-cache-mb (None: off)
         self.chat_classify = getattr(a, "chat_classify", "off") == "on"  # POST /v1/chat/completions (basal/chat.py)
         self.letters = {}
