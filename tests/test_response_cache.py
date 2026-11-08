@@ -152,8 +152,8 @@ def test_a_hit_writes_the_requests_log_line_again():
     srv.log = Log()
     send(srv, ("/v1/systemone", BODY), ("/v1/systemone", BODY))
     first, again = (json.loads(x) for x in srv.log.lines)
-    assert len(srv.log.lines) == 2 and list(first) == list(again)
-    assert {k: v for k, v in first.items() if k != "ts"} == {k: v for k, v in again.items() if k != "ts"}
+    assert len(srv.log.lines) == 2 and list(first) + ["cache"] == list(again) and again["cache"] == "hit"
+    assert {k: v for k, v in first.items() if k != "ts"} == {k: v for k, v in again.items() if k not in ("ts", "cache")}
 
 
 def test_the_key_holds_the_servers_identity():

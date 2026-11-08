@@ -282,7 +282,33 @@ benchmarking a GPU.
   decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
   ([NAVIGATE.md](NAVIGATE.md)). A request with `"errors": "per_question"` is logged with the questions it answered;
   one whose every question failed served no decision and writes no line. A response from `--response-cache-mb`
-  writes its request's lines again.
+  writes its request's lines again, each with the hit's own `request_id` and `"cache": "hit"`.
+
+  From 3.0 every line also says, after those fields, which request and which configuration its decisions belong to,
+  so reviewed decisions can later become calibration input:
+  - `request_id` (the request's `X-Request-Id`, or the one basal-serve generated and returned in that header), and
+    `id` and `group` (the request body's own fields, null when it has none). The lines of a `rank` request share its
+    `request_id`;
+  - `serving`: `model`, `revision`, `adapter`, `mode`, `layout`, `orders` and `calibration_sha256` (the sha256 of
+    the calibration file in use, null without one);
+  - per question `review_p`: the probability that basal-serve sent the decision to a person. It is 1 when it
+    deferred (`abstain`, a deferred `act`, a task answer not `automated`), the `--review-sample` rate when it was
+    automated, and 0 without that option.
+
+  The file is created with mode 0600, and an existing one is made 0600.
+- `--log-requests` (3.0; off by default; needs `--log-decisions`) also stores every request body in the log, as
+  `request`, so a logged request can be sent to `basal-calibrate` again with its labels. **Privacy:** the log then holds
+  every state in plain text, which in most uses (tickets, case files, documents) is personal data. Keep the file
+  private, and delete it on your own retention schedule; basal-serve never removes it.
+- `--review-sample P` (3.0; off by default) draws a uniform sample of requests at rate P (0 < P ≤ 1) for a person to
+  check. A request is drawn when a keyed hash (HMAC-SHA256) of its id (the body's `id`, else its request id) is below
+  P. Its automated answers get `"review": true`; its deferred ones go to a person anyway. Its log line has
+  `"review_sample": {"p": P, "in": true | false}`. A uniform sample, automated and deferred decisions alike, is what a
+  calibration can use. Labels of deferred decisions alone describe only the uncertain tail, and say nothing about the
+  errors among the decisions basal accepts ([CALIBRATION.md](CALIBRATION.md)). The hash's key is random at every start
+  unless `--review-secret FILE` (at least 16 bytes) gives it: servers behind a router that must draw the same sample
+  share one. A client that does not know the key cannot choose ids that stay out. `--review-sample` is refused with
+  `--response-cache-mb`, whose replayed bytes would carry an earlier request's marks.
 - `--response-cache-mb MB` (3.0; off by default) keeps the responses of decision requests (`/v1/systemone`,
   `/v1/basal`, `/v1/decisions`) in memory, at most MB MiB, the least recently used dropped first, each at most
   `--response-cache-ttl S` seconds (default 600). A request whose path and body bytes were answered before (HTTP 200)

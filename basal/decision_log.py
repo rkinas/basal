@@ -1,0 +1,105 @@
+"""basal-serve's decision log (--log-decisions) as calibration input (3.0): what a line records so that the decisions
+people review in production can later be joined with their labels into a basal-calibrate input (basal/feedback.py),
+and the audit sample (--review-sample) that keeps those labels unbiased. Torch-free.
+
+A line (one per request, as before) also holds:
+- "request_id": the request's X-Request-Id (or the one basal-serve generated and returned in that header), and "id"
+  and "group": the request body's own fields, null when it has none;
+- "serving": what the decisions were served with: model, revision, adapter, mode, layout, orders and the sha256 of
+  the calibration file (null without one), so labels are joined only to decisions of one configuration;
+- per answer "review_p": the probability that basal-serve sent the decision to a person: 1 when it deferred (abstain,
+  a deferred act, a task answer not automated), the --review-sample rate when it was automated (0 without the flag);
+- "review_sample" (--review-sample): {"p": the rate, "in": whether this request was drawn};
+- "request" (--log-requests): the request body as received, so the line can become a labelled request again. It holds
+  the state in plain text: in most uses personal data. Off by default;
+- "cache": "hit" on the line written again for a response served from --response-cache-mb (with its own request_id).
+
+The audit sample: a request is drawn when a keyed hash (HMAC-SHA256 under a per-server secret) of its id (the body's
+"id", else the request id) is below the rate, so the same id is always in or out under one secret, and a client that
+does not know the secret cannot choose ids to stay out. Its automated answers get "review": true; its deferred ones
+go to a person anyway. A uniform sample of requests, automated and deferred alike, is what the join keeps: labels
+from deferred decisions alone would describe the hard tail only. The secret is random at every start unless
+--review-secret FILE gives it (servers that must draw the same sample, e.g. behind a router).
+
+The log file is created 0600, and an existing one is made 0600 (it may hold requests)."""
+import hashlib
+import hmac
+import os
+import secrets
+import stat
+import uuid
+
+SECRET_MIN = 16  # bytes of a --review-secret file
+
+
+def open_log(path):
+    """The decision log, appended to, line-buffered; created 0600, an existing file's group and other permissions
+    removed (POSIX)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        if hasattr(os, "fchmod") and stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+            os.fchmod(fd, 0o600)
+        return os.fdopen(fd, "a", buffering=1, encoding="utf-8")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def secret(path=None):
+    """The audit sample's key: the bytes of a --review-secret file (at least SECRET_MIN), else random for this start."""
+    if path is None:
+        return secrets.token_bytes(32)
+    key = open(path, "rb").read().strip()
+    if len(key) < SECRET_MIN:
+        raise SystemExit(f"--review-secret {path}: at least {SECRET_MIN} bytes, not {len(key)}")
+    return key
+
+
+def drawn(key, ident, rate):
+    """Whether the request of id `ident` is in the audit sample of `rate` under `key`: HMAC-SHA256 of the id as a
+    uniform number in [0, 1), below the rate."""
+    h = hmac.new(key, str(ident).encode("utf-8", "surrogatepass"), hashlib.sha256).digest()
+    return int.from_bytes(h[:8], "big") / 2 ** 64 < rate
+
+
+def deferred(answer):
+    """Whether basal-serve sent this answer to a person: abstain (max_error), a deferred act, a task answer that is not
+    automated."""
+    return isinstance(answer, dict) and (answer.get("abstain") is True or answer.get("deferred") is True
+                                         or answer.get("automated") is False)
+
+
+def body_field(body, name):
+    """The body's own id / group when it is a string or a number (not a bool), else None."""
+    v = body.get(name) if isinstance(body, dict) else None
+    return v if isinstance(v, (str, int)) and not isinstance(v, bool) else None
+
+
+def review_of(body, request_id, rate=None, key=None):
+    """A request's review state: its ids, whether it is drawn (rate None: no sample) -> {"request_id", "id", "group",
+    "rate", "in"}. A request without a request id (served in process, not over HTTP) gets a generated one."""
+    rid = request_id or f"req_{uuid.uuid4().hex}"
+    own = body_field(body, "id")
+    return {"request_id": rid, "id": own, "group": body_field(body, "group"), "rate": rate,
+            "in": bool(rate) and drawn(key, own if own is not None else rid, rate)}
+
+
+def review_p(answer, review):
+    """The probability that this decision went to a person: 1 deferred, else the sample's rate (0 without one)."""
+    return 1.0 if deferred(answer) else float(review["rate"] or 0.0)
+
+
+def calibration_sha256(path):
+    if path is None:
+        return None
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=None, calibration=None):
+    """What a line's decisions were served with (computed once at start)."""
+    return {"model": name, "revision": revision, "adapter": adapter, "mode": mode, "layout": layout,
+            "orders": orders, "calibration_sha256": calibration_sha256(calibration)}

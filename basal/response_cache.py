@@ -84,8 +84,13 @@ class ResponseCache:
              [({"reason": k}, n) for k, n in self.evicted.items()])]
 
 
-def relog(log, lines):
+def relog(log, lines, request_id=None):
     """The log lines of a cached response written again, each with the time of the hit (first, as log_decision writes
-    it)."""
+    it), the hit's own request id (a line that has one: basal/decision_log.py) and "cache": "hit", so a join of the
+    log with labels (basal/feedback.py) can tell the decision computed once from its repetitions."""
     for line in lines:
-        log.write(json.dumps({"ts": time.time(), **json.loads(line)}, ensure_ascii=False) + "\n")
+        rec = {"ts": time.time(), **json.loads(line)}
+        if "request_id" in rec:
+            rec["request_id"] = request_id or rec["request_id"]
+            rec["cache"] = "hit"
+        log.write(json.dumps(rec, ensure_ascii=False) + "\n")

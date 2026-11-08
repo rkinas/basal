@@ -60,7 +60,7 @@ from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so bas
 from .textio import read_text
 from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import default_fast as gdn_default_fast, is_gdn, refused as gdn_refused
-from . import rank, tasks
+from . import decision_log, rank, tasks
 from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, named_options,
                       request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
@@ -272,6 +272,8 @@ class Slot:
 
 LOGGED = contextvars.ContextVar("basal_logged", default=None)  # a list: the --log-decisions lines of the HTTP request
 #                                                                 being served (without their time), for the cache
+REQUEST_ID = contextvars.ContextVar("basal_request_id", default=None)  # the X-Request-Id of the HTTP request being
+#                                                                         served (auth.request_ids), for the log
 ADMITTED = contextvars.ContextVar("basal_admitted", default=None)  # the Slot of the HTTP request being served (its
 #                                                                     serve task copies the route's context)
 
@@ -1724,6 +1726,15 @@ def serve_options(a):
         raise SystemExit(f"--calibration {a.calibration}: no such file")  # a typo must not serve uncalibrated
     if getattr(a, "response_cache_ttl", None) is not None and not getattr(a, "response_cache_mb", None):
         raise SystemExit("--response-cache-ttl needs --response-cache-mb")
+    if getattr(a, "log_requests", False) and not getattr(a, "log_decisions", None):
+        raise SystemExit("--log-requests needs --log-decisions (the log the requests are stored in)")
+    if getattr(a, "review_secret", None) is not None and not getattr(a, "review_sample", None):
+        raise SystemExit("--review-secret needs --review-sample")
+    if getattr(a, "review_sample", None) and getattr(a, "response_cache_mb", None):
+        raise SystemExit("--review-sample marks a request's answers by its id, and --response-cache-mb would answer the "
+                         "same body with the marks of an earlier request: give one of them")
+    if getattr(a, "review_secret", None) is not None:
+        decision_log.secret(a.review_secret)  # (a missing or short file: refused before the model loads)
     why = lanes_refused(a, kind)  # before any model is read
     if why:
         raise SystemExit(why)
@@ -2118,7 +2129,15 @@ class Server:
             print(f"basal: warning: {f.name}: {why}; its temperatures and certified thresholds may not hold for this "
                   "model: fit its own file with basal-calibrate (--strict-calibration refuses such a file)", flush=True)
         self.temps = self.cal.get("temperature_per_prim", {})
-        self.log = open(a.log_decisions, "a", buffering=1, encoding="utf-8") if a.log_decisions else None
+        # --log-decisions (basal/decision_log.py: 0600, the serving configuration of every line, --log-requests) and the
+        # audit sample of --review-sample
+        self.log = decision_log.open_log(a.log_decisions) if a.log_decisions else None
+        self.log_requests = bool(getattr(a, "log_requests", False))
+        self.review_rate = getattr(a, "review_sample", None)
+        self.review_key = decision_log.secret(getattr(a, "review_secret", None)) if self.review_rate else None
+        self.log_serving = decision_log.serving(
+            self.name, self.revision, self.adapter.identity if self.adapter else None, a.mode, self.layout,
+            self.orders, self.cal_file) if self.log else None
         self.response_cache = response_cache(self, a)  # --response-cache-mb (None: off)
         self.chat_classify = getattr(a, "chat_classify", "off") == "on"  # POST /v1/chat/completions (basal/chat.py)
         self.letters = {}
@@ -3161,6 +3180,9 @@ class Server:
         body, plans = self.admit(body)  # (every check that needs no engine work, before any)
         if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
             return await rank.decide(self, body)
+        rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
+        review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None)) \
+            if log and (self.log or rate) else None
         pol = body.get("early_exit")
         pol = None if pol is None else str(pol)
         state = body["state"]
@@ -3220,7 +3242,7 @@ class Server:
                 for k in ("input_tokens", "branches"):
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
         if self.log and log:  # (before finish, which turns the decisions into the task answers)
-            self.log_decision(body, {"answers": {**out["answers"], **(a2 or {})}})
+            self.log_decision(body, {"answers": {**out["answers"], **(a2 or {})}}, review, orig)
         if plans:  # the task answers from their decision answers
             out = tasks.finish(out, orig, plans, self.cal, a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -3229,6 +3251,10 @@ class Server:
             skipped = skip_answers(out["answers"], gates, qs)
             if skipped:
                 out["usage"]["skipped"] = skipped
+        if review is not None and review["in"]:  # --review-sample: the drawn request's automated answers to a person
+            for a in out["answers"].values():
+                if isinstance(a, dict) and not decision_log.deferred(a):
+                    a["review"] = True
         return out
 
     async def second_readout(self, body, out, qs, log=True):
@@ -3400,12 +3426,17 @@ class Server:
             out["usage"]["lane"] = lane  # (auto: only when it took the long lane; the main lane's answer is as off's)
         return out
 
-    def log_decision(self, body, out):
+    def log_decision(self, body, out, review=None, request=None):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
         feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
         request_sha256: the sha256 of the request's state and questions, and of its media and language when it has
         them; the "images" alias is keyed as the media items it stands for (the think server logs the request as it
-        came, decide() as it turned it into media)."""
+        came, decide() as it turned it into media). After those fields (basal/decision_log.py): request_id, id and
+        group, the serving configuration, every answer's review_p, the audit sample (--review-sample) and the request
+        as received (request, default body; --log-requests)."""
+        if review is None:
+            review = decision_log.review_of(request or body, REQUEST_ID.get(), getattr(self, "review_rate", None),
+                                            getattr(self, "review_key", None))
         payload = [body.get("state"), body.get("questions")]
         items = body.get("media") if body.get("media") is not None else \
             images_as_media(body["images"]) if body.get("images") is not None else []
@@ -3424,9 +3455,16 @@ class Server:
                 return [finite(x) for x in v]
             return v
         rec = {"ts": time.time(), "model": self.name, "request_sha256": h, "reviewed": None,
-               "answers": {k: {f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
-                                                                    "tools", "probabilities", "confidence")}
-                           for k, a in out["answers"].items()}}
+               "answers": {k: {**{f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
+                                                                      "tools", "probabilities", "confidence")},
+                               "review_p": decision_log.review_p(a, review)}
+                           for k, a in out["answers"].items()},
+               "request_id": review["request_id"], "id": review["id"], "group": review["group"],
+               "serving": getattr(self, "log_serving", None) or {"model": self.name}}
+        if review["rate"]:
+            rec["review_sample"] = {"p": review["rate"], "in": review["in"]}
+        if getattr(self, "log_requests", False):
+            rec["request"] = request if request is not None else body
         line = finite(rec)
         kept = LOGGED.get()
         if kept is not None:  # (--response-cache-mb: a hit writes the line again)
@@ -3754,6 +3792,17 @@ def _positive(kind):
     return read
 
 
+def _rate(text):
+    """argparse type: a rate above 0, at most 1 (--review-sample)."""
+    try:
+        v = float(text)
+    except ValueError:
+        v = math.nan
+    if not 0 < v <= 1:
+        raise argparse.ArgumentTypeError(f"must be a rate above 0 and at most 1, got {text!r}")
+    return v
+
+
 def _stall_arg(text):
     """--stall-s: auto, off, or seconds above 0."""
     if text in ("auto", "off"):
@@ -3776,7 +3825,21 @@ def parser():
                     help="refuse to start when the --calibration file was fitted on another model, on a revision "
                          "with other model files (a commit to the card alone keeps it) or with another adapter "
                          "(default: a warning, and its thresholds are not applied)")
-    ap.add_argument("--log-decisions", dest="log_decisions", default=None, help="append a propensity log (JSONL)")
+    ap.add_argument("--log-decisions", dest="log_decisions", default=None,
+                    help="append a propensity log (JSONL, created 0600): per request its id, the serving configuration "
+                         "and every decision's probabilities and review probability (basal/decision_log.py)")
+    ap.add_argument("--log-requests", dest="log_requests", action="store_true",
+                    help="with --log-decisions: also store every request body in the log, so reviewed decisions can "
+                         "become basal-calibrate input (basal-feedback). PRIVACY: the log then holds every state in "
+                         "plain text, in most uses personal data; keep the file private and delete it on your "
+                         "retention schedule. Off by default")
+    ap.add_argument("--review-sample", dest="review_sample", type=_rate, default=None, metavar="P",
+                    help="mark a uniform sample (rate P, 0 < P <= 1) of requests, drawn by a keyed hash of their id, "
+                         "\"review\": true on their automated answers, for a person to check: the unbiased labels a "
+                         "calibration needs (docs/CALIBRATION.md). Off by default")
+    ap.add_argument("--review-secret", dest="review_secret", default=None, metavar="FILE",
+                    help="--review-sample: the hash's secret key (a file of at least 16 bytes), the same for every "
+                         "server that must draw the same sample; default: random at every start")
     ap.add_argument("--response-cache-mb", dest="response_cache_mb", type=_positive(float), default=None, metavar="MB",
                     help="keep the responses of decision requests in memory, at most MB MiB: a request whose path "
                          "and body bytes were answered before (HTTP 200) gets that response again, byte for byte, "
@@ -3984,6 +4047,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             t = time.perf_counter()
             counts["requests"] += 1
             slot = None
+            REQUEST_ID.set(request.scope.get("basal.request_id"))  # (the log's request_id; its serve task copies it)
             try:
                 slot = Slot(srv) if hasattr(srv, "overloaded") else None  # (a server stand-in without the cap)
                 ctype = request.headers.get("content-type", "")
@@ -4002,7 +4066,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                     hit = cache.get(key)
                     if hit is not None:
                         if getattr(srv, "log", None) or getattr(srv, "think_log", None):
-                            relog(srv.log or srv.think_log, hit[1])
+                            relog(srv.log or srv.think_log, hit[1], request.scope.get("basal.request_id"))
                         return Response(hit[0], media_type="application/json", headers={"x-basal-cache": "hit"})
                     LOGGED.set([])
                 ADMITTED.set(slot)  # (this request's task: its serve task copies it)

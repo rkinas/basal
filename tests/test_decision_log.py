@@ -82,8 +82,9 @@ def test_nan_and_inf_are_logged_as_null():
     out = {"answers": {"q": {"type": "noul", "probabilities": [math.nan, math.inf], "confidence": -math.inf},
                        "r": {"type": "choice", "choice": "a", "probabilities": (0.25, 0.75), "confidence": 0.75}}}
     rec = json.loads(logged({"state": "s", "questions": Q}, out), parse_constant=refuse)
-    assert rec["answers"]["q"] == {"type": "noul", "probabilities": [None, None], "confidence": None}
-    assert rec["answers"]["r"] == {"type": "choice", "choice": "a", "probabilities": [0.25, 0.75], "confidence": 0.75}
+    assert rec["answers"]["q"] == {"type": "noul", "probabilities": [None, None], "confidence": None, "review_p": 0.0}
+    assert rec["answers"]["r"] == {"type": "choice", "choice": "a", "probabilities": [0.25, 0.75], "confidence": 0.75,
+                                   "review_p": 0.0}
 
 
 def test_a_served_request_is_logged_with_its_language(tmp_path, engine):  # noqa: F811

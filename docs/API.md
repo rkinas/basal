@@ -157,6 +157,11 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   `reason` only. `trace` must be `true` or `false` (else 422). On `/v1/systemone` and `/v1/basal`; behind
   basal-router with `--escalate`, `--blend` or `--fallback` it describes the first replica's answers. The Python and
   TypeScript clients take `trace=True` / `{ trace: true }` per call and give each answer its trace under `"trace"`.
+- **Review sample (3.0)**: a server started with `--review-sample P` marks `"review": true` on the automated answers
+  of a uniform sample of requests (rate P, drawn by a keyed hash of the request's `id` or `X-Request-Id`), for a person
+  to check: their labels are what a calibration on production decisions can use
+  ([SERVING.md](SERVING.md#serving-modes), `--review-sample`). Deferred answers (`abstain`, a deferred `act`) carry no mark, since a person sees
+  them anyway. Without the option no answer has the field.
 - **Errors per question (3.0)**: by default one invalid question fails its whole request (422). With `"errors":
   "per_question"`, a question that would fail it is answered with `{"error": "<the message of that 422>", "code":
   "INVALID_REQUEST"}`, the other questions are answered as the same request without it, and the response is 200 with

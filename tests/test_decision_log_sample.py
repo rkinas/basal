@@ -1,0 +1,167 @@
+"""--log-decisions as calibration input and --review-sample (basal/decision_log.py): every line also names the request
+(its X-Request-Id, else the one generated; the body's id and group), the serving configuration and every decision's
+review probability; --log-requests adds the request as sent; the file is 0600; the audit sample draws requests by a
+keyed hash of their id at the given rate and marks only the drawn requests' automated answers; a response-cache hit
+logs its own request id; the options are checked before a model loads. Without the new flags no answer changes."""
+import asyncio
+import hashlib
+import json
+import os
+import stat
+
+import httpx
+import pytest
+
+from basal import decision_log as D
+from basal import server as S
+from basal.auth import request_ids
+from basal.server import Server, http_app, parser
+from tests.test_calibrate import engine  # noqa: F401 (fixture)
+
+YES = {"type": "noul", "instructions": "Covered?", "criteria": {"true": "Yes ~0.9", "false": "No ~0.1"}}
+UNSURE = {**YES, "criteria": {"true": "Yes ~0.6", "false": "No ~0.4"}, "max_error": 0.01}  # abstains (0.97 needed)
+BODY = {"state": "The policy covers fire.", "questions": {"covered": YES}}
+
+
+def served(tmp_path, *flags, log=True):
+    args = ["--mode", "eager", "--model", "stub", *(["--log-decisions", str(tmp_path / "log.jsonl")] if log else []),
+            *flags]
+    return Server(parser().parse_args(args))
+
+
+def decide(srv, *bodies):
+    async def go():
+        w = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            return [await srv.decide(b) for b in bodies]
+        finally:
+            w.cancel()
+    return asyncio.run(go())
+
+
+def lines(tmp_path):
+    return [json.loads(x) for x in (tmp_path / "log.jsonl").read_text(encoding="utf-8").splitlines()]
+
+
+def test_a_line_names_the_request_the_configuration_and_the_review_probabilities(tmp_path, engine):  # noqa: F811
+    srv = served(tmp_path)
+    decide(srv, {**BODY, "id": "t-17", "group": "customer-3", "questions": {"covered": YES, "unsure": UNSURE}}, BODY)
+    first, second = lines(tmp_path)
+    assert list(first)[:5] == ["ts", "model", "request_sha256", "reviewed", "answers"]  # (the fields of before, first)
+    assert first["id"] == "t-17" and first["group"] == "customer-3" and first["request_id"].startswith("req_")
+    assert second["id"] is None and second["group"] is None and second["request_id"] != first["request_id"]
+    cal = engine / "CALIBRATION.json"
+    assert first["serving"] == {"model": srv.name, "revision": srv.revision, "adapter": None, "mode": "eager",
+                                "layout": srv.layout, "orders": srv.orders,
+                                "calibration_sha256": hashlib.sha256(cal.read_bytes()).hexdigest()}
+    assert first["answers"]["covered"]["review_p"] == 0.0 and first["answers"]["unsure"]["review_p"] == 1.0
+    assert "request" not in first and "review_sample" not in first  # (--log-requests, --review-sample: off)
+
+
+def test_log_requests_stores_the_request_as_sent(tmp_path, engine):  # noqa: F811
+    srv = served(tmp_path, "--log-requests")
+    body = {**BODY, "id": 7, "lang": "en"}
+    decide(srv, body)
+    assert lines(tmp_path)[0]["request"] == body
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_the_log_is_private(tmp_path, engine):  # noqa: F811
+    served(tmp_path)
+    assert stat.S_IMODE(os.stat(tmp_path / "log.jsonl").st_mode) == 0o600
+    old = tmp_path / "old.jsonl"
+    old.write_text('{"earlier": 1}\n', encoding="utf-8")
+    os.chmod(old, 0o644)
+    f = D.open_log(old)
+    f.write('{"later": 2}\n')
+    f.close()
+    assert stat.S_IMODE(os.stat(old).st_mode) == 0o600 and old.read_text(encoding="utf-8").count("\n") == 2
+
+
+def test_the_sample_marks_only_the_drawn_requests_automated_answers(tmp_path, engine):  # noqa: F811
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"0123456789abcdef-a-fixed-secret")
+    srv = served(tmp_path, "--review-sample", "0.5", "--review-secret", str(secret))
+    bodies = [{**BODY, "id": f"t-{i}", "questions": {"covered": YES, "unsure": UNSURE}} for i in range(40)]
+    outs = decide(srv, *bodies)
+    log = lines(tmp_path)
+    key = D.secret(str(secret))
+    for b, out, line in zip(bodies, outs, log):
+        drawn = D.drawn(key, b["id"], 0.5)
+        assert line["review_sample"] == {"p": 0.5, "in": drawn}
+        assert out["answers"]["covered"].get("review") is (True if drawn else None)
+        assert "review" not in out["answers"]["unsure"]  # (abstained: a person sees it anyway)
+        assert line["answers"]["covered"]["review_p"] == 0.5 and line["answers"]["unsure"]["review_p"] == 1.0
+    assert 0 < sum(x["review_sample"]["in"] for x in log) < 40
+
+
+def test_the_draw_is_uniform_keyed_and_repeatable():
+    a, b = D.secret(), D.secret()
+    ids = [f"req_{i}" for i in range(4000)]
+    share = sum(D.drawn(a, i, 0.1) for i in ids) / len(ids)
+    assert abs(share - 0.1) < 4 * (0.1 * 0.9 / len(ids)) ** 0.5
+    assert [D.drawn(a, i, 0.1) for i in ids[:200]] == [D.drawn(a, i, 0.1) for i in ids[:200]]  # the same id, in or out
+    assert [D.drawn(a, i, 0.1) for i in ids] != [D.drawn(b, i, 0.1) for i in ids]  # another secret, another sample
+    assert all(D.drawn(a, i, 1.0) for i in ids[:50])
+
+
+def test_without_the_sample_no_answer_changes(tmp_path, engine):  # noqa: F811
+    plain = decide(served(tmp_path, log=False), BODY)[0]
+    logged = decide(served(tmp_path), BODY)[0]
+    strip = [{k: v for k, v in x.items() if k != "usage"} for x in (plain, logged)]
+    assert strip[0] == strip[1] and "review" not in logged["answers"]["covered"]
+
+
+def asgi(srv):
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=request_ids(http_app(srv, "eager"))),
+                             base_url="http://basal")
+
+
+def test_over_http_the_line_has_the_request_id_and_a_cache_hit_its_own(tmp_path, engine):  # noqa: F811
+    srv = served(tmp_path, "--response-cache-mb", "1")
+
+    async def go():
+        w = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            async with asgi(srv) as c:
+                one = await c.post("/v1/systemone", json=BODY, headers={"X-Request-Id": "client-1"})
+                two = await c.post("/v1/systemone", json=BODY, headers={"X-Request-Id": "client-2"})
+                three = await c.post("/v1/systemone", json={**BODY, "state": "Another."})
+                return one, two, three
+        finally:
+            w.cancel()
+    one, two, three = asyncio.run(go())
+    assert two.headers["x-basal-cache"] == "hit" and two.content == one.content  # (the response, byte for byte)
+    first, hit, third = lines(tmp_path)
+    assert first["request_id"] == "client-1" and "cache" not in first
+    assert hit["request_id"] == "client-2" and hit["cache"] == "hit" and hit["request_sha256"] == first["request_sha256"]
+    assert third["request_id"] == three.headers["x-request-id"] and third["request_id"].startswith("req_")
+
+
+@pytest.mark.parametrize("flags,why", [
+    (["--log-requests"], "--log-requests needs --log-decisions"),
+    (["--review-secret", "x"], "--review-secret needs --review-sample"),
+    (["--review-sample", "0.1", "--response-cache-mb", "1"], "--review-sample marks a request's answers by its id"),
+    (["--review-sample", "0.1", "--review-secret", "SHORT"], "at least 16 bytes"),
+])
+def test_the_options_are_checked_before_a_model_loads(tmp_path, monkeypatch, flags, why):
+    short = tmp_path / "short"
+    short.write_bytes(b"too short")
+    flags = [str(short) if f == "SHORT" else f for f in flags]
+    monkeypatch.setattr(S, "resolve", lambda *_, **__: pytest.fail("must refuse before loading a model"))
+    with pytest.raises(SystemExit, match=why):
+        S.serve_options(parser().parse_args(["--mode", "eager", *flags]))
+
+
+@pytest.mark.parametrize("rate", ["0", "-0.1", "1.5", "nan", "half"])
+def test_a_sample_rate_outside_0_1_is_refused(rate, capsys):
+    with pytest.raises(SystemExit):
+        parser().parse_args(["--review-sample", rate])
+    assert "a rate above 0 and at most 1" in capsys.readouterr().err
+
+
+def test_the_help_says_what_log_requests_stores(capsys):
+    with pytest.raises(SystemExit):
+        parser().parse_args(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "PRIVACY: the log then holds every state in plain text" in out
