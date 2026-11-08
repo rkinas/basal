@@ -325,6 +325,19 @@ benchmarking a GPU.
     few states.
   - **Bounded load:** a replica holding more than 1.25 times the mean in-flight requests passes new ones on along
     the ring (`--load-factor`).
+  - **State holders and prefix affinity (3.0, off by default):** `--state-holders on` sends a state's later
+    requests to the least loaded replica that already answered it, so a state passed on once along the ring is not a
+    state-cache miss each time. `--prefix-affinity on` sends a state that begins with one answered before (a growing
+    agent trace or chat, an edited document) to the replica that answered it, whose state cache holds that beginning:
+    the router reads the state in 256-character blocks, each hash chained to the ones before (at most the first MiB
+    of a state is hashed, 14 blocks of it are kept, 2^18 per pool, the least recently used dropped first), and takes
+    the longest beginning it knows when that beginning is at least as long as the rest, so a shared letterhead does
+    not pin unrelated documents. Both choose only within `--load-factor` (a replica past it is passed over, and the
+    ring decides), remember only states a replica answered (200), and key a state given as a list or an object by its
+    JSON text (without them such a state goes by load). On stub replicas with 48 growing traces of 8 turns, the share
+    of state text computed drops from 0.31 (2 replicas) and 0.51 (4) to 0.17, the share of a single replica. `/metrics`
+    counts the requests routed `by="held"` and `by="prefix"`, and the entries kept (`basal_router_state_holders`,
+    `basal_router_affinity_blocks`).
   - **`POST /v1/decisions`** (OpenAI's Decisions API) goes to a replica routed by its `input`, and its response comes
     back as the replica gave it (the cascade, blend and fallback apply to `/v1/systemone` and `/v1/basal`).
   - **Requests without a state** go to the less loaded of two random replicas.

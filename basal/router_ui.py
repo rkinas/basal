@@ -32,6 +32,14 @@ UI_BY_STATUS = {404: "off", 401: "key", 403: "key", 503: "not ready"}
 PICK = ContextVar("basal_router_ui_pick", default=None)  # a recorded request's first (replica, how), set by choose
 
 
+def routed_of(rt, url):
+    """A replica's requests by how they were routed: "state" counts those of --state-holders and --prefix-affinity
+    too (all routed by the state), which are also given as "held" and "prefix" when the options are on."""
+    got = {h: rt.routed.get((url, h), 0) for h in getattr(rt, "hows", ("state", "load"))}
+    return {"state": got.get("state", 0) + got.get("held", 0) + got.get("prefix", 0), "load": got.get("load", 0),
+            **{h: got[h] for h in ("held", "prefix") if h in got}}
+
+
 def slim(state):
     """The parts of a replica's GET /ui/state the router's page shows: status, traffic, state cache, telemetry and the
     resolved facts of its configuration (not its option list nor its recent requests). None when it is not a state."""
@@ -87,8 +95,8 @@ class RouterUI:
         the first choice made for it (the replica its pool and state give; cascade / blend calls come after)."""
         choose = self.router.choose
 
-        def chosen(key, pool="main"):
-            out = choose(key, pool)
+        def chosen(key, pool="main", hs=None):
+            out = choose(key, pool, hs)
             box = PICK.get()
             if box is not None and not box:
                 box.extend(out)
@@ -101,6 +109,8 @@ class RouterUI:
         out = [["replicas", len(rt.replicas)], ["pools", pools],
                ["routing", "consistent hash of the state, bounded load; no state: the less loaded of two"],
                ["load factor", rt.factor], ["readiness", f"GET /health every {POLL_S:g} s"],
+               ["affinity", ", ".join(n for n, on in (("state holders", getattr(rt, "holding", False)),
+                                                     ("prefix", getattr(rt, "prefix", False))) if on) or None],
                ["cascade levels", len(rt.levels) + 1 if rt.levels else None],
                ["blend models", len(rt.blends) + 1 if rt.blends else None],
                ["fallback model", rt.fallback["model"] if rt.fallback else None],
@@ -223,7 +233,7 @@ class RouterUI:
             p50, p95 = e["hist"].quantiles((0.5, 0.95)) if e else (None, None)
             replicas.append({
                 "index": k, "url": redact("url", url), "pools": self.pools.get(url, []), "ready": url in rt.ready,
-                "in_flight": rt.load.get(url, 0), "routed": {h: rt.routed.get((url, h), 0) for h in ("state", "load")},
+                "in_flight": rt.load.get(url, 0), "routed": routed_of(rt, url),
                 "failed": rt.failed.get(url, 0), "requests": e["requests"] if e else 0, "p50": p50, "p95": p95,
                 "ui": ui, "detail": detail, "state": state})
         features = {}

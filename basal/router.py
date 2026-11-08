@@ -59,6 +59,13 @@ Off by default (the replicas' answers then pass through untouched):
   --max-requests-per-key N                with --api-keys: one key's requests in flight at once (default: no cap of
                                           its own); one beyond them answers 503 OVERLOADED, so a key cannot take every
                                           place of --max-requests
+  --state-holders on                      a state's later requests go to the least loaded replica that answered it,
+                                          within --load-factor (a state passed on once along the ring is no longer a
+                                          state-cache miss each time)
+  --prefix-affinity on                    a state that begins with one answered before (a growing agent trace or chat,
+                                          an edited document) goes to the replica that answered it, within
+                                          --load-factor: its state cache holds the beginning. Both options key a list
+                                          or object state by its JSON text, and remember only states answered (200)
   --replica-timeout S                     a call to a replica that has not answered in S seconds ends: the client
                                           gets 504 (a cascade level or a blend model that times out leaves the
                                           previous answers, as one that is down). Off: no deadline, as a long rank
@@ -117,6 +124,19 @@ from .request import MAX_BODY_BYTES, is_multipart, limit_body, named_options, pa
 
 LOAD_FACTOR = 1.25
 VNODES = 64
+# --prefix-affinity (3.0): a state that begins with one answered before goes to the replica that answered it (its state
+# cache holds that beginning, so a growing agent trace computes only its new tokens there). The routing key is read in
+# BLOCK-character blocks, each hash chained to the ones before, so one block's hash stands for the whole beginning up to
+# it; at most KEY_BLOCKS blocks of a key are hashed (its first MiB: the work per request is bounded) and at most
+# KEY_ENTRIES of them recorded (blocks 1, 2, 4, 8, ... and the last), MAX_BLOCKS entries per pool, the least recently
+# used dropped first
+BLOCK = 256
+KEY_BLOCKS = 4096
+MAX_BLOCKS = 1 << 18
+# --state-holders (3.0): per pool, the replicas that answered a state (HOLDERS states, the least recently used dropped
+# first); its later requests go to the least loaded of them within the load bound
+HOLDERS = 65536
+ROUTED = ("state", "load")  # how a request was routed (/metrics, the page); "held" and "prefix" with their options
 POLL_S = 2.0
 CONNECT_S = 10.0  # connecting to a replica (TCP): an unreachable host fails the call (502) instead of waiting forever
 SERVE = [sys.executable, "-m", "basal.server"]  # what --gpus starts per GPU (spawn)
@@ -153,6 +173,41 @@ class Admitted:
             rt.by_key[self.key] -= 1
             if not rt.by_key[self.key]:
                 del rt.by_key[self.key]  # (a key with nothing in flight takes no memory)
+
+
+def key_blocks(key):
+    """The chained hashes of the full BLOCK-character blocks of a routing key, at most KEY_BLOCKS of them: the i-th
+    stands for key[: BLOCK * (i + 1)]."""
+    out, h = [], b""
+    for i in range(BLOCK, min(len(key), BLOCK * KEY_BLOCKS) + 1, BLOCK):
+        h = hashlib.blake2b(h + key[i - BLOCK: i].encode("utf-8", "surrogatepass"), digest_size=8).digest()
+        out.append(h)
+    return out
+
+
+def recorded(n):
+    """The indices of a key's n blocks that --prefix-affinity records: 0, 1, 3, 7, ... (blocks 1, 2, 4, 8, ...) and the
+    last, so a state adds at most KEY_ENTRIES entries however long it is, and a later state that begins with it finds
+    its last block."""
+    out, i = [], 1
+    while i <= n:
+        out.append(i - 1)
+        i *= 2
+    return out + ([n - 1] if n and n - 1 not in out else [])
+
+
+KEY_ENTRIES = len(recorded(KEY_BLOCKS))
+
+
+def structured_key(req):
+    """The routing key of a state given as a list or an object (chat messages, items): its JSON text as the model is
+    shown it (text_of), whitespace normalised; None otherwise. Used with --prefix-affinity or --state-holders only
+    (without them such a state goes by load, as before)."""
+    d = req if isinstance(req, dict) else None
+    state = d.get("state", d.get("input")) if d is not None else None
+    if not isinstance(state, (list, dict)):
+        return None
+    return " ".join(text_of(state).split()) or None
 
 
 def state_key(body):
@@ -435,12 +490,13 @@ class Ring:
 class Router:
     def __init__(self, replicas, transport=None, factor=LOAD_FACTOR, seed=0, escalate=(), below=0.0, routes=None,
                  levels=None, blend=None, blend_weight=1.0, fallback=None, timeout=None, max_requests=None,
-                 max_per_key=None):
+                 max_per_key=None, prefix_affinity=False, state_holders=False):
         """escalate, below: one cascade level; levels: [(URLs, threshold), ...] for levels 2, 3, ... instead;
         blend: [(URLs, weight), ...] asked beside the replicas (weight blend_weight); fallback: {url, model, below,
         timeout, extra} of the LLM after the last level; timeout: seconds of a replica call (--replica-timeout,
         None: no deadline); max_requests: decision requests in flight at once (--max-requests; None: MAX_REQUESTS
-        per replica of replicas); max_per_key: one API key's (--max-requests-per-key; None: no cap of its own)."""
+        per replica of replicas); max_per_key: one API key's (--max-requests-per-key; None: no cap of its own);
+        prefix_affinity, state_holders: --prefix-affinity, --state-holders (off: routed as before 3.0)."""
         import httpx
         self.max_requests = MAX_REQUESTS * max(1, len(replicas)) if max_requests is None else max_requests
         self.max_per_key = max_per_key
@@ -465,7 +521,11 @@ class Router:
         self.scripts = {}
         self.ready = set()
         self.load = {r: 0 for r in self.replicas}
-        self.routed = {(r, how): 0 for r in self.replicas for how in ("state", "load")}
+        self.prefix, self.holding = bool(prefix_affinity), bool(state_holders)
+        self.hows = ROUTED + (("held",) if self.holding else ()) + (("prefix",) if self.prefix else ())
+        self.routed = {(r, how): 0 for r in self.replicas for how in self.hows}
+        self.blocks = {}  # pool -> OrderedDict(block hash -> the replica that last answered a state with that beginning)
+        self.holders = collections.OrderedDict()  # (pool, hash of a state) -> the replicas that answered it, in order
         self.failed = {r: 0 for r in self.replicas}
         self.factor = factor
         self.rng = random.Random(seed)
@@ -488,9 +548,20 @@ class Router:
                              f"takes at once (--max-requests-per-key {self.max_per_key}); retry later", "per_key")
         return Admitted(self, key)
 
-    def choose(self, key, pool="main"):
-        """(replica, how) for a request with routing key key (None: by load), among the replicas of pool."""
+    def choose(self, key, pool="main", hs=None):
+        """(replica, how) for a request with routing key key (None: by load), among the replicas of pool: with
+        --state-holders the least loaded replica that answered the same state ("held"), with --prefix-affinity the one
+        that answered the longest beginning of it ("prefix"), each within the load bound; else the ring's ("state").
+        hs: key_blocks(key), when the caller has them."""
         if key is not None:
+            if self.holding:
+                r = self._held(key, pool)
+                if r is not None:
+                    return r, "held"
+            if self.prefix:
+                r = self._prefix(key_blocks(key) if hs is None else hs, pool, len(key))
+                if r is not None:
+                    return r, "prefix"
             r = self.rings[pool].pick(key, self.load, self.ready, self.factor)
             return r, "state"
         ready = sorted(self.ready & set(self.pools[pool]))
@@ -498,6 +569,54 @@ class Router:
             return None, "load"
         a, b = self.rng.choice(ready), self.rng.choice(ready)
         return (a if self.load[a] <= self.load[b] else b), "load"
+
+    def _cap(self, pool):
+        """The load bound: a replica takes a request while it holds at most factor x the mean in flight over the ready
+        replicas of pool, counting this request (the ring's bound, Ring.pick)."""
+        names = [n for n in self.pools[pool] if n in self.ready]
+        return math.ceil(self.factor * (sum(self.load.get(n, 0) for n in names) + 1) / len(names)) if names else 0
+
+    def _held(self, key, pool):
+        """--state-holders: the least loaded ready replica that answered this state, within the load bound (the first
+        that answered it on a tie); None without one."""
+        held = self.holders.get((pool, _h(key)))
+        cap = self._cap(pool) if held else 0
+        fit = [r for r in held or () if r in self.ready and self.load.get(r, 0) + 1 <= cap]
+        return min(fit, key=lambda r: self.load.get(r, 0)) if fit else None
+
+    def _prefix(self, hs, pool, n):
+        """--prefix-affinity: the replica that last answered the longest recorded beginning of a key of n characters
+        (whole blocks; the first MiB of a longer key), when that beginning is at least as long as the rest (a shared
+        letterhead does not pin unrelated documents), the replica is ready and within the load bound; else None."""
+        idx = self.blocks.get(pool)
+        if not idx or not hs:
+            return None
+        for i in range(len(hs) - 1, -1, -1):  # (the deepest recorded block: it stands for the whole beginning)
+            r = idx.get(hs[i])
+            if r is not None:
+                m = (i + 1) * BLOCK
+                ok = m >= min(n, BLOCK * KEY_BLOCKS) - m and r in self.ready and self.load.get(r, 0) + 1 <= self._cap(pool)
+                return r if ok else None
+        return None
+
+    def _remember(self, key, hs, pool, r):
+        """A state replica r answered (200: it read, and may cache, it): --state-holders adds r to its holders,
+        --prefix-affinity records its blocks for r. A request refused or failed records nothing."""
+        if self.holding:
+            k = (pool, _h(key))
+            held = self.holders.pop(k, [])
+            if r not in held:
+                held.append(r)
+            self.holders[k] = held  # (the most recently used last)
+            while len(self.holders) > HOLDERS:
+                self.holders.popitem(last=False)
+        if self.prefix and hs:
+            idx = self.blocks.setdefault(pool, collections.OrderedDict())
+            for i in recorded(len(hs)):
+                idx[hs[i]] = r
+                idx.move_to_end(hs[i])
+            while len(idx) > MAX_BLOCKS:
+                idx.popitem(last=False)
 
     async def poll(self):
         """Readiness of every replica (GET /health: 200 = ready)."""
@@ -514,6 +633,8 @@ class Router:
         its low-confidence questions to the escalation replicas."""
         req = parse_body(body)  # read once (None: not a request the replicas take; the replica answers it)
         key = state_key(req)  # (every call of the request goes by its state: the sub-requests keep it)
+        if key is None and (self.prefix or self.holding):  # (a list / object state: by its JSON text then)
+            key = structured_key(req)
         if path == "/v1/decisions":  # as it is (OpenAI's shape: the cascade, blend and fallback read basal answers)
             return await self._send("main", path, body, headers, key)
         pool = "main"
@@ -750,8 +871,10 @@ class Router:
         return json.dumps(resp, ensure_ascii=False).encode()
 
     async def _send(self, pool, path, body, headers, key=None):
-        """One call of a replica of the pool, chosen by key (state_key of the request: None, by load)."""
-        r, how = self.choose(key, pool)
+        """One call of a replica of the pool, chosen by key (state_key of the request: None, by load); with
+        --prefix-affinity or --state-holders, a state the replica answers (200) is remembered for it."""
+        hs = key_blocks(key) if self.prefix and key is not None else None
+        r, how = self.choose(key, pool, hs)
         if r is None:
             return 503, b'{"error": "no basal replica is ready"}', "application/json"
         self.load[r] += 1
@@ -762,6 +885,8 @@ class Router:
             resp = await asyncio.wait_for(self.client.post(r + path, content=body, headers=headers), self.timeout)
             if resp.status_code >= 500:
                 self.failed[r] += 1
+            if resp.status_code == 200 and key is not None and (self.prefix or self.holding):
+                self._remember(key, hs, pool, r)
             return resp.status_code, resp.content, resp.headers.get("content-type", "application/json")
         except (asyncio.TimeoutError, httpx.TimeoutException) as e:
             self.failed[r] += 1
@@ -782,7 +907,9 @@ class Router:
              [({"replica": r}, int(r in self.ready)) for r in self.replicas]),
             ("basal_router_in_flight", "requests the router has in flight at the replica", "gauge",
              [({"replica": r}, self.load[r]) for r in self.replicas]),
-            ("basal_router_routed_total", "requests routed, by the state's hash or by load", "counter",
+            ("basal_router_routed_total", "requests routed, by the state's hash or by load (held: to a replica that "
+             "answered the same state, --state-holders; prefix: to the one that answered its beginning, "
+             "--prefix-affinity)", "counter",
              [({"replica": r, "by": how}, n) for (r, how), n in self.routed.items()]),
             ("basal_router_failed_total", "requests the replica answered with 5xx or not at all", "counter",
              [({"replica": r}, n) for r, n in self.failed.items()]),
@@ -791,6 +918,11 @@ class Router:
             ("basal_router_overloaded_total", "requests answered 503 OVERLOADED, by the limit that refused them "
              "(max_requests: --max-requests; per_key: --max-requests-per-key)", "counter",
              [({"limit": k}, n) for k, n in self.overloaded.items()])]
+            + ([("basal_router_affinity_blocks", "beginnings of states --prefix-affinity remembers (block entries, "
+                 f"at most {MAX_BLOCKS} per pool)", "gauge", [({}, sum(map(len, self.blocks.values())))])]
+               if self.prefix else [])
+            + ([("basal_router_state_holders", f"states --state-holders remembers the replicas of (at most {HOLDERS})",
+                 "gauge", [({}, len(self.holders))])] if self.holding else [])
             + ([("basal_router_answers_total", "answers by the first replica / escalated (--escalate)", "counter",
                  [({"answered_by": k}, n) for k, n in self.answered.items()])] if self.levels else [])
             + ([("basal_router_level_answers_total", "answers by cascade level (1: the first replica)", "counter",
@@ -1099,7 +1231,17 @@ def main(argv=None):
                     help="the Host names a request may give besides localhost / 127.0.0.1 / ::1 (others: 403); "
                          "checked by default when bound to a loopback --host (DNS rebinding); \"*\": never checked")
     ap.add_argument("--port", type=int, default=8000)
-    ap.add_argument("--load-factor", dest="load_factor", type=float, default=LOAD_FACTOR)
+    ap.add_argument("--load-factor", dest="load_factor", type=float, default=LOAD_FACTOR,
+                    help="a replica already holding more than this x the mean requests in flight takes no new one "
+                         "(the ring passes it on; --state-holders and --prefix-affinity choose within the same bound); "
+                         "default %(default)s")
+    ap.add_argument("--state-holders", dest="state_holders", choices=["off", "on"], default="off",
+                    help="a state's later requests go to the least loaded replica that already answered it, within "
+                         "--load-factor: a state passed on once is not a state-cache miss each time (default off)")
+    ap.add_argument("--prefix-affinity", dest="prefix_affinity", choices=["off", "on"], default="off",
+                    help="a state that begins with one answered before (a growing agent trace or chat, an edited "
+                         "document) goes to the replica that answered it, within --load-factor, so its state cache "
+                         "holds the beginning (default off)")
     ap.add_argument("--escalate", nargs="*", action="append", default=[],
                     help="escalation replicas (a bigger model) for the cascade; repeat for further levels")
     ap.add_argument("--escalate-below", dest="escalate_below", type=float, action="append", default=[],
@@ -1178,7 +1320,8 @@ def main(argv=None):
         routes[k] = v.split(",")
     router = Router(urls, factor=a.load_factor, levels=cascade, routes=routes, blend=blend, blend_weight=first,
                     fallback=fallback, timeout=a.replica_timeout, max_requests=a.max_requests,
-                    max_per_key=a.max_requests_per_key)
+                    max_per_key=a.max_requests_per_key, prefix_affinity=a.prefix_affinity == "on",
+                    state_holders=a.state_holders == "on")
     ui = None
     if a.ui == "on":  # basal/router_ui.py: the page at /ui, its state at /ui/state
         from .router_ui import RouterUI
