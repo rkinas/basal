@@ -173,6 +173,18 @@ curl -s localhost:8000/v1/systemone -H 'content-type: application/json' -d '{
     "urgent": {"type": "noul", "instructions": "Czy klient nie może korzystać z usługi?"}}}'
 ```
 
+The answers look like this (example numbers):
+
+```jsonc
+"answers": {
+  "dept":   {"type": "choice", "choice": "online", "probabilities": {"cards": 0.03, "online": 0.95, "loans": 0.02},
+             "confidence": 0.95},
+  "urgent": {"type": "noul", "noul": 0.91, "probabilities": {"true": 0.91, "false": 0.09}, "confidence": 0.91}}
+```
+
+`probabilities` lists every option, so the runner-up and its margin are in every answer; `confidence` is
+`probabilities[choice]`, the probability of the chosen option.
+
 Other ways to run: [FP8 checkpoints](docs/INSTALL.md#fp8-checkpoints-basal-engine), [vLLM or SGLang](docs/INSTALL.md#vllm-or-sglang-with-bf16-weights),
 [Ollama and llama.cpp](docs/INSTALL.md#ollama-and-llamacpp-gguf), [LM Studio](docs/INSTALL.md#lm-studio-gguf-as-a-decision-model), [Apple Silicon in detail, CPU](docs/INSTALL.md#apple-silicon-mlx),
 [all seven engines compared](docs/INSTALL.md#engines), the [Python client](docs/INSTALL.md#nvidia-gpu-the-basal-engine-recommended); a JSONL file, serving flags and

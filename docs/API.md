@@ -93,7 +93,10 @@ one shared state (SOAM); asking them in one request is faster than separate requ
 ```
 
 - `probabilities` are calibrated (temperatures per question type and option-count bucket from the calibration file);
-  `confidence` is the probability of the chosen answer.
+  `confidence` is the probability of the chosen answer: `confidence = probabilities[choice]`. Every option is listed
+  (for `choice`, `noul` and `score` they sum to 1), so the runner-up and its margin are in the answer, and a rule
+  such as "accept when the top answer has at least 0.9" is `confidence >= 0.9`; `max_error` gives a certified
+  threshold instead ([Using the confidence](#using-the-confidence)).
 - `score` is the expected level (0 = first level); `legend` maps level keys to their texts.
 - `branches` counts the question branches of the request: one per question, one per label of a `multi` and one per
   tool of a `tool` question with `"multi": true` (times the option orders).
