@@ -190,8 +190,10 @@ that has its beginning cached).
 ## Clients
 
 Both clients (Python `basal-sdk`, TypeScript `basal-client`):
-- **A timeout per call**: every method takes `timeout` (the seconds each attempt may take; the client's, 60 by
-  default, otherwise).
+- **A timeout per call**: every method takes `timeout` (the seconds each attempt may take in all, from connecting to
+  the reply's last byte; the client's, 60 by default, otherwise). In 2.8 the Python client's `timeout` was httpx's
+  limit on each connect, read and write, so a large upload on a slow link could take longer in all: give such a
+  call a longer `timeout`.
 - **Retries**, with `retries` (0 by default, as before): after HTTP 429, 502, 503 or 504, a timeout, or a connection
   refused or closed before the reply. The n-th retry waits `backoff` x 2^(n-1) seconds, at random between half and all
   of it, plus the server's `Retry-After`; one over 60 s ends the retries. **A Python client with `retries` set retried a

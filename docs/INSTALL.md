@@ -204,8 +204,10 @@ b.yes_no(state, "Is it urgent?", timeout=2)   # this call's own timeout
 b.decide(state, questions, fail_open=False)   # this call raises instead
 ```
 
-- `timeout` (default 60) is what each attempt may take; every method (`health`, `models` and `capabilities` too)
-  takes its own `timeout=` for that call.
+- `timeout` (default 60) is what each attempt may take in all, from connecting to the reply's last byte
+  (`httpx.ReadTimeout` past it), as in the TypeScript client; every method (`health`, `models` and `capabilities`
+  too) takes its own `timeout=` for that call. An `httpx.Timeout` instead keeps httpx's own limits per connect, read
+  and write, and an `http=` client of your own keeps its timeouts unless the call gives one.
 - `retries` (default 0) retries what `basal_sdk.retryable(error)` says a later attempt may get past: HTTP 429,
   502, 503 (out of GPU memory, a server still starting, `--max-requests` in flight: code `OVERLOADED`), 504
   (`--request-timeout`: code `TIMEOUT`, or a proxy), a timeout, and a connection refused or closed before the reply.

@@ -27,6 +27,11 @@ def slow(seconds, step=None):
     return ("slow", seconds, step)
 
 
+def trickle(per_byte):
+    """A 200 whose body is sent a byte at a time, per_byte seconds apart (each read well within a timeout)."""
+    return ("trickle", per_byte)
+
+
 class Stub:
     """A scripted HTTP server: request i gets script[i] (the last one repeats); .seen: (monotonic time, path, body)."""
 
@@ -45,6 +50,9 @@ class Stub:
                 if isinstance(step, tuple) and step[0] == "slow":
                     time.sleep(step[1])
                     step = step[2]
+                per_byte = None
+                if isinstance(step, tuple) and step[0] == "trickle":
+                    per_byte, step = step[1], None
                 if step == CLOSE:
                     self.close_connection = True
                     return
@@ -59,7 +67,13 @@ class Stub:
                 for k, v in headers.items():
                     self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(data)
+                if per_byte is None:
+                    self.wfile.write(data)
+                    return
+                for i in range(len(data)):
+                    self.wfile.write(data[i:i + 1])
+                    self.wfile.flush()
+                    time.sleep(per_byte)
 
             do_GET = do_POST
 
@@ -248,6 +262,32 @@ def test_a_call_timeout_overrides_the_client_timeout(stub):
     s = stub(slow(2.0, OK))
     with pytest.raises(httpx.ReadTimeout):
         Basal(s.url).request({"state": "s", "questions": {}}, timeout=httpx.Timeout(0.2))
+
+
+def test_a_timeout_bounds_the_whole_attempt(stub):
+    """timeout is what an attempt may take in all, from connecting to the reply's last byte, as in the TypeScript
+    client: a reply sent a byte at a time (each read well within the timeout) ends at it, the call's and the client's
+    alike. httpx's own timeouts bound each read only, so such a reply took as long as the server liked. An
+    httpx.Timeout keeps httpx's limits per operation."""
+    s = stub(trickle(0.02))  # a body of about 70 bytes: about 1.4 s in all
+    for call in (lambda: Basal(s.url).yes_no("s", "Late?", timeout=0.2), lambda: Basal(s.url, timeout=0.2).yes_no(
+            "s", "Late?")):
+        t = time.monotonic()
+        with pytest.raises(httpx.ReadTimeout, match="no answer in 0.2 s") as e:
+            call()
+        assert time.monotonic() - t < 1.0 and e.value.request.url.path == "/v1/systemone"
+
+    async def go():
+        async with AsyncBasal(s.url) as b:
+            t = time.monotonic()
+            with pytest.raises(httpx.ReadTimeout, match="no answer in 0.2 s"):
+                await b.yes_no("s", "Late?", timeout=0.2)
+            return time.monotonic() - t
+    assert asyncio.run(go()) < 1.0
+    assert Basal(s.url).yes_no("s", "Late?", timeout=10)["noul"] == 0.9  # within the timeout: answered
+    t = time.monotonic()
+    assert Basal(s.url).yes_no("s", "Late?", timeout=httpx.Timeout(0.2))["noul"] == 0.9  # httpx's: per read
+    assert time.monotonic() - t > 1.0
 
 
 def test_capabilities_takes_a_call_timeout_and_is_retried_as_models_and_health(stub, waits):

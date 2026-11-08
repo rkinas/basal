@@ -21,8 +21,10 @@ wrong or not permitted API key) and ServerError (500 and any other status). The 
 OpenAI-style error: "<type>: <message>"). No answer at all (a timeout, a connection refused or closed before the reply)
 raises httpx's error, as before.
 
-Timeouts, retries and fail-open: `timeout` (seconds, default 60) is what each attempt of a call may take, and every
-method takes its own `timeout=` for that call. `retries` (default 0) retries a call that failed in a way a later
+Timeouts, retries and fail-open: `timeout` (seconds, default 60) is what each attempt of a call may take in all,
+from connecting to the reply's last byte (httpx.ReadTimeout past it), as in the TypeScript client, and every method
+takes its own `timeout=` for that call; an httpx.Timeout instead keeps httpx's limits per connect, read and write.
+`retries` (default 0) retries a call that failed in a way a later
 attempt may get past (`retryable`: HTTP 429, 502, 503 or 504, a timeout, a connection refused or closed before the
 reply); the n-th retry waits backoff x 2^(n-1) seconds, at random between half and all of it, plus the server's
 Retry-After when it sends one (basal-serve does with 503 OVERLOADED and while it starts). `fail_open` (off by default)
@@ -47,6 +49,7 @@ gets "probabilities" and "confidence" from it, as basal-serve computes them. The
 not calibrated by basal: basal's certified thresholds (max_error) do not apply to them.
 """
 import asyncio
+import contextvars
 import datetime
 import email.utils
 import inspect
@@ -55,6 +58,7 @@ import math
 import mimetypes
 import os
 import random
+import threading
 import time
 
 import httpx
@@ -264,6 +268,39 @@ def _timeout(timeout):
     return timeout
 
 
+def _deadline(timeout):
+    """The seconds an attempt may take in all (connecting, sending, the reply's headers and body), or None. httpx's
+    own timeouts bound each connect, read and write only, so a reply sent a byte at a time held a call for as long as
+    the server liked; a number is also the whole attempt's limit, as in the TypeScript client. An httpx.Timeout
+    keeps httpx's limits per operation, and None has no limit."""
+    return timeout if isinstance(timeout, (int, float)) and not isinstance(timeout, bool) else None
+
+
+def _late(seconds, request):
+    return httpx.ReadTimeout(f"no answer in {seconds:g} s (timeout)", request=request)
+
+
+def _within(seconds, send, request):
+    """send() within seconds of elapsed time, else httpx.ReadTimeout. send runs in a daemon thread with the caller's
+    context variables (tracing); one past its deadline is left to end on httpx's own timeouts, its reply dropped."""
+    done, box, ctx = threading.Event(), [], contextvars.copy_context()
+
+    def run():
+        try:
+            box.append((True, ctx.run(send)))
+        except BaseException as e:  # (raised in the caller's thread)
+            box.append((False, e))
+        finally:
+            done.set()
+    threading.Thread(target=run, name="basal-attempt", daemon=True).start()
+    if not done.wait(seconds):
+        raise _late(seconds, request)
+    ok, value = box[0]
+    if not ok:
+        raise value
+    return value
+
+
 def _fail_open_of(f):
     if f is not None and f is not False and not callable(f):
         raise TypeError(f"fail_open must be a function (error, questions) -> answers, None or False, not {f!r}")
@@ -462,13 +499,16 @@ class Basal(_Client):
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         self.http = http or httpx.Client(timeout=timeout, transport=transport)
+        self.timeout = None if http else _deadline(timeout)  # (an http client of your own: its timeouts)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
     def _send(self, method, url, timeout=None, **kw):
         kw = self._call(kw, timeout)
+        limit = self.timeout if timeout is None else _deadline(timeout)
         for attempt in range(self.retries + 1):
             try:
-                r = self.http.request(method, url, **kw)
+                req = self.http.build_request(method, url, **kw)
+                r = self.http.send(req) if limit is None else _within(limit, lambda: self.http.send(req), req)
             except RETRIED_ERRORS as exc:
                 e = exc
             else:
@@ -560,13 +600,22 @@ class AsyncBasal(_Client):
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport)
+        self.timeout = None if http else _deadline(timeout)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
     async def _send(self, method, url, timeout=None, **kw):
         kw = self._call(kw, timeout)
+        limit = self.timeout if timeout is None else _deadline(timeout)
         for attempt in range(self.retries + 1):
             try:
-                r = await self.http.request(method, url, **kw)
+                req = self.http.build_request(method, url, **kw)
+                if limit is None:
+                    r = await self.http.send(req)
+                else:
+                    try:
+                        r = await asyncio.wait_for(self.http.send(req), limit)
+                    except asyncio.TimeoutError:
+                        raise _late(limit, req) from None
             except RETRIED_ERRORS as exc:
                 e = exc
             else:
