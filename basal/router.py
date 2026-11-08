@@ -120,7 +120,7 @@ import sys
 import time
 
 from .metrics import prometheus
-from .request import MAX_BODY_BYTES, is_multipart, limit_body, named_options, parse_body, text_of
+from .request import MAX_BODY_BYTES, error_object, is_multipart, limit_body, named_options, parse_body, text_of
 
 LOAD_FACTOR = 1.25
 VNODES = 64
@@ -892,7 +892,7 @@ class Router:
         hs = key_blocks(key) if self.prefix and key is not None else None
         r, how = self.choose(key, pool, hs)
         if r is None:
-            return 503, b'{"error": "no basal replica is ready"}', "application/json"
+            return 503, json.dumps(error_object(path, 503, "no basal replica is ready")).encode(), "application/json"
         self.load[r] += 1
         self.routed[(r, how)] += 1
         import httpx
@@ -909,11 +909,13 @@ class Router:
             if isinstance(e, httpx.ConnectTimeout):  # unreachable: out until its next /health poll. A call past the
                 self.ready.discard(r)  # deadline was slow (a large rank request): the replica stays in rotation
             what = "connecting" if isinstance(e, httpx.ConnectTimeout) else f"after {self.timeout:g} s"
-            return 504, json.dumps({"error": f"replica {r}: timed out {what}"}).encode(), "application/json"
+            body = error_object(path, 504, f"replica {r}: timed out {what}")
+            return 504, json.dumps(body).encode(), "application/json"
         except Exception as e:  # noqa: BLE001
             self.failed[r] += 1
             self.ready.discard(r)
-            return 502, json.dumps({"error": f"replica {r}: {type(e).__name__}"}).encode(), "application/json"
+            return 502, json.dumps(error_object(path, 502, f"replica {r}: {type(e).__name__}")).encode(), \
+                "application/json"
         finally:
             self.load[r] -= 1
 
@@ -954,10 +956,9 @@ class Router:
 
 def overloaded_body(path, e):
     """The 503 body of a request the router refused (Overloaded): basal-serve's {"error", "code": "OVERLOADED"}, and
-    OpenAI's error object on /v1/decisions, as basal-serve answers each."""
-    if path == "/v1/decisions":
-        return {"error": {"message": str(e), "type": "server_error", "param": None, "code": None}}
-    return {"error": str(e), "code": "OVERLOADED"}
+    OpenAI's error object on /v1/decisions and /v1/chat/completions (request.error_object), as basal-serve answers
+    each."""
+    return error_object(path, 503, str(e), "OVERLOADED")
 
 
 def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signal.SIGTERM), on_stop=None, ui=None,

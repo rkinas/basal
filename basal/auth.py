@@ -9,6 +9,8 @@ import threading
 import time
 import uuid
 
+from .request import error_object
+
 
 class ApiKeys:
     def __init__(self, path):
@@ -85,11 +87,7 @@ def protect(app, keys, cors_origins=()):
             x_key = headers.get(b"x-api-key", b"").decode("latin1")
             record = next((r for r in (keys.check(s) for s in (x_key, secret) if s) if r is not None), None)
             if record is None:
-                if path in ("/v1/decisions", "/decisions"):
-                    body = {"error": {"message": "missing or invalid API key", "type": "authentication_error",
-                                      "param": None, "code": "UNAUTHORIZED"}}
-                else:
-                    body = {"error": "missing or invalid API key", "code": "UNAUTHORIZED"}
+                body = error_object(path, 401, "missing or invalid API key", "UNAUTHORIZED")
                 await _json(send, 401, body, ((b"www-authenticate", b"Bearer"),))
                 return
             keys.touch(record["name"])
@@ -190,7 +188,7 @@ def host_check(app, hosts, cors_origins=()):
             if name is None or name.lower() not in hosts:
                 why = f"Origin {origin!r} is not allowed (--allowed-hosts, --cors-origins)"
         if why is not None:
-            await _json(send, 403, {"error": why, "code": "FORBIDDEN"})
+            await _json(send, 403, error_object(scope["path"], 403, why, "FORBIDDEN"))
             return
         await app(scope, receive, send)
     return checked

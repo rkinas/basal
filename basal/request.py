@@ -255,13 +255,26 @@ def named_options(crit, option_keys="show"):
     return list(crit), shown
 
 
+OPENAI_PATHS = ("/v1/decisions", "/decisions", "/v1/chat/completions")  # their clients read OpenAI's error object
+OPENAI_TYPES = {401: "authentication_error", 403: "permission_error"}
+
+
+def error_object(path, status, message, code=None):
+    """An error made before a route (auth, the body limit, the Host check, the router) in the shape its clients read:
+    OpenAI's {"error": {"message", "type", "param", "code"}} on OPENAI_PATHS (/v1/decisions, the chat completions of
+    --chat-classify on; a code below 500 kept, none at 5xx, as their routes answer), else basal's {"error"[, "code"]}."""
+    if path in OPENAI_PATHS:
+        kind = OPENAI_TYPES.get(status, "invalid_request_error" if status < 500 else "server_error")
+        return {"error": {"message": message, "type": kind, "param": None, "code": code if status < 500 else None}}
+    return {"error": message, "code": code} if code else {"error": message}
+
+
 def limit_body(app, max_bytes):
     """ASGI: a request body over max_bytes answers 413 before the app reads it (its Content-Length), or as soon as more
     of it arrived (a body sent without one: the app sees the client gone, and its answer is replaced by the 413)."""
     async def too_large(scope, send):
         msg = f"the request body is larger than this server's limit of {max_bytes} bytes (--max-body-mb)"
-        body = {"error": {"message": msg, "type": "invalid_request_error", "param": None, "code": "PAYLOAD_TOO_LARGE"}} \
-            if scope["path"] in ("/v1/decisions", "/decisions") else {"error": msg, "code": "PAYLOAD_TOO_LARGE"}
+        body = error_object(scope["path"], 413, msg, "PAYLOAD_TOO_LARGE")
         await send({"type": "http.response.start", "status": 413,
                     "headers": [(b"content-type", b"application/json"), (b"connection", b"close")]})
         await send({"type": "http.response.body", "body": json.dumps(body).encode()})

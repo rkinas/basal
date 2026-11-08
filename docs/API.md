@@ -273,7 +273,10 @@ Answers come in question order with the question's `name` (null without one); `u
 `model` and the prompt-cache fields are accepted and ignored; the served model answers. The engine-level types
 (`multi`, `act`, `tool`), `coverage`, `max_error` and `facts` stay on `/v1/systemone`. Errors have OpenAI's shape,
 `{"error": {"message", "type", "param", "code"}}`: HTTP 400 `invalid_request_error` for a request to change (the SDK
-raises `BadRequestError`), 5xx `server_error` otherwise.
+raises `BadRequestError`), 5xx `server_error` otherwise. So do the errors made before the route (3.0): 401
+`authentication_error` (`code` `UNAUTHORIZED`) with `--api-keys`, 403 `permission_error` (`FORBIDDEN`), 413
+(`PAYLOAD_TOO_LARGE`), and basal-router's own 503 (`--max-requests`, `--max-requests-per-key`, no replica ready), 502
+and 504.
 
 ## A gateway's classification prompt (`POST /v1/chat/completions`, 3.0)
 
@@ -313,7 +316,8 @@ What it reads, and nothing else:
   `n` other than 1, `tools` / `functions`, a `response_format` other than `{"type": "text"}`, a message that is not
   system / developer / user (one classification turn: no assistant turns or few-shot history), image or audio parts,
   and a prompt without such a list. Any other chat request is not a classification prompt and answers 400 the same
-  way.
+  way. The errors made before the route (401, 403, 413, and basal-router's own 502, 503 and 504) have OpenAI's
+  shape too, as on `/v1/decisions`.
 
 Each reply has its own `id` and `created`, so `--response-cache-mb` leaves this endpoint out (the same request is
 decided again). The decision is the `choice` question it stands for, with the same probabilities as on
