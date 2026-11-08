@@ -172,10 +172,12 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   client can shape a request before sending it: `version`, `model`, `mode`, `endpoints`, `question_types` (and
   `decisions_question_types` for `/v1/decisions`), `options` (`min` and `max` per question: 255 for prompt-format-2
   models, 10 for prompt-format-1, at most 20 in `ollama` mode), `request` (the fields this server and model serve:
-  `media` kinds and `detail`, `think` modes, `early_exit` levels, `evidence`, the `coverage` levels and `max_error`
-  targets its calibration certifies, `facts`, `lang`; an empty list means the server does not take the field) and
-  `limits` (`max_branches`, `max_body_bytes`, `max_prompt_bytes`, `max_requests`, `request_timeout_s`,
-  `rank_max_candidates`, `context_tokens`, `max_depth`, `decisions_max_questions`). It holds no path, key or host name;
+  `media` kinds, `detail` and `media_upload` (`base64`, and `multipart` for media as files), `think` modes,
+  `early_exit` levels, `evidence`, the `coverage` levels and `max_error` targets its calibration certifies, `facts`,
+  `lang`, `trace` and `errors`; an empty list means the server does not take the field) and `limits`
+  (`max_branches`, `max_body_bytes`, `max_prompt_bytes`, `max_requests`, `request_timeout_s`, `rank_max_candidates`,
+  `context_tokens`, `max_depth`, `decisions_max_questions`, and `response_cache`: `{"max_bytes", "ttl_s"}` with
+  `--response-cache-mb`, else null). It holds no path, key or host name;
   with `--api-keys` it needs a key like every route but `GET /health`. basal-router answers it from a ready replica, as
   `/v1/models`. In Python: `Basal(url).capabilities()`; in TypeScript: `basal.capabilities()`.
 
@@ -187,10 +189,11 @@ one shared state (SOAM); asking them in one request is faster than separate requ
    "decisions_question_types": ["predicate", "choice", "score"],
    "options": {"min": 2, "max": 255},
    "request": {"facts": ["off", "auto"], "lang": ["pl", "en"], "media": [], "detail": [], "early_exit": [],
-               "think": [], "evidence": false, "coverage": [0.9], "max_error": [0.01, 0.05]},
+               "think": [], "evidence": false, "coverage": [0.9], "max_error": [0.01, 0.05], "trace": [false, true],
+               "errors": ["request", "per_question"], "media_upload": []},
    "limits": {"max_branches": 4096, "max_body_bytes": 268435456, "max_prompt_bytes": 536870912, "max_requests": 1024,
               "request_timeout_s": null, "rank_max_candidates": 10000, "context_tokens": 8192, "max_depth": 256,
-              "decisions_max_questions": 400}}
+              "decisions_max_questions": 400, "response_cache": null}}
   ```
 - `GET /health` returns `{"status": "ok", "running": R, "queued": Q}` (2.3.1). The counts cover the decision requests
   in flight (`/v1/systemone`, `/v1/basal` and MCP tool calls), from the moment the server has read a request until its

@@ -375,6 +375,9 @@ export interface Capabilities {
     evidence: boolean;
     coverage: number[];
     max_error: number[];
+    trace: boolean[];
+    errors: ("request" | "per_question")[];
+    media_upload: ("base64" | "multipart")[];
     [field: string]: unknown;
   };
   limits: {
@@ -387,6 +390,7 @@ export interface Capabilities {
     context_tokens: number | null;
     max_depth: number;
     decisions_max_questions: number;
+    response_cache: { max_bytes: number; ttl_s: number } | null;
     [field: string]: unknown;
   };
   [field: string]: unknown;

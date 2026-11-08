@@ -59,6 +59,34 @@ def test_the_served_features_and_limits_are_listed():
     assert capabilities_payload(srv, "eager")["request"]["coverage"] == []
 
 
+def test_the_3_0_request_fields_and_the_response_cache_are_reported():
+    """trace, errors (per_question), media as multipart parts (with media) and the response cache: a client finds
+    each in the payload, and the server takes every value it lists."""
+    from basal.response_cache import ResponseCache
+    srv = AppServer(Engine())
+    c = capabilities_payload(srv, "fast")
+    req = c["request"]
+    assert req["trace"] == [False, True] and req["errors"] == ["request", "per_question"]
+    assert req["media_upload"] == [] and c["limits"]["response_cache"] is None
+    srv.backend.media_kinds = ("image",)
+    srv.response_cache = ResponseCache(64 * 2**20, 30.0, "x")
+    c = capabilities_payload(srv, "fast")
+    assert c["request"]["media_upload"] == ["base64", "multipart"]
+    assert c["limits"]["response_cache"] == {"max_bytes": 64 * 2**20, "ttl_s": 30.0}
+    srv = AppServer(Engine())
+    q = {"q": {"type": "choice", "instructions": "Which?", "criteria": ["a", "b"]}}
+
+    async def go(cl):
+        out = []
+        for trace in req["trace"]:
+            for errors in req["errors"]:
+                out.append(await cl.post("/v1/systemone", json={"state": "s", "questions": q, "trace": trace,
+                                                                "errors": errors}))
+        return out
+    rs = asyncio.run(on_app(srv, go))
+    assert [r.status_code for r in rs] == [200] * 4 and ["trace" in r.json() for r in rs] == [False, False, True, True]
+
+
 def test_no_path_key_or_host_is_given(tmp_path):
     srv = AppServer(Engine())
     srv.name = "basal-2.0-mini"

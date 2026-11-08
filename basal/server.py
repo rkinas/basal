@@ -1172,8 +1172,9 @@ SERVED_TYPES = QUESTION_TYPES + ("rank",) + tasks.TASKS  # the question types a 
 def capabilities_payload(srv, mode, mcp=False, ui=False):
     """GET /v1/capabilities (3.0): what this server takes, from its own settings (no I/O, no paths, keys or host
     names), so a client can shape a request before sending it: the endpoints, question types and options per question,
-    the request fields this server and model serve (media kinds, think modes, early-exit levels, evidence, the coverage
-    levels and max_error targets its calibration certifies) and the limits it refuses requests beyond."""
+    the request fields this server and model serve (media kinds and how they may be sent, think modes, early-exit
+    levels, evidence, the coverage levels and max_error targets its calibration certifies, trace, errors) and the
+    limits it refuses requests beyond (the response cache's too, or null without it)."""
     from . import __version__
     from .decisions import MAX_QUESTIONS
     from .request import MAX_DEPTH
@@ -1185,6 +1186,7 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
     levels = ((cal.get("conformal") or {}).get("levels") or {}) if not mismatch else {}
     context = getattr(srv, "context", None)
     timeout = getattr(srv, "request_timeout", None)
+    cache = getattr(srv, "response_cache", None)  # --response-cache-mb (None: off)
     endpoints = ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health", "/metrics"]
     endpoints += ["/v1/chat/completions"] if getattr(srv, "chat_classify", False) else []
     return {
@@ -1201,7 +1203,10 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
             "think": ["off", "auto", "force"] if getattr(srv, "think", "off") != "off" else [],  # [] : "think" ignored
             "evidence": bool(ev and ev.available),
             "coverage": sorted(float(k) for k in levels),  # conformal levels; another level: every option
-            "max_error": [] if mismatch else sorted(float(k) for k in certified_table(cal))},
+            "max_error": [] if mismatch else sorted(float(k) for k in certified_table(cal)),
+            "trace": [False, True],  # (3.0: "trace": true, the trace object per question)
+            "errors": ["request", "per_question"],  # (3.0: "errors": "per_question")
+            "media_upload": ["base64", "multipart"] if media else []},  # (3.0: media as multipart/form-data parts)
         "limits": {
             "max_branches": getattr(srv, "max_branches", MAX_BRANCHES),
             "max_body_bytes": getattr(srv, "max_body", MAX_BODY_BYTES),
@@ -1211,7 +1216,8 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
             "rank_max_candidates": getattr(srv, "rank_max", rank.MAX_CANDIDATES),
             "context_tokens": context[0] if context else None,
             "max_depth": MAX_DEPTH,
-            "decisions_max_questions": MAX_QUESTIONS}}
+            "decisions_max_questions": MAX_QUESTIONS,
+            "response_cache": None if cache is None else {"max_bytes": cache.max_bytes, "ttl_s": cache.ttl}}}
 
 
 # --adapter: the engines that refuse it, and why
