@@ -166,14 +166,18 @@ async function mediaFiles(files: unknown): Promise<MediaFile[]> {
   }));
 }
 
-/** A multipart/form-data request: the request as JSON (part "request") and one part "media" per file. A form for each
- *  attempt (a retry sends the same files). */
+/** A multipart/form-data request: the request as JSON (part "request", serialized once, here) and one part "media" per
+ *  file. A form for each attempt (a retry sends the same files). */
 class Multipart {
-  constructor(readonly json: unknown, readonly files: MediaFile[]) {}
+  readonly json: string;
+
+  constructor(request: unknown, readonly files: MediaFile[]) {
+    this.json = JSON.stringify(request);
+  }
 
   form(): FormData {
     const form = new FormData();
-    form.append("request", new Blob([JSON.stringify(this.json)], { type: "application/json" }));
+    form.append("request", new Blob([this.json], { type: "application/json" }));
     for (const f of this.files) form.append("media", f.blob, f.name);
     return form;
   }
@@ -303,9 +307,12 @@ export class Basal {
     timeout?: number,
   ): Promise<unknown> {
     const ms = timeout === undefined ? this.timeoutMs : timeoutMs(timeout);
+    // the body serialized once, before any attempt: a value JSON cannot hold (a circular object, a BigInt) throws its
+    // own TypeError here, never a network error that is retried and fails open
+    const payload = body === undefined || body instanceof Multipart ? body : JSON.stringify(body);
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.attempt(method, path, body, signal, ms);
+        return await this.attempt(method, path, payload, signal, ms);
       } catch (e) {
         const wait = e instanceof BasalError && e.retryable && attempt < this.retries
           ? retryWait(attempt, this.backoff, e.retryAfter) : undefined;
@@ -315,8 +322,8 @@ export class Basal {
     }
   }
 
-  private async attempt(method: "GET" | "POST", path: string, body: unknown, signal: AbortSignal | undefined,
-    ms: number): Promise<unknown> {
+  private async attempt(method: "GET" | "POST", path: string, body: string | Multipart | undefined,
+    signal: AbortSignal | undefined, ms: number): Promise<unknown> {
     const { signal: timeout, clear: stopTimer } = timeoutSignal(ms);
     const both = signal ? anySignal([signal, timeout]) : { signal: timeout, clear: () => undefined };
     const sig = both.signal;
@@ -333,7 +340,7 @@ export class Basal {
         headers: multipart
           ? Object.fromEntries(Object.entries(this.headers).filter(([k]) => k.toLowerCase() !== "content-type"))
           : this.headers,
-        body: body === undefined ? undefined : multipart ? body.form() : JSON.stringify(body),
+        body: body instanceof Multipart ? body.form() : body,
         signal: sig,
       });
       text = await r.text();

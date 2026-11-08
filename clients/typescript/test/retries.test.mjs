@@ -236,6 +236,24 @@ describe("failOpen", () => {
     assert.deepEqual(questions, { q: { type: "noul", instructions: "Late?", criteria: {} } });
   });
 
+  test("a request JSON cannot hold throws its own TypeError: no request, no retry, no failOpen", async () => {
+    const s = await stub(OK);
+    let openings = 0;
+    const b = new Basal({ url: s.url, retries: 2, backoff: 0, failOpen: () => (openings++, { q: null }) });
+    const circular = {};
+    circular.self = circular;
+    for (const call of [
+      () => b.yesNo(circular, "ok?"),
+      () => b.decide({ total: 10n }, { q: { type: "noul", instructions: "ok?" } }),
+      () => b.request("s", { q: { type: "noul", instructions: "ok?" } }, { extra: circular }),
+      () => b.yesNo(circular, "Receipt?", {}, { files: [new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: "image/png" })] }),
+    ])
+      await rejects(call(), (e) => assert.ok(e instanceof TypeError && !(e instanceof BasalError), String(e)));
+    assert.equal(s.seen.length, 0);
+    assert.equal(openings, 0);
+    assert.equal((await b.yesNo("s", "ok?")).noul, 0.75);  // (the client still answers what JSON holds)
+  });
+
   test("on no connection, a timeout, a 500, a response that is not JSON; a question left out answers null", async () => {
     const kinds = [];
     const nothing = (error) => {
