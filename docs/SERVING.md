@@ -943,11 +943,11 @@ for f in choice noul score complex; do basal-run --input $EX/$f.jsonl --output a
 
 ## Agent frameworks and ready question sets (2.5)
 
-`basal.adapters` wraps a running basal server's HTTP API (`/v1/systemone`) as a tool for LangChain, LlamaIndex or
+`basal_sdk.adapters` (basal-sdk; `basal.adapters` with basal-engine) wraps a running basal server's HTTP API (`/v1/systemone`) as a tool for LangChain, LlamaIndex or
 CrewAI. Each function returns the framework's own tool object, named `basal_decide`:
 
 ```python
-from basal.adapters import langchain_tool, llamaindex_tool, crewai_tool
+from basal_sdk.adapters import langchain_tool, llamaindex_tool, crewai_tool
 
 tool = langchain_tool("http://127.0.0.1:8000")                    # the agent passes state and questions
 triage = crewai_tool("http://127.0.0.1:8000", preset="triage")    # the agent passes the state only
@@ -959,12 +959,12 @@ review = llamaindex_tool("http://127.0.0.1:8000", preset="compliance", lang="en"
 - Without a preset the tool takes `state` and `questions`: the HTTP API's questions object ([API.md](API.md)); JSON
   text is accepted too. With `preset=` the questions are fixed and the agent passes only the state; `lang="pl"` or
   `"en"` picks the wording (default: the `lang` of the `client=` given, else the language of the state).
-- The frameworks are not dependencies of basal: install the one you use (`uv pip install langchain-core`,
+- The frameworks are not dependencies of basal-sdk: install the one you use (`uv pip install langchain-core`,
   `llama-index-core` or `crewai`). An adapter whose framework is missing says which package to install.
 - MCP hosts need no adapter: `basal-serve --mcp on` serves the same decisions at `/mcp`, and `basal-mcp` is a stdio
   bridge for hosts that start local processes ([MCP.md](MCP.md)).
 
-**Presets** are ready question sets in Polish and English (`basal/presets.py`):
+**Presets** are ready question sets in Polish and English (`basal_sdk.presets`):
 
 | preset | questions |
 |---|---|
@@ -977,7 +977,7 @@ basal-run --list-presets
 basal-run --preset triage --input tickets.jsonl --output out.jsonl     # input lines: {"state": "..."}; --lang pl|en
 ```
 
-In Python: `Basal(url).preset(state, "triage")` (`from basal.client import Basal`). The wording is in the `lang`
+In Python: `Basal(url).preset(state, "triage")` (`from basal_sdk import Basal`). The wording is in the `lang`
 given, else in the client's (`Basal(url, lang="pl")`), else in the language of the state: Polish when it has more
 signs of Polish (diacritics, common words such as `nie`, `jest`, `czy`, also typed without diacritics) than common
 English words. A preset holds plain HTTP-API questions, so it is a starting point: copy one and edit it for your own

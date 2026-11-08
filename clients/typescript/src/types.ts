@@ -1,4 +1,4 @@
-// Request and response shapes of basal-serve's POST /v1/systemone (docs/API.md), the same as basal/client.py's.
+// Request and response shapes of basal-serve's POST /v1/systemone (docs/API.md), the same as basal_sdk/client.py's.
 
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 
@@ -469,7 +469,7 @@ export interface RouterCapabilities {
   [field: string]: unknown;
 }
 
-/** A guard policy (basal/presets.py POLICIES): hazard -> action at `act_at`, review from `review_at`, severity levels. */
+/** A guard policy (basal_sdk/presets.py POLICIES): hazard -> action at `act_at`, review from `review_at`, severity levels. */
 export interface GuardPolicy {
   act_at: number;
   review_at: number;

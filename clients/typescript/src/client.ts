@@ -73,7 +73,7 @@ export function complete<A>(answer: A): A {
   return answer;
 }
 
-// lang_of of basal/presets.py: its \b is a Unicode word boundary, and (?-i:...) words count in lower case only (a
+// lang_of of basal_sdk/presets.py: its \b is a Unicode word boundary, and (?-i:...) words count in lower case only (a
 // pattern of each kind here, as JavaScript before ES2025 has no inline flags; their matches cannot overlap).
 const W = "[\\p{L}\\p{N}_]";
 const word = (alternatives: string) => `(?<!${W})(?:${alternatives})(?!${W})`;
@@ -90,7 +90,7 @@ const EN = [
 const signs = (patterns: RegExp[], text: string) => patterns.reduce((n, p) => n + [...text.matchAll(p)].length, 0);
 
 /** "pl" when the text has more signs of Polish (diacritics, common words, also typed without diacritics) than common
- *  English words, else "en": basal/presets.py's lang_of, checked on the cases of test/presets_fixture.json. */
+ *  English words, else "en": basal_sdk/presets.py's lang_of, checked on the cases of test/presets_fixture.json. */
 export function langOf(text: string): "pl" | "en" {
   const t = text ?? "";
   return signs(PL, t) > signs(EN, t) ? "pl" : "en";
@@ -451,7 +451,7 @@ export class Basal {
   }
 
   /** Runs the "guard_input" / "guard_output" battery on `state` and decides pass / review / block / support
-   *  (see guard() in basal/presets.py). `maxError` takes the thresholds from the model's calibration. */
+   *  (see guard() in basal_sdk/presets.py). `maxError` takes the thresholds from the model's calibration. */
   async guard(
     state: string,
     opts: { kind?: "input" | "output"; policy?: string | GuardPolicy; lang?: "pl" | "en"; maxError?: number } &

@@ -259,7 +259,8 @@ well:
 - `"model"`, `"seed"`, `"alone"` and the example's read options (`samples`, `steps`, ...) are ignored.
 
 A request without these fields is answered as before. The example's own answers differ from basal-serve's in one way
-a client sees: its `noul` answer has only `noul`; `basal.client` fills in `probabilities` and `confidence`.
+a client sees: its `noul` answer has only `noul`; the Python client (`basal_sdk`) fills in `probabilities` and
+`confidence`.
 
 ## OpenAI's Decisions API (`POST /v1/decisions`)
 

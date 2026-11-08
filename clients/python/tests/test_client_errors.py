@@ -5,7 +5,7 @@ existing handlers still catch them, and NotReady is retried as OutOfMemory is.""
 import httpx
 import pytest
 
-from basal import client as C
+from basal_sdk import client as C
 
 
 def basal(responses, **kw):

@@ -1,4 +1,4 @@
-// Generated from basal/presets.py by scripts/ts_presets.py (test/presets_fixture.json checks that they agree). Edit the Python file, not this one.
+// Generated from basal_sdk/presets.py by scripts/ts_presets.py (test/presets_fixture.json checks that they agree). Edit the Python file, not this one.
 import type { GuardPolicy, Questions } from "./types.js";
 
 export const PRESETS = {
@@ -282,7 +282,7 @@ export const PRESETS = {
   }
 } as unknown as Record<string, Record<"pl" | "en", Questions>>;
 
-/** Named guard policies (as POLICIES in basal/presets.py). */
+/** Named guard policies (as POLICIES in basal_sdk/presets.py). */
 export const POLICIES: Record<string, GuardPolicy> = {
   "strict": {
     "act_at": 0.5,

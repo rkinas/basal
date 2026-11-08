@@ -104,7 +104,8 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
   `uv pip install "flash-linear-attention==0.5.2"`, then `basal-serve --model Remek/basal-omni-pico`. Without it,
   `--mode fast` refuses the model and says so, and without `--mode` the model runs in `eager` (3-10x slower).
 - From a clone instead: `git clone https://github.com/rkinas/basal && cd basal && uv pip install -e ".[fp8]"`
-  (after the torch line above).
+  (after the torch line above). uv installs the client, basal-sdk, from the clone's `clients/python` too; pip does
+  not read that, so with pip name both: `pip install -e ./clients/python -e ".[fp8]"`.
 
 On native Windows, Qwen3.5 on SM120 was checked with PyTorch 2.11.0+cu128 and these kernel packages
 (install after PyTorch and basal above):
@@ -143,10 +144,21 @@ To send uncertain decisions to a person instead, ask the same question as an `ac
 `"max_error": 0.05` ([question types](API.md#question-types)), for example with `"option_keys": "hide"` and
 `"costs": {"wrong": 19, "defer": 1}`; the answer then says `"deferred": true` when the model is not sure enough.
 
-Python (the package includes a small client):
+### Python client
+
+The Python client is its own package, basal-sdk (httpx only: no torch, no model), for an application that calls a
+server; basal-engine installs it, at the same version:
+
+| Install | Imports |
+|---|---|
+| `pip install basal-sdk` | `basal_sdk` |
+| `pip install basal-engine` (the server) | `basal` and `basal_sdk`; `basal.client`, `basal.presets` and `basal.adapters` are the modules of `basal_sdk` |
+
+Code written for 2.x (`from basal.client import Basal`) runs unchanged where basal-engine is installed; with
+basal-sdk alone, import `basal_sdk` (`from basal_sdk import Basal`, or `basal_sdk.client`, `basal_sdk.presets`).
 
 ```python
-from basal.client import Basal
+from basal_sdk import Basal
 b = Basal("http://127.0.0.1:8000")
 state = ("Zgłoszenie z oddziału w Gdańsku: od 7:40 nie działa żaden terminal płatniczy, klienci odchodzą od kas, "
          "kolejka na 30 osób. Obejście: tylko gotówka.")
@@ -162,7 +174,7 @@ methods for asyncio:
 
 ```python
 import asyncio
-from basal.client import AsyncBasal, choice, yes_no
+from basal_sdk import AsyncBasal, choice, yes_no
 
 async def main():
     async with AsyncBasal("http://127.0.0.1:8000", retries=2) as b:   # retries: 429, 502, 503, 504, no connection
@@ -194,7 +206,7 @@ b.decide(state, questions, fail_open=False)   # this call raises instead
 
 - `timeout` (default 60) is what each attempt may take; every method (`health`, `models` and `capabilities` too)
   takes its own `timeout=` for that call.
-- `retries` (default 0) retries what `basal.client.retryable(error)` says a later attempt may get past: HTTP 429,
+- `retries` (default 0) retries what `basal_sdk.retryable(error)` says a later attempt may get past: HTTP 429,
   502, 503 (out of GPU memory, a server still starting, `--max-requests` in flight: code `OVERLOADED`), 504
   (`--request-timeout`: code `TIMEOUT`, or a proxy), a timeout, and a connection refused or closed before the reply.
   Decisions change nothing on the server, so a retry is safe. The n-th retry waits `backoff` x 2^(n-1) seconds, at
@@ -212,7 +224,7 @@ Trace, errors per question and media as files (basal 3.0 servers; `b.capabilitie
 them: `request` `trace`, `errors` and `media_upload`):
 
 ```python
-from basal.client import QuestionError, yes_no
+from basal_sdk import QuestionError, yes_no
 
 a = b.yes_no(state, "Is it urgent?", max_error=0.05, trace=True)
 print(a["trace"]["action"], a["trace"]["reason"])   # why: e.g. abstain, the confidence below the certified threshold
@@ -236,7 +248,7 @@ b.decide("", {"receipt": yes_no("Is there a receipt in the picture?")}, files=["
 - `files=[...]` (`decide` and `request`) sends images and audio as `multipart/form-data` parts instead of base64 in
   the JSON, to a server started with media on, after any `media` the call gives: each file a path, bytes, a binary
   file object or `(one of them, content type)`. The type is the one given, else the file name's, else what its first
-  bytes show (PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3; `basal.client.media_type`); a file of no known
+  bytes show (PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3; `basal_sdk.media_type`); a file of no known
   type raises `ValueError` before any request. The files are read once, so a retry sends the same bytes. The answer
   is that of the same request with base64 `media`.
 

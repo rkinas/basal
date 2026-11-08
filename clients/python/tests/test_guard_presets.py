@@ -1,4 +1,4 @@
-"""guard_input / guard_output / route_intent presets and their decision steps (basal/presets.py), no model."""
+"""guard_input / guard_output / route_intent presets and their decision steps (basal_sdk.presets), no model."""
 import asyncio
 import json
 from pathlib import Path
@@ -6,8 +6,8 @@ from pathlib import Path
 import httpx
 import pytest
 
-from basal import presets
-from basal.client import AsyncBasal, Basal
+from basal_sdk import presets
+from basal_sdk.client import AsyncBasal, Basal
 
 
 def noul(p, abstain=None):
@@ -119,7 +119,7 @@ def test_async_client_presets_send_and_return_what_basal_does():
     assert got == want and seen[0] == seen[1]
 
 
-FIXTURE = Path(__file__).resolve().parents[1] / "clients" / "typescript" / "test" / "presets_fixture.json"
+FIXTURE = Path(__file__).resolve().parents[2] / "typescript" / "test" / "presets_fixture.json"
 
 
 def test_guard_and_route_decide_the_shared_cases_of_the_typescript_client():

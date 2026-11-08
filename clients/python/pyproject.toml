@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "basal-sdk"
+version = "2.8.0"  # basal-engine's: the two are released together, and basal-engine requires this exact version
+description = "Python client for basal-serve: typed decisions (choice / yes-no / score) with calibrated probabilities"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dependencies = ["httpx>=0.28"]
+
+[project.optional-dependencies]
+test = ["pytest"]  # tests/ (CI's client-only job): the client against stub servers, no engine
+
+[tool.setuptools]
+packages = ["basal_sdk"]
+
+[tool.pytest.ini_options]
+# its own, without the root's pythonpath: `pytest clients/python/tests` (CI's client-only job) imports the installed
+# basal_sdk, as a user's code does, and no engine from the tree. In the whole suite (pytest from the root) the root's
+# pythonpath puts this directory first
+testpaths = ["tests"]

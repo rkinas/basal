@@ -23,7 +23,7 @@ curl -s localhost:8000/v1/systemone -H 'content-type: application/json' -d '{
     "tone":    {"type": "score", "instructions": "How angry is the customer?", "criteria": ["calm", "annoyed", "angry"]}}}'
 ```
 
-Python: `Basal("http://127.0.0.1:8000").decide(state, questions)` (`from basal.client import Basal`). TypeScript:
+Python: `Basal("http://127.0.0.1:8000").decide(state, questions)` (`from basal_sdk import Basal`). TypeScript:
 `new Basal({url}).decide(state, questions)` (`clients/typescript`).
 
 ## Write a good state

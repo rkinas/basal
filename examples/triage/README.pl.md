@@ -188,10 +188,10 @@ zgłoszeń, albo co kilka miesięcy na świeżo oznaczonych zgłoszeniach.
 
 ## 6. Połącz z innymi aplikacjami
 
-**Python (Twój backend)**, przez klienta `basal.client`:
+**Python (Twój backend)**, przez klienta `basal_sdk` (basal-sdk):
 
 ```python
-from basal.client import Basal
+from basal_sdk import Basal
 import run   # examples/triage/run.py: triage_questions, predicted
 
 b = Basal("http://127.0.0.1:8000", retries=2)          # api_key="..." gdy serwer ma --api-keys
@@ -234,7 +234,7 @@ basal-run --preset triage --lang pl --input export.jsonl --output answers.jsonl 
 **Agenci (LangChain, LlamaIndex, CrewAI, MCP)**:
 
 ```python
-from basal.adapters import langchain_tool
+from basal_sdk.adapters import langchain_tool
 triage = langchain_tool("http://127.0.0.1:8000", preset="triage", lang="pl")   # agent podaje tylko treść zgłoszenia
 ```
 

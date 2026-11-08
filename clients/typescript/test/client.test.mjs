@@ -277,7 +277,7 @@ describe("request bodies (a recording fetch)", () => {
 describe("presets", () => {
   const fixture = JSON.parse(readFileSync(new URL("./presets_fixture.json", import.meta.url), "utf8"));
 
-  test("the question sets and the language guess are those of basal/presets.py", () => {
+  test("the question sets and the language guess are those of basal_sdk/presets.py", () => {
     assert.deepEqual(presetNames(), Object.keys(fixture.presets).sort());
     for (const name of presetNames())
       for (const lang of ["pl", "en"]) assert.deepEqual(presetQuestions(name, lang), fixture.presets[name][lang]);

@@ -28,7 +28,7 @@ Three things change compared with a text-generating backend:
   a person, or to a larger model, instead of acting on them: `ask_choice(..., max_error=0.05)` returns `None` for the
   option when the server marks the answer `abstain`.
 - **Same request for every client.** A Python, TypeScript or plain-curl client differs only in the HTTP call
-  ([clients/typescript](../clients/typescript), `basal.client.Basal`).
+  ([clients/typescript](../clients/typescript), `basal_sdk.Basal`).
 
 ## What to check before you switch
 

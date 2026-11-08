@@ -1,6 +1,6 @@
-"""basal.client's timeouts, retries and fail-open against a stub HTTP server (a thread on 127.0.0.1 that answers a
-script: a status with headers, a slow reply, a connection closed before any reply) and against basal-serve's app
-(503 OVERLOADED with Retry-After, 504 TIMEOUT): a call's own timeout, retries of 429 / 502 / 503 / 504 and of
+"""basal_sdk's timeouts, retries and fail-open against a stub HTTP server (a thread on 127.0.0.1 that answers a
+script: a status with headers, a slow reply, a connection closed before any reply; through basal-serve's app:
+tests/test_client_retries_serve.py): a call's own timeout, retries of 429 / 502 / 503 / 504 and of
 connection errors with jittered backoff that honours Retry-After, and fail_open's answers once the retries are spent.
 The defaults (timeout 60, no retries, no fail-open) behave as before."""
 import asyncio
@@ -15,9 +15,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import httpx
 import pytest
 
-from basal import client as C
-from basal.client import AsyncBasal, Basal
-from tests.test_http_status import BODY, AppServer, Engine
+from basal_sdk import client as C
+from basal_sdk.client import AsyncBasal, Basal
 
 OVERLOADED = (503, {"error": "this server has 1 requests in flight", "code": "OVERLOADED"}, {"Retry-After": "1"})
 TIMEOUT = (504, {"error": "no answer in 0.3 s (--request-timeout)", "code": "TIMEOUT"}, {})
@@ -399,66 +398,3 @@ def test_the_async_client_fails_open_with_a_coroutine_function(stub):
     answers, plain = asyncio.run(go())
     assert answers["x"]["noul"] == 0.25 and answers["x"]["confidence"] == 0.75 and plain is None
 
-
-# through basal-serve's app: its 503 OVERLOADED (Retry-After: 1) and 504 TIMEOUT
-
-def _through_app(srv, eng, call, monkeypatch, **kw):
-    """call(b) while a first request (sent without the client) holds the engine; the client's first wait lets that
-    request finish, so the retry finds the server free. -> (call's result, the waits)."""
-    waits = []
-
-    async def go():
-        from basal.server import http_app
-        worker = asyncio.get_running_loop().create_task(srv.worker())
-        transport = httpx.ASGITransport(app=http_app(srv, "fast"))
-        try:
-            async with httpx.AsyncClient(transport=transport, base_url="http://basal", timeout=30) as http:
-                eng.go.clear()
-                held = asyncio.create_task(http.post("/v1/systemone", json=BODY))
-                while not eng.entered.is_set():
-                    await asyncio.sleep(0.01)
-
-                async def apause(seconds):
-                    waits.append(seconds)
-                    eng.go.set()
-                    await held
-                monkeypatch.setattr(C, "_apause", apause)
-                answer = await call(AsyncBasal("http://basal", http=http, **kw))
-                eng.go.set()
-                await held
-                return answer
-        finally:
-            worker.cancel()
-    return asyncio.run(go()), waits
-
-
-def test_basal_serve_overloaded_is_retried_after_its_retry_after(monkeypatch):
-    eng = Engine()
-    srv = AppServer(eng)
-    srv.max_requests = 1
-    answer, waits = _through_app(srv, eng, lambda b: b.choice("s", "Which?", {"a": "A", "b": "B"}), monkeypatch,
-                                 retries=2, backoff=0.1)
-    assert answer["type"] == "choice" and set(answer["probabilities"]) == {"a", "b"}
-    assert len(waits) == 1 and 1.05 <= waits[0] <= 1.1  # Retry-After: 1, plus the jittered backoff
-
-
-def test_basal_serve_timeout_is_retried(monkeypatch):
-    eng = Engine()
-    srv = AppServer(eng)
-    srv.request_timeout, srv.max_batch = 0.3, 1
-    answer, waits = _through_app(srv, eng, lambda b: b.yes_no("queued", "Late?"), monkeypatch, retries=1,
-                                 backoff=0.1)
-    assert answer["type"] == "noul" and len(waits) == 1 and 0.05 <= waits[0] <= 0.1  # no Retry-After with a 504
-
-
-def test_basal_serve_overloaded_fails_open(monkeypatch):
-    eng = Engine()
-    srv = AppServer(eng)
-    srv.max_requests = 1
-    seen = []
-
-    def fail_open(error, questions):
-        seen.append((error.status, error.retry_after, str(error)))
-        return {}
-    answer, waits = _through_app(srv, eng, lambda b: b.yes_no("s", "Late?"), monkeypatch, fail_open=fail_open)
-    assert answer is None and waits == [] and seen[0][:2] == (503, 1.0) and "--max-requests 1" in seen[0][2]

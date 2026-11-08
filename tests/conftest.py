@@ -5,11 +5,17 @@ tolerances assume float32. Served bf16 models are not affected: their weights ar
 the readout accumulates in float32; the float32 compute of Qwen3.5 (basal-omni-pico) sets the variable at load
 (MLXBackend) unless it is set."""
 import os
+from pathlib import Path
 
 import pytest
 import torch
 
 os.environ["MLX_ENABLE_TF32"] = "0"
+# the client (clients/python, basal-sdk) for the processes the tests start, as the root's pythonpath has it for the
+# tests themselves: an environment that installed basal-sdk (uv sync, uv pip install -e .) has it anyway, one that
+# runs this tree without installing it (pythonpath ".") would not, and basal.client imports basal_sdk
+_SDK = str(Path(__file__).resolve().parent.parent / "clients" / "python")
+os.environ["PYTHONPATH"] = os.pathsep.join(x for x in (_SDK, os.environ.get("PYTHONPATH")) if x)
 
 _SDPA = ("flash", "mem_efficient", "math", "cudnn")
 

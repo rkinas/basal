@@ -5,7 +5,7 @@ import asyncio
 import httpx
 import pytest
 
-from basal.client import AsyncBasal, Basal, ServerError
+from basal_sdk.client import AsyncBasal, Basal, ServerError
 
 
 def sync(handler):

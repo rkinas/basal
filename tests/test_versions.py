@@ -1,21 +1,34 @@
-"""One version everywhere: the package, the Claude Code plugin and the TypeScript client are released together, so a
-release that bumps basal/__init__.py and pyproject.toml must bump the others too (they lagged at 2.5.0 in 2.5.3)."""
+"""One version everywhere: the package, the Python client (basal-sdk), the Claude Code plugin and the TypeScript client
+are released together, so a release that bumps basal/__init__.py and pyproject.toml must bump the others too (they
+lagged at 2.5.0 in 2.5.3). basal-engine requires basal-sdk at exactly its own version, and in this tree nothing else
+checks that pin: uv takes the workspace member clients/python whatever its version, while an install from PyPI would
+look for basal-sdk of the pinned one."""
 import json
 import re
 from pathlib import Path
 
+import basal_sdk
 from basal import __version__
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_every_manifest_has_the_package_version():
-    pyproject = re.search(r'^version = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)[1]
+    text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    pyproject = re.search(r'^version = "([^"]+)"$', text, re.M)[1]
+    pin = re.findall(r'^  "basal-sdk==([^"]+)",$', text, re.M)
+    sdk = re.search(r'^version = "([^"]+)"', (ROOT / "clients" / "python" / "pyproject.toml").read_text(encoding="utf-8"),
+                    re.M)[1]
+    uvlock = (ROOT / "uv.lock").read_text(encoding="utf-8")
+    locked = dict(re.findall(r'^name = "(basal-engine|basal-sdk)"\nversion = "([^"]+)"$', uvlock, re.M))
     plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
     ts = ROOT / "clients" / "typescript"
     package = json.loads((ts / "package.json").read_text(encoding="utf-8"))["version"]
     lock = json.loads((ts / "package-lock.json").read_text(encoding="utf-8"))
-    found = {"pyproject.toml": pyproject, ".claude-plugin/plugin.json": plugin, "clients/typescript/package.json": package,
+    found = {"pyproject.toml": pyproject, "pyproject.toml (basal-sdk==)": pin[0] if len(pin) == 1 else pin,
+             "clients/python/pyproject.toml": sdk, "clients/python/basal_sdk/__init__.py": basal_sdk.__version__,
+             "uv.lock (basal-engine)": locked.get("basal-engine"), "uv.lock (basal-sdk)": locked.get("basal-sdk"),
+             ".claude-plugin/plugin.json": plugin, "clients/typescript/package.json": package,
              "clients/typescript/package-lock.json": lock["version"],
              "clients/typescript/package-lock.json (packages)": lock["packages"][""]["version"]}
     assert {k: v for k, v in found.items() if v != __version__} == {}, f"basal {__version__}"

@@ -1,5 +1,5 @@
 // Decision steps of the guard_input / guard_output / route_intent presets; the same logic as guard() and route() in
-// basal/presets.py (test/presets_fixture.json holds shared cases).
+// basal_sdk/presets.py (test/presets_fixture.json holds shared cases).
 import { POLICIES, PRECEDENCE, PRESETS } from "./presets.js";
 import type { GuardAction, GuardCheck, GuardDecision, GuardPolicy, RouteDecision } from "./types.js";
 

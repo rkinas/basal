@@ -1,7 +1,7 @@
 # basal-client (TypeScript)
 
 A client for `basal-serve`'s `POST /v1/systemone` ([docs/API.md](../../docs/API.md)). It sends the same requests and
-reads the same answers as the Python client (`basal/client.py`), with types for every question type and answer.
+reads the same answers as the Python client (basal-sdk, `clients/python`), with types for every question type and answer.
 
 - Web APIs only, no runtime dependencies: Node >= 18.17, Cloudflare Workers, Deno, Bun and browsers (below).
 - Types for questions, answers (`choice`, `noul`, `score`, `multi`, `act`, `tool`), answer sets, abstain, `ask_if`,
@@ -179,6 +179,6 @@ to know the answer they expect. `test/retries.test.mjs` runs the timeouts, retri
 path, with no server) in a Node whose own globals throw when the client reads them, in one without
 `AbortSignal.any` / `AbortSignal.timeout`, and under Deno and Bun when they are installed (`DENO=...`, `BUN=...` give
 their paths). `deno run test/edge_smoke.mjs` and `bun test/edge_smoke.mjs` run the same checks by hand. `python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
-from `basal/presets.py`: the fixture holds the Python presets and the answers of its `lang_of`, `guard` and `route` on
+from `clients/python/basal_sdk/presets.py`: the fixture holds the Python presets and the answers of its `lang_of`, `guard` and `route` on
 shared cases, which these tests compare `langOf`, `guard` and `route` with. A Python test
-(`tests/test_ts_presets.py`) fails when a change of `basal/presets.py` has not been regenerated into both files.
+(`tests/test_ts_presets.py`) fails when a change of `basal_sdk/presets.py` has not been regenerated into both files.

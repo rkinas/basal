@@ -53,7 +53,7 @@ The answer: `{"type": "rank", "ranking": [{"key", "score", "choice"?, "yes"?}, .
 when a prior is given. `usage` sums all requests (`usage.requests`). Other questions of the same request are answered
 as usual over your state. Not available with media, `ask_if`, `coverage`, `max_error` or `evidence`.
 
-In Python: `Basal(url, timeout=600).rank(state, "Does {candidate} ...?", candidates, top=20)` (`basal.client`); a large
+In Python: `Basal(url, timeout=600).rank(state, "Does {candidate} ...?", candidates, top=20)` (`basal_sdk`); a large
 ranking takes many engine calls, so give the client a timeout to match. `GET /health` counts each request of a rank
 question as in flight, and `--log-decisions` logs each of them.
 
@@ -80,8 +80,8 @@ basal-navigate search tree.jsonl "How long does a visa take?" --url http://127.0
 ```
 
 ```python
-from basal.client import Basal
 from basal.navigate import Navigator, Tree
+from basal_sdk import Basal
 
 nav = Navigator(Basal("http://127.0.0.1:8000", timeout=600), Tree.load("tree.jsonl"),
                 levels=[{"keep": 2, "sure": 0.8}, {"keep": 10}], final={"top": 20})

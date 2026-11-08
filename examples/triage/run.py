@@ -17,8 +17,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from basal.client import AsyncBasal
-from basal.presets import lang_of, questions
+from basal_sdk import AsyncBasal
+from basal_sdk.presets import lang_of, questions
 
 HERE = Path(__file__).parent
 

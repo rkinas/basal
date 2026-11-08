@@ -188,10 +188,10 @@ appears, or every few months on fresh labelled tickets.
 
 ## 6. Connect it to other applications
 
-**Python (your backend)**, with the client `basal.client`:
+**Python (your backend)**, with the client `basal_sdk` (basal-sdk):
 
 ```python
-from basal.client import Basal
+from basal_sdk import Basal
 import run   # examples/triage/run.py: triage_questions, predicted
 
 b = Basal("http://127.0.0.1:8000", retries=2)          # api_key="..." when the server uses --api-keys
@@ -234,7 +234,7 @@ basal-run --preset triage --lang pl --input export.jsonl --output answers.jsonl 
 **Agents (LangChain, LlamaIndex, CrewAI, MCP)**:
 
 ```python
-from basal.adapters import langchain_tool
+from basal_sdk.adapters import langchain_tool
 triage = langchain_tool("http://127.0.0.1:8000", preset="triage", lang="pl")   # the agent passes the ticket only
 ```
 

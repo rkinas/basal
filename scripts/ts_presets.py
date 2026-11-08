@@ -1,12 +1,12 @@
-"""The TypeScript client's presets from basal/presets.py: clients/typescript/src/presets.ts (the question sets, the
+"""The TypeScript client's presets from basal_sdk/presets.py: clients/typescript/src/presets.ts (the question sets, the
 guard policies) and test/presets_fixture.json (the same data, the language guess on shared texts, and guard() / route()
 on shared answers, with the answers of the Python functions), which the client's tests compare it with.
 
-  python scripts/ts_presets.py            write both files from basal/presets.py
-  python scripts/ts_presets.py --check    exit 1, naming the file, when one of them is not what basal/presets.py gives
+  python scripts/ts_presets.py            write both files from basal_sdk/presets.py
+  python scripts/ts_presets.py --check    exit 1, naming the file, when one of them is not what basal_sdk/presets.py gives
 
 The guard and route cases are kept from the fixture (their answers are recomputed); the language cases are the texts
-below plus every word that basal.presets.lang_of counts, alone, twice, in capitals and before "/".
+below plus every word that basal_sdk.presets.lang_of counts, alone, twice, in capitals and before "/".
 """
 import json
 import re
@@ -37,7 +37,7 @@ def words(pattern):
 
 
 def lang_cases():
-    from basal.presets import _EN, _PL, lang_of
+    from basal_sdk.presets import _EN, _PL, lang_of
     texts = list(TEXTS)
     for w in words(_PL.pattern) + words(_EN.pattern):
         texts += [w, f"{w} {w}", f"{w.upper()} {w.upper()}", f"{w}/x {w}/x", f"x{w} {w}x"]
@@ -46,20 +46,20 @@ def lang_cases():
 
 
 def ts_source():
-    from basal.presets import POLICIES, PRECEDENCE, PRESETS
-    return ("// Generated from basal/presets.py by scripts/ts_presets.py (test/presets_fixture.json checks that they "
+    from basal_sdk.presets import POLICIES, PRECEDENCE, PRESETS
+    return ("// Generated from basal_sdk/presets.py by scripts/ts_presets.py (test/presets_fixture.json checks that they "
             "agree). Edit the Python file, not this one.\n"
             'import type { GuardPolicy, Questions } from "./types.js";\n\n'
             f"export const PRESETS = {json.dumps(PRESETS, indent=2, ensure_ascii=False)}"
             ' as unknown as Record<string, Record<"pl" | "en", Questions>>;\n\n'
-            "/** Named guard policies (as POLICIES in basal/presets.py). */\n"
+            "/** Named guard policies (as POLICIES in basal_sdk/presets.py). */\n"
             f"export const POLICIES: Record<string, GuardPolicy> = {json.dumps(POLICIES, indent=2, ensure_ascii=False)}"
             " as unknown as Record<string, GuardPolicy>;\n\n"
             f"export const PRECEDENCE = {json.dumps(PRECEDENCE)} as const;\n")
 
 
 def fixture_source(old):
-    from basal.presets import POLICIES, PRESETS, guard, route
+    from basal_sdk.presets import POLICIES, PRESETS, guard, route
     out = {"presets": PRESETS, "langs": lang_cases(), "policies": POLICIES,
            "guard": [dict(c, expect=guard(c["answers"], c["policy"], c.get("max_error"), c.get("battery")))
                      for c in old["guard"]],
@@ -68,12 +68,12 @@ def fixture_source(old):
 
 
 def generated():
-    """{path: the text basal/presets.py gives}."""
+    """{path: the text basal_sdk/presets.py gives}."""
     return {TS: ts_source(), FIXTURE: fixture_source(json.loads(FIXTURE.read_text(encoding="utf-8")))}
 
 
 def drift():
-    """The files that differ from what basal/presets.py gives."""
+    """The files that differ from what basal_sdk/presets.py gives."""
     return [p for p, text in generated().items() if p.read_text(encoding="utf-8") != text]
 
 
@@ -84,7 +84,7 @@ def main(argv=None):
     if argv:
         bad = drift()
         for p in bad:
-            print(f"{p.relative_to(ROOT)}: not what basal/presets.py gives; run python scripts/ts_presets.py")
+            print(f"{p.relative_to(ROOT)}: not what basal_sdk/presets.py gives; run python scripts/ts_presets.py")
         return int(bool(bad))
     for p, text in generated().items():
         p.write_text(text, encoding="utf-8")

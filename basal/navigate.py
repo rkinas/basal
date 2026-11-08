@@ -13,7 +13,7 @@ reads the same state again, which basal-serve --state-cache-gb keeps.
   basal-navigate calibrate tree.jsonl labels.jsonl -o cutoff.json   (basal/navcut.py: how many pages to open, from your
                                                                      labelled queries; then search --levels @cutoff.json)
 
-  from basal.client import Basal
+  from basal_sdk import Basal
   from basal.navigate import Navigator, Tree
   nav = Navigator(Basal("http://127.0.0.1:8000", timeout=600), Tree.load("tree.jsonl"), levels=[{"keep": 10}])
   hits = nav.search("How do I renew my licence?")["passages"]       # [{"id", "score", "choice"?, "text"}, ...]
@@ -191,7 +191,7 @@ def _text_of(query):
 
 
 class Navigator:
-    """Search a Tree through a basal-serve (client: basal.client.Basal, or any object with request(body) -> the
+    """Search a Tree through a basal-serve (client: basal_sdk.Basal, or any object with request(body) -> the
     response). levels: budgets per depth (the last one repeats); final: the last stage's settings; style "question" or
     "dialog" (default: dialog for a list of turns); lang "en" / "pl" (default: from the query); wording: your own
     question templates {kind: "... {candidate} ...", "choice": "..."}; order: "state_first" or "candidates_first";
@@ -480,7 +480,7 @@ def _warn_order(client):
     A server that does not say (before 3.0), or a client without capabilities(), is not warned about."""
     import httpx
 
-    from .client import BasalError
+    from basal_sdk.client import BasalError
     ask = getattr(client, "capabilities", None)
     if ask is None:
         return
@@ -493,7 +493,7 @@ def _warn_order(client):
 
 
 def _calibrate(a):
-    from .client import Basal
+    from basal_sdk.client import Basal
     from .navcut import CutoffError, calibrate, load_levels, model_entry, read_labels, write_file
     tree = _tree(a.tree)
     settings = {"style": a.style, "lang": a.lang, "chunk": a.chunk, "order": a.order}
@@ -539,7 +539,7 @@ def main(argv=None):
         return
     if a.cmd == "calibrate":
         return _calibrate(a)
-    from .client import Basal
+    from basal_sdk.client import Basal
     from .navcut import CutoffError, load_levels
     if (a.query is None) == (a.queries is None):
         raise SystemExit("give a query or --queries")

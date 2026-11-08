@@ -4,7 +4,7 @@ import asyncio
 
 import httpx
 
-from basal.client import AsyncBasal, Basal
+from basal_sdk.client import AsyncBasal, Basal
 
 
 def seen_with(auth):

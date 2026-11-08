@@ -26,7 +26,7 @@ from starlette.routing import Route
 sys.path.insert(0, str(Path(__file__).parent))
 from run import SAFETY_AT, predicted, triage_questions  # noqa: E402
 
-from basal.client import AsyncBasal, BasalError  # noqa: E402
+from basal_sdk import AsyncBasal, BasalError  # noqa: E402
 
 
 MAX_BODY = 1 << 20  # bytes of a ticket's JSON body (413 beyond)

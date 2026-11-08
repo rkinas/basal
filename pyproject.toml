@@ -10,6 +10,9 @@ readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dependencies = [
+  # the Python client (basal_sdk; basal.client, basal.presets and basal.adapters are its modules), released with the
+  # engine at one version. In this tree it is clients/python, a uv workspace member (below)
+  "basal-sdk==2.8.0",
   "torch>=2.11",
   # exact: the released answers are byte-identical on this version (tokenizers and the model code the engine's own
   # forwards follow); a newer transformers is a release of its own, checked on the GPU gate
@@ -81,8 +84,17 @@ packages = ["basal"]
 basal = ["examples/*.jsonl", "examples/*.json", "examples/*.py", "viz.html", "fla_configs.json", "ui.html", "router_ui.html",
          "fonts/*.woff2", "fonts/*.txt"]
 
+# the client, clients/python (the basal-sdk distribution), is built from this tree: uv sync, uv lock and uv pip install
+# -e . take it from there (editable) and not from PyPI, which has it only from the release on. pip does not read
+# these tables: pip install -e clients/python -e . (docs/INSTALL.md, "From a clone")
+[tool.uv.workspace]
+members = ["clients/python"]
+
+[tool.uv.sources]
+basal-sdk = { workspace = true }
+
 [tool.pytest.ini_options]
-pythonpath = ["."]  # tests import shared stubs from tests.test_server
+pythonpath = [".", "clients/python"]  # tests import shared stubs from tests.test_server; the client from this tree
 
 [tool.ruff]
 line-length = 120

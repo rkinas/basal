@@ -19,8 +19,9 @@ make check                         # read-only pre-commit checks, no Git hook in
 make test                          # app tests; requires dependencies and applicable backend hardware
 ```
 
-`setup` uses `uv pip install` in that environment and may install required dependencies. Launch and test targets
-call Python directly: they never sync the environment, remove extras, or replace your selected PyTorch build.
+`setup` uses `uv pip install` in that environment and may install required dependencies; it installs the Python
+client, `clients/python` (basal-sdk), editable from the tree too, since basal-engine requires it. Launch and test
+targets call Python directly: they never sync the environment, remove extras, or replace your selected PyTorch build.
 Use `EXTRAS=test,fp8` or `EXTRAS=test,nvfp4` for the matching CUDA modes; keep vLLM in its own environment because
 it brings its own PyTorch requirements. MLX requires Apple Silicon; MPS requires a supported Mac; CUDA graph and
 torchao modes require compatible NVIDIA hardware. See [Serving modes](docs/SERVING.md#serving-modes) for backend limitations.
