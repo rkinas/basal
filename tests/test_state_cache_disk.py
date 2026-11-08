@@ -437,6 +437,32 @@ def test_a_refused_dir_stops_basal_serve_before_the_model_loads(tmp_path):
     assert not (tmp_path / "new").exists()
 
 
+def test_a_state_stored_again_before_its_old_file_is_removed_keeps_its_new_file(tmp_path):
+    """A state forgotten (its file on the writer's trash: replaced by a longer one already on disk) and stored again
+    before the writer removed the old file keeps the file written for it; the writer used to remove that one too, so
+    the index named a missing file (a lost disk hit, an error counted and printed)."""
+    keyfn = StateCache(1 << 20).key
+    d = state_disk.DiskTier(tmp_path / "states", 1 << 20, "sig", keyfn, lambda t: [], lambda n, kv: None)
+    kv = [(torch.ones(1, 3, 2), torch.ones(1, 3, 2))]
+    k1, k2 = keyfn([1, 2, 3]), keyfn([1, 2, 3, 4])
+    assert d.save(k1, kv, [1, 2, 3]) and d.save(k2, kv, [1, 2, 3, 4])
+    d.flush()
+    skip, empty, write_one = [True], d._empty_trash, d._write_one
+    d._empty_trash = lambda: None if skip[0] else empty()  # (no idle tick removes k1's old file meanwhile)
+
+    def written(*a):
+        write_one(*a)
+        skip[0] = False  # (the trash is emptied right after this write, as after any queued write)
+    d._write_one = written
+    assert d.save(k2, kv, [1, 2, 3, 4], replaces=k1)  # (k2 on disk already: k1's file goes on the trash)
+    assert k1 not in d.entries and d.trash == [k1]
+    assert d.save(k1, kv, [1, 2, 3])
+    d.flush()
+    assert k1 in d.entries and not d.trash
+    assert d.load(k1) is not None and d.stats()["disk_errors"] == 0
+    d.close()
+
+
 def test_disk_flags():
     from basal.server import Server, parser
     a = parser().parse_args(["--state-cache-dir", "/x"])
@@ -837,7 +863,8 @@ def test_only_the_writer_removes_files(model_dir, tmp_path, monkeypatch):
     who, real = [], os.unlink
     monkeypatch.setattr(state_disk.os, "unlink", lambda p, *a, **k: who.append(threading.current_thread().name)
                         or real(p, *a, **k))
-    check(be2, g)
+    monkeypatch.setattr(be2.state_cache.disk, "save", lambda *a, **k: False)  # (the refused file is removed, not
+    check(be2, g)  # replaced by the state computed again)
     be2.state_cache.disk.flush()
     assert who and set(who) == {"basal-state-cache-disk"}
 

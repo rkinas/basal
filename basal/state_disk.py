@@ -788,6 +788,8 @@ class DiskTier:
                 self.cancelled.discard(key)
                 self.trash.append(key)
                 return
+            if key in self.trash:  # (its earlier file, forgotten before this one was stored: the name holds this one)
+                self.trash = [k for k in self.trash if k != key]
             if replaces is not None and replaces != key:
                 self._forget(replaces)
             self._add(key, written, tokens, self.blocksfn(tokens))
