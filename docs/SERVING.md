@@ -56,6 +56,11 @@ benchmarking a GPU.
   99.46%, within 0.1 pt of eager bf16's. No speed was measured for it. `--mode vllm` and `--mode gguf` serve Qwen3.5 models
   too. Other models with recurrent-state layers (Qwen3-Next, Mamba and other hybrids) are refused by every
   shared-prefix engine and run `eager` without `--mode`.
+  - **`--mode eager` is a correctness fallback for Qwen3.5, not a serving mode.** It reads every prompt on its own
+    (no shared prefix), so it answers about 30 to 40 times fewer decisions per second than `fast`: on an H100 with the
+    Qwen3.5 2B, 4B and 9B base checkpoints (uncalibrated stand-ins, reqs254), 1.4, 0.8 and 0.6 decisions/s at one
+    client against 52.5, 24.0 and 18.1 with `fast`, with a p90 of 26 to 58 s per request, and no more at 8 clients.
+    Serve them with `fast` where fla runs; use `eager` to check answers or where nothing else runs.
 - **`--mode fp8` below compute capability 8.9** (Ampere, e.g. RTX 3090 / A100) stops before loading the model (2.3.2;
   before, torchao failed after the load): serve bf16 with `--mode fast` there.
 - **basal-omni (Gemma 4) in `eager`** (2.3): the engine's own Gemma 4 forward: a request's state (and media) once,
