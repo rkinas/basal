@@ -405,10 +405,11 @@ def _restore_recheck(monkeypatch):
 
 def test_under_moves_a_foreign_path_into_the_own_cache(tmp_path):
     own = str(tmp_path / "own")
-    assert prepared._under("/tmp/basal-prepare/.cache/basal/torchinductor/ab/cab.py", own) == f"{own}/ab/cab.py"
+    moved = os.path.join(own, "ab", "cab.py")  # the platform's separator (backslashes on Windows), as torch's own
+    assert prepared._under("/tmp/basal-prepare/.cache/basal/torchinductor/ab/cab.py", own) == moved
     assert prepared._under(f"{own}/ab/cab.py", own) == f"{own}/ab/cab.py"  # already its own: as it is
     assert prepared._under(None, own) is None and prepared._under("", own) == ""
-    assert prepared._under(f"{own}-other/ab/x.best_config", own) == f"{own}/ab/x.best_config"  # a sibling is foreign
+    assert prepared._under(f"{own}-other/ab/x.best_config", own) == os.path.join(own, "ab", "x.best_config")  # foreign
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root writes into a read-only directory")

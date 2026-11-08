@@ -51,6 +51,58 @@ jobs:
       - run: uv pip install --no-deps -e .
       - run: uv run --no-sync pytest -q -n 2 --dist loadfile  # whole files per worker: module fixtures load once
 
+  wheel:  # the wheel an install builds (uv build: the sdist, then the wheel from it) holds the whole package
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          python-version: "3.13"
+      - run: uv build
+      # every file git tracks under basal/ (web pages, fonts, examples, kernel configs) and nothing else, the
+      # package's version, the console scripts of pyproject.toml
+      - run: uv run --no-project python scripts/check_wheel.py dist/basal-*.whl
+      - run: unzip -l dist/basal-*.whl
+
+  smoke-windows:
+    # outside pull requests kept fixing Windows (start-up, paths, file encodings): the package as an install builds it
+    # (uv.lock's versions, the CPU build of torch), loaded from outside the tree, then the tests of those areas. Not the
+    # whole suite: its POSIX process and signal tests skip there, and a private repository pays Windows minutes twice.
+    # No PYTHONUTF8: Python's default file encoding there is the ANSI code page, which is what catches a text file
+    # opened without encoding="utf-8"
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          python-version: "3.12"
+      - run: uv venv
+      - run: uv export --locked --extra test --no-emit-project --no-hashes -o locked.txt
+      - run: uv pip install "$(grep -E '^torch==' locked.txt | cut -d' ' -f1)" --index-url https://download.pytorch.org/whl/cpu
+      - run: grep -v -E '^(nvidia-|cuda-|triton==|torch==)' locked.txt > deps.txt && uv pip install -r deps.txt
+      - run: uv build
+      - run: uv run --no-sync python scripts/check_wheel.py dist/basal-*.whl
+      - run: uv pip install --no-deps dist/basal-*.whl
+      # run as a script, so basal comes from the environment (the script checks it does), not from this tree
+      - run: uv run --no-sync python scripts/check_wheel.py --installed
+      - run: >-
+          uv run --no-sync pytest -q -n 2 --dist loadfile
+          tests/test_serve_start.py tests/test_server.py tests/test_router.py tests/test_process_signals.py
+          tests/test_client.py tests/test_auth.py tests/test_cli_auth.py tests/test_auth_headers.py
+          tests/test_files_and_encoding.py tests/test_text_encoding.py tests/test_textio.py
+          tests/test_lone_surrogates.py tests/test_jsonl_lines.py tests/test_check_jsonl.py tests/test_check_wheel.py
+          tests/test_attach.py tests/test_interpolate.py tests/test_prepared.py tests/test_engine.py tests/test_ui.py
+          tests/test_navtree.py tests/test_run_batch.py tests/test_selfcheck.py
+
   test-macos:
     # the public repository only: a private repository pays for its minutes, and macOS ones count 10 times
     if: ${{ !github.event.repository.private }}
