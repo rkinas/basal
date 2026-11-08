@@ -84,6 +84,95 @@ def test_torch_varlen_matches_fa3_where_both_run():
     assert (fa3 - tv).abs().max().item() < 2e-3
 
 
+def fake_cuda(monkeypatch):
+    import basal.engine as E
+    monkeypatch.setattr(E.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(E.torch.cuda, "get_device_capability", lambda *a: (12, 0))
+    monkeypatch.setattr(E.torch.backends.cuda, "is_flash_attention_available", lambda: True)
+
+
+def aten_with(schema):
+    """A torch.ops.aten whose _flash_attention_forward has this schema."""
+    op = type("Op", (), {"default": type("D", (), {"_schema": schema})()})()
+    return type("Aten", (), {"_flash_attention_forward": op})()
+
+
+OP = ("aten::_flash_attention_forward(Tensor query, Tensor key, Tensor value, Tensor? cum_seq_q, Tensor? cum_seq_k, "
+      "SymInt max_q, SymInt max_k, float dropout_p, bool is_causal, bool return_debug_mask, *, float? scale=None{}) "
+      "-> (Tensor output, Tensor softmax_logsumexp, Tensor rng_state, Tensor unused, Tensor debug_attn_mask)")
+WINDOW = ", SymInt? window_size_left=None, SymInt? window_size_right=None, Tensor? seqused_k=None"
+
+
+def test_compact_rows_need_the_flash_op_not_the_varlen_attn_wrapper(monkeypatch):
+    """Compact rows call aten::_flash_attention_forward directly, so on an sm80+ GPU they run with torch 2.11 too, whose
+    varlen_attn wrapper takes no enable_gqa (2.5.2-2.8 refused --batches compact there): what counts is the op's
+    window sizes (an op without them is refused). The CUDA cascade still asks the wrapper for seqused_k, so it stays
+    off on 2.11 (its rounding differs from the dense pass 2's) and on where the wrapper takes it (2.13)."""
+    import basal.engine as E
+    from tests.test_engine import tiny
+    from tests.test_engine16 import Stub
+    varlen = pytest.importorskip("torch.nn.attention.varlen")  # (its first import reads torch.ops.aten)
+
+    class BF16(Stub):
+        _dtype = torch.bfloat16
+
+    def varlen_211(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, *, return_aux=None, scale=None,
+                   window_size=(-1, -1)):
+        """torch 2.11's signature: no enable_gqa, no seqused_k."""
+
+    def varlen_213(query, key, value, cu_seq_q, cu_seq_k, max_q, max_k, *, return_aux=None, scale=None,
+                   window_size=(-1, -1), enable_gqa=False, seqused_k=None, block_table=None, num_splits=None):
+        """torch 2.13's."""
+    fake_cuda(monkeypatch)
+    for wrapper, cascade in ((varlen_211, "this torch's varlen_attn has no seqused_k"), (varlen_213, None)):
+        monkeypatch.setattr(varlen, "varlen_attn", wrapper)
+        monkeypatch.setattr(E.torch.ops, "aten", aten_with(OP.format(WINDOW)))
+        assert E.torch_varlen_available(torch.bfloat16) is None
+        be = BF16(tiny())
+        be.dev = torch.device("cuda")
+        assert be._cascade_why == cascade, wrapper.__doc__
+    monkeypatch.setattr(E.torch.ops, "aten", aten_with(OP.format("")))
+    assert "window sizes" in E.torch_varlen_available(torch.bfloat16)
+
+
+def test_compact_rows_call_the_op_as_varlen_attn_does(monkeypatch):
+    """The direct call passes the op what torch 2.13's varlen_attn passes it for compact rows (a causal window (-1, 0),
+    grouped-query heads): the same kernel with the same arguments, so the same numbers as 2.5.2-2.8's compact rows."""
+    import inspect
+
+    import basal.engine as E
+    varlen = pytest.importorskip("torch.nn.attention.varlen")
+    if "enable_gqa" not in inspect.signature(varlen.varlen_attn).parameters:
+        pytest.skip("this torch's varlen_attn takes no grouped-query heads (2.11): nothing to compare with")
+    calls, real = [], E.torch.ops.aten
+    names = ("query", "key", "value", "cum_seq_q", "cum_seq_k", "max_q", "max_k", "dropout_p", "is_causal",
+             "return_debug_mask")
+
+    class Spy:
+        def __getattr__(self, name):
+            if name != "_flash_attention_forward":
+                return getattr(real, name)
+
+            def op(*args, **kw):  # every argument by name (the defaults, None, left out)
+                calls.append({**dict(zip(names, args)), **{x: y for x, y in kw.items() if y is not None}})
+                q = args[0]
+                return q.clone(), q.new_zeros(q.shape[1], q.shape[0], dtype=torch.float32), q.new_zeros(2), q, q
+            return op
+    q, k, v = torch.randn(1, H, 9, D), torch.randn(1, HKV, 9, D), torch.randn(1, HKV, 9, D)
+    cu = torch.tensor([0, 4, 9, 9], dtype=torch.int32)
+    monkeypatch.setattr(E.torch.ops, "aten", Spy())
+    E._varlen_attention(q, k, v, cu, 0.125, impl=TORCH)
+    varlen.varlen_attn(q[0].transpose(0, 1), k[0].transpose(0, 1), v[0].transpose(0, 1), cu, cu, 9, 9, scale=0.125,
+                       window_size=(-1, 0), enable_gqa=True)
+    assert len(calls) == 2
+    ours, wrapper = calls
+    assert ours.keys() == wrapper.keys()
+    for name in ours:
+        x, y = ours[name], wrapper[name]
+        assert torch.equal(x, y) if isinstance(x, torch.Tensor) else x == y, name
+    assert ours["is_causal"] is True and (ours["window_size_left"], ours["window_size_right"]) == (-1, 0)
+
+
 def test_unsupported_compact_refused_before_loading(tmp_path, monkeypatch):
     """--batches compact where no compact kernel runs (here: fp32 activations, or no CUDA) names the reason before the
     tokenizer or the weights are loaded."""

@@ -886,9 +886,11 @@ On the GB10 the fastest variant, `--concurrency 128`, saves about 5% of the time
 `fast` (its compile time included) are slower: keep the defaults. Accuracy stayed within one decision of the default's
 (0.8137) in every row.
 
-- **`--batches compact` needs PyTorch 2.13** here: 2.11's `varlen_attn` has no `enable_gqa`, and the engine refuses
-  compact rows (`this torch's varlen_attn has no enable_gqa`). The format-1 cascade's second pass needs 2.13 as well
-  (`seqused_k`); with it, basal-1.5 (4.5B, format 1) took 471 s against 483 s on 2.11, 800/800 agreeing.
+- **`--batches compact` needed PyTorch 2.13** here up to 2.8: 2.11's `varlen_attn` has no `enable_gqa`, and the engine
+  refused compact rows (`this torch's varlen_attn has no enable_gqa`). Since 3.0 compact rows call the FlashAttention
+  op it wraps, which takes grouped-query heads on 2.11 too (not measured on the GB10). The format-1 cascade's second
+  pass still needs 2.13 (`seqused_k`); with it, basal-1.5 (4.5B, format 1) took 471 s against 483 s on 2.11, 800/800
+  agreeing.
 - **basal-2.0-mini**: 136 s on 2.11, the same on 2.13 (answers identical); `--batches compact` 139 s.
 - **One request at a time** (`basal-bench`, 44 built-in decisions), 4.5B: `eager` 9.95 decisions/s (load 76 s),
   `fast-nocompile` 8.70 (334 s), `fast` 9.09 (508 s); mini: 27.0, 27.0 and 28.4. Unchanged from basal 2.4.1 within
@@ -901,8 +903,8 @@ On the GB10 the fastest variant, `--concurrency 128`, saves about 5% of the time
 
 - **DGX Spark (GB10, aarch64, CUDA 13).** In the README install steps use the CUDA 13 build of PyTorch
   (`uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130`) instead of cu128. The GPU shares LPDDR5X memory (about 273 GB/s) with the CPU; every forward pass reads
-  all weights, which is why FP8 (half the bytes) halves latency. With PyTorch 2.13 (cu130), `--batches compact`
-  and the format-1 cascade also run; batch flags measured: [Dell Pro Max with GB10: batch flags](#dell-pro-max-with-gb10-batch-flags-with-basal-20).
+  all weights, which is why FP8 (half the bytes) halves latency. With PyTorch 2.13 (cu130) the format-1 cascade also
+  runs, and `--batches compact` (on 2.11 too since 3.0); batch flags measured: [Dell Pro Max with GB10: batch flags](#dell-pro-max-with-gb10-batch-flags-with-basal-20).
 - **B300 / B200 (sm_100/sm_103).** PyTorch cu130 wheels work. The `vllm` mode needs a CUDA toolkit (nvcc) of version
   12.9 or newer on the machine: vLLM's FlashInfer kernels are compiled on first use, and nvcc 12.8 (found in some
   container images) cannot target the B300 (`Unsupported gpu architecture 'compute_103a'`). Compilation of `nvfp4` takes long (about 50 minutes on
