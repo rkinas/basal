@@ -35,6 +35,10 @@ GEMMA = {"model_type": "gemma4"}
     (LLAMA, {"prefix_bidir": True}, {}, "Gemma 4 models only"),
     (GEMMA, {"prefix_bidir": True}, dict(prefix=True), "--prefix-cache on"),
     (GEMMA, {"prefix_bidir": True}, dict(global_attn="triton"), "--global-attn triton"),
+    # --state-cache-dir on a model not read one way: refused before the weights load, not after
+    (GEMMA, {"two_way": True, "prefix_bidir": True}, dict(state_cache_gb=2, state_cache_dir="/x"),
+     "--state-cache-dir: models read one way only"),
+    (GEMMA, {"prefix_bidir": True}, dict(state_cache_gb=2, state_cache_dir="/x"), "--state-cache-dir"),
 ])
 def test_refusals(tmp_path, cfg, basal, kw, why, monkeypatch):
     monkeypatch.setattr("basal.int8block.int8_refused", lambda: None)

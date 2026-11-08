@@ -1227,10 +1227,10 @@ class GraphOptions(NamedTuple):
 def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="auto", lean=False, tree="dense",
                   state_cache_gb=0, prefix=False, batches="default", readout_layer="off", template="off",
                   gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=None, nvfp4_amax=None, quant_load="gpu",
-                  global_attn="flex"):
+                  global_attn="flex", state_cache_dir=None):
     """Every check of GraphBackend's options that needs no weights, in one pure function (ValueError with the reason;
     only the model's config / basal.json and what this machine runs are read): recurrent models, two-way and
-    prefix-bidirectional reading (with --global-attn), the quantisations, --compile-scope layer, --fp8-scaling /
+    prefix-bidirectional reading (with --global-attn, --state-cache-dir), the quantisations, --compile-scope layer, --fp8-scaling /
     --fp8-bf16-layers, --quant-load, --attn, --batches compact and --gemma-attn. -> GraphOptions, the values the engine
     then applies."""
     from . import gemma4_graph
@@ -1245,6 +1245,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
             raise ValueError(f"{model_dir}: {why}")
         batches = "default" if batches == "auto" else batches
     two_way = model_two_way(model_dir)
+    if state_cache_dir and (two_way or pb):
+        raise ValueError("--state-cache-dir: models read one way only (not two-way, dual or prefix-bidirectional)")
     if two_way:
         why = graph_two_way_refused(model_dir, 0 if pb else state_cache_gb, prefix, batches, lean, tree, readout_layer,
                                     template)
@@ -1680,7 +1682,7 @@ class GraphBackend(EagerBackend):
         # every option checked before anything is loaded (graph_options); then the process-wide settings
         opt = graph_options(model_dir, dtype, quant, compile, attn, lean, tree, state_cache_gb, prefix, batches,
                             readout_layer, template, gemma_attn, fp8_scaling, fp8_bf16_layers, nvfp4_amax, quant_load,
-                            global_attn)
+                            global_attn, state_cache_dir)
         # basal.json "two_way" (a model trained with two-way reading): every prompt is a plain row of its own, read
         # two-way in the global layers where it fits the limits (Gemma4Graph._plain_masks), nothing shared or cached
         # basal.json "prefix_bidir" (prefix-bidirectional reading): a request's state prefix (the server's cut) read
@@ -1762,10 +1764,8 @@ class GraphBackend(EagerBackend):
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
         self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and shared else None
-        if state_cache_dir and used and self.state_cache is not None:  # --state-cache-dir: the disk tier
-            if self.two_way or self.pb:
-                raise ValueError("--state-cache-dir: models read one way only (not two-way, dual or "
-                                 "prefix-bidirectional)")
+        if state_cache_dir and used and self.state_cache is not None:  # --state-cache-dir: the disk tier (two-way,
+            # dual and prefix-bidirectional models are refused by graph_options)
             options = dict(dtype=dtype, quant=quant, fp8_checkpoint=self.fp8_checkpoint, fp8_scaling=fp8_scaling,
                            fp8_bf16_layers=fp8_bf16_layers, nvfp4_amax=nvfp4_amax, nvfp4_scope=nvfp4_scope,
                            quant_load=quant_load, compile=compile, attn=self.attn, merge=merge, lean=lean, tree=tree,
@@ -1799,6 +1799,9 @@ class GraphBackend(EagerBackend):
             cache.disk = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, self._state_check, self.dev)
         except Busy as e:  # (another server holds DIR, past the wait: this one serves without the disk tier)
             print(e, file=sys.stderr, flush=True)
+        except (ValueError, OSError) as e:  # (DIR refused: what to fix in one line, no traceback; basal-serve checked
+            # what it could before loading the model, state_disk.preflight)
+            raise SystemExit(str(e) if isinstance(e, ValueError) else f"--state-cache-dir: {root}: {e}") from None
         else:
             atexit.register(cache.close)  # (the writes still queued at exit)
         self.state_cache = cache

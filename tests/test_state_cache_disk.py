@@ -154,16 +154,16 @@ def test_a_directory_open_to_others_a_symlink_or_anothers_is_refused(model_dir, 
     shared = tmp_path / "shared"
     shared.mkdir(mode=0o755)
     os.chmod(shared, 0o755)
-    with pytest.raises(ValueError, match="open to other users"):
+    with pytest.raises(SystemExit, match="open to other users"):  # (one line, no traceback)
         engine(model_dir, shared)
     real = tmp_path / "real"
     real.mkdir(mode=0o700)
     (tmp_path / "link").symlink_to(real)
-    with pytest.raises(ValueError, match="symlink"):
+    with pytest.raises(SystemExit, match="symlink"):
         engine(model_dir, tmp_path / "link")
     mine = os.getuid()
     monkeypatch.setattr(state_disk.os, "getuid", lambda: mine + 1)
-    with pytest.raises(ValueError, match="owned by uid"):
+    with pytest.raises(SystemExit, match="owned by uid"):
         engine(model_dir, real)
 
 
@@ -188,7 +188,7 @@ def test_a_directory_above_dir_all_users_can_write_is_refused(model_dir, tmp_pat
     os.chmod(parent, mode)
     real = os.path.realpath(parent)
     if what == "refused":
-        with pytest.raises(ValueError) as e:
+        with pytest.raises(SystemExit) as e:
             engine(model_dir, parent / "states")
         assert f"{real}, above DIR, is writable by all users" in str(e.value)
         assert f"chmod o-w {real}" in str(e.value) and f"chmod +t {real}" in str(e.value)
@@ -247,7 +247,7 @@ def test_a_failed_start_closes_every_descriptor_and_releases_the_lock(model_dir,
         return real(name, dir_fd, label)
     before = open_fds()
     monkeypatch.setattr(state_disk, "private_dir", fail_7)
-    with pytest.raises(ValueError) as e:
+    with pytest.raises(SystemExit) as e:
         Stub(tiny())._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
     assert str(root) in str(e.value) and str(e.value).split(":")[1].strip().endswith("/7")
     assert open_fds() == before
@@ -406,6 +406,35 @@ def test_a_closed_tier_drops_writes(model_dir, tmp_path):
     disk.close()
     kv = [(torch.zeros(2, 3, 16), torch.zeros(2, 3, 16))]
     assert disk.save(b"k" * 16, kv, [1, 2, 3]) is False and disk.stats()["disk_write_drops"] == 1
+
+
+def test_a_refused_dir_stops_basal_serve_before_the_model_loads(tmp_path):
+    """basal-serve checks DIR with its other options, before it reads the model: a DIR open to others, a symlink, or
+    under a directory all users can write refuses start-up in one line, and the check makes no directory (a missing
+    DIR is made at start-up). These refusals came after the weights had loaded, with a traceback."""
+    from basal.server import parser, serve_options
+
+    def opts(d):
+        return parser().parse_args(["--mode", "fast", "--state-cache-gb", "4", "--state-cache-dir", str(d)])
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o755)
+    with pytest.raises(SystemExit, match="open to other users"):
+        serve_options(opts(shared))
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (tmp_path / "link").symlink_to(real)
+    with pytest.raises(SystemExit, match="symlink"):
+        serve_options(opts(tmp_path / "link"))
+    everyone = tmp_path / "everyone"
+    everyone.mkdir()
+    os.chmod(everyone, 0o777)
+    with pytest.raises(SystemExit, match="writable by all users"):
+        serve_options(opts(everyone / "a" / "states"))
+    assert not (everyone / "a").exists()
+    serve_options(opts(real))
+    serve_options(opts(tmp_path / "new" / "states"))
+    assert not (tmp_path / "new").exists()
 
 
 def test_disk_flags():

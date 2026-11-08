@@ -436,8 +436,10 @@ the files, least recently used out first.
   PATH`, or a DIR under a directory only you can write); one its group can write (a user-private group, a Kubernetes
   `fsGroup` or OpenShift volume, a team directory at 775), or of another owner than root and you, is named in a
   warning, since its group or owner could replace DIR before a start-up. Directories above DIR that do not exist yet
-  are made 0700. A file is read only when it is a regular file of this user, 0600 or stricter, not a symlink. On
-  network filesystems (NFS, SMB) owners and modes may not mean what they mean locally: these checks do not cover them.
+  are made 0700. basal-serve checks DIR and the directories above it with its other options, before it reads the
+  model, and stops with one line naming what to fix. A file is read only when it is a regular file of this user, 0600
+  or stricter, not a symlink. On network filesystems (NFS, SMB) owners and modes may not mean what they mean locally:
+  these checks do not cover them.
 - **What is not read.** Each file names the signature of the server that wrote it: the model's files (config.json,
   basal.json; for every weight file the blob a Hugging Face snapshot links to, its content hash, or else its size,
   modification time and inode; and its sampled bytes), the adapter's identity, the dtype, quantisation and kernel

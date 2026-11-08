@@ -162,6 +162,26 @@ def private_dir(name, dir_fd=None, label=None):
     return fd
 
 
+def preflight(root):
+    """The checks of DIR that need no model, made before a server loads one (basal-serve): ValueError (what to fix,
+    one line) for a DIR under a directory all users can write without the sticky bit, or a DIR there already that is a
+    symlink, not a directory, another user's or open to others; OSError when a directory above it cannot be read.
+    Nothing is created (a missing DIR is made at start-up, 0700); the warnings of check_ancestors come at start-up."""
+    if not supported():
+        raise ValueError(POSIX)
+    base = Path(root).absolute()
+    top = base  # (DIR, or the first part of it that does not exist yet: the directories above it are checked)
+    while not os.path.lexists(top.parent) and top.parent != top:
+        top = top.parent
+    check_ancestors(top)
+    if os.path.lexists(base):
+        parent = os.open(os.path.realpath(base.parent), DIR_FLAGS)
+        try:
+            os.close(private_dir(base.name, parent, str(base)))
+        finally:
+            os.close(parent)
+
+
 def weights_identity(model_dir):
     """A digest of a model directory's files: config.json and basal.json whole; of every weight file its name, the blob
     a Hugging Face snapshot's symlink names (its content hash: a model copied again keeps its signature) or else its

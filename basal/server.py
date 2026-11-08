@@ -1751,6 +1751,13 @@ def serve_options(a):
                          "fp8, int8, nvfp4)")
     if not getattr(a, "state_cache_disk_gb", 20.0) > 0:
         raise SystemExit("--state-cache-disk-gb must be more than 0")
+    if getattr(a, "state_cache_dir", None):  # DIR's own checks (its mode, a symlink, the directories above it)
+        from .state_disk import preflight
+        try:
+            preflight(a.state_cache_dir)
+        except (ValueError, OSError) as e:
+            raise SystemExit(str(e) if isinstance(e, ValueError) else
+                             f"--state-cache-dir: {a.state_cache_dir}: {e}") from None
     if getattr(a, "state_cache_lock", "off") == "on" and (kind != "graph" or not getattr(a, "state_cache_gb", 0)):
         raise SystemExit("--state-cache-lock on needs --state-cache-gb in the CUDA graph engine (fast, "
                          "fast-nocompile, fp8, int8, nvfp4)")
@@ -1839,7 +1846,8 @@ def refuse_graph_options(a, quant, comp, attn, md):
                       getattr(a, "readout_layer", "off"), getattr(a, "template_prefix", "off"),
                       getattr(a, "gemma_attn", "auto"), getattr(a, "fp8_scaling", "auto"),
                       getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS), nvfp4_args(a, md, quant).get("nvfp4_amax"),
-                      getattr(a, "quant_load", "gpu"), getattr(a, "global_attn", "flex"))
+                      getattr(a, "quant_load", "gpu"), getattr(a, "global_attn", "flex"),
+                      getattr(a, "state_cache_dir", None))
     except ValueError as e:
         raise SystemExit(f"{a.model}: {e}") from None
 
