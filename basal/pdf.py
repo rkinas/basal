@@ -142,7 +142,8 @@ def read(path, **limits):
         out = None
     if not isinstance(out, dict):
         code = p.returncode
-        why = ("its CPU time ran out" if code in (-getattr(signal, "SIGXCPU", 24), -signal.SIGKILL) else
+        # (Windows has neither signal: a crash there is an exit code)
+        why = ("its CPU time ran out" if code in (-getattr(signal, "SIGXCPU", 24), -getattr(signal, "SIGKILL", 9)) else
                f"the reader stopped (exit {code})")
         last = (p.stderr.strip().splitlines() or [""])[-1][:200]
         raise PDFError(f"{path}: {why}{': ' + last if last else ''}")

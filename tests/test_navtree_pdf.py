@@ -164,6 +164,18 @@ def test_encrypted_and_broken_files(tmp_path):
     refused(tmp_path / "fake.pdf", r"not a PDF pypdf can read \(")
 
 
+@pytest.mark.parametrize("code, why", [(-9, "its CPU time ran out"), (3221225477, r"the reader stopped \(exit "
+                                                                           r"3221225477\)")])
+def test_a_reader_that_dies_without_an_answer_is_named_on_windows_too(tmp_path, monkeypatch, code, why):
+    """A reader child killed or crashed (no JSON on its stdout) is a PDFError that names the file, also where the
+    signal module has no SIGKILL or SIGXCPU (Windows; there a crash is an exit code such as 0xC0000005): reading
+    signal.SIGKILL raised AttributeError there."""
+    p = manual(tmp_path)
+    monkeypatch.setattr(P, "signal", type(sys)("signal"))  # (Windows' has neither name)
+    monkeypatch.setattr(P.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], code, "", "boom\n"))
+    refused(p, rf"manual\.pdf: {why}: boom$")
+
+
 def test_without_the_extra_a_pdf_says_what_to_install(tmp_path, monkeypatch):
     p = manual(tmp_path)
     monkeypatch.setattr(P.importlib.util, "find_spec", lambda name: None)
