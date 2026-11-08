@@ -1833,7 +1833,11 @@ def refuse_graph_options(a, quant, comp, attn, md):
 
 class Server:
     LONG_BATCH, LONG_BATCH_TOKENS = 4, 32768  # --long-lane: long requests (and their tokens) per long-lane engine call
-    SCHED_CALL_TOKENS = 8192  # --scheduler: prompt tokens of long requests per main-lane engine call (at least one)
+    # --scheduler: prompt tokens of long requests per main-lane engine call (at least one). 4,096 (3.0; 8,192 before):
+    # with --long-lane auto the main lane also takes the long requests that fit its graphs, and a short request waits
+    # behind at most one call's long work (basal-omni-1.0-mini, RTX PRO 6000, reqs254 at 8 clients: 27.2 decisions/s
+    # with 4,096, 21.3 with 8,192; a short single question's median wait 0.78 s against 0.66 s)
+    SCHED_CALL_TOKENS = 4096
     TRUNC_MARK, TRUNC_MARGIN = "\n[…]\n", 32  # --context-overflow truncate: the cut in the state, spare tokens
     # GET /health: client requests in flight (serve) and the calls of ask whose queue entries all wait for an engine
     # call (waiting: future of a queue entry -> [True while its call waits])
@@ -1841,6 +1845,8 @@ class Server:
     long_queued = long_running = 0  # --long-lane: the requests of `queued` / `running` whose work is the long lane's
     clients = 0  # client requests in flight (serve; not the sub-requests of rank): --long-lane auto's other traffic
     long_auto = long_failed = False  # --long-lane auto is on; its engine call failed (long requests in the main lane)
+    long_fits_main = False  # --long-lane auto (3.0): a long request within the main lane's graphs stays there while no
+    # short request waits (lane_of); --long-lane eager: every long request goes to the long lane under load (2.8)
     waiting = None
     queue_seconds = engine_seconds = 0.0  # time requests waited for the engine; time in engine calls (GET /metrics)
     engine_calls_done = 0
@@ -2138,9 +2144,9 @@ class Server:
             if kind != "graph":
                 raise SystemExit("--long-lane needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4)")
             self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
-        elif mode == "auto" and long_lane_auto_off(kind, a, self.two_way, self.gdn_graph) is None:
+        elif mode in ("auto", "eager") and long_lane_auto_off(kind, a, self.two_way, self.gdn_graph) is None:
             self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
-            self.long_auto = True
+            self.long_auto, self.long_fits_main = True, mode == "auto"
 
     def long_lane(self, tokens, slice_s, cuda=True, share=0.5):
         """Turn on the long lane: requests whose longest prompt has more than `tokens` tokens are answered by
@@ -2996,17 +3002,34 @@ class Server:
     def lane_of(self, branches, longest, cut):
         """--long-lane: a request whose longest prompt has more than --long-tokens tokens goes to the long lane, unless
         its state is in the state cache (then only its questions and options are computed, which is short work).
-        --long-lane auto: only while another client request is in flight. A request alone on the server (every request
-        of a sequential client) goes to the main lane, so its answer is the one --long-lane off gives: the long lane's
-        layered, uncompiled forward rounds differently in bf16 from the main lane's graphs."""
-        if getattr(self, "long_tokens", None) is None or max(longest, default=0) <= self.long_tokens:
+        --long-lane auto and eager: only while another client request is in flight. A request alone on the server (every
+        request of a sequential client) goes to the main lane, so its answer is the one --long-lane off gives: the long
+        lane's layered, uncompiled forward rounds differently in bf16 from the main lane's graphs. --long-lane auto
+        (3.0): a long request that fits the main lane's graphs (fits_graphs) also stays there while no short request
+        waits in the main queue (short_waiting), so it never waits in the long lane, one at a time and uncompiled,
+        behind an idle main lane (2.8, now --long-lane eager: 8 clients answered half the decisions per second of one
+        client, the main lane busy 13% of the time); the --scheduler backlog bounds its work per call."""
+        n = max(longest, default=0)
+        if getattr(self, "long_tokens", None) is None or n <= self.long_tokens:
             return "main"
         cache = getattr(self.backend, "state_cache", None)
         if cache is not None and cut and cache.has(cache.key(branches[0][3][0][:cut])):
             return "main"
         if self.long_auto and (self.clients <= 1 or self.long_failed):  # --long-lane auto: alone on the server
             return "main"
+        if self.long_fits_main and self.fits_graphs(n) and not self.short_waiting():
+            return "main"
         return "long"
+
+    def fits_graphs(self, tokens):
+        """Whether a prompt of `tokens` tokens runs in the main lane's graphs (the engine's longest plain graph; an
+        engine without graphs: never)."""
+        lens = getattr(self.backend, "PLAIN_LENS", None)
+        return bool(lens) and tokens <= lens[-1]
+
+    def short_waiting(self):
+        """Whether a short request (longest prompt within --long-tokens) waits in the main queue now."""
+        return any(max(map(len, e[0]), default=0) <= self.long_tokens for e in getattr(self.queue, "_queue", ()))
 
     async def forward(self, batch, slots):
         """One engine call for a batch of queue entries. A streaming engine answers every entry as soon as its forwards
@@ -3677,14 +3700,18 @@ def add_engine_args(ap):
                     help="CUDA graph engine: requests whose longest prompt has more than --long-tokens tokens wait in a "
                          "backlog and join engine calls in HRRN order, a bounded amount per call, so short requests do "
                          "not queue behind them (auto: on; off with --long-lane on or --deterministic)")
-    ap.add_argument("--long-lane", dest="long_lane", choices=["auto", "on", "off"], default="auto",
+    ap.add_argument("--long-lane", dest="long_lane", choices=["auto", "eager", "on", "off"], default="auto",
                     help="CUDA graph engine: requests whose longest prompt has more than --long-tokens tokens run in a "
                          "lane of their own, one at a time and one decoder layer at a time, giving the GPU to the "
                          "batches of short requests (whose answers then do not wait for a long document). auto (the "
-                         "default, 2.8): where it applies (not two-way models, --lanes, --deterministic, or Qwen3.5 "
-                         "without --long-lane-gdn on), and only while another request is in flight: a request alone "
-                         "on the server, as every request of a sequential client, is answered by the main lane as with "
-                         "off. on: every long request (refused where it does not apply). off: never")
+                         "default): where it applies (not two-way models, --lanes, --deterministic, or Qwen3.5 without "
+                         "--long-lane-gdn on), and only while another request is in flight: a request alone on the "
+                         "server, as every request of a sequential client, is answered by the main lane as with off; "
+                         "and (3.0) a long request that fits the main lane's graphs stays in the main lane while no "
+                         "short request waits there. eager: as auto, but every long request takes the long lane under "
+                         "load (2.8's auto: short requests answer fastest next to long ones, at a quarter to a half "
+                         "of the throughput under concurrent long requests). on: every long request (refused where it "
+                         "does not apply). off: never")
     ap.add_argument("--long-lane-gdn", dest="long_lane_gdn", choices=["on", "off"], default="off",
                     help="--long-lane with a Qwen3.5 (Gated DeltaNet) model such as basal-omni-pico: on = serve the "
                          "long lane (opt-in), off = refuse it. Its bf16 answers are a little further from float32 than "

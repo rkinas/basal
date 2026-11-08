@@ -192,15 +192,15 @@ benchmarking a GPU.
   - `--template-prefix on`: the chat template, system prompt and user header of every prompt language are computed
     once at start-up; compact rows run only their own tokens over them (off for basal-2.0 4.5B, see the quick start).
   - `--scheduler on`: requests longer than `--long-tokens` (2,048) wait in a backlog and join engine calls in
-    highest-response-ratio order, at most 8,192 of their tokens per call. It trades long-request latency (about +7% p50)
-    for short-request latency; `--scheduler off` serves in arrival order.
-  - `--long-lane auto|on|off` (2.8: `auto` is the default): requests longer than `--long-tokens` run in a lane of their
-    own, one decoder layer at a time, and give the GPU to the batches of short requests between layers. With mixed
-    traffic a short request then no longer waits for a long document. On a GB10 (basal-2.0-4.5B, 32k-token states every
-    3 s and two short requests a second), short p50 was 23.4 s without the long lane and 0.33 s with it (measured by
-    Dariusz Koryto, @dkoryto). On an RTX PRO 6000 Blackwell (basal-omni-1.0-mini, `--mode fast`, 60k-token states
-    every 3 s, two short requests a second), short p50 was 3.9 s with `off` and 0.17 s with `auto`. The long requests
-    pay for it: their p50 went from 3.3 s to 21 s. The long lane reads one long state at a time, uncompiled and
+    highest-response-ratio order, at most 4,096 of their tokens per call (3.0; 8,192 before). It trades long-request
+    latency (about +7% p50) for short-request latency; `--scheduler off` serves in arrival order.
+  - `--long-lane auto|eager|on|off` (2.8: `auto` is the default): requests longer than `--long-tokens` run in a lane
+    of their own, one decoder layer at a time, and give the GPU to the batches of short requests between layers. With
+    mixed traffic a short request then no longer waits for a long document. On a GB10 (basal-2.0-4.5B, 32k-token states
+    every 3 s and two short requests a second), short p50 was 23.4 s without the long lane and 0.33 s with it
+    (measured by Dariusz Koryto, @dkoryto). On an RTX PRO 6000 Blackwell (basal-omni-1.0-mini, `--mode fast`, 60k-token
+    states every 3 s, two short requests a second), short p50 was 3.9 s with `off` and 0.17 s with `auto`. The long
+    requests pay for it: their p50 went from 3.3 s to 21 s. The long lane reads one long state at a time, uncompiled and
     yielding to the short batches (about 6 s each there against 3 s in the main lane), so a sustained stream of long
     states above its pace queues up. Where long requests matter as much as short ones, `--long-lane off`.
     `auto` gives a long request the long lane only while another request is in flight: a
@@ -210,6 +210,24 @@ benchmarking a GPU.
     `--lanes`, Qwen3.5 without `--long-lane-gdn on`) and with `--deterministic`. If its engine call fails, its requests
     and later long ones go to the main lane, and the error is logged once. `on`: every long request; `off`: the main
     lane only, as before 2.8.
+  - **3.0: `auto` keeps long requests that fit the main lane's graphs in the main lane while no short request waits
+    there.** The long lane is one engine call at a time, uncompiled, so under concurrent long requests 2.8's `auto` left
+    the GPU mostly idle. basal-omni-1.0-mini, reqs254 at 8 clients: on an H100 19.6 decisions/s against 37.5 for one
+    client (the main lane busy 13% of the time), on an RTX PRO 6000 7.5 against 31.0. Now a long request within the
+    longest plain graph (8,192 tokens for basal-omni-1.0-mini, 3,072 for Gemma 4 31B) goes to the main lane unless a
+    short request is waiting there, and the scheduler takes at most 4,096 of its tokens per call: 33.7 decisions/s at
+    8 clients on the H100 (90% of one client), 27.2 on the RTX PRO 6000 (88%).
+    - **The trade-off: a short request may wait behind one main-lane call of a fitting long request.** At 8 clients a
+      short single question waited 0.74 s median (p90 1.83 s) on the H100 against 0.02 s (0.12 s) with 2.8's rule, and
+      0.78 s (1.84 s) against 0.04 s (0.72 s) on the RTX PRO 6000. Next to one client sending 3k-7k-token states, it
+      answered in 0.11 s median (0.16 s p90) on the H100 against 0.02 s (0.02 s), and in 0.19 s (0.28 s) against
+      0.04 s (0.05 s) on the RTX PRO 6000; the long client got 2.9 and 2.8 times as many answers. Chunked prefill in
+      the main lane would remove that wait (not in 3.0). Longer documents keep the long lane: next to a client sending
+      8k-32k-token states, the short question answered as fast as before.
+    - **Answers:** under concurrency these requests are now answered by the main lane's graphs, the path a single
+      client gets, so their answers change in the last digits, toward the one-client answers.
+    - **`eager`** is 2.8's `auto`: every long request takes the long lane under load. Choose it where short requests
+      must stay fastest next to long ones and the throughput of the long ones matters less.
   - Answers are not bit-identical to engine v1.5.0's (other GEMM row counts); `--deterministic` stays reproducible on a
     given GPU.
 - **Kernels of the CUDA graph engine** (`fast`, `fast-nocompile`, `fp8`, `nvfp4`, `fast-exit`):

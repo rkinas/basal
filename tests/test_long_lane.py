@@ -191,13 +191,13 @@ class Timed:
 
 
 def lane_server(mode, fail=False):
-    """basal-serve's queue, worker and long lane over Timed: --long-lane auto, on or off (the long lane as Server sets
-    it up for that mode)."""
+    """basal-serve's queue, worker and long lane over Timed: --long-lane auto, eager, on or off (the long lane as Server
+    sets it up for that mode; Timed has no graphs, so auto's long requests never fit them there)."""
     from tests.test_http_status import AppServer
     srv = AppServer(Timed(600, fail))  # (SHORT: 307 prompt tokens, LONG: 1,021)
     if mode != "off":
         srv.long_lane(600, 0.0, cuda=False)
-        srv.long_auto = mode == "auto"
+        srv.long_auto, srv.long_fits_main = mode in ("auto", "eager"), mode == "auto"
     return srv
 
 
@@ -387,3 +387,43 @@ def test_the_lane_counts_come_back_to_zero_when_a_long_request_is_cancelled():
 
     assert asyncio.run(serving(srv, go)) == {"status": "ok", "running": 0, "queued": 0,
                                              "long": {"running": 0, "queued": 0}}
+
+
+def test_auto_keeps_a_long_request_that_fits_the_graphs_in_the_main_lane_while_no_short_one_waits():
+    """--long-lane auto (3.0), with another request in flight: a long request within the main lane's longest plain
+    graph goes to the main lane when no short request waits there, to the long lane when one does; beyond the graphs
+    always to the long lane. eager (2.8's auto): every long request to the long lane; alone on the server: the main
+    lane (both). In 2.8 every long request took the long lane, one engine call at a time and uncompiled, while the main
+    lane sat idle (8 clients: half the decisions per second of one)."""
+    from basal.server import parser
+
+    async def go():
+        srv = lane_server("auto")  # (long: more than 600 prompt tokens)
+        srv.backend.PLAIN_LENS = [64, 1024]
+        srv.clients = 2
+        seen = [srv.lane_of([], [900], None), srv.lane_of([], [2000], None)]
+        await srv.queue.put(([[0] * 300], [[1]], None, None, None))  # a short request waits in the main queue
+        seen += [srv.lane_of([], [900], None), srv.lane_of([], [2000], None)]
+        srv.queue.get_nowait()
+        srv.long_fits_main = False  # eager
+        seen.append(srv.lane_of([], [900], None))
+        srv.clients = 1  # alone on the server
+        seen.append(srv.lane_of([], [900], None))
+        return seen
+    assert asyncio.run(go()) == ["main", "long", "long", "long", "long", "main"]
+    assert parser().parse_args(["--long-lane", "eager"]).long_lane == "eager"
+
+
+def test_the_scheduler_takes_at_most_4096_long_tokens_per_call():
+    """--scheduler (on with --long-lane auto and off): long requests join a main-lane call up to 4,096 of their prompt
+    tokens (at least one), so a short request waits behind at most that much long work; 8,192 before 3.0."""
+    from basal.server import Server
+    from tests.test_http_status import AppServer
+    assert Server.SCHED_CALL_TOKENS == 4096
+    srv = AppServer(Timed(600))
+    srv.backlog, srv.sched_tokens, srv.sched_rate = [], 600, 1 / 30000
+    entry = (lambda n: ([[0] * n], [[1]], None, None, None))
+    a, b, short = entry(3000), entry(3000), entry(100)
+    call = srv.schedule([a, b, short])
+    assert call == [short, a] and [x[0] for x in srv.backlog] == [b]
+    assert srv.schedule([]) == [b] and not srv.backlog

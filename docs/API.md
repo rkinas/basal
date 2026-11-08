@@ -232,7 +232,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   times its expected time, at least 300 s; its requests and those waiting get 503 `ENGINE_STALLED`), and with
   `basal-serve --stall-s S` also while an engine call (main lane) has run longer than S seconds, so a router stops
   sending it requests until it answers 200 again ([SERVING.md](SERVING.md#a-stalled-engine-call-30)).
-  A server with a long lane (`--long-lane auto`, the default on the CUDA graph engine, or `on`) also returns
+  A server with a long lane (`--long-lane auto`, the default on the CUDA graph engine, `eager` or `on`) also returns
   `"long": {"running": R, "queued": Q}` (2.8): the requests among `running` whose work is in a long-lane engine call,
   and among `queued` those waiting in the long lane's queue. The main lane has the rest (`running - long.running`,
   `queued - long.queued`), so a load balancer can see the main lane free while only long states run. `running` and
