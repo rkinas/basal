@@ -1168,6 +1168,7 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
     context = getattr(srv, "context", None)
     timeout = getattr(srv, "request_timeout", None)
     endpoints = ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health", "/metrics"]
+    endpoints += ["/v1/chat/completions"] if getattr(srv, "chat_classify", False) else []
     return {
         "version": __version__, "model": srv.name, "mode": mode,
         "endpoints": endpoints + (["/mcp"] if mcp else []) + (["/ui"] if ui else []),
@@ -2004,6 +2005,7 @@ class Server:
         self.temps = self.cal.get("temperature_per_prim", {})
         self.log = open(a.log_decisions, "a", buffering=1, encoding="utf-8") if a.log_decisions else None
         self.response_cache = response_cache(self, a)  # --response-cache-mb (None: off)
+        self.chat_classify = getattr(a, "chat_classify", "off") == "on"  # POST /v1/chat/completions (basal/chat.py)
         self.letters = {}
         self.queue, self.max_batch, self.wait = asyncio.Queue(), a.max_batch, a.wait_ms / 1000
         self.window = a.batch_window_ms / 1000
@@ -3504,6 +3506,10 @@ def parser():
                          "by default")
     ap.add_argument("--response-cache-ttl", dest="response_cache_ttl", type=_positive(float), default=None,
                     metavar="S", help="--response-cache-mb: a response is kept at most S seconds (default 600)")
+    ap.add_argument("--chat-classify", dest="chat_classify", choices=["off", "on"], default="off",
+                    help="also serve POST /v1/chat/completions for an LLM gateway's classification prompt (a numbered "
+                         "list of options, \"answer with the number, or 0 if none\"): answered by one choice decision, "
+                         "the chosen number as the reply (docs/API.md); other chat requests answer 400")
     ap.add_argument("--max-body-mb", dest="max_body_mb", type=_positive(float), default=MAX_BODY_BYTES / 2**20,
                     metavar="MB", help="a request body over MB megabytes (MiB) answers 413 before it is read whole. "
                                        "Default %(default)g: the largest media request (8 items of 20 MB) fits")
@@ -3677,13 +3683,14 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         return JSONResponse(body, status_code=status, headers=retry(e))
 
 
-    def route(answer, error, multipart=False):
+    def route(answer, error, multipart=False, cached=True):
         """A decision route: the body read once (request_json) within --max-requests (a Slot taken before it is
         read: a request beyond them is refused before its body is read, and one admitted keeps its place until its
         serve takes it over: ADMITTED), answer(body) -> its JSON response, error(e) -> the response of a failure; every
         request counted for /metrics (a body that is not JSON too). A client that disconnects, while it sends the
         body or while its request is served (until_disconnect: its queued work is dropped), gets the 499 that nobody
-        reads; that is no failure."""
+        reads; that is no failure. cached: the route's responses may go to --response-cache-mb (not a chat completion,
+        whose id and time are its own)."""
         async def handle(request):
             t = time.perf_counter()
             counts["requests"] += 1
@@ -3698,7 +3705,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                     body = request._json = multipart_body(await request.body(), ctype)  # (--ui reads it there)
                 else:
                     body = await request_json(request)
-                cache = getattr(srv, "response_cache", None)
+                cache = getattr(srv, "response_cache", None) if cached else None
                 if cache is not None:  # --response-cache-mb: the bytes of the same request answered before
                     record = request.scope.get("basal.api_key")  # (--api-keys: the key protect matched; never shared)
                     client = record.get("sha256", "").lower() if isinstance(record, dict) else ""
@@ -3744,6 +3751,16 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
     systemone, decisions = route(lambda body: srv.serve(body), failed, multipart=True), route(as_decision,
                                                                                              decision_failed)
+
+    async def as_chat(body):
+        """POST /v1/chat/completions (--chat-classify on, basal/chat.py): a gateway's "pick 1..n or 0" prompt as the
+        choice question it stands for, answered as a chat completion whose message is the number."""
+        from . import chat
+        check_json(body, finite=())
+        cap = getattr(srv.backend, "max_codes", None)
+        s1, crit = chat.to_systemone(body, srv.max_options if cap is None else min(srv.max_options, cap))
+        return chat.to_completion(await srv.serve(s1), crit, body, srv.name)
+    chat_route = route(as_chat, decision_failed, cached=False)  # (each reply has its own id and time)
 
     async def models(_):
         return JSONResponse(models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps,
@@ -3849,6 +3866,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
               Route("/v1/decisions", decisions, methods=["POST"]), Route("/v1/models", models),
               Route("/v1/capabilities", capabilities), Route("/capabilities", capabilities),
               Route("/health", health), Route("/health/", health), Route("/metrics", metrics), *mcp_routes]
+    if getattr(srv, "chat_classify", False):  # (--chat-classify on)
+        routes.append(Route("/v1/chat/completions", chat_route, methods=["POST"]))
     limit = [Middleware(limit_body, getattr(srv, "max_body", MAX_BODY_BYTES))]  # (413 before a body is read whole)
     return Starlette(routes=ui.routes(routes, counts) if ui is not None else routes, lifespan=lifespan,
                      middleware=limit)

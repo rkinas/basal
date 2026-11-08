@@ -1,0 +1,161 @@
+"""POST /v1/chat/completions (basal-serve --chat-classify on, 3.0): the "pick 1..n or 0" call of an LLM gateway,
+answered by one basal decision instead of a generated reply.
+
+A gateway that routes, guards or tags text asks a chat model to "classify the text into one of these: 1. ..., 2. ...;
+answer with the number, or 0 if none fits". This endpoint takes that OpenAI chat request and answers it with the
+argmax of a calibrated `choice` question, in the shape of a chat completion whose message is the number:
+
+  options       the numbered list of the system and user messages: one option per line ("1. text", "1) text",
+                "1: text", "1 - text", "[1] text"), numbered 1..n without a gap (2 <= n <= 255, or what the model
+                takes); a "0." line in it is the "none" option
+  0 ("none")    also an option when the prompt says to answer 0 for none ("or 0 if none fits", "0 = none", "jeśli
+                żadna, 0"), or with the request's "basal": {"none": true}; {"none": false} leaves it out
+  state         the last user message (its text parts)
+  question      the system messages, else "Which numbered option fits the text?"
+  answer        "choices"[0].message.content: the chosen number as text ("0" for none); logprobs (with "logprobs":
+                true, "top_logprobs" k <= 20) are the calibrated probabilities' logs; "basal" gives the probabilities
+                and the options read; usage counts the prompt's tokens and 1 completion token
+
+Refused with OpenAI's error object (HTTP 400): "stream", n > 1, tools or functions, a response_format other than text,
+a message that is not system / user (one classification turn, no history), image or audio parts, and a prompt
+without such a list. "model", temperature, top_p, max_tokens, seed, stop and user are accepted and do not matter: the
+answer is the decision's argmax."""
+import math
+import re
+import time
+import uuid
+
+from .decisions import DecisionsError
+
+ITEM = re.compile(r"^\s*(?:\[(\d{1,3})\]|\(?(\d{1,3})\s*[.):\-–]|(\d{1,3})\s*=)\s*(\S.*?)\s*$")
+NONE_WORDS = r"(none|no\s+\w+\s+(fits?|applies|matches)|nothing|neither|not\s+(listed|any)|other|żadn|nic\b|brak|inn)"
+ZERO_NUM = r"(?<![\w.,])0(?![\w,]|\.\d)"  # a 0 on its own (not 0.5, 0,5, 10 or 01)
+ZERO = re.compile(ZERO_NUM + r".{0,48}" + NONE_WORDS + "|" + NONE_WORDS + r".{0,48}" + ZERO_NUM, re.I)
+QUESTION = {"en": "Which numbered option fits the text?", "pl": "Która z ponumerowanych opcji pasuje do tekstu?"}
+NONE = {"en": "None of the options", "pl": "Żadna z opcji"}
+REFUSED = {"stream": "streaming is not supported: send \"stream\": false",
+           "tools": "tools are not supported: this endpoint answers a classification prompt with a number",
+           "tool_choice": "tools are not supported: this endpoint answers a classification prompt with a number",
+           "functions": "functions are not supported: this endpoint answers a classification prompt with a number",
+           "function_call": "functions are not supported: this endpoint answers a classification prompt with a number",
+           "audio": "audio output is not supported", "prediction": "predicted outputs are not supported"}
+
+
+def _text(content, where):
+    """A message's content -> its text (a string, or the text parts of a list); image / audio parts are refused."""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise DecisionsError("a message's content must be a string or a list of text parts", where)
+    out = []
+    for i, part in enumerate(content):
+        if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+            raise DecisionsError("only text parts are supported (no image or audio parts)", f"{where}[{i}]")
+        out.append(part["text"])
+    return "\n".join(out)
+
+
+def options(text):
+    """The numbered list of a prompt -> ({"1": text, ...} in order, the "0" item's text or None, the text without the
+    list's lines), or (None, None, text): the first run of lines numbered 1, 2, ... without a gap (blank lines may
+    stand between them; a "0" item may come first or last), with at least two numbered from 1."""
+    lines = text.split("\n")
+    run, best = [], None
+    for i, line in enumerate(lines + ["<end>"]):
+        if not line.strip():
+            continue
+        m = ITEM.match(line)
+        n = int(next(g for g in m.groups()[:3] if g is not None)) if m else None
+        if m and run and (n == run[-1][1] + 1 or n == 0 and all(k for _, k, _ in run)):
+            run.append((i, n, m.group(4)))
+            continue
+        if sum(1 for _, k, _ in run if k) >= 2:
+            best = run
+            break
+        run = [(i, n, m.group(4))] if m and n in (0, 1) else []
+    if best is None:
+        return None, None, text
+    taken = {i for i, _, _ in best}
+    return ({str(n): t for _, n, t in best if n}, next((t for _, n, t in best if n == 0), None),
+            "\n".join(x for i, x in enumerate(lines) if i not in taken))
+
+
+def to_systemone(body, max_options=255):
+    """A chat completion request -> (the System One body of its choice question, its options {number: text})."""
+    if not isinstance(body, dict):
+        raise DecisionsError("the request body must be a JSON object")
+    for k, why in REFUSED.items():
+        if body.get(k) not in (None, False, [], {}):
+            raise DecisionsError(why, k)
+    if body.get("n", 1) != 1:
+        raise DecisionsError("n must be 1: the answer is the decision's argmax", "n")
+    k = body.get("top_logprobs")
+    if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
+        raise DecisionsError("top_logprobs must be a whole number from 0 to 20", "top_logprobs")
+    fmt = body.get("response_format")
+    if fmt is not None and not (isinstance(fmt, dict) and fmt.get("type") == "text"):
+        raise DecisionsError('response_format must be {"type": "text"} (the answer is the number as text)',
+                             "response_format")
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise DecisionsError("missing required parameter: 'messages'", "messages")
+    system, user = [], []
+    for i, m in enumerate(msgs):
+        where = f"messages[{i}]"
+        if not isinstance(m, dict):
+            raise DecisionsError("a message must be an object", where)
+        role = m.get("role")
+        if role in ("system", "developer"):
+            system.append(_text(m.get("content"), f"{where}.content"))
+        elif role == "user":
+            user.append(_text(m.get("content"), f"{where}.content"))
+        else:
+            raise DecisionsError("one classification turn: system (or developer) and user messages only, not "
+                                 f"{role!r}", f"{where}.role")
+    if not user:
+        raise DecisionsError("a user message with the text to classify is required", "messages")
+    instr, state = "\n".join(system), user[-1]
+    opts, zero, rest = options(instr)
+    where_opts = "system"
+    if opts is None:
+        opts, zero, rest = options(state)
+        where_opts = "user"
+    if opts is None:
+        raise DecisionsError("no numbered list of options in the messages (one option per line: \"1. ...\", "
+                             "\"2. ...\", from 1 without a gap)", "messages")
+    ask = body.get("basal") if isinstance(body.get("basal"), dict) else {}
+    if "none" in ask and not isinstance(ask["none"], bool):
+        raise DecisionsError("basal.none must be true or false", "basal.none")
+    from .prompt import lang_of
+    lang = "pl" if lang_of(state) == "pl" or lang_of(instr) == "pl" else "en"
+    said_zero = bool(ZERO.search(rest if where_opts == "system" else instr + "\n" + rest))
+    none = ask.get("none", zero is not None or said_zero)
+    crit = dict(opts)
+    if none:
+        crit["0"] = zero or NONE[lang]
+    if len(crit) > max_options:
+        raise DecisionsError(f"{len(crit)} options, at most {max_options} for this model", "messages")
+    q = {"type": "choice", "instructions": instr or QUESTION[lang], "criteria": crit}
+    return {"state": state, "questions": {"pick": q}}, crit
+
+
+def _lp(p):
+    return math.log(p) if p > 0 else -9999.0  # (a log of 0 is no JSON number)
+
+
+def to_completion(out, crit, body, model):
+    """basal-serve's response -> the chat completion: the chosen number as the message, its logprobs if asked."""
+    a, keys = out["answers"]["pick"], list(crit)
+    probs, choice = a["probabilities"], a["choice"]
+    msg = {"index": 0, "message": {"role": "assistant", "content": str(choice)}, "finish_reason": "stop",
+           "logprobs": None}
+    if body.get("logprobs"):
+        k = body.get("top_logprobs") or 0
+        top = sorted(keys, key=lambda x: -probs[x])[:k]
+        tok = lambda x: {"token": x, "logprob": _lp(probs[x]), "bytes": list(x.encode())}  # noqa: E731
+        msg["logprobs"] = {"content": [dict(tok(choice), top_logprobs=[tok(x) for x in top])], "refusal": None}
+    n = int(out.get("usage", {}).get("input_tokens", 0))
+    return {"id": f"chatcmpl-{uuid.uuid4().hex}", "object": "chat.completion", "created": int(time.time()),
+            "model": model, "choices": [msg],
+            "usage": {"prompt_tokens": n, "completion_tokens": 1, "total_tokens": n + 1},
+            "basal": {"probabilities": probs, "confidence": a["confidence"], "options": crit}}

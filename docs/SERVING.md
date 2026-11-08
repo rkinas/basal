@@ -239,6 +239,9 @@ benchmarking a GPU.
   position only during prefill). Measurements: [OMNI.md](OMNI.md#vllm---mode-vllm).
 - `--max-len N` sets the context length of the `vllm` and `sglang` modes (default 4096): `--max-len 32768` for long
   documents. The `fast` mode is not affected.
+- `--chat-classify on` (3.0; off by default) also serves `POST /v1/chat/completions` for an LLM gateway's
+  classification prompt ("pick 1..n, or 0 if none fits"): one `choice` decision over the numbered list, answered as
+  a chat completion whose message is the chosen number ([API.md](API.md#a-gateways-classification-prompt-post-v1chatcompletions-30)).
 - `--log-decisions file.jsonl` appends one line per request with the served probabilities (a propensity log, for later
   use of production feedback): `ts`, `model`, `request_sha256`, `reviewed` (null, for your feedback) and per question
   its `type`, answer, `probabilities` and `confidence`. Each line is strict JSON: a NaN or infinite number is written

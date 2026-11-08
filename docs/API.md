@@ -256,6 +256,51 @@ Answers come in question order with the question's `name` (null without one); `u
 `{"error": {"message", "type", "param", "code"}}`: HTTP 400 `invalid_request_error` for a request to change (the SDK
 raises `BadRequestError`), 5xx `server_error` otherwise.
 
+## A gateway's classification prompt (`POST /v1/chat/completions`, 3.0)
+
+LLM gateways route, guard or tag text by asking a chat model to "pick 1..n, or 0 if none fits", which takes a
+generative model 0.3-1.9 s. `basal-serve --chat-classify on` (off by default) answers that call with one `choice`
+decision in tens of milliseconds, as an OpenAI chat completion whose message is the chosen number, so the gateway
+only changes its base URL:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8000/v1", api_key="none")
+reply = client.chat.completions.create(model="basal", messages=[
+    {"role": "system", "content": "Route the message.\n1. Billing\n2. Shipping\n3. Technical problem\n"
+                                  "Answer with the number only, or 0 if none fits."},
+    {"role": "user", "content": "I was charged twice for my order."}])
+print(reply.choices[0].message.content)  # "1"
+```
+
+What it reads, and nothing else:
+
+- **The options:** the first numbered list of the system messages, else of the last user message: one option per
+  line, `1. text`, `1) text`, `(1) text`, `1: text`, `1 - text`, `[1] text` or `1 = text`, numbered from 1 without a
+  gap (blank lines between them are fine), at least two and at most what the model takes (255; 10 for
+  prompt-format-1 models, 20 in `ollama` mode). A `0.` line in the list is the "none" option.
+- **"0" (none):** also an option when the prompt says to answer 0 for none ("or 0 if none fits", "answer 0 when no
+  category applies", "jeśli żadna nie pasuje, odpowiedz 0"), read outside the list (and, when the list is in the system
+  messages, not in the text to classify). `"basal": {"none": true}` or `false` in the request decides it instead.
+- **The state** is the last user message (its text parts), **the question** the system messages (`developer` too),
+  else "Which numbered option fits the text?" (in Polish for a Polish text).
+- **The reply:** `choices[0].message.content` is the number as text (`"0"` for none), `finish_reason` `"stop"`;
+  with `"logprobs": true` (and `top_logprobs` up to 20) the logprobs of the number are the logs of the calibrated
+  probabilities; `"basal"` gives `probabilities`, `confidence` and the `options` read; `usage` counts the prompt's
+  tokens and 1 completion token. `model`, `temperature`, `top_p`, `max_tokens`, `seed`, `stop` and `user` are
+  accepted and change nothing: the answer is the decision's most probable option.
+- **Refused** with OpenAI's error object (HTTP 400, `invalid_request_error`, `param` naming the field): `stream`,
+  `n` other than 1, `tools` / `functions`, a `response_format` other than `{"type": "text"}`, a message that is not
+  system / developer / user (one classification turn: no assistant turns or few-shot history), image or audio parts,
+  and a prompt without such a list. Any other chat request is not a classification prompt and answers 400 the same
+  way.
+
+Each reply has its own `id` and `created`, so `--response-cache-mb` leaves this endpoint out (the same request is
+decided again). The decision is the `choice` question it stands for, with the same probabilities as on
+`/v1/systemone`; basal-router passes it on to a replica as it came, routed by the text it classifies (the last user
+message, its state), as `/v1/decisions` is by its `input`, so `--prefix-affinity` and `--state-holders` apply to it.
+
 ## Question types
 
 | type | answer | example |

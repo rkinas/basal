@@ -199,6 +199,19 @@ def recorded(n):
 KEY_ENTRIES = len(recorded(KEY_BLOCKS))
 
 
+def chat_key(req):
+    """The routing key of a chat completion request (POST /v1/chat/completions, basal-serve --chat-classify on): its
+    last user message's text (the text parts of a list joined by line breaks), what basal/chat.py reads as the state,
+    whitespace normalised; None without one. So a chat request goes by its state, as /v1/decisions goes by its input."""
+    msgs = req.get("messages") if isinstance(req, dict) else None
+    users = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"] if isinstance(msgs, list) else []
+    content = users[-1].get("content") if users else None
+    if isinstance(content, list):
+        content = "\n".join(p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text"
+                            and isinstance(p.get("text"), str))
+    return (" ".join(content.split()) or None) if isinstance(content, str) else None
+
+
 def structured_key(req):
     """The routing key of a state given as a list or an object (chat messages, items): its JSON text as the model is
     shown it (text_of), whitespace normalised; None otherwise. Used with --prefix-affinity or --state-holders only
@@ -633,9 +646,12 @@ class Router:
         its low-confidence questions to the escalation replicas."""
         req = parse_body(body)  # read once (None: not a request the replicas take; the replica answers it)
         key = state_key(req)  # (every call of the request goes by its state: the sub-requests keep it)
+        if path == "/v1/chat/completions":  # (its state: the last user message, as basal/chat.py reads it)
+            key = chat_key(req)
         if key is None and (self.prefix or self.holding):  # (a list / object state: by its JSON text then)
             key = structured_key(req)
-        if path == "/v1/decisions":  # as it is (OpenAI's shape: the cascade, blend and fallback read basal answers)
+        if path in ("/v1/decisions", "/v1/chat/completions"):  # as it is (OpenAI's shapes: the cascade, blend and
+            # fallback read basal answers)
             return await self._send("main", path, body, headers, key)
         pool = "main"
         if any(name.startswith("script:") for name in self.rings):  # --route
@@ -1041,7 +1057,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     if hosts is not None:  # (outermost: DNS rebinding and other sites' pages are refused first)
         ids.insert(0, Middleware(host_check, hosts))
     routes = [Route("/v1/systemone", post, methods=["POST"]), Route("/v1/basal", post, methods=["POST"]),
-              Route("/v1/decisions", post, methods=["POST"]),
+              Route("/v1/decisions", post, methods=["POST"]), Route("/v1/chat/completions", post, methods=["POST"]),
               Route("/health", health), Route("/health/", health), Route("/v1/models", models),
               Route("/v1/capabilities", models), Route("/capabilities", models), Route("/metrics", metrics)]
     if ui is None:
