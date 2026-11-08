@@ -1785,6 +1785,25 @@ def serve_options(a):
     return kind, quant, comp
 
 
+def chat_template_refused(name, md):
+    """The start-up line for a model whose tokenizer has no chat template, None when it has one: every prompt format
+    is rendered through it (prompt.render), so such a model (a base checkpoint, such as Gemma 4's) answered every
+    request with HTTP 500. md: the model's metadata files (its tokenizer and template), read before any weights. A
+    directory without tokenizer files is left to the engine (transformers makes an empty tokenizer of its config)."""
+    from transformers import AutoTokenizer
+    if not any((Path(md) / f).exists() for f in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model")):
+        return None
+    try:
+        tok = AutoTokenizer.from_pretrained(md)
+    except Exception:  # (no tokenizer this can read: the engine's own loading says what is wrong)
+        return None
+    if getattr(tok, "chat_template", None):
+        return None
+    return (f"{name}: its tokenizer has no chat template, which basal renders every prompt with; serve a model that "
+            f"ships one (e.g. the instruction-tuned checkpoint), or attach one first: basal-attach {name} --out DIR "
+            "(a plain template, or --chat-template FILE), then basal-serve --model DIR")
+
+
 def refuse_graph_options(a, quant, comp, attn, md):
     """engine.graph_options for the options GraphBackend will get (as Server.__init__ passes them), on model directory
     md (its metadata is enough) -> SystemExit with the reason instead of the engine's ValueError after the download."""
@@ -1863,6 +1882,9 @@ class Server:
         if kind == "graph" and not (what and gdn):  # GraphBackend's own option checks (engine.graph_options), on the
             # model's metadata (config, basal.json, quantisation configs): refused before its weights are downloaded
             refuse_graph_options(a, quant, comp, attn, resolve(a.model, a.revision, metadata_only=True))
+        why = chat_template_refused(a.model, resolve(a.model, a.revision, metadata_only=True))
+        if why:  # (from the tokenizer's files alone: before any weights are downloaded or loaded)
+            raise SystemExit(why)
         # GGUF modes: the engine serves the GGUF weights, so only tokenizer, template and calibration are downloaded
         md = resolve(a.model, a.revision, metadata_only=kind in WEIGHTS_ELSEWHERE)
         self.fmt = model_format(md)  # prompt format of the model (basal.json "prompt"; 1 when absent)

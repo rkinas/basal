@@ -109,6 +109,20 @@ def test_attach_and_serve(tmp_path, build):
     assert a["deferred"] is True and a["calibration"] == "unvalidated"   # no certificate until basal-calibrate
 
 
+def test_a_model_without_a_chat_template_is_refused_before_its_weights(tmp_path, monkeypatch):
+    """basal-serve renders every prompt with the model's chat template: a model whose tokenizer has none (a base
+    checkpoint, such as Gemma 4's) is refused at start-up, with one line naming it and the fix, before any weights are
+    loaded. It used to start and answer every request with HTTP 500 ("tokenizer.chat_template is not set")."""
+    import transformers
+    base = qwen(tmp_path / "base", tokenizer(template=None))
+
+    def no_weights(*_, **__):
+        raise AssertionError("weights loaded")
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", no_weights)
+    with pytest.raises(SystemExit, match=r"base: its tokenizer has no chat template.*basal-attach .*base --out DIR"):
+        Server(parser().parse_args(["--mode", "eager", "--model", str(base)]))
+
+
 def test_plain_chat_template_and_refusals(tmp_path):
     base = qwen(tmp_path / "base", tokenizer(template=None))
     meta = attach(base, tmp_path / "out")

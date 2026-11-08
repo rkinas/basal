@@ -577,6 +577,9 @@ basal-serve --model qwen3-4b-basal --mode eager --calibration CALIBRATION.custom
   basal follows best), or 2 with `--format 2` (up to 255 options). basal-attach checks that every option code of the
   format is one token at the answer position of the model's chat template, and refuses the format otherwise.
 - A tokenizer without a chat template gets a plain one (`chat_template.jinja`), or yours with `--chat-template`.
+  basal-serve renders every prompt with the chat template, so it refuses a model without one at start-up (3.0), in
+  one line naming the model, before any weights are read: a base checkpoint such as Gemma 4's needs `basal-attach`
+  (or serve its instruction-tuned checkpoint).
 - The model starts uncalibrated: temperatures 1.0 and no certified thresholds, so `max_error` defers every automatic
   action and `act` answers say `"calibration": "unvalidated"`. `basal-calibrate` on a few hundred of your labelled
   requests fits its temperatures and certifies its thresholds ([CALIBRATION.md](CALIBRATION.md)).
