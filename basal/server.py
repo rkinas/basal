@@ -1033,6 +1033,13 @@ class LaneGate:
             self._account("main", seconds)
             self.cv.notify_all()
 
+    def main_dropped(self, n):
+        """n main-lane queue entries failed without an engine call (a stalled call's lane drained, Server.on_stall): no
+        longer pending, so the long lane does not wait for a main-lane call that will never answer them."""
+        with self.cv:
+            self.pending -= n
+            self.cv.notify_all()
+
     def start(self):
         """A long-lane engine call begins: its slice starts now."""
         self.resumed = self.mark = time.perf_counter()
@@ -2604,11 +2611,19 @@ class Server:
             if getattr(self, "long_entries", None):
                 self.long_entries.clear()
         else:
+            drained = 0
             while not self.queue.empty():
                 _fail([self.queue.get_nowait()[2]], err)
+                drained += 1
+            drained += len(getattr(self, "backlog", None) or ())
             _fail([x[0][2] for x in getattr(self, "backlog", None) or ()], err)
             if getattr(self, "backlog", None):
                 self.backlog.clear()
+            # the drained entries were counted pending in the lane gate (ask) and no engine call will count them done
+            # (forward does for its own batch, the stalled call's included, when it ends); left pending, the long lane
+            # waited at every slice for a main-lane call to end, and a long request alone on the server hung (#369)
+            if drained and getattr(self, "gate", None) is not None:
+                self.gate.main_dropped(drained)
         if self.stall_exit:
             sys.stdout.flush()
             sys.stderr.flush()

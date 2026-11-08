@@ -198,3 +198,41 @@ def test_a_stalled_long_lane_fails_its_requests_and_refuses_new_long_ones():
     a, b, refused, main, after = asyncio.run(go())
     assert isinstance(a, EngineStalled) and isinstance(b, EngineStalled) and isinstance(refused, EngineStalled)
     assert main is None and after == {}
+
+
+def test_a_main_lane_stall_leaves_no_pending_entries_in_the_lane_gate(capfd):
+    """--long-lane with --stall-s: the main-lane entries a stall drains (the queue, the --scheduler backlog) were counted
+    pending in the lane gate when they were queued, and no engine call counts them done. They are dropped from it, so
+    once the stalled call ends the gate is empty and a long-lane call alone on the server does not wait at its slice
+    boundaries for a main-lane call that never comes (before: 3 stayed pending and between() waited until the stall
+    watcher failed the long call too, #369)."""
+    import threading
+
+    from basal.server import EngineStalled, LaneGate
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        srv = AppServer(Engine())
+        srv.stall_s, srv.gate = "auto", LaneGate(0.0, cuda=False)
+        running = [loop.create_future() for _ in range(2)]  # the stalled call's two entries
+        queued = [loop.create_future() for _ in range(2)]
+        backlog = loop.create_future()
+        srv.gate.main_add(5)  # (as ask counts them: 2 in the call, 2 queued, 1 in the backlog)
+        for f in queued:
+            srv.queue.put_nowait(([[1, 2]], [[3]], f, None, None))
+        srv.backlog = [(([[1, 2]], [[3]], backlog, None, None), 0.0)]
+        call = object()
+        srv.watch(call, "main", 2, running)
+        srv.on_stall(call, srv.watched[call], 400.0)
+        during = srv.gate.pending
+        srv.gate.main_done(2, 0.0)  # the stalled call ends after all (forward's finally counts its batch)
+        srv.unwatch(call)
+        return [f.exception() for f in running + queued + [backlog]], during, srv.gate
+    errors, during, gate = asyncio.run(go())
+    assert all(isinstance(e, EngineStalled) for e in errors)
+    assert during == 2 and gate.pending == 0
+    gate.busy, gate.resumed = {"long": 1.0, "main": 0.0}, 0.0  # a long-lane call past its slice, over its share
+    done = threading.Event()
+    threading.Thread(target=lambda: (gate.between(0), done.set()), daemon=True).start()
+    assert done.wait(2.0)  # it does not wait for a main-lane call
+    assert "serving again" in capfd.readouterr().err
