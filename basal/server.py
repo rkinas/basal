@@ -3466,7 +3466,9 @@ def add_engine_args(ap):
                          "an RTX PRO 6000: the same top answer on 98.5-99.4%% of the 70,200 readouts the layer scope "
                          "runs, 50 changed where the margin is >= 0.05; graph warm-up of mini 164 -> 37 s on the RTX "
                          "PRO 6000, 269 -> 90 s on the H100, whose compact rows compile the whole model either way; "
-                         "two cold starts of either scope give the same answers)")
+                         "on basal-2.0-max the layer scope still changes those compact rows' readouts: none of 2,000 "
+                         "single prompts byte-identical, the same top answer on 99.15%%, max |dp| 0.087 on an H100, "
+                         "where mini's and 4.5B's are identical; two cold starts of either scope give the same answers)")
     ap.add_argument("--tree", choices=["auto", "dense", "flex"], default="dense",
                     help="with --lean pass2: the pass-2 trie mask as a dense additive mask (KV heads repeated) or as a "
                          "FlexAttention mask over the KV heads as they are. auto: flex with --lean pass2, else dense")

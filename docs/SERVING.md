@@ -227,7 +227,9 @@ benchmarking a GPU.
     4.5B and max on an H100 and an RTX PRO 6000 Blackwell, the same top answer as the whole-model compile on
     98.5-99.4% of the 70,200 readouts the layer scope runs and 50 changed at a margin of 0.05 or more, against a bar
     of 99% and none; graph warm-up of basal-2.0-mini 164 -> 37 s on the RTX PRO 6000 and 269 -> 90 s on the H100,
-    whose compact rows compile the whole model either way),
+    whose compact rows compile the whole model either way; on basal-2.0-max the layer scope still changes those
+    compact rows' readouts on an H100: none of 2,000 single prompts byte-identical, the same top answer on 99.15%,
+    probabilities up to 0.087 apart, where basal-2.0-mini's and 4.5B's are identical),
     `--lean on|pass2` (one compiled layer function: faster start-up, slower
     under load), `--tree flex` (a FlexAttention mask for the branches of a request), `--readout-layer on`,
     `--state-cache-gb N` (a state cache across requests; 2.3.1: also for states that begin with a cached one, e.g.
