@@ -42,6 +42,10 @@ ORDERS = ("state_first", "candidates_first")
 LABEL = {"en": "Candidate", "pl": "Kandydat"}
 CHOICE = {"en": "Which {label} is the best match?", "pl": "Która pozycja najlepiej pasuje?"}
 MARGIN = 96  # tokens kept free for a question and its options when a whole list must fit one request (chunk 0)
+# chunk 0: one shared context only while the list's state has at most this many tokens. Every question of the request
+# reads the whole state, so past it requests of CHUNK answer the same list faster: a one-way model in --mode fast
+# (RTX PRO 6000, 8 Nov 2026) took 1.08x the time of chunks at 8.7k tokens, 1.36x at 17.7k, 2.7x at 40k, 6.2x at 84k
+SHARED_TOKENS = 16384
 
 
 def is_rank(q):
@@ -184,16 +188,19 @@ def questions(spec, idx, names):
 
 
 def fits(srv, state, spec, fields=None):
-    """Whether the whole list fits one request (chunk 0): its tokens within the server's context, and its prompts'
-    text within its --max-prompt-mb, counted as Server.check_prompts counts it (every prompt holds the shared state, so
-    a long list in one context can pass the context and not the text limit); True for a limit that is unknown."""
+    """Whether the whole list is read as one shared request (chunk 0): its state at most SHARED_TOKENS tokens, within
+    the server's context, and its prompts' text within its --max-prompt-mb, counted as Server.check_prompts counts it
+    (every prompt holds the shared state, so a long list in one context can pass the context and not the text limit);
+    True for a limit that is unknown."""
     idx = range(len(spec["cands"]))
     text, names = listing(spec["cands"], idx, spec["label"], spec["title"])
     whole = compose(state, text, spec["order"])
-    limit = getattr(srv, "context", None)
-    if limit:
-        n = len(srv.tok(whole, add_special_tokens=False).input_ids)
-        if n + len(srv.tok(spec["instructions"], add_special_tokens=False).input_ids) + MARGIN > limit[0]:
+    limit, tok = getattr(srv, "context", None), getattr(srv, "tok", None)
+    if tok is not None:
+        n = len(tok(whole, add_special_tokens=False).input_ids)
+        if n > SHARED_TOKENS:  # (every question reads the whole state: chunks of CHUNK are faster past this size)
+            return False
+        if limit and n + len(tok(spec["instructions"], add_special_tokens=False).input_ids) + MARGIN > limit[0]:
             return False
     check = getattr(srv, "check_prompts", None)
     if check is None:

@@ -25,8 +25,8 @@ Budgets (`levels`, one per depth, the last one repeats): "keep" (at most this ma
 with at least this probability, always at least one), "sure" (only the top branch when its probability is at least
 this), "chunk" (candidates per request). `pin`: node ids always kept at their level, also when a branch above them
 was pruned (a conversation's recently used pages, or its help center); `extra`: passage ids added to the last stage
-(e.g. a dense retriever's top passages). `final`: "top" (the choice shortlist, 0 = none), "chunk" (0 = one shared context when it fits the
-model's context), "multiply" (a passage's score times its page's), "choice_context" (basal/rank.py), "per_page"
+(e.g. a dense retriever's top passages). `final`: "top" (the choice shortlist, 0 = none), "chunk" (0 = one shared context when its
+state has at most rank.SHARED_TOKENS tokens and it fits the model's context and --max-prompt-mb), "multiply" (a passage's score times its page's), "choice_context" (basal/rank.py), "per_page"
 (passages per page by the page's rank, e.g. [[3, 0], [10, 10], [30, 3]]: every passage of the top 3 pages, the first
 10 of pages 4-10, the first 3 of pages 11-30).
 

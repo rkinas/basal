@@ -167,6 +167,20 @@ def test_rank_chunk_zero_keeps_one_shared_context_within_max_prompt():
     assert [len(b["questions"]) for b in srv.calls] == [120]
 
 
+@pytest.mark.parametrize("shared,sizes", [(3000, [50, 50, 20]), (10000, [120])])
+def test_rank_chunk_zero_reads_one_shared_context_up_to_shared_tokens(monkeypatch, shared, sizes):
+    """One shared context (chunk 0) only while its state has at most SHARED_TOKENS tokens: every question of the
+    request reads the whole state, so past that size requests of 50 answer the same list several times faster (a
+    one-way model in --mode fast). The 120 candidates here are ~4,600 tokens (the stand-in's tokenizer: a token per
+    character), within the context and --max-prompt-mb."""
+    monkeypatch.setattr(rank, "SHARED_TOKENS", shared)
+    srv = server(lambda t: 1.0)
+    srv.context, srv.max_prompt = (20000, "the model's context"), 4 * 2**20
+    out = run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 0,
+                                                       "candidates": CANDS}}})
+    assert [len(b["questions"]) for b in srv.calls] == sizes and len(out["answers"]["r"]["ranking"]) == 120
+
+
 @pytest.mark.parametrize("chunk,sizes", [(0, [50, 50, 20]), (None, [50, 50, 20]), (80, [80, 40]), (120, [120])])
 def test_rank_on_a_dual_model_never_reads_one_shared_context(chunk, sizes):
     """A dual model reads a request of several questions in header groups of at most 4, each re-reading the whole
