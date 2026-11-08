@@ -1,4 +1,4 @@
-# basal 2.5
+# basal 3.0
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--2.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-20-6acd1712a8e443c86cd576fc)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--omni--1.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-omni-10-6acea28e8b5baed2db475c1f)
@@ -8,6 +8,7 @@
 
 Inference engine and models for **basal-2.0** and **basal-omni-1.0**: small, fast, calibrated *typed-decision* models
 for Polish and English. The basal-omni models also take **images and audio** in a request (experimental).
+[PLACEHOLDER #255 part 2: the 3.0 launch models in this paragraph, first.]
 
 **What it is.** basal is inspired by *System 1* (fast, intuitive) decision models such as Jev: instead of a chatbot
 that writes an answer, the model reads a **state** (a message, a document, a case file, retrieved passages, an agent
@@ -24,73 +25,50 @@ answers, and triage with a confidence threshold that sends uncertain cases to a 
 
 ## Contents
 
-- [What is new in basal 2.5](#what-is-new-in-basal-25) · [Models](#models) · [Results](#results) · [Quick start](#quick-start) · [API](#api)
+- [What is new in basal 3.0](#what-is-new-in-basal-30) · [Upgrading from 2.x](docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Quick start](#quick-start) · [API](#api)
 - [Images and audio: basal-omni](#images-and-audio-basal-omni-experimental) · [MCP for agents](#mcp-basal-as-a-tool-for-agents) · [Documentation](#documentation)
 - [Limitations](#limitations) · [Previous releases](#previous-releases) · [Citation](#citation) · [Contributors](#contributors) · [License](#license)
 
-## What is new in basal 2.5
+## What is new in basal 3.0
 
-Released 2 November 2026. Default answers to decision requests are byte-identical to 2.4.1; what is new is opt-in
-unless a line says otherwise. All changes and the known limits: [WHATS_NEW](docs/WHATS_NEW.md).
+Released [PLACEHOLDER: the release date]. [PLACEHOLDER #255 part 2: the launch models in one or two sentences: what
+they are, where they run, the card link.] Answers to valid requests are byte-identical to 2.8.0, except the changes
+listed in [UPGRADING](docs/UPGRADING.md#answers-that-change), which also says what to check when you upgrade from 2.x.
+All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 
-2.5.1 (2 November 2026): `--prepared auto` now loads the start-up kernels shipped in the model repositories.
+- **Two packages**: `basal-engine`, the server (**uninstall 2.x's `basal` first**: [why](docs/UPGRADING.md#install-two-packages)),
+  and `basal-sdk`, the Python client alone (httpx only, `import basal_sdk`; `basal.client` keeps working with the
+  engine). From 3.0.0 both are published to PyPI, the TypeScript client `basal-client` to npm, and a `basal-serve`
+  container image to ghcr.io.
+- **New kinds of models**: dual models read a one-question request two-way and a request of several questions over a
+  state prefix read both ways once (`--dual-reading`); prefix-bidirectional models are served as they were trained.
+- **Requests and answers**: `GET /v1/capabilities` says what a server takes; `"errors": "per_question"` answers the
+  other questions when one is invalid; `"trace": true` says why each question got its answer; images and audio go as
+  `multipart/form-data` files; `extract` reads the lines of an invoice or an order (experimental); and
+  `--chat-classify on` answers an LLM gateway's "pick 1..n" chat prompt with one calibrated decision.
+- **Serving**: a response cache (`--response-cache-mb`); the state cache on disk, also after a restart
+  (`--state-cache-dir`); a stalled engine call fails its requests and `/health` says so (`--stall-s auto`, and
+  `--stall-exit on` for a supervisor); concurrent long requests at 1.7x (H100) to 3.6x (RTX PRO 6000) the throughput
+  at 8 clients (`--long-lane auto`; `eager` keeps 2.8's rule); a shorter start of the CUDA graph engine; `--mode fp8`
+  answers the same at every start; and the rare HTTP 500 with `--mode fast` and the state cache is fixed.
+- **basal-router**: bounded (`--max-requests`), checks API keys itself (`--api-keys`, `--max-requests-per-key`), and
+  sends a growing state to the replica that has its beginning cached (`--prefix-affinity`, `--state-holders`).
+- **Clients** (Python and TypeScript): a timeout per call, retries with jittered backoff, `fail_open`; the
+  TypeScript client runs in Cloudflare Workers and browsers.
+- **Calibration from production**: the decision log as calibration input, with an audit sample of requests for review
+  (`--log-requests`, `--review-sample`) and `basal-feedback`; `basal-calibrate` refits about 14x faster;
+  `basal-fold-temperature` puts a calibrated temperature into a checkpoint for other engines.
+- **Retrieval**: `basal-navigate` reads PDF documents and fits a calibrated cut-off for how many pages to open
+  (`basal-navigate calibrate`); MCP tools `navigate` and `read_page` search a tree through the server.
+- Thank you to Miłosz Kucharski for his pull requests, to Paweł Kiszczak, whose pull request the state cache's disk
+  tier is based on, and to Dariusz Koryto, whose design the decision log's audit sample follows.
 
-2.5.2 (3 November 2026): bug fixes; a question with an unknown `type` is now refused (HTTP 422) instead of
-answered as `choice`. [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-252).
-
-2.5.3 (4 November 2026): bug fixes; `basal-run --preset` works again, presets pick the Polish wording for short
-Polish text without diacritics, and `basal-attach` works on Windows without symlink rights.
-[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-253).
-
-2.5.4 (5 November 2026): bug fixes; malformed requests are refused before the run, request text cannot forge a turn,
-`basal-prepare` prepares the engine `basal-serve` runs, and the CLIs, the router and `--ui` handle inputs they
-failed on. [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-254).
-
-2.5.5 (6 November 2026): bug fixes; the client's API key goes with each request instead of into a shared HTTP client,
-SIGTERM runs `basal-serve`'s exit handlers, `basal-selfcheck` no longer passes a server it barely compared, and
-the CLIs, the MCP bridge and the GGUF export handle inputs they failed on.
-[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-255).
-
-2.6.0 (7 November 2026): bug fixes, most of them contributed. A client that disconnects cancels its request, behind
-basal-router too; files saved on Windows (BOM, UTF-16) are read; and every start answers the same: basal-2.0 in
-`--mode fast`, and basal-omni-pico on the RTX PRO 6000 Blackwell and in `--mode eager`. Some answers change, each to
-fix a bug: images, amounts written with special spaces, a typeset minus and a truncated Polish state are read as
-meant. 2.8.0 (8 November 2026): the 3.0 groundwork with answers unchanged. One calibration core, requests bounded before any[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-260).
-
-
-work, the long lane on by default (short requests no longer wait behind long documents), basal-run resumes an[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-260).
-
-
-interrupted run and stops when the server goes away, and your own calibration survives a model-card update. Fixes[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-260).
-
-
-from a second bug hunt; contributions from Dariusz Koryto, Rafal Wiktorowicz, Miłosz Kucharski and Marcin Brzeżański.[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-260).
-
-
-[WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-280).
-
-- **Changes on the default path**: in a request with task questions, a question named `<task>::<part>` is refused (HTTP
-  422, #59); error bodies gain `code` (#62); `GET /v1/models` lists the certified thresholds and the context (#64);
-  every response carries an `x-request-id` header (#68).
-- **basal-router**: replicas behind one port, routed by state (`--gpus 0,1`), cascades from a small to a bigger model
-  (`--escalate`), `--blend` and an LLM `--fallback`. [SERVING](docs/SERVING.md).
-- **Retrieval without an index** (*experimental*): the `rank` question type ranks thousands of candidates in one
-  request, and `basal-navigate` searches a document tree with it. [NAVIGATE](docs/NAVIGATE.md).
-- **Operations and start-up**: `GET /metrics` (Prometheus), a live web page (`--ui on`), HTTP 503 while the model warms
-  up, `--api-keys`, `--cors-origins`; `basal-prepare` and `--prepared auto` (basal-omni-1.0-mini 290 -> 172 s on an
-  H100 with empty caches, the same answers); torch.compile's cache survives a reboot.
-- **Answers you can rely on**: answer sets (`"coverage"`), an abstain flag with `max_error`, a second read (`--reread`),
-  and an option-order check and average (`basal-bench --order-check`, `--order-average`).
-- **More GPUs and engines**: basal-omni-1.0-ultra in `--mode fp8`, `nvfp4` and `int8` and on a 48 GB card
-  (`--quant-load cpu`); basal-omni-pico in the fast engine and on `--mode mlx`; basal-omni-1.1-max images and audio
-  through `--mode vllm`; LM Studio as a host for basal decision models (`basal-export-gguf --systemone`).
-- **APIs, clients and tools**: OpenAI's Decisions API (`POST /v1/decisions`), `AsyncBasal`, a TypeScript client,
-  presets, [LangChain / LlamaIndex / CrewAI tools](docs/SERVING.md#agent-frameworks-and-ready-question-sets-25);
-  `basal-attach`, `basal-agree`, `basal-finetune`, `basal-selfcheck` and `basal-interpolate`.
-- Thank you to Miłosz Kucharski, Paweł Kiszczak, Marcin Brzeżański, Dariusz Koryto, Grzegorz Stark, Michał Kardyś and
-  Grzegorz Brzezinka for their pull requests.
+2.x releases (2.5 to 2.8.0): [WHATS_NEW](docs/WHATS_NEW.md#what-is-new-in-basal-280).
 
 ## Models
+
+[PLACEHOLDER #255 part 2: the launch models first, with their parameters, use and repositories; the
+tables below are the models 3.0 also serves.]
 
 | model | params | use | Hugging Face |
 |---|---|---|---|
@@ -117,6 +95,8 @@ than latency, **mini** for high volumes, laptops and small GPUs, **basal-omni** 
 
 ## Results
 
+[PLACEHOLDER #255 part 2: the launch models' Werdykt numbers, before basal-2.0's.]
+
 [Werdykt](https://basal.si5.pl/benchmark/): 10 categories in Polish and English, 5,000 decisions whose items are
 not published, one protocol for every model. Each basal-2.0 model against the basal-1.5 model of the same size:
 
@@ -133,6 +113,8 @@ basal-1.5 (4.5B) and basal-1.5-max are measured on SGLang, their fastest configu
 
 ## Quick start
 
+[PLACEHOLDER #255 part 2: the quick start on the recommended launch model.]
+
 NVIDIA GPU, with [uv](https://docs.astral.sh/uv/) in a fresh environment:
 
 ```bash
@@ -146,7 +128,7 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
 - **Install torch first, from the CUDA 12.8 index**: a plain `pip install basal-engine` may take a torch built for a
   newer CUDA than your driver. DGX Spark and B300: the cu130 build ([docs/HARDWARE.md](docs/HARDWARE.md)).
 - **Upgrading from basal 2.x: `uv pip uninstall basal` first.** The package is now `basal-engine` (the same import and
-  commands), and the two share their files ([why](docs/INSTALL.md#nvidia-gpu-the-basal-engine-recommended)).
+  commands), and the two share their files. What else to check: [UPGRADING](docs/UPGRADING.md).
 - The first start in `--mode fast` compiles the model (several minutes); `--mode fast-nocompile` starts in seconds.
 
 Apple Silicon, with the native arm64 Python (`--python 3.12` can take an x86_64 one under Rosetta) and no torch step:
@@ -254,7 +236,7 @@ claude mcp add --transport http basal http://127.0.0.1:8000/mcp     # Claude Cod
 | [OMNI](docs/OMNI.md) · [HARDWARE](docs/HARDWARE.md) · [OLD_GPUS](docs/OLD_GPUS.md) | basal-omni on the engine; which mode on which GPU; GTX 10xx, RX 480 / 580, Iris Xe with llama.cpp's Vulkan backend |
 | [FORMATS](docs/FORMATS.md) · [FORMAT2](docs/FORMAT2.md) · [SOAM](docs/SOAM.md) | prompt formats, option orders and calibration files; the runtime contract; shared-state packing |
 | [PORTS](docs/PORTS.md) · [GGUF](docs/GGUF.md) · [QUANTIZATION](docs/QUANTIZATION.md) | MLX and GGUF ports; FP8 and other low precision |
-| [WHATS_NEW](docs/WHATS_NEW.md) · [CONTRIBUTING](CONTRIBUTING.md) · [basal-1.0 report](docs/basal-1.pdf) | every release's changes; development commands, checks and release-note fragments; the basal-1.0 technical report |
+| [WHATS_NEW](docs/WHATS_NEW.md) · [UPGRADING](docs/UPGRADING.md) · [CONTRIBUTING](CONTRIBUTING.md) · [basal-1.0 report](docs/basal-1.pdf) | every release's changes; upgrading from 2.x to 3.0; development commands, checks and release-note fragments; the basal-1.0 technical report |
 
 **Community projects:** [basal-lite](https://github.com/lukaszpodgorski-pl/basal-lite) by @lukaszpodgorski-pl serves basal
 models from a stock `vllm serve` through a thin client (community-maintained, not verified by us).
