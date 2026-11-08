@@ -23,6 +23,9 @@ What it keeps, and why:
 - the logged request as it was sent (its "request": the server needs --log-requests), with its "group" when it has
   one, its questions reduced to the labelled ones.
 Every line or label left out is counted and said; a label whose id names no kept request, or several, is named.
+A label names a request by either of its ids: the labels of one request are merged, so it is written once, and a
+question they answer differently is left out and named (by the request's id as written: the body's, else its
+request id).
 """
 import argparse
 import json
@@ -128,23 +131,36 @@ def join(log_path, labels_path, serving="latest"):
     by_id = {}
     for n, r in kept:
         for ident in {str(r["request_id"]), *((str(r["id"]),) if r.get("id") is not None else ())}:
-            by_id.setdefault(ident, []).append((n, r))
-    out, unmatched, ambiguous, unknown = [], [], [], []
+            by_id.setdefault(ident, []).append(r)
+    # each label resolved to the kept request it names (kept lines are one per request_sha256), by either of its ids,
+    # so that the labels of one request are merged, and checked against each other, whichever id they used
+    named, unmatched, ambiguous = OrderedDict(), [], []
     for ident, (n, gold) in labels.items():
         hits = by_id.get(ident, [])
         if not hits:
             unmatched.append(ident)
-            continue
-        if len({r["request_sha256"] for _, r in hits}) > 1:
+        elif len({r["request_sha256"] for r in hits}) > 1:
             ambiguous.append(ident)
-            continue
-        req, extra = labelled(hits[0][1], gold)
-        unknown += [(ident, q) for q in extra]
+        else:
+            named.setdefault(hits[0]["request_sha256"], (hits[0], []))[1].append((ident, gold))
+    out, unknown, clashes = [], [], set()
+    for line, golds in named.values():
+        name = str(line["id"] if line.get("id") is not None else line["request_id"])  # as labelled() writes it
+        gold, bad = {}, {q for ident, _ in golds for i, q in conflicts if i == ident}  # (two labels of one id)
+        for _, g in golds:
+            for q, v in g.items():
+                if q in gold and gold[q] != v:
+                    bad.add(q)
+                gold.setdefault(q, v)
+        clashes |= {(name, q) for q in bad}
+        req, extra = labelled(line, {q: v for q, v in gold.items() if q not in bad})
+        unknown += [(name, q) for q in extra]
         if req["questions"]:
             out.append(req)
     report = {"log_lines": len(lines), "kept_lines": len(kept), "dropped": dict(dropped), "labels": len(labels),
               "labelled_requests": len(out), "labelled_decisions": sum(len(r["questions"]) for r in out),
-              "unmatched": unmatched, "ambiguous": ambiguous, "unknown_questions": unknown, "conflicts": conflicts,
+              "unmatched": unmatched, "ambiguous": ambiguous, "unknown_questions": unknown,
+              "conflicts": sorted(clashes),
               "serving": json.loads(chosen) if chosen else None,
               "servings": dict(Counter(serving_key(r) for _, r in lines))}
     return out, report

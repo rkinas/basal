@@ -66,6 +66,25 @@ def test_labels_that_are_ambiguous_conflicting_or_name_other_questions(tmp_path)
     assert [list(r["questions"]) for r in out] == [["dept"]]
 
 
+def test_labels_of_one_request_by_its_two_ids_are_one_request(tmp_path):
+    """A request is named by its request id or its body's id: labels by both are merged into one labelled request,
+    and a question they disagree on is a conflict, left out (each label was its own request, twice, with both golds).
+    A question two labels of one id disagree on stays out when the other id agrees with one of them."""
+    log = [line("http-1", "a", own_id="body-1"), line("http-2", "b", own_id="body-2")]
+    labels = [{"id": "http-1", "gold": {"late": "yes"}}, {"id": "body-1", "gold": {"late": "no", "dept": "tech"}},
+              {"id": "body-2", "gold": {"late": "yes"}}, {"id": "body-2", "gold": {"late": "no"}},
+              {"id": "http-2", "gold": {"late": "yes", "dept": "billing"}}]
+    out, rep = F.join(*files(tmp_path, log, labels))
+    assert [(r["id"], {q: v["gold"] for q, v in r["questions"].items()}) for r in out] == [
+        ("body-1", {"dept": "tech"}), ("body-2", {"dept": "billing"})]
+    assert rep["conflicts"] == [("body-1", "late"), ("body-2", "late")]
+    assert rep["labelled_requests"] == 2 and rep["labelled_decisions"] == 2
+    agree = [{"id": "http-1", "gold": {"late": "yes"}}, {"id": "body-1", "gold": {"late": "yes", "dept": "tech"}}]
+    out, rep = F.join(*files(tmp_path, log, agree))
+    assert [(r["id"], {q: v["gold"] for q, v in r["questions"].items()}) for r in out] == [
+        ("body-1", {"late": "yes", "dept": "tech"})] and rep["conflicts"] == []
+
+
 def test_the_latest_or_the_most_frequent_configuration(tmp_path):
     other = {**SERVING, "model": "m2"}
     log = [line("r1", "a"), line("r2", "b"), line("r3", "c", serving=other)]

@@ -431,9 +431,10 @@ basal-calibrate labelled.jsonl --model ... --mode ... --out CALIBRATION.json
     them);
   - one line per request: a response-cache hit and a request logged twice are kept once.
 
-  A label's `id` is the request's `X-Request-Id` (as the response header returns it) or the body's own `id`. What
-  it leaves out is counted on stderr (and in `--report FILE`): unsampled lines, other configurations, repeats,
-  labels it could not match, questions two labels answer differently.
+  A label's `id` is the request's `X-Request-Id` (as the response header returns it) or the body's own `id`; the
+  labels of one request, by either id, are merged into its one labelled request. What it leaves out is counted on
+  stderr (and in `--report FILE`): unsampled lines, other configurations, repeats, labels it could not match,
+  questions two labels of one request answer differently.
 - **Then calibrate with the same model and mode** as the log's serving configuration (`basal-feedback` prints it).
   basal-calibrate reads the requests through the model again and fits as on any labelled file.
 
