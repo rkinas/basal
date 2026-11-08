@@ -121,7 +121,7 @@ import time
 
 from .metrics import prometheus
 from .request import MAX_BODY_BYTES, error_object, is_multipart, limit_body, named_options, parse_body, text_of
-from .trace import routed, skipped as skip_trace
+from .trace import _f as fmt, routed, skipped as skip_trace
 
 LOAD_FACTOR = 1.25
 VNODES = 64
@@ -858,10 +858,20 @@ class Router:
             elif members:  # only one model answered (or has a weight): its answer as it is
                 answers[q] = dict(members[0][2], blend={"models": [members[0][1]], "weights": [members[0][0]]})
                 why = f"the answer of {members[0][1]}, the only model of the blend that answered"
-            if members and traces_of(resp) is not None:
-                t = routed(answers[q], "")
-                t["reason"] = f"{why}: {t['chosen']!r} at {answers[q]['confidence']:.4f}, not calibrated"
-                resp["trace"][q] = t
+            traces = traces_of(resp)
+            if members and traces is not None:
+                if len(members) == 1 and members[0][2] is a and isinstance(traces.get(q), dict):
+                    # (the first replica's own answer, unchanged: calibrated, its certified fields kept, and so its trace)
+                    traces[q] = dict(traces[q], reason=f"{traces[q].get('reason')}; the only model of the blend that "
+                                                       f"answered")
+                else:
+                    t = routed(answers[q], "")
+                    conf = answers[q].get("confidence")
+                    conf = conf if isinstance(conf, (int, float)) and not isinstance(conf, bool) else \
+                        top_probability(answers[q])
+                    note = ", not calibrated" if answers[q].get("calibrated") is False else ""
+                    t["reason"] = f"{why}: {t['chosen']!r} at {fmt(conf)}{note}"
+                    traces[q] = t
             self.blended[len(members)] = self.blended.get(len(members), 0) + 1
         return json.dumps(resp, ensure_ascii=False).encode()
 

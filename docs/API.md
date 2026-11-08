@@ -158,11 +158,14 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   `reason` only. `trace` must be `true` or `false` (else 422). On `/v1/systemone` and `/v1/basal`, and through
   basal-router, where each trace is that of the answer returned: an answer a `--escalate` level replaced has that
   level's trace, its `reason` followed by why it was escalated (`"...; escalated to level 2 (<model>): level 1's top
-  probability 0.6000 is below 0.8"`); a `--blend` answer and a `--fallback` LLM's answer have their options,
-  probabilities and choice, no `threshold` (they are not calibrated) and a `reason` that says which models gave them;
-  and a question the router's `ask_if` over the final answers now skips has a `skip` trace, one it now asks the trace
-  of that answer. The Python and
-  TypeScript clients take `trace=True` / `{ trace: true }` per call and give each answer its trace under `"trace"`.
+  probability 0.6000 is below 0.8"`); a `--blend` answer has its options, probabilities and choice, no `threshold`
+  and a `reason` that says which models gave it (and that a blend of several is not calibrated), except that when no
+  other model of the blend answered, the first replica's answer comes back unchanged with its own trace, its `reason`
+  followed by `"; the only model of the blend that answered"`; a `--fallback` LLM's answer has its options,
+  probabilities and choice, no `threshold` (it is not calibrated) and a `reason` that names the LLM; and a question
+  the router's `ask_if` over the final answers now skips has a `skip` trace, one it now asks the trace of that answer.
+  The Python and TypeScript clients take `trace=True` / `{ trace: true }` per call and give each answer its trace
+  under `"trace"`.
 - **Review sample (3.0)**: a server started with `--review-sample P` marks `"review": true` on the automated answers
   of a uniform sample of requests (rate P, drawn by a keyed hash of the request's `id` or `X-Request-Id`), for a person
   to check: their labels are what a calibration on production decisions can use

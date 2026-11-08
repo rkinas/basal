@@ -6,6 +6,7 @@ import asyncio
 import json
 
 import httpx
+import pytest
 from starlette.testclient import TestClient
 from test_router import FB, LLM, llm_reply
 
@@ -24,18 +25,20 @@ def _choice(p_a):
 
 def replica(conf):
     """Replicas that check the gates, skip as basal-serve does and send basal-serve's trace with "trace": true:
-    conf[replica][question] = P(a)."""
+    conf[replica][question] = P(a), or the answer itself (a dict); conf[replica] None: the replica answers 503."""
     def handler(req):
         base = f"{req.url.scheme}://{req.url.host}"
         if req.url.path == "/health":
             return httpx.Response(200, json={"status": "ok"})
         if base == LLM.rsplit("/", 1)[0]:
             return httpx.Response(200, json=llm_reply("B"))
+        if conf.get(base, {}) is None:
+            return httpx.Response(503, json={"error": "out of memory", "code": "OUT_OF_MEMORY"})
         body = json.loads(req.content)
         qs = body["questions"]
         items = S.to_items(body["state"], qs)
         gates = S.ask_gates(qs, items)
-        answers = {q: _choice(conf[base][q]) for q in qs}
+        answers = {q: dict(conf[base][q]) if isinstance(conf[base][q], dict) else _choice(conf[base][q]) for q in qs}
         out = {"model": "model-" + req.url.host, "answers": answers, "usage": {"questions": len(qs)}}
         skipped = S.skip_answers(answers, gates, items)
         if skipped:
@@ -87,6 +90,44 @@ def test_a_blended_answer_has_a_trace_of_the_blend():
     explains(out)
     t = out["trace"]["x"]
     assert t["threshold"] is None and t["action"] == "answer" and "blend" in t["reason"]
+
+
+def test_a_blend_whose_other_models_are_down_keeps_the_first_replicas_trace():
+    """The only member is the first replica's own answer, returned unchanged (calibrated, its certified fields kept):
+    its trace stays, threshold included, with a note that it was the only model of the blend that answered."""
+    first = trace_of({"x": q()}, {"x": _choice(0.6)}, {})["x"]
+
+    def certified(handler):  # (the first replica's trace with a threshold, to see that the router keeps it)
+        def h(req):
+            r = handler(req)
+            if req.url.host == "small" and req.url.path != "/health":
+                out = json.loads(r.content)
+                out["trace"]["x"]["threshold"] = 0.7
+                return httpx.Response(200, json=out)
+            return r
+        return h
+    transport = httpx.MockTransport(certified(replica({SMALL: {"x": 0.6}, MID: None}).handler))
+    rt = R.Router([SMALL], transport=transport, blend=[([MID], 1.0)], blend_weight=1.0)
+    out = ask(rt, {"x": q()}, trace=True)
+    assert out["answers"]["x"]["choice"] == "a" and out["answers"]["x"].get("calibrated") is not False
+    assert out["trace"]["x"] == dict(first, threshold=0.7,
+                                     reason=first["reason"] + "; the only model of the blend that answered")
+
+
+@pytest.mark.parametrize("confidence", ["missing", None])
+def test_a_blend_member_without_a_confidence_is_answered(confidence):
+    """The first replica has weight 0, so the other pool's answer is the only member; it has no confidence (or null):
+    the trace reads its top probability, and says "not calibrated" only of an answer that says so."""
+    other = {"type": "choice", "choice": "b", "probabilities": {"a": 0.25, "b": 0.75}}
+    if confidence is None:
+        other["confidence"] = None
+    rt = R.Router([SMALL], transport=replica({SMALL: {"x": 0.6}, MID: {"x": other}}), blend=[([MID], 1.0)],
+                  blend_weight=0.0)
+    out = ask(rt, {"x": q()}, trace=True)
+    assert out["answers"]["x"]["choice"] == "b"
+    t = out["trace"]["x"]
+    assert t["chosen"] == "b" and t["probabilities"] == {"a": 0.25, "b": 0.75} and t["threshold"] is None
+    assert t["reason"] == "the answer of model-mid, the only model of the blend that answered: 'b' at 0.7500"
 
 
 def test_a_fallback_answer_has_a_trace_of_the_fallback():
