@@ -891,6 +891,15 @@ signs of Polish (diacritics, common words such as `nie`, `jest`, `czy`, also typ
 English words. A preset holds plain HTTP-API questions, so it is a starting point: copy one and edit it for your own
 rules.
 
+**Thresholds (3.0).** No preset comes with certified thresholds, for any model. The thresholds the presets use (the
+guard policies' `act_at`, `review_at` and severity levels, and `route`'s `min_confidence`) are hand-picked defaults,
+not certified for a model; `triage`, `moderation` and `compliance` return the answers and leave the threshold to you.
+For a certified decision, pass `max_error` (`preset(state, name, max_error=0.05)`, and the same in `guard` and
+`route`): the server then marks an answer `abstain` below the threshold that the model's calibration certifies for
+that question type (`certified` in `GET /v1/models`, [CALIBRATION.md](CALIBRATION.md)). That calibration was fitted on
+the model's own calibration data, not on these questions, so check the result on your own labelled data (for example
+with `basal-calibrate`) before you rely on it.
+
 ### Guardrails and routing (2.5)
 
 | preset | questions |
@@ -923,7 +932,7 @@ else `guard_input`); a battery of your own, or an intentional part of one, is na
 **Where the thresholds come from.** Two modes:
 
 - *Hand-picked* (default): a hazard acts at probability `act_at` (0.5 `strict`, 0.85 `permissive`) and goes to review from
-  `review_at` (0.15 and 0.5). These are starting values; they are not certified.
+  `review_at` (0.15 and 0.5). These are starting values picked by hand; they are not certified for any model (3.0).
 - *Certified*: `b.guard(state, max_error=0.05)` (and `b.route(state, max_error=0.05)`) asks every question with
   `max_error`, so the server marks an answer `abstain` when its confidence is below the threshold the model's
   calibration certifies for that error target and question type ([CALIBRATION.md](CALIBRATION.md)). An abstaining answer
@@ -933,7 +942,8 @@ else `guard_input`); a battery of your own, or an intentional part of one, is na
   covers each question's own confidence on data like the calibration's, not the whole battery or your traffic.
 
 `route_intent` without `max_error` sends the request to `human` when the intent's confidence is below
-`min_confidence` (default 0.6). The default intents are examples: copy the preset and put your own routes in `intent`.
+`min_confidence` (default 0.6, picked by hand, not certified). The default intents are examples: copy the preset and put
+your own routes in `intent`.
 
 TypeScript: `await basal.guard(text, {kind: "input", policy: "strict", maxError: 0.05})` and `await basal.route(text)`
 (`clients/typescript`; the pure functions `guard(answers, policy, maxError)` and `route(answers)` are exported too).

@@ -46,6 +46,11 @@ const full = await basal.request(ticket, { q: { type: "noul", instructions: "Is 
 full.usage.skipped;
 ```
 
+The presets' thresholds (the guard policies and `route`'s `minConfidence`) are hand-picked defaults, not certified for
+a model. For a certified decision pass `maxError` (`preset(state, name, lang, maxError)`, `guard` and `route`): it
+uses the model's calibration (`certified` in `GET /v1/models`), which was not fitted on these questions, so check it on
+your own labelled data ([SERVING.md](../../docs/SERVING.md#guardrails-and-routing-25)).
+
 Per-request fields (`facts`, `think`, `early_exit`, `lang`, `detail`, `media`, `images`, `trace`, `errors`, and any
 other field, sent as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel, the call's
 own `timeout` and `failOpen` (below), and `files` (media as files, below). Question fields `ask_if`,
