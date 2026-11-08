@@ -113,7 +113,7 @@ import sys
 import time
 
 from .metrics import prometheus
-from .request import MAX_BODY_BYTES, limit_body, named_options, parse_body, text_of
+from .request import MAX_BODY_BYTES, is_multipart, limit_body, named_options, parse_body, text_of
 
 LOAD_FACTOR = 1.25
 VNODES = 64
@@ -842,6 +842,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
             return JSONResponse(overloaded_body(request.url.path, e), status_code=503, headers={"Retry-After": "1"})
         try:
             headers = {"content-type": "application/json", **key_headers(request.headers.raw)}
+            if is_multipart(request.headers.get("content-type")):  # (media as parts: to a replica as it came, by load)
+                headers["content-type"] = request.headers["content-type"]
             if request.scope.get("basal.request_id"):  # (request_ids below: the client's, or one it made)
                 headers["x-request-id"] = request.scope["basal.request_id"]
             try:

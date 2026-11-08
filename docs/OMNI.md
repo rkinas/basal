@@ -354,7 +354,8 @@ p95 to 5.2 s (mini) and 13.8 s (max), because short requests queue behind long o
 [above](#vllm---mode-vllm)) loads the model with Gemma 4's image and audio encoders
 and its processor (install `basal[media]`: pillow, soundfile, scipy, torchvision matching torch). A request may then
 carry `"media": [{"type": "image" | "audio", "data": "<base64>"}]`, `"detail": "default" | "high"` (280 or 1,120
-image tokens) and `"lang": "pl" | "en"`; see `basal/media.py` for the formats and limits. The media go where the state
+image tokens) and `"lang": "pl" | "en"`; see `basal/media.py` for the formats and limits. From 3.0 the media may also
+go as files: a `multipart/form-data` request with a `request` part and `media` parts ([API.md](API.md#request)). The media go where the state
 text goes, before it (`prompt.media_messages`), the prompt the basal-omni evaluation reads media with. Since 2.3 the
 image and audio encoders run once per request and the media and state run once for all its questions (above).
 Answers carry `"calibration": "text"`, and `usage.media` counts the items and their tokens.

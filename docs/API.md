@@ -43,6 +43,22 @@ URL (the official SDK was not tested). `POST /v1/basal` is the same endpoint; th
 }
 ```
 
+**Media as files (3.0).** `/v1/systemone` and `/v1/basal` also take `multipart/form-data`, so images and audio go as
+files instead of base64 inside the JSON: a part named `request` is the request as JSON (`Content-Type:
+application/json`), and every part named `media` is one item, an image or a clip by its `Content-Type` (`image/...`,
+`audio/...`), after any `media` the JSON gives, in order. The parts are read into the same media items as base64, so
+the answer, `--max-body-mb` (the whole body, before it is read), the media limits and checks (at most 8 items of 20 MB,
+the pixel limit, the EXIF orientation, transparency, animated or multi-page images refused) and the decision log key
+are those of the same request sent as JSON. A part of another name, a second `request`, a media part of another type,
+`images` with media parts, or a body that is not multipart answers 422 with the reason; `/v1/decisions` takes JSON only
+(400). basal-router passes such a request on as it came, routed by load (it reads no parts, so `--escalate`,
+`--blend`, `--fallback` and `--route` apply to JSON requests only).
+
+```bash
+curl -s http://127.0.0.1:8000/v1/systemone -F 'media=@photo.jpg;type=image/jpeg' \
+  -F 'request={"state": "", "questions": {"receipt": {"type": "noul", "instructions": "A receipt?"}}};type=application/json'
+```
+
 2–255 options per question for prompt-format-2 models (basal-2.0), 2–10 for prompt-format-1 models (basal-1.0 to 1.5);
 `ollama` mode: at most 20 (see [FORMATS.md](FORMATS.md)). Several questions per request are answered over
 one shared state (SOAM); asking them in one request is faster than separate requests and gives the same answers.

@@ -60,7 +60,8 @@ from .textio import read_text
 from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import default_fast as gdn_default_fast, is_gdn, refused as gdn_refused
 from . import rank, tasks
-from .request import MAX_BODY_BYTES, check_json, limit_body, named_options, request_json, text_of
+from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, named_options,
+                      request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
                      lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
                      model_option_isolation, model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request,
@@ -3670,7 +3671,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         return JSONResponse(body, status_code=status, headers=retry(e))
 
 
-    def route(answer, error):
+    def route(answer, error, multipart=False):
         """A decision route: the body read once (request_json) within --max-requests (a Slot taken before it is
         read: a request beyond them is refused before its body is read, and one admitted keeps its place until its
         serve takes it over: ADMITTED), answer(body) -> its JSON response, error(e) -> the response of a failure; every
@@ -3683,7 +3684,14 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             slot = None
             try:
                 slot = Slot(srv) if hasattr(srv, "overloaded") else None  # (a server stand-in without the cap)
-                body = await request_json(request)
+                ctype = request.headers.get("content-type", "")
+                if is_multipart(ctype):  # (3.0: the JSON request and its media as parts, /v1/systemone and /v1/basal)
+                    if not multipart:
+                        raise RequestError("multipart/form-data is taken on /v1/systemone and /v1/basal; this route "
+                                           "takes JSON")
+                    body = request._json = multipart_body(await request.body(), ctype)  # (--ui reads it there)
+                else:
+                    body = await request_json(request)
                 cache = getattr(srv, "response_cache", None)
                 if cache is not None:  # --response-cache-mb: the bytes of the same request answered before
                     record = request.scope.get("basal.api_key")  # (--api-keys: the key protect matched; never shared)
@@ -3728,7 +3736,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         status = 400 if isinstance(logged(e), RequestError) else http_status(e)
         return JSONResponse(dec.error_body(e, status), status_code=status, headers=retry(e))
 
-    systemone, decisions = route(lambda body: srv.serve(body), failed), route(as_decision, decision_failed)
+    systemone, decisions = route(lambda body: srv.serve(body), failed, multipart=True), route(as_decision,
+                                                                                             decision_failed)
 
     async def models(_):
         return JSONResponse(models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps,

@@ -126,6 +126,98 @@ async def request_json(request):
         raise RequestError(f"the request body is not valid JSON: {e}") from None
 
 
+MAX_PARTS = 16  # parts of a multipart request (one "request" and at most media.MAX_ITEMS files fit)
+MEDIA_TYPES = {"image": "image", "audio": "audio"}  # a media part's Content-Type major type -> its media item type
+
+
+def is_multipart(content_type):
+    return (content_type or "").split(";")[0].strip().lower() == "multipart/form-data"
+
+
+def _param(header, value, param):
+    """A parameter of a MIME header value (quoted or not, RFC 2231 forms too), None without it."""
+    from email.message import Message
+    m = Message()
+    m[header] = value
+    v = m.get_param(param, header=header)
+    if isinstance(v, tuple):  # (an RFC 2231 value: charset, language, text)
+        from email.utils import collapse_rfc2231_value
+        v = collapse_rfc2231_value(v)
+    return v
+
+
+def read_multipart(raw, content_type):
+    """A multipart/form-data body (bytes) -> [(name, Content-Type or None, bytes)], in order; RequestError when it is
+    not one (no boundary, a part without its headers' end, no closing boundary, more than MAX_PARTS parts)."""
+    boundary = _param("content-type", content_type, "boundary")
+    if not boundary:
+        raise RequestError("a multipart/form-data request needs a boundary in its Content-Type")
+    sep = b"--" + boundary.encode("latin-1", "replace")
+    pos = raw.find(sep)
+    if pos < 0:
+        raise RequestError("the multipart body has no part (its boundary is not in it)")
+    pos += len(sep)
+    parts = []
+    while not raw.startswith(b"--", pos):  # (the closing boundary ends with "--")
+        if not raw.startswith(b"\r\n", pos):
+            raise RequestError("the multipart body is malformed (a boundary not followed by a line break)")
+        end = raw.find(b"\r\n" + sep, pos + 2)
+        if end < 0:
+            raise RequestError("the multipart body has no closing boundary")
+        head, gap, data = raw[pos + 2:end].partition(b"\r\n\r\n")
+        if not gap:
+            raise RequestError("a multipart part has no blank line after its headers")
+        headers = {}
+        for line in head.decode("utf-8", "replace").split("\r\n"):
+            k, colon, v = line.partition(":")
+            if colon:
+                headers[k.strip().lower()] = v.strip()
+        disposition = headers.get("content-disposition", "")
+        if disposition.split(";")[0].strip().lower() != "form-data":
+            raise RequestError("a multipart part needs Content-Disposition: form-data with a name")
+        parts.append((_param("content-disposition", disposition, "name"), headers.get("content-type"), data))
+        if len(parts) > MAX_PARTS:
+            raise RequestError(f"a multipart request has at most {MAX_PARTS} parts")
+        pos = end + 2 + len(sep)
+    return parts
+
+
+def multipart_body(raw, content_type):
+    """A multipart/form-data decision request (3.0) -> the JSON body it stands for: the part named "request" is the
+    request as JSON (application/json; without "media", or with media items that come first), and every part named
+    "media" is one media item, its type from its Content-Type (image/... or audio/...), its bytes base64-encoded as
+    in a JSON request, so every check, limit and the decision log key are those of the same request sent as JSON."""
+    import base64
+    body, media = None, []
+    for name, ctype, data in read_multipart(raw, content_type):
+        if name == "request":
+            if body is not None:
+                raise RequestError('a multipart request has one part named "request"')
+            if ctype and ctype.split(";")[0].strip().lower() not in ("application/json", "text/plain"):
+                raise RequestError('the "request" part is the request as JSON (Content-Type application/json)')
+            body = read_json(data)
+            if not isinstance(body, dict):
+                raise RequestError('the "request" part must be a JSON object')
+        elif name == "media":
+            kind = MEDIA_TYPES.get((ctype or "").split("/")[0].strip().lower())
+            if kind is None:
+                raise RequestError(f"media part {len(media)}: its Content-Type must be image/... or audio/..., not "
+                                   f"{ctype!r}")
+            media.append({"type": kind, "data": base64.b64encode(data).decode("ascii")})
+        else:
+            raise RequestError(f'a multipart part is named "request" (the JSON request) or "media" (a file), not '
+                               f"{name!r}")
+    if body is None:
+        raise RequestError('a multipart request needs a part named "request" (the request as JSON)')
+    if media:
+        if body.get("images") is not None:
+            raise RequestError('give media or images, not both (the media parts are "media")')
+        if body.get("media") is not None and not isinstance(body["media"], list):
+            raise RequestError('"media" must be a list')
+        body["media"] = list(body.get("media") or []) + media
+    return body
+
+
 def parse_body(raw):
     """A request body read once for basal-router (routing, the cascade, the blend, the fallback): the JSON object, or
     None when it is not one basal-serve would take (not JSON, not an object, nested too deeply, a lone surrogate); the
