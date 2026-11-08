@@ -133,6 +133,20 @@ def test_page_and_state_show_every_replica():
         assert [x["ui"] for x in d2["replicas"]] == ["on", "off", "on"]
 
 
+def test_now_is_on_the_clock_of_the_rows(monkeypatch):
+    """As basal-serve's page: "now" and the rows' times come from one clock, so a wall clock that runs behind
+    perf_counter (Windows: by up to a timer tick; here by half a second) puts no row after "now"."""
+    rt, ui = ui_router()
+    with TestClient(R.app(rt, poll_s=3600, ui=ui)) as c:
+        asyncio.run(rt.poll())
+        c.post("/v1/systemone", json={"state": "Doc", "questions": {}})
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() - 0.5)
+        d = c.get("/ui/state").json()
+    (row,) = d["recent"]
+    assert d["started"] <= row[0] <= d["now"]
+
+
 def test_state_is_read_at_most_once_a_second_per_key_and_never_shared_across_keys():
     asked = {}
     rt, ui = ui_router(ui={n: "key" for n in NAMES}, asked=asked)

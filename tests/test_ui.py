@@ -149,7 +149,7 @@ def test_counters_start_at_zero_and_record_metadata_only():
     assert [row[1:3] for row in rows] == [["/v1/systemone", 422]] * 2 + [["/v1/decisions", 200], ["/v1/basal", 200]] + \
         [["/v1/systemone", 200]] * 3
     assert [row[4:] for row in rows] == [[None, None], [None, None], [2, 5], [1, 2], [1, 2], [1, 2], [1, 2]]
-    assert all(row[3] > 0 and s["ready_at"] <= row[0] <= s["now"] for row in rows)
+    assert all(row[3] >= 0 and s["ready_at"] <= row[0] <= s["now"] for row in rows)  # (>= 0: a Windows timer tick)
     assert t["latency"]["p50"] > 0 and t["w10"]["n"] == 7 and t["rate10"] > 0
     text = r.text
     # request text never reaches the state; words only: a number of the request (1240) can be a digit run of a timing
@@ -163,6 +163,22 @@ def test_counters_start_at_zero_and_record_metadata_only():
     assert not any("1240" in x for x in strings(s))  # nor in a string value (the state's numbers are timings)
     _, u2, _ = app_of()  # a new server starts at zero
     assert json.loads(u2.state({"requests": 0, "failed": 0, "seconds": 0.0}))["recent"] == []
+
+
+def test_now_is_on_the_clock_of_the_rows(monkeypatch):
+    """"now" and the rows' times come from one clock (wall0 + perf_counter): a wall clock that runs behind perf_counter
+    (on Windows by up to a timer tick; here by half a second) puts no row after "now"."""
+    srv, u, app = app_of()
+
+    async def go(c):
+        assert (await c.post("/v1/systemone", json=BODY)).status_code == 200
+        real = time.time
+        monkeypatch.setattr(time, "time", lambda: real() - 0.5)
+        fresh(u)
+        return (await c.get("/ui/state")).json()
+    s = asyncio.run(on(srv, app, go))
+    (row,) = s["recent"]
+    assert s["ready_at"] <= row[0] <= s["now"]
 
 
 def test_state_is_built_at_most_once_a_second(monkeypatch):

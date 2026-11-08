@@ -250,7 +250,9 @@ class RouterUI:
         if scripts:
             features["route"] = {"scripts": scripts, "requests": dict(sorted(rt.scripts.items()))}
         d = {
-            "now": round(time.time(), 3), "started": round(self.wall0, 3), "uptime": round(up, 3),
+            # "now" on the rows' clock (wall0 + perf_counter), as basal/ui.py: no row ends after it
+            "now": round(self.wall0 + time.perf_counter() - self.perf0, 3), "started": round(self.wall0, 3),
+            "uptime": round(up, 3),
             "version": self.version,
             "router": {"replicas": len(rt.replicas), "ready": len(rt.ready), "in_flight": sum(rt.load.values()),
                        "load_factor": rt.factor},

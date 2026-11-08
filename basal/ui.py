@@ -486,7 +486,10 @@ class UI:
         if cache is not None:
             self.cache = cache.stats(blocking=False) or self.cache  # never waits for the engine's lock
         d = {
-            "now": round(time.time(), 3), "started": round(self.started, 3), "ready_at": round(self.wall0, 3),
+            # "now" on the rows' clock (wall0 + perf_counter): time.time() can disagree with it by a timer tick
+            # (Windows), and a row would then end after "now"
+            "now": round(self.wall0 + time.perf_counter() - self.perf0, 3), "started": round(self.started, 3),
+            "ready_at": round(self.wall0, 3),
             "uptime": round(up, 3),
             "status": {"state": "ready", "model": srv.name, "source": a.model, "revision": revision(srv, a),
                        "mode": self.mode, "version": self.version, "think": getattr(a, "think", "off"),
