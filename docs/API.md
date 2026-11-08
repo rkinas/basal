@@ -401,7 +401,11 @@ basal-2.0 models do not ship one, and the server refuses evidence requests for t
 
 **Task types** (*experimental*, 2.1): `classify`, `verify`, `compress` and `extract` (a JSON schema) are accepted as
 question types next to the others in the same request. They are expanded into `choice` / `noul` / `multi` decisions over
-the shared state and answered in the shapes described in [TASKS.md](TASKS.md).
+the shared state and answered in the shapes described in [TASKS.md](TASKS.md). `extract`'s list fields (3.0: arrays of
+strings, numbers or objects, such as invoice lines) are **experimental** and often get the items wrong: on the
+project's line-items set, basal-omni-1.0-mini (8 November 2026) got 11 of 54 items fully right. Accuracy depends on
+the model; check them on your own documents, and when the exact items matter, extract one item at a time or ask
+explicit questions ([TASKS.md](TASKS.md#list-fields-line-items-30) has the numbers).
 
 **Rank** (*experimental*, 2.5): `{"type": "rank", "instructions": "Does {candidate} answer the question?",
 "candidates": {...} | [...]}` ranks thousands of candidates, more than the 255 options of a choice question: yes / no

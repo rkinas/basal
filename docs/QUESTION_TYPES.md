@@ -138,10 +138,14 @@ for another model. Details: [TASKS.md](TASKS.md#compress).
    "fields": {"invoice_number": {"value": "FV/309/02/2026", "start": 15, "end": 29, "confidence": 0.96, ...}, ...}}
 ```
 JSON schema: nested objects, `string`, `number`, `integer`, `boolean`, `enum` / `oneOf` with `const`, arrays of enum
-values, and (3.0) list fields: arrays of strings, numbers or objects, such as invoice lines. Text fields are two
-decisions (the line, then the exact span), so values are always exact text of the document with character offsets;
-any field can be `null` (not stated). A list field is a yes / no per line (is it an item?), then each item's fields
-over its line. Details: [TASKS.md](TASKS.md#extract), [list fields](TASKS.md#list-fields-line-items-30).
+values, and (3.0, **experimental**) list fields: arrays of strings, numbers or objects, such as invoice lines. Text
+fields are two decisions (the line, then the exact span), so values are always exact text of the document with
+character offsets; any field can be `null` (not stated). A list field is a yes / no per line (is it an item?), then
+each item's fields over its line. List fields often get the items wrong, and how well they read depends on the model:
+on the project's line-items set (`tests/data/extract_line_items.jsonl`), basal-omni-1.0-mini (8 November 2026) got 11
+of 54 items fully right and the item count right for 7 of 18 lists. Check them on your own documents, and when the
+exact items matter, extract one item at a time or ask explicit questions. Details: [TASKS.md](TASKS.md#extract),
+[list fields](TASKS.md#list-fields-line-items-30).
 
 ## rank
 ```json

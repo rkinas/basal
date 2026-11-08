@@ -132,10 +132,21 @@ same answer there reads `"automated": {"0.01": null, "0.05": true}`.)
   labelled extract questions, see [CALIBRATION.md](CALIBRATION.md#tasks-classify-verify-extract)); `null` without one
   and for arrays of enum values; `false` for a number that does not parse. `max_error` sets the rates, as for
   `classify`.
-- List fields (3.0, below): arrays of strings, numbers or objects, such as the lines of an invoice or an order.
+- List fields (3.0, **experimental**; below, with their measured accuracy): arrays of strings, numbers or objects,
+  such as the lines of an invoice or an order.
 - Not supported yet: text fields and list fields from images (enum and boolean fields work with media).
 
 ### List fields (line items, 3.0)
+
+**Experimental.** List fields work, but they often get the items wrong, and how well they read depends on the model.
+On the 16 made-up invoices and orders of `tests/data/extract_line_items.jsonl` (18 lists, 54 items, 138 fields of
+items), basal-omni-1.0-mini (measured on 8 November 2026) took the right number of items for 7 of the 18 lists, got 11
+of the 54 items fully right, and got 43 of the 138 fields of items right. Check them on your own documents before you rely on
+them. When the exact items matter, ask for one item at a time instead: an extract without a list, whose schema is the
+fields of one item, over a state that holds that item (its line or its part of the document), or explicit questions
+about the items you need (a `noul` such as "Does the invoice bill toner?", a `choice` among the products you expect,
+or an extract number field described as "the quantity of toner"). The fields of such an extract can use a threshold
+certified on your own labelled extract questions (`automated`, above); a list's `automated` is always null.
 
 An array whose items are strings, numbers, integers or objects of such fields (and of enum or boolean fields) is a
 list field. Each item is **one line of the document**, and each value is still exact text of that line:
