@@ -338,6 +338,57 @@ def fix_gguf(raw, outfile, model_dir, decision=None):
     return ranked, len(tokens)
 
 
+MTP_KEYS = ("mtp_num_hidden_layers", "num_nextn_predict_layers")  # config.json: multi-token prediction layers
+NO_MTP_FLAGS = ("--no-mtp", "--no-nextn")  # llama.cpp's converter (2026-05): leave them out
+
+
+def model_config(model_dir):
+    """The model's config.json with its text_config's keys over it ({} without one)."""
+    p = Path(model_dir) / "config.json"
+    if not p.is_file():
+        return {}
+    cfg = json.loads(read_text(p))
+    return {**cfg, **(cfg.get("text_config") or {})}
+
+
+def model_name(spec):
+    """The model's name for the GGUF's general.name: the last part of a repo id or folder, the repository's name for
+    a folder in the Hugging Face cache (models--<org>--<name>/snapshots/<commit>)."""
+    m = re.search(r"models--[^/\\]+--([^/\\]+)[/\\]snapshots[/\\][^/\\]+[/\\]?$", str(spec))
+    return m.group(1) if m else Path(spec).name
+
+
+def converter_args(converter, model_dir, name):
+    """Arguments for llama.cpp's converter after --outfile: --model-name (else it names the model after the folder, a
+    Hugging Face snapshot's hash), and --no-mtp for a model whose config.json declares multi-token prediction layers:
+    basal reads no MTP head and its checkpoints have none, but the converter would write the layers from the config
+    alone, and llama.cpp then refuses the file (a tensor not found). The converter refuses --no-mtp for architectures
+    without MTP layers, so it is passed only for these."""
+    args = ["--model-name", name]
+    if any(model_config(model_dir).get(k) for k in MTP_KEYS):
+        out = subprocess.run([sys.executable, str(converter), "--help"], capture_output=True, text=True)
+        flag = next((f for f in NO_MTP_FLAGS if f in out.stdout), None)
+        if flag is None:
+            raise ValueError(f"{model_dir}/config.json declares multi-token prediction layers, which basal's checkpoints "
+                             f"do not have, and {converter} has no {NO_MTP_FLAGS[0]} to leave them out: update llama.cpp")
+        args.append(flag)
+    return args
+
+
+def check_block_count(raw, model_dir):
+    """The converted file must have as many blocks as the model has layers (config.json num_hidden_layers): llama.cpp
+    refuses a file whose blocks have no tensors."""
+    import gguf
+
+    layers = model_config(model_dir).get("num_hidden_layers")
+    reader = gguf.GGUFReader(raw)
+    arch = reader.fields[gguf.Keys.General.ARCHITECTURE].contents()
+    field = reader.fields.get(gguf.Keys.LLM.BLOCK_COUNT.format(arch=arch))
+    if layers and field is not None and field.contents() != layers:
+        raise ValueError(f"the converter wrote {field.contents()} blocks for a model of {layers} layers "
+                         "(config.json num_hidden_layers): llama.cpp would not load the file")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=(__doc__ or "").split("\n\n")[0])  # no docstring under python -OO
     ap.add_argument("model", help="local directory or Hugging Face repo id (with --gguf: only its tokenizer.json is "
@@ -408,11 +459,19 @@ def main(argv=None):
     with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
         raw = Path(a.gguf or Path(tmp) / "converted.gguf")
         if not a.gguf:
+            try:
+                extra = converter_args(converter, model_dir, model_name(a.model))
+            except ValueError as e:
+                sys.exit(f"basal-export-gguf: {e}")
             done = subprocess.run([sys.executable, str(converter), str(model_dir), "--outtype", a.outtype,
-                                   "--outfile", str(raw)])
+                                   "--outfile", str(raw), *extra])
             if done.returncode != 0:
                 sys.exit(f"basal-export-gguf: llama.cpp's converter failed (exit {done.returncode}); "
                          "see its output above")
+            try:
+                check_block_count(raw, model_dir)
+            except ValueError as e:
+                sys.exit(f"basal-export-gguf: {e}")
         part = Path(tmp) / out.name  # written in full first, then renamed: an interrupted export leaves no
         try:  # truncated file under the output's name (nor overwrites an older one)
             ranked, total = fix_gguf(raw, part, model_dir, decision)

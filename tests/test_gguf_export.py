@@ -11,7 +11,7 @@ import pytest
 
 gguf = pytest.importorskip("gguf")
 
-from basal.gguf_export import fix_gguf, main, merge_rank_scores
+from basal.gguf_export import fix_gguf, main, merge_rank_scores, model_name
 
 TOKENS = ["<s>", "a", "▁a", "bc", "▁abc"]
 TOKENIZER = {"model": {"merges": [["▁", "a"], ["b", "c"], ["▁a", "bc"], ["b", "c"]],
@@ -19,11 +19,11 @@ TOKENIZER = {"model": {"merges": [["▁", "a"], ["b", "c"], ["▁a", "bc"], ["b"
              "added_tokens": [{"id": 0, "content": "<s>", "special": True}]}
 
 
-def write_model(d, tokenizer=TOKENIZER, scores=(-1000.0,) * 5, decision=False):
+def write_model(d, tokenizer=TOKENIZER, scores=(-1000.0,) * 5, decision=False, blocks=2, name="raw.gguf"):
     """A tiny stock conversion (one score for every token, no special types) and its model folder."""
     d.mkdir(parents=True, exist_ok=True)
-    w = gguf.GGUFWriter(str(d / "raw.gguf"), arch="llama")
-    w.add_block_count(2)
+    w = gguf.GGUFWriter(str(d / name), arch="llama")
+    w.add_block_count(blocks)
     w.add_embedding_length(8)
     w.add_tokenizer_model("llama")
     w.add_token_list(TOKENS)
@@ -34,7 +34,7 @@ def write_model(d, tokenizer=TOKENIZER, scores=(-1000.0,) * 5, decision=False):
         w.add_float32("llama.decision.temperature.choice", 1.14)
     w.write_header_to_file(); w.write_kv_data_to_file(); w.write_tensors_to_file(); w.close()
     (d / "tokenizer.json").write_text(json.dumps(tokenizer), encoding="utf-8")
-    return d / "raw.gguf"
+    return d / name
 
 
 def tokenizer_fields(path):
@@ -228,6 +228,87 @@ def test_cli_conversion_from_a_repo_downloads_the_whole_model(tmp_path, monkeypa
     main(["Remek/basal-tiny", str(tmp_path / "out.gguf"), "--llama-cpp", str(llama)])
     # the converter needs the weights: no allow_patterns
     assert calls == [("Remek/basal-tiny", {"revision": None, "allow_patterns": None})]
+
+
+def mtp_converter(tmp_path, help_flags="--no-nextn, --no-mtp"):
+    """A model folder of 2 layers whose config.json declares one MTP layer (as basal-omni-pico's), and a stand-in
+    converter that, as llama.cpp's, writes 3 blocks unless --no-mtp leaves the MTP layer out; it records its argv, and
+    --help lists help_flags."""
+    model = tmp_path / "model"
+    two, three = write_model(model), write_model(model, blocks=3, name="raw3.gguf")
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": 2, "mtp_num_hidden_layers": 1}),
+                                       encoding="utf-8")
+    llama = tmp_path / "llama.cpp"
+    llama.mkdir()
+    (llama / "convert_hf_to_gguf.py").write_text(
+        "import json, shutil, sys\n"
+        f"if '--help' in sys.argv: print('usage: ... {help_flags} ...'); sys.exit(0)\n"
+        f"json.dump(sys.argv[1:], open({str(tmp_path / 'argv.json')!r}, 'w'))\n"
+        f"src = {str(two)!r} if '--no-mtp' in sys.argv or '--no-nextn' in sys.argv else {str(three)!r}\n"
+        "shutil.copy(src, sys.argv[sys.argv.index('--outfile') + 1])\n", encoding="utf-8")
+    return model, llama
+
+
+def test_cli_leaves_out_the_mtp_layer_a_config_declares(tmp_path):
+    """basal-omni-pico: config.json declares an MTP layer its weights do not have; the export passes --no-mtp, so the
+    file has as many blocks as the model has layers (llama.cpp loads it)."""
+    model, llama = mtp_converter(tmp_path)
+    out = tmp_path / "out.gguf"
+    main([str(model), str(out), "--llama-cpp", str(llama)])
+    argv = json.loads((tmp_path / "argv.json").read_text(encoding="utf-8"))
+    assert argv[5:] == ["--model-name", "model", "--no-mtp"]
+    assert gguf.GGUFReader(out).fields["llama.block_count"].contents() == 2  # = num_hidden_layers
+
+
+def test_cli_takes_the_older_flag_name(tmp_path):
+    model, llama = mtp_converter(tmp_path, help_flags="--no-nextn")
+    main([str(model), str(tmp_path / "out.gguf"), "--llama-cpp", str(llama)])
+    assert json.loads((tmp_path / "argv.json").read_text(encoding="utf-8"))[-1] == "--no-nextn"
+
+
+def test_cli_refuses_an_mtp_model_with_a_converter_that_cannot_leave_it_out(tmp_path, capsys):
+    model, llama = mtp_converter(tmp_path, help_flags="--outtype")
+    with pytest.raises(SystemExit) as e:
+        main([str(model), str(tmp_path / "out.gguf"), "--llama-cpp", str(llama)])
+    assert "update llama.cpp" in str(e.value.code) and not (tmp_path / "argv.json").exists()
+
+
+def test_cli_refuses_a_conversion_with_more_blocks_than_layers(tmp_path):
+    """Whatever the cause, a converted file whose block count is not the model's layer count is not written."""
+    model, llama = mtp_converter(tmp_path)
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": 2}), encoding="utf-8")  # no MTP key: no flag
+    (llama / "convert_hf_to_gguf.py").write_text(
+        f"import shutil, sys; shutil.copy({str(model / 'raw3.gguf')!r}, sys.argv[sys.argv.index('--outfile') + 1])\n",
+        encoding="utf-8")
+    out = tmp_path / "out.gguf"
+    with pytest.raises(SystemExit) as e:
+        main([str(model), str(out), "--llama-cpp", str(llama)])
+    assert "3 blocks for a model of 2 layers" in str(e.value.code) and not out.exists()
+
+
+def test_cli_names_the_model_after_the_repo_and_passes_no_mtp_only_with_mtp_layers(tmp_path, monkeypatch):
+    raw = write_model(tmp_path / "model")
+    (tmp_path / "model" / "config.json").write_text(json.dumps({"text_config": {"num_hidden_layers": 2}}),
+                                                    encoding="utf-8")
+    llama = tmp_path / "llama.cpp"
+    llama.mkdir()
+    (llama / "convert_hf_to_gguf.py").write_text(  # as llama.cpp: --no-mtp is refused for a model without MTP export
+        "import json, shutil, sys\n"
+        "if '--help' in sys.argv or '--no-mtp' in sys.argv: sys.exit(5)\n"
+        f"json.dump(sys.argv[1:], open({str(tmp_path / 'argv.json')!r}, 'w'))\n"
+        f"shutil.copy({str(raw)!r}, sys.argv[sys.argv.index('--outfile') + 1])\n", encoding="utf-8")
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda r, **kw: str(tmp_path / "model"))
+    main(["Remek/basal-tiny", str(tmp_path / "out.gguf"), "--llama-cpp", str(llama)])
+    assert json.loads((tmp_path / "argv.json").read_text(encoding="utf-8"))[5:] == ["--model-name", "basal-tiny"]
+
+
+@pytest.mark.parametrize("spec, name", [
+    ("Remek/basal-omni-pico", "basal-omni-pico"),
+    ("/hf/hub/models--Remek--basal-omni-pico/snapshots/e02f23527c7fe6025fa2ea57747b2cf187c5960e", "basal-omni-pico"),
+    ("/hf/hub/models--Remek--basal-omni-pico/snapshots/e02f2352/", "basal-omni-pico"),
+    ("./my-finetune", "my-finetune")])
+def test_model_name_is_the_repository_not_the_snapshot_hash(spec, name):
+    assert model_name(spec) == name
 
 
 SYSTEMONE = {"decision.type": ("string", "openjev"), "tokenizer.chat_template.systemone": ("string", "{{- state -}}"),

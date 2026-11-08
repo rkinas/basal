@@ -1619,6 +1619,15 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
 
 
+def gguf_calibration_note(kind, a, cal, data):
+    """--mode gguf with the calibration of the bf16 model (no CALIBRATION.gguf.json next to the model, no
+    --calibration): the start-up line that says so, else None. Its thresholds were certified on bf16 readouts."""
+    if kind != "gguf" or a.calibration or a.no_calibration or not data or cal.name.startswith("CALIBRATION.gguf."):
+        return None
+    return (f"--mode gguf: no CALIBRATION.gguf.json next to the model, so {cal.name} (fitted on bf16 readouts) applies; "
+            "fit a GGUF one with basal-calibrate for exact thresholds")
+
+
 def prefix_calibration(md, kind, quant, orders, preset, layout, adapter):
     """A dual model's calibration of its prefix reading (requests of several questions): the model's file for that
     layout (CALIBRATION[.<engine>].<layout>.json; the adapter's own first) when it ships one, by load_calibration's
@@ -1997,6 +2006,9 @@ class Server:
                                                                 a.no_calibration, getattr(a, "vllm_preset", None),
                                                                 self.layout, self.adapter)
         check_calibration(self.cal, self.fmt, cal)
+        note = gguf_calibration_note(kind, a, cal, self.cal)
+        if note:
+            print(f"basal: {note}", flush=True)
         self.cal_file = cal  # --ui on: named in the configuration view
         # a dual model: the temperatures of its prefix reading (requests of several questions) from the model's file for
         # that layout (CALIBRATION[.<engine>].<layout>.json) when it ships one; else the file above serves both readings
@@ -4037,7 +4049,7 @@ def main():
         + (f" forward {fwd}" if isinstance(fwd, str) else "") \
         + (" compute bfloat16" if getattr(srv.backend, "compute", None) == "bfloat16" else "") \
         + (f" adapter {srv.adapter.name} ({srv.backend.adapter_modules} layers)" if srv.adapter else "") \
-        + ((f" calibration {srv.cal_file}" if srv.cal else " uncalibrated") if srv.adapter else "")
+        + (f" calibration {srv.cal_file if srv.adapter else Path(srv.cal_file).name}" if srv.cal else " uncalibrated")
     # everything built so far (weights, graphs, compiled code) lives as long as the server: out of the garbage
     # collector's sight, so a full collection no longer walks it (up to 1.4 s each at the end of start-up on 4.5B, and
     # a 2.9 s stall of one request under nsys, 20 Oct)

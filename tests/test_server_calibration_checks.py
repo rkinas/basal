@@ -53,3 +53,31 @@ def test_a_missing_api_keys_file_is_warned_about_at_start_up(monkeypatch, tmp_pa
     except SystemExit:
         pass
     assert "no such file" in capsys.readouterr().err
+
+
+def _gguf_args(calibration=None, off=False):
+    from types import SimpleNamespace
+    return SimpleNamespace(calibration=calibration, no_calibration=off)
+
+
+def test_a_gguf_file_served_with_the_bf16_calibration_says_so_at_start(tmp_path):
+    """--mode gguf beside a model folder without CALIBRATION.gguf.json applies CALIBRATION.json (bf16 readouts): the
+    server says which file and how to fit a GGUF one; answers are unchanged."""
+    (tmp_path / "CALIBRATION.json").write_text('{"temperature_per_prim": {"choice": 1.14}}', encoding="utf-8")
+    cal = S.calibration_file(tmp_path, "gguf")
+    assert cal.name == "CALIBRATION.json"
+    note = S.gguf_calibration_note("gguf", _gguf_args(), cal, {"temperature_per_prim": {"choice": 1.14}})
+    assert note.startswith("--mode gguf: no CALIBRATION.gguf.json") and "CALIBRATION.json (fitted on bf16 readouts)" in note
+    assert "basal-calibrate" in note
+
+
+@pytest.mark.parametrize("kind, name, args, data", [
+    ("gguf", "CALIBRATION.gguf.json", _gguf_args(), {"n": 1}),        # the GGUF file: nothing to say
+    ("gguf", "CALIBRATION.gguf.o2.json", _gguf_args(), {"n": 1}),     # (its other-orders file)
+    ("gguf", "CALIBRATION.json", _gguf_args("mine.json"), {"n": 1}),  # --calibration: the user's choice
+    ("gguf", "CALIBRATION.json", _gguf_args(off=True), {}),           # --no-calibration
+    ("gguf", "CALIBRATION.json", _gguf_args(), {}),                   # no file at all
+    ("mlx", "CALIBRATION.json", _gguf_args(), {"n": 1}),              # another engine
+])
+def test_no_gguf_calibration_note_otherwise(tmp_path, kind, name, args, data):
+    assert S.gguf_calibration_note(kind, args, tmp_path / name, data) is None
