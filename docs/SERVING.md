@@ -241,6 +241,13 @@ benchmarking a GPU.
   - **Out of GPU memory in the long lane** (3.0): a long state that does not fit beside the main lane's work (Gemma 4
     31B, 33k tokens, on an 80 GB H100) goes to the main lane, which computes it in chunks; before, it failed with 503
     (every such request under load). The long lane stays on; the first time is logged in one line.
+  - **On larger models a long request in the long lane can take tens of seconds under load**, while short requests
+    stay fast. The long lane reads one request at a time, uncompiled, layer by layer, and gives way to the main lane's
+    batches. Gemma 4 12B on an H100 (an uncalibrated stand-in), reqs254 at 8 clients: with `auto`, 8.4 decisions/s
+    against 9.2 for one client, short single questions 1.8 s median, and a long request sent to the long lane waited
+    up to about 57 s (p90 20 s). `--long-lane off` caps that tail (long requests waited up to 18 s) and costs the short
+    ones (7.2 s median) and some throughput (7.1 decisions/s); `eager` makes it longer (up to 61 s, 4.1 decisions/s).
+    A faster long lane (graphs per layer) would shorten it; not in 3.0.
   - Answers are not bit-identical to engine v1.5.0's (other GEMM row counts); `--deterministic` stays reproducible on a
     given GPU.
 - **Kernels of the CUDA graph engine** (`fast`, `fast-nocompile`, `fp8`, `nvfp4`, `fast-exit`):
