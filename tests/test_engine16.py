@@ -577,6 +577,86 @@ def test_many_long_branches_are_split():
     check(be, [(toks, [[10, 11]] * 6)])
 
 
+def split_group(rnd, roots=1, root_prompt=False):
+    """A group that _units splits into 4 parts per root (be.BRANCH_TOKENS 12): 8 prompts of 6 tokens below each root
+    of 60 tokens (beyond Stub's largest graph, 48: one part per forward), roots of one length but other tokens; with
+    root_prompt also the first root itself as a prompt (a readout inside the root)."""
+    toks = []
+    for r in range(roots):
+        state = [1 + r] + [rnd.randrange(3, 50) for _ in range(59)]
+        toks += [state + [20 + q % 3, 21, 22 + q, 30, 31, 32] for q in range(8)]
+    if root_prompt:
+        toks.append(list(toks[0][:60]))
+    return toks, [[30, 31]] * len(toks)
+
+
+def root_passes(be, one_forward):
+    """be with BRANCH_TOKENS 12 and one_forward set; -> the list its pass-1 forwards of 60-token roots go to (in
+    chunks with one_forward 0, _continue; else one forward)."""
+    be.BRANCH_TOKENS, be.one_forward, seen = 12, one_forward, []
+    cont, fwd = be._continue, be._forward
+    if one_forward:
+        be._forward = lambda ids, *a, **k: (ids.shape[1] == 60 and seen.append(60)) or fwd(ids, *a, **k)
+    else:
+        be._continue = lambda t, *a, **k: (not a and seen.append(len(t))) or cont(t, *a, **k)
+    return seen
+
+
+@pytest.mark.parametrize("one_forward", [0, 1000])
+@pytest.mark.parametrize("bits", [None, 16, 8])
+def test_parts_of_a_split_group_read_their_root_once(one_forward, bits):
+    """A group with more than BRANCH_TOKENS below a root beyond the largest graph (a rank stage over hundreds of
+    passages in one context, navigate's last stage) is split into parts, one per forward, and each computed the same
+    root in pass 1 again (in chunks or in one forward). The first part's keys / values are now read by the others:
+    one pass 1 instead of 4, and every probability the same bits as with each part computing its own (the same
+    forward of the same tokens). Also with the state cache (cut at the state; 8 bits too: the parts read the
+    computed keys, not the quantised entry), whose entries and hits are as before."""
+    from basal.engine import StateCache
+    m = tiny()
+    out = {}
+    for share in (False, True):
+        be = Stub(m)
+        be.SHARE_SPLIT_ROOTS = share
+        seen = root_passes(be, one_forward)
+        toks, lids = split_group(random.Random(0))
+        g = (toks, lids)
+        if bits:
+            be.state_cache = StateCache(1e9, bits=bits)
+            g = (toks, lids, 60)
+        assert len(be._units([g])) == 4
+        out[share] = (check(be, [g]), len(seen), be.state_cache.stats() if bits else None)
+    assert out[False][1] == 4 and out[True][1] == 1
+    assert out[True][0] == out[False][0] and out[True][2] == out[False][2]
+
+
+def test_split_roots_are_shared_only_where_exact():
+    """Parts share a root only when it is the same tokens (two roots of one length in one group: one pass 1 each), never
+    a part with a readout inside the root (a prompt that is the root itself: it computes its own), and only within
+    SPLIT_ROOT_BYTES (0: every part computes its own, as before); a root within the largest graph is not shared (its
+    parts run together in a plain graph's rows). Every probability the same bits as without sharing."""
+    m = tiny()
+
+    def run(share, toks, lids, **kw):
+        be = Stub(m)
+        be.SHARE_SPLIT_ROOTS = share
+        for k, v in kw.items():
+            setattr(be, k, v)
+        seen = root_passes(be, 0)
+        return check(be, [(toks, lids)]), len(seen)
+
+    for case, want in (({"roots": 2}, 2), ({"root_prompt": True}, 2)):
+        toks, lids = split_group(random.Random(1), **case)
+        (a, n0), (b, n1) = run(False, toks, lids), run(True, toks, lids)
+        assert a == b and n0 > n1 == want, case
+    toks, lids = split_group(random.Random(2))
+    (a, n0), (b, n1) = run(False, toks, lids), run(True, toks, lids, SPLIT_ROOT_BYTES=0)
+    assert a == b and n0 == n1 == 4
+    be = Stub(m)
+    be.BRANCH_TOKENS = 12
+    short = [t[20:] for t in toks]  # 40-token roots: within the largest graph
+    assert len(be._units([(short, lids)])) > 1 and be._split_roots(be._units([(short, lids)]), {}) == {}
+
+
 def test_long_warm_up_runs_after_one_forward_is_set(monkeypatch):
     """warm() sets one_forward from the memory its graphs left before it runs the long shapes, so they warm up the path a
     request of their length takes (one forward, not chunks)."""

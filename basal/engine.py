@@ -1503,7 +1503,11 @@ class GraphBackend(EagerBackend):
     BATCHES = [1, 2, 3, 4, 6, 8, 12, 16, 24, 32]  # rows per graph
     TOKEN_BUDGET = 12288  # max rows x bucket length per forward
     SUFFIX = 32                   # pass-2 rows without a graph are padded to a multiple of this
-    BRANCH_TOKENS = 8192          # most tokens below the root of one packed row (more: split, the root once per part)
+    BRANCH_TOKENS = 8192          # most tokens below the root of one packed row (more: split into parts)
+    # the parts of a split group whose root is beyond the largest graph read it once (_split_roots): the first part's
+    # pass-1 keys / values, kept for the others up to this many bytes per call (more: each computes its own, as before)
+    SHARE_SPLIT_ROOTS = True
+    SPLIT_ROOT_BYTES = 2 << 30    # 2 GiB
     # Llama on CUDA: a pass 2 without a graph whose longest row has at least this many tokens runs as a cascade
     # (_cascades). Below it the dense masked call is faster: with the cascade 5-10 questions over 1.5k tokens took
     # 0.83-0.98x, 40 questions 1.07-1.11x, compress requests 1.15-1.39x (basal-2.0-mini / 4.5B, RTX 4090 and A100,
@@ -2795,14 +2799,17 @@ class GraphBackend(EagerBackend):
         return out[0, self._to_dev(torch.tensor(cols))]
 
     @torch.no_grad()
-    def _tree_hidden(self, packs, idx, keys=None, hits=None):
+    def _tree_hidden(self, packs, idx, keys=None, hits=None, root=None):
         """Branched units (one root each) -> hidden states at their readout positions, in two passes: their roots in a
         plain graph that also writes the keys and values (an uncompiled-shape forward beyond the largest graph), then
         all other blocks, one row per unit, over those keys and values with the trie mask. keys / hits: per unit, the
         state-cache key of its root and the cached keys / values; when every root is cached, pass 1 is skipped and the
-        cached keys / values go where pass 1 would have written them; the roots computed here are stored. Gemma 4:
-        pass 1 reads out at the root's last token (the only readout a root can hold: a prompt that is the shared
-        prefix itself) and pass 2 without a graph at the readout positions only."""
+        cached keys / values go where pass 1 would have written them; the roots computed here are stored. root (one
+        unit, a root beyond the largest graph that parts of its split group share, _split_roots): a dict whose "kv"
+        holds the keys / values an earlier part's pass 1 computed (pass 1 is skipped, pass 2 reads those buffers as
+        they are), or which receives this pass 1's. Gemma 4: pass 1 reads out at the root's last token (the only
+        readout a root can hold: a prompt that is the shared prefix itself) and pass 2 without a graph at the readout
+        positions only."""
         P = [packs[k][2].index(1) for k in idx]  # block 0 (the root) comes first and is contiguous
         b = len(idx)
         n2 = max(len(packs[k][0]) - p for k, p in zip(idx, P))  # longest part below the root
@@ -2812,7 +2819,10 @@ class GraphBackend(EagerBackend):
         short = self.prefix and max(P) <= self.PREFIX_ROOT and n2 <= self.PREFIX_SFX[-1]
         rows, sfx = (self.PREFIX_ROWS, self.PREFIX_SFX) if short else (self.TREE_ROWS, self.SUFFIX_LENS)
         h1 = None
-        if all(e is not None for e in hits):  # every root from the state cache: no pass 1
+        if root is not None and "kv" in root:  # computed by an earlier part of the split group: no pass 1
+            assert b == 1 and P[0] > self.PLAIN_LENS[-1]
+            L, B, kv = P[0], 1, root["kv"]
+        elif all(e is not None for e in hits):  # every root from the state cache: no pass 1
             if max(P) > self.PLAIN_LENS[-1]:
                 assert b == 1
                 L = P[0]
@@ -2861,7 +2871,9 @@ class GraphBackend(EagerBackend):
                     traceback.clear_frames(e.__traceback__)  # (the failed forward's tensors, held by the error)
                     torch.cuda.empty_cache()
                     self.one_forward = min(self.one_forward, L - 1)
-                    return self._tree_hidden(packs, idx, keys, hits)
+                    return self._tree_hidden(packs, idx, keys, hits, root)
+            if root is not None:  # for the split group's other parts
+                root["kv"] = kv
         else:
             L, B = self._bucket(max(P), self.PLAIN_LENS), self._bucket(b, self.BATCHES)
             g, ids, kv, *ro, h1 = self._graph(B, L)
@@ -3184,6 +3196,32 @@ class GraphBackend(EagerBackend):
                     hits[k] = e
         return keys, hits
 
+    def _split_roots(self, units, hits):
+        """The parts of a group that _units split (more than BRANCH_TOKENS below its root: a rank stage over hundreds
+        of passages in one context, navigate's last stage) with the same root beyond the largest graph: each part ran
+        pass 1 of that root on its own (one unit per forward, uncompiled or in chunks), the same forward of the same
+        tokens, so the first part's keys / values are what every other part would compute, and the others read them
+        instead (_run_shared). Parts are cut as before (each at its own common prefix, or at the state with
+        --state-cache-gb); only roots of the same tokens are shared, never a part with a readout inside the root (a
+        prompt that is the root itself: it needs pass 1), nor a root from the state cache (a hit: no pass 1 anyway).
+        -> {unit: (share id, whether it can read a root computed before it)}; parts of a root no other part reads are
+        left out."""
+        if not self.SHARE_SPLIT_ROOTS:
+            return {}
+        by = {}
+        for k, (pk, _, g, _) in enumerate(units):
+            if k in hits or len(pk[4]) == 1:
+                continue
+            p = pk[2].index(1)
+            if p > self.PLAIN_LENS[-1]:
+                by.setdefault((g, tuple(pk[0][:p]), getattr(pk, "bidir", 0)), []).append(k)
+        share = {}
+        for sid, ks in enumerate(ks for ks in by.values() if len(ks) > 1):
+            reads = {k: min(units[k][0][3]) >= units[k][0][2].index(1) for k in ks}
+            if sum(reads.values()) >= (2 if reads[ks[0]] else 1):  # someone reads a root computed before it
+                share.update({k: (sid, r) for k, r in reads.items()})
+        return share
+
     @torch.no_grad()
     def run_shared(self, groups, policy=None, done=None):
         """All forwards of the call are launched first; each one's option probabilities are copied to pinned host
@@ -3199,26 +3237,43 @@ class GraphBackend(EagerBackend):
         pending = []
         keys, hits = self._cache_keys(groups, units)
         self._extend_states(units, keys, hits)
-        for idx, kind in self._forwards(units, hits):
-            with self._launch:  # the static buffers of a graph are shared by concurrent calls
-                if kind == "compact":
-                    h = self._compact_hidden(packs, idx)
-                elif kind == "plain":
-                    h = self._plain_hidden(packs, idx)
-                elif keys is None:
-                    h = self._tree_hidden(packs, idx)
-                else:
-                    h = self._tree_hidden(packs, idx, [keys[k] for k in idx], [hits.get(k) for k in idx])
-                W, cols, pad = self._rows([x for k in idx for x in units[k][1]])
-                p = CodeReadout.probs_of(self._code_logits(h, W), cols, pad)
-                if cuda:
-                    host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
-                    host.copy_(p, non_blocking=True)
-                    ev = torch.cuda.Event()
-                    ev.record()
-                    pending.append((idx, host, ev))
-                else:
-                    pending.append((idx, p, None))
+        share = self._split_roots(units, hits)
+        left = {}  # per shared root: its parts that read it and have not run yet
+        for sid, r in share.values():
+            left[sid] = left.get(sid, 0) + r
+        kept, held = {}, [0]  # per shared root: its keys / values ({"kv": ...}, _tree_hidden); their bytes
+        try:
+            for idx, kind in self._forwards(units, hits):
+                with self._launch:  # the static buffers of a graph are shared by concurrent calls
+                    if kind == "compact":
+                        h = self._compact_hidden(packs, idx)
+                    elif kind == "plain":
+                        h = self._plain_hidden(packs, idx)
+                    else:
+                        sid, reads = share.get(idx[0], (None, False)) if len(idx) == 1 else (None, False)
+                        root = None
+                        if sid is not None:
+                            left[sid] -= reads
+                            root = kept[sid] if reads and sid in kept else {} if left[sid] else None
+                        cache = () if keys is None else ([keys[k] for k in idx], [hits.get(k) for k in idx])
+                        if root is None:
+                            h = self._tree_hidden(packs, idx, *cache)
+                        else:
+                            h = self._tree_hidden(packs, idx, *(cache or (None, None)), root)
+                        if sid is not None:
+                            self._keep_root(sid, root, kept, held, left[sid], packs[idx[0]][2].index(1))
+                    W, cols, pad = self._rows([x for k in idx for x in units[k][1]])
+                    p = CodeReadout.probs_of(self._code_logits(h, W), cols, pad)
+                    if cuda:
+                        host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
+                        host.copy_(p, non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record()
+                        pending.append((idx, host, ev))
+                    else:
+                        pending.append((idx, p, None))
+        finally:
+            kept.clear()  # (an error on the way: the buffers go with it)
         res = [[None] * len(g[0]) for g in groups]
         left = [0] * len(groups)
         for u in units:
@@ -3236,6 +3291,22 @@ class GraphBackend(EagerBackend):
                     done(g, res[g])
         return res
 
+
+    def _keep_root(self, sid, root, kept, held, left, n):
+        """After a forward of a part of shared root sid (_split_roots; n tokens): keep the keys / values it computed
+        while other parts still read them, within SPLIT_ROOT_BYTES for the whole call (a root beyond that is computed
+        again by each part, as before); drop them after the last reader (a root in chunks: its blocks back to the GPU,
+        as _tree_hidden does)."""
+        if left and sid not in kept and root and "kv" in root:
+            size = sum(k.nbytes + v.nbytes for k, v in root["kv"])
+            if held[0] + size <= self.SPLIT_ROOT_BYTES:
+                kept[sid], held[0] = root, held[0] + size
+        elif not left and sid in kept:
+            e = kept.pop(sid)
+            held[0] -= sum(k.nbytes + v.nbytes for k, v in e["kv"])
+            e.clear()
+            if n > max(self.PLAIN_LENS[-1], self.one_forward) and self.dev.type == "cuda":
+                torch.cuda.empty_cache()
 
     @torch.no_grad()
     def _long_hidden(self, pack, key=None, hit=None, between=None):
