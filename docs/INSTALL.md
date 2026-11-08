@@ -280,9 +280,12 @@ The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as
   with "unsatisfied condition: cuda>=12.8". DGX Spark and B300 need the cu130 build of torch, which this image does
   not have ([HARDWARE.md](HARDWARE.md)).
 - **What follows the image name are `basal-serve`'s flags**; without any, the image serves the 4.5B model as above.
-  The image itself adds `--host 0.0.0.0 --port 8000 --prepared auto`. Pick another port on the host with
-  `-p 9000:8000`, not with `--port`, which would move the server away from the port its health check asks. Other
-  models: `--model Remek/basal-omni-pico --mode fast` (flash-linear-attention is in the image),
+  The image itself adds `--host 0.0.0.0 --port 8000 --prepared auto --stall-exit on`. With `--stall-exit on`, a
+  server whose engine call stalls fails its requests and exits (status 70): start the container with a restart
+  policy (`--restart unless-stopped`) so that Docker starts it again
+  ([a stalled engine call](SERVING.md#a-stalled-engine-call-30)). Pick another port on the host with `-p 9000:8000`,
+  not with `--port`, which would move the server away from the port its health check asks. Other models:
+  `--model Remek/basal-omni-pico --mode fast` (flash-linear-attention is in the image),
   `--model Remek/basal-2.0-mini-FP8 --mode fp8`, `--model Remek/basal-omni-1.0-mini --mode eager --media on` for
   images and audio.
 - **The volume** at `/home/basal/.cache` keeps what a start downloads and compiles: the models (`HF_HOME`), the
@@ -296,11 +299,14 @@ The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as
 - **Files from the host:** a model directory with `-v /data/my-model:/models/my-model:ro` and
   `--model /models/my-model`; an API key file with `-v "$PWD/keys.json:/keys.json:ro"` and `--api-keys /keys.json`;
   a token for a private model repository with `-e HF_TOKEN`.
-- **Size and start:** the image is 9.8 GB, most of it torch's CUDA libraries (about 5 minutes to build on a CI
-  runner). A first start also downloads the model into the volume (basal-2.0-4.5B: about 19 GB, its `think/` weights
-  included) and, in `--mode fast`, compiles it. A later start with the same volume skips the download and most of the
-  compiling. Measured with the image's software in a virtual environment (basal-2.0-4.5B as above, an RTX PRO 6000
-  Blackwell, the model already downloaded): ready in 320 s from empty caches, 177 s at the next start with them.
+- **Size and start:** the image takes 14.8 GB on disk (4.9 GB compressed), most of it torch's CUDA libraries. Its
+  first build took 12.5 minutes, downloads included, and left 24 GB of build cache (`docker builder prune` removes
+  it), so leave about 45 GB free for a build. A first start also downloads the model into the volume
+  (basal-2.0-4.5B: about 19 GB, its `think/` weights included) and, in `--mode fast`, compiles it. A later start with
+  the same volume skips the download and most of the compiling. Measured with the image (basal-2.0-4.5B as above, an
+  RTX PRO 6000 Blackwell, the model already downloaded, basal 3.0 development tree, 8 Nov 2026): ready in 265 s with a
+  new volume and in 138 s at the next start with it, and `healthy` in `docker ps` a second or two later; the volume
+  then held 54 MB of compiled code.
 - **Not in the image:** vLLM, SGLang, llama.cpp and MLX (their sections below).
 
 ### vLLM or SGLang with bf16 weights
