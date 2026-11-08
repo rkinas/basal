@@ -1,0 +1,816 @@
+"""The state cache's disk tier (--state-cache-dir, basal/state_disk.py), on CPU with the graph engine's stub: a state
+read from disk gives the probabilities a computed one gives, bit for bit, also after a restart and for a state that
+only begins with a stored one; the directories and files are this user's only, and so must be the directories above
+DIR; files of another user, open to others, symlinks, of another signature, or failing their key, digest or shape
+checks are not used; the signature follows the model's files, its adapter and the options; the disk never fails a
+request, and the request path never waits on it. (DIR is trusted like the model's files: a consistent file written
+by this user is used.)"""
+import json
+import os
+import random
+import stat
+import struct
+
+import pytest
+import torch
+
+from basal import state_disk
+from basal.engine import StateCache
+from tests.test_engine import tiny
+from tests.test_engine16 import Stub, check
+from tests.test_state_cache import requests
+
+pytestmark = pytest.mark.skipif(not hasattr(os, "getuid"), reason="POSIX file owners and modes")
+
+
+@pytest.fixture(autouse=True)
+def small_arena(monkeypatch):
+    """A 64 MiB arena (the default is 2 GiB of pinned memory) and a short wait for a held DIR."""
+    monkeypatch.setattr(state_disk.DiskTier, "QUEUE_BYTES", 64 << 20, raising=False)
+    monkeypatch.setattr(state_disk.DiskTier, "LOCK_WAIT", 0.3, raising=False)
+
+
+@pytest.fixture
+def model_dir(tmp_path):
+    d = tmp_path / "model"
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (d / "model.safetensors").write_bytes(bytes(range(256)) * 1024)
+    return d
+
+
+OPEN = {}  # root -> the last engine started on it: closed when another starts there (a restart)
+
+
+def engine(model_dir, root, bits=16, disk_gb=1.0):
+    """A stub graph engine with a state cache and its disk tier under root (the model's own files: model_dir); the
+    engine last started on root is stopped first (its writes done, its lock released), as in a restart."""
+    old = OPEN.pop(str(root), None)
+    if old is not None:
+        old.state_cache.close()
+    be = Stub(tiny())
+    be._state_disk(model_dir, root, disk_gb, {"dtype": "float32"}, 1, bits)
+    OPEN[str(root)] = be
+    return be
+
+
+def states(rnd):
+    return [[1] + [rnd.randrange(3, 50) for _ in range(n)] for n in (12, 30, 47)]  # the last beyond the largest graph
+
+
+@pytest.mark.parametrize("bits", [16, 8])
+def test_a_state_from_disk_answers_as_a_computed_one(model_dir, tmp_path, bits):
+    """A server writes its states; a new one (an empty memory, a restart) reads them back on a miss: every
+    probability the same bits as the first server's (which computed them) and as a server without a disk tier; its
+    hits are disk loads, nothing is computed twice. With --state-cache-bits 8 the file holds the state as computed and
+    the memory entry is quantised from it, as for a computed state."""
+    root = tmp_path / "states"
+    gs = [g for s in states(random.Random(1)) for g in requests(random.Random(2), s)]
+    plain = Stub(tiny())
+    plain.state_cache = StateCache(1e9, bits=bits)
+    computed, hit = plain.run_shared(gs), plain.run_shared(gs)  # (16 bits: the same; 8 bits: the hits dequantised)
+    first = engine(model_dir, root, bits)
+    assert first.run_shared(gs) == computed
+    first.state_cache.disk.flush()
+    assert first.state_cache.stats()["disk_writes"] == 3
+    again = engine(model_dir, root, bits)
+    assert again.state_cache.stats()["disk_entries"] == 3
+    assert again.run_shared(gs) == hit
+    assert bits == 8 or hit == computed
+    st = again.state_cache.stats()
+    assert st["disk_loads"] == 3 and st["hits"] == len(gs) and st["misses"] == 0 and st["disk_writes"] == 0
+    again.state_cache.close()
+
+
+def test_a_state_that_begins_with_one_on_disk_continues_it(model_dir, tmp_path, monkeypatch):
+    """After a restart, a growing state (an agent trace) continues the longest stored prefix read from disk: only its
+    new tokens are computed, and its answers equal a fresh computation's."""
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    rnd, root = random.Random(3), tmp_path / "states"
+    s1 = [1] + [rnd.randrange(3, 50) for _ in range(20)]
+    s2 = s1 + [rnd.randrange(3, 50) for _ in range(9)]
+    first = engine(model_dir, root)
+    check(first, requests(random.Random(4), s1, 1))
+    first.state_cache.disk.flush()
+    again = engine(model_dir, root)
+    check(again, requests(random.Random(5), s2, 1))
+    st = again.state_cache.stats()
+    assert st["disk_prefix_loads"] == 1 and st["prefix_hits"] == 1
+
+
+@pytest.mark.parametrize("bits", [16, 8])
+def test_continuing_a_state_from_disk_equals_continuing_it_from_memory(model_dir, tmp_path, monkeypatch, bits):
+    """A growing state continued from a stored prefix read from disk after a restart answers exactly as when the
+    prefix was in memory all along; at 8 bits too (the prefix continued is the quantised entry in both cases)."""
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    rnd = random.Random(12)
+    s1 = [1] + [rnd.randrange(3, 50) for _ in range(20)]
+    s2 = s1 + [rnd.randrange(3, 50) for _ in range(9)]
+    g1, g2 = requests(random.Random(13), s1, 1), requests(random.Random(14), s2, 1)
+    plain = Stub(tiny())
+    plain.state_cache = StateCache(1e9, bits=bits)
+    plain.run_shared(g1)
+    want = plain.run_shared(g2)
+    first = engine(model_dir, tmp_path / "states", bits)
+    first.run_shared(g1)
+    first.state_cache.disk.flush()
+    again = engine(model_dir, tmp_path / "states", bits)
+    assert again.run_shared(g2) == want
+    assert again.state_cache.stats()["disk_prefix_loads"] == 1
+
+
+def test_a_file_is_read_only_when_it_matches_more_than_memory(model_dir, tmp_path, monkeypatch):
+    """While a longer state is in memory, a shorter file it extends (its write not done yet) is not read."""
+    import threading
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    rnd = random.Random(15)
+    s1 = [1] + [rnd.randrange(3, 50) for _ in range(20)]
+    s2 = s1 + [rnd.randrange(3, 50) for _ in range(9)]
+    s3 = s2 + [rnd.randrange(3, 50) for _ in range(5)]
+    be = engine(model_dir, tmp_path / "states")
+    check(be, requests(random.Random(16), s1, 1))
+    be.state_cache.disk.flush()
+    hold, write = threading.Event(), state_disk.DiskTier._write
+    monkeypatch.setattr(state_disk.DiskTier, "_write", lambda self, *a: hold.wait() and write(self, *a))
+    check(be, requests(random.Random(17), s2, 1))  # (its file waits: the disk still holds s1's only)
+    check(be, requests(random.Random(18), s3, 1))
+    st = be.state_cache.stats()
+    hold.set()
+    assert st["disk_prefix_loads"] == 0 and st["prefix_hits"] == 2
+
+
+def test_the_directory_and_files_are_this_users_only(model_dir, tmp_path):
+    root = tmp_path / "states"
+    be = engine(model_dir, root)
+    check(be, requests(random.Random(6), states(random.Random(6))[0], 1))
+    be.state_cache.disk.flush()
+    dirs = [root, be.state_cache.disk.root] + [p for p in be.state_cache.disk.root.iterdir() if p.is_dir()]
+    assert len(dirs) == 18 and all(stat.S_IMODE(os.lstat(d).st_mode) == 0o700 for d in dirs)
+    files = list(be.state_cache.disk.root.glob("*/*.state")) + [be.state_cache.disk.root / state_disk.LOCK]
+    assert len(files) == 2 and all(stat.S_IMODE(os.lstat(f).st_mode) == 0o600 for f in files)
+
+
+def test_a_directory_open_to_others_a_symlink_or_anothers_is_refused(model_dir, tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    shared.mkdir(mode=0o755)
+    os.chmod(shared, 0o755)
+    with pytest.raises(ValueError, match="open to other users"):
+        engine(model_dir, shared)
+    real = tmp_path / "real"
+    real.mkdir(mode=0o700)
+    (tmp_path / "link").symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        engine(model_dir, tmp_path / "link")
+    mine = os.getuid()
+    monkeypatch.setattr(state_disk.os, "getuid", lambda: mine + 1)
+    with pytest.raises(ValueError, match="owned by uid"):
+        engine(model_dir, real)
+
+
+def test_missing_directories_above_dir_are_made_private(model_dir, tmp_path, monkeypatch):
+    """Directories above DIR that do not exist yet are made 0700, whatever the umask (002 would make them group-
+    writable, which the check refuses)."""
+    old = os.umask(0o002)
+    try:
+        engine(model_dir, tmp_path / "a" / "b" / "states")
+    finally:
+        os.umask(old)
+    assert all(stat.S_IMODE(os.lstat(d).st_mode) == 0o700 for d in (tmp_path / "a", tmp_path / "a" / "b"))
+
+
+@pytest.mark.parametrize("mode, what", [(0o777, "refused"), (0o775, "warned"), (0o1777, "ok"), (0o755, "ok")])
+def test_a_directory_above_dir_all_users_can_write_is_refused(model_dir, tmp_path, capsys, mode, what):
+    """A directory above DIR that all users can write without the sticky bit (anyone could rename DIR away and put
+    another in its place) refuses start-up, naming itself and the fix; one only its group can write (user-private
+    groups, Kubernetes fsGroup or OpenShift volumes) is named in a warning; /tmp's 1777 and a 755 parent are fine."""
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    os.chmod(parent, mode)
+    real = os.path.realpath(parent)
+    if what == "refused":
+        with pytest.raises(ValueError) as e:
+            engine(model_dir, parent / "states")
+        assert f"{real}, above DIR, is writable by all users" in str(e.value)
+        assert f"chmod o-w {real}" in str(e.value) and f"chmod +t {real}" in str(e.value)
+        return
+    engine(model_dir, parent / "states")
+    err = capsys.readouterr().err
+    assert (f"{real}, above DIR, is writable by its group" in err) == (what == "warned")
+    assert (f"chmod g-w {real}" in err) == (what == "warned")
+
+
+def test_dir_swapped_after_start_up_is_not_followed(model_dir, tmp_path):
+    """Every file operation goes through the directories opened at start-up: DIR renamed away and another put in its
+    place, the server keeps writing into its own (not the new one)."""
+    root = tmp_path / "states"
+    be = engine(model_dir, root)
+    sig = be.state_cache.disk.root.name
+    os.rename(root, tmp_path / "moved")
+    for s in "0123456789abcdef":
+        (root / sig / s).mkdir(parents=True)
+    check(be, requests(random.Random(19), states(random.Random(19))[0], 1))
+    be.state_cache.disk.flush()
+    assert len(list((tmp_path / "moved" / sig).glob("*/*.state"))) == 1
+    assert not list((root / sig).glob("*/*.state"))
+
+
+def test_a_second_server_on_dir_runs_without_the_tier(model_dir, tmp_path, capsys):
+    """One server per DIR and signature (a lock): a second waits LOCK_WAIT for it (a rolling restart), then serves
+    without the disk tier and prints one line; once the first stops, a new one gets the tier."""
+    root = tmp_path / "states"
+    first = engine(model_dir, root)
+    second = Stub(tiny())
+    second._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+    assert second.state_cache is not None and second.state_cache.disk is None
+    assert capsys.readouterr().err.count("is in use by another server") == 1
+    check(second, requests(random.Random(21), states(random.Random(21))[0], 1))  # (served from memory)
+    first.state_cache.close()
+    third = Stub(tiny())
+    third._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+    assert third.state_cache.disk is not None
+    third.state_cache.close()
+
+
+def open_fds():
+    return len(os.listdir("/dev/fd"))
+
+
+def test_a_failed_start_closes_every_descriptor_and_releases_the_lock(model_dir, tmp_path, monkeypatch):
+    """A start-up failing after the lock (a subdirectory that cannot be made, here) leaves no descriptor open and the
+    lock free: a retry in the same process starts. A subdirectory refusal names its full path."""
+    root = tmp_path / "states"
+    real = state_disk.private_dir
+
+    def fail_7(name, dir_fd=None, label=None):
+        if name == "7":
+            raise ValueError(f"--state-cache-dir: {label}: refused for the test")
+        return real(name, dir_fd, label)
+    before = open_fds()
+    monkeypatch.setattr(state_disk, "private_dir", fail_7)
+    with pytest.raises(ValueError) as e:
+        Stub(tiny())._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+    assert str(root) in str(e.value) and str(e.value).split(":")[1].strip().endswith("/7")
+    assert open_fds() == before
+    monkeypatch.setattr(state_disk, "private_dir", real)
+    be = Stub(tiny())
+    be._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+    assert be.state_cache.disk is not None
+    be.state_cache.close()
+    assert open_fds() == before
+
+
+def stored(model_dir, tmp_path):
+    """A disk tier with one state written -> (engine, its file, the request group)."""
+    root = tmp_path / "states"
+    be = engine(model_dir, root)
+    g = requests(random.Random(7), states(random.Random(7))[1], 1)
+    check(be, g)
+    be.state_cache.disk.flush()
+    (f,) = be.state_cache.disk.root.glob("*/*.state")
+    return be, f, g
+
+
+def header_of(f):
+    raw = f.read_bytes()
+    n = struct.unpack("<Q", raw[:8])[0]
+    return json.loads(raw[8: 8 + n]), raw[8 + n:]
+
+
+def rewrite(f, header, data):
+    raw = json.dumps(header, separators=(",", ":")).encode()
+    raw += b" " * (-len(raw) % 8)
+    os.unlink(f)
+    fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(struct.pack("<Q", len(raw)) + raw + data)
+
+
+def misses_on_restart(model_dir, tmp_path, g):
+    """A new server over the same directory answers g: -> its stats (a refused file: computed, not loaded)."""
+    be = engine(model_dir, tmp_path / "states")
+    check(be, g)
+    return be.state_cache.stats()
+
+
+@pytest.mark.parametrize("change", ["tokens", "signature", "mode", "symlink", "shape", "dtype", "truncated", "data",
+                                    "token-float", "token-huge", "nested"])
+def test_tampered_foreign_or_damaged_files_are_not_used(model_dir, tmp_path, change):
+    """A file whose token ids do not hash to its key, are not integers or do not parse, of another signature, open to
+    other users, a symlink, with another tensor shape or dtype, truncated, or whose data does not match its digest:
+    not used (counted as an error, the state computed instead, with the answers of a computed state)."""
+    be, f, g = stored(model_dir, tmp_path)
+    plain = Stub(tiny())
+    plain.state_cache = StateCache(1e9)
+    want = check(plain, g)
+    header, data = header_of(f)
+    md = header["__metadata__"]
+    if change == "tokens":
+        md["tokens"] = json.dumps(json.loads(md["tokens"])[:-1] + [3])
+        rewrite(f, header, data)
+    elif change == "signature":
+        md["signature"] = md["signature"].replace('"float32"', '"bfloat16"')
+        rewrite(f, header, data)
+    elif change == "mode":
+        os.chmod(f, 0o644)
+    elif change == "symlink":
+        real = f.with_name("elsewhere")
+        os.rename(f, real)
+        f.symlink_to(real)
+    elif change == "shape":
+        h = header["k.0"]
+        h["shape"] = [h["shape"][0] * 2, h["shape"][1], h["shape"][2] // 2]  # (the same bytes, other heads)
+        rewrite(f, header, data)
+    elif change == "dtype":
+        header["k.0"]["dtype"] = "F16"
+        h = header["k.0"]
+        h["shape"][-1] *= 2
+        rewrite(f, header, data)
+    elif change == "truncated":
+        rewrite(f, header, data[: len(data) // 2])
+    elif change == "data":  # (bit rot, a crash that kept the size): the digest
+        d = bytearray(data)
+        d[len(d) // 3] ^= 0x40
+        rewrite(f, header, bytes(d))
+    elif change in ("token-float", "token-huge"):
+        md["tokens"] = "[1e400]" if change == "token-float" else f"[{2 ** 64}]"
+        rewrite(f, header, data)
+    else:
+        md["tokens"] = "[" * 100000 + "]" * 100000
+        rewrite(f, header, data)
+    be2 = engine(model_dir, tmp_path / "states")
+    assert check(be2, g) == want
+    st = be2.state_cache.stats()
+    assert st["disk_loads"] == 0 and st["disk_errors"] >= 1 and st["misses"] == 1, st
+
+
+def test_files_of_another_signature_are_not_read(model_dir, tmp_path):
+    """Another model (the same file sizes, other bytes), adapter or option: another signature, so another directory,
+    and none of the first server's states is found."""
+    base = state_disk.state_signature(model_dir, {"dtype": "float32"})
+    assert base == state_disk.state_signature(model_dir, {"dtype": "float32"})
+    assert base != state_disk.state_signature(model_dir, {"dtype": "float32", "adapter": ["lora@1", 1.0]})
+    assert base != state_disk.state_signature(model_dir, {"dtype": "bfloat16"})
+    _, _, g = stored(model_dir, tmp_path)
+    w = model_dir / "model.safetensors"
+    data = bytearray(w.read_bytes())
+    data[len(data) // 2] ^= 1  # retrained in place: the same size
+    w.write_bytes(bytes(data))
+    assert state_disk.state_signature(model_dir, {"dtype": "float32"}) != base
+    old = {p.parent.parent for p in (tmp_path / "states").glob("*/*/*.state")}
+    st = misses_on_restart(model_dir, tmp_path, g)
+    assert st["disk_loads"] == 0 and st["misses"] == 1 and len(old) == 1
+    assert len(list((tmp_path / "states").iterdir())) == 2  # (one directory per signature)
+
+
+def test_the_disk_budget_keeps_the_most_recent_files(model_dir, tmp_path):
+    be = engine(model_dir, tmp_path / "states")
+    for s in states(random.Random(8)):
+        check(be, requests(random.Random(9), s, 1))
+    be.state_cache.disk.flush()
+    sizes = sorted(e[0] for e in be.state_cache.disk.entries.values())
+    small = engine(model_dir, tmp_path / "states", disk_gb=(sizes[-1] + sizes[-2]) / 2 ** 30)
+    st = small.state_cache.stats()
+    assert st["disk_entries"] <= 2 and st["disk_evictions"] >= 1
+    assert len(list(small.state_cache.disk.root.glob("*/*.state"))) == st["disk_entries"]
+
+
+def test_a_full_disk_never_fails_a_request(model_dir, tmp_path, monkeypatch, capsys):
+    """A write that fails (no space left on the device) or a save that raises: the requests are answered as without
+    the tier, the failures counted, and one line printed for the first failure of each kind."""
+    import errno
+    gs = [g for s in states(random.Random(10)) for g in requests(random.Random(11), s, 1)]
+    plain = Stub(tiny())
+    plain.state_cache = StateCache(1e9)
+    want = plain.run_shared(gs)
+
+    def full(*a, **k):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(state_disk.DiskTier, "_write", staticmethod(full))
+    be = engine(model_dir, tmp_path / "states")
+    assert be.run_shared(gs) == want
+    be.state_cache.disk.flush()
+    st = be.state_cache.stats()
+    assert st["disk_errors"] == 3 and st["disk_writes"] == 0 and st["disk_entries"] == 0
+    assert not list(be.state_cache.disk.root.glob("*/*"))  # (no temporary file left)
+    err = capsys.readouterr().err
+    assert err.count("a state was not written (OSError") == 1 and "No space left" in err
+    be2 = engine(model_dir, tmp_path / "other")
+    monkeypatch.setattr(be2.state_cache.disk, "save", lambda *a, **k: full())
+    assert be2.run_shared(gs) == want and be2.state_cache.stats()["disk_errors"] == 3
+    assert capsys.readouterr().err.count("not queued for writing") == 1
+
+
+def test_a_closed_tier_drops_writes(model_dir, tmp_path):
+    """save() never waits: after close (or with the queue full) a write is dropped and counted."""
+    disk = engine(model_dir, tmp_path / "states").state_cache.disk
+    disk.close()
+    kv = [(torch.zeros(2, 3, 16), torch.zeros(2, 3, 16))]
+    assert disk.save(b"k" * 16, kv, [1, 2, 3]) is False and disk.stats()["disk_write_drops"] == 1
+
+
+def test_disk_flags():
+    from basal.server import Server, parser
+    a = parser().parse_args(["--state-cache-dir", "/x"])
+    assert a.state_cache_dir == "/x" and a.state_cache_disk_gb == 20.0
+    with pytest.raises(SystemExit, match="--state-cache-dir needs --state-cache-gb"):
+        Server(parser().parse_args(["--mode", "fast", "--state-cache-dir", "/x"]))
+    with pytest.raises(SystemExit, match="--state-cache-dir needs --state-cache-gb"):
+        Server(parser().parse_args(["--mode", "eager", "--state-cache-gb", "4", "--state-cache-dir", "/x"]))
+    with pytest.raises(SystemExit, match="--state-cache-disk-gb must be more than 0"):
+        Server(parser().parse_args(["--mode", "fast", "--state-cache-gb", "4", "--state-cache-dir", "/x",
+                                    "--state-cache-disk-gb", "0"]))
+
+
+def test_queued_writes_hold_host_copies_only(model_dir, tmp_path, monkeypatch):
+    """The write queue holds copies of the states (pinned host memory on a GPU), never the cache's tensors: a state
+    the memory cache evicts while its write waits is freed; beyond QUEUE_BYTES queued, a write is dropped and counted;
+    once written, the writer keeps nothing."""
+    import gc
+    import threading
+    import weakref
+    hold, write = threading.Event(), state_disk.DiskTier._write
+    monkeypatch.setattr(state_disk.DiskTier, "_write", lambda self, *a: hold.wait() and write(self, *a))
+    monkeypatch.setattr(state_disk.DiskTier, "QUEUE_BYTES", 2 * 2 * 4 * 64 * 16 * 4)  # an arena of two states
+    cache = StateCache(2 * 4 * 64 * 16 * 4 * 1.5)  # room for one state
+    cache.disk = state_disk.DiskTier(tmp_path / "s", 1 << 30, "sig", cache.key, cache._blocks, lambda n, kv: None)
+    refs = []
+    for i in range(4):
+        kv = [(torch.randn(4, 64, 16), torch.randn(4, 64, 16))]
+        refs.append(weakref.ref(kv[0][0]))
+        cache.put(cache.key([i] * 64), kv, tokens=[i] * 64)
+        del kv
+    gc.collect()
+    assert sum(r() is not None for r in refs) == 1  # (the one in memory; the queued writes hold copies)
+    assert cache.stats()["disk_write_drops"] == 2 and len(cache.disk.regions) == 2  # (the arena holds two states)
+    arena = cache.disk.arena
+    lo, hi = arena.data_ptr(), arena.data_ptr() + arena.numel()
+    queued = list(cache.disk.queue.queue)  # (one in the writer, waiting, one queued: both views of the arena)
+    assert len(queued) == 1 and all(lo <= t.data_ptr() < hi for item in queued for k, v in item[1] for t in (k, v))
+    hold.set()
+    cache.disk.flush()
+    assert cache.stats()["disk_writes"] == 2 and not cache.disk.regions
+    cache.close()
+
+
+def test_a_file_and_its_directory_are_synced(model_dir, tmp_path, monkeypatch):
+    synced = []
+    real = os.fsync
+    monkeypatch.setattr(state_disk.os, "fsync", lambda fd: synced.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+                        or real(fd))
+    stored(model_dir, tmp_path)
+    assert synced == [False, True]  # the file before it replaces its name, then its directory
+
+
+def test_the_signature_follows_weights_rewritten_in_place(model_dir, tmp_path):
+    """Bytes rewritten in place at the same size, outside the sampled slices: the modification time differs. A
+    snapshot's symlink to another blob (another content hash): another signature."""
+    base = state_disk.state_signature(model_dir, {})
+    w = model_dir / "model.safetensors"
+    st = w.stat()
+    with open(w, "r+b") as f:
+        f.seek(st.st_size // 16 + state_disk.SAMPLE + 7)  # (between two sampled slices)
+        f.write(b"\xff")
+    os.utime(w, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
+    assert state_disk.state_signature(model_dir, {}) != base
+    blobs = tmp_path / "blobs"
+    blobs.mkdir()
+    for name in ("aaaa", "bbbb"):
+        (blobs / name).write_bytes(w.read_bytes())
+    snap = tmp_path / "snap"
+    snap.mkdir()
+    (snap / "config.json").write_text("{}")
+    sigs = []
+    for name in ("aaaa", "bbbb"):
+        (snap / "model.safetensors").unlink(missing_ok=True)
+        (snap / "model.safetensors").symlink_to(blobs / name)
+        sigs.append(state_disk.state_signature(snap, {}))
+    assert sigs[0] != sigs[1]
+
+
+def test_the_index_lock_is_never_held_over_disk_io(model_dir, tmp_path, monkeypatch):
+    """A slow unlink (a hung network mount, a failing disk) in the writer: has() (the event loop), stats(blocking=
+    False) (/metrics) and put() (the engine) do not wait for it."""
+    import threading
+    import time
+    cache = StateCache(1 << 30)
+    per = 2 * 4 * 64 * 16 * 4
+    cache.disk = state_disk.DiskTier(tmp_path / "s", per * 1.5, "sig", cache.key, cache._blocks, lambda n, kv: None)
+    kv = lambda: [(torch.randn(4, 64, 16), torch.randn(4, 64, 16))]  # noqa: E731
+    cache.put(cache.key([1] * 64), kv(), tokens=[1] * 64)
+    cache.disk.flush()
+    real = os.unlink
+
+    def hung(path, *a, **k):
+        if str(path).endswith(".state") and threading.current_thread().name == "basal-state-cache-disk":
+            time.sleep(1.0)
+        return real(path, *a, **k)
+    monkeypatch.setattr(state_disk.os, "unlink", hung)
+    for i, fn in enumerate((lambda: cache.has(cache.key([9] * 64)), lambda: cache.stats(blocking=False),
+                            lambda: cache.put(cache.key([3 + i] * 64), kv(), tokens=[3 + i] * 64))):
+        cache.disk.flush()
+        cache.put(cache.key([10 + i] * 64), kv(), tokens=[10 + i] * 64)  # its write evicts the previous file
+        time.sleep(0.3)
+        t = time.perf_counter()
+        fn()
+        assert time.perf_counter() - t < 0.2, i
+    cache.close()
+
+
+def test_a_fifo_or_an_unreadable_name_does_not_stop_start_up(model_dir, tmp_path):
+    be, f, g = stored(model_dir, tmp_path)
+    fifo = f.parent / ("f" * 32 + ".state")
+    (f.parent.parent / "f").mkdir(exist_ok=True)
+    os.mkfifo(f.parent.parent / "f" / fifo.name, 0o600)
+    (f.parent / "not-hex.state").write_bytes(b"x")
+    os.chmod(f.parent / "not-hex.state", 0o600)
+    be2 = engine(model_dir, tmp_path / "states")  # (would block for ever opening the FIFO)
+    st = be2.state_cache.stats()
+    assert st["disk_entries"] == 1 and st["disk_errors"] == 2
+
+
+def test_a_read_failing_for_another_reason_keeps_the_file(model_dir, tmp_path, monkeypatch):
+    """An I/O error or out of memory while reading (EMFILE, ENOMEM, a CUDA OOM moving it): the state is computed, the
+    error counted, the file kept; a later read uses it. Only a failed content check removes a file."""
+    import errno
+    be, f, g = stored(model_dir, tmp_path)
+    real = state_disk.DiskTier._read
+
+    def emfile(*a):
+        raise OSError(errno.EMFILE, "Too many open files")
+    monkeypatch.setattr(state_disk.DiskTier, "_read", emfile)
+    be2 = engine(model_dir, tmp_path / "states")
+    check(be2, g)
+    be2.state_cache.disk.flush()
+    st = be2.state_cache.stats()
+    assert st["disk_errors"] == 1 and st["disk_loads"] == 0 and f.exists() and st["disk_entries"] == 1
+    monkeypatch.setattr(state_disk.DiskTier, "_read", real)
+    be3 = engine(model_dir, tmp_path / "states")
+    check(be3, g)
+    assert be3.state_cache.stats()["disk_loads"] == 1
+
+
+def test_a_write_leaves_the_free_space_reserve(model_dir, tmp_path, monkeypatch, capsys):
+    """A write that would leave less than RESERVE_BYTES free on DIR's filesystem is skipped (one line printed)."""
+    real = os.fstatvfs
+
+    class Full:
+        def __init__(self, st):
+            self.f_frsize, self.f_bavail = st.f_frsize, (state_disk.DiskTier.RESERVE_BYTES // st.f_frsize) // 2
+    monkeypatch.setattr(state_disk.os, "fstatvfs", lambda fd: Full(real(fd)))
+    be = engine(model_dir, tmp_path / "states")
+    check(be, requests(random.Random(20), states(random.Random(20))[0], 1))
+    be.state_cache.disk.flush()
+    st = be.state_cache.stats()
+    assert st["disk_writes"] == 0 and st["disk_errors"] == 1
+    assert "would be left free" in capsys.readouterr().err
+
+
+def other_signature(model_dir, root):
+    """Three states under root by a server of this model, which then stops; the model's file touched (so the next
+    server has another signature) -> (the old signature directory, its files' sizes, oldest first)."""
+    old = engine(model_dir, root)
+    for s in states(random.Random(22)):
+        check(old, requests(random.Random(23), s, 1))
+    old.state_cache.disk.flush()
+    files = sorted(old.state_cache.disk.root.glob("*/*.state"), key=lambda f: f.stat().st_mtime)
+    old.state_cache.close()
+    OPEN.pop(str(root))
+    w = model_dir / "model.safetensors"
+    os.utime(w, ns=(w.stat().st_atime_ns, w.stat().st_mtime_ns + 10 ** 9))
+    return old.state_cache.disk.root, files
+
+
+def test_the_budget_covers_the_other_signature_directories(model_dir, tmp_path, capsys):
+    """Directories of another signature that no server holds are counted at start-up, and while DIR is over the
+    budget their files unused for OTHERS_AGE (7 days) are removed, oldest first; recent ones stay, and so do the
+    directory and its lock file. One line totals them."""
+    root = tmp_path / "states"
+    old_dir, files = other_signature(model_dir, root)
+    week = state_disk.DiskTier.OTHERS_AGE
+    for i, f in enumerate(files[:2]):  # (the two oldest unused for more than a week)
+        os.utime(f, (f.stat().st_atime, f.stat().st_mtime - week - 100 + i))
+    capsys.readouterr()
+    engine(model_dir, root, disk_gb=1e-9)  # (no room at all: everything old enough goes)
+    err = capsys.readouterr().err
+    assert "1 other signature directory" in err and "unused for 7 days removed" in err
+    assert [f.exists() for f in files] == [False, False, True]
+    assert old_dir.is_dir() and (old_dir / state_disk.LOCK).exists()
+
+
+def test_only_signature_directories_are_counted(model_dir, tmp_path):
+    """On a DIR that is not dedicated to the tier, another program's directories (a 0700 one with a file named lock,
+    an empty one named like a signature but with no lock file) are left exactly as they were."""
+    root = tmp_path / "states"
+    engine(model_dir, root)
+    OPEN.pop(str(root)).state_cache.close()
+    notes, empty = root / "notes", root / "0123456789abcdef"
+    for d in (notes, empty):
+        d.mkdir(mode=0o700)
+    (notes / "lock").write_text("another program's")
+    engine(model_dir, root)
+    assert (notes / "lock").read_text() == "another program's" and empty.is_dir() and not list(empty.iterdir())
+    assert not (notes / state_disk.LOCK).exists()
+
+
+def test_counting_the_other_directories_never_fails_start_up(model_dir, tmp_path, monkeypatch, capsys):
+    """A file of another signature removed between its listing and its stat (a live neighbour evicting), or any
+    failure counting them: start-up goes on (one line), the tier works."""
+    root = tmp_path / "states"
+    old_dir, files = other_signature(model_dir, root)
+    real = os.scandir
+
+    class Listed(list):  # (os.scandir's result: iterable and a context manager)
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def racing(fd):
+        entries = Listed(real(fd))
+        for e in entries:
+            if e.name.endswith(".state") and any(f.name == e.name for f in files):
+                os.unlink(next(f for f in files if f.name == e.name))  # (gone before its stat)
+        return entries
+    monkeypatch.setattr(state_disk.os, "scandir", racing)
+    be = engine(model_dir, root)
+    monkeypatch.setattr(state_disk.os, "scandir", real)
+    assert be.state_cache.disk is not None
+    OPEN.pop(str(root)).state_cache.close()
+
+    def broken(self):
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(state_disk.DiskTier, "_scan_others", broken)
+    capsys.readouterr()
+    be = engine(model_dir, root)
+    assert be.state_cache.disk is not None and "were not counted (OSError" in capsys.readouterr().err
+    check(be, requests(random.Random(27), states(random.Random(27))[0], 1))
+
+
+def test_a_state_larger_than_the_arena_is_copied_outside_the_lock(tmp_path, monkeypatch):
+    """The over-size path copies its state (pageable host memory) with the tier's lock free, so has() on the event
+    loop never waits for it."""
+    monkeypatch.setattr(state_disk.DiskTier, "QUEUE_BYTES", 40 << 10)
+    cache = StateCache(1 << 30)
+    cache.disk = state_disk.DiskTier(tmp_path / "s", 1 << 30, "sig", cache.key, cache._blocks, lambda n, kv: None)
+    held = []
+
+    class Watched:
+        def __init__(self, t):
+            self.t = t
+
+        def numel(self):
+            return self.t.numel()
+
+        def element_size(self):
+            return self.t.element_size()
+
+        @property
+        def is_cuda(self):
+            return False
+
+        def detach(self):
+            return self
+
+        def to(self, *a, **k):
+            held.append(cache.disk.lock.locked())
+            return self.t.to(*a, **k)
+    big = [(Watched(torch.randn(4, 128, 16)), Watched(torch.randn(4, 128, 16)))]
+    assert cache.disk.save(cache.key([5] * 128), big, [5] * 128)
+    cache.disk.flush()
+    assert held == [False, False] and cache.stats()["disk_writes"] == 1
+    cache.close()
+
+
+def test_reads_and_writes_digest_on_pools_of_their_own():
+    assert state_disk._DIGESTS_READ is not state_disk._DIGESTS_WRITE
+
+
+def test_a_held_signature_directory_is_never_touched(model_dir, tmp_path):
+    """A signature directory another server holds (its lock) is counted, its files never removed."""
+    root, w = tmp_path / "states", model_dir / "model.safetensors"
+    held = engine(model_dir, root)
+    check(held, requests(random.Random(26), states(random.Random(26))[0], 1))
+    held.state_cache.disk.flush()
+    os.utime(w, ns=(w.stat().st_atime_ns, w.stat().st_mtime_ns + 10 ** 9))
+    other = Stub(tiny())
+    other._state_disk(model_dir, root, 1e-9, {"dtype": "float32"}, 1, 16)  # (another signature, no budget at all)
+    assert other.state_cache.disk.root != held.state_cache.disk.root
+    assert len(list(held.state_cache.disk.root.glob("*/*.state"))) == 1
+    other.state_cache.close()
+
+
+def test_a_snapshot_copied_again_keeps_its_signature(tmp_path):
+    """Weights linked from a Hugging Face snapshot are known by their blob (content hash): a model copied again (other
+    inodes, modification times) keeps its signature, so its states."""
+    sigs = []
+    for i in range(2):
+        snap, blobs = tmp_path / f"snap{i}", tmp_path / f"blobs{i}"
+        snap.mkdir()
+        blobs.mkdir()
+        (snap / "config.json").write_text("{}")
+        (blobs / "abcd1234").write_bytes(bytes(range(256)) * 64)
+        (snap / "model.safetensors").symlink_to(blobs / "abcd1234")
+        sigs.append(state_disk.state_signature(snap, {}))
+    assert sigs[0] == sigs[1]
+
+
+def test_a_file_removed_behind_the_servers_back_is_written_again(model_dir, tmp_path):
+    """An indexed file removed by someone else (an operator, a tmp cleaner): its read fails once, the entry is
+    forgotten, and the state's next store writes it again."""
+    be, f, g = stored(model_dir, tmp_path)
+    be.state_cache.entries.clear()
+    be.state_cache.index.clear()
+    be.state_cache.used = 0  # (the state out of memory, as after an eviction)
+    f.unlink()
+    be.run_shared(g)
+    be.state_cache.disk.flush()
+    st = be.state_cache.stats()
+    assert st["disk_errors"] == 1 and st["disk_writes"] == 2 and f.exists() and st["disk_entries"] == 1
+
+
+def test_a_directory_that_cannot_be_synced_keeps_its_files_indexed(model_dir, tmp_path, monkeypatch, capsys):
+    """A filesystem without directory fsync (EINVAL on some FUSE, SMB or 9p mounts): the file is in place, so it is
+    indexed (inside the budget) and counted, with one line."""
+    import errno
+    real = os.fsync
+
+    def no_dir_fsync(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real(fd)
+    monkeypatch.setattr(state_disk.os, "fsync", no_dir_fsync)
+    be = engine(model_dir, tmp_path / "states")
+    for s in states(random.Random(24)):
+        check(be, requests(random.Random(25), s, 1))
+    be.state_cache.disk.flush()
+    st = be.state_cache.stats()
+    assert st["disk_writes"] == 3 and st["disk_entries"] == 3 and st["disk_errors"] == 3
+    assert capsys.readouterr().err.count("synced to disk with its directory") == 1
+
+
+def test_a_state_larger_than_the_arena_is_written_when_nothing_is_queued(tmp_path, monkeypatch):
+    """A state larger than the arena goes through when nothing else is queued (from a buffer of its own); queued
+    behind another, it is dropped, and the file it would replace is kept."""
+    import threading
+    monkeypatch.setattr(state_disk.DiskTier, "QUEUE_BYTES", 40 << 10)  # (a 32 KiB state fits, a 64 KiB one not)
+    cache = StateCache(1 << 30)
+    cache.disk = state_disk.DiskTier(tmp_path / "s", 1 << 30, "sig", cache.key, cache._blocks, lambda n, kv: None)
+    kv = lambda n: [(torch.randn(4, n, 16), torch.randn(4, n, 16))]  # noqa: E731
+    cache.put(cache.key([1] * 64), kv(64), tokens=[1] * 64)
+    cache.disk.flush()
+    cache.put(cache.key([1] * 128), kv(128), tokens=[1] * 128, replaces=cache.key([1] * 64))
+    cache.disk.flush()
+    st = cache.stats()
+    assert st["disk_writes"] == 2 and st["disk_entries"] == 1  # (the big one replaced the small one)
+    hold, write = threading.Event(), state_disk.DiskTier._write
+    monkeypatch.setattr(state_disk.DiskTier, "_write", lambda self, *a: hold.wait() and write(self, *a))
+    cache.put(cache.key([2] * 64), kv(64), tokens=[2] * 64)  # (queued: the writer waits)
+    cache.put(cache.key([1] * 192), kv(192), tokens=[1] * 192, replaces=cache.key([1] * 128))
+    assert cache.stats()["disk_write_drops"] == 1 and cache.disk.has(cache.key([1] * 128))  # (the old file kept)
+    hold.set()
+    cache.close()
+
+
+def test_the_arena_is_a_ring(tmp_path, monkeypatch):
+    """Spans are carved after the queued ones and freed in queue order: the arena wraps around to its start once the
+    oldest span is written, and refuses a span that would overlap one still queued."""
+    monkeypatch.setattr(state_disk.DiskTier, "QUEUE_BYTES", 1000)
+    cache = StateCache(1 << 30)
+    disk = state_disk.DiskTier(tmp_path / "s", 1 << 30, "sig", cache.key, cache._blocks, lambda n, kv: None)
+    with disk.lock:
+        assert [disk._carve(n) for n in (400, 400, 300)] == [0, 400, None]
+        disk.regions.popleft()  # (the first one written)
+        assert disk._carve(300) == 0 and disk._carve(200) is None and disk._carve(100) == 300
+        disk.regions.clear()
+    disk.close()
+
+
+def test_only_the_writer_removes_files(model_dir, tmp_path, monkeypatch):
+    """A file removed after start-up (a failed content check on read, an eviction, a replaced state) is removed by the
+    writer thread, never by the thread that asked (the engine)."""
+    import threading
+    be, f, g = stored(model_dir, tmp_path)
+    be.state_cache.close()
+    OPEN.pop(str(tmp_path / "states"))
+    header, data = header_of(f)
+    d = bytearray(data)
+    d[0] ^= 1
+    rewrite(f, header, bytes(d))  # (its read fails the digest check)
+    be2 = engine(model_dir, tmp_path / "states")
+    who, real = [], os.unlink
+    monkeypatch.setattr(state_disk.os, "unlink", lambda p, *a, **k: who.append(threading.current_thread().name)
+                        or real(p, *a, **k))
+    check(be2, g)
+    be2.state_cache.disk.flush()
+    assert who and set(who) == {"basal-state-cache-disk"}
+
+
+def test_a_file_read_is_touched(model_dir, tmp_path):
+    """A file read gets a new modification time (by the writer), so a restart's LRU order follows use, not writes."""
+    be, f, g = stored(model_dir, tmp_path)
+    os.utime(f, (1, 1))
+    be2 = engine(model_dir, tmp_path / "states")
+    check(be2, g)
+    be2.state_cache.disk.flush()
+    assert be2.state_cache.stats()["disk_loads"] == 1 and f.stat().st_mtime > 10

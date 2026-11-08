@@ -233,7 +233,9 @@ benchmarking a GPU.
     states; 2.5: `--state-cache-bits 8` keeps ~1.7x as many
     states per GB, answers close to the uncached ones; 3.0: the rare HTTP 500 under concurrent requests of WHATS_NEW
     2.5's known limits is fixed, so `--state-cache-lock on`, which removed it at ~8% lower throughput at 8 clients,
-    is no longer needed), `--prefix-cache`,
+    is no longer needed; 3.0: `--state-cache-dir DIR` also keeps every cached state as a file in DIR, up to
+    `--state-cache-disk-gb` (20), read back on a miss, after a restart too, with the answers the memory cache gives:
+    see [the disk tier](#the-state-caches-disk-tier-30)), `--prefix-cache`,
     `--long-lane`. Measurements:
     [HARDWARE.md](HARDWARE.md#kernels-of-the-cuda-graph-engine-one-h100).
 - **vLLM options (2.3):** `--vllm-preset default | deterministic` (deterministic: batch-invariant kernels, no prefix
@@ -321,6 +323,66 @@ benchmarking a GPU.
   model's; the model's own file is then loaded for its temperatures only
   ([CALIBRATION.md](CALIBRATION.md#which-model-a-file-belongs-to)). The evidence head (`"evidence": true`) was trained
   on the base model's states too: under `--adapter` an evidence request answers HTTP 422.
+
+### The state cache's disk tier (3.0)
+
+`--state-cache-dir DIR` (with `--state-cache-gb`, the CUDA graph engine; models read one way, not Qwen3.5 yet) keeps
+every state the cache stores as a file under DIR as well, and reads it back when the state is not in memory: an exact
+state, or the longest stored prefix of a growing one (an agent trace or a chat history then computes only its new
+tokens). It survives a restart. A state read from disk gives the answers a computed one gives (it is the same keys and
+values, stored as computed; with `--state-cache-bits 8` it is quantised in memory as a computed one is). Files are
+written in the background, from host copies, never on the request path; `--state-cache-disk-gb N` (default 20) bounds
+the files, least recently used out first.
+
+- **Off by default:** only `--state-cache-dir` turns it on.
+- **Linux and macOS only:** it needs POSIX file owners, modes and locks; on Windows `basal-serve` refuses
+  `--state-cache-dir` at start-up, before the model loads (run without it there).
+- **One server per DIR** (and model and settings, a lock): a second one started on the same DIR waits up to 60 s for
+  it (a rolling restart, the old server writing what it queued), then serves without the disk tier and prints one
+  line (`DIR is in use by another server`); give each server, each `basal-router` replica among them, its own DIR.
+- **Privacy.** DIR holds data derived from the prompts, among it every cached state's token ids, which give the
+  prompt text back. Keep it on a local disk only the server's user can read, and encrypted where the prompts are
+  sensitive. Like the memory cache it is shared by every client of the server (a client can tell from the response
+  time whether a state it guesses is cached, see `--state-cache-gb` above), and by later servers of the same
+  signature.
+- **Trust.** DIR is trusted like the model's files: anyone who can write it as the server's user can put a state
+  there that the server will use. What the server checks: DIR and the directories below it are made 0700 and the
+  files 0600; at start-up DIR must be a directory of this user that others cannot enter, not a symlink (`chmod 700
+  DIR`); later file operations go through the directories opened then. A directory above DIR that all users can write
+  without the sticky bit refuses start-up, naming itself and the fix (`chmod o-w PATH`, the sticky bit `chmod +t
+  PATH`, or a DIR under a directory only you can write); one its group can write (a user-private group, a Kubernetes
+  `fsGroup` or OpenShift volume, a team directory at 775), or of another owner than root and you, is named in a
+  warning, since its group or owner could replace DIR before a start-up. Directories above DIR that do not exist yet
+  are made 0700. A file is read only when it is a regular file of this user, 0600 or stricter, not a symlink. On
+  network filesystems (NFS, SMB) owners and modes may not mean what they mean locally: these checks do not cover them.
+- **What is not read.** Each file names the signature of the server that wrote it: the model's files (config.json,
+  basal.json; for every weight file the blob a Hugging Face snapshot links to, its content hash, or else its size,
+  modification time and inode; and its sampled bytes), the adapter's identity, the dtype, quantisation and kernel
+  options, and the basal, torch, CUDA and GPU versions. A server reads only files of its own signature whose key is
+  the hash of the token ids they hold, whose data matches its digests and whose keys and values have the shapes and
+  dtype it computes for that many tokens. A file failing one of these is removed; one removed or chmodded behind the
+  server's back is forgotten and written again at its next store; a read failing otherwise (an I/O error, out of
+  memory) leaves it; all are counted (`basal_state_cache_disk_errors_total`). Weights changed in place without a new
+  modification time (or copied back over with an old one) are not noticed: clear DIR after changing a model's files.
+  A model copied again from a snapshot keeps its signature, so its states; a local model directory copied again gets
+  a new one. A Hugging Face snapshot's files are trusted to be immutable (known by their blob, the content hash): a
+  file of a snapshot edited in place is not noticed.
+- **The budget covers all of DIR.** At start-up a server counts the files of other signatures (another model's
+  files, version or setting: directories of 16 hex digits with a `.basal-state-cache.lock` file; nothing else under
+  DIR is looked at) and prints one line with their total. While DIR is over `--state-cache-disk-gb`, it removes those
+  of directories no running server holds that were not used for 7 days (reading a file counts as a use), oldest
+  first; a model stopped for a while keeps its recent states. Directories and lock files are never removed.
+- **Clearing it.** Stop the server and delete DIR (or the one subdirectory of a signature); a server started with an
+  empty DIR computes every state again.
+- **A full disk.** A write that fails (no space left, DIR removed), or would leave less than 1 GiB free on DIR's
+  filesystem, is skipped: the state stays in memory as without the tier, the request is answered as usual, and the
+  server prints one line for the first failure of each kind (a filesystem that cannot sync a directory: one warning,
+  its files kept).
+- **Memory.** The states waiting to be written are copied into a pinned host buffer of 2 GiB allocated at start-up
+  (with `--state-cache-dir` only), at most 16 of them; beyond that a write is dropped and the file it would have
+  replaced kept (`basal_state_cache_disk_write_drops_total`). A state larger than 2 GiB (about 16k tokens of an 8B
+  Llama in bf16) is written only when nothing else is queued. Reading a state checks a blake2b digest of each tensor
+  on 4 threads while the next one is read.
 
 ## Several GPUs, metrics and health (2.5)
 
@@ -537,7 +599,9 @@ basal-serve exports:
   above it) and `basal_queue_oldest_seconds` (the oldest request waiting now);
 - with `--state-cache-gb` or `--prefix-cache on`: `basal_state_cache_bytes`, `_budget_bytes`, `_entries`,
   `_hits_total`, `_misses_total`, `_prefix_hits_total` and `_evictions_total` (all `basal_state_cache_...`). They
-  count cache lookups, not client requests;
+  count cache lookups, not client requests. With `--state-cache-dir` also `basal_state_cache_disk_bytes`,
+  `_disk_entries`, `_disk_loads_total`, `_disk_writes_total`, `_disk_write_drops_total`, `_disk_errors_total` (files
+  refused or unreadable) and `_disk_evictions_total`;
 - with `--response-cache-mb`: `basal_response_cache_hits_total`, `_misses_total`, `_entries`, `_bytes` and
   `_evictions_total{reason="size" | "ttl"}` (client requests answered from the response cache, and the cache itself).
 

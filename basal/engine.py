@@ -1315,11 +1315,16 @@ class StateCache:
     one): longest() finds the cached state sharing the longest prefix, through chained hashes of 256-token blocks.
 
     bits (--state-cache-bits): 16 keeps the keys and values as computed; 8 or 4 stores them as integers with a scale per
-    group (kv_quant: keys per channel, values per token), 2x / ~3.5x more states per GB, given back in their dtype."""
+    group (kv_quant: keys per channel, values per token), 2x / ~3.5x more states per GB, given back in their dtype.
+
+    disk (--state-cache-dir, basal/state_disk.py): a DiskTier that keeps every state stored with its token ids as a file
+    (the keys / values as computed, before any quantisation), read back on a memory miss (get, longest), also by a
+    later server; an entry evicted here stays on disk. A state read from disk is stored here as one computed now
+    would be, so it is used exactly as a memory hit."""
 
     BLOCK = 256  # tokens per block of the prefix index
 
-    def __init__(self, budget_bytes, salt=b"", bits=16):
+    def __init__(self, budget_bytes, salt=b"", bits=16, disk=None):
         from collections import OrderedDict
         if bits not in (16, 8, 4):
             raise ValueError(f"--state-cache-bits {bits}: 16, 8 or 4")
@@ -1328,6 +1333,7 @@ class StateCache:
         self.entries, self.lock = OrderedDict(), threading.Lock()
         self.index = {}  # chained block hash -> one key, or insertion-ordered keys sharing this prefix
         self.hits = self.misses = self.evictions = self.prefix_hits = 0
+        self.disk = disk
 
     def _blocks(self, tokens):
         """Chained hashes of the full BLOCK-token blocks of tokens: the i-th covers tokens[: BLOCK * (i + 1)]."""
@@ -1342,46 +1348,69 @@ class StateCache:
     def longest(self, tokens, usable=None, use=None):
         """The longest cached prefix -> (key, KV, matched length, state length), or None.
         usable(KV, matched length, state length) may reject a match whose KV cannot continue it. use(key): whether the
-        caller will continue the found entry (a prefix hit is counted only then; default: yes)."""
+        caller will continue the found entry (a prefix hit is counted only then; default: yes). With the disk tier, a
+        file that matches more than every entry in memory is read and stored here first (then used as an entry)."""
         t = np.asarray(tokens, dtype=np.int64)
         blocks = self._blocks(t)
+        with self.lock:
+            best = self._scan(t, blocks, usable)
+        read = False  # best is a state read from disk that the memory budget cannot hold (as computed)
+        if self.disk is not None:
+            d = self.disk.best(t, blocks)  # (key, matched length) of the best file, or None
+            if d is not None and (best is None or d[1] > best[2]) and not self._in_memory(d[0]):
+                got = self._promote(d[0])
+                if got is not None:
+                    with self.disk.lock:
+                        self.disk.prefix_loads += 1
+                    kv, own = got
+                    with self.lock:
+                        e = self.entries.get(d[0])
+                    if e is not None:  # (stored: used as a memory entry, at 8 / 4 bits as quantised there)
+                        kv = e[0]
+                    if usable is None or usable(kv if e is None else self._shapes(kv), d[1], len(own)):
+                        best, read = (d[0], kv, d[1], len(own)), e is None
+        if best is None:
+            return None
+        with self.lock:
+            if best[0] in self.entries:
+                self.entries.move_to_end(best[0])
+            self.prefix_hits += use is None or bool(use(best[0]))
+        return (best[0], best[1] if read else self._unpack(best[1]), best[2], best[3])
+
+    def _scan(self, t, blocks, usable):
+        """longest()'s search of the entries in memory (lock held) -> (key, stored KV, matched, state length) or None."""
         rejected = set() if usable is not None else ()
         best = None
-        with self.lock:
-            for i in range(len(blocks) - 1, -1, -1):
-                keys = self.index.get(blocks[i])
-                if keys is None:
+        for i in range(len(blocks) - 1, -1, -1):
+            keys = self.index.get(blocks[i])
+            if keys is None:
+                continue
+            start = (i + 1) * self.BLOCK
+            # Deeper matching candidates have already been rejected, so only the next block can match.
+            stop, limit = min(len(t), start + self.BLOCK), min(len(t), start + self.BLOCK - 1)
+            matched = start - 1
+            # shortcut: scan this bucket only; consider a trie if large buckets dominate measured lookup time.
+            for key in keys if isinstance(keys, dict) else (keys,):
+                if key in rejected:
                     continue
-                start = (i + 1) * self.BLOCK
-                # Deeper matching candidates have already been rejected, so only the next block can match.
-                stop, limit = min(len(t), start + self.BLOCK), min(len(t), start + self.BLOCK - 1)
-                best, matched = None, start - 1
-                # shortcut: scan this bucket only; consider a trie if large buckets dominate measured lookup time.
-                for key in keys if isinstance(keys, dict) else (keys,):
-                    if key in rejected:
+                kv, _, own, _ = self.entries[key]
+                n = min(len(own), stop)
+                if n <= matched or (matched >= start and own[matched] != t[matched]):
+                    continue
+                diff = np.nonzero(own[start:n] != t[start:n])[0]
+                m = start + int(diff[0]) if len(diff) else n
+                if m > matched:
+                    # the check reads the stored shapes only: an 8 / 4-bit entry is dequantised once, for the
+                    # winner, after the lock (2.5.3 dequantised every improving candidate under it)
+                    if usable is not None and not usable(self._shapes(kv), m, len(own)):
+                        rejected.add(key)
                         continue
-                    kv, _, own, _ = self.entries[key]
-                    n = min(len(own), stop)
-                    if n <= matched or (matched >= start and own[matched] != t[matched]):
-                        continue
-                    diff = np.nonzero(own[start:n] != t[start:n])[0]
-                    m = start + int(diff[0]) if len(diff) else n
-                    if m > matched:
-                        # the check reads the stored shapes only: an 8 / 4-bit entry is dequantised once, for the
-                        # winner, after the lock (2.5.3 dequantised every improving candidate under it)
-                        if usable is not None and not usable(self._shapes(kv), m, len(own)):
-                            rejected.add(key)
-                            continue
-                        best, matched = (key, kv, m, len(own)), m
-                        if m == limit:
-                            break
-                if best is not None:
-                    self.entries.move_to_end(best[0])
-                    self.prefix_hits += use is None or bool(use(best[0]))
-                    break
-            else:
-                return None
-        return (best[0], self._unpack(best[1]), best[2], best[3])
+                    best, matched = (key, kv, m, len(own)), m
+                    if m == limit:
+                        break
+            if best is not None:
+                return best
+        return None
 
     def _shapes(self, kv):
         """A stored entry as usable() reads it: its tensors (16 bits), or stand-ins with each layer's shapes only (8 / 4
@@ -1414,24 +1443,50 @@ class StateCache:
         import hashlib
         return hashlib.blake2b(np.asarray(tokens, dtype=np.int64).tobytes(), digest_size=16, key=self.salt).digest()
 
-    def get(self, key):
-        with self.lock:
-            e = self.entries.get(key)
-            if e is None:
-                self.misses += 1
-                return None
-            self.entries.move_to_end(key)
-            self.hits += 1
-            return self._unpack(e[0])
-
-    def has(self, key):
-        """Whether a state is cached (no recency update, not counted as a hit or a miss)."""
+    def _in_memory(self, key):
         with self.lock:
             return key in self.entries
 
-    def put(self, key, kv, tokens=None, replaces=None):
+    def _promote(self, key):
+        """A state read from disk, stored in memory (not written back) -> (KV, token ids), or None."""
+        found = self.disk.load(key)
+        if found is None:
+            return None
+        self.put(key, found[0], tokens=found[1], persist=False)
+        return found
+
+    def get(self, key):
+        with self.lock:
+            e = self.entries.get(key)
+            if e is not None:
+                self.entries.move_to_end(key)
+                self.hits += 1
+                return self._unpack(e[0])
+            if self.disk is None:
+                self.misses += 1
+                return None
+        found = self._promote(key)  # (the file is read outside the lock)
+        with self.lock:
+            if not found:
+                self.misses += 1
+                return None
+            self.hits += 1
+            e = self.entries.get(key)
+        return found[0] if e is None else self._unpack(e[0])  # (None: larger than the memory budget)
+
+    def has(self, key):
+        """Whether a state is cached, in memory or on disk (no recency update, not counted as a hit or a miss)."""
+        return self._in_memory(key) or (self.disk is not None and self.disk.has(key))
+
+    def put(self, key, kv, tokens=None, replaces=None, persist=True):
         """Stores a state's keys / values; with its token ids (tokens) it is also found by states that begin with it.
-        replaces: the key of an entry this one extends to its end (an agent loop keeps one entry, not one per step)."""
+        replaces: the key of an entry this one extends to its end (an agent loop keeps one entry, not one per step).
+        persist: also to the disk tier, as computed (a state read from there is not written back)."""
+        if persist and self.disk is not None and tokens is not None:
+            try:  # (a dropped write keeps the file it would replace: a shorter state, still a correct one)
+                self.disk.save(key, kv, tokens, replaces)
+            except Exception as e:  # (the disk never fails a request: the state is kept in memory as without it)
+                self.disk.warn("queued for writing", e)
         if self.bits != 16:
             kv = kv_quant_layers(kv, self.bits)
             size = sum(t.numel() * t.element_size() for _, kq, vq in kv[1] for x in (kq, vq) for t in x[:3])
@@ -1471,10 +1526,18 @@ class StateCache:
         if not self.lock.acquire(blocking=blocking):
             return None
         try:
-            return dict(entries=len(self.entries), used_bytes=self.used, budget_bytes=self.budget, hits=self.hits,
-                        misses=self.misses, evictions=self.evictions, prefix_hits=self.prefix_hits)
+            out = dict(entries=len(self.entries), used_bytes=self.used, budget_bytes=self.budget, hits=self.hits,
+                       misses=self.misses, evictions=self.evictions, prefix_hits=self.prefix_hits)
         finally:
             self.lock.release()
+        if self.disk is not None:
+            out.update(self.disk.stats(blocking) or {})  # (nonblocking: the tier's last snapshot while it is busy)
+        return out
+
+    def close(self):
+        """Writes the disk tier's queued states and stops its writer."""
+        if self.disk is not None:
+            self.disk.close()
 
 
 def compiled_calls_beside_compiles():
@@ -1592,7 +1655,7 @@ class GraphBackend(EagerBackend):
                  merge="auto", lean=False, tree="dense", state_cache_gb=0, prefix=False, batches="default",
                  readout_layer="off", template="off", gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS,
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
-                 global_attn="flex", adapter=None):
+                 global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0):
         if compile:
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
@@ -1680,6 +1743,17 @@ class GraphBackend(EagerBackend):
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
         self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and shared else None
+        if state_cache_dir and used and self.state_cache is not None:  # --state-cache-dir: the disk tier
+            if self.two_way or self.pb:
+                raise ValueError("--state-cache-dir: models read one way only (not two-way, dual or "
+                                 "prefix-bidirectional)")
+            options = dict(dtype=dtype, quant=quant, fp8_checkpoint=self.fp8_checkpoint, fp8_scaling=fp8_scaling,
+                           fp8_bf16_layers=fp8_bf16_layers, nvfp4_amax=nvfp4_amax, nvfp4_scope=nvfp4_scope,
+                           quant_load=quant_load, compile=compile, attn=self.attn, merge=merge, lean=lean, tree=tree,
+                           batches=batches, readout_layer=readout_layer, template=template, prefix=self.prefix,
+                           gemma=None if self.gemma is None else dict(self.gemma.kernels), global_attn=global_attn,
+                           adapter=None if adapter is None else [adapter.identity, adapter.scale])
+            self._state_disk(model_dir, state_cache_dir, state_cache_disk_gb, options, gb, state_cache_bits)
         self._alloc_kv()
         self.template = []  # --template-prefix (with compact rows): [(start in template_kv, prefix token ids)]
         if self.compact and template in ("on", "auto") and self.gemma is None:  # (Gemma 4's template: 7 tokens)
@@ -1691,6 +1765,36 @@ class GraphBackend(EagerBackend):
         if not (warm and self.__dict__.get("one_forward")):
             self.one_forward = self._one_forward_tokens()
         self._shape_line()
+
+    def _state_disk(self, model_dir, root, disk_gb, options, gb, bits):
+        """--state-cache-dir: the state cache with a disk tier (basal/state_disk.py) under root, disk_gb on disk, its
+        keys salted with the signature of this model and these options (so a state of any other is never found)."""
+        import atexit
+        import sys
+
+        from .state_disk import Busy, DiskTier, state_signature
+        sig = state_signature(model_dir, options, self.dev)
+        cache = StateCache(gb * 2 ** 30, salt=hashlib.sha256(sig.encode()).digest(), bits=bits)
+        try:
+            cache.disk = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, self._state_check, self.dev)
+        except Busy as e:  # (another server holds DIR, past the wait: this one serves without the disk tier)
+            print(e, file=sys.stderr, flush=True)
+        else:
+            atexit.register(cache.close)  # (the writes still queued at exit)
+        self.state_cache = cache
+
+    def _state_check(self, n, kv):
+        """Raises ValueError unless kv (per layer (K, V) [kv heads, tokens, head size], read from disk) is what this
+        engine stores for a state of n tokens: a layer per own layer, its heads, head size and dtype, and all n tokens
+        or (Gemma 4's sliding layers of a long state, _kv_new) the last kv_lens of them."""
+        keep = self.gemma.kv_lens(n) if self.gemma is not None else [n] * len(self.kv_shapes)
+        if len(kv) != len(self.kv_shapes):
+            raise ValueError(f"{len(kv)} layers, not {len(self.kv_shapes)}")
+        for i, ((k, v), (H, D), t) in enumerate(zip(kv, self.kv_shapes, keep)):
+            for x in (k, v):
+                if x.dtype != self._dtype or x.dim() != 3 or x.shape[0] != H or x.shape[2] != D \
+                        or x.shape[1] not in (n, min(n, t)):
+                    raise ValueError(f"layer {i}: {tuple(x.shape)} {x.dtype}, not [{H}, {n}, {D}] {self._dtype}")
 
     def _init_packing(self, dev, shared=True):
         """The packing state of an engine that runs its own forwards over GraphBackend's packing (the prefix trie, SOAM,

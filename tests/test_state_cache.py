@@ -176,6 +176,24 @@ def test_states_are_continued_under_the_launch_lock_only_with_the_flag(monkeypat
     assert held == [lock] and be.state_cache.stats()["prefix_hits"] == 1
 
 
+def test_state_cache_dir_is_refused_off_posix(monkeypatch, tmp_path):
+    """--state-cache-dir needs POSIX file owners, modes, locks and directory descriptors: where they are missing
+    (Windows) basal-serve refuses it at option validation, before the model loads, and the disk tier itself too."""
+    import basal.server as server_module
+    from basal import state_disk
+    from basal.server import Server, parser
+    monkeypatch.setattr(server_module, "state_disk_supported", lambda: False)
+    monkeypatch.setattr("basal.engine.AutoTokenizer.from_pretrained", lambda *a, **k: pytest.fail("loaded first"))
+    with pytest.raises(SystemExit, match=r"needs a POSIX system \(Linux, macOS\); on Windows run without it"):
+        Server(parser().parse_args(["--mode", "fast", "--state-cache-gb", "4", "--state-cache-dir",
+                                    str(tmp_path / "d")]))
+    monkeypatch.setattr(state_disk, "fcntl", None)
+    assert not state_disk.supported()
+    with pytest.raises(ValueError, match=r"needs a POSIX system \(Linux, macOS\)"):
+        state_disk.DiskTier(tmp_path / "d", 1 << 20, "sig", lambda t: b"k" * 16, lambda t: [], lambda n, kv: None)
+    assert not (tmp_path / "d").exists()
+
+
 def test_state_cache_lock_flag():
     from basal.server import Server, parser
     assert parser().parse_args([]).state_cache_lock == "off"

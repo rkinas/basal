@@ -950,6 +950,20 @@ def _fail(futs, e):
             f.set_exception(e)
 
 
+def state_disk_supported():
+    """Whether --state-cache-dir can run here (POSIX: Linux, macOS), checked before the model loads; the disk tier
+    refuses it too (basal/state_disk.py, supported)."""
+    from .state_disk import supported
+    return supported()
+
+
+def state_disk_args(a):
+    """The disk tier's GraphBackend arguments (--state-cache-dir); none without it, so other engines' signatures are
+    left alone."""
+    d = getattr(a, "state_cache_dir", None)
+    return dict(state_cache_dir=d, state_cache_disk_gb=getattr(a, "state_cache_disk_gb", 20.0)) if d else {}
+
+
 def states_cached(a, backend):
     """--state-cache-gb: requests are cut at their state, unless the engine leaves the cache off (block FP8: the
     request path is then the one without a cache)."""
@@ -1685,6 +1699,13 @@ def serve_options(a):
             getattr(a, "state_cache_gb", 0) or getattr(a, "prefix_cache", "off") == "on")):
         raise SystemExit("--state-cache-bits 8 needs --state-cache-gb or --prefix-cache on in the CUDA graph "
                          "engine (fast, fast-nocompile, fp8, int8, nvfp4)")
+    if getattr(a, "state_cache_dir", None) and not state_disk_supported():
+        raise SystemExit("--state-cache-dir needs a POSIX system (Linux, macOS); on Windows run without it")
+    if getattr(a, "state_cache_dir", None) and (kind != "graph" or not getattr(a, "state_cache_gb", 0)):
+        raise SystemExit("--state-cache-dir needs --state-cache-gb in the CUDA graph engine (fast, fast-nocompile, "
+                         "fp8, int8, nvfp4)")
+    if not getattr(a, "state_cache_disk_gb", 20.0) > 0:
+        raise SystemExit("--state-cache-disk-gb must be more than 0")
     if getattr(a, "state_cache_lock", "off") == "on" and (kind != "graph" or not getattr(a, "state_cache_gb", 0)):
         raise SystemExit("--state-cache-lock on needs --state-cache-gb in the CUDA graph engine (fast, "
                          "fast-nocompile, fp8, int8, nvfp4)")
@@ -1949,7 +1970,7 @@ class Server:
                                         quant_load=getattr(a, "quant_load", "gpu"),
                                         state_cache_bits=getattr(a, "state_cache_bits", 16),
                                         graph_memory_gb=getattr(a, "graph_memory_gb", None), **nvfp4_args(a, md, quant),
-                                        adapter=self.adapter)
+                                        adapter=self.adapter, **state_disk_args(a))
             if getattr(a, "state_cache_lock", "off") == "on":  # before lane() copies the backend
                 self.backend.state_cache_lock = True
         self.lanes = None  # --lanes N: the backend and N - 1 copies (GraphBackend.lane), each serving one request
@@ -3418,6 +3439,22 @@ def add_engine_args(ap):
                     help="--state-cache-gb / --prefix-cache: 16 keeps the cached keys and values as computed; 8 stores "
                          "them as 8-bit integers with a scale per group (keys per channel, values per token): about "
                          "1.7x more cached states per GB, answers close to (not equal to) the uncached ones")
+    ap.add_argument("--state-cache-dir", dest="state_cache_dir", default=None, metavar="DIR",
+                    help="--state-cache-gb in the CUDA graph engine (models read one way; not Qwen3.5; off unless "
+                         "given): also keep every cached state as a file under DIR, read back on a miss, also after a "
+                         "restart. One server per DIR (a second waits up to 60 s, then serves without it). DIR holds "
+                         "data derived from the prompts, among it their token "
+                         "ids, which give the prompt text back: keep it on a local disk only the server's user can "
+                         "read (encrypted where prompts are sensitive); like the memory cache it is shared by every "
+                         "client of the server. DIR is trusted like the model's files: its directories are made 0700 "
+                         "and files 0600, DIR open to others, a symlink or under a directory all users can write is "
+                         "refused, and only this user's files of this model, version and settings that pass their "
+                         "checks are read (owners and modes on network filesystems are not covered). A write that "
+                         "fails (a full disk) is skipped with one line printed, never failing a request. To clear "
+                         "it, stop the server and delete DIR")
+    ap.add_argument("--state-cache-disk-gb", dest="state_cache_disk_gb", type=float, default=20.0,
+                    help="--state-cache-dir: the most GB of state files this server keeps there (least recently used "
+                         "out first)")
     ap.add_argument("--prefix-cache", dest="prefix_cache", choices=["on", "off"], default="off",
                     help="CUDA graph engine and --mode mlx: compute the template prefix (chat template, system "
                          "prompt, the header up to the state) once and run short requests over its cached keys and "
@@ -3889,6 +3926,19 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                        [({}, st["prefix_hits"])]),
                       ("basal_state_cache_evictions_total", "states evicted for the budget", "counter",
                        [({}, st["evictions"])])]
+                if "disk_entries" in st:  # --state-cache-dir
+                    m += [("basal_state_cache_disk_bytes", "bytes of state files", "gauge", [({}, st["disk_bytes"])]),
+                          ("basal_state_cache_disk_entries", "state files", "gauge", [({}, st["disk_entries"])]),
+                          ("basal_state_cache_disk_loads_total", "states read from disk", "counter",
+                           [({}, st["disk_loads"] + st["disk_prefix_loads"])]),
+                          ("basal_state_cache_disk_writes_total", "states written to disk", "counter",
+                           [({}, st["disk_writes"])]),
+                          ("basal_state_cache_disk_write_drops_total", "writes dropped (queue full)", "counter",
+                           [({}, st["disk_write_drops"])]),
+                          ("basal_state_cache_disk_errors_total", "state files refused or unreadable", "counter",
+                           [({}, st["disk_errors"])]),
+                          ("basal_state_cache_disk_evictions_total", "state files removed for the budget", "counter",
+                           [({}, st["disk_evictions"])])]
             m.append(("basal_state_cache_snapshot_timestamp_seconds", "Unix time of the cache values above (0: none "
                       "read yet)", "gauge", [({}, cache_seen["at"])]))
         if getattr(srv, "response_cache", None) is not None:  # --response-cache-mb
