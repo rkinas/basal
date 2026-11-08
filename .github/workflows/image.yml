@@ -1,0 +1,46 @@
+name: Container image
+
+# Builds the basal-serve image of the Dockerfile and publishes nothing: no registry login, no push. It runs on a
+# release tag, on a pull request that changes the image, and by hand. The runner has no GPU, so the image is checked
+# by importing its GPU packages and running basal-serve --help; serving a model is checked on a GPU machine
+# (docs/INSTALL.md, "NVIDIA GPU in a container").
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: ["Dockerfile", ".dockerignore", ".github/workflows/image.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - name: the tag is the release the image installs
+        if: github.ref_type == 'tag'
+        run: grep -F "archive/refs/tags/${GITHUB_REF_NAME}.tar.gz" Dockerfile
+      # the image is ~10 GB, its build needs about twice that; the runner's Android, .NET, Haskell and CodeQL tools
+      # (none used here) take ~25 GB of its disk
+      - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - run: df -h /
+      - run: docker build -t basal-serve:ci .
+      - run: docker image ls basal-serve:ci
+      # FlashAttention 3 links the driver's libcuda, which a container gets from the host's GPU driver: without a GPU,
+      # the CUDA compatibility library of the base image stands in for the import
+      - run: >-
+          docker run --rm --entrypoint python -e LD_LIBRARY_PATH=/usr/local/cuda/compat basal-serve:ci -c
+          "import basal, fla, flash_attn_interface, torch, torchao, torchvision;
+          print('basal', basal.__version__, 'torch', torch.__version__, 'CUDA', torch.version.cuda,
+          'torchvision', torchvision.__version__, 'torchao', torchao.__version__, 'fla', fla.__version__)"
+      - run: docker run --rm basal-serve:ci --help
+      - run: docker inspect --format '{{.Config.User}} {{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Config.Healthcheck}}' basal-serve:ci

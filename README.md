@@ -185,7 +185,7 @@ The answers look like this (example numbers):
 `probabilities` lists every option, so the runner-up and its margin are in every answer; `confidence` is
 `probabilities[choice]`, the probability of the chosen option.
 
-Other ways to run: [FP8 checkpoints](docs/INSTALL.md#fp8-checkpoints-basal-engine), [vLLM or SGLang](docs/INSTALL.md#vllm-or-sglang-with-bf16-weights),
+Other ways to run: [FP8 checkpoints](docs/INSTALL.md#fp8-checkpoints-basal-engine), [in a container (Docker)](docs/INSTALL.md#nvidia-gpu-in-a-container), [vLLM or SGLang](docs/INSTALL.md#vllm-or-sglang-with-bf16-weights),
 [Ollama and llama.cpp](docs/INSTALL.md#ollama-and-llamacpp-gguf), [LM Studio](docs/INSTALL.md#lm-studio-gguf-as-a-decision-model), [Apple Silicon in detail, CPU](docs/INSTALL.md#apple-silicon-mlx),
 [all seven engines compared](docs/INSTALL.md#engines), the [Python client](docs/INSTALL.md#nvidia-gpu-the-basal-engine-recommended); a JSONL file, serving flags and
 benchmarking your GPU: [SERVING](docs/SERVING.md).

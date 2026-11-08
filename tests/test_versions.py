@@ -19,3 +19,13 @@ def test_every_manifest_has_the_package_version():
              "clients/typescript/package-lock.json": lock["version"],
              "clients/typescript/package-lock.json (packages)": lock["packages"][""]["version"]}
     assert {k: v for k, v in found.items() if v != __version__} == {}, f"basal {__version__}"
+
+
+def test_the_container_image_installs_this_release():
+    """The Dockerfile installs this package at this version from its release archive, with the image's extras: the
+    release script moves the archive's tag with the install lines of the docs, and a renamed package must rename it."""
+    name = re.search(r'^name = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)[1]
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    url = r"https://github\.com/rkinas/basal/archive/refs/tags/v([^\"/]+)\.tar\.gz"
+    assert re.findall(rf'^ARG BASAL="([\w.-]+)\[([\w,]+)\] @ {url}"$', docker, re.M) == [(name, "fp8,media",
+                                                                                          __version__)]

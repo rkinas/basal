@@ -214,6 +214,47 @@ checked on that path. `--attn fa3` selects FlashAttention 3 anyway: it is 21–2
 48.6 vs 39.5 decisions/s) but is not the checked path: 3–8% of decisions then differ from the checked rows, mostly near
 ties, and accuracy moved by −0.8 to +1.4 points against them on a development sample.
 
+### NVIDIA GPU in a container
+
+The repository's `Dockerfile` builds `basal-serve` with the install above in an image: Python 3.12, torch 2.11.0 and
+torchvision 0.26.0 for CUDA 12.8, FlashAttention 3, flash-linear-attention 0.5.2 and `basal[fp8,media]` of the
+release. No image is published: build it once (no clone needed; the default branch's `Dockerfile` installs the latest
+release), then start it with your model:
+
+```bash
+docker build -t basal-serve https://github.com/rkinas/basal.git
+docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache basal-serve \
+    --model Remek/basal-2.0-4.5B --mode fast --template-prefix off
+```
+
+The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as it is.
+
+- **It needs** Linux on x86_64, an NVIDIA driver for CUDA 12.8 or newer (`nvidia-smi` shows it top right) and the
+  NVIDIA Container Toolkit, which gives `docker run` its `--gpus` flag. A driver too old for CUDA 12.8 stops the start
+  with "unsatisfied condition: cuda>=12.8". DGX Spark and B300 need the cu130 build of torch, which this image does
+  not have ([HARDWARE.md](HARDWARE.md)).
+- **What follows the image name are `basal-serve`'s flags**; without any, the image serves the 4.5B model as above.
+  The image itself adds `--host 0.0.0.0 --port 8000 --prepared auto`. Pick another port on the host with
+  `-p 9000:8000`, not with `--port`, which would move the server away from the port its health check asks. Other
+  models: `--model Remek/basal-omni-pico --mode fast` (flash-linear-attention is in the image),
+  `--model Remek/basal-2.0-mini-FP8 --mode fp8`, `--model Remek/basal-omni-1.0-mini --mode eager --media on` for
+  images and audio.
+- **The volume** at `/home/basal/.cache` keeps what a start downloads and compiles: the models (`HF_HOME`), the
+  compiled code of `--mode fast` and the prepared kernels. A new container with the same volume does not download the
+  model again, and reuses most of the compiled code. Without `-v`, every container gets a new, empty volume. A host
+  directory in its place (`-v ~/basal-cache:/home/basal/.cache`) must be writable by uid 1000, the image's user, or
+  add `--user "$(id -u):$(id -g)"` for a directory of your own.
+- **Health:** `docker ps` shows `health: starting` until the model is loaded (`GET /health` answers 503 until then)
+  and `healthy` once it serves. A first start may take up to 30 minutes (download and compile) before the check
+  counts a failure. `GET /health` needs no API key, so the check works with `--api-keys` too.
+- **Files from the host:** a model directory with `-v /data/my-model:/models/my-model:ro` and
+  `--model /models/my-model`; an API key file with `-v "$PWD/keys.json:/keys.json:ro"` and `--api-keys /keys.json`;
+  a token for a private model repository with `-e HF_TOKEN`.
+- **Size and start:** the image is 9.8 GB, most of it torch's CUDA libraries (about 5 minutes to build on a CI
+  runner). A first start also downloads the model into the volume and, in `--mode fast`, compiles it (several
+  minutes, as without a container). A later start with the same volume skips the download and most of the compiling.
+- **Not in the image:** vLLM, SGLang, llama.cpp and MLX (their sections below).
+
 ### vLLM or SGLang with bf16 weights
 
 ```bash
