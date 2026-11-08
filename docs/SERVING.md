@@ -109,6 +109,10 @@ benchmarking a GPU.
 - **Batching**: concurrent requests are batched into the same forward passes and every request is answered as soon as
   its passes are read out. Under load the server waits up to `--batch-window-ms` (default 3) for as many requests as
   the previous batch had; an idle server answers at once. `--max-batch` and `--wait-ms` control batching further.
+  basal-omni (Gemma 4) on the Apple GPU (`--mode eager` or `mps`) runs one request per engine call instead: batching
+  there bought no throughput, and its larger forwards grew the GPU memory PyTorch keeps cached until a 24 GB Mac
+  swapped (4 requests in flight took 6-11x as long as one at a time). Requests in flight together are then answered
+  as each is alone, byte for byte.
 - **`--deterministic`**: answers do not depend on load or on the other requests: every request runs in its own
   forward passes, never batched with others, with deterministic kernels (FP8 checkpoints: GEMMs with full
   accumulation). Costs about 4% of the throughput under load with one option order; in-process engines only

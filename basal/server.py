@@ -858,6 +858,24 @@ def deterministic_setup(kind):
     set_fp8_fast_accum(False)  # FP8 GEMMs with full accumulation (fast accumulation rounds by kernel choice)
 
 
+def one_request_of(kind, backend):
+    """Whether an engine call takes one request only: Gemma 4 on the Apple GPU (eager / mps). Batching requests there
+    bought no throughput, and its larger forwards grew the MPS allocator's cache past a 24 GB Mac's memory (4 in
+    flight: 6-11x slower than one at a time, swapping); a request's answers then do not depend on what else is in
+    flight."""
+    return (kind in ("eager", "mps") and getattr(backend, "g4", None) is not None
+            and str(getattr(backend, "dev", "")).startswith("mps"))
+
+
+def one_request_refused(a, one_request):
+    """Why the server cannot run as asked with one request per engine call (None: it can): --scheduler on keeps long
+    requests in a backlog to join calls with others, which one request per call does not do."""
+    if one_request and getattr(a, "scheduler", "auto") == "on":
+        return ("--scheduler on: basal-omni on the Apple GPU (--mode eager / mps) runs one request per engine call, so "
+                "there is no backlog to schedule; leave --scheduler at auto or off")
+    return None
+
+
 def lanes_refused(a, kind):
     """Why basal-serve --lanes N cannot run as asked (None: it can; Qwen3.5 models are refused where they are found)."""
     n = getattr(a, "lanes", 1)
@@ -2011,13 +2029,17 @@ class Server:
         self.window = a.batch_window_ms / 1000
         if a.deterministic:  # one queue entry (a whole request with SOAM) per forward
             self.max_batch, self.wait, self.window = 1, 0.0, 0.0
+        self.one_request = one_request_of(kind, self.backend)
+        why = one_request_refused(a, self.one_request)
+        if why:
+            raise SystemExit(why)
         self.overflow = getattr(a, "context_overflow", "refuse")  # a prompt over the context: truncate the state
         self.trunc_head = getattr(a, "truncate_head", 1 / 3)
         if not 0 <= self.trunc_head <= 1:
             raise SystemExit("--truncate-head must be between 0 and 1")
         self.backlog = None  # --scheduler on: long requests waiting for a main-lane call (schedule)
         if getattr(a, "scheduler", "off") in ("on", "auto") and kind == "graph" and not a.deterministic \
-                and getattr(a, "long_lane", "off") != "on":
+                and getattr(a, "long_lane", "off") != "on" and not self.one_request:
             self.backlog, self.sched_tokens, self.sched_rate = [], a.long_tokens, 1 / 30000
         self.long_tokens = None  # --long-lane: requests whose longest prompt has more tokens go to the long lane
         mode = getattr(a, "long_lane", "off")
@@ -2658,6 +2680,10 @@ class Server:
         last = 1  # queue entries in the previous call
         while True:
             await slots.acquire()
+            if getattr(self, "one_request", False):  # (no --scheduler backlog with it: one_request_refused)
+                first = await self.queue.get()
+                loop.create_task(self.forward([first] + self.same_request(first), slots))
+                continue
             # with the scheduler and long requests waiting, the call starts without waiting for a new request
             batch = [] if getattr(self, "backlog", None) else [await self.queue.get()]
             # adaptive batching: take everything already waiting (requests queue up while the GPU is busy). An idle
@@ -2680,6 +2706,19 @@ class Server:
                 batch = self.schedule(batch)
             last = max(1, len(batch))
             loop.create_task(self.forward(batch, slots))
+
+    def same_request(self, first):
+        """The queued entries of first's request, at most --max-batch with it (one_request: ask() queues a request's
+        entries together, before the worker runs, so they are all there); the other entries stay queued, in order."""
+        key = (self.waiting or {}).get(first[2])
+        same, rest = [], []
+        while not self.queue.empty():
+            e = self.queue.get_nowait()
+            mine = key is not None and (self.waiting or {}).get(e[2]) is key and len(same) + 1 < self.max_batch
+            (same if mine else rest).append(e)
+        for e in rest:
+            self.queue.put_nowait(e)
+        return same
 
     def schedule(self, entries):
         """--scheduler on: the queue entries of the next engine call. Short requests (longest prompt at most
