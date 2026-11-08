@@ -1,4 +1,4 @@
-"""PDF text for basal-navigate build (basal[pdf]: pypdf, BSD-3-Clause, pure Python): the text of each page and the
+"""PDF text for basal-navigate build (basal-engine[pdf]: pypdf, BSD-3-Clause, pure Python): the text of each page and the
 outline, read in a child process within limits, so a hostile PDF (a decompression bomb, a page tree of millions of
 pages, a content stream that never ends) cannot take the builder's memory or time.
 
@@ -18,7 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-INSTALL = 'PDF input needs the pdf extra: uv pip install "basal[pdf]" (pypdf)'
+INSTALL = 'PDF input needs the pdf extra: uv pip install "basal-engine[pdf]" (pypdf)'
 LIMITS = {"max_mb": 100, "max_pages": 2000, "seconds": 300, "page_chars": 100_000, "max_chars": 10_000_000,
           "memory_mb": 2048}
 OUTLINE = 10_000  # outline entries kept (titles cut at 200 characters, depth at most 6)

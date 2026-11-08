@@ -1,4 +1,4 @@
-"""basal-navigate build with PDF documents (basal[pdf], pypdf): each PDF page is a navigate page ("<file>/p<n>") under
+"""basal-navigate build with PDF documents (basal-engine[pdf], pypdf): each PDF page is a navigate page ("<file>/p<n>") under
 its outline headings, its text the page's passages, the PDF a topic with --group-dirs; the text is read in a child
 process within limits, so a hostile PDF (too large, a page tree claiming a billion pages, too many pages, too much
 text, content that decompresses to gigabytes) is refused within them; encrypted and broken files are refused with
@@ -167,7 +167,7 @@ def test_encrypted_and_broken_files(tmp_path):
 def test_without_the_extra_a_pdf_says_what_to_install(tmp_path, monkeypatch):
     p = manual(tmp_path)
     monkeypatch.setattr(P.importlib.util, "find_spec", lambda name: None)
-    refused(p, re.escape('PDF input needs the pdf extra: uv pip install "basal[pdf]" (pypdf)'))
+    refused(p, re.escape('PDF input needs the pdf extra: uv pip install "basal-engine[pdf]" (pypdf)'))
     out = tmp_path / "tree.jsonl"
     with pytest.raises(SystemExit, match=r'^basal-navigate build: .*manual.pdf: PDF input needs the pdf extra'):
         main(["build", str(p), "-o", str(out)])

@@ -1,9 +1,45 @@
-"""What the command-line tools share: counts that must be positive, and the API key of a server started with
---api-keys (basal-run, basal-loadtest and basal-calibrate --url send it as "Authorization: Bearer <key>")."""
+"""What the command-line tools share: counts that must be positive, the API key of a server started with
+--api-keys (basal-run, basal-loadtest and basal-calibrate --url send it as "Authorization: Bearer <key>"), and the
+start-up warning about basal 2.x installed next to basal-engine."""
 import argparse
 import os
+import sys
+from importlib import metadata
 
 API_KEY_ENV = "BASAL_API_KEY"
+OLD_DIST, DIST = "basal", "basal-engine"  # the distribution up to 2.x, and from 3.0 (the import name is basal in both)
+
+
+def mixed_install():
+    """The version of basal 2.x's distribution when it is installed next to basal-engine, else None. Both hold basal/:
+    installed over 2.x, uv and pip keep both and let them share the files, and uninstalling basal later deletes the
+    files basal-engine needs. A few metadata reads, no walk of the files; a distribution named basal that does not
+    hold basal/ (PyPI's basal is an unrelated package) does not count."""
+    try:
+        old = metadata.distribution(OLD_DIST)
+        metadata.distribution(DIST)
+    except metadata.PackageNotFoundError:
+        return None
+    top = (old.read_text("top_level.txt") or "").split()
+    if "basal" in top or any(str(f).replace("\\", "/").startswith("basal/") for f in old.files or []):
+        return old.version
+    return None
+
+
+WARNED_ENV = "BASAL_MIXED_INSTALL_WARNED"  # set once warned: the replicas basal-router starts do not say it again
+
+
+def warn_mixed_install(out=None):
+    """basal-serve, basal-router and basal-calibrate: one line at start when basal 2.x is installed next to
+    basal-engine (not on import basal: a library user is not told)."""
+    if os.environ.get(WARNED_ENV):
+        return
+    old = mixed_install()
+    if old:
+        print(f"basal: warning: basal {old} is also installed and shares basal/ with basal-engine: run `pip uninstall "
+              "basal basal-engine` (uv: `uv pip uninstall basal basal-engine`) and then reinstall basal-engine",
+              file=out or sys.stderr, flush=True)
+        os.environ[WARNED_ENV] = "1"
 
 
 def positive(s):

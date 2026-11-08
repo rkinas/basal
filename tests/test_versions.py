@@ -21,11 +21,23 @@ def test_every_manifest_has_the_package_version():
     assert {k: v for k, v in found.items() if v != __version__} == {}, f"basal {__version__}"
 
 
+def released_name(version, name):
+    """The distribution name of a release's own archive: basal up to 2.x, pyproject.toml's (basal-engine) from 3.0.0.
+    A requirement must give the name the archive has (uv and pip refuse another)."""
+    return "basal" if int(version.split(".")[0]) < 3 else name
+
+
 def test_the_container_image_installs_this_release():
-    """The Dockerfile installs this package at this version from its release archive, with the image's extras: the
-    release script moves the archive's tag with the install lines of the docs, and a renamed package must rename it."""
+    """The Dockerfile installs this release from its archive, under that archive's own name, with the image's extras:
+    the release script moves the tag with the install lines of the docs, and at 3.0.0 the name with it."""
     name = re.search(r'^name = "([^"]+)"$', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)[1]
+    assert name == "basal-engine"
     docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     url = r"https://github\.com/rkinas/basal/archive/refs/tags/v([^\"/]+)\.tar\.gz"
-    assert re.findall(rf'^ARG BASAL="([\w.-]+)\[([\w,]+)\] @ {url}"$', docker, re.M) == [(name, "fp8,media",
-                                                                                          __version__)]
+    assert re.findall(rf'^ARG BASAL="([\w.-]+)\[([\w,]+)\] @ {url}"$', docker, re.M) == [
+        (released_name(__version__, name), "fp8,media", __version__)]
+
+
+def test_a_release_s_archive_is_named_as_it_was_built():
+    assert released_name("2.8.0", "basal-engine") == "basal" and released_name("3.0.0", "basal-engine") == "basal-engine"
+    assert released_name("3.1.2", "basal-engine") == "basal-engine"

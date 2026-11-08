@@ -7,7 +7,7 @@ question. They are trained on text; with `--media on` the server also takes imag
 ## Serve
 
 ```bash
-uv pip install "basal[media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-omni-1.0-max --mode eager --media on --port 8000    # or Remek/basal-omni-1.0-mini
 ```
 
@@ -363,8 +363,8 @@ p95 to 5.2 s (mini) and 13.8 s (max), because short requests queue behind long o
 
 `basal-serve --model <basal-omni model> --mode eager --media on` (or `--mode vllm --media on` for basal-omni-1.0-mini,
 [above](#vllm---mode-vllm)) loads the model with Gemma 4's image and audio encoders
-and its processor (install `basal[media]`: pillow, soundfile, scipy, torchvision matching torch). A request may then
-carry `"media": [{"type": "image" | "audio", "data": "<base64>"}]`, `"detail": "default" | "high"` (280 or 1,120
+and its processor (install `basal-engine[media]`: pillow, soundfile, scipy, torchvision matching torch). A request may
+then carry `"media": [{"type": "image" | "audio", "data": "<base64>"}]`, `"detail": "default" | "high"` (280 or 1,120
 image tokens) and `"lang": "pl" | "en"`; see `basal/media.py` for the formats and limits. From 3.0 the media may also
 go as files: a `multipart/form-data` request with a `request` part and `media` parts ([API.md](API.md#request)). The media go where the state
 text goes, before it (`prompt.media_messages`), the prompt the basal-omni evaluation reads media with. Since 2.3 the

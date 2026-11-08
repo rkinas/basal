@@ -59,11 +59,11 @@ The same table as in the README: which engine serves which format, and what is v
 | engine | `basal-serve` mode | hardware | what it is for | quick start | status (basal-1.5, 4.5B) |
 |---|---|---|---|---|---|
 | **basal engine** (PyTorch) | `fast` (also `fast-nocompile`, `fp8`, `nvfp4`); `mps`; `eager --device mps\|cpu` | NVIDIA GPUs (sm80+); Apple Silicon with `mps` (packed requests on the Mac's GPU, no CUDA graphs) or `eager`; CPU with `mps --device cpu` (packed requests) or `eager` | the primary server: packed requests (SOAM), evidence spans, `fp8` on Hopper and Blackwell | `basal-serve --model Remek/basal-1.5-4.5B --mode fast` | **verified**: served check on one H100, 13.7 ms p50 per question over HTTP, 64.4 decisions/s with 32 clients |
-| **vLLM** | `vllm` | NVIDIA GPUs | an alternative CUDA server | `basal-serve --model Remek/basal-1.5-4.5B --mode vllm` (extra `basal[vllm]`) | **verified offline** (one H100, `basal-bench`, 1,000 development decisions): agreement 0.994 with the fp32 engine, accuracy 0.928 vs 0.930, 147 decisions/s |
+| **vLLM** | `vllm` | NVIDIA GPUs | an alternative CUDA server | `basal-serve --model Remek/basal-1.5-4.5B --mode vllm` (extra `basal-engine[vllm]`) | **verified offline** (one H100, `basal-bench`, 1,000 development decisions): agreement 0.994 with the fp32 engine, accuracy 0.928 vs 0.930, 147 decisions/s |
 | **SGLang** | `sglang` | NVIDIA GPUs | an alternative CUDA server (RadixAttention prefix sharing) | `basal-serve --model Remek/basal-1.5-4.5B --mode sglang` (own environment: `sglang[srt]==0.5.21`, then basal with `--no-deps`) | **verified offline** (one H100, `basal-bench`, 1,000 development decisions): agreement 0.995 with the fp32 engine, accuracy 0.925 vs 0.930, 104.6 decisions/s; on Werdykt the same answer as the basal engine on 98.3% of items (97.0% for states over 8k tokens) |
-| **MLX** | `mlx` (default on a Mac with `basal[mlx]`); `mlx-q8` | Apple Silicon | Macs: `-MLX-8bit` (recommended) or `-MLX-fp4` (half the memory); `mlx-q8` makes 8-bit weights from bf16 at load time | `basal-serve --model Remek/basal-1.5-4.5B-MLX-8bit --mode mlx` (extra `basal[mlx]`) | **verified** on an Apple M4 Pro (500 development decisions): agreement with bf16 0.992 (`-MLX-8bit`) / 0.970 (`-MLX-fp4`), 587 / 581 ms per question |
+| **MLX** | `mlx` (default on a Mac with `basal-engine[mlx]`); `mlx-q8` | Apple Silicon | Macs: `-MLX-8bit` (recommended) or `-MLX-fp4` (half the memory); `mlx-q8` makes 8-bit weights from bf16 at load time | `basal-serve --model Remek/basal-1.5-4.5B-MLX-8bit --mode mlx` (extra `basal-engine[mlx]`) | **verified** on an Apple M4 Pro (500 development decisions): agreement with bf16 0.992 (`-MLX-8bit`) / 0.970 (`-MLX-fp4`), 587 / 581 ms per question |
 | **Ollama** | `ollama` | CPU, Apple Silicon, consumer GPUs | local and desktop use with Ollama (`-GGUF`) | 1. `hf download Remek/basal-1.5-4.5B-GGUF --local-dir basal-1.5-4.5B-GGUF` 2. in that folder: `ollama create basal-1.5-4.5b:q8_0 -f Modelfile.Q8_0` 3. `basal-serve --model ./basal-1.5-4.5B-GGUF --mode ollama --ollama-model basal-1.5-4.5b:q8_0` | **verified** on an Apple M4 Pro (500 development decisions): agreement with bf16 0.994 (`Q8_0`) / 0.980 (`Q4_K_M`), 518 / 542 ms per question |
-| **llama.cpp** | `llamacpp`; `gguf` | CPU, Apple Silicon, consumer GPUs | `llama-server` with the `-GGUF` files; the engine's token ids are sent as is. `--mode gguf --gguf <file>` runs the file in process instead (extra `basal[gguf]`, [GGUF.md](GGUF.md)) | 1. `llama-server -m basal-1.5-4.5B-GGUF/basal-1.5-4.5B-Q8_0.gguf -c 4096 --port 8080` 2. `basal-serve --model ./basal-1.5-4.5B-GGUF --mode llamacpp` | **verified** on an Apple M4 Pro (500 development decisions): agreement with bf16 0.994 (`Q8_0`) / 0.980 (`Q4_K_M`), 427 / 446 ms per question |
+| **llama.cpp** | `llamacpp`; `gguf` | CPU, Apple Silicon, consumer GPUs | `llama-server` with the `-GGUF` files; the engine's token ids are sent as is. `--mode gguf --gguf <file>` runs the file in process instead (extra `basal-engine[gguf]`, [GGUF.md](GGUF.md)) | 1. `llama-server -m basal-1.5-4.5B-GGUF/basal-1.5-4.5B-Q8_0.gguf -c 4096 --port 8080` 2. `basal-serve --model ./basal-1.5-4.5B-GGUF --mode llamacpp` | **verified** on an Apple M4 Pro (500 development decisions): agreement with bf16 0.994 (`Q8_0`) / 0.980 (`Q4_K_M`), 427 / 446 ms per question |
 
 **`basal-serve` is the decision layer in every row.** vLLM, SGLang, MLX, Ollama and llama.cpp run the weights; the typed answers (a calibrated probability for each of your options, both option orders, the state shared by several questions, `multi`, `act` and `facts`) come from `basal-serve --mode <engine>` in front of them, with the same HTTP API in every mode. A plain `ollama run` or `llama-cli` gives free text only. Evidence spans need the PyTorch engine (`fast`, `eager`); vLLM and SGLang start with a 4,096-token context (longer states are refused); raise it with `--max-len` (e.g. 32768 for long documents). Install and first request for each engine: [install and run](INSTALL.md).
 <!-- /engines -->
@@ -111,8 +111,8 @@ the basal-1.5 benchmark table ([v1.5.0 README](https://github.com/rkinas/basal/t
 ## MLX (Apple Silicon)
 
 `basal-serve --mode mlx` runs the `-MLX-8bit` or `-MLX-fp4` ports, or a bf16 model directory, with MLX / mlx-lm on
-the GPU of an Apple Silicon Mac (install `basal[mlx]`). The state of a request is computed once into a KV cache shared
-by all its questions and option orders.
+the GPU of an Apple Silicon Mac (install `basal-engine[mlx]`). The state of a request is computed once into a KV cache
+shared by all its questions and option orders.
 
 `--mlx-packed` (opt-in, off by default) runs a group of a Llama model (basal-1.x, 2.x) whose state and option orders fit
 in 512 tokens as one packed forward instead: the state once, then every option order, with explicit positions and a
@@ -199,7 +199,7 @@ still the best MLX 4-bit format on mini.) Mini's `-MLX-fp4` ships its own temper
 thresholds are copied from bf16 and not certified for that port.
 
 ```bash
-uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-1.5-4.5B-MLX-8bit --mode mlx --port 8000
 ```
 
@@ -230,7 +230,7 @@ llama-server -m basal-1.5-4.5B-GGUF/basal-1.5-4.5B-Q8_0.gguf -c 4096 --port 8080
 basal-serve --model ./basal-1.5-4.5B-GGUF --mode llamacpp --llamacpp-url http://127.0.0.1:8080 --port 8000
 ```
 
-**Requirements.** MLX: `basal[mlx]` (mlx ≥ 0.32, mlx-lm ≥ 0.32), macOS 14 or newer on Apple Silicon (measured on
+**Requirements.** MLX: `basal-engine[mlx]` (mlx ≥ 0.32, mlx-lm ≥ 0.32), macOS 14 or newer on Apple Silicon (measured on
 macOS 15.7). Ollama 0.12.11 or newer (log-probabilities; measured with 0.35.0). llama.cpp: measured with 0.5.0
 (b11146). Every port supports both option orders, the calibration file, the shared state of several questions,
 `multi`, `act` and `facts`; none supports evidence spans or early exit. On basal-1.5 (4.5B) the temperatures that fit
@@ -356,7 +356,7 @@ NVFP4 needs Blackwell (B200, B300, RTX 50xx, RTX PRO 6000, DGX Spark). basal-1.5
 costs basal-1.5-mini about 6 accuracy points with almost no speed gain over FP8; use `-FP8`. Run them with vLLM in a separate environment:
 
 ```bash
-uv pip install "basal[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-1.5-4.5B-FP8 --mode vllm --port 8000
 ```
 
@@ -383,7 +383,7 @@ The `Remek/basal-1.0-4.5B-FP8` / `-NVFP4` and `Remek/basal-1.0-1.5B-FP8` / `-NVF
 ModelOpt Hugging Face exports and load in vLLM (tested):
 
 ```bash
-uv pip install "basal[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"   # separate environment: vLLM brings its own torch
+uv pip install "basal-engine[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"   # separate environment: vLLM brings its own torch
 basal-serve --model Remek/basal-1.0-4.5B-NVFP4 --mode vllm --port 8000
 ```
 
@@ -395,6 +395,6 @@ H100, offline (`basal-bench`, 1,000 development decisions, both option orders), 
 calibration file for 1.5; both use `CALIBRATION.json`.
 
 SGLang runs in its own environment. Install it with `uv pip install --prerelease=allow "sglang[srt]==0.5.21"` (its kernels need a CUDA 12.9+ toolkit), then
-`uv pip install --no-deps "basal @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"` and, if missing, `uv pip install starlette uvicorn httpx accelerate
+`uv pip install --no-deps "basal-engine @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"` and, if missing, `uv pip install starlette uvicorn httpx accelerate
 safetensors`. This is the setup the SGLang numbers were measured with; the basal engine's own modes (`fast`, `eager`)
 and vLLM use the default install.

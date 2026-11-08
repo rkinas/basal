@@ -36,11 +36,11 @@ basal-2.0 (4.5B); replace the repository name for mini or max.
 |---|---|---|---|---|
 | **basal engine** (PyTorch) | `fast` (also `fast-nocompile`); `mps`; `eager --device mps\|cpu` | NVIDIA GPUs (sm80+); Apple Silicon (`mps`); CPU (`mps --device cpu`, `eager`) | the primary server: packed requests (SOAM), compact batching, `--deterministic` | `basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off` |
 | **basal engine, FP8** | `fp8` | NVIDIA sm89+ (Hopper, Blackwell) | the `-FP8` checkpoints in the same engine (bf16 weights are quantised on load) | `basal-serve --model Remek/basal-2.0-4.5B-FP8 --mode fp8 --template-prefix off` |
-| **vLLM** | `vllm` | NVIDIA GPUs | an alternative CUDA server for bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only) | `basal-serve --model Remek/basal-2.0-4.5B --mode vllm` (extra `basal[vllm]`) |
+| **vLLM** | `vllm` | NVIDIA GPUs | an alternative CUDA server for bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only) | `basal-serve --model Remek/basal-2.0-4.5B --mode vllm` (extra `basal-engine[vllm]`) |
 | **SGLang** | `sglang` | NVIDIA GPUs | an alternative CUDA server (measured with basal-1.5) | `basal-serve --model Remek/basal-2.0-4.5B --mode sglang` (own environment) |
-| **MLX** | `mlx` (default on a Mac with `basal[mlx]`) | Apple Silicon | Macs: the `-MLX-8bit` ports (basal-2.0), the `-MLX` ports (basal-omni), basal-omni-pico's bf16 repository | `basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx` (extra `basal[mlx]`) |
+| **MLX** | `mlx` (default on a Mac with `basal-engine[mlx]`) | Apple Silicon | Macs: the `-MLX-8bit` ports (basal-2.0), the `-MLX` ports (basal-omni), basal-omni-pico's bf16 repository | `basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx` (extra `basal-engine[mlx]`) |
 | **Ollama** | `ollama` | CPU, Apple Silicon, consumer GPUs | local and desktop use with the `-GGUF` files (up to 20 options per question) | `basal-serve --model ./basal-2.0-4.5B-GGUF --mode ollama --ollama-model basal-2.0-4.5b:q8_0` |
-| **llama.cpp** | `llamacpp`; `gguf` | CPU, Apple Silicon, consumer GPUs | `llama-server` with the `-GGUF` files, or the file in process (`--mode gguf`, extra `basal[gguf]`) | `basal-serve --model ./basal-2.0-4.5B-GGUF --mode llamacpp` |
+| **llama.cpp** | `llamacpp`; `gguf` | CPU, Apple Silicon, consumer GPUs | `llama-server` with the `-GGUF` files, or the file in process (`--mode gguf`, extra `basal-engine[gguf]`) | `basal-serve --model ./basal-2.0-4.5B-GGUF --mode llamacpp` |
 | **LM Studio** | none: LM Studio answers itself | Apple Silicon, CPU, consumer GPUs | the `-GGUF` files as decision models in LM Studio 0.4.26+ (`/v1/systemone`, `/v1/decisions`): choice, yes/no and score, up to 26 options | `basal-export-gguf ... --systemone`, then `lms import` ([below](#lm-studio-gguf-as-a-decision-model)) |
 
 **`basal-serve` is the decision layer in every row but LM Studio's.** vLLM, SGLang, MLX, Ollama and llama.cpp only run the weights;
@@ -66,22 +66,28 @@ missing):
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --port 8000
 ```
 
 - **`--template-prefix off` for the 4.5B model** (bf16 and `-FP8`): the prompt-template cache failed this model's
   check, and its numbers were measured without it. mini and max run with the default (`auto`, on).
-- **Install torch first, from the CUDA 12.8 index.** A plain `pip install basal` takes the newest torch from PyPI,
-  which may be built for a newer CUDA than your GPU driver ("The NVIDIA driver on your system is too old"). The cu128
-  build needs a driver that supports CUDA 12.8 or newer (`nvidia-smi` shows it top right). DGX Spark and B300: use the
-  cu130 build ([HARDWARE.md](HARDWARE.md)).
+- **Install torch first, from the CUDA 12.8 index.** A plain `pip install basal-engine` takes the newest torch from
+  PyPI, which may be built for a newer CUDA than your GPU driver ("The NVIDIA driver on your system is too old"). The
+  cu128 build needs a driver that supports CUDA 12.8 or newer (`nvidia-smi` shows it top right). DGX Spark and B300: use
+  the cu130 build ([HARDWARE.md](HARDWARE.md)).
 - **torchao prints two "Failed to load" lines** at start-up (`_C_mxfp8` and `_C_cutlass_90a`) next to the cu128
   build of torch: the C++ extensions of torchao 0.18.0's wheel (the `fp8` extra) are built for CUDA 13. This is
   expected, and `--mode fp8` does not use those kernels.
+- **Upgrading from basal 2.x: uninstall `basal` first** (`uv pip uninstall basal`), then install as above. From 3.0
+  the package is called `basal-engine`; the import (`basal`) and every command stay the same, so both packages hold the
+  same `basal/` files. Installed over 2.x, the two share them, and uninstalling `basal` later deletes the files
+  `basal-engine` needs (`import basal` then finds an empty package). `basal-serve`, `basal-router` and
+  `basal-calibrate` print a warning at start while both are installed: then `uv pip uninstall basal basal-engine` and
+  install `basal-engine` again.
 - **Use a fresh environment on cloud GPU images.** Their system Python often ships a `torchvision` built for another
   torch, which breaks `transformers` ("operator torchvision::nms does not exist"). The text models do not need
-  torchvision (the `basal[media]` extra for basal-omni installs it).
+  torchvision (the `basal-engine[media]` extra for basal-omni installs it).
 - The first start in mode `fast` compiles the model and captures CUDA graphs (several minutes); `--mode
   fast-nocompile` starts in seconds. The compiled code is cached in `~/.cache/basal/torchinductor` (set
   `TORCHINDUCTOR_CACHE_DIR` to put it elsewhere), so later starts, after a reboot too, skip most of the compiling;
@@ -254,7 +260,7 @@ ties, and accuracy moved by −0.8 to +1.4 points against them on a development 
 ### NVIDIA GPU in a container
 
 The repository's `Dockerfile` builds `basal-serve` with the install above in an image: Python 3.12, torch 2.11.0 and
-torchvision 0.26.0 for CUDA 12.8, FlashAttention 3, flash-linear-attention 0.5.2 and `basal[fp8,media]` of the
+torchvision 0.26.0 for CUDA 12.8, FlashAttention 3, flash-linear-attention 0.5.2 and `basal-engine[fp8,media]` of the
 release. No image is published: build it once (no clone needed; the default branch's `Dockerfile` installs the latest
 release), then start it with your model:
 
@@ -299,13 +305,13 @@ The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as
 ```bash
 # vLLM brings its own torch: a separate environment. vLLM 0.31 brings torch built for CUDA 13.0: NVIDIA driver >= 580
 uv venv --python 3.12 --allow-existing ~/basal-vllm && source ~/basal-vllm/bin/activate
-uv pip install "basal[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-2.0-4.5B --mode vllm --port 8000          # --max-len 32768 for long documents
 
 # SGLang (own environment; its kernels need a CUDA 12.9+ toolkit; it also brings torch for CUDA 13.0: driver >= 580)
 uv venv --python 3.12 --allow-existing ~/basal-sglang && source ~/basal-sglang/bin/activate
 uv pip install --prerelease=allow "sglang[srt]==0.5.21"
-uv pip install --no-deps "basal @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install --no-deps "basal-engine @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 uv pip install starlette uvicorn httpx accelerate safetensors   # if missing
 basal-serve --model Remek/basal-2.0-4.5B --mode sglang --port 8000
 ```
@@ -321,7 +327,7 @@ basal-1.5 ([QUANTIZATION.md](QUANTIZATION.md)).
 ```bash
 uv python install cpython-3.12-macos-aarch64-none
 uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-mlx && source ~/basal-mlx/bin/activate
-uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
 ```
 
@@ -336,8 +342,8 @@ basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
 
 The request and response are the same as above. `-MLX-8bit` holds affine 8-bit decoder weights; the token embeddings
 and the output head stay in bf16, because the decision is read from the output head. The state of a request is
-computed once into a KV cache shared by all its questions. With `basal[mlx]` installed, `mlx` is the default mode on a
-Mac; `--mode mlx` also loads a bf16 model directory, and `--mode mps` runs the PyTorch engine on the Mac's GPU
+computed once into a KV cache shared by all its questions. With `basal-engine[mlx]` installed, `mlx` is the default mode
+on a Mac; `--mode mlx` also loads a bf16 model directory, and `--mode mps` runs the PyTorch engine on the Mac's GPU
 instead ([HARDWARE.md](HARDWARE.md#apple-silicon)). How the ports work: [PORTS.md](PORTS.md).
 
 basal-omni on a Mac uses its own repositories:
@@ -366,7 +372,7 @@ log-probabilities of the option codes of one generated token. Ollama 0.12.11 or 
 #   uv python install cpython-3.12-macos-aarch64-none
 #   uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
-uv pip install "basal @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"   # also installs the hf CLI
+uv pip install "basal-engine @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"   # also installs the hf CLI
 hf download Remek/basal-2.0-4.5B-GGUF --local-dir basal-2.0-4.5B-GGUF
 cd basal-2.0-4.5B-GGUF && ollama create basal-2.0-4.5b:q8_0 -f Modelfile.Q8_0 && cd ..
 basal-serve --model ./basal-2.0-4.5B-GGUF --mode ollama --ollama-model basal-2.0-4.5b:q8_0 --port 8000
@@ -385,7 +391,7 @@ Without a separate server, `--mode gguf` loads the file in process through llama
 CUDA build it first, see [GGUF.md](GGUF.md)):
 
 ```bash
-uv pip install "basal[gguf] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[gguf] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model ./basal-2.0-4.5B-GGUF --mode gguf --gguf basal-2.0-4.5B-GGUF/basal-2.0-4.5B-Q8_0.gguf --port 8000
 ```
 
@@ -418,7 +424,7 @@ with no `basal-serve` in front. Requirements:
   runs it with Metal), or use the `-MLX-8bit` ports with `basal-serve --mode mlx`.
 
 ```bash
-uv pip install "basal[gguf-export] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[gguf-export] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 hf download Remek/basal-2.0-4.5B-GGUF --local-dir basal-2.0-4.5B-GGUF
 basal-export-gguf ./basal-2.0-4.5B-GGUF lmstudio/basal-2.0-4.5B-Q8_0.gguf \
     --gguf basal-2.0-4.5B-GGUF/basal-2.0-4.5B-Q8_0.gguf --systemone
@@ -469,7 +475,7 @@ use transformers), then the `tpu` extra (JAX and libtpu from PyPI; Python 3.12 o
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-tpu && source ~/basal-tpu/bin/activate
 uv pip install "torch>=2.11" --index-url https://download.pytorch.org/whl/cpu
-uv pip install "basal[tpu] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"   # 2.2.0: the first release with --mode tpu
+uv pip install "basal-engine[tpu] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"   # 2.2.0: the first release with --mode tpu
 basal-serve --model Remek/basal-2.0-4.5B --port 8000   # --mode tpu is the default on a TPU VM
 ```
 
@@ -501,7 +507,7 @@ another build fails at load ("operator torchvision::nms does not exist").
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal[media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-omni-1.0-mini --mode eager --media on --port 8000   # or Remek/basal-omni-1.0-max
 ```
 

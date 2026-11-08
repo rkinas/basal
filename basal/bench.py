@@ -51,7 +51,7 @@ def build(mode, md, vllm_model=None, gguf=None, ollama_model=None, ollama_url="h
         if not path:
             raise SystemExit("mode gguf needs --gguf <file.gguf> (or gguf@<file.gguf>)")
         return GGUFBackend(md, path)
-    if mode in ("tpu", "tpu-fp32"):  # Google TPU (basal[tpu]); tpu-fp32: the same engine in fp32 (parity reference)
+    if mode in ("tpu", "tpu-fp32"):  # Google TPU (basal-engine[tpu]); tpu-fp32: the same engine in fp32 (parity reference)
         from .tpu import TPUBackend
         return TPUBackend(md, "float32" if mode == "tpu-fp32" else "bfloat16", warm=False, **ad)
     if mode.startswith("vllm@"):  # vllm@<preset>: basal-serve --mode vllm --vllm-preset <preset>
@@ -297,7 +297,7 @@ def main():
                          "(--modes eager-fp32 mps mlx for fp32 agreement if memory allows). Modes: eager-fp32, eager, "
                          "fast, fast-nocompile, fp8, nvfp4, vllm, vllm@deterministic (--vllm-preset), "
                          "sglang, fast-exit@off|0.999|0.995|0.99|0.98; Apple Silicon: mlx, mlx-q8, mps; GGUF: gguf, "
-                         "gguf@<file.gguf>, ollama, llamacpp; AMD Strix Halo: strix; Google TPU (basal[tpu]): tpu, "
+                         "gguf@<file.gguf>, ollama, llamacpp; AMD Strix Halo: strix; Google TPU (basal-engine[tpu]): tpu, "
                          "tpu-fp32")
     ap.add_argument("--questions", nargs="+", default=DEFAULT_QUESTIONS,
                     help="JSONL file(s) with simple items (default: the bundled examples, 44 items)")

@@ -21,7 +21,7 @@ log behave as in `--mode fast`. Not available in the ports: the evidence output 
 # lists any, make it once with --clear in place of --allow-existing
 uv python install cpython-3.12-macos-aarch64-none
 uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-mlx && source ~/basal-mlx/bin/activate
-uv pip install "basal[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-serve --model Remek/basal-1.5-4.5B-MLX-8bit --mode mlx --port 8000
 
 # Ollama: the -GGUF folder gives the tokenizer, chat template and calibration; Ollama serves the weights
@@ -123,8 +123,8 @@ exported on the Mac (same tools). Ollama rows: latency only. Rows are the upload
 (`FP8_DEFAULT_CFG` / `NVFP4_DEFAULT_CFG`; the output head and the token embeddings stay in bf16, because the decision is
 read from the head's letter logits), calibrated on 512 decision prompts of the calibration split in both option orders
 (no development or test items), exported as standard Hugging Face checkpoints. Served with
-`basal-serve --model Remek/basal-1.5-4.5B-FP8 --mode vllm` (`basal[vllm]`). `CALIBRATION.json` keeps the bf16 model's
-temperatures; its thresholds carry a note that they are not validated for the quantised checkpoint.
+`basal-serve --model Remek/basal-1.5-4.5B-FP8 --mode vllm` (`basal-engine[vllm]`). `CALIBRATION.json` keeps the bf16
+model's temperatures; its thresholds carry a note that they are not validated for the quantised checkpoint.
 
 Measured with `basal-bench --modes eager-fp32 vllm` on an NVIDIA RTX PRO 6000 Blackwell (sm120, 96 GB; vLLM 0.30.0,
 native kernels: CUTLASS FP8 and CUTLASS NVFP4 GEMM) on the 1,000 development decisions of the vLLM / SGLang engine
@@ -154,8 +154,8 @@ call.
   `nvidia-modelopt[torch,hf]==0.47.0` with **`transformers==5.14.1`** (ModelOpt 0.47 requires transformers < 5.15; the
   basal engine itself pins 5.17.0; 5.14.1 reads the transformers-5 configs of the models, including `rope_parameters`
   with rotary base 1,000,000, checked before quantising) and torch 2.14.1 (CUDA 13.0). Serving / measuring: vLLM 0.30.0
-  (its own torch 2.13.0 and transformers 5.18.0) with the basal package installed `--no-deps`. Shipped: `-FP8` for all
-  three models and `-NVFP4` for the 4.5B (with its −2.8-point note) and max; mini's NVFP4 is not released.
+  (its own torch 2.13.0 and transformers 5.18.0) with the basal-engine package installed `--no-deps`. Shipped: `-FP8`
+  for all three models and `-NVFP4` for the 4.5B (with its −2.8-point note) and max; mini's NVFP4 is not released.
 
 ## Format choice (measured on a development 4.5B checkpoint)
 

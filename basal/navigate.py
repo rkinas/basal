@@ -385,7 +385,7 @@ def parser():
     b = sub.add_parser("build", help="a tree (JSONL) from Markdown, HTML, text, JSONL or PDF documents "
                                      "(basal/navtree.py)")
     b.add_argument("inputs", nargs="+", help="files or folders (.md, .markdown, .html, .htm, .txt, .jsonl, .pdf: "
-                                             "needs basal[pdf])")
+                                             "needs basal-engine[pdf])")
     b.add_argument("-o", "--out", required=True, help="the tree file to write (JSONL)")
     b.add_argument("--split-long", type=int, default=0, metavar="N",
                    help="a section level under pages with more than N passages (default: none)")
@@ -399,7 +399,7 @@ def parser():
     b.add_argument("--pdf-seconds", dest="pdf_seconds", type=float, default=LIMITS["seconds"], metavar="S",
                    help="the time a PDF may take to read, else it is refused (default %(default)s)")
     b.add_argument("--clusters", type=int, default=0, metavar="K",
-                   help="topics by k-means over the pages (needs basal[navigate]); 0 = none")
+                   help="topics by k-means over the pages (needs basal-engine[navigate]); 0 = none")
     b.add_argument("--max-children", type=int, default=0, metavar="M",
                    help="with --clusters: split a topic of more than M pages again (recursive k-means)")
     b.add_argument("--max-chars", type=int, default=2000, help="split longer passages (default 2000 characters)")

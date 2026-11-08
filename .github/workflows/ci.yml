@@ -69,8 +69,8 @@ jobs:
       - run: uv build
       # every file git tracks under basal/ (web pages, fonts, examples, kernel configs) and nothing else, the
       # package's version, the console scripts of pyproject.toml
-      - run: uv run --no-project python scripts/check_wheel.py dist/basal-*.whl
-      - run: unzip -l dist/basal-*.whl
+      - run: uv run --no-project python scripts/check_wheel.py dist/*.whl
+      - run: unzip -l dist/*.whl
 
   smoke-windows:
     # outside pull requests kept fixing Windows (start-up, paths, file encodings): the package as an install builds it
@@ -96,8 +96,8 @@ jobs:
       - run: uv pip install "$(grep -E '^torch==' locked.txt | cut -d' ' -f1)" --index-url https://download.pytorch.org/whl/cpu
       - run: grep -v -E '^(nvidia-|cuda-|triton==|torch==)' locked.txt > deps.txt && uv pip install -r deps.txt
       - run: uv build
-      - run: uv run --no-sync python scripts/check_wheel.py dist/basal-*.whl
-      - run: uv pip install --no-deps dist/basal-*.whl
+      - run: uv run --no-sync python scripts/check_wheel.py dist/*.whl
+      - run: uv pip install --no-deps dist/*.whl
       # run as a script, so basal comes from the environment (the script checks it does), not from this tree
       - run: uv run --no-sync python scripts/check_wheel.py --installed
       - run: >-

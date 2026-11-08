@@ -95,7 +95,7 @@ MODES = {
     "strix": ("strix", None, False),       # AMD Strix Halo: Triton attention / FFN kernels, one sequence per chunk
     "ollama": ("ollama", None, False),      # Ollama with the GGUF exports (1.5); --ollama-url, --ollama-model
     "llamacpp": ("llamacpp", None, False),  # llama.cpp server with the GGUF exports (1.5); --llamacpp-url
-    "tpu": ("tpu", None, False),            # Google TPU (experimental, basal[tpu]): JAX / XLA, SOAM, one program per shape
+    "tpu": ("tpu", None, False),            # Google TPU (experimental, basal-engine[tpu]): JAX / XLA, SOAM, one program per shape
 }
 
 
@@ -132,7 +132,7 @@ def nvfp4_calibration_refused(md, kind, quant, a):
 
 def default_mode(model=None, revision=None):
     """fast on CUDA, mlx on Apple Silicon when mlx and mlx-lm are installed, mps otherwise there, tpu on a TPU VM
-    with basal[tpu] installed, else eager. basal-omni (Gemma 4; model: its directory or repo id) gets fast only on the
+    with basal-engine[tpu] installed, else eager. basal-omni (Gemma 4; model: its directory or repo id) gets fast only on the
     GPU classes where its fast configuration passed its gate (gemma_fast_kernels: Hopper with flash_attn_3, Blackwell
     workstation GPUs), eager on other GPUs until they pass theirs (2.2.0 had no working default for it there: fast
     stopped at "'Gemma4Model' object has no attribute 'layers'"). A model with recurrent-state layers gets eager on CUDA
@@ -3263,7 +3263,7 @@ def add_engine_args(ap):
                          "basal-export-gguf) or FP8 checkpoints")
     ap.add_argument("--mode", choices=list(MODES), default=None,
                     help="default: fast on CUDA, mlx on Apple Silicon (mps without mlx / mlx-lm), tpu on a TPU VM "
-                         "with basal[tpu], eager otherwise")
+                         "with basal-engine[tpu], eager otherwise")
     ap.add_argument("--quant", choices=["fp8", "nvfp4", "int8", "q8"], default=None,
                     help="override the quantisation of the mode (fp8 / nvfp4 / int8: CUDA graph modes, q8: mlx)")
     ap.add_argument("--dtype", default="bfloat16")
@@ -3632,7 +3632,7 @@ def parser():
                          "\"code\"}} (openai, as OpenAI-style servers answer); the status codes are the same")
     ap.add_argument("--mcp", choices=["off", "on"], default="off",
                     help="also serve MCP (streamable HTTP) at /mcp for agents: tools decide and decide_many over the "
-                         "same queue (needs basal[mcp]; without --api-keys no authentication, like the HTTP API: bind "
+                         "same queue (needs basal-engine[mcp]; without --api-keys no authentication, like the HTTP API: bind "
                          "--host 127.0.0.1 for agents on this machine; with --api-keys /mcp needs a key too)")
     ap.add_argument("--mcp-tree", dest="mcp_tree", default=None, metavar="TREE.jsonl",
                     help="with --mcp on: also the tools navigate and read_page over this basal-navigate tree "
@@ -4000,6 +4000,8 @@ def served_app(srv, a, mcp=None, ui=None):
 
 
 def main():
+    from . import cli
+    cli.warn_mixed_install()  # basal 2.x next to basal-engine: one line
     exit_on_sigterm()  # SIGTERM (kill, docker stop) runs the exit handlers: the merged adapter copy, the vLLM sidecar
     a = parser().parse_args()
     if a.api_keys and not Path(a.api_keys).is_file():  # the file is re-read while running, so only a warning

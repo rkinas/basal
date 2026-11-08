@@ -27,7 +27,7 @@ tested; [What was tested](#what-was-tested) says what is known.
   toy file only.
 
 ```bash
-pip install "basal[finetune]"          # basal + peft
+pip install "basal-engine[finetune]"          # basal + peft
 ```
 
 ## Run

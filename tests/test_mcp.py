@@ -267,7 +267,7 @@ def test_mcp_without_the_package_fails_before_model_loading(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["basal-serve", "--mode", "eager", "--mcp", "on"])
     monkeypatch.setattr(mcp_server, "available", lambda: mcp_server.INSTALL)
     monkeypatch.setattr(server_module, "resolve", lambda *_, **__: pytest.fail("must reject before loading a model"))
-    with pytest.raises(SystemExit, match=r"basal\[mcp\]"):
+    with pytest.raises(SystemExit, match=r"basal-engine\[mcp\]"):
         server_module.main()
 
 

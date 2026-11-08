@@ -168,7 +168,7 @@ directly.
   inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document, and it is
   written whole or not at all (a build that fails or is interrupted leaves the tree that was there); a JSONL line that
   is not a JSON object stops the build with its file and line, as it stops `search` in the tree or in `--queries`;
-- a PDF (3.0; `uv pip install 'basal[pdf]'`: pypdf, pure Python, BSD-3-Clause) gives one page per PDF page with
+- a PDF (3.0; `uv pip install 'basal-engine[pdf]'`: pypdf, pure Python, BSD-3-Clause) gives one page per PDF page with
   text: `manual/p12`, titled `manual (p. 12)`, its passages the page's paragraphs (split at sentence ends past
   `--max-chars`) under the heading path of the PDF's outline at that page; the page reads as its title, the outline
   headings that start on it and the start of its text. Pages without text (scanned: run OCR first) and pages pypdf
@@ -184,7 +184,7 @@ directly.
   (`Document manual: <its top outline headings>`);
 - `--clusters K [--max-children M]` groups the pages into K topics by k-means over TF-IDF vectors of their title and
   first passage, splitting a topic of more than M pages again; a topic reads as its most central titles and top terms.
-  It needs `pip install 'basal[navigate]'` (scikit-learn); in Python, `basal.navtree.cluster(texts, k, embed=fn)`
+  It needs `pip install 'basal-engine[navigate]'` (scikit-learn); in Python, `basal.navtree.cluster(texts, k, embed=fn)`
   takes your own embedding function. The default install needs nothing new.
 
 Descriptions decide what can be found: a branch whose description does not show what it holds is pruned. Pruning is

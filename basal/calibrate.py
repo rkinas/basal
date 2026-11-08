@@ -2032,6 +2032,8 @@ def local_context(a):
 
 
 def main(argv=None):
+    from . import cli
+    cli.warn_mixed_install()  # basal 2.x next to basal-engine: one line
     a = parser().parse_args(argv)
     targets, reference, reference_name = options(a)
     if a.from_rows:

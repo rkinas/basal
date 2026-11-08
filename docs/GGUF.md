@@ -56,7 +56,7 @@ matches the GGUF file. In this mode `--model` is downloaded without its weights.
 # llama-cpp-python builds with Metal on macOS arm64; on Linux the default build runs on the CPU. For CUDA, build it
 # first, without uv's cache (a cached CPU build would be reused silently; checked on an RTX 4090: --mode gguf on the GPU):
 #   CMAKE_ARGS="-DGGML_CUDA=on" uv pip install --no-cache llama-cpp-python --no-binary llama-cpp-python
-uv pip install "basal[gguf] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
+uv pip install "basal-engine[gguf] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 basal-bench --model ./basal-1.5-4.5B-GGUF --modes gguf@basal-1.5-4.5B-GGUF/basal-1.5-4.5B-Q8_0.gguf \
             gguf@basal-1.5-4.5B-GGUF/basal-1.5-4.5B-Q4_K_M.gguf
 ```
@@ -123,7 +123,7 @@ git clone https://github.com/rkinas/basal ~/basal
 #   any, make it once with --clear)
 uv venv --python 3.12 --allow-existing ~/gguf-env
 uv pip install --python ~/gguf-env 'numpy~=2.2.6' 'sentencepiece>=0.1.98,<0.3.0' 'protobuf>=4.21,<5' 'transformers==5.17.0' 'torch==2.11.0'
-uv pip install --python ~/gguf-env -e "$HOME/basal[gguf-export]"
+uv pip install --python ~/gguf-env -e "$HOME/basal-engine[gguf-export]"
 hf download Remek/basal-2.0-4.5B --local-dir basal-2.0-4.5B
 ~/gguf-env/bin/basal-export-gguf basal-2.0-4.5B basal-2.0-4.5B-F16.gguf  --outtype f16  --llama-cpp ~/llama.cpp
 ~/gguf-env/bin/basal-export-gguf basal-2.0-4.5B basal-2.0-4.5B-Q8_0.gguf --outtype q8_0 --llama-cpp ~/llama.cpp

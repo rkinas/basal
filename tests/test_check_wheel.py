@@ -1,5 +1,6 @@
 """scripts/check_wheel.py, CI's check of the built wheel, on wheels written here: the tree's own files pass; a file that
-package-data leaves out, a file from outside the package, another version and a changed console script are named."""
+package-data leaves out, a file from outside the package, another distribution name, another version and a changed
+console script are named."""
 import subprocess
 import zipfile
 
@@ -9,12 +10,13 @@ import basal
 from scripts import check_wheel
 
 
-def write_wheel(path, files, version, scripts, eol="\n"):
+def write_wheel(path, files, version, scripts, eol="\n", dist="basal-engine"):
     with zipfile.ZipFile(path, "w") as z:
         for name in sorted(files):
             z.writestr(name, b"")
-        info = f"basal-{version}.dist-info/"
-        z.writestr(info + "METADATA", f"Metadata-Version: 2.4\nName: basal\nVersion: {version}\n".replace("\n", eol))
+        info = f"{check_wheel.escaped(dist)}-{version}.dist-info/"
+        z.writestr(info + "METADATA",
+                   f"Metadata-Version: 2.4\nName: {dist}\nVersion: {version}\n".replace("\n", eol))
         z.writestr(info + "entry_points.txt", ("[console_scripts]\n" + "".join(
             f"{k} = {v}\n" for k, v in sorted(scripts.items()))).replace("\n", eol))
         z.writestr(info + "RECORD", "")
@@ -53,7 +55,24 @@ def test_what_a_wheel_gets_wrong_is_named(tmp_path):
         "console script basal-serve: basal.server:other in the wheel, basal.server:main in pyproject.toml"]
 
 
-def test_console_scripts_and_version_come_from_pyproject_and_the_package():
+def test_a_wheel_of_the_2x_distribution_name_is_named(tmp_path):
+    """basal 2.x built the distribution "basal" (basal-<version>.dist-info); 3.0's is basal-engine."""
+    files, scripts = {"basal/__init__.py"}, {"basal-serve": "basal.server:main"}
+    old = write_wheel(tmp_path / "old.whl", files, "2.8.0", scripts, dist="basal")
+    assert check_wheel.problems(old, files, scripts, "2.8.0") == [
+        "not in the tree: basal-2.8.0.dist-info/METADATA", "not in the tree: basal-2.8.0.dist-info/RECORD",
+        "not in the tree: basal-2.8.0.dist-info/entry_points.txt",
+        "one basal_engine-<version>.dist-info expected, found none"]
+    wrong = tmp_path / "wrong.whl"  # the right .dist-info, another name in its METADATA
+    with zipfile.ZipFile(wrong, "w") as z:
+        z.writestr("basal/__init__.py", b"")
+        z.writestr("basal_engine-2.8.0.dist-info/METADATA", "Metadata-Version: 2.4\nName: basal\nVersion: 2.8.0\n")
+        z.writestr("basal_engine-2.8.0.dist-info/entry_points.txt", "[console_scripts]\nbasal-serve = basal.server:main\n")
+    assert check_wheel.problems(wrong, files, scripts, "2.8.0") == ["distribution basal, pyproject.toml has basal-engine"]
+
+
+def test_name_console_scripts_and_version_come_from_pyproject_and_the_package():
+    assert check_wheel.dist_name() == "basal-engine" and check_wheel.escaped("basal-engine") == "basal_engine"
     scripts = check_wheel.scripts()
     assert scripts["basal-serve"] == "basal.server:main" and scripts["basal-fold-temperature"] == "basal.fold:main"
     assert all(v.startswith("basal.") and v.endswith(":main") for v in scripts.values()) and len(scripts) >= 18

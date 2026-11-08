@@ -324,7 +324,7 @@ wheels = [
 ]
 
 [[package]]
-name = "basal"
+name = "basal-engine"
 version = "2.8.0"
 source = { editable = "." }
 dependencies = [

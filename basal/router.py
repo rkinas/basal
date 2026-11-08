@@ -1256,6 +1256,8 @@ def _positive(text):
 
 
 def main(argv=None):
+    from . import cli
+    cli.warn_mixed_install()  # basal 2.x next to basal-engine: one line (the replicas it starts stay quiet)
     argv = list(sys.argv[1:] if argv is None else argv)
     serve_args = argv[argv.index("--") + 1:] if "--" in argv else []
     argv = argv[: argv.index("--")] if "--" in argv else argv

@@ -1,6 +1,6 @@
 # basal-serve on an NVIDIA GPU (Linux x86_64, driver for CUDA 12.8 or newer): Python 3.12, torch 2.11.0 and
-# torchvision 0.26.0 from the PyTorch CUDA 12.8 index, FlashAttention 3, flash-linear-attention 0.5.2 and
-# basal[fp8,media] from its release archive. Building and running it: docs/INSTALL.md, "NVIDIA GPU in a container".
+# torchvision 0.26.0 from the PyTorch CUDA 12.8 index, FlashAttention 3, flash-linear-attention 0.5.2 and basal
+# (fp8, media) from its release archive. Building and running it: docs/INSTALL.md, "NVIDIA GPU in a container".
 #
 #   docker build -t basal-serve .
 #   docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache basal-serve \
@@ -41,7 +41,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
  && uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128 \
  && uv pip install flash_attn_3==3.0.1 --extra-index-url https://download.pytorch.org/whl/cu128
 
-# the release; the release script moves this tag with the install lines of the docs (tests/test_versions.py)
+# the release, under the distribution name its own archive has: basal up to 2.x, basal-engine from 3.0.0 (uv refuses a
+# name the archive does not have). The release script moves the tag with the install lines of the docs, and the name
+# with it at 3.0.0 (tests/test_versions.py)
 ARG BASAL="basal[fp8,media] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install flash-linear-attention==0.5.2 "$BASAL" \

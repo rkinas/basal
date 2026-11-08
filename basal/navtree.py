@@ -1,12 +1,12 @@
 """Trees for basal-navigate (experimental, 2.5): documents -> pages -> passages, optionally sections under long
-pages, folders as topics, or topics found by k-means (basal[navigate]: scikit-learn).
+pages, folders as topics, or topics found by k-means (basal-engine[navigate]: scikit-learn).
 
   build(["docs/"], split_long=60)        -> the nodes, for basal.navigate.Tree (basal-navigate build writes them)
   cluster(texts, 100, embed=None)        -> topic assignments (recursive with max_children)
 
 Documents: Markdown (# headings; paragraphs, list items and table rows are passages), HTML (h1-h6 headings; p, li, tr,
 dt, dd, pre, blockquote are passages), plain text (blank-line paragraphs), JSONL ({"id"?, "title"?, "text" |
-"markdown" | "html", "group"?} per line) and PDF (basal[pdf]: a page per PDF page with text, under the outline's
+"markdown" | "html", "group"?} per line) and PDF (basal-engine[pdf]: a page per PDF page with text, under the outline's
 headings; read within the limits of basal/pdf.py). A page's description is its title and its top headings; a passage keeps its
 heading path. Passages longer than max_chars are split at sentence ends; with min_chars, short neighbours under one
 heading are merged. A cluster is described without generation: its most central titles and its top terms.
@@ -358,7 +358,7 @@ def cluster(texts, k, embed=None, max_children=0, lang="en", seed=0, titles=None
         from sklearn.feature_extraction.text import TfidfVectorizer
         from sklearn.preprocessing import normalize
     except ImportError as e:
-        raise SystemExit("topics by k-means need scikit-learn: pip install 'basal[navigate]'") from e
+        raise SystemExit("topics by k-means need scikit-learn: pip install 'basal-engine[navigate]'") from e
     titles = titles or texts
     tfidf = TfidfVectorizer(sublinear_tf=True, max_df=0.5, min_df=1, max_features=1 << 18,
                             token_pattern=r"(?u)\b\w\w+\b", stop_words="english" if lang == "en" else list(STOP_PL))

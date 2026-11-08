@@ -42,7 +42,7 @@ helpdesk / e-mail / formularz ──> webhook (app.py) ──> basal-serve ─�
 Zainstaluj basala ([docs/INSTALL.md](../../docs/INSTALL.md)), potem uruchom serwer poleceniem dla swojego sprzętu:
 
 ```bash
-# Mac (Apple Silicon), extra basal[mlx]
+# Mac (Apple Silicon), extra basal-engine[mlx]
 basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
 
 # GPU NVIDIA

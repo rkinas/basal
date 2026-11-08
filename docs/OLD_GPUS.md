@@ -58,7 +58,7 @@ basal-serve --model ./basal-omni-pico-GGUF --mode llamacpp --llamacpp-url http:/
 
 `basal-serve --mode llamacpp` sends the engine's token ids to `llama-server` ([INSTALL.md](INSTALL.md#ollama-and-llamacpp-gguf));
 `-c` is the longest prompt it reads (longer states are cut in the middle: `usage.truncated`). `-ngl 99` puts every layer
-on the GPU. The basal side needs no GPU: `pip install basal` on any machine, CPU only.
+on the GPU. The basal side needs no GPU: `pip install basal-engine` on any machine, CPU only.
 
 If `llama-server` prints wrong answers or `nan`, try, one at a time, the environment variables of the Vulkan backend:
 `GGML_VK_DISABLE_F16=1` (drivers with broken half-precision shaders), `GGML_VK_DISABLE_COOPMAT=1`,

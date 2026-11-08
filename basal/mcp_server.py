@@ -8,13 +8,13 @@
 Tools: `decide` (one question) and `decide_many` (several questions over one state, every question type of the HTTP
 API); with a basal-navigate tree (basal-serve --mcp-tree, basal-mcp --tree) also `navigate` (the passages that
 answer a question, Navigator.search) and `read_page` (a node of the tree and the passages under it). All are
-read-only. Needs the optional extra: `uv pip install "basal[mcp]"`."""
+read-only. Needs the optional extra: `uv pip install "basal-engine[mcp]"`."""
 import argparse
 import inspect
 import json
 from typing import Annotated, Any, Literal
 
-INSTALL = 'MCP needs the mcp package: uv pip install "basal[mcp]"'
+INSTALL = 'MCP needs the mcp package: uv pip install "basal-engine[mcp]"'
 
 HOW = """basal ({model}) answers typed questions about a state in one forward pass, without generating text, and \
 returns calibrated probabilities. Use it for routing, yes/no checks, scores and label sets when you want a fast, \

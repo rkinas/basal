@@ -1,6 +1,6 @@
 """Adapt a basal model to your own labelled decisions with LoRA (2.5), then calibrate it with basal-calibrate.
 
-  pip install "basal[finetune]"
+  pip install "basal-engine[finetune]"
   basal-finetune labelled.jsonl --model Remek/basal-omni-pico --out my-pico    # trains, merges, writes my-pico/
   basal-calibrate my-pico/heldout.jsonl --model my-pico --mode eager --out my-pico/CALIBRATION.json
   basal-serve --model my-pico --mode eager
@@ -189,7 +189,7 @@ def main(argv=None):
     try:
         from peft import LoraConfig, get_peft_model
     except ImportError:
-        raise SystemExit('basal-finetune needs peft: pip install "basal[finetune]"') from None
+        raise SystemExit('basal-finetune needs peft: pip install "basal-engine[finetune]"') from None
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     out = Path(a.out)
