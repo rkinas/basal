@@ -859,3 +859,30 @@ def test_a_gemma_state_continued_from_a_prefix_is_read_back(model_dir, tmp_path,
     with pytest.raises(ValueError, match=r"not \[2, 19 or 5\.\.8, 8\]"):  # less than a window back: not this engine's
         again._state_check(len(s2), [(k[:, -4:], v[:, -4:]) if k.shape[1] < len(s2) else (k, v) for k, v in kv])
     again.state_cache.close()
+
+
+def test_states_of_another_cache_bit_depth_are_not_read(model_dir, tmp_path, monkeypatch):
+    """A state continued from a cached prefix at --state-cache-bits 8 holds that prefix's quantisation, though its file
+    keeps full tensors: a server at 16 bits over the same DIR has another signature, reads none of those files and
+    answers as a clean 16-bit server. It used to read them as its own (the continuation's answer off in the fifth
+    digit)."""
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    rnd = random.Random(12)
+    s1 = [1] + [rnd.randrange(3, 50) for _ in range(20)]
+    s2 = s1 + [rnd.randrange(3, 50) for _ in range(9)]
+    g1, g2 = requests(random.Random(13), s1, 1), requests(random.Random(14), s2, 1)
+    clean = Stub(tiny())
+    clean.state_cache = StateCache(1e9, bits=16)
+    want = clean.run_shared(g2)
+    first = engine(model_dir, tmp_path / "states", bits=8)
+    first.run_shared(g1)
+    first.run_shared(g2)  # (continues the 8-bit entry of s1; its file holds the result)
+    first.state_cache.disk.flush()
+    assert first.state_cache.stats()["disk_writes"] == 2
+    again = engine(model_dir, tmp_path / "states", bits=16)
+    assert again.state_cache.disk.signature != first.state_cache.disk.signature
+    assert again.state_cache.stats()["disk_entries"] == 0
+    assert again.run_shared(g2) == want
+    st = again.state_cache.stats()
+    assert st["disk_loads"] == st["disk_prefix_loads"] == 0
+    again.state_cache.close()

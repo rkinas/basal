@@ -27,8 +27,8 @@ server will use. What the tier checks, and only that:
 - The signature (state_signature): what the keys and values depend on. The model's files (config.json and basal.json
   whole; for each weight file the blob a Hugging Face snapshot's symlink names, its content hash (a snapshot's files
   are trusted to be immutable), else the file's size, modification time and inode; and its sampled bytes), the adapter's identity, the dtype, quantisation and kernel
-  options, and the basal, torch, CUDA, transformers and GPU versions. A file must name it in its metadata, and it
-  salts the keys.
+  options, the state cache's bit depth (a state continued from a quantised prefix holds its rounding), and the basal,
+  torch, CUDA, transformers and GPU versions. A file must name it in its metadata, and it salts the keys.
 - Before use: the token ids are a list of integers, the key is their keyed hash (StateCache.key), the token ids are
   those the file was indexed with, every tensor's data has its digest, and every layer's keys / values the shape and
   dtype this engine computes for a state of that many tokens (check). A file failing one of these content checks is

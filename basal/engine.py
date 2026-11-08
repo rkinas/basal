@@ -1792,7 +1792,8 @@ class GraphBackend(EagerBackend):
         import sys
 
         from .state_disk import Busy, DiskTier, state_signature
-        sig = state_signature(model_dir, options, self.dev)
+        # (the bit depth too: a state continued from an 8- or 4-bit prefix holds that quantisation, whole as its file is)
+        sig = state_signature(model_dir, dict(options, state_cache_bits=bits), self.dev)
         cache = StateCache(gb * 2 ** 30, salt=hashlib.sha256(sig.encode()).digest(), bits=bits)
         try:
             cache.disk = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, self._state_check, self.dev)

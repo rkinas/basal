@@ -439,7 +439,8 @@ the files, least recently used out first.
 - **What is not read.** Each file names the signature of the server that wrote it: the model's files (config.json,
   basal.json; for every weight file the blob a Hugging Face snapshot links to, its content hash, or else its size,
   modification time and inode; and its sampled bytes), the adapter's identity, the dtype, quantisation and kernel
-  options, and the basal, torch, CUDA and GPU versions. A server reads only files of its own signature whose key is
+  options, `--state-cache-bits` (a state continued from an 8- or 4-bit prefix keeps that prefix's rounding), and the
+  basal, torch, CUDA and GPU versions. A server reads only files of its own signature whose key is
   the hash of the token ids they hold, whose data matches its digests and whose keys and values have the shapes and
   dtype it computes for that many tokens. A file failing one of these is removed; one removed or chmodded behind the
   server's back is forgotten and written again at its next store; a read failing otherwise (an I/O error, out of
