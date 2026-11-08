@@ -5,8 +5,9 @@ pages, folders as topics, or topics found by k-means (basal[navigate]: scikit-le
   cluster(texts, 100, embed=None)        -> topic assignments (recursive with max_children)
 
 Documents: Markdown (# headings; paragraphs, list items and table rows are passages), HTML (h1-h6 headings; p, li, tr,
-dt, dd, pre, blockquote are passages), plain text (blank-line paragraphs) and JSONL ({"id"?, "title"?, "text" |
-"markdown" | "html", "group"?} per line). A page's description is its title and its top headings; a passage keeps its
+dt, dd, pre, blockquote are passages), plain text (blank-line paragraphs), JSONL ({"id"?, "title"?, "text" |
+"markdown" | "html", "group"?} per line) and PDF (basal[pdf]: a page per PDF page with text, under the outline's
+headings; read within the limits of basal/pdf.py). A page's description is its title and its top headings; a passage keeps its
 heading path. Passages longer than max_chars are split at sentence ends; with min_chars, short neighbours under one
 heading are merged. A cluster is described without generation: its most central titles and its top terms.
 """
@@ -18,11 +19,12 @@ from .jsonl import records
 from .tasks import units
 
 SUFFIXES = {".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html", ".txt": "text",
-            ".jsonl": "jsonl"}
+            ".jsonl": "jsonl", ".pdf": "pdf"}
 PAGE_CHARS = 300
 CENTRAL, TERMS = 6, 6
-DESCRIBE = {"en": ("Pages such as: {titles}. Key terms: {terms}.", "Folder {name}: {titles}"),
-            "pl": ("Strony takie jak: {titles}. Kluczowe słowa: {terms}.", "Folder {name}: {titles}")}
+DESCRIBE = {"en": ("Pages such as: {titles}. Key terms: {terms}.", "Folder {name}: {titles}", "Document {name}: {titles}"),
+            "pl": ("Strony takie jak: {titles}. Kluczowe słowa: {terms}.", "Folder {name}: {titles}",
+                   "Dokument {name}: {titles}")}
 STOP_PL = ("a", "aby", "albo", "ale", "bez", "być", "był", "była", "było", "były", "bo", "co", "czy", "dla", "do", "gdy",
            "go", "i", "ich", "jak", "jako", "jest", "jego", "jej", "już", "lub", "ma", "może", "na", "nad", "nie", "o",
            "od", "oraz", "po", "pod", "przez", "przy", "się", "są", "ta", "tak", "te", "tego", "też", "to", "tu", "w",
@@ -171,9 +173,55 @@ def passages(blocks, max_chars=2000, min_chars=0):
     return out
 
 
-def documents(inputs, skip=()):
+def pdf_pages(f, name, pdf=None):
+    """(id, title, group, "pdf", {"path", "starts", "text"}) of each page with text of the PDF f (basal/pdf.py: read in
+    a child process within its limits, `pdf` overriding them): page n is the page "<name>/p<n>", titled "<file name>
+    (p. n)", in the group <name> (a topic of its own with group_dirs); its heading path is the outline's at that page
+    (an entry names the page it starts on), "starts" the entries that start there. Pages without text (scanned) and
+    those pypdf cannot read are left out, and said on stderr."""
+    import sys
+
+    from .pdf import read
+    doc = read(f, **(pdf or {}))
+    marks, path, kept = {}, [], 0
+    for page, depth, title in doc["outline"]:
+        marks.setdefault(page, []).append((depth, _clean(title)))
+    for n, text in enumerate(doc["pages"]):
+        starts = []
+        for depth, title in marks.get(n, ()):
+            del path[depth:]
+            path.append(title)
+            starts.append(title)
+        if text.strip():
+            kept += 1
+            yield f"{name}/p{n + 1}", f"{f.stem} (p. {n + 1})", name, "pdf", \
+                {"path": tuple(path), "starts": starts, "text": text}
+    empty = len(doc["pages"]) - kept - doc["unreadable"]
+    if empty or doc["unreadable"]:
+        print(f"basal-navigate build: {f}: " + ", ".join(
+            x for x in (f"{empty} of {len(doc['pages'])} pages without text (scanned pages need OCR first)" if empty
+                        else "", f"{doc['unreadable']} pages pypdf could not read" if doc["unreadable"] else "") if x),
+              file=sys.stderr)
+
+
+def parse_pdf(page, keep_h1=False):
+    """A PDF page's text -> (None, blocks): blank-line paragraphs (a page with none is one block, split at sentence ends
+    later), each under the page's heading path."""
+    return None, [(page["path"], _clean(b)) for b in re.split(r"\n[ \t]*\n", page["text"]) if b.strip()]
+
+
+def pdf_description(title, page):
+    """What the model reads of a PDF page: its title, the outline headings that start on it (or the one it is under),
+    and the start of its text."""
+    heads = page["starts"] or list(page["path"][-1:])
+    s = title + (": " + "; ".join(heads) if heads else "") + ". " + _clean(page["text"])
+    return s if len(s) <= PAGE_CHARS else s[: PAGE_CHARS - 1].rstrip() + "…"
+
+
+def documents(inputs, skip=(), pdf=None):
     """(id, title, group, kind, text) of every document under the inputs (folders: in sorted order); skip: files to
-    leave out (the tree being written, which a second build in the same folder would read as documents)."""
+    leave out (the tree being written, which a second build in the same folder would read as documents); a PDF gives
+    one document per page (pdf_pages; pdf: its limits)."""
     skip = {Path(x).resolve() for x in skip}
     for inp in inputs:
         root = Path(inp)
@@ -195,6 +243,8 @@ def documents(inputs, skip=()):
                         raise ValueError(f"{f}:{n}: title must be a string, got {type(d['title']).__name__}")
                     yield str(d.get("id", f"{rel.with_suffix('').as_posix()}:{n}")), d.get("title"), \
                         d.get("group"), k, d[k]
+            elif kind == "pdf":
+                yield from pdf_pages(f, rel.with_suffix("").as_posix(), pdf)
             else:
                 yield rel.with_suffix("").as_posix(), None, \
                     rel.parent.as_posix() if rel.parent != Path(".") else None, kind, \
@@ -215,24 +265,27 @@ def _prefix(inp):
 
 
 def build(inputs, split_long=0, group_dirs=False, clusters=0, max_children=0, max_chars=2000, min_chars=0, lang=None,
-          embed=None, seed=0, skip=()):
+          embed=None, seed=0, skip=(), pdf=None):
     """The nodes of a tree (dicts for basal.navigate.Tree) from documents: [topics ->] pages [-> sections] ->
     passages. split_long: a section level under pages with more than this many passages; group_dirs: folders (or
-    JSONL "group") as topics; clusters: k-means topics (cluster(); embed: your embedding function); skip: files under
-    the inputs to leave out (the output). Page ids are paths relative to their input; when two inputs give the same id
-    (docs1/index.md and docs2/index.md), every page id gets its input's folder in front (docs1/index, docs2/index)."""
+    JSONL "group", or a PDF for its pages) as topics; clusters: k-means topics (cluster(); embed: your embedding
+    function); skip: files under the inputs to leave out (the output); pdf: the limits of reading a PDF (basal/pdf.py
+    LIMITS). Page ids are paths relative to their input (a PDF's pages: "<path>/p<n>"); when two inputs give the same
+    id (docs1/index.md and docs2/index.md), every page id gets its input's folder in front (docs1/index,
+    docs2/index)."""
     if group_dirs and clusters:
         raise ValueError("give group_dirs or clusters, not both")
     pages, nodes = [], []
-    parse = {"markdown": parse_markdown, "html": parse_html, "text": parse_text}
+    parse = {"markdown": parse_markdown, "html": parse_html, "text": parse_text, "pdf": parse_pdf}
     for k, inp in enumerate(inputs):
-        for doc_id, title, group, kind, text in documents([inp], skip):
+        for doc_id, title, group, kind, text in documents([inp], skip, pdf):
             t, blocks = parse[kind](text, title is not None)
             title = _clean(title or t or doc_id.rsplit("/", 1)[-1])
             ps = passages(blocks, max_chars, min_chars)
             if ps:
-                pages.append(dict(id=doc_id, title=title, group=group, passages=ps, text=page_description(title, blocks),
-                                  input=k))
+                pages.append(dict(id=doc_id, title=title, group=group, passages=ps, input=k, pdf=kind == "pdf",
+                                  text=pdf_description(title, text) if kind == "pdf" else page_description(title, blocks),
+                                  heads=text["path"][:1] if kind == "pdf" else ()))
     if not pages:
         raise ValueError("no passages found in the inputs")
     first = {}
@@ -250,9 +303,15 @@ def build(inputs, split_long=0, group_dirs=False, clusters=0, max_children=0, ma
     parent = {}
     if group_dirs:
         for g in dict.fromkeys(p["group"] for p in pages if p["group"]):
-            members = [p["title"] for p in pages if p["group"] == g]
-            nodes.append({"id": f"dir:{g}", "parent": None, "kind": "topic", "title": g,
-                          "text": DESCRIBE[lang][1].format(name=g, titles="; ".join(members[:CENTRAL]))})
+            members = [p for p in pages if p["group"] == g]
+            if all(p["pdf"] for p in members):  # a PDF: its top headings, else the start of its first page
+                heads = list(dict.fromkeys(h for p in members for h in p["heads"]))
+                lead = members[0]["text"].split(". ", 1)[-1]
+                text = DESCRIBE[lang][2].format(name=g, titles="; ".join(heads[:CENTRAL]) if heads else lead)
+                text = text if len(text) <= PAGE_CHARS else text[: PAGE_CHARS - 1].rstrip() + "…"
+            else:
+                text = DESCRIBE[lang][1].format(name=g, titles="; ".join(p["title"] for p in members[:CENTRAL]))
+            nodes.append({"id": f"dir:{g}", "parent": None, "kind": "topic", "title": g, "text": text})
         parent = {p["id"]: f"dir:{p['group']}" for p in pages if p["group"]}
     elif clusters:
         texts = [p["title"] + ". " + (p["passages"][0][1][:300] if p["passages"] else "") for p in pages]

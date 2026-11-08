@@ -371,12 +371,22 @@ def parser():
     ap = argparse.ArgumentParser(prog="basal-navigate", description="Retrieval by navigating a document tree with "
                                  "typed decisions (experimental): build a tree, then search it through basal-serve")
     sub = ap.add_subparsers(dest="cmd", required=True)
-    b = sub.add_parser("build", help="a tree (JSONL) from Markdown, HTML, text or JSONL documents (basal/navtree.py)")
-    b.add_argument("inputs", nargs="+", help="files or folders (.md, .markdown, .html, .htm, .txt, .jsonl)")
+    b = sub.add_parser("build", help="a tree (JSONL) from Markdown, HTML, text, JSONL or PDF documents "
+                                     "(basal/navtree.py)")
+    b.add_argument("inputs", nargs="+", help="files or folders (.md, .markdown, .html, .htm, .txt, .jsonl, .pdf: "
+                                             "needs basal[pdf])")
     b.add_argument("-o", "--out", required=True, help="the tree file to write (JSONL)")
     b.add_argument("--split-long", type=int, default=0, metavar="N",
                    help="a section level under pages with more than N passages (default: none)")
-    b.add_argument("--group-dirs", action="store_true", help="folders become topics above their pages")
+    b.add_argument("--group-dirs", action="store_true",
+                   help="folders become topics above their pages (a PDF: a topic above its pages)")
+    from .pdf import LIMITS
+    b.add_argument("--pdf-max-mb", dest="pdf_max_mb", type=float, default=LIMITS["max_mb"], metavar="MB",
+                   help="a larger PDF is refused before it is read (default %(default)s)")
+    b.add_argument("--pdf-max-pages", dest="pdf_max_pages", type=int, default=LIMITS["max_pages"], metavar="N",
+                   help="a PDF with more pages is refused (default %(default)s)")
+    b.add_argument("--pdf-seconds", dest="pdf_seconds", type=float, default=LIMITS["seconds"], metavar="S",
+                   help="the time a PDF may take to read, else it is refused (default %(default)s)")
     b.add_argument("--clusters", type=int, default=0, metavar="K",
                    help="topics by k-means over the pages (needs basal[navigate]); 0 = none")
     b.add_argument("--max-children", type=int, default=0, metavar="M",
@@ -421,7 +431,8 @@ def main(argv=None):
         try:  # a document that cannot be read (its file and line); nothing is written then
             nodes = build(a.inputs, split_long=a.split_long, group_dirs=a.group_dirs, clusters=a.clusters,
                           max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang,
-                          skip=[a.out])
+                          skip=[a.out], pdf={"max_mb": a.pdf_max_mb, "max_pages": a.pdf_max_pages,
+                                             "seconds": a.pdf_seconds})
         except ValueError as e:
             raise SystemExit(f"basal-navigate build: {e}") from None
         tree = Tree(nodes)

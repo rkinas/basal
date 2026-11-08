@@ -74,7 +74,7 @@ question as in flight, and `--log-decisions` logs each of them.
 ## basal-navigate
 
 ```bash
-basal-navigate build docs/ -o tree.jsonl                  # Markdown, HTML, text or JSONL documents
+basal-navigate build docs/ -o tree.jsonl                  # Markdown, HTML, text, JSONL or PDF documents
 basal-serve --model Remek/basal-omni-1.0-max --state-cache-gb 16 &
 basal-navigate search tree.jsonl "How long does a visa take?" --url http://127.0.0.1:8000
 ```
@@ -134,8 +134,20 @@ directly.
   inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document, and it is
   written whole or not at all (a build that fails or is interrupted leaves the tree that was there); a JSONL line that
   is not a JSON object stops the build with its file and line, as it stops `search` in the tree or in `--queries`;
+- a PDF (3.0; `uv pip install 'basal[pdf]'`: pypdf, pure Python, BSD-3-Clause) gives one page per PDF page with
+  text: `manual/p12`, titled `manual (p. 12)`, its passages the page's paragraphs (split at sentence ends past
+  `--max-chars`) under the heading path of the PDF's outline at that page; the page reads as its title, the outline
+  headings that start on it and the start of its text. Pages without text (scanned: run OCR first) and pages pypdf
+  cannot read are left out and counted on stderr. An encrypted PDF is read when it opens without a password. Without
+  the extra, a PDF stops the build with the install line;
+- a PDF is read in a separate process within limits, so a hostile file cannot take the build's memory or time: at
+  most `--pdf-max-mb` (100) on disk, checked before it is opened, `--pdf-max-pages` (2,000) and `--pdf-seconds` (300,
+  wall clock; the reader's CPU time too), 100,000 characters kept per page and 10 million per file, and 2 GB of
+  memory for the reader on Linux (where the kernel enforces it). pypdf itself gives up a stream that decompresses past
+  75 MB; that page is left out. A file beyond a limit stops the build with the option to raise;
 - `--split-long N` adds a section per top heading under pages with more than N passages;
-- `--group-dirs` makes folders (or JSONL `group`) topics above their pages;
+- `--group-dirs` makes folders (or JSONL `group`) topics above their pages, and a PDF the topic of its pages
+  (`Document manual: <its top outline headings>`);
 - `--clusters K [--max-children M]` groups the pages into K topics by k-means over TF-IDF vectors of their title and
   first passage, splitting a topic of more than M pages again; a topic reads as its most central titles and top terms.
   It needs `pip install 'basal[navigate]'` (scikit-learn); in Python, `basal.navtree.cluster(texts, k, embed=fn)`
