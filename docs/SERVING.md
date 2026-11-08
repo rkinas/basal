@@ -215,8 +215,11 @@ benchmarking a GPU.
     `--deterministic` does, because it runs one request per forward.
   - Opt-in, off by default: `--compile-scope layer` (each decoder layer compiled instead of the whole model: about
     half the start-up on basal-2.0, single questions up to 2-3% slower on an RTX 4060 Ti, probabilities within bf16
-    rounding; bf16 Llama models, plain rows; on an H100 basal-2.0-mini started in 47 s instead of 228 s, with the same
-    top answer as a whole-model cold start on 98.69% of 840 readouts, none changed at a margin of 0.05 or more),
+    rounding; bf16 Llama models, plain rows; it stays opt-in after 3.0's re-check: cold caches, basal-2.0-mini,
+    4.5B and max on an H100 and an RTX PRO 6000 Blackwell, the same top answer as the whole-model compile on
+    98.5-99.4% of the 70,200 readouts the layer scope runs and 50 changed at a margin of 0.05 or more, against a bar
+    of 99% and none; graph warm-up of basal-2.0-mini 164 -> 37 s on the RTX PRO 6000 and 269 -> 90 s on the H100,
+    whose compact rows compile the whole model either way),
     `--lean on|pass2` (one compiled layer function: faster start-up, slower
     under load), `--tree flex` (a FlexAttention mask for the branches of a request), `--readout-layer on`,
     `--state-cache-gb N` (a state cache across requests; 2.3.1: also for states that begin with a cached one, e.g.
