@@ -3308,8 +3308,9 @@ class GraphBackend(EagerBackend):
         --state-cache-gb); only roots of the same tokens are shared, never a part with a readout inside the root (a
         prompt that is the root itself: it needs pass 1), nor a root from the state cache (a hit: no pass 1 anyway).
         -> {unit: (share id, whether it can read a root computed before it)}; parts of a root no other part reads are
-        left out."""
-        if not self.SHARE_SPLIT_ROOTS:
+        left out. Models read one way only: a prefix-bidirectional or dual model (self.pb) keeps one root per part, as
+        before (its gate on a long rank list in one context was not byte-identical: until that is understood)."""
+        if not self.SHARE_SPLIT_ROOTS or self.pb:
             return {}
         by = {}
         for k, (pk, _, g, _) in enumerate(units):

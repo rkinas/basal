@@ -743,6 +743,22 @@ def test_split_roots_are_shared_only_where_exact():
     assert len(be._units([(short, lids)])) > 1 and be._split_roots(be._units([(short, lids)]), {}) == {}
 
 
+def test_dual_and_prefix_bidirectional_models_never_share_split_roots():
+    """Split-root sharing is for models read one way only: a prefix-bidirectional or dual model (pb) keeps one root
+    per part, as before (four pass-1 forwards of the 60-token root, not one), with the same probabilities."""
+    m = tiny()
+    toks, lids = split_group(random.Random(3))
+    out = []
+    for pb in (None, {"max_prefix": 4096}):
+        be = Stub(m)
+        be.pb = pb
+        seen = root_passes(be, 0)
+        units = be._units([(toks, lids)])
+        assert len(units) == 4 and bool(be._split_roots(units, {})) == (pb is None)
+        out.append((check(be, [(toks, lids)]), len(seen)))
+    assert out[0][1] == 1 and out[1][1] == 4 and out[0][0] == out[1][0]
+
+
 def test_long_warm_up_runs_after_one_forward_is_set(monkeypatch):
     """warm() sets one_forward from the memory its graphs left before it runs the long shapes, so they warm up the path a
     request of their length takes (one forward, not chunks)."""
