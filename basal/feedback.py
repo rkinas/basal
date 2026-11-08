@@ -21,7 +21,8 @@ What it keeps, and why:
 - one line per request: a "cache": "hit" line repeats a decision computed once, and a request logged twice (the same
   request_sha256) is kept once;
 - the logged request as it was sent (its "request": the server needs --log-requests), with its "group" when it has
-  one, its questions reduced to the labelled ones.
+  one, its questions reduced to the labelled ones. A request with images or audio is left out: the log keeps them as
+  their sha256 and size only, so basal-calibrate could not read it again.
 Every line or label left out is counted and said; a label whose id names no kept request, or several, is named.
 A label names a request by either of its ids: the labels of one request are merged, so it is written once, and a
 question they answer differently is left out and named (by the request's id as written: the body's, else its
@@ -32,10 +33,12 @@ import json
 import sys
 from collections import Counter, OrderedDict
 
+from .decision_log import has_media
 from .jsonl import JSONLError, records, write
 
 REASONS = {
     "no_request": "logged without the request (start basal-serve with --log-requests)",
+    "media": "with images or audio, which the log keeps as their sha256 and size only",
     "not_sampled": "not in the audit sample (or logged without --review-sample)",
     "other_serving": "served by another configuration",
     "cache_hit": "a response-cache hit (the decision repeated)",
@@ -77,6 +80,8 @@ def kept_lines(lines, serving):
             dropped["not_sampled"] += 1
         elif not isinstance(r.get("request"), dict):
             dropped["no_request"] += 1
+        elif has_media(r["request"]):
+            dropped["media"] += 1
         elif r["request_sha256"] in seen:
             dropped["repeat"] += 1
         else:

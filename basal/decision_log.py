@@ -11,7 +11,9 @@ A line (one per request, as before) also holds:
   a deferred act, a task answer not automated), the --review-sample rate when it was automated (0 without the flag);
 - "review_sample" (--review-sample): {"p": the rate, "in": whether this request was drawn};
 - "request" (--log-requests): the request body as received, so the line can become a labelled request again. It holds
-  the state in plain text: in most uses personal data. Off by default;
+  the state in plain text: in most uses personal data. Off by default. Its images and audio ("media", and the
+  "images" alias) are kept as {"type", "sha256", "bytes"} of each file, not their base64: a line would otherwise hold
+  every image and recording (up to --max-body-mb), and basal-feedback leaves such a request out;
 - "cache": "hit" on the line written again for a response served from --response-cache-mb (with its own request_id).
 
 The audit sample: a request is drawn when a keyed hash (HMAC-SHA256 under a per-server secret) of its id (the body's
@@ -22,6 +24,8 @@ from deferred decisions alone would describe the hard tail only. The secret is r
 --review-secret FILE gives it (servers that must draw the same sample, e.g. behind a router).
 
 The log file is created 0600, and an existing one is made 0600 (it may hold requests)."""
+import base64
+import binascii
 import hashlib
 import hmac
 import os
@@ -103,3 +107,32 @@ def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=No
     """What a line's decisions were served with (computed once at start)."""
     return {"model": name, "revision": revision, "adapter": adapter, "mode": mode, "layout": layout,
             "orders": orders, "calibration_sha256": calibration_sha256(calibration)}
+
+
+def media_digest(kind, data):
+    """A media item's base64 (or data: URL) -> {"type", "sha256", "bytes"} of the file it holds."""
+    text = data.split(",", 1)[1] if isinstance(data, str) and data.startswith("data:") and "," in data else data
+    try:
+        raw = base64.b64decode(text if isinstance(text, (str, bytes)) else b"")
+    except (binascii.Error, ValueError):
+        raw = str(text).encode()  # (not base64: refused by the request's checks; its text is what is hashed)
+    return {"type": kind, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+
+
+def logged_request(body):
+    """The request as --log-requests stores it: the body as received, its media items without their bytes."""
+    if not isinstance(body, dict) or (body.get("media") is None and body.get("images") is None):
+        return body
+    out = dict(body)
+    if isinstance(body.get("media"), list):
+        out["media"] = [{**{k: v for k, v in m.items() if k != "data"}, **media_digest(m.get("type"), m.get("data"))}
+                        if isinstance(m, dict) else media_digest(None, m) for m in body["media"]]
+    if isinstance(body.get("images"), list):
+        out["images"] = [media_digest("image", im.get("base64") if isinstance(im, dict) else im)
+                         for im in body["images"]]
+    return out
+
+
+def has_media(request):
+    """Whether a logged request carried images or audio (which the log keeps as digests: it cannot be read again)."""
+    return isinstance(request, dict) and bool(request.get("media") or request.get("images"))

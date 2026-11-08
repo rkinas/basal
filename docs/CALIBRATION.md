@@ -424,7 +424,8 @@ basal-calibrate labelled.jsonl --model ... --mode ... --out CALIBRATION.json
   automated and deferred decisions alike, so the fit and the certificate need no change. At 2%, about 50,000 served
   requests give about 1,000 labelled ones.
 - **What `basal-feedback` writes:**
-  - one labelled request per sampled request that has a label: the request as sent (the log needs `--log-requests`),
+  - one labelled request per sampled request that has a label: the request as sent (the log needs `--log-requests`;
+    a request with images or audio is left out, since the log keeps them as their sha256 and size only),
     its `group` when it had one, and its labelled questions with their `gold`;
   - only the decisions of one serving configuration: model, revision, adapter, mode, layout, orders and calibration
     file. By default that is the log's last line's (`--serving most`: the most frequent one; `--serving all` lists

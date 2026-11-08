@@ -320,7 +320,10 @@ benchmarking a GPU.
 - `--log-requests` (3.0; off by default; needs `--log-decisions`) also stores every request body in the log, as
   `request`, so a logged request can be sent to `basal-calibrate` again with its labels. **Privacy:** the log then holds
   every state in plain text, which in most uses (tickets, case files, documents) is personal data. Keep the file
-  private, and delete it on your own retention schedule; basal-serve never removes it.
+  private, and delete it on your own retention schedule; basal-serve never removes it. Images and audio (`media`,
+  `images`) are stored as `{"type", "sha256", "bytes"}` of each file, not their base64, so a line does not hold
+  every image and recording (up to `--max-body-mb`); `basal-feedback` leaves such a request out, since it cannot be
+  read again.
 - `--review-sample P` (3.0; off by default) draws a uniform sample of requests at rate P (0 < P ≤ 1) for a person to
   check. A request is drawn when a keyed hash (HMAC-SHA256) of its id (the body's `id`, else its request id) is below
   P. Its automated answers get `"review": true`; its deferred ones go to a person anyway. Its log line has

@@ -3535,7 +3535,7 @@ class Server:
         if review["rate"]:
             rec["review_sample"] = {"p": review["rate"], "in": review["in"]}
         if getattr(self, "log_requests", False):
-            rec["request"] = request if request is not None else body
+            rec["request"] = decision_log.logged_request(request if request is not None else body)
         line = finite(rec)
         kept = LOGGED.get()
         if kept is not None:  # (--response-cache-mb: a hit writes the line again)
@@ -3903,7 +3903,8 @@ def parser():
                     help="with --log-decisions: also store every request body in the log, so reviewed decisions can "
                          "become basal-calibrate input (basal-feedback). PRIVACY: the log then holds every state in "
                          "plain text, in most uses personal data; keep the file private and delete it on your "
-                         "retention schedule. Off by default")
+                         "retention schedule. Images and audio are stored as each file's sha256 and size, not its "
+                         "bytes (basal-feedback leaves such requests out). Off by default")
     ap.add_argument("--review-sample", dest="review_sample", type=_rate, default=None, metavar="P",
                     help="mark a uniform sample (rate P, 0 < P <= 1) of requests, drawn by a keyed hash of their id, "
                          "\"review\": true on their automated answers, for a person to check: the unbiased labels a "

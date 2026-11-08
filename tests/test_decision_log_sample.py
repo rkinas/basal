@@ -65,6 +65,32 @@ def test_log_requests_stores_the_request_as_sent(tmp_path, engine):  # noqa: F81
     assert lines(tmp_path)[0]["request"] == body
 
 
+def test_log_requests_keeps_media_as_their_sha256_and_size(tmp_path, engine):  # noqa: F811
+    """--log-requests stores a request's images and audio as {"type", "sha256", "bytes"} of each file, not its base64
+    (up to --max-body-mb per line: every image and recording in a file kept for review), "media" and the "images"
+    alias alike; the rest of the request as sent, the request key as before."""
+    import base64
+    png, wav = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 40, b"RIFF" + b"\x00" * 5000
+    body = {**BODY, "media": [{"type": "image", "data": base64.b64encode(png).decode()},
+                              {"type": "audio", "data": base64.b64encode(wav).decode()}]}
+    alias = {**BODY, "images": ["data:image/png;base64," + base64.b64encode(png).decode(),
+                                {"content_type": "image/png", "base64": base64.b64encode(png).decode()}]}
+    srv = served(tmp_path, "--log-requests")
+    for b in (body, alias):
+        srv.log_decision(b, {"answers": {"covered": {"type": "noul", "noul": 0.9}}})
+    (tmp_path / "x").mkdir()
+    plain = served(tmp_path / "x")  # (without --log-requests)
+    plain.log_decision(body, {"answers": {"covered": {"type": "noul", "noul": 0.9}}})
+    first, second = lines(tmp_path)[:2]
+    image, audio = ({"type": t, "sha256": hashlib.sha256(d).hexdigest(), "bytes": len(d)} for t, d in
+                    (("image", png), ("audio", wav)))
+    assert first["request"] == {**BODY, "media": [image, audio]}
+    assert second["request"] == {**BODY, "images": [image, image]}
+    assert "base64" not in json.dumps([first, second]) and "iVBOR" not in json.dumps([first, second])
+    other = [json.loads(x) for x in (tmp_path / "x" / "log.jsonl").read_text(encoding="utf-8").splitlines()][0]
+    assert first["request_sha256"] == other["request_sha256"]  # (the key: of the request as sent, as before)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
 def test_the_log_is_private(tmp_path, engine):  # noqa: F811
     served(tmp_path)

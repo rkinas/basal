@@ -157,7 +157,8 @@ the long lane's `auto` ([above](#the-long-lane)).
   calibrated `choice` decision ([API](API.md)).
 - `--log-requests`, `--review-sample P`, `--review-secret FILE`: the decision log as calibration input, with an audit
   sample of requests for a person to review ([CALIBRATION](CALIBRATION.md#from-production-reviewed-decisions-as-input-30)).
-  `--log-requests` stores every request body: in most uses personal data.
+  `--log-requests` stores every request body (images and audio as their sha256 and size): in most uses personal
+  data.
 - `--dual-reading auto|two-way|prefix` ([dual models](#dual-models)); `--long-lane eager`; `--stall-s auto`,
   `--stall-exit on`; `--mcp-tree`, `--mcp-navigate` (MCP tools `navigate` and `read_page`, [MCP](MCP.md)).
 - `--state-cache-lock` is no longer needed (the rare HTTP 500 with `--mode fast` and the state cache is fixed without

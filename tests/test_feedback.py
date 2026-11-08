@@ -85,6 +85,17 @@ def test_labels_of_one_request_by_its_two_ids_are_one_request(tmp_path):
         ("body-1", {"late": "yes", "dept": "tech"})] and rep["conflicts"] == []
 
 
+def test_a_request_with_media_is_left_out(tmp_path):
+    """--log-requests keeps images and audio as their sha256 and size, so such a request cannot be read again:
+    basal-feedback leaves it out and says why."""
+    media = line("r2", "b")
+    media["request"]["media"] = [{"type": "image", "sha256": "0" * 64, "bytes": 10}]
+    out, rep = F.join(*files(tmp_path, [line("r1", "a"), media], [{"id": x, "gold": {"late": "yes"}}
+                                                                   for x in ("r1", "r2")]))
+    assert [r["id"] for r in out] == ["r1"] and rep["dropped"] == {"media": 1} and rep["unmatched"] == ["r2"]
+    assert "with images or audio" in F.summary(rep, "x.jsonl")
+
+
 def test_the_latest_or_the_most_frequent_configuration(tmp_path):
     other = {**SERVING, "model": "m2"}
     log = [line("r1", "a"), line("r2", "b"), line("r3", "c", serving=other)]
