@@ -76,6 +76,9 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
   which may be built for a newer CUDA than your GPU driver ("The NVIDIA driver on your system is too old"). The cu128
   build needs a driver that supports CUDA 12.8 or newer (`nvidia-smi` shows it top right). DGX Spark and B300: use the
   cu130 build ([HARDWARE.md](HARDWARE.md)).
+- **torchao prints two "Failed to load" lines** at start-up (`_C_mxfp8` and `_C_cutlass_90a`) next to the cu128
+  build of torch: the C++ extensions of torchao 0.18.0's wheel (the `fp8` extra) are built for CUDA 13. This is
+  expected, and `--mode fp8` does not use those kernels.
 - **Use a fresh environment on cloud GPU images.** Their system Python often ships a `torchvision` built for another
   torch, which breaks `transformers` ("operator torchvision::nms does not exist"). The text models do not need
   torchvision (the `basal[media]` extra for basal-omni installs it).
@@ -251,8 +254,10 @@ The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as
   `--model /models/my-model`; an API key file with `-v "$PWD/keys.json:/keys.json:ro"` and `--api-keys /keys.json`;
   a token for a private model repository with `-e HF_TOKEN`.
 - **Size and start:** the image is 9.8 GB, most of it torch's CUDA libraries (about 5 minutes to build on a CI
-  runner). A first start also downloads the model into the volume and, in `--mode fast`, compiles it (several
-  minutes, as without a container). A later start with the same volume skips the download and most of the compiling.
+  runner). A first start also downloads the model into the volume (basal-2.0-4.5B: about 19 GB, its `think/` weights
+  included) and, in `--mode fast`, compiles it. A later start with the same volume skips the download and most of the
+  compiling. Measured with the image's software in a virtual environment (basal-2.0-4.5B as above, an RTX PRO 6000
+  Blackwell, the model already downloaded): ready in 320 s from empty caches, 177 s at the next start with them.
 - **Not in the image:** vLLM, SGLang, llama.cpp and MLX (their sections below).
 
 ### vLLM or SGLang with bf16 weights
