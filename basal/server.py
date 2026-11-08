@@ -699,8 +699,7 @@ def act_answer(q, probs, conf, cal):
                 raise RequestError("max_error needs a defer action (\"defer\"/\"human\" or defer_action)")
             ans["action"], ans["refused"] = spec["defer"], action
         ans["deferred"] = ans["action"] == spec["defer"]
-    validated = bool(cal.get("temperature_per_prim") or cal.get("temperature_per_bucket")) and (
-        q["base"] == "noul" or q.get("option_keys") == "hide")
+    validated = fitted_temperatures(cal) and (q["base"] == "noul" or q.get("option_keys") == "hide")
     ans["calibration"] = "validated" if validated else "unvalidated"
     return ans
 
@@ -734,6 +733,14 @@ def stored_fallback(cal, q):
     entry = (cal.get("multi") or {}).get(label_set_id(q["keys"], q["labels"], q["fallback"])) or {}
     if entry.get("fallback_threshold") is not None:
         q["fallback_threshold"], q["fallback_threshold_source"] = float(entry["fallback_threshold"]), "calibration"
+
+
+def fitted_temperatures(cal):
+    """Whether a calibration file holds temperatures someone fitted: an option-count bucket, or a type temperature
+    other than those basal-fold-temperature wrote for types that had none (temperature_defaulted: the implicit 1 as
+    1 / T)."""
+    implicit = set(cal.get("temperature_defaulted") or ())
+    return bool(cal.get("temperature_per_bucket")) or any(t not in implicit for t in cal.get("temperature_per_prim") or {})
 
 
 def temperature(cal, q_type, k):

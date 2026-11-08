@@ -171,7 +171,7 @@ that has its beginning cached).
 - `basal-feedback decisions.jsonl labels.jsonl -o labelled.jsonl`: reviewed production decisions as
   `basal-calibrate` input ([CALIBRATION](CALIBRATION.md#from-production-reviewed-decisions-as-input-30)).
 - `basal-fold-temperature`: folds a calibrated temperature into a checkpoint, for engines that read the model's
-  logits as they are.
+  logits as they are (Llama, Gemma 4 and Qwen3.5 checkpoints; other decoders are refused).
 - `basal-navigate build` reads PDF documents (`basal-engine[pdf]`; `--pdf-max-mb`, `--pdf-max-pages`,
   `--pdf-seconds`); `basal-navigate calibrate` fits how many pages to open for a coverage you choose, for
   `basal-navigate search --levels @cutoff.json` ([NAVIGATE](NAVIGATE.md#a-calibrated-cut-off-how-many-pages-to-open-30)).
