@@ -1110,6 +1110,53 @@ def models_payload(name, mode, policies, temperatures=None, prompt_format=None, 
     return {"models": [entry]}
 
 
+SERVED_TYPES = QUESTION_TYPES + ("rank",) + tasks.TASKS  # the question types a request may ask (GET /v1/capabilities)
+
+
+def capabilities_payload(srv, mode, mcp=False, ui=False):
+    """GET /v1/capabilities (3.0): what this server takes, from its own settings (no I/O, no paths, keys or host
+    names), so a client can shape a request before sending it: the endpoints, question types and options per question,
+    the request fields this server and model serve (media kinds, think modes, early-exit levels, evidence, the coverage
+    levels and max_error targets its calibration certifies) and the limits it refuses requests beyond."""
+    from . import __version__
+    from .decisions import MAX_QUESTIONS
+    from .request import MAX_DEPTH
+    cal = getattr(srv, "cal", None) or {}
+    media = list(getattr(srv.backend, "media_kinds", ()) or ())
+    cap = getattr(srv.backend, "max_codes", None)
+    ev = getattr(srv, "evidence", None)
+    mismatch = getattr(srv, "cal_mismatch", None)
+    levels = ((cal.get("conformal") or {}).get("levels") or {}) if not mismatch else {}
+    context = getattr(srv, "context", None)
+    timeout = getattr(srv, "request_timeout", None)
+    endpoints = ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health", "/metrics"]
+    return {
+        "version": __version__, "model": srv.name, "mode": mode,
+        "endpoints": endpoints + (["/mcp"] if mcp else []) + (["/ui"] if ui else []),
+        "question_types": list(SERVED_TYPES),
+        "decisions_question_types": ["predicate", "choice", "score"],  # POST /v1/decisions
+        "options": {"min": 2, "max": srv.max_options if cap is None else min(srv.max_options, cap)},
+        "request": {
+            "facts": ["off", "auto"], "lang": ["pl", "en"],
+            "media": media,  # [] : a request with media or images answers 422
+            "detail": ["default", "high"] if media else [],
+            "early_exit": sorted(getattr(srv.backend, "policies", None) or {}),
+            "think": ["off", "auto", "force"] if getattr(srv, "think", "off") != "off" else [],  # [] : "think" ignored
+            "evidence": bool(ev and ev.available),
+            "coverage": sorted(float(k) for k in levels),  # conformal levels; another level: every option
+            "max_error": [] if mismatch else sorted(float(k) for k in certified_table(cal))},
+        "limits": {
+            "max_branches": getattr(srv, "max_branches", MAX_BRANCHES),
+            "max_body_bytes": getattr(srv, "max_body", MAX_BODY_BYTES),
+            "max_prompt_bytes": getattr(srv, "max_prompt", MAX_PROMPT_MB * 2**20),
+            "max_requests": getattr(srv, "max_requests", MAX_REQUESTS),
+            "request_timeout_s": timeout,
+            "rank_max_candidates": getattr(srv, "rank_max", rank.MAX_CANDIDATES),
+            "context_tokens": context[0] if context else None,
+            "max_depth": MAX_DEPTH,
+            "decisions_max_questions": MAX_QUESTIONS}}
+
+
 # --adapter: the engines that refuse it, and why
 ADAPTER_REFUSED = dict.fromkeys(("gguf", "ollama", "llamacpp"),
                                 "serves weights the engine cannot merge into (a GGUF file / another process); fuse "
@@ -3419,7 +3466,7 @@ def error_body(e, error_format="basal"):
 
 def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
     """The app of basal-serve: POST /v1/systemone and /v1/basal, POST /v1/decisions (OpenAI's Decisions API), GET
-    /v1/models, /health and /metrics; mcp: (routes,
+    /v1/models, /v1/capabilities (and /capabilities), /health and /metrics; mcp: (routes,
     lifespan) of --mcp on. A failed request answers error_body with http_status: 422 invalid request, 503 out of GPU memory, 500
     any other server error. ui: the basal.ui.UI of --ui on (its decision routes recorded, and GET /ui/state)."""
     from contextlib import asynccontextmanager, nullcontext
@@ -3512,6 +3559,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                                            revision=getattr(srv, "revision", None),
                                            model_files=getattr(srv, "model_files", None)))
 
+    async def capabilities(_):
+        return JSONResponse(capabilities_payload(srv, mode, mcp=bool(mcp), ui=ui is not None))
+
     async def health(_):
         body, status = srv.health() if hasattr(srv, "health") else ({"status": "ok", **srv.load()}, 200)
         return JSONResponse(body, status_code=status)
@@ -3594,6 +3644,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
     routes = [Route("/v1/systemone", systemone, methods=["POST"]), Route("/v1/basal", systemone, methods=["POST"]),
               Route("/v1/decisions", decisions, methods=["POST"]), Route("/v1/models", models),
+              Route("/v1/capabilities", capabilities), Route("/capabilities", capabilities),
               Route("/health", health), Route("/health/", health), Route("/metrics", metrics), *mcp_routes]
     limit = [Middleware(limit_body, getattr(srv, "max_body", MAX_BODY_BYTES))]  # (413 before a body is read whole)
     return Starlette(routes=ui.routes(routes, counts) if ui is not None else routes, lifespan=lifespan,

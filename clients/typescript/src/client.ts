@@ -4,6 +4,7 @@ import { PRESETS } from "./presets.js";
 import type {
   Answer,
   AnswersFor,
+  Capabilities,
   ChoiceAnswer,
   Criteria,
   DecisionResponse,
@@ -235,6 +236,11 @@ export class Basal {
   /** GET /v1/models. */
   async models(signal?: AbortSignal): Promise<ModelInfo[]> {
     return ((await this.call("GET", "/v1/models", undefined, signal)) as { models: ModelInfo[] }).models;
+  }
+
+  /** GET /v1/capabilities (basal 3.0 servers): question types, options, request fields and limits. */
+  async capabilities(signal?: AbortSignal): Promise<Capabilities> {
+    return (await this.call("GET", "/v1/capabilities", undefined, signal)) as Capabilities;
   }
 
   /** GET /health: how many decision requests run and wait; both 0: the server is idle. */

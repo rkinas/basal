@@ -50,7 +50,8 @@ as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to 
 `depends_on`, `coverage`, `max_error`, `option_keys` and `evidence` are in the types, as are rank questions
 (`{type: "rank", instructions: "Does {candidate} ...?", candidates}`, answered with a `RankAnswer`) and the
 answers of basal-router `--fallback` (`answered_by: "fallback"`: probabilities and confidence may be null). `basal.models()` and
-`basal.health()` read `GET /v1/models` and `GET /health`.
+`basal.health()` read `GET /v1/models` and `GET /health`; `basal.capabilities()` reads `GET /v1/capabilities` (basal 3.0
+servers: question types, options, request fields and limits).
 
 ## Errors
 

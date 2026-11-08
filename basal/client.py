@@ -274,6 +274,10 @@ class Basal(_Client):
     def models(self):
         return self._send("GET", self.base + "/v1/models")["models"]
 
+    def capabilities(self):
+        """GET /v1/capabilities (basal 3.0 servers): question types, options, request fields and limits."""
+        return self._send("GET", self.base + "/v1/capabilities")
+
     def health(self):
         return self._send("GET", self.base + "/health")
 
@@ -334,6 +338,9 @@ class AsyncBasal(_Client):
 
     async def models(self):
         return (await self._send("GET", self.base + "/v1/models"))["models"]
+
+    async def capabilities(self):
+        return await self._send("GET", self.base + "/v1/capabilities")
 
     async def health(self):
         return await self._send("GET", self.base + "/health")

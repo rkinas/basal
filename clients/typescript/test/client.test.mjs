@@ -130,6 +130,14 @@ describe("decide against basal-serve", () => {
     assert.equal(m.mode, "eager");
     assert.deepEqual(await b.health(), { status: "ok", running: 0, queued: 0 });
   });
+
+  test("capabilities", async () => {
+    const c = await b.capabilities();
+    assert.equal(c.model, "basal-stub");
+    assert.ok(c.question_types.includes("extract") && c.endpoints.includes("/v1/capabilities"));
+    assert.equal(c.options.min, 2);
+    assert.ok(c.request.max_error.length > 0);  // (the stub's calibration certifies thresholds)
+  });
 });
 
 describe("errors", () => {

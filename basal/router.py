@@ -79,7 +79,7 @@ gate it now passes is asked of the first replica and goes through the same level
 GET /health: 200 when a replica of --replicas / --gpus (the pool of ordinary requests) is ready, else 503 (the ready
 replicas of every pool in its "pools"); /metrics: per replica in flight, requests routed by
 state / by load, failures, readiness, answers per cascade level, blended answers, fallback calls by result
-(Prometheus); /v1/models: the first ready replica's of that pool. --ui on: GET /ui, one live page of the router and every replica
+(Prometheus); /v1/models and /v1/capabilities: the first ready replica's of that pool. --ui on: GET /ui, one live page of the router and every replica
 (each replica's own panels when it runs with --ui on); GET /ui/state, its JSON.
 
 Request ids: the client's X-Request-Id (or a req_<hex> the router makes when it has none or an invalid one) goes to
@@ -861,9 +861,10 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
         return JSONResponse(body, status_code=200 if up else 503)
 
     async def models(request):
+        """GET /v1/models, /v1/capabilities (and /capabilities): the first ready replica's of the main pool."""
         for r in main_ready():
             try:
-                resp = await router.client.get(r + "/v1/models", timeout=10, headers=key_headers(request.headers.raw))
+                resp = await router.client.get(r + request.url.path, timeout=10, headers=key_headers(request.headers.raw))
                 return Response(resp.content, status_code=resp.status_code, media_type="application/json")
             except Exception:  # noqa: BLE001
                 continue
@@ -901,7 +902,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     routes = [Route("/v1/systemone", post, methods=["POST"]), Route("/v1/basal", post, methods=["POST"]),
               Route("/v1/decisions", post, methods=["POST"]),
               Route("/health", health), Route("/health/", health), Route("/v1/models", models),
-              Route("/metrics", metrics)]
+              Route("/v1/capabilities", models), Route("/capabilities", models), Route("/metrics", metrics)]
     if ui is None:
         return Starlette(routes=routes, lifespan=lifespan, middleware=ids)
     return ui.page(Starlette(routes=ui.routes(routes), lifespan=lifespan, middleware=ids))

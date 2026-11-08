@@ -356,6 +356,42 @@ export interface Health {
   queued: number;
 }
 
+/** GET /v1/capabilities (basal 3.0): what the server takes; an empty list means it does not take that field. */
+export interface Capabilities {
+  version: string;
+  model: string;
+  mode: string;
+  endpoints: string[];
+  question_types: string[];
+  decisions_question_types: string[];
+  options: { min: number; max: number };
+  request: {
+    facts: string[];
+    lang: string[];
+    media: ("image" | "audio")[];
+    detail: string[];
+    early_exit: string[];
+    think: string[];
+    evidence: boolean;
+    coverage: number[];
+    max_error: number[];
+    [field: string]: unknown;
+  };
+  limits: {
+    max_branches: number;
+    max_body_bytes: number;
+    max_prompt_bytes: number;
+    max_requests: number;
+    request_timeout_s: number | null;
+    rank_max_candidates: number;
+    context_tokens: number | null;
+    max_depth: number;
+    decisions_max_questions: number;
+    [field: string]: unknown;
+  };
+  [field: string]: unknown;
+}
+
 /** A guard policy (basal/presets.py POLICIES): hazard -> action at `act_at`, review from `review_at`, severity levels. */
 export interface GuardPolicy {
   act_at: number;
