@@ -4246,8 +4246,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                 if "disk_entries" in st:  # --state-cache-dir
                     m += [("basal_state_cache_disk_bytes", "bytes of state files", "gauge", [({}, st["disk_bytes"])]),
                           ("basal_state_cache_disk_entries", "state files", "gauge", [({}, st["disk_entries"])]),
-                          ("basal_state_cache_disk_loads_total", "states read from disk", "counter",
-                           [({}, st["disk_loads"] + st["disk_prefix_loads"])]),
+                          ("basal_state_cache_disk_loads_total", "states read from disk (also as the prefix of a "
+                           "longer one)", "counter", [({}, st["disk_loads"])]),
                           ("basal_state_cache_disk_writes_total", "states written to disk", "counter",
                            [({}, st["disk_writes"])]),
                           ("basal_state_cache_disk_write_drops_total", "writes dropped (queue full)", "counter",

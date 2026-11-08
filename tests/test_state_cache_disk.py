@@ -463,6 +463,40 @@ def test_a_state_stored_again_before_its_old_file_is_removed_keeps_its_new_file(
     d.close()
 
 
+def test_metrics_count_a_prefix_read_from_disk_once(model_dir, tmp_path, monkeypatch):
+    """basal_state_cache_disk_loads_total counts the files read: a state read as the prefix of a longer one is one (it
+    was counted as a load and again as a prefix load)."""
+    import asyncio
+
+    from starlette.testclient import TestClient
+
+    from basal import server as S
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    rnd, root = random.Random(3), tmp_path / "states"
+    s1 = [1] + [rnd.randrange(3, 50) for _ in range(20)]
+    s2 = s1 + [rnd.randrange(3, 50) for _ in range(9)]
+    first = engine(model_dir, root)
+    first.run_shared(requests(random.Random(4), s1, 1))
+    first.state_cache.disk.flush()
+    again = engine(model_dir, root)
+    again.run_shared(requests(random.Random(5), s2, 1))
+    st = again.state_cache.stats()
+    assert st["disk_loads"] == st["disk_prefix_loads"] == 1
+
+    class Srv:
+        name, layout, long_tokens, backend = "basal-test", "canonical", None, again
+
+        def load(self):
+            return {"running": 0, "queued": 0}
+
+        async def worker(self):
+            await asyncio.sleep(3600)
+    with TestClient(S.http_app(Srv(), "fast")) as c:
+        text = c.get("/metrics").text
+    assert "basal_state_cache_disk_loads_total 1\n" in text
+    again.state_cache.close()
+
+
 def test_disk_flags():
     from basal.server import Server, parser
     a = parser().parse_args(["--state-cache-dir", "/x"])
