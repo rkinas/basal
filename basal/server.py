@@ -3404,7 +3404,7 @@ def add_engine_args(ap):
                          "time whether a state it guesses is cached")
     ap.add_argument("--state-cache-lock", dest="state_cache_lock", choices=["off", "on"], default="off",
                     help="--state-cache-gb in the CUDA graph engine: on continues cached states under the engine's "
-                         "launch lock, at ~8%% of the throughput at 8 clients (basal-omni-1.0-max, H100: 8.19 vs "
+                         "launch lock, at ~8%% lower throughput at 8 clients (basal-omni-1.0-max, H100: 8.19 vs "
                          "8.88 requests/s, p50 630 vs 577 ms). Not needed since 3.0: the rare HTTP 500 under "
                          "concurrent requests it removed (a torch.compile race, 1 of 8,740 requests at 8 clients) is "
                          "fixed without a lock. off (default): no lock")

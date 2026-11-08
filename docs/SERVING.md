@@ -232,7 +232,7 @@ benchmarking a GPU.
     response time whether a state it guesses is cached: keep it off where clients must not learn about each other's
     states; 2.5: `--state-cache-bits 8` keeps ~1.7x as many
     states per GB, answers close to the uncached ones; 3.0: the rare HTTP 500 under concurrent requests of WHATS_NEW
-    2.5's known limits is fixed, so `--state-cache-lock on`, which removed it at ~8% of the throughput at 8 clients,
+    2.5's known limits is fixed, so `--state-cache-lock on`, which removed it at ~8% lower throughput at 8 clients,
     is no longer needed), `--prefix-cache`,
     `--long-lane`. Measurements:
     [HARDWARE.md](HARDWARE.md#kernels-of-the-cuda-graph-engine-one-h100).
