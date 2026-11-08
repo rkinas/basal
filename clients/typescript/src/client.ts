@@ -3,7 +3,7 @@ import { guard, route } from "./guard.js";
 import { PRESETS } from "./presets.js";
 import type {
   Answer,
-  AnswersFor,
+  AnswersOf,
   Capabilities,
   ChoiceAnswer,
   Criteria,
@@ -15,10 +15,13 @@ import type {
   GuardPolicy,
   ModelInfo,
   NoulAnswer,
+  QuestionError,
   Questions,
   RequestOptions,
+  ResponseAnswersOf,
   RouteDecision,
   ScoreAnswer,
+  Shaped,
 } from "./types.js";
 
 /** What a decision call answers instead of throwing (`failOpen`): the answers by question name, from the error and the
@@ -118,9 +121,68 @@ export function imageFromBytes(bytes: Uint8Array, contentType = "image/png"): Im
   return `data:${contentType};base64,${btoa(bin)}`;
 }
 
-/** Options of one call: request fields (sent as they are), a `signal` to cancel it (the backoff waits too), and its own
- *  `timeout` in seconds (each attempt; else the client's). */
-export type CallOptions = RequestOptions & { signal?: AbortSignal; timeout?: number };
+/** True for the answer of a question the server could not answer (`errors: "per_question"`, basal 3.0 servers):
+ *  {error, code}, without the `type` every answer has. */
+export function isQuestionError(answer: unknown): answer is QuestionError {
+  const a = answer as Partial<QuestionError> & { type?: unknown } | null;
+  return !!a && typeof a === "object" && typeof a.error === "string" && a.type === undefined;
+}
+
+// Media as files (basal 3.0 servers): a file's content type, from its Blob type, else from its first bytes (the formats
+// basal-serve decodes: Pillow's images, soundfile's audio)
+const SIGNATURES: [number, number[], string][] = [
+  [0, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], "image/png"], [0, [0xff, 0xd8, 0xff], "image/jpeg"],
+  [0, [0x47, 0x49, 0x46, 0x38], "image/gif"], [8, [0x57, 0x45, 0x42, 0x50], "image/webp"], [0, [0x42, 0x4d], "image/bmp"],
+  [0, [0x49, 0x49, 0x2a, 0x00], "image/tiff"], [0, [0x4d, 0x4d, 0x00, 0x2a], "image/tiff"],
+  [8, [0x57, 0x41, 0x56, 0x45], "audio/wav"], [0, [0x66, 0x4c, 0x61, 0x43], "audio/flac"],
+  [0, [0x4f, 0x67, 0x67, 0x53], "audio/ogg"], [0, [0x49, 0x44, 0x33], "audio/mpeg"], [0, [0xff, 0xfb], "audio/mpeg"],
+  [0, [0xff, 0xf3], "audio/mpeg"], [0, [0xff, 0xf2], "audio/mpeg"],
+];
+const RIFF = [0x52, 0x49, 0x46, 0x46];
+
+/** The content type of media bytes from their first bytes (PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3);
+ *  undefined when they do not tell. */
+export function mediaTypeOf(bytes: Uint8Array): string | undefined {
+  const at = (from: number, magic: number[]) => magic.every((b, i) => bytes[from + i] === b);
+  for (const [from, magic, type] of SIGNATURES) if (at(from, magic) && (from !== 8 || at(0, RIFF))) return type;
+  return undefined;
+}
+
+type MediaFile = { blob: Blob; name: string };
+
+/** `files` -> the media parts of a call: each a Blob (or File) whose type is image/... or audio/..., else the type its
+ *  bytes show; read once per call, before the first attempt. */
+async function mediaFiles(files: unknown): Promise<MediaFile[]> {
+  if (!Array.isArray(files)) throw new TypeError(`files: a list of Blob or File, not ${String(files)}`);
+  return Promise.all(files.map(async (f: unknown, n): Promise<MediaFile> => {
+    if (typeof Blob === "undefined" || !(f instanceof Blob)) throw new TypeError(`files[${n}]: a Blob or File, not ${String(f)}`);
+    const given = (f as Blob & { name?: unknown }).name;
+    const name = typeof given === "string" && given ? given : `media${n}`;
+    if (/^(image|audio)\//i.test(f.type)) return { blob: f, name };
+    const type = mediaTypeOf(new Uint8Array(await f.slice(0, 16).arrayBuffer()));
+    if (type) return { blob: new Blob([f], { type }), name };
+    if (f.type) return { blob: f, name };  // (the server answers a type it does not take with its 422)
+    throw new TypeError(`files[${n}]: its type is not known from its bytes; give it: new Blob([bytes], { type: "image/png" })`);
+  }));
+}
+
+/** A multipart/form-data request: the request as JSON (part "request") and one part "media" per file. A form for each
+ *  attempt (a retry sends the same files). */
+class Multipart {
+  constructor(readonly json: unknown, readonly files: MediaFile[]) {}
+
+  form(): FormData {
+    const form = new FormData();
+    form.append("request", new Blob([JSON.stringify(this.json)], { type: "application/json" }));
+    for (const f of this.files) form.append("media", f.blob, f.name);
+    return form;
+  }
+}
+
+/** Options of one call: request fields (sent as they are), a `signal` to cancel it (the backoff waits too), its own
+ *  `timeout` in seconds (each attempt; else the client's), and `files` (basal 3.0 servers with media): images and audio
+ *  as Blob or File, sent as multipart/form-data parts instead of base64 inside the JSON (`media`). */
+export type CallOptions = RequestOptions & { signal?: AbortSignal; timeout?: number; files?: Blob[] };
 /** decide() and the methods built on it: also the call's own `failOpen` (false: none; else the client's). */
 export type DecideOptions = CallOptions & { failOpen?: FailOpen | false };
 
@@ -264,11 +326,14 @@ export class Basal {
     };
     let r: Response;
     let text: string;
+    const multipart = body instanceof Multipart;  // (its Content-Type, with the boundary, is fetch's)
     try {  // the body too: it can stall or break after the headers came
       r = await this.fetchImpl(`${this.origin}${path}`, {
         method,
-        headers: this.headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        headers: multipart
+          ? Object.fromEntries(Object.entries(this.headers).filter(([k]) => k.toLowerCase() !== "content-type"))
+          : this.headers,
+        body: body === undefined ? undefined : multipart ? body.form() : JSON.stringify(body),
         signal: sig,
       });
       text = await r.text();
@@ -287,26 +352,39 @@ export class Basal {
     }
   }
 
-  /** The whole response of POST /v1/systemone: model, answers and usage (it throws on failure; no `failOpen`). */
-  async request<const Q extends Questions>(
+  /** The whole response of POST /v1/systemone: model, answers and usage, and with `trace: true` its `trace` (it throws
+   *  on failure; no `failOpen`). */
+  async request<const Q extends Questions, O extends CallOptions = {}>(
     state: unknown,
     questions: Q,
-    options: CallOptions = {},
-  ): Promise<DecisionResponse<AnswersFor<Q>>> {
-    const { signal, timeout, failOpen: _, ...fields } = options as DecideOptions;
+    options: O = {} as O,
+  ): Promise<DecisionResponse<ResponseAnswersOf<Q, O>>> {
+    const { signal, timeout, failOpen: _, files, ...fields } = options as DecideOptions;
     const body = { state, questions, ...this.defaults, ...fields };
-    const res = (await this.call("POST", "/v1/systemone", body, signal, timeout)) as DecisionResponse;
+    const send = files === undefined || (Array.isArray(files) && files.length === 0) ? body
+      : new Multipart(body, await mediaFiles(files));
+    const res = (await this.call("POST", "/v1/systemone", send, signal, timeout)) as DecisionResponse;
     const answers = Object.fromEntries(Object.entries(res.answers ?? {}).map(([k, a]) => [k, complete(a)]));
-    return { ...res, answers } as DecisionResponse<AnswersFor<Q>>;
+    return { ...res, answers } as DecisionResponse<ResponseAnswersOf<Q, O>>;
   }
 
   /** The answers to named questions about `state` (text or JSON). A question skipped by ask_if has the answer null.
-   *  With `failOpen` (the call's, else the client's), a failure of the server or the network answers what it returns. */
-  async decide<const Q extends Questions>(state: unknown, questions: Q, options: DecideOptions = {}): Promise<AnswersFor<Q>> {
-    const { failOpen, ...call } = options;
+   *  With `failOpen` (the call's, else the client's), a failure of the server or the network answers what it returns.
+   *  With `trace: true` each answer has its `trace`; with `errors: "per_question"` a question the server cannot answer
+   *  has a QuestionError (isQuestionError) and the others their answers. */
+  async decide<const Q extends Questions, O extends DecideOptions = {}>(
+    state: unknown,
+    questions: Q,
+    options: O = {} as O,
+  ): Promise<AnswersOf<Q, O>> {
+    const { failOpen, ...call } = options as DecideOptions;
     checkFailOpen(failOpen, "failOpen");
     try {
-      return (await this.request(state, questions, call)).answers;
+      const res = await this.request(state, questions, call);
+      const traces = call.trace === true && res.trace && typeof res.trace === "object" ? res.trace : undefined;
+      if (!traces) return res.answers as AnswersOf<Q, O>;
+      return Object.fromEntries(Object.entries(res.answers).map(([k, a]) =>
+        [k, a && typeof a === "object" && traces[k] !== undefined ? { ...a, trace: traces[k] } : a])) as AnswersOf<Q, O>;
     } catch (e) {
       const f = failOpen === undefined ? this.failOpen : failOpen || undefined;
       if (!f || !(e instanceof BasalError) || !failsOpen(e)) throw e;
@@ -314,50 +392,51 @@ export class Basal {
       if (!given || typeof given !== "object" || Array.isArray(given))
         throw new TypeError(`failOpen must return the answers by question name, not ${String(given)}`, { cause: e });
       const answers = { ...Object.fromEntries(Object.keys(questions).map((k) => [k, null])), ...given };
-      return Object.fromEntries(Object.entries(answers).map(([k, a]) => [k, complete(a)])) as AnswersFor<Q>;
+      return Object.fromEntries(Object.entries(answers).map(([k, a]) => [k, complete(a)])) as AnswersOf<Q, O>;
     }
   }
 
   /** One choice question. `criteria`: {key: description}, or a list of keys. Through basal-router --fallback the
    *  answer may be the fallback LLM's (`answered_by: "fallback"`, probabilities possibly null). */
-  async choice(
+  async choice<E extends { coverage?: number; max_error?: number; option_keys?: "show" | "hide" } & DecideOptions = {}>(
     state: unknown,
     question: string,
     criteria: Criteria,
-    extra: { coverage?: number; max_error?: number; option_keys?: "show" | "hide" } & DecideOptions = {},
-  ): Promise<ChoiceAnswer | FallbackChoiceAnswer> {
-    const { coverage, max_error, option_keys, ...options } = extra;
+    extra: E = {} as E,
+  ): Promise<Shaped<E, ChoiceAnswer | FallbackChoiceAnswer>> {
+    const { coverage, max_error, option_keys, ...options } = extra as { coverage?: number; max_error?: number;
+      option_keys?: "show" | "hide" } & DecideOptions;
     // basal-serve reads a list of keys as the map {key: null}; other servers need the map
     const crit = Array.isArray(criteria) ? Object.fromEntries(criteria.map((k) => [k, null])) : criteria;
     const q = defined({ type: "choice", instructions: question, criteria: crit, coverage, max_error, option_keys });
-    return (await this.decide(state, { q } as Questions, options))["q"] as ChoiceAnswer | FallbackChoiceAnswer;
+    return (await this.decide(state, { q } as Questions, options))["q"] as Shaped<E, ChoiceAnswer | FallbackChoiceAnswer>;
   }
 
   /** One yes/no question; `sides.yes` and `sides.no` describe the two outcomes (optional). */
-  async yesNo(
+  async yesNo<E extends { coverage?: number; max_error?: number } & DecideOptions = {}>(
     state: unknown,
     question: string,
     sides: { yes?: string; no?: string } = {},
-    extra: { coverage?: number; max_error?: number } & DecideOptions = {},
-  ): Promise<NoulAnswer> {
-    const { coverage, max_error, ...options } = extra;
+    extra: E = {} as E,
+  ): Promise<Shaped<E, NoulAnswer>> {
+    const { coverage, max_error, ...options } = extra as { coverage?: number; max_error?: number } & DecideOptions;
     const criteria: Record<string, string> = {};
     if (sides.yes) criteria["true"] = sides.yes;
     if (sides.no) criteria["false"] = sides.no;
     const q = defined({ type: "noul", instructions: question, criteria, coverage, max_error });
-    return (await this.decide(state, { q } as Questions, options))["q"] as NoulAnswer;
+    return (await this.decide(state, { q } as Questions, options))["q"] as Shaped<E, NoulAnswer>;
   }
 
   /** One score question; `levels` lowest first. */
-  async score(
+  async score<E extends { coverage?: number; max_error?: number } & DecideOptions = {}>(
     state: unknown,
     question: string,
     levels: string[],
-    extra: { coverage?: number; max_error?: number } & DecideOptions = {},
-  ): Promise<ScoreAnswer> {
-    const { coverage, max_error, ...options } = extra;
+    extra: E = {} as E,
+  ): Promise<Shaped<E, ScoreAnswer>> {
+    const { coverage, max_error, ...options } = extra as { coverage?: number; max_error?: number } & DecideOptions;
     const q = defined({ type: "score", instructions: question, criteria: levels, coverage, max_error });
-    return (await this.decide(state, { q } as Questions, options))["q"] as ScoreAnswer;
+    return (await this.decide(state, { q } as Questions, options))["q"] as Shaped<E, ScoreAnswer>;
   }
 
   /** The answers to a ready question set ("triage", "moderation", "compliance") about `state`. */
@@ -396,8 +475,9 @@ export class Basal {
     return ((await this.call("GET", "/v1/models", undefined, signal, options.timeout)) as { models: ModelInfo[] }).models;
   }
 
-  /** GET /v1/capabilities (basal 3.0 servers): question types, options, request fields and limits.
-   *  `options.timeout`: of this call. */
+  /** GET /v1/capabilities (basal 3.0 servers): question types, options, the values each request field takes (an empty
+   *  list: not taken; `trace`, `errors`, and `media_upload` "multipart" for `files`) and limits, and through
+   *  basal-router its own part, `router` (types.ts Capabilities). `options.timeout`: of this call. */
   async capabilities(signal?: AbortSignal, options: { timeout?: number } = {}): Promise<Capabilities> {
     return (await this.call("GET", "/v1/capabilities", undefined, signal, options.timeout)) as Capabilities;
   }

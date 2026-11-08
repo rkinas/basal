@@ -287,6 +287,48 @@ export type AnswerFor<Q> = Q extends { type: infer T }
 /** A question skipped by ask_if has the answer null. */
 export type AnswersFor<Q extends Questions> = { [K in keyof Q]: AnswerFor<Q[K]> | null };
 
+/** `trace: true` (basal 3.0 servers): why a question got its answer. Task and rank answers have an action and a reason
+ *  only (the rest null). */
+export interface QuestionTrace {
+  /** The options in their order. */
+  candidates: string[] | null;
+  /** The answer's own probabilities. */
+  probabilities: Record<string, number> | null;
+  /** The option, label set, action or tool the answer gives. */
+  chosen: string | string[] | null;
+  /** The confidence `max_error` applied (the threshold certified for the question's type at that target; null without
+   *  max_error or without a certificate), or a multi question's label threshold. */
+  threshold: number | null;
+  /** What basal did with the question: "skip" is a question ask_if skipped, "error" a QuestionError. */
+  action: "answer" | "abstain" | "defer" | "act" | "select" | "skip" | "error";
+  /** It in a sentence, e.g. "confidence 0.8000 is below the threshold 0.9500 certified for noul at max_error 0.05:
+   *  abstain". */
+  reason: string;
+}
+
+/** `errors: "per_question"` (basal 3.0 servers): the answer of a question the server could not answer, in its place
+ *  instead of a failed call; `error` is the message of the 422 it would have failed the request with. With `trace:
+ *  true` it has its trace too. isQuestionError() tells it from an answer. */
+export interface QuestionError {
+  error: string;
+  /** "INVALID_REQUEST". */
+  code: string;
+  trace?: QuestionTrace;
+}
+
+/** An answer A of a call with options O that has `errors: "per_question"`: A or a QuestionError. */
+export type PerQuestion<O, A> = O extends { errors: "per_question" } ? A | QuestionError : A;
+/** An answer A of decide() (and the methods built on it) with options O that have `trace: true`: an answer that is an
+ *  object carries its trace. */
+export type Traced<O, A> = O extends { trace: true } ? (A extends object ? A & { trace: QuestionTrace } : A) : A;
+/** The answers of decide() with options O: AnswersFor<Q> as `errors` and `trace` shape them (without either, the
+ *  same). */
+export type AnswersOf<Q extends Questions, O = {}> = { [K in keyof Q]: Shaped<O, AnswerFor<Q[K]>> | null };
+/** An answer A of decide() and the methods built on it, as the call's options O shape it (`errors`, `trace`). */
+export type Shaped<O, A> = Traced<O, PerQuestion<O, A>>;
+/** The answers in request()'s response with options O (the trace is the response's own `trace`). */
+export type ResponseAnswersOf<Q extends Questions, O = {}> = { [K in keyof Q]: PerQuestion<O, AnswerFor<Q[K]>> | null };
+
 /** An image: a "data:image/..." URL, or {content_type, base64} (the form of vLLM's structured-diffusion example). */
 export type ImageInput = string | { content_type: string; base64: string };
 
@@ -308,6 +350,12 @@ export interface RequestOptions {
   /** Images and audio (--media on servers). A request gives media or images, not both. */
   media?: MediaItem[];
   images?: ImageInput[];
+  /** basal 3.0 servers: true adds why each question got its answer (QuestionTrace): decide() gives each answer its
+   *  `trace`, request() the response's `trace` by question name. */
+  trace?: boolean;
+  /** basal 3.0 servers: "per_question" answers a question the server cannot answer with a QuestionError in its place,
+   *  and the others as without it; "request" (the server's default) fails the call. */
+  errors?: "request" | "per_question";
   /** Any other field, sent as it is. */
   [field: string]: unknown;
 }
@@ -326,6 +374,8 @@ export interface Usage {
   /** With media or images. */
   media?: { images: number; audio: number; media_tokens: number; detail: string };
   longest_prompt_tokens?: number;
+  /** With `errors: "per_question"`: the questions answered with a QuestionError, in request order. */
+  errors?: string[];
   [field: string]: unknown;
 }
 
@@ -336,6 +386,8 @@ export interface DecisionResponse<A = Record<string, Answer | null>> {
   usage: Usage;
   /** basal-router --fallback: the questions sent to the fallback LLM and those it answered. */
   fallback?: { below: number; asked: string[]; answered: string[] };
+  /** With `trace: true`: every question's trace by name (one skipped by ask_if too). */
+  trace?: Record<string, QuestionTrace>;
 }
 
 export interface ModelInfo {
@@ -393,6 +445,27 @@ export interface Capabilities {
     response_cache: { max_bytes: number; ttl_s: number } | null;
     [field: string]: unknown;
   };
+  /** Through basal-router: the router's own limits and options, which apply first. */
+  router?: RouterCapabilities;
+  [field: string]: unknown;
+}
+
+/** The "router" part of GET /v1/capabilities through basal-router (counts and switches: no URL, path or key). */
+export interface RouterCapabilities {
+  replicas: number;
+  ready: number;
+  max_requests: number;
+  max_requests_per_key: number | null;
+  max_body_bytes: number;
+  api_keys: boolean;
+  replica_timeout_s: number | null;
+  load_factor: number;
+  prefix_affinity: boolean;
+  state_holders: boolean;
+  cascade_levels: number | null;
+  blend_models: number | null;
+  fallback: boolean;
+  routes: string[];
   [field: string]: unknown;
 }
 

@@ -46,14 +46,50 @@ const full = await basal.request(ticket, { q: { type: "noul", instructions: "Is 
 full.usage.skipped;
 ```
 
-Per-request fields (`facts`, `think`, `early_exit`, `lang`, `detail`, `media`, `images`, and any other field, sent
-as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel, and the call's own `timeout`
-and `failOpen` (below). Question fields `ask_if`,
+Per-request fields (`facts`, `think`, `early_exit`, `lang`, `detail`, `media`, `images`, `trace`, `errors`, and any
+other field, sent as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel, the call's
+own `timeout` and `failOpen` (below), and `files` (media as files, below). Question fields `ask_if`,
 `depends_on`, `coverage`, `max_error`, `option_keys` and `evidence` are in the types, as are rank questions
 (`{type: "rank", instructions: "Does {candidate} ...?", candidates}`, answered with a `RankAnswer`) and the
 answers of basal-router `--fallback` (`answered_by: "fallback"`: probabilities and confidence may be null). `basal.models()` and
 `basal.health()` read `GET /v1/models` and `GET /health`; `basal.capabilities()` reads `GET /v1/capabilities` (basal 3.0
-servers: question types, options, request fields and limits).
+servers: question types, options, request fields and limits, typed as `Capabilities`).
+
+## Trace, errors per question and media as files (basal 3.0 servers)
+
+```ts
+import { isQuestionError } from "basal-client";
+
+// why each question got its answer
+const t = await basal.yesNo(ticket, "Is it urgent?", {}, { max_error: 0.05, trace: true });
+t.trace.action; t.trace.reason;          // "abstain", "confidence 0.8000 is below the threshold 0.9500 certified ..."
+
+// a question the server cannot answer does not fail the others
+const r = await basal.decide(ticket, questions, { errors: "per_question" });
+for (const [name, a] of Object.entries(r))
+  if (isQuestionError(a)) console.warn(name, a.error);   // {error, code: "INVALID_REQUEST"}, in the answer's place
+
+// images and audio as files (multipart/form-data) instead of base64 inside the JSON
+const photo = await basal.yesNo("", "Is there a receipt in the picture?", {}, { files: [file] });   // Blob or File
+```
+
+- `trace: true` gives each answer of `decide()`, `choice()`, `yesNo()` and `score()` its `trace` (`QuestionTrace`:
+  `candidates`, `probabilities`, `chosen`, `threshold`, `action`, `reason`); the rest of the answer is the same as
+  without it. A question skipped by `ask_if` answers `null`: `request()` returns the response's own `trace` by
+  question name, that question's too.
+- `errors: "per_question"` answers a question the server cannot answer (its type, options, `ask_if`, a prompt over
+  the context) with a `QuestionError` in its place, `{error, code}`, and the others as without it; `isQuestionError()`
+  tells it apart, and with the option the types say an answer may be one. Without it one such question fails the call
+  with a 422 `BasalError`, as before. `usage.errors` (in `request()`) names them.
+- `files` sends each `Blob` or `File` as a `media` part of a `multipart/form-data` request, after any `media` the
+  call gives, to a server started with media on. A file's type is its `type` when it is `image/...` or `audio/...`,
+  else what its first bytes show (`mediaTypeOf`: PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3); bytes go as
+  `new Blob([bytes], { type: "image/png" })`. The files are read for each attempt, so a retry sends them again, and
+  `fetch` sets the `Content-Type` with its boundary. The answer is that of the same request with base64 `media`.
+- `basal.capabilities()` says whether the server takes them: `request.trace`, `request.errors` and
+  `request.media_upload` (`"multipart"`), and through basal-router its own limits in `router`.
+
+Without these options a call sends and returns what it did before.
 
 ## Timeouts, retries and fail-open
 
@@ -87,7 +123,8 @@ await basal.decide(ticket, questions, { failOpen: false });       // this call t
 
 ## Edge runtimes
 
-The client uses `fetch`, `Response`, `AbortController`, `setTimeout`, `structuredClone` and `btoa`, and nothing of
+The client uses `fetch`, `Response`, `AbortController`, `setTimeout`, `structuredClone` and `btoa` (and `Blob` and
+`FormData` for `files`), and nothing of
 Node's (no `node:` modules, `process` or `Buffer`), so it runs as it is in Cloudflare Workers, Deno, Bun and browsers
 (ES modules: a bundler, or `import` from `dist/`). It needs no `AbortSignal.any` or `AbortSignal.timeout` (Safari
 before 17.4 and Firefox before 124 lack them), and a `fetch` you pass is called as a plain function, as the native

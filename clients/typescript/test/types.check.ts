@@ -9,7 +9,10 @@ import {
   type FallbackChoiceAnswer,
   type MultiAnswer,
   type NoulAnswer,
+  type QuestionError,
+  type QuestionTrace,
   type RankAnswer,
+  isQuestionError,
 } from "../src/index.js";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
@@ -72,6 +75,40 @@ async function check(b: Basal) {
   await robust.capabilities(undefined, { timeout: 1 });
   // @ts-expect-error failOpen returns the answers by name
   new Basal({ failOpen: () => 5 });
+
+  // basal 3.0 servers: trace and errors per question shape the answers' types; files are Blobs; capabilities typed
+  const Y = { y: { type: "noul", instructions: "?" } } as const;
+  const traced = await b.decide("s", Y, { trace: true });
+  ok<Equal<typeof traced.y, (NoulAnswer & { trace: QuestionTrace }) | null>>();
+  const reason: string | undefined = traced.y?.trace.reason;
+  const perQuestion = await b.decide("s", Y, { errors: "per_question" });
+  ok<Equal<typeof perQuestion.y, NoulAnswer | QuestionError | null>>();
+  if (perQuestion.y && !isQuestionError(perQuestion.y)) {
+    const noul: number = perQuestion.y.noul;
+    void noul;
+  }
+  // @ts-expect-error with errors per question an answer may be a QuestionError
+  const unchecked: number | undefined = perQuestion.y?.noul;
+  const plainAnswers = await b.decide("s", Y, { errors: "request", timeout: 1, trace: false });
+  ok<Equal<(typeof plainAnswers)["y"], NoulAnswer | null>>();
+  const both = await b.yesNo("s", "?", {}, { trace: true, errors: "per_question" });
+  ok<Equal<typeof both, (NoulAnswer & { trace: QuestionTrace }) | (QuestionError & { trace: QuestionTrace })>>();
+  const plainOne = await b.yesNo("s", "?");
+  ok<Equal<typeof plainOne, NoulAnswer>>();
+  const plainChoice = await b.choice("s", "?", ["a", "b"], { max_error: 0.05 });
+  ok<Equal<typeof plainChoice, ChoiceAnswer | FallbackChoiceAnswer>>();
+  const whole = await b.request("s", Y, { trace: true, errors: "per_question" });
+  ok<Equal<typeof whole.answers.y, NoulAnswer | QuestionError | null>>();
+  const why: QuestionTrace | undefined = whole.trace?.["y"];
+  const failed: string[] | undefined = whole.usage.errors;
+  await b.decide("s", Y, { files: [new Blob([new Uint8Array(1)], { type: "image/png" }), new File([], "a.wav")] });
+  // @ts-expect-error files are Blobs or Files (bytes: new Blob([bytes], { type }))
+  await b.decide("s", Y, { files: [new Uint8Array(1)] });
+  const caps = await b.capabilities();
+  const multipart: boolean = caps.request.media_upload.includes("multipart");
+  const perKey: number | null | undefined = caps.router?.max_requests_per_key;
+  const cache: number | undefined = caps.limits.response_cache?.ttl_s;
+  void [reason, unchecked, why, failed, multipart, perKey, cache];
 
   // @ts-expect-error a choice question needs criteria
   await b.decide("s", { q: { type: "choice", instructions: "?" } });

@@ -31,6 +31,14 @@ or the connection (HTTP 429 and 5xx, a reply without answers, a timeout, no conn
 refuses as it is (422, 401 / 403 and other 4xx) still raises. It applies to decide and the methods built on it;
 request, models, capabilities and health raise.
 
+What basal 3.0 servers add, per call (capabilities() says whether a server takes them): `trace=True` (every method)
+gives each answer its trace, why it got that answer, under "trace" (request returns the response's own "trace" by
+question name, a question skipped by ask_if included); `errors="per_question"` (every method) answers a question the
+server cannot answer with a QuestionError in its place, a dict {"error", "code"}, while the other questions are
+answered (without it one invalid question fails the call with InvalidRequest); `files=[...]` (decide and request)
+sends images and audio as multipart/form-data parts instead of base64 inside the JSON: paths, bytes, binary file
+objects or (one of them, content type), read once before the first attempt, so a retry sends the same bytes.
+
 It also talks to other servers of the same /v1/systemone request shape, such as vLLM's structured-diffusion example
 (examples/features/structured_diffusion): `api_key` sends "Authorization: Bearer <key>", choice criteria given as a
 list of keys are sent as {key: null} (what basal-serve reads a list as), and a noul answer that carries only "noul"
@@ -41,7 +49,10 @@ import asyncio
 import datetime
 import email.utils
 import inspect
+import json
 import math
+import mimetypes
+import os
 import random
 import time
 
@@ -60,6 +71,98 @@ def complete(answer):
         p = float(answer["noul"])
         answer = dict(answer, probabilities={"true": p, "false": 1.0 - p}, confidence=max(p, 1.0 - p))
     return answer
+
+
+class QuestionError(dict):
+    """errors="per_question": the answer of a question the server could not answer, {"error": "<the message of the 422
+    it would have failed the request with>", "code": "INVALID_REQUEST"}, returned in its place, not raised. A dict, as
+    every answer (with trace=True also its "trace"); .message and .code read it."""
+
+    @property
+    def message(self):
+        return self.get("error")
+
+    @property
+    def code(self):
+        return self.get("code")
+
+
+def _shaped(answers, reply, body):
+    """decide's answers: complete(a); with "errors": "per_question", an error answer as a QuestionError; with "trace":
+    true, every answer that is a dict with its trace (the reply's, by question name) under "trace"."""
+    per_question = body.get("errors") == "per_question"
+    traces = reply.get("trace") if body.get("trace") is True else None
+    traces = traces if isinstance(traces, dict) else {}
+    out = {}
+    for k, a in answers.items():
+        a = complete(a)
+        if per_question and isinstance(a, dict) and "error" in a and "type" not in a:
+            a = QuestionError(a)
+        if isinstance(a, dict) and k in traces:
+            a = type(a)(a, trace=traces[k])
+        out[k] = a
+    return out
+
+
+# Media as files (3.0): the content type of a file from its name, else from its first bytes (the formats basal-serve
+# decodes: Pillow's images, soundfile's audio)
+SIGNATURES = ((0, b"\x89PNG\r\n\x1a\n", "image/png"), (0, b"\xff\xd8\xff", "image/jpeg"), (0, b"GIF8", "image/gif"),
+              (8, b"WEBP", "image/webp"), (0, b"BM", "image/bmp"), (0, b"II*\x00", "image/tiff"),
+              (0, b"MM\x00*", "image/tiff"), (8, b"WAVE", "audio/wav"), (0, b"fLaC", "audio/flac"),
+              (0, b"OggS", "audio/ogg"), (0, b"ID3", "audio/mpeg"), (0, b"\xff\xfb", "audio/mpeg"),
+              (0, b"\xff\xf3", "audio/mpeg"), (0, b"\xff\xf2", "audio/mpeg"))
+
+
+def media_type(name, data):
+    """The content type of a media file: image/... or audio/... from its file name, else from its first bytes (PNG,
+    JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3); None when neither tells."""
+    guess = mimetypes.guess_type(name)[0] if name else None
+    if guess and guess.split("/")[0] in ("image", "audio"):
+        return guess
+    for at, magic, ctype in SIGNATURES:
+        if data[at:at + len(magic)] == magic and (at != 8 or data[:4] == b"RIFF"):
+            return ctype
+    return None
+
+
+def _media_part(n, item):
+    """files[n] -> the multipart part ("media", (file name, bytes, content type)), the file read now."""
+    ctype = None
+    if isinstance(item, tuple):
+        if len(item) != 2:
+            raise TypeError(f"files[{n}]: a tuple is (file, content type), not {len(item)} items")
+        item, ctype = item
+    name = None
+    if isinstance(item, (str, os.PathLike)):
+        name = os.path.basename(os.fspath(item))
+        with open(item, "rb") as f:
+            data = f.read()
+    elif isinstance(item, (bytes, bytearray, memoryview)):
+        data = bytes(item)
+    elif callable(getattr(item, "read", None)):
+        data = item.read()
+        if not isinstance(data, bytes):
+            raise TypeError(f"files[{n}]: a file opened in binary mode ('rb'), not {type(data).__name__}")
+        given = getattr(item, "name", None)
+        name = os.path.basename(given) if isinstance(given, str) else None
+    else:
+        raise TypeError(f"files[{n}]: a path, bytes, a binary file or (one of them, content type), not "
+                        f"{type(item).__name__}")
+    ctype = ctype or media_type(name, data)
+    if not ctype:
+        raise ValueError(f"files[{n}]: its type is not known from its name or bytes; give it as (file, \"image/png\")")
+    return "media", (name or f"media{n}", data, ctype)
+
+
+def _multipart(body, files):
+    """The httpx keywords of a request: json=body, or with files multipart/form-data (the "request" part, the body as
+    httpx encodes JSON, then one "media" part per file)."""
+    if not files:
+        return {"json": body}
+    if not isinstance(files, list):
+        raise TypeError(f"files must be a list of files, not {type(files).__name__}")
+    request = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    return {"files": [("request", (None, request, "application/json"))] + [_media_part(n, f) for n, f in enumerate(files)]}
 
 
 class BasalError(RuntimeError):
@@ -311,38 +414,42 @@ class _Client:
         f = self.fail_open if _fail_open_of(fail_open) is None else fail_open
         return f if f and fails_open(e) else None
 
-    def choice(self, state, question, criteria, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, choice(question, criteria, **opts), timeout, fail_open)
+    # each method: its question's own keyword options (**opts); timeout and fail_open (the module's docstring); trace
+    # (True: the answer's trace under "trace") and errors ("per_question": an invalid question answers a QuestionError)
 
-    def yes_no(self, state, question, true=None, false=None, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, yes_no(question, true, false, **opts), timeout, fail_open)
+    def choice(self, state, question, criteria, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, choice(question, criteria, **opts), timeout, fail_open, trace, errors)
 
-    def score(self, state, question, levels, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, score(question, levels, **opts), timeout, fail_open)
+    def yes_no(self, state, question, true=None, false=None, *, timeout=None, fail_open=None, trace=None, errors=None,
+               **opts):
+        return self._one(state, yes_no(question, true, false, **opts), timeout, fail_open, trace, errors)
 
-    def multi(self, state, question, labels, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, multi(question, labels, **opts), timeout, fail_open)
+    def score(self, state, question, levels, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, score(question, levels, **opts), timeout, fail_open, trace, errors)
 
-    def act(self, state, question, outcomes, costs, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, act(question, outcomes, costs, **opts), timeout, fail_open)
+    def multi(self, state, question, labels, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, multi(question, labels, **opts), timeout, fail_open, trace, errors)
 
-    def tool(self, state, tools, question=None, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, tool(tools, question, **opts), timeout, fail_open)
+    def act(self, state, question, outcomes, costs, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, act(question, outcomes, costs, **opts), timeout, fail_open, trace, errors)
 
-    def rank(self, state, question, candidates, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, rank(question, candidates, **opts), timeout, fail_open)
+    def tool(self, state, tools, question=None, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, tool(tools, question, **opts), timeout, fail_open, trace, errors)
 
-    def classify(self, state, labels, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, classify(labels, **opts), timeout, fail_open)
+    def rank(self, state, question, candidates, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, rank(question, candidates, **opts), timeout, fail_open, trace, errors)
 
-    def verify(self, state, claims, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, verify(claims, **opts), timeout, fail_open)
+    def classify(self, state, labels, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, classify(labels, **opts), timeout, fail_open, trace, errors)
 
-    def compress(self, state, question=None, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, compress(question, **opts), timeout, fail_open)
+    def verify(self, state, claims, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, verify(claims, **opts), timeout, fail_open, trace, errors)
 
-    def extract(self, state, schema, *, timeout=None, fail_open=None, **opts):
-        return self._one(state, extract(schema, **opts), timeout, fail_open)
+    def compress(self, state, question=None, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, compress(question, **opts), timeout, fail_open, trace, errors)
+
+    def extract(self, state, schema, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
+        return self._one(state, extract(schema, **opts), timeout, fail_open, trace, errors)
 
 
 class Basal(_Client):
@@ -372,24 +479,27 @@ class Basal(_Client):
                 raise e
             _pause(wait)
 
-    def request(self, body, *, timeout=None):
-        """The whole response to a request body (answers, model, usage)."""
-        return self._send("POST", self.url, timeout, json=body)
+    def request(self, body, *, timeout=None, files=None):
+        """The whole response to a request body (answers, model, usage, and "trace" with "trace": true). files: media
+        sent as multipart/form-data parts (the module's docstring)."""
+        return self._send("POST", self.url, timeout, **_multipart(body, files))
 
-    def decide(self, state, questions, *, timeout=None, fail_open=None, **fields):
-        """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, ...). timeout: of
-        this call; fail_open: of this call (False: none), else the client's."""
-        try:
-            answers = _answers(self.request(self._body(state, questions, fields), timeout=timeout))
+    def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
+        """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, trace, errors, ...).
+        timeout: of this call; fail_open: of this call (False: none), else the client's; files: media as files."""
+        body = self._body(state, questions, fields)
+        try:  # (a file of files that cannot be read raises its own error, before any request)
+            reply = self.request(body, timeout=timeout, files=files)
+            answers = _answers(reply)
         except (BasalError, httpx.TransportError) as e:
             f = self._opener(e, fail_open)
             if f is None:
                 raise
-            answers = _opened(e, questions, f(e, questions))
-        return {k: complete(a) for k, a in answers.items()}
+            return {k: complete(a) for k, a in _opened(e, questions, f(e, questions)).items()}
+        return _shaped(answers, reply, body)
 
-    def _one(self, state, q, timeout=None, fail_open=None):
-        return self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open)["q"]
+    def _one(self, state, q, timeout=None, fail_open=None, trace=None, errors=None):
+        return self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open, trace=trace, errors=errors)["q"]
 
     def preset(self, state, name, lang=None, max_error=None, *, timeout=None, fail_open=None):
         """The answers to a ready question set (basal/presets.py: triage, moderation, compliance, guard_input,
@@ -416,7 +526,17 @@ class Basal(_Client):
         return self._send("GET", self.base + "/v1/models", timeout)["models"]
 
     def capabilities(self, *, timeout=None):
-        """GET /v1/capabilities (basal 3.0 servers): question types, options, request fields and limits."""
+        """GET /v1/capabilities (basal 3.0 servers): what the server takes, as a dict: "version", "model", "mode",
+        "endpoints", "question_types", "decisions_question_types", "options" ({"min", "max"} per question), "request"
+        (the values each request field takes, an empty list for a field the server does not take: "facts", "lang",
+        "media", "detail", "early_exit", "think", "evidence", "coverage", "max_error", "trace" ([False, True]),
+        "errors" (["request", "per_question"]), "media_upload" (["base64", "multipart"] on a server with media, so
+        files= works)) and "limits" ("max_branches", "max_body_bytes", "max_prompt_bytes", "max_requests",
+        "request_timeout_s", "rank_max_candidates", "context_tokens", "max_depth", "decisions_max_questions",
+        "response_cache": {"max_bytes", "ttl_s"} or None). Through basal-router also "router": its own limits and
+        options, which apply first ("replicas", "ready", "max_requests", "max_requests_per_key", "max_body_bytes",
+        "api_keys", "replica_timeout_s", "load_factor", "prefix_affinity", "state_holders", "cascade_levels",
+        "blend_models", "fallback", "routes"). docs/API.md has an example."""
         return self._send("GET", self.base + "/v1/capabilities", timeout)
 
     def health(self, *, timeout=None):
@@ -457,23 +577,27 @@ class AsyncBasal(_Client):
                 raise e
             await _apause(wait)
 
-    async def request(self, body, *, timeout=None):
-        return await self._send("POST", self.url, timeout, json=body)
+    async def request(self, body, *, timeout=None, files=None):
+        return await self._send("POST", self.url, timeout, **_multipart(body, files))
 
-    async def decide(self, state, questions, *, timeout=None, fail_open=None, **fields):
+    async def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
         """As Basal.decide; fail_open may be a coroutine function."""
+        body = self._body(state, questions, fields)
         try:
-            answers = _answers(await self.request(self._body(state, questions, fields), timeout=timeout))
+            reply = await self.request(body, timeout=timeout, files=files)
+            answers = _answers(reply)
         except (BasalError, httpx.TransportError) as e:
             f = self._opener(e, fail_open)
             if f is None:
                 raise
             answers = f(e, questions)
             answers = _opened(e, questions, await answers if inspect.isawaitable(answers) else answers)
-        return {k: complete(a) for k, a in answers.items()}
+            return {k: complete(a) for k, a in answers.items()}
+        return _shaped(answers, reply, body)
 
-    async def _one(self, state, q, timeout=None, fail_open=None):
-        return (await self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open))["q"]
+    async def _one(self, state, q, timeout=None, fail_open=None, trace=None, errors=None):
+        return (await self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open, trace=trace,
+                                  errors=errors))["q"]
 
     async def preset(self, state, name, lang=None, max_error=None, *, timeout=None, fail_open=None):
         from .presets import questions
@@ -495,6 +619,7 @@ class AsyncBasal(_Client):
         return (await self._send("GET", self.base + "/v1/models", timeout))["models"]
 
     async def capabilities(self, *, timeout=None):
+        """As Basal.capabilities."""
         return await self._send("GET", self.base + "/v1/capabilities", timeout)
 
     async def health(self, *, timeout=None):

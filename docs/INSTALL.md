@@ -199,6 +199,40 @@ b.decide(state, questions, fail_open=False)   # this call raises instead
   `models`, `capabilities` and `health`. In `AsyncBasal` it may be a coroutine function. A call's own `fail_open=` replaces the
   client's, and `False` turns it off for that call.
 
+Trace, errors per question and media as files (basal 3.0 servers; `b.capabilities()` says whether a server takes
+them: `request` `trace`, `errors` and `media_upload`):
+
+```python
+from basal.client import QuestionError, yes_no
+
+a = b.yes_no(state, "Is it urgent?", max_error=0.05, trace=True)
+print(a["trace"]["action"], a["trace"]["reason"])   # why: e.g. abstain, the confidence below the certified threshold
+
+answers = b.decide(state, questions, errors="per_question")
+for name, a in answers.items():
+    if isinstance(a, QuestionError):                # this question could not be answered; the others are
+        print(name, a.code, a.message)
+
+b.decide("", {"receipt": yes_no("Is there a receipt in the picture?")}, files=["photo.jpg"])   # multipart
+```
+
+- `trace=True` (every method and `decide`) gives each answer its trace under `"trace"` (`candidates`,
+  `probabilities`, `chosen`, `threshold`, `action`, `reason`: [API.md](API.md#response)); the rest of the answer is
+  the same as without it. A question skipped by `ask_if` answers `None`; `request` returns the response's own
+  `"trace"` by question name, that question's too.
+- `errors="per_question"` (every method and `decide`) answers a question the server cannot answer (its type, options,
+  `ask_if`, a prompt over the context) with a `QuestionError` in its place, a dict `{"error", "code"}` with `.message`
+  and `.code`, and the others as without it. Without it one such question fails the call with `InvalidRequest`, as
+  before; a `QuestionError` is an answer, so `fail_open` is not called for it.
+- `files=[...]` (`decide` and `request`) sends images and audio as `multipart/form-data` parts instead of base64 in
+  the JSON, to a server started with media on, after any `media` the call gives: each file a path, bytes, a binary
+  file object or `(one of them, content type)`. The type is the one given, else the file name's, else what its first
+  bytes show (PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3; `basal.client.media_type`); a file of no known
+  type raises `ValueError` before any request. The files are read once, so a retry sends the same bytes. The answer
+  is that of the same request with base64 `media`.
+
+Without these keywords a call sends and returns what it did before.
+
 ### FP8 checkpoints (basal engine)
 
 The `-FP8` repositories are NVIDIA ModelOpt FP8 checkpoints that the basal engine loads natively (the same install as

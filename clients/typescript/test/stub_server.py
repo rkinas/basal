@@ -4,7 +4,10 @@ The stub engine reads the probabilities from the weights written at the end of e
 Python tests do (tests/test_calibrate.py), so a test chooses the answer it expects. The calibration file has answer
 sets and certified thresholds (tests/test_conformal.py).
 
-  python clients/typescript/test/stub_server.py --port 8123 [--error-format openai]
+  python clients/typescript/test/stub_server.py --port 8123 [--error-format openai] [--media]
+
+--media: the engine also takes images and audio (decoded and checked as basal-serve does), and answers from the
+weights of the prompt's text as without them.
 
 Prints "ready <port>" when it listens. Run it with the interpreter of an environment that has the repo's
 dependencies installed (and the repo on PYTHONPATH, as for pytest)."""
@@ -32,21 +35,28 @@ class Backend(StubBackend):
     rest is shared equally; without one, the options are equally likely."""
 
     def run_shared(self, groups, policy=None):
+        return [[probabilities("".join(map(chr, p)), len(ids)) for p, ids in zip(prompts, lids)]
+                for prompts, lids in groups]
+
+    def run_media(self, msgs, ids, images, audio, soft, max_tokens=None):
+        """--media: (probabilities, prompt tokens, media tokens) of each prompt, from the weights of its text."""
         out = []
-        for prompts, lids in groups:
-            res = []
-            for p, ids in zip(prompts, lids):
-                text = "".join(map(chr, p))
-                w = [float(x) for x in WEIGHT.findall(text)][: len(ids)]
-                if len(w) < len(ids):
-                    first = ANY.search(text)
-                    q = float(first.group(1)) if first else 1.0 / len(ids)
-                    w = [q] + [(1 - q) / (len(ids) - 1)] * (len(ids) - 1)
-                    if re.search(r"^A\. No$", text, re.M):  # the yes/no branches of a multi question come in both orders
-                        w = w[::-1]
-                res.append([x / sum(w) for x in w])
-            out.append(res)
+        for m, lid in zip(msgs, ids):
+            text = "".join(c if isinstance(c, str) else "".join(x.get("text", "") for x in c)
+                           for c in (msg["content"] for msg in m))
+            out.append((probabilities(text, len(lid)), len(text), 280 * (len(images) + len(audio))))
         return out
+
+
+def probabilities(text, n):
+    w = [float(x) for x in WEIGHT.findall(text)][:n]
+    if len(w) < n:
+        first = ANY.search(text)
+        q = float(first.group(1)) if first else 1.0 / n
+        w = [q] + [(1 - q) / (n - 1)] * (n - 1)
+        if re.search(r"^A\. No$", text, re.M):  # the yes/no branches of a multi question come in both orders
+            w = w[::-1]
+    return [x / sum(w) for x in w]
 
 
 CALIBRATION = {
@@ -63,6 +73,7 @@ def main():
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--error-format", default="basal", choices=["basal", "openai"])
     ap.add_argument("--api-key", default=None, help="not checked by basal-serve; here only to reject other tokens")
+    ap.add_argument("--media", action="store_true", help="the engine takes images and audio")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp())
     model = tmp / "model"
@@ -71,6 +82,8 @@ def main():
     server_module.resolve = lambda *_, **__: model
     server_module.EagerBackend = Backend
     srv = server_module.Server(server_module.parser().parse_args(["--mode", "eager", "--model", "basal-stub"]))
+    if a.media:
+        srv.backend.media_kinds, srv.backend.max_audio_s = ("image", "audio"), 30.0
     app = server_module.http_app(srv, "eager", None, a.error_format)
     if a.api_key:  # basal-serve has no auth of its own (a proxy does it): the stub checks the bearer token
         from starlette.middleware.base import BaseHTTPMiddleware

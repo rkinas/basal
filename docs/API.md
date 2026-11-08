@@ -53,7 +53,9 @@ the pixel limit, the EXIF orientation, transparency, animated or multi-page imag
 are those of the same request sent as JSON. A part of another name, a second `request`, a media part of another type,
 `images` with media parts, or a body that is not multipart answers 422 with the reason; `/v1/decisions` takes JSON only
 (400). basal-router passes such a request on as it came, routed by load (it reads no parts, so `--escalate`,
-`--blend`, `--fallback` and `--route` apply to JSON requests only).
+`--blend`, `--fallback` and `--route` apply to JSON requests only). In Python: `b.decide(state, questions,
+files=["photo.jpg"])` (paths, bytes or binary files); in TypeScript: `basal.decide(state, questions, { files: [blob]
+})` (`Blob` or `File`) ([INSTALL.md](INSTALL.md), [clients/typescript](../clients/typescript/README.md)).
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/systemone -F 'media=@photo.jpg;type=image/jpeg' \
@@ -153,7 +155,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   (`"errors": "per_question"`); `reason` says it in a sentence, for example `"confidence 0.8000 is below the
   threshold 0.9500 certified for noul at max_error 0.05: abstain"`. Task and rank answers have an `action` and a
   `reason` only. `trace` must be `true` or `false` (else 422). On `/v1/systemone` and `/v1/basal`; behind
-  basal-router with `--escalate`, `--blend` or `--fallback` it describes the first replica's answers.
+  basal-router with `--escalate`, `--blend` or `--fallback` it describes the first replica's answers. The Python and
+  TypeScript clients take `trace=True` / `{ trace: true }` per call and give each answer its trace under `"trace"`.
 - **Errors per question (3.0)**: by default one invalid question fails its whole request (422). With `"errors":
   "per_question"`, a question that would fail it is answered with `{"error": "<the message of that 422>", "code":
   "INVALID_REQUEST"}`, the other questions are answered as the same request without it, and the response is 200 with
@@ -164,7 +167,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   before: the body, `state`, `media`, `lang`, `facts`, `early_exit`, an `ask_if` cycle, `--max-branches` and
   `--max-prompt-mb`. `"errors": "request"` is the default; any other value answers 422. On `/v1/systemone` and
   `/v1/basal` (and through basal-router); `/v1/decisions` keeps OpenAI's error shape. A question's error object is
-  `{"error", "code"}` under `--error-format openai` too (it is an answer, not the response's error).
+  `{"error", "code"}` under `--error-format openai` too (it is an answer, not the response's error). The Python
+  client answers such a question with a `QuestionError` (a dict) for `errors="per_question"`, the TypeScript client
+  with an object `isQuestionError()` tells, for `{ errors: "per_question" }`.
 
   ```jsonc
   // {"state": "...", "errors": "per_question", "questions": {"team": {...}, "x": {"type": "colour"}}}

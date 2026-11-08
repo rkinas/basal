@@ -103,6 +103,17 @@ check("fail-open answers a server error", async () => {
   ok(await new Basal({ fetch: f, failOpen: () => ({}) }).yesNo("s", "Late?") === null, "null answer");
 });
 
+check("files: a Blob as a multipart/form-data part, the Content-Type left to fetch", async () => {
+  const f = strictFetch((_u, init) => init.body instanceof FormData
+    ? init.body.get("request").text().then((body) => answers({ body })) : json({ error: "not multipart" }, 422));
+  const png = new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])]);  // (no type: its bytes tell it)
+  const a = await new Basal({ fetch: f }).yesNo("", "Receipt?", {}, { files: [png] });
+  ok(a.noul === 0.75, JSON.stringify(a));
+  const media = f.seen[0].init.body.getAll("media");
+  ok(media.length === 1 && media[0].type === "image/png", "the media part");
+  ok(!Object.keys(f.seen[0].init.headers).some((k) => k.toLowerCase() === "content-type"), "no JSON Content-Type");
+});
+
 check("presets, the language guess, guard and images need no server", () => {
   ok(langOf("Klient nie zapłacił faktury") === "pl" && langOf("The customer did not pay") === "en", "langOf");
   ok(presetQuestions("triage", "en").urgency.instructions === "How urgent is this case?", "presetQuestions");
