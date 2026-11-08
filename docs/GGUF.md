@@ -38,9 +38,24 @@ hf download pawelkiszczak/basal-1.0-4.5B-GGUF basal-1.0-4.5B-F16.gguf --local-di
 basal-serve --mode gguf --model Remek/basal-1.0-4.5B --gguf basal-1.0-4.5B-F16.gguf --port 8000
 ```
 
-**basal-omni-1.0** (Gemma 4, text only): convert the model with llama.cpp's converter (below; b11312 or later, the
-llama.cpp of llama-cpp-python 0.3.36) and pass its directory as `--model`; the server checks the GGUF file against the
-`text_config` of its `config.json`. Gates and speeds of F16 to Q4_K_M: [OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text).
+**basal-omni** (text only): the `-GGUF` repositories
+[`Remek/basal-omni-1.0-mini-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-mini-GGUF) and
+[`Remek/basal-omni-1.0-max-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-max-GGUF) (Gemma 4: `Q8_0`, `Q6_K`) and
+[`Remek/basal-omni-pico-GGUF`](https://huggingface.co/Remek/basal-omni-pico-GGUF) (Qwen3.5: `Q8_0`), each with a
+`CALIBRATION.gguf.json` fitted on its GGUF readouts, so `--model` points at the folder (llama.cpp b11312 or later, the
+llama.cpp of llama-cpp-python 0.3.36). Use `Q8_0`: `Q4_K_M` agrees with bf16 too little for the gate on all three (mini
+and max: OMNI.md; pico: [PORTS.md](PORTS.md#results-basal-omni-gguf)). Served with another folder as `--model` (your own
+conversion next to the bf16 model), the server applies that folder's `CALIBRATION.json` and says so at start.
+
+```bash
+hf download Remek/basal-omni-1.0-mini-GGUF --local-dir basal-omni-1.0-mini-GGUF
+basal-serve --mode gguf --model ./basal-omni-1.0-mini-GGUF --gguf basal-omni-1.0-mini-GGUF/basal-omni-1.0-mini-Q8_0.gguf --port 8000
+```
+
+To convert them yourself, use `basal-export-gguf` ([below](#convert-yourself)) or llama.cpp's converter (with `--no-mtp`
+for basal-omni-pico) and pass the model directory as `--model`; the server checks the GGUF file against the
+`text_config` of its `config.json`. Gates and speeds of F16 to Q4_K_M:
+[OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text).
 
 With a full model directory as `--model`, the server checks that its `config.json` (layers, hidden size, vocabulary)
 matches the GGUF file. In this mode `--model` is downloaded without its weights.
@@ -107,8 +122,12 @@ Per-item deviations of every variant and of other engines:
 `basal-export-gguf` (contributed by Piotr Durlej, [#8](https://github.com/rkinas/basal/pull/8)) runs llama.cpp's
 converter and then applies the tokenizer fix of the `-GGUF` repositories
 ([PORTS.md](PORTS.md#how-the-ports-are-made)), so llama.cpp and Ollama tokenize basal prompts exactly like the Hugging
-Face tokenizer. It is for the Llama-architecture models (basal-1.0, basal-1.5, basal-2.0); basal-omni (Gemma 4) is
-converted with llama.cpp's converter alone, as in [Files](#files). The converter lives in llama.cpp and needs transformers 5 to read the basal tokenizer config. Its
+Face tokenizer. It converts the Llama-architecture models (basal-1.0, basal-1.5, basal-2.0) and basal-omni:
+basal-omni-1.0-mini (Gemma 4) to a `Q8_0` whose tensors equal the shipped `-GGUF` file's byte for byte, and
+basal-omni-pico (Qwen3.5) with the converter's `--no-mtp` (its `config.json` declares a multi-token-prediction layer
+its weights do not have; without the option llama.cpp cannot load the file, and a converter without it is refused:
+update llama.cpp). Every converted file must have as many blocks as the model has layers, and its `general.name` is
+the model's. The converter lives in llama.cpp and needs transformers 5 to read the basal tokenizer config. Its
 current `requirements-convert_hf_to_gguf.txt` pins transformers 4, so install the needed converter packages directly,
 and basal from a clone with the `gguf-export` extra in the same environment (the tool runs the converter with its own
 Python):

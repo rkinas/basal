@@ -21,9 +21,12 @@ basal-2.0:
 
 basal-omni-1.0:
 
-- bf16 weights, served by `basal-serve --mode eager` on an NVIDIA GPU (`--media on` for images and audio). No FP8,
-  NVFP4, GGUF or MLX ports and no thinking mode yet. Fine-tuned from Apache-2.0 Gemma 4 models (see [NOTICE](../NOTICE))
-  and released under Apache-2.0.
+- bf16 weights, served by `basal-serve --mode eager` on an NVIDIA GPU (`--media on` for images and audio). Ports, each
+  with its own calibration file: `-FP8` (NVIDIA, `--mode vllm`, text only), `-GGUF` (`Q8_0`, `Q6_K`; text only:
+  llama.cpp, Ollama, LM Studio) and `-MLX` (8-bit, Apple Silicon); basal-omni-pico has a `-GGUF` (`Q8_0`) and runs
+  `--mode mlx` from its bf16 weights ([OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text), [GGUF.md](GGUF.md#files)).
+  No NVFP4 port and no thinking mode yet. Fine-tuned from Apache-2.0 Gemma 4 models (see [NOTICE](../NOTICE)) and
+  released under Apache-2.0.
 
 ## Engines
 

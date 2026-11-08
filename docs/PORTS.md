@@ -117,6 +117,32 @@ exported on the Mac (same tools). Ollama rows: latency only. Rows are the upload
 - **Recommendation for basal-1.5-mini:** use `-MLX-8bit` (1.8 GB, agreement 0.998) or GGUF `Q4_K_M` (1.0 GB, 0.964);
   `-MLX-fp4` costs about 3.6 accuracy points.
 
+## Results: basal-omni (GGUF)
+
+Measured 8 Nov 2026 on an Apple M4 Pro (24 GB, macOS 15.7), basal 3.0 development tree `1df95fe`,
+llama-cpp-python 0.3.36 (Metal), `basal-serve --mode gguf` with each `-GGUF` folder's `CALIBRATION.gguf.json`. Requests:
+81 requests of our backend parity set (1 to 40 questions each, states of up to about 6,000 tokens; 660 decisions),
+one at a time; the reference is the same requests on CUDA (an H100, eager float32 and bf16, 4 Nov 2026), with the same
+weights. Agreement with bf16 on the choice / noul / score decisions with 2-10 options, and where bf16's margin is at
+least 0.2, as in the gate of [OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text). This set has no gold answers (no
+accuracy or ECE), so these rows check each file against CUDA.
+
+| model, file | size | top answer = CUDA float32 | largest probability change | agreement 2-10 (bf16) | at margin >= 0.2 | 81 requests, one at a time |
+|---|---|---|---|---|---|---|
+| basal-omni-1.0-mini, `-GGUF` `Q8_0` | 7.9 GB | 1.000 | 0.051 | 0.9958 | 1.000 | 273 s |
+| basal-omni-pico, `-GGUF` `Q8_0` | 0.8 GB | 0.9985 | 0.022 | 0.9958 | 1.000 | 556 s |
+| basal-omni-pico, `Q4_K_M` (from F16, no importance matrix) | 0.5 GB | 0.956 | 0.25 | 0.891 | 1.000 | 560 s |
+
+- **Use `Q8_0`.** pico's `Q4_K_M` changes 29 of 660 answers (5 where float32's margin is at least 0.05) and agrees
+  with bf16 on 0.891 of the 2-10-option decisions, below every port that passed the gate (the lowest: 0.9709), as
+  basal-omni-1.0-mini's `Q4_K_M` (0.9020, [OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text)).
+- **On a Mac, pico runs about 10x faster through MLX than through GGUF**: the same 81 requests in 52.9 s with
+  `--mode mlx` (its bf16 weights, float32 compute) against 556 s with `--mode gguf`, because llama.cpp decodes a
+  Qwen3.5 model one prompt at a time ([GGUF.md](GGUF.md)). basal-omni-1.0-mini: 235 s with its `-MLX` port, 273 s with
+  `Q8_0` ([HARDWARE.md](HARDWARE.md#basal-omni-on-apple-silicon-mlx-apple-m4-pro-24-gb)).
+- At `Q8_0` mini changed no answer of CUDA float32's and pico one, a near-tie (float32 margin 0.002); both files gave
+  byte-identical answers to an earlier run of the same requests on basal 2.5.3 (`8e80d3e`).
+
 ## FP8 and NVFP4 checkpoints for vLLM (NVIDIA GPUs)
 
 `Remek/basal-1.5-{4.5B,max,mini}-{FP8,NVFP4}`: NVIDIA ModelOpt post-training quantisation, as for basal-1.0
