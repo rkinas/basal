@@ -155,8 +155,13 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   threshold; `action` one of `answer`, `abstain`, `defer`, `act`, `select`, `skip` (`ask_if`), `error`
   (`"errors": "per_question"`); `reason` says it in a sentence, for example `"confidence 0.8000 is below the
   threshold 0.9500 certified for noul at max_error 0.05: abstain"`. Task and rank answers have an `action` and a
-  `reason` only. `trace` must be `true` or `false` (else 422). On `/v1/systemone` and `/v1/basal`; behind
-  basal-router with `--escalate`, `--blend` or `--fallback` it describes the first replica's answers. The Python and
+  `reason` only. `trace` must be `true` or `false` (else 422). On `/v1/systemone` and `/v1/basal`, and through
+  basal-router, where each trace is that of the answer returned: an answer a `--escalate` level replaced has that
+  level's trace, its `reason` followed by why it was escalated (`"...; escalated to level 2 (<model>): level 1's top
+  probability 0.6000 is below 0.8"`); a `--blend` answer and a `--fallback` LLM's answer have their options,
+  probabilities and choice, no `threshold` (they are not calibrated) and a `reason` that says which models gave them;
+  and a question the router's `ask_if` over the final answers now skips has a `skip` trace, one it now asks the trace
+  of that answer. The Python and
   TypeScript clients take `trace=True` / `{ trace: true }` per call and give each answer its trace under `"trace"`.
 - **Review sample (3.0)**: a server started with `--review-sample P` marks `"review": true` on the automated answers
   of a uniform sample of requests (rate P, drawn by a keyed hash of the request's `id` or `X-Request-Id`), for a person

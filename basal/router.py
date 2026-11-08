@@ -121,6 +121,7 @@ import time
 
 from .metrics import prometheus
 from .request import MAX_BODY_BYTES, error_object, is_multipart, limit_body, named_options, parse_body, text_of
+from .trace import routed, skipped as skip_trace
 
 LOAD_FACTOR = 1.25
 VNODES = 64
@@ -296,6 +297,13 @@ def blend_answer(answer, members):
 
 
 GATES = ("ask_if", "depends_on")
+
+
+def traces_of(resp):
+    """The response's "trace" by question name (a request with "trace": true), else None: the router keeps it with the
+    answers, so a question whose answer it replaces gets the trace of its new answer."""
+    t = resp.get("trace") if isinstance(resp, dict) else None
+    return t if isinstance(t, dict) else None
 
 
 def failed(answer):
@@ -693,7 +701,7 @@ class Router:
             return 200, content, ctype
         if not order or not isinstance(answers, dict):
             return 200, content, ctype
-        tried = set()
+        tried, traces = set(), traces_of(resp)
         for _ in range(len(order) + 1):
             todo, open_ = [], set()  # (open: asked now, or gated on a question that is)
             for name, ask in order:
@@ -703,6 +711,8 @@ class Router:
                     open_.add(name)
                 elif not gates_pass(answers, ask):
                     answers[name] = None
+                    if traces is not None:
+                        traces[name] = skip_trace(qs[name])
                 elif answers.get(name) is None and name not in tried:
                     todo.append(name)
                     open_.add(name)
@@ -719,6 +729,10 @@ class Router:
                 continue
             for q in todo:
                 answers[q] = (r2.get("answers") or {}).get(q)
+                if traces is not None:  # (its own trace: it was asked, through the stages, as the others were)
+                    t2 = (traces_of(r2) or {}).get(q)
+                    traces[q] = t2 if isinstance(t2, dict) else skip_trace(qs[q]) if answers[q] is None else routed(
+                        answers[q], "asked once the router applied its ask_if to the final answers")
             for k in ("cascade", "fallback"):  # what the stages did to them
                 if isinstance(r2.get(k), dict) and k not in resp:
                     resp[k] = r2[k]
@@ -762,6 +776,10 @@ class Router:
                 continue
             keys = [k for k, _ in opts]
             p = None if probs is None else dict(zip(keys, probs))
+            if traces_of(resp) is not None:
+                resp["trace"][q] = routed({"choice": keys[i], "probabilities": p}, (
+                    f"basal's top probability {top_probability(a):.4f} is below --fallback-below "
+                    f"{self.fallback['below']:g}: the fallback LLM ({model}) answered {keys[i]!r}, not calibrated"), keys)
             answers[q] = {"type": "choice", "choice": keys[i], "probabilities": p,
                           "confidence": None if p is None else max(p.values()), "answered_by": "fallback",
                           "model": model, "calibrated": False,
@@ -836,8 +854,14 @@ class Router:
             members = [m for m in members if m[0] > 0]  # (a weight of 0: the model takes no part, the first one too)
             if len(members) > 1:
                 answers[q] = blend_answer(members[0][2], members)
+                why = f"the blend of {len(members)} models' probabilities (weights {[w for w, _, _ in members]})"
             elif members:  # only one model answered (or has a weight): its answer as it is
                 answers[q] = dict(members[0][2], blend={"models": [members[0][1]], "weights": [members[0][0]]})
+                why = f"the answer of {members[0][1]}, the only model of the blend that answered"
+            if members and traces_of(resp) is not None:
+                t = routed(answers[q], "")
+                t["reason"] = f"{why}: {t['chosen']!r} at {answers[q]['confidence']:.4f}, not calibrated"
+                resp["trace"][q] = t
             self.blended[len(members)] = self.blended.get(len(members), 0) + 1
         return json.dumps(resp, ensure_ascii=False).encode()
 
@@ -869,8 +893,14 @@ class Router:
             if st != 200:
                 break
             r2 = json.loads(c2)
+            traces, t2 = traces_of(resp), traces_of(r2) or {}
             for q, a in (r2.get("answers") or {}).items():
                 if q in low and isinstance(a, dict):
+                    if traces is not None:  # (the trace of the answer returned: this level's, and why it was asked)
+                        why = (f"escalated to level {k + 1} ({r2.get('model')}): level {k}'s top probability "
+                               f"{top_probability(answers[q]):.4f} is below {below:g}")
+                        traces[q] = (dict(t2[q], reason=f"{t2[q].get('reason')}; {why}") if isinstance(t2.get(q), dict)
+                                     else routed(a, why))
                     a["answered_by"] = "escalated"
                     if named:
                         a["level"], a["model"] = k + 1, r2.get("model")

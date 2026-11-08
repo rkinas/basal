@@ -42,14 +42,32 @@ def trace(questions, answers, cal, think_cal=None):
     return out
 
 
+def skipped(q):
+    """The trace of a question with the answer null (skipped by its ask_if)."""
+    cond = q.get("ask_if") if isinstance(q, dict) else None
+    return {"candidates": None, "probabilities": None, "chosen": None, "threshold": None, "action": "skip",
+            "reason": f"ask_if {json.dumps(cond, ensure_ascii=False)} is not met by the answers it names" if cond
+            else "not answered"}
+
+
+def routed(a, reason, candidates=None):
+    """The trace of an answer basal-router made or chose (a blend, the fallback LLM's, a cascade level's that came
+    without one): the answer's options (else candidates) and probabilities and the option it gives; no threshold (no
+    calibration certifies it)."""
+    probs = a.get("probabilities") if isinstance(a.get("probabilities"), dict) else None
+    chosen = next((a[k] for k in ("choice", "tool", "action", "selected") if a.get(k) is not None), None)
+    if chosen is None and probs and a.get("type") in ("noul", "score"):
+        chosen = ("true" if probs.get("true", 0) >= probs.get("false", 0) else "false") if a["type"] == "noul" else \
+            max(probs, key=probs.get)
+    return {"candidates": list(probs) if probs else candidates, "probabilities": probs, "chosen": chosen,
+            "threshold": None, "action": "answer", "reason": reason}
+
+
 def one(q, a, cal, certified):
     t = q.get("type", "choice")
     empty = {"candidates": None, "probabilities": None, "chosen": None, "threshold": None}
     if a is None:
-        cond = q.get("ask_if")
-        return {**empty, "action": "skip",
-                "reason": f"ask_if {json.dumps(cond, ensure_ascii=False)} is not met by the answers it names" if cond
-                else "not answered"}
+        return skipped(q)
     if "error" in a and "type" not in a:
         return {**empty, "action": "error", "reason": a["error"]}
     t = a.get("type", t)
