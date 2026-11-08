@@ -1,0 +1,134 @@
+"""basal-feedback (basal/feedback.py): the decision log joined with reviewers' labels into basal-calibrate's labelled
+input. It keeps the audit sample only, one serving configuration and one line per request (cache hits and repeats
+out), matches labels by request id or the body's id, names what it leaves out, and its file goes through
+basal-calibrate on the stub engine: the end-to-end path from served decisions to a fitted calibration file."""
+import asyncio
+import json
+import random
+
+import pytest
+
+from basal import feedback as F
+from basal.calibrate import main as calibrate
+from basal.server import Server, parser
+from tests.test_calibrate import engine  # noqa: F401 (fixture)
+
+SERVING = {"model": "m", "revision": "r1", "adapter": None, "mode": "eager", "layout": "canonical", "orders": 2,
+           "calibration_sha256": "abc"}
+Q = {"late": {"type": "noul", "instructions": "Late?"}, "dept": {"type": "choice", "instructions": "Dept?",
+                                                                  "criteria": ["billing", "tech"]}}
+
+
+def line(rid, sha, *, sampled=True, serving=SERVING, cache=None, request=True, own_id=None, group=None):
+    r = {"ts": 1.0, "model": "m", "request_sha256": sha, "reviewed": None, "answers": {}, "request_id": rid,
+         "id": own_id, "group": group, "serving": serving, "review_sample": {"p": 0.5, "in": sampled}}
+    if request:
+        r["request"] = {"state": f"state {sha}", "questions": Q, **({"id": own_id} if own_id else {})}
+    if cache:
+        r["cache"] = "hit"
+    return r
+
+
+def files(tmp_path, log, labels):
+    lp, bp = tmp_path / "log.jsonl", tmp_path / "labels.jsonl"
+    lp.write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+    bp.write_text("".join(json.dumps(x) + "\n" for x in labels), encoding="utf-8")
+    return lp, bp
+
+
+def test_the_join_keeps_the_sample_one_configuration_and_one_line_per_request(tmp_path):
+    other = {**SERVING, "calibration_sha256": "zzz"}
+    log = [line("r1", "a", own_id="t-1", group="cust-1"), line("r2", "b", sampled=False), line("r3", "c", serving=other),
+           line("r4", "a", cache=True), line("r5", "a"), line("r6", "d", request=False), line("r7", "e")]
+    labels = [{"id": "t-1", "gold": {"late": "yes", "dept": "tech"}, "reviewer": "ola"},  # by the body's id
+              {"id": "r7", "gold": {"late": "no"}},  # by the request id
+              {"id": "r2", "gold": {"late": "no"}}, {"id": "r3", "gold": {"late": "no"}},  # left out by the log
+              {"id": "r4", "gold": {"late": "no"}}, {"id": "nobody", "gold": {"late": "no"}}]
+    out, rep = F.join(*files(tmp_path, log, labels))
+    assert [r["id"] for r in out] == ["t-1", "r7"]
+    first = out[0]
+    assert first["state"] == "state a" and first["group"] == "cust-1"
+    assert first["questions"] == {"late": {**Q["late"], "gold": "yes"}, "dept": {**Q["dept"], "gold": "tech"}}
+    assert out[1]["questions"] == {"late": {**Q["late"], "gold": "no"}} and "group" not in out[1]  # only the labelled
+    assert rep["dropped"] == {"not_sampled": 1, "other_serving": 1, "cache_hit": 1, "repeat": 1, "no_request": 1}
+    assert set(rep["unmatched"]) == {"r2", "r3", "r4", "nobody"} and rep["labelled_decisions"] == 3
+    assert rep["serving"] == SERVING and len(rep["servings"]) == 2
+
+
+def test_labels_that_are_ambiguous_conflicting_or_name_other_questions(tmp_path):
+    log = [line("r1", "a", own_id="same"), line("r2", "b", own_id="same"), line("r3", "c")]
+    labels = [{"id": "same", "gold": {"late": "yes"}},
+              {"id": "r3", "gold": {"late": "yes", "dept": "tech", "nope": 1}},
+              {"id": "r3", "gold": {"late": "no", "dept": "tech"}}]  # a second reviewer disagrees on late
+    out, rep = F.join(*files(tmp_path, log, labels))
+    assert rep["ambiguous"] == ["same"] and rep["conflicts"] == [("r3", "late")]
+    assert rep["unknown_questions"] == [("r3", "nope")]
+    assert [list(r["questions"]) for r in out] == [["dept"]]
+
+
+def test_the_latest_or_the_most_frequent_configuration(tmp_path):
+    other = {**SERVING, "model": "m2"}
+    log = [line("r1", "a"), line("r2", "b"), line("r3", "c", serving=other)]
+    lp, bp = files(tmp_path, log, [{"id": x, "gold": {"late": "yes"}} for x in ("r1", "r2", "r3")])
+    assert [r["id"] for r in F.join(lp, bp)[0]] == ["r3"]  # the last line's
+    assert [r["id"] for r in F.join(lp, bp, "most")[0]] == ["r1", "r2"]
+
+
+def test_the_cli_writes_the_file_or_says_why_not(tmp_path, capsys):
+    lp, bp = files(tmp_path, [line("r1", "a")], [{"id": "r1", "gold": {"late": "yes"}}])
+    out = tmp_path / "labelled.jsonl"
+    assert F.main([str(lp), str(bp), "-o", str(out), "--report", str(tmp_path / "rep.json")]) == 0
+    assert [json.loads(x)["id"] for x in out.read_text(encoding="utf-8").splitlines()] == ["r1"]
+    assert "1 labelled requests (1 decisions)" in capsys.readouterr().err
+    assert json.loads((tmp_path / "rep.json").read_text(encoding="utf-8"))["kept_lines"] == 1
+    lp2, bp2 = files(tmp_path, [line("r1", "a", sampled=False)], [{"id": "r1", "gold": {"late": "yes"}}])
+    with pytest.raises(SystemExit, match="no labelled request to write"):
+        F.main([str(lp2), str(bp2), "-o", str(tmp_path / "none.jsonl")])
+    assert "left out: 1 lines not in the audit sample" in capsys.readouterr().err
+    assert not (tmp_path / "none.jsonl").exists()
+    bp2.write_text('{"id": "r1"}\n', encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"labels.jsonl:1: a label needs \"gold\""):
+        F.main([str(lp2), str(bp2), "-o", str(out)])
+    assert F.main([str(lp), str(bp), "-o", str(out), "--serving", "all"]) == 0
+    assert '"model": "m"' in capsys.readouterr().out
+
+
+def test_from_served_decisions_to_a_fitted_calibration(tmp_path, engine):  # noqa: F811
+    """basal-serve (the stub engine) with --log-decisions --log-requests --review-sample logs 240 requests; reviewers
+    label every one; basal-feedback keeps the sampled ones; basal-calibrate fits them."""
+    log, secret = tmp_path / "decisions.jsonl", tmp_path / "secret"
+    secret.write_bytes(b"a-review-secret-of-enough-bytes")
+    srv = Server(parser().parse_args(["--mode", "eager", "--model", "stub", "--log-decisions", str(log),
+                                      "--log-requests", "--review-sample", "0.5", "--review-secret", str(secret)]))
+    rnd = random.Random(0)
+    bodies, gold = [], {}
+    for i in range(240):
+        p = rnd.uniform(0.05, 0.95)
+        noul = {"type": "noul", "instructions": "Is the invoice late?",
+                "criteria": {"true": f"late ~{p:.3f}", "false": f"on time ~{1 - p:.3f}"}}
+        bodies.append({"id": f"t-{i}", "group": f"cust-{i // 2}", "state": f"Invoice {i}, due {i % 28 + 1} March.",
+                       "questions": {"late": noul}})
+        gold[f"t-{i}"] = {"late": "yes" if rnd.random() < p else "no"}
+
+    async def go():
+        w = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            return [await srv.decide(b) for b in bodies]
+        finally:
+            w.cancel()
+    outs = asyncio.run(go())
+    srv.log.close()
+    sampled = sum("review" in o["answers"]["late"] for o in outs)  # (no max_error: every answer automated)
+    labels = tmp_path / "labels.jsonl"
+    labels.write_text("".join(json.dumps({"id": k, "gold": g}) + "\n" for k, g in gold.items()), encoding="utf-8")
+    labelled = tmp_path / "labelled.jsonl"
+    assert F.main([str(log), str(labels), "-o", str(labelled)]) == 0
+    rows = [json.loads(x) for x in labelled.read_text(encoding="utf-8").splitlines()]
+    drawn = [json.loads(x)["review_sample"]["in"] for x in log.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == sum(drawn) == sampled and 60 < len(rows) < 180
+    assert all(r["questions"]["late"]["gold"] == gold[r["id"]]["late"] and r["group"].startswith("cust-")
+               for r in rows)
+    cal = tmp_path / "CALIBRATION.json"
+    calibrate([str(labelled), "--mode", "eager", "--model", "stub", "--out", str(cal)])
+    fitted = json.loads(cal.read_text(encoding="utf-8"))["fitted_on"]
+    assert fitted["decisions"] == len(rows) and fitted["requests"] == len(rows) and fitted["data"] == "labelled.jsonl"

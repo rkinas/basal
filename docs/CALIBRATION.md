@@ -406,6 +406,37 @@ CERT is above the target, it says that the threshold does not hold on CERT. Such
 status does not change; `--strict` checks only the leave-one-family-out ECE) unless CERT refutes it, as in step 4
 above: then it is withdrawn.
 
+## From production: reviewed decisions as input (3.0)
+
+The decisions people review in production can become this file:
+
+```bash
+basal-serve ... --log-decisions decisions.jsonl --log-requests --review-sample 0.02 --review-secret secret.key
+basal-feedback decisions.jsonl labels.jsonl -o labelled.jsonl      # labels: {"id", "gold": {question: answer}}
+basal-calibrate labelled.jsonl --model ... --mode ... --out CALIBRATION.json
+```
+
+- **The labels must come from the audit sample.** People mostly review what basal deferred, the uncertain decisions.
+  Labels from those alone say nothing about the errors among the decisions basal accepts, which is what a threshold
+  certifies, and a temperature fitted on them is fitted on the hard tail only. `--review-sample P` draws a uniform
+  sample of requests (rate P, by a keyed hash of their id) and marks its automated answers `"review": true` for a
+  person to check ([SERVING.md](SERVING.md#serving-modes)). `basal-feedback` keeps only the sampled requests,
+  automated and deferred decisions alike, so the fit and the certificate need no change. At 2%, about 50,000 served
+  requests give about 1,000 labelled ones.
+- **What `basal-feedback` writes:**
+  - one labelled request per sampled request that has a label: the request as sent (the log needs `--log-requests`),
+    its `group` when it had one, and its labelled questions with their `gold`;
+  - only the decisions of one serving configuration: model, revision, adapter, mode, layout, orders and calibration
+    file. By default that is the log's last line's (`--serving most`: the most frequent one; `--serving all` lists
+    them);
+  - one line per request: a response-cache hit and a request logged twice are kept once.
+
+  A label's `id` is the request's `X-Request-Id` (as the response header returns it) or the body's own `id`. What
+  it leaves out is counted on stderr (and in `--report FILE`): unsampled lines, other configurations, repeats,
+  labels it could not match, questions two labels answer differently.
+- **Then calibrate with the same model and mode** as the log's serving configuration (`basal-feedback` prints it).
+  basal-calibrate reads the requests through the model again and fits as on any labelled file.
+
 ## Output
 
 `CALIBRATION.custom.json` has the shipped schema (`temperature_per_prim`, `thresholds[<target>].per_type`, and the

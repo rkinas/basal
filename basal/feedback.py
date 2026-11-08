@@ -1,0 +1,207 @@
+"""basal-feedback (3.0): the decisions people reviewed in production, as basal-calibrate input.
+
+  basal-feedback decisions.jsonl labels.jsonl -o labelled.jsonl     # then: basal-calibrate labelled.jsonl ...
+
+It joins basal-serve's decision log (--log-decisions with --log-requests and --review-sample, basal/decision_log.py)
+with your reviewers' labels and writes the standard labelled input of basal-calibrate (docs/CALIBRATION.md): one
+request per line, each labelled question with its "gold". The fit and the certification are basal-calibrate's,
+unchanged.
+
+Labels (JSONL): {"id": <the request's id: its X-Request-Id / request_id, or the body's "id">, "gold": {<question>:
+<answer>, ...}} per line, the answers as basal-calibrate takes them (an option key, "yes" / "no", a level, labels);
+other fields (a reviewer's name) are ignored.
+
+What it keeps, and why:
+- only the requests of the audit sample (their line's "review_sample" says "in"): a uniform sample of requests,
+  automated and deferred decisions alike. Labels of the decisions basal deferred alone describe the uncertain tail
+  and say nothing about the errors among the accepted ones, which is what a threshold certifies;
+- one serving configuration (the line's "serving": model, revision, adapter, mode, layout, orders, calibration file):
+  by default the one of the log's last line (--serving all lists them), since another model or calibration answered
+  other probabilities;
+- one line per request: a "cache": "hit" line repeats a decision computed once, and a request logged twice (the same
+  request_sha256) is kept once;
+- the logged request as it was sent (its "request": the server needs --log-requests), with its "group" when it has
+  one, its questions reduced to the labelled ones.
+Every line or label left out is counted and said; a label whose id names no kept request, or several, is named.
+"""
+import argparse
+import json
+import sys
+from collections import Counter, OrderedDict
+
+from .jsonl import JSONLError, records, write
+
+REASONS = {
+    "no_request": "logged without the request (start basal-serve with --log-requests)",
+    "not_sampled": "not in the audit sample (or logged without --review-sample)",
+    "other_serving": "served by another configuration",
+    "cache_hit": "a response-cache hit (the decision repeated)",
+    "repeat": "the same request logged again",
+}
+
+
+def serving_key(line):
+    return json.dumps(line.get("serving") or {}, sort_keys=True)
+
+
+def read_log(path):
+    """The log's lines that are decision lines (a "request_sha256"), in order; JSONLError at a line that is not JSON."""
+    out = []
+    for n, rec in records(path, objects=True):
+        if "request_sha256" in rec:
+            out.append((n, rec))
+    return out
+
+
+def choose_serving(lines, which="latest"):
+    """The serving configuration the join keeps: the log's last line's ("latest"), or the most frequent ("most")."""
+    if not lines:
+        return None
+    if which == "most":
+        return Counter(serving_key(r) for _, r in lines).most_common(1)[0][0]
+    return serving_key(lines[-1][1])
+
+
+def kept_lines(lines, serving):
+    """The lines the join can use, one per request, and the count of each left out (REASONS)."""
+    kept, dropped, seen = [], Counter(), set()
+    for n, r in lines:
+        if r.get("cache") == "hit":
+            dropped["cache_hit"] += 1
+        elif serving_key(r) != serving:
+            dropped["other_serving"] += 1
+        elif not (r.get("review_sample") or {}).get("in"):
+            dropped["not_sampled"] += 1
+        elif not isinstance(r.get("request"), dict):
+            dropped["no_request"] += 1
+        elif r["request_sha256"] in seen:
+            dropped["repeat"] += 1
+        else:
+            seen.add(r["request_sha256"])
+            kept.append((n, r))
+    return kept, dropped
+
+
+def read_labels(path):
+    """{id: (line, gold)}; a label with no id or no gold object is an error with its line; two labels of one id are
+    merged when they agree, and a question they disagree on is left out (returned in the conflicts)."""
+    labels, conflicts = OrderedDict(), set()
+    for n, rec in records(path, objects=True):
+        ident, gold = rec.get("id"), rec.get("gold")
+        if not isinstance(ident, (str, int)) or isinstance(ident, bool):
+            raise JSONLError(f"{path}:{n}: a label needs an \"id\" (the request id or the body's id)")
+        if not isinstance(gold, dict) or not gold:
+            raise JSONLError(f"{path}:{n}: a label needs \"gold\": {{question: answer, ...}}")
+        key = str(ident)
+        if key not in labels:
+            labels[key] = (n, dict(gold))
+            continue
+        first = labels[key][1]
+        for q, v in gold.items():
+            if q in first and first[q] != v:
+                conflicts.add((key, q))
+            first.setdefault(q, v)
+    for key, (n, gold) in labels.items():
+        labels[key] = (n, {q: v for q, v in gold.items() if (key, q) not in conflicts})
+    return labels, sorted(conflicts)
+
+
+def labelled(line, gold):
+    """The labelled request of a kept line: its request as sent, its id (the body's, else the request id), its group
+    as logged, only the labelled questions with their gold -> (request, the label's questions it has not)."""
+    req = json.loads(json.dumps(line["request"]))  # (a copy)
+    questions = req.get("questions") if isinstance(req.get("questions"), dict) else {}
+    unknown = sorted(q for q in gold if q not in questions)
+    req["questions"] = {q: {**questions[q], "gold": gold[q]} for q in questions if gold.get(q) is not None}
+    req["id"] = line.get("id") if line.get("id") is not None else line["request_id"]
+    if line.get("group") is not None:
+        req["group"] = line["group"]
+    return req, unknown
+
+
+def join(log_path, labels_path, serving="latest"):
+    """-> (labelled requests, report)."""
+    lines = read_log(log_path)
+    labels, conflicts = read_labels(labels_path)
+    chosen = choose_serving(lines, serving)
+    kept, dropped = kept_lines(lines, chosen)
+    by_id = {}
+    for n, r in kept:
+        for ident in {str(r["request_id"]), *((str(r["id"]),) if r.get("id") is not None else ())}:
+            by_id.setdefault(ident, []).append((n, r))
+    out, unmatched, ambiguous, unknown = [], [], [], []
+    for ident, (n, gold) in labels.items():
+        hits = by_id.get(ident, [])
+        if not hits:
+            unmatched.append(ident)
+            continue
+        if len({r["request_sha256"] for _, r in hits}) > 1:
+            ambiguous.append(ident)
+            continue
+        req, extra = labelled(hits[0][1], gold)
+        unknown += [(ident, q) for q in extra]
+        if req["questions"]:
+            out.append(req)
+    report = {"log_lines": len(lines), "kept_lines": len(kept), "dropped": dict(dropped), "labels": len(labels),
+              "labelled_requests": len(out), "labelled_decisions": sum(len(r["questions"]) for r in out),
+              "unmatched": unmatched, "ambiguous": ambiguous, "unknown_questions": unknown, "conflicts": conflicts,
+              "serving": json.loads(chosen) if chosen else None,
+              "servings": dict(Counter(serving_key(r) for _, r in lines))}
+    return out, report
+
+
+def summary(report, out):
+    s = report["serving"] or {}
+    lines = [f"basal-feedback: {report['labelled_requests']} labelled requests ({report['labelled_decisions']} "
+             f"decisions) from {report['kept_lines']} of the log's {report['log_lines']} lines and "
+             f"{report['labels']} labels -> {out}",
+             f"  serving: {s.get('model')} (revision {s.get('revision')}, mode {s.get('mode')}, calibration "
+             f"{(s.get('calibration_sha256') or 'none')[:12]}): calibrate with that model and mode"]
+    for k, n in report["dropped"].items():
+        lines.append(f"  left out: {n} lines {REASONS[k]}")
+    for name, what in (("unmatched", "labels whose id names no kept request"),
+                       ("ambiguous", "labels whose id names several requests")):
+        if report[name]:
+            lines.append(f"  {len(report[name])} {what}: {', '.join(report[name][:10])}"
+                         + (" ..." if len(report[name]) > 10 else ""))
+    if report["unknown_questions"]:
+        lines.append(f"  {len(report['unknown_questions'])} labelled questions the request does not have: "
+                     + ", ".join(f"{i}/{q}" for i, q in report["unknown_questions"][:10]))
+    if report["conflicts"]:
+        lines.append(f"  {len(report['conflicts'])} questions labelled differently by two labels, left out: "
+                     + ", ".join(f"{i}/{q}" for i, q in report["conflicts"][:10]))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="basal-feedback", description=__doc__.split("\n\n")[0],
+                                 formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
+    ap.add_argument("log", help="basal-serve's --log-decisions file (with --log-requests and --review-sample)")
+    ap.add_argument("labels", help='JSONL: {"id", "gold": {question: answer}} per line')
+    ap.add_argument("-o", "--out", required=True, help="the labelled requests for basal-calibrate (JSONL)")
+    ap.add_argument("--serving", choices=["latest", "most", "all"], default="latest",
+                    help="the serving configuration to keep: that of the log's last line (default) or its most "
+                         "frequent; all: list the configurations in the log and write nothing")
+    ap.add_argument("--report", default=None, help="also write the counts as JSON to this file")
+    a = ap.parse_args(argv)
+    try:
+        if a.serving == "all":
+            for key, n in Counter(serving_key(r) for _, r in read_log(a.log)).most_common():
+                print(f"{n:>8}  {key}")
+            return 0
+        out, report = join(a.log, a.labels, a.serving)
+    except (JSONLError, OSError) as e:
+        raise SystemExit(f"basal-feedback: {e}") from None
+    if not out:
+        print(summary(report, a.out), file=sys.stderr)
+        raise SystemExit("basal-feedback: no labelled request to write")
+    write(a.out, out)
+    if a.report:
+        from .jsonl import write_json
+        write_json(a.report, report, indent=1)
+    print(summary(report, a.out), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
