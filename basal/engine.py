@@ -1548,6 +1548,7 @@ class GraphBackend(EagerBackend):
     _deferred = None              # warm(): graphs waiting for their capture, the largest first (_capture_deferred)
     _warmed = None                # warm(): the shapes per graph family warmed up (_needs_warm_up); the others: _cold
     _cold = None                  # warm(): the keys captured without a warm-up call (_record_cold)
+    cold_retries = 0              # warm(): of those, the captures that failed and were warmed up after all
     COLD_CAPTURE = True           # capture shapes past a family's first ones without a warm-up call (_needs_warm_up)
     stream = None                 # a lane's own CUDA stream (lane(); None: every thread's current stream)
     frozen = False                # a serving lane: a graph missing at run time runs eagerly instead of being captured
@@ -1948,7 +1949,7 @@ class GraphBackend(EagerBackend):
         the longer roots after those, one at a time, as _warm_long_sfx keeps the pool growth they add within PASS2_POOL
         and the reserve free."""
         self._deferred = {}  # key -> (function, static inputs), in warm-up order
-        self._warmed, self._cold = {}, set()
+        self._warmed, self._cold, self.cold_retries = {}, set(), 0
         if self.compact:  # plain graphs only for pass 1 of branched units (at most TREE_ROWS[-1] roots)
             for T in self.COMPACT_LENS:
                 self._graph_c(T)
@@ -1969,6 +1970,7 @@ class GraphBackend(EagerBackend):
                 self._warm_long_sfx()
         if self._deferred is not None:
             self._capture_deferred()
+        self._cold_line()
         # beyond the largest graph the forwards run uncompiled; their first use sets up kernels and memory for long
         # shapes (3 s of the first long request on an H100), so a long prompt and a long branched unit run here once
         n = self.PLAIN_LENS[-1] + 64
@@ -2388,7 +2390,8 @@ class GraphBackend(EagerBackend):
         as before: plain shapes of the first two lengths, compact shapes of the first two, pass-2 shapes of every
         (rows, branch length) at their first root length. The others are captured without a warm-up call, which only
         ran the same kernels once more (_record_cold). Every shape is warmed up for Gemma 4 (flex attention compiled per
-        shape class) and where COLD_CAPTURE is off (Qwen3.5: fla tunes per shape at first launch; fast-exit)."""
+        shape class; the two-way, prefix-bidirectional and dual models are Gemma 4) and where COLD_CAPTURE is off
+        (Qwen3.5: fla tunes per shape at first launch; fast-exit)."""
         if not self.COLD_CAPTURE or self.gemma is not None:
             return True
         if self._warmed is None:
@@ -2423,9 +2426,19 @@ class GraphBackend(EagerBackend):
             raise
         except RuntimeError as e:
             self.graphs.pop(key, None)
+            self.cold_retries += 1
             print(f"basal: graph {key} needed a warm-up call ({type(e).__name__}: {str(e)[:120]})", flush=True)
             self._warm_up(fn, static)
             return self._record(key, fn, static)
+
+    def _cold_line(self):
+        """warm(): one start-up line of how the graphs were captured: how many without a warm-up call (_needs_warm_up)
+        and how many of those needed one after all (_record_cold; each also has a line of its own). None when every
+        graph was warmed up (Gemma 4, Qwen3.5, fast-exit)."""
+        cold = sum(1 for k in self._cold or () if k in self.graphs)
+        if cold:
+            print(f"basal: {len(self.graphs)} CUDA graphs captured, {cold} of them without a warm-up call "
+                  f"({self.cold_retries} needed one after all)", flush=True)
 
     def _capture_deferred(self):
         """warm(): capture the graphs warmed up so far, the one with the most tokens first. Every graph's memory stays
