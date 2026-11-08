@@ -252,3 +252,41 @@ def test_navigate_search_cli_settings_for_large_collections(tmp_path, monkeypatc
     assert navigate.parser().parse_args(["search", "t.jsonl", "q"]).split_at == 0
     sub = navigate.parser()._subparsers._group_actions[0].choices["search"]
     assert next(x for x in sub._actions if x.dest == "split_at").help.startswith("experimental")
+
+
+@pytest.mark.parametrize("state_cache, order, warned", [
+    ({"budget_bytes": 1, "disk": {"budget_bytes": 2}}, "state_first", True),
+    ({"budget_bytes": 1, "disk": {"budget_bytes": 2}}, "candidates_first", False),
+    ({"budget_bytes": 1, "disk": None}, "state_first", False),
+    (None, "state_first", False),
+    ("old server", "state_first", False),
+])
+def test_search_warns_when_its_order_shares_no_state_a_disk_tier_keeps(tmp_path, monkeypatch, capsys, state_cache,
+                                                                         order, warned):
+    """search --order state_first (the default) against a server that keeps its states on disk: one line on stderr
+    (each list follows its query, so no list is shared between queries); nothing with candidates_first, without a
+    disk tier, or from a server without GET /v1/capabilities (before 3.0). The search itself is unchanged."""
+    import basal.client
+    from basal.client import BasalError
+
+    class Stub(Client):
+        def __init__(self, *_, **__):
+            super().__init__(passport)
+
+        def capabilities(self):
+            if state_cache == "old server":
+                raise BasalError(404, "Not Found")
+            return {"model": "m", "state_cache": state_cache}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+    monkeypatch.setattr(basal.client, "Basal", Stub)
+    tree = tmp_path / "tree.jsonl"
+    Tree(NODES).save(tree)
+    navigate.main(["search", str(tree), "How do I renew my passport?", "--order", order, "--top", "3", "--json"])
+    out = capsys.readouterr()
+    assert (navigate.ORDER_WARNING in out.err) == warned and "--order candidates_first" in navigate.ORDER_WARNING
+    assert '"passages"' in out.out

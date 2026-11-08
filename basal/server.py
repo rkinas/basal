@@ -1187,8 +1187,9 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
     """GET /v1/capabilities (3.0): what this server takes, from its own settings (no I/O, no paths, keys or host
     names), so a client can shape a request before sending it: the endpoints, question types and options per question,
     the request fields this server and model serve (media kinds and how they may be sent, think modes, early-exit
-    levels, evidence, the coverage levels and max_error targets its calibration certifies, trace, errors) and the
-    limits it refuses requests beyond (the response cache's too, or null without it)."""
+    levels, evidence, the coverage levels and max_error targets its calibration certifies, trace, errors), the
+    limits it refuses requests beyond (the response cache's too, or null without it) and its state cache
+    (state_cache_caps)."""
     from . import __version__
     from .decisions import MAX_QUESTIONS
     from .request import MAX_DEPTH
@@ -1231,7 +1232,19 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
             "context_tokens": context[0] if context else None,
             "max_depth": MAX_DEPTH,
             "decisions_max_questions": MAX_QUESTIONS,
-            "response_cache": None if cache is None else {"max_bytes": cache.max_bytes, "ttl_s": cache.ttl}}}
+            "response_cache": None if cache is None else {"max_bytes": cache.max_bytes, "ttl_s": cache.ttl}},
+        "state_cache": state_cache_caps(srv.backend)}
+
+
+def state_cache_caps(backend):
+    """GET /v1/capabilities' "state_cache" (3.0): null without one (--state-cache-gb, or an engine that leaves it off);
+    else its budget and its disk tier's (--state-cache-dir; null without it, or while another server holds DIR), so a
+    client can tell whether its states outlive the server (basal-navigate search warns when its order shares none)."""
+    cache = getattr(backend, "state_cache", None)
+    if cache is None or getattr(backend, "state_cache_off", False):
+        return None
+    disk = getattr(cache, "disk", None)
+    return {"budget_bytes": int(cache.budget), "disk": None if disk is None else {"budget_bytes": int(disk.budget)}}
 
 
 # --adapter: the engines that refuse it, and why

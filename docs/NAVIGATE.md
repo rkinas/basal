@@ -234,6 +234,55 @@ on average (9,760-14,159), so `--split-at 10000` sent it as two requests for 99 
 - **Memory:** at 8 concurrent clients the card reached 79.1 of its 80 GB (no request failed). 8 clients finished no
   sooner per question than one, so for headroom run one search at a time on an 80 GB card.
 
+### Reusing states across queries (3.0)
+
+With `basal-serve --state-cache-gb N`, a request whose state begins as a cached one computes only the rest. What a
+search reuses from earlier searches:
+
+- **`--order candidates_first` is required.** It puts each request's list before the query (the list, then `User's
+  question: ...`), so a later request over the same list continues the cached one and computes only its query and
+  questions. With the default `state_first` the query comes first and no state is shared between queries;
+  `basal-navigate search` says so in one line when the server keeps its states on disk (`--state-cache-dir`). The
+  order changes the prompts, so scores differ from `state_first`'s ([the measured results](#measured-results) of
+  2.5 used `state_first`).
+- **Across queries, the top level and identical frontiers.** The top level's list is the same for every query. A
+  deeper level is the children of the branches kept above it, so its lists are the same only when another query kept
+  the same branches; a level reached through other branches is computed. (A level's requests are packed 50 candidates
+  at a time with a node's children together, so a request can also share the beginning of its list, such as a large
+  page's first passages.)
+- **The same query again** reads every state from the cache, while it holds them.
+- **After a restart** `basal-serve --state-cache-dir DIR` reads the stored states back from disk
+  ([SERVING.md](SERVING.md#the-state-caches-disk-tier-30)), with the answers they gave from memory. On an H100 that
+  is no faster than computing them (below).
+- **Scores can move slightly.** A search that reads cached states, from memory or disk, can give scores that differ
+  from a cold run's, as before 3.0: the forwards over a cached state have other shapes than a cold one's. In the run
+  below, the same 8 queries again kept their top 10 passages in the same order, with scores within 0.0024 of the cold
+  run's from memory and 0.0051 from disk. After 8 other queries had filled the cache, scores moved by up to 0.036
+  against a cold run: 4 of 8 queries swapped 1 or 2 of their top 10 passages, 1 of them its first. A branch near a
+  level's cut-off (`keep`) can then be kept or pruned the other way.
+
+Measured once, for 3.0, with basal-omni-1.0-mini (`--mode fast --state-cache-gb 40`, one H100 80 GB), on a tree of
+this repository's docs (24 pages, 3,100 passages; the last stage read 977 to 1,709 passages in 24 to 42 requests),
+two sets of 8 questions (Q and P) with `--order candidates_first`, one search at a time:
+
+| | time for 8 searches | |
+|---|---|---|
+| Q, cold | 45.4 s | |
+| Q again, same server (memory) | 25.8 s | 1.76x faster |
+| Q again after a restart (`--state-cache-dir`: from disk) | 48.3 s | 0.94x (slower) |
+| P, cold | 42.0 s | |
+| P after Q (the top level and identical frontiers, memory) | 35.6 s | 1.18x faster |
+
+- **Memory pays off, disk does not here.** A request's state (50 passages, a few thousand tokens) is a file of about
+  100 MB; reading it back took longer than computing it. Writing the files cost nothing measurable (Q again: 25.9 s
+  without the disk tier, 25.8 s with it).
+- **The cache must hold a run.** With `--state-cache-gb 8` (about 77 such states, under a third of what 8 searches
+  store) the same queries again were only 1.22x faster (40.2 s against 48.9 s cold).
+- **States read back give the answers they gave from memory.** 24 such requests (6 lists, 4 queries each, one at a
+  time so that every state was written) were byte-identical after a restart. In the search runs, a level's 24 to 42
+  requests at once filled the disk tier's queue: 309 of 539 writes were dropped, and those states were computed again
+  after the restart.
+
 ## Measured results
 
 *Experimental*: measured once, for 2.5, with basal-omni-1.0-max (`--mode fast --state-cache-gb 16`, one H100). The

@@ -337,6 +337,17 @@ values, stored as computed; with `--state-cache-bits 8` it is quantised in memor
 written in the background, from host copies, never on the request path; `--state-cache-disk-gb N` (default 20) bounds
 the files, least recently used out first.
 
+- **When it pays off.** Reading a state back costs about as much as computing it for states of a few thousand tokens
+  on an H100, so do not expect a speed-up there. With basal-omni-1.0-mini (`--mode fast --state-cache-gb 40`), a
+  navigate request's list of 50 passages (a few thousand tokens) is a file of about 100 MB. 8 searches over a
+  3,100-passage tree, run again after a restart, took 48.3 s reading their states from disk against 45.4 s computing
+  them, and 25.8 s from memory ([NAVIGATE.md](NAVIGATE.md#reusing-states-across-queries-30)). It pays off where
+  computing a state costs more than reading it: long states (20k tokens and more, whose prefill grows faster than
+  their file; an estimate, not measured), slower GPUs, and servers whose GPU is the bottleneck (a read takes the
+  disk, the CPU's digest check and a copy to the GPU, no GPU compute; not measured).
+- **Bursts drop writes.** States stored faster than the disk takes them are dropped beyond the queue (16 states, 2
+  GiB; `basal_state_cache_disk_write_drops_total`) and are not on disk after a restart; they are computed again. In
+  two such navigate runs, whose levels send 24 to 42 requests at once, 43% and 57% of the writes were dropped.
 - **Off by default:** only `--state-cache-dir` turns it on.
 - **Linux and macOS only:** it needs POSIX file owners, modes and locks; on Windows `basal-serve` refuses
   `--state-cache-dir` at start-up, before the model loads (run without it there).

@@ -197,7 +197,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   `lang`, `trace` and `errors`; an empty list means the server does not take the field) and `limits`
   (`max_branches`, `max_body_bytes`, `max_prompt_bytes`, `max_requests`, `request_timeout_s`, `rank_max_candidates`,
   `context_tokens`, `max_depth`, `decisions_max_questions`, and `response_cache`: `{"max_bytes", "ttl_s"}` with
-  `--response-cache-mb`, else null). It holds no path, key or host name; with `--api-keys` it needs a key like every
+  `--response-cache-mb`, else null) and `state_cache` (3.0): null without `--state-cache-gb`, else
+  `{"budget_bytes", "disk"}`, `disk` being the disk tier's `{"budget_bytes"}` with `--state-cache-dir` and null
+  without it (or while another server holds its DIR). It holds no path, key or host name; with `--api-keys` it needs a key like every
   route but `GET /health`. basal-router answers it from a ready replica, as `/v1/models`, and adds `"router"` (3.0):
   its own limits, which apply first, and options (`replicas`, `ready`, `max_requests`, `max_requests_per_key`,
   `max_body_bytes`, `api_keys`, `replica_timeout_s`, `load_factor`, `prefix_affinity`, `state_holders`,
@@ -216,7 +218,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
                "errors": ["request", "per_question"], "media_upload": []},
    "limits": {"max_branches": 4096, "max_body_bytes": 268435456, "max_prompt_bytes": 536870912, "max_requests": 1024,
               "request_timeout_s": null, "rank_max_candidates": 10000, "context_tokens": 8192, "max_depth": 256,
-              "decisions_max_questions": 400, "response_cache": null}}
+              "decisions_max_questions": 400, "response_cache": null},
+   "state_cache": null}
   ```
 - `GET /health` returns `{"status": "ok", "running": R, "queued": Q}` (2.3.1). The counts cover the decision requests
   in flight (`/v1/systemone`, `/v1/basal`, `/v1/decisions`, the chat endpoint of `--chat-classify on` and MCP tool

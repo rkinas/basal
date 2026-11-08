@@ -159,3 +159,18 @@ def test_the_router_adds_its_own_limits_and_options(tmp_path):
         r = c.get("/capabilities").json()["router"]
     assert r["api_keys"] is False and r["prefix_affinity"] is False and r["cascade_levels"] is None
     assert r["max_requests"] == 1024 and r["max_requests_per_key"] is None
+
+
+def test_the_state_cache_and_its_disk_tier_are_reported():
+    """"state_cache": null without one (or one the engine leaves off); its budget, and its disk tier's or null
+    (--state-cache-dir; also null while another server holds DIR, as the cache then has no disk tier)."""
+    from basal.engine import StateCache
+    srv = AppServer(Engine())
+    assert get(srv).json()["state_cache"] is None
+    srv.backend.state_cache = StateCache(3 * 2**30)
+    assert get(srv).json()["state_cache"] == {"budget_bytes": 3 * 2**30, "disk": None}
+    srv.backend.state_cache.disk = SimpleNamespace(budget=20 * 2**30)
+    assert capabilities_payload(srv, "fast")["state_cache"] == {"budget_bytes": 3 * 2**30,
+                                                                 "disk": {"budget_bytes": 20 * 2**30}}
+    srv.backend.state_cache_off = True  # (--state-cache-gb given, the engine's request path without a cache)
+    assert capabilities_payload(srv, "fast")["state_cache"] is None

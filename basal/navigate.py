@@ -470,6 +470,28 @@ def _tree(path):
         raise SystemExit(f"basal-navigate: {path}: {e}") from None
 
 
+ORDER_WARNING = ("basal-navigate: the server keeps its states on disk (--state-cache-dir), but --order state_first "
+                 "puts the query before each list, so no list is shared between queries or read back for a later "
+                 "one; --order candidates_first shares them (docs/NAVIGATE.md)")
+
+
+def _warn_order(client):
+    """search --order state_first against a server with a disk tier (GET /v1/capabilities, 3.0): one line on stderr.
+    A server that does not say (before 3.0), or a client without capabilities(), is not warned about."""
+    import httpx
+
+    from .client import BasalError
+    ask = getattr(client, "capabilities", None)
+    if ask is None:
+        return
+    try:
+        caps = ask()
+    except (BasalError, httpx.HTTPError, ValueError):
+        return
+    if ((caps.get("state_cache") if isinstance(caps, dict) else None) or {}).get("disk"):
+        print(ORDER_WARNING, file=sys.stderr)
+
+
 def _calibrate(a):
     from .client import Basal
     from .navcut import CutoffError, calibrate, load_levels, model_entry, read_labels, write_file
@@ -525,6 +547,8 @@ def main(argv=None):
              **({"per_page": json.loads(a.per_page)} if a.per_page else {})}
     tree = _tree(a.tree)
     with Basal(a.url, timeout=a.timeout, api_key=a.api_key) as client:
+        if a.order == "state_first":
+            _warn_order(client)
         try:  # (a cut-off file is checked against the served model, the tree and these settings)
             levels = load_levels(a.levels, client, a.tree, {"style": a.style, "lang": a.lang, "chunk": a.chunk,
                                                             "order": a.order}, a.force,
