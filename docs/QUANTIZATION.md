@@ -41,6 +41,16 @@ on this set comes from its near-ties: on the ten- and forty-question requests it
 and FP8 flips which one is on top. A compress request keeps a sentence by its rank, so close sentences swap at both
 sizes. For decisions that must match bf16, serve bf16 (`--mode fast`).
 
+**basal-2.0 under NVFP4** (`--mode nvfp4`, experimental), the same requests and measures:
+
+| model | GPU | `--mode nvfp4` (on the fly): choices / compress sentences / all | confident changes | max \|dp\| |
+|---|---|---|---|---|
+| basal-2.0-mini | RTX PRO 6000 Blackwell | 96.6% / 71.6% / 78.0% (1 start) | 1 (margin 0.067) | 0.159 |
+
+NVFP4 keeps most choices, but it moves the probabilities about twice as far as FP8 and changes about three in ten of
+the sentences a compress request keeps or drops. It stays experimental, and not for decisions that must match bf16.
+Its first start compiles for about 25 minutes on an RTX PRO 6000 (about 50 on a B300).
+
 ## Engines
 
 The same table as in the README: which engine serves which format, and what is verified on basal-1.5.

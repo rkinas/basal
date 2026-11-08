@@ -805,3 +805,26 @@ def test_fp8_compiles_its_llama_forwards_in_inductors_deterministic_mode(monkeyp
         asked.clear()
         GraphBackend._llama_init(be, "off", quant, lean, "dense", scope)
         assert asked == want, (quant, lean, scope, asked)  # (--lean: its layer first, then the forward if it is ours)
+
+
+def test_nvfp4_warms_up_every_shape_instead_of_a_cold_capture(monkeypatch):
+    """--mode nvfp4: torchao's NVFP4 forward compiles again past a family's first shapes (the plain graph (1, 8192) on
+    an RTX PRO 6000), so every start failed its cold capture and fell back to the warm-up of every shape after
+    capturing for nothing. nvfp4 now takes that warm-up straight away (COLD_CAPTURE off, as for fast-exit and Qwen3.5):
+    every shape is warmed up before its capture. bf16 and fp8 keep the cold capture of the shapes past each family's
+    first ones."""
+    import basal.engine as engine
+    monkeypatch.setattr(engine, "compile_llama", lambda fn, **kw: fn)
+    monkeypatch.setattr(engine, "merge_projections", lambda model: 0)
+    monkeypatch.setattr(engine, "quantize", lambda model, quant: None)
+    for quant, lean, cold in ((None, False, True), ("fp8", False, True), ("nvfp4", False, False),
+                              ("nvfp4", "on", False), ("nvfp4", "pass2", False)):
+        be = GraphBackend.__new__(GraphBackend)
+        be.model, be.fp8_checkpoint = tiny(), False
+        GraphBackend._llama_init(be, "off", quant, lean, "dense", True)
+        assert be.COLD_CAPTURE is cold, (quant, lean)
+        be.gemma, be._warmed = None, None
+        keys = [("p", b, L) for L in (128, 256, 384) for b in (1, 2, 4)]
+        warmed = [k for k in keys if be._needs_warm_up(k)]
+        assert warmed == (keys[:6] if cold else keys), (quant, lean, warmed)
+    assert GraphBackend.COLD_CAPTURE is True  # (an instance setting, not the class's)

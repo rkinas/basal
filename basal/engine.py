@@ -1869,6 +1869,10 @@ class GraphBackend(EagerBackend):
         self.merged = merge_projections(self.model) if merge else 0
         if quant:
             quantize(self.model, quant)
+        if quant == "nvfp4":  # torchao's NVFP4 forward compiles again past a family's first shapes (the plain graph
+            # (1, 8192); RTX PRO 6000, basal-2.0-mini, 8 Nov): a cold capture fails there and the start falls back to the
+            # warm-up of every shape (_capture_deferred) after capturing for nothing. That warm-up straight away
+            self.COLD_CAPTURE = False
         self.fwd, self.fwd_sfx = self._forward, self._forward_suffix
         self.lean = None
         if lean:  # one compiled layer function for every layer and shape (basal/lean.py): both passes, or pass 2 only
