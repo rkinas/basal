@@ -89,6 +89,9 @@ for hit in nav.search("How long does a visa take?", k=5)["passages"]:
     print(hit["score"], hit["id"], hit["text"][:80])
 ```
 
+For agents, `basal-serve --mcp on --mcp-tree tree.jsonl` (or `basal-mcp --tree tree.jsonl`) serves the same search as
+the MCP tools `navigate` and `read_page` ([MCP.md](MCP.md#navigate-a-document-collection-30)).
+
 At each level, one `rank` request (yes / no only) judges the candidates under the branches kept so far: the state is
 the query and every candidate's description, the question for a page "Is the information needed to answer the user's
 question on Page n?". The best branches within the level's budget are opened, the others pruned for this query. The

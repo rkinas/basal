@@ -216,6 +216,15 @@ describe("errors through the whole response (a fetch of the test's own)", () => 
         (e) => e.status === status && e.kind === kind && e.retryable === retryable && e.detail === "x");
   });
 
+  test("a timeout longer than setTimeout's 24.8 days does not fire at once", async () => {
+    const later = async (_u, init) => {
+      await new Promise((r) => setTimeout(r, 30));
+      if (init.signal.aborted) throw init.signal.reason;
+      return new Response('{"status": "ok", "running": 0, "queued": 0}', { status: 200 });
+    };
+    assert.equal((await new Basal({ fetch: later, timeout: 40 * 86400 }).health()).status, "ok");
+  });
+
   test("a timeout that is not a number of seconds > 0 is refused; a fraction of a millisecond is rounded", async () => {
     for (const timeout of [0, -1, NaN, Infinity, "5", 5e9]) assert.throws(() => new Basal({ timeout }), RangeError, String(timeout));
     const ok = respond('{"status": "ok", "running": 0, "queued": 0}');

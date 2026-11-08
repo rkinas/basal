@@ -3546,6 +3546,12 @@ def parser():
                     help="also serve MCP (streamable HTTP) at /mcp for agents: tools decide and decide_many over the "
                          "same queue (needs basal[mcp]; without --api-keys no authentication, like the HTTP API: bind "
                          "--host 127.0.0.1 for agents on this machine; with --api-keys /mcp needs a key too)")
+    ap.add_argument("--mcp-tree", dest="mcp_tree", default=None, metavar="TREE.jsonl",
+                    help="with --mcp on: also the tools navigate and read_page over this basal-navigate tree "
+                         "(basal-navigate build), through the same queue")
+    ap.add_argument("--mcp-navigate", dest="mcp_navigate", default=None, metavar="JSON",
+                    help="with --mcp-tree: basal.navigate.Navigator's settings as JSON, e.g. '{\"levels\": [{\"keep\": "
+                         "10}], \"final\": {\"top\": 20}}' (default: those of basal-navigate search)")
     ap.add_argument("--ui", choices=["off", "on", "full"], default="off",
                     help="also serve a live page of this server at /ui: status, traffic since start, state cache, GPU "
                          "and host telemetry, configuration and the recent requests (their metadata, never their "
@@ -3848,6 +3854,22 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                      middleware=limit)
 
 
+def mcp_navigation(a):
+    """--mcp on: the mcp package must import; --mcp-tree / --mcp-navigate: the tree and Navigator's settings
+    (mcp_server.navigation), or None. SystemExit when one is wrong or given without --mcp on: before the model loads."""
+    if a.mcp != "on":
+        if a.mcp_tree or a.mcp_navigate:
+            raise SystemExit("--mcp-tree and --mcp-navigate need --mcp on")
+        return None
+    from .mcp_server import available, navigation
+    missing = available()
+    if missing:
+        raise SystemExit(missing)
+    if a.mcp_navigate is not None and a.mcp_tree is None:
+        raise SystemExit("--mcp-navigate needs --mcp-tree")
+    return navigation(a.mcp_tree, a.mcp_navigate) if a.mcp_tree else None
+
+
 def served_app(srv, a, mcp=None, ui=None):
     """The ASGI app basal-serve runs: http_app behind the API keys (protect), request ids, the UI page and, when
     auth.allowed_hosts says so (a loopback --host without --api-keys, or --allowed-hosts), the Host / Origin check."""
@@ -3871,11 +3893,7 @@ def main():
     refuse_lean_flex(a.lean, a.tree)  # before default_mode, which resolves the model on CUDA GPUs without FA3
     a.mode = a.mode or default_mode(a.model, a.revision)
     validate_quant(a.mode, a.quant)
-    if a.mcp == "on":
-        from .mcp_server import available
-        missing = available()
-        if missing:
-            raise SystemExit(missing)
+    a.mcp_navigation = mcp_navigation(a)  # (before the model loads: the tree and its settings are checked first)
     import uvicorn
 
     t0 = time.time()
@@ -3914,8 +3932,9 @@ def main():
     mcp = None
     if a.mcp == "on":
         from .mcp_server import http
-        mcp = http(srv, a.host)
-        print(f"basal: MCP (streamable HTTP) at http://{a.host}:{a.port}/mcp", flush=True)
+        mcp = http(srv, a.host, navigate=a.mcp_navigation)
+        print(f"basal: MCP (streamable HTTP) at http://{a.host}:{a.port}/mcp"
+              + (f", navigate over {a.mcp_tree}" if a.mcp_navigation else ""), flush=True)
     ui = None
     if a.ui != "off":  # basal/ui.py: the page at /ui, its state at /ui/state
         from .ui import UI

@@ -6,7 +6,9 @@
   local processes.
 
 Tools: `decide` (one question) and `decide_many` (several questions over one state, every question type of the HTTP
-API). Both are read-only. Needs the optional extra: `uv pip install "basal[mcp]"`."""
+API); with a basal-navigate tree (basal-serve --mcp-tree, basal-mcp --tree) also `navigate` (the passages that
+answer a question, Navigator.search) and `read_page` (a node of the tree and the passages under it). All are
+read-only. Needs the optional extra: `uv pip install "basal[mcp]"`."""
 import argparse
 import inspect
 import json
@@ -35,6 +37,66 @@ SEVERAL = """
 Several models are loaded on this server: call `list_models` and pass one of them as `model` to every decision."""
 
 
+NAVIGATE = """
+
+This server also searches a document collection (basal-navigate's tree): `navigate` returns the passages that \
+answer a question (or the latest turns of a conversation), best first, each with its page; `read_page` reads a page \
+(or any node of the tree) and the passages under it. Pass the user's question as it is: navigate asks basal which \
+topics, pages and passages hold the answer."""
+
+
+def navigation(tree, settings=None):
+    """--mcp-tree / --tree and --mcp-navigate / --navigate: the tree file and a JSON object of basal.navigate.Navigator's
+    keyword arguments (levels, final, style, lang, wording, chunk, order, turns, split_at) -> (Tree, the arguments),
+    read and checked before anything is served; SystemExit with what is wrong."""
+    from .jsonl import JSONLError
+    from .navigate import Navigator, Tree
+    try:
+        t = Tree.load(tree)
+    except JSONLError as e:
+        raise SystemExit(f"basal: the navigate tree: {e}") from None
+    except (OSError, ValueError) as e:  # a missing file; a node without an id or a text, a cycle
+        raise SystemExit(f"basal: the navigate tree {tree}: {e}") from None
+    try:
+        kw = json.loads(settings) if isinstance(settings, str) else dict(settings or {})
+    except ValueError as e:
+        raise SystemExit(f"basal: the navigate settings are not JSON: {e}") from None
+    if not isinstance(kw, dict) or "client" in kw or "tree" in kw:
+        raise SystemExit("basal: the navigate settings are a JSON object of Navigator's settings (levels, final, "
+                         "style, lang, wording, chunk, order, turns, split_at)")
+    try:
+        Navigator(None, t, **kw)
+    except (TypeError, ValueError) as e:  # an unknown setting, a level that is not an object
+        raise SystemExit(f"basal: the navigate settings: {e}") from None
+    return t, kw
+
+
+class _Asks:
+    """basal.navigate.Navigator's client (request(body) -> the response), used from the worker thread a search runs in:
+    each request goes to `ask` on the event loop, with `model` when given. stop() cancels the request in flight and
+    refuses the next, so a cancelled tool call sends no more requests."""
+
+    def __init__(self, ask, loop, model=None):
+        import threading
+        self.ask, self.loop, self.model = ask, loop, model
+        self.stopped, self.pending = threading.Event(), None
+
+    def request(self, body):
+        import asyncio
+        import concurrent.futures
+        if self.stopped.is_set():
+            raise concurrent.futures.CancelledError()
+        if self.model is not None:
+            body = {**body, "model": self.model}
+        self.pending = asyncio.run_coroutine_threadsafe(self.ask(body), self.loop)
+        return self.pending.result()
+
+    def stop(self):
+        self.stopped.set()
+        if self.pending is not None:
+            self.pending.cancel()
+
+
 def available():
     """None when the mcp package imports, else the install hint (checked before a model is loaded)."""
     try:
@@ -44,9 +106,10 @@ def available():
     return None
 
 
-def build(decide, model="basal", models=None):
+def build(decide, model="basal", models=None, navigate=None):
     """decide: async request body -> response (Server.decide, or `remote` for the bridge). models: callable for loaded
-    model ids, or None for one model. -> the MCP server."""
+    model ids, or None for one model. navigate: (Tree, Navigator's settings) of `navigation`, for the tools navigate
+    and read_page. -> the MCP server."""
     from mcp.server.mcpserver import MCPServer
     from mcp.server.mcpserver.exceptions import ToolError
     from mcp.types import ToolAnnotations
@@ -61,7 +124,8 @@ def build(decide, model="basal", models=None):
     from . import __version__
 
     srv = MCPServer(name="basal", version=__version__,
-                    instructions=HOW.format(model=model) + (SEVERAL if models is not None else ""),
+                    instructions=HOW.format(model=model) + (SEVERAL if models is not None else "")
+                    + (NAVIGATE if navigate is not None else ""),
                     log_level="WARNING")
     ro = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 
@@ -143,13 +207,92 @@ def build(decide, model="basal", models=None):
             """The ids of the models loaded on this server: pass one as `model` to decide and decide_many."""
             return {"models": list(models())}
 
+    if navigate is not None:
+        add_navigate(srv, tool, ask, ro, ToolError, Field, Model, *navigate)
     return srv
 
 
-def http(server, host, models=None):
+def add_navigate(srv, tool, ask, ro, ToolError, Field, Model, tree, settings):
+    """The tools navigate (basal.navigate.Navigator.search over the tree, through `ask`: the fields of a basal-navigate
+    --queries line and k) and read_page (a node of the tree and the passages under it; no request)."""
+    import asyncio
+
+    from .navigate import Navigator
+
+    def page_of(i):
+        while i is not None and tree.nodes[i].get("kind") != "page":
+            i = tree.nodes[i].get("parent")
+        return i
+
+    @tool
+    async def navigate(
+            query: Annotated[str | None, Field(description="The question to find passages for (or give turns).")] = None,
+            turns: Annotated[list[str | dict[str, str]] | None,
+                             Field(description="A conversation instead of a query, oldest turn first: {\"role\": "
+                                               "\"user\" | \"agent\", \"text\": ...} or plain strings; its latest "
+                                               "turns are the query.")] = None,
+            k: Annotated[int, Field(ge=1, le=100, description="How many passages to return, best first.")] = 10,
+            pin: Annotated[list[str] | None,
+                           Field(description="Node ids always kept at their level (pages already in use).")] = None,
+            extra: Annotated[list[str] | None,
+                             Field(description="Passage ids added to the last stage (another retriever's).")] = None,
+            model: Model = None) -> dict[str, Any]:
+        """Find the passages of the document collection that answer a question, by navigating its tree (topics,
+        pages, passages) with basal's decisions. Returns the passages best first (id, score, text, its page and the
+        heading it is under), the server's rank requests (as basal-navigate counts them) and the latency."""
+        if (query is None) == (turns is None) or (query is not None and not query.strip()) or turns == []:
+            raise ToolError("give a query or turns, not both")
+        asks = _Asks(ask, asyncio.get_running_loop(), model)
+        nav = Navigator(asks, tree, **settings)
+        try:  # (a request cancelled under the search ends it as asyncio.CancelledError, from to_thread)
+            r = await asyncio.to_thread(nav.search, query if query is not None else turns, k, pin or (), extra or ())
+        except asyncio.CancelledError:
+            asks.stop()  # (the search's thread sends nothing more)
+            raise
+        except (ValueError, KeyError, TypeError) as e:  # a turn without text, a split the server cannot take
+            raise ToolError(f"navigate: {e}") from e
+        hits = []
+        for h in r["passages"]:
+            x = tree.nodes[h["id"]]
+            hits.append({**h, "page": page_of(h["id"]), "group": tree.group(h["id"]),
+                         **({"path": x["path"]} if x.get("path") else {})})
+        return {"passages": hits, "requests": sum(s["requests"] for s in r["stages"]), "latency_ms": r["latency_ms"]}
+
+    @srv.tool(annotations=ro)
+    async def read_page(
+            id: Annotated[str, Field(description="A node id: a passage's page from navigate, or any node.")],
+            max_chars: Annotated[int, Field(ge=100, le=1_000_000,
+                                            description="At most this much passage text.")] = 20_000) -> dict[str, Any]:
+        """Read a page of the document collection (or any node of its tree): its kind, title, text and the heading
+        it is under, its children, and the passages under it in reading order (up to max_chars; `truncated` says
+        when there were more)."""
+        if id not in tree.nodes:
+            raise ToolError(f"no node {id!r} in the tree")
+        x = tree.nodes[id]
+        out = {"id": id, "kind": x.get("kind"), "title": x.get("title"), "text": x["text"], "group": tree.group(id),
+               "parent": x.get("parent"), "page": page_of(id),
+               "children": [{"id": c, "kind": tree.nodes[c].get("kind"), "title": tree.title(c)}
+                            for c in tree.children.get(id, [])]}
+        passages, left, cut = [], max_chars, False
+        for p in tree.leaves(id):
+            text = tree.nodes[p]["text"]
+            if len(text) > left:
+                cut = True
+                if passages:
+                    break
+                text = text[:left]  # one passage longer than max_chars: its start
+            passages.append({"id": p, "text": text, **({"path": tree.nodes[p]["path"]}
+                                                       if tree.nodes[p].get("path") else {})})
+            left -= len(text)
+            if cut:
+                break
+        return {**{k: v for k, v in out.items() if v is not None}, "passages": passages, "truncated": cut}
+
+
+def http(server, host, models=None, navigate=None):
     """--mcp on: the MCP tools of a running basal server -> (routes for /mcp, the session manager's lifespan).
     Stateless JSON responses: every call is one request. Bound to a loopback host, Host / Origin are checked (DNS
-    rebinding). models: see build. A tool call whose HTTP client disconnects is cancelled, as on POST /v1/systemone:
+    rebinding). models, navigate: see build. A tool call whose HTTP client disconnects is cancelled, as on POST /v1/systemone:
     the SDK does not watch the disconnect, but a stateless request's session, and its tool call, end with its
     handler (basal/disconnect.py)."""
     import inspect
@@ -157,7 +300,7 @@ def http(server, host, models=None):
     from starlette.routing import Route
 
     from .disconnect import CancelOnDisconnect
-    m = build(getattr(server, "serve", server.decide), getattr(server, "name", None) or "basal", models)
+    m = build(getattr(server, "serve", server.decide), getattr(server, "name", None) or "basal", models, navigate)
     app = m.streamable_http_app(host=host, stateless_http=True, json_response=True)
     routes = [Route(r.path, CancelOnDisconnect(r.endpoint), methods=r.methods, name=r.name)  # (the ASGI app at /mcp)
               if isinstance(r, Route) and not inspect.isroutine(r.endpoint) else r for r in app.routes]
@@ -245,19 +388,27 @@ def serve_stdio(server):
     anyio.run(run)
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description="basal over MCP (stdio): a bridge to a running basal server for agent "
                                              "hosts that start MCP servers as local processes")
     ap.add_argument("--url", default="http://127.0.0.1:8000", help="the basal server (basal-serve)")
     ap.add_argument("--model", help="the model id to ask on a server with several models")
     ap.add_argument("--api-key", default=None, help="Bearer API key")
     ap.add_argument("--timeout", type=float, default=60.0, help="seconds per request")
-    a = ap.parse_args()
+    ap.add_argument("--tree", default=None, metavar="TREE.jsonl",
+                    help="also the tools navigate and read_page over this basal-navigate tree (basal-navigate build)")
+    ap.add_argument("--navigate", default=None, metavar="JSON",
+                    help='with --tree: basal.navigate.Navigator\'s settings, e.g. \'{"levels": [{"keep": 10}], "final": '
+                         '{"top": 20}}\' (default: those of basal-navigate search)')
+    a = ap.parse_args(argv)
     msg = available()
     if msg:
         raise SystemExit(msg)
+    if a.navigate is not None and a.tree is None:
+        raise SystemExit("basal-mcp: --navigate needs --tree")
+    nav = navigation(a.tree, a.navigate) if a.tree else None
     name = a.model or model_name(a.url, api_key=a.api_key)
-    serve_stdio(build(remote(a.url, a.timeout, model=a.model, api_key=a.api_key), name))
+    serve_stdio(build(remote(a.url, a.timeout, model=a.model, api_key=a.api_key), name, navigate=nav))
 
 
 if __name__ == "__main__":

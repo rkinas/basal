@@ -213,7 +213,7 @@ def test_bridge_model_flag_configures_remote(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["basal-mcp", "--model", "Remek/m"])
     monkeypatch.setattr(mcp_server, "available", lambda: None)
     monkeypatch.setattr(mcp_server, "remote", remote)
-    monkeypatch.setattr(mcp_server, "build", lambda decide, model: Bridge())
+    monkeypatch.setattr(mcp_server, "build", lambda decide, model, **kw: Bridge())
     monkeypatch.setattr(mcp_server, "serve_stdio", lambda server: server.run("stdio"))
     mcp_server.main()
     assert captured == {"remote": ("http://127.0.0.1:8000", 60.0, "Remek/m"), "transport": "stdio"}
@@ -257,7 +257,7 @@ def test_bridge_cli_api_key_uses_bearer_header(monkeypatch):
         assert api_key == "secret"
         return "m"
     monkeypatch.setattr(mcp_server, "model_name", model_name)
-    monkeypatch.setattr(mcp_server, "build", lambda decide, model: Runner(decide))
+    monkeypatch.setattr(mcp_server, "build", lambda decide, model, **kw: Runner(decide))
     monkeypatch.setattr(mcp_server, "serve_stdio", lambda server: server.run("stdio"))
     mcp_server.main()
     assert seen == ["Bearer secret"]

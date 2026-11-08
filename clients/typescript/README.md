@@ -3,7 +3,7 @@
 A client for `basal-serve`'s `POST /v1/systemone` ([docs/API.md](../../docs/API.md)). It sends the same requests and
 reads the same answers as the Python client (`basal/client.py`), with types for every question type and answer.
 
-- `fetch` only: Node >= 18.17 (`AbortSignal.any`), Deno, Bun and browsers; no runtime dependencies.
+- Web APIs only, no runtime dependencies: Node >= 18.17, Cloudflare Workers, Deno, Bun and browsers (below).
 - Types for questions, answers (`choice`, `noul`, `score`, `multi`, `act`, `tool`), answer sets, abstain, `ask_if`,
   images, usage and errors. `decide()` returns answers typed by the question's `type`.
 - Not published to npm yet: build it from this directory (below).
@@ -85,6 +85,26 @@ await basal.decide(ticket, questions, { failOpen: false });       // this call t
   other 4xx) still throws, as do `request()`, `models()`, `capabilities()` and `health()`, and so does your own
   abort. It may be `async`; a call's own `failOpen` replaces the client's, and `false` turns it off for that call.
 
+## Edge runtimes
+
+The client uses `fetch`, `Response`, `AbortController`, `setTimeout`, `structuredClone` and `btoa`, and nothing of
+Node's (no `node:` modules, `process` or `Buffer`), so it runs as it is in Cloudflare Workers, Deno, Bun and browsers
+(ES modules: a bundler, or `import` from `dist/`). It needs no `AbortSignal.any` or `AbortSignal.timeout` (Safari
+before 17.4 and Firefox before 124 lack them), and a `fetch` you pass is called as a plain function, as the native
+`fetch` of browsers and Workers requires (`new Basal({ fetch })` is fine there).
+
+```ts
+// a Cloudflare Worker
+import { Basal } from "basal-client";
+export default {
+  async fetch(request: Request, env: { BASAL_URL: string; BASAL_KEY: string }) {
+    const basal = new Basal({ url: env.BASAL_URL, apiKey: env.BASAL_KEY, timeout: 5, retries: 1 });
+    const a = await basal.yesNo(await request.text(), "Is this message spam?");
+    return Response.json({ spam: a.noul, confidence: a.confidence });
+  },
+};
+```
+
 ## Errors
 
 Every failure throws a `BasalError` with `kind`, `status`, `detail` (the server's message), `retryable` and
@@ -112,7 +132,11 @@ BASAL_PYTHON=/path/to/env/bin/python npm test
 
 The stub reads the probabilities from weights written at the end of each option (`"first ~0.6"`); the tests use that
 to know the answer they expect. `test/retries.test.mjs` runs the timeouts, retries and fail-open against a scripted
-`node:http` server (statuses with `Retry-After`, slow answers, connections closed before an answer). `python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
+`node:http` server (statuses with `Retry-After`, slow answers, connections closed before an answer).
+`test/edge.test.mjs` checks that `dist/` imports only its own modules and runs `test/edge_checks.mjs` (every call
+path, with no server) in a Node whose own globals throw when the client reads them, in one without
+`AbortSignal.any` / `AbortSignal.timeout`, and under Deno and Bun when they are installed (`DENO=...`, `BUN=...` give
+their paths). `deno run test/edge_smoke.mjs` and `bun test/edge_smoke.mjs` run the same checks by hand. `python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
 from `basal/presets.py`: the fixture holds the Python presets and the answers of its `lang_of`, `guard` and `route` on
 shared cases, which these tests compare `langOf`, `guard` and `route` with. A Python test
 (`tests/test_ts_presets.py`) fails when a change of `basal/presets.py` has not been regenerated into both files.

@@ -126,7 +126,7 @@ export type DecideOptions = CallOptions & { failOpen?: FailOpen | false };
 
 const MAX_WAIT = 60;  // seconds: the longest wait before a retry; a longer Retry-After ends the retries
 
-/** Whole milliseconds of a timeout in seconds (AbortSignal.timeout takes whole milliseconds). */
+/** Whole milliseconds of a timeout in seconds, at most 2^32 - 1 (49 days). */
 function timeoutMs(timeout: unknown): number {
   if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2 ** 32 - 1)
     throw new RangeError(`timeout: a number of seconds > 0 (49 days at most), not ${String(timeout)}`);
@@ -140,6 +140,40 @@ export function retryWait(attempt: number, backoff: number, retryAfter?: number)
   if (retryAfter !== undefined && retryAfter > MAX_WAIT) return undefined;
   const step = Math.min(backoff * 2 ** Math.min(attempt, 64), MAX_WAIT);
   return (retryAfter ?? 0) + step / 2 + Math.random() * (step / 2);
+}
+
+// An attempt's signals are the client's own (an AbortController each), not AbortSignal.timeout / AbortSignal.any: those
+// are missing in Safari before 17.4 and Firefox before 124, and Deno keeps a process alive until a native timeout
+// fires once a listener depends on it (an aborted request's). Both are cleared when the attempt ends.
+
+const MAX_DELAY = 2 ** 31 - 1;  // ms: setTimeout's longest delay (a longer one fires at once)
+
+/** A signal that aborts after ms with a "TimeoutError", as AbortSignal.timeout's, and the stop of its timer (re-armed
+ *  past setTimeout's 24.8 days, up to the 49 days a timeout may be). */
+function timeoutSignal(ms: number): { signal: AbortSignal; clear: () => void } {
+  const c = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  const arm = (left: number) => {
+    timer = setTimeout(left > MAX_DELAY ? () => arm(left - MAX_DELAY)
+      : () => c.abort(new DOMException("The operation timed out.", "TimeoutError")), Math.min(left, MAX_DELAY));
+  };
+  arm(ms);
+  return { signal: c.signal, clear: () => clearTimeout(timer) };
+}
+
+/** A signal that aborts when any of `signals` does, with its reason, as AbortSignal.any's, and the stop of its
+ *  listeners on those signals (a caller's signal may outlive many attempts). */
+function anySignal(signals: AbortSignal[]): { signal: AbortSignal; clear: () => void } {
+  const c = new AbortController();
+  const done = new AbortController();
+  for (const s of signals) {
+    if (s.aborted) {
+      c.abort(s.reason);
+      break;
+    }
+    s.addEventListener("abort", () => c.abort(s.reason), { once: true, signal: done.signal });
+  }
+  return { signal: c.signal, clear: () => done.abort() };
 }
 
 /** Waits ms, or rejects with the reason of `signal` when it aborts first. */
@@ -189,7 +223,10 @@ export class Basal {
     this.failOpen = options.failOpen || undefined;
     this.headers = { "content-type": "application/json", ...(options.headers ?? {}) };
     if (options.apiKey) this.headers["authorization"] = `Bearer ${options.apiKey}`;
-    this.fetchImpl = options.fetch ?? ((...a) => fetch(...a));
+    // called as a plain function, never as a method of this client: the native fetch of browsers and Cloudflare
+    // Workers throws "Illegal invocation" when its `this` is another object
+    const given = options.fetch;
+    this.fetchImpl = given ? (input, init) => given(input, init) : (input, init) => fetch(input, init);
     this.defaults = {};
     if (options.earlyExit) this.defaults.early_exit = options.earlyExit;
     if (options.facts) this.defaults.facts = options.facts;
@@ -218,8 +255,13 @@ export class Basal {
 
   private async attempt(method: "GET" | "POST", path: string, body: unknown, signal: AbortSignal | undefined,
     ms: number): Promise<unknown> {
-    const timeout = AbortSignal.timeout(ms);
-    const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    const { signal: timeout, clear: stopTimer } = timeoutSignal(ms);
+    const both = signal ? anySignal([signal, timeout]) : { signal: timeout, clear: () => undefined };
+    const sig = both.signal;
+    const clear = () => {
+      stopTimer();
+      both.clear();
+    };
     let r: Response;
     let text: string;
     try {  // the body too: it can stall or break after the headers came
@@ -234,6 +276,8 @@ export class Basal {
       if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
       if (signal?.aborted) throw e;
       throw new BasalError("network", e instanceof Error ? e.message : String(e), { cause: e });
+    } finally {
+      clear();
     }
     if (r.status !== 200) throw errorFromResponse(r.status, text, retryAfterOf(r.headers?.get("retry-after")));
     try {
