@@ -1054,13 +1054,17 @@ def compile_llama(fn, deterministic=False, **kw):
     it kept changed the last bits: every cold start of basal-2.0-mini in --mode fp8 answered differently (two starts
     agreed on 0 of 36 gate answers on an H100). Untimed, two H100 starts answer the same byte for byte, and start
     sooner (nothing is timed: 588-604 s instead of 1,039-1,057 s). bf16 has no timed reduction and keeps its options,
-    so its kernels and answers. An RTX PRO 6000 (Blackwell) has a second cause: its starts still land in one of two
-    answer sets (up to 0.05 apart)."""
+    so its kernels and answers. Coordinate-descent tuning off as well: it times every kernel's neighbouring configs at
+    its first launch, and deterministic mode spares only the reductions. torchao's FP8 config used to switch it on for
+    the whole process (quantize: set_inductor_config=False now), and its pointwise picks (the rotary embeddings, the FP8
+    cast of the SiLU product) differed per process: on an RTX PRO 6000 every start of basal-2.0-mini landed in one of
+    two answer sets (4 of 36 gate answers identical between them); this option keeps it off whatever turns it on."""
     if os.environ.get("BASAL_POINTWISE_AUTOTUNE") == "1":
         return torch.compile(fn, **kw)
     options = {"triton.autotune_pointwise": False}
     if deterministic:
         options["deterministic"] = True
+        options["coordinate_descent_tuning"] = False
     return torch.compile(fn, options=options, **kw)
 
 
@@ -5271,7 +5275,11 @@ def quantize(model, quant):
     from torchao.quantization import quantize_
     if quant == "fp8":
         from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow
-        cfg = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow())
+        # set_inductor_config=False: by default the transform calls torchao's recommended_inductor_config_setter,
+        # which turns on Inductor's coordinate-descent tuning (and its check of all directions) for the whole process:
+        # every kernel timed at its first launch, other picks and other answers per cold start (compile_llama). Its other
+        # settings are torch 2.11's defaults already (FX graph cache, unique kernel names) or int8 only
+        cfg = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow(), set_inductor_config=False)
     elif quant == "nvfp4":
         from torchao.prototype.mx_formats import NVFP4DynamicActivationNVFP4WeightConfig
         cfg = NVFP4DynamicActivationNVFP4WeightConfig(use_triton_kernel=False)

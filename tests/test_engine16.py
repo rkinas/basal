@@ -790,7 +790,8 @@ def test_fp8_compiles_its_llama_forwards_in_inductors_deterministic_mode(monkeyp
     engine.compile_llama(lambda: 0, dynamic=True)
     engine.compile_llama(lambda: 0, dynamic=True, deterministic=True)
     assert calls[0] == dict(options={"triton.autotune_pointwise": False}, dynamic=True)
-    assert calls[1] == dict(options={"triton.autotune_pointwise": False, "deterministic": True}, dynamic=True)
+    assert calls[1] == dict(options={"triton.autotune_pointwise": False, "deterministic": True,
+                                     "coordinate_descent_tuning": False}, dynamic=True)
 
     asked = []
     monkeypatch.setattr(engine, "compile_llama", lambda fn, **kw: (asked.append(kw.get("deterministic")), fn)[1])
@@ -805,6 +806,43 @@ def test_fp8_compiles_its_llama_forwards_in_inductors_deterministic_mode(monkeyp
         asked.clear()
         GraphBackend._llama_init(be, "off", quant, lean, "dense", scope)
         assert asked == want, (quant, lean, scope, asked)  # (--lean: its layer first, then the forward if it is ours)
+
+
+def test_fp8_quantisation_leaves_inductors_settings_alone(monkeypatch):
+    """--mode fp8: torchao's FP8 config is built with set_inductor_config=False. By default its transform calls torchao's
+    recommended_inductor_config_setter, which switched Inductor's coordinate-descent tuning on for the whole process:
+    every kernel timed at its first launch, and on an RTX PRO 6000 each cold start kept other pointwise configs and
+    landed in one of two answer sets. nvfp4's config (torchao's mx formats) has no such setting and is built as before."""
+    import sys
+    import types
+
+    import basal.engine as engine
+    made, applied = [], []
+
+    class Cfg:
+        def __init__(self, **kw):
+            made.append((type(self).__name__, kw))
+
+    class Float8DynamicActivationFloat8WeightConfig(Cfg):
+        pass
+
+    class NVFP4DynamicActivationNVFP4WeightConfig(Cfg):
+        pass
+
+    q = types.ModuleType("torchao.quantization")
+    q.quantize_ = lambda model, cfg: applied.append(cfg)
+    q.Float8DynamicActivationFloat8WeightConfig, q.PerRow = Float8DynamicActivationFloat8WeightConfig, lambda: "row"
+    mx = types.ModuleType("torchao.prototype.mx_formats")
+    mx.NVFP4DynamicActivationNVFP4WeightConfig = NVFP4DynamicActivationNVFP4WeightConfig
+    for name, mod in (("torchao", types.ModuleType("torchao")), ("torchao.quantization", q),
+                      ("torchao.prototype", types.ModuleType("torchao.prototype")), ("torchao.prototype.mx_formats", mx)):
+        monkeypatch.setitem(sys.modules, name, mod)
+    model = types.SimpleNamespace(model="decoder")
+    engine.quantize(model, "fp8")
+    engine.quantize(model, "nvfp4")
+    assert made == [("Float8DynamicActivationFloat8WeightConfig", {"granularity": "row", "set_inductor_config": False}),
+                    ("NVFP4DynamicActivationNVFP4WeightConfig", {"use_triton_kernel": False})]
+    assert len(applied) == 2
 
 
 def test_nvfp4_warms_up_every_shape_instead_of_a_cold_capture(monkeypatch):

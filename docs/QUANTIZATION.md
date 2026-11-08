@@ -31,11 +31,11 @@ bf16 (`--mode fast`). "Confident changes" counts the changed choices that bf16 m
 
 | model | GPU | `--mode fp8` (on the fly): choices / compress sentences / all | confident changes | max \|dp\| | the `-FP8` checkpoint |
 |---|---|---|---|---|---|
-| basal-2.0-mini | H100 | 100% / 91.1% / 93.1% (4 starts, identical) | 0 | 0.082 | 100% / 88.1% / 91.1% |
-| basal-2.0-mini | RTX PRO 6000 Blackwell | 93.2-94.9% / 87.8-88.9% / 90.0-90.7% (6 starts) | 1-2 (margins up to 0.091) | 0.079-0.099 | 96.6% / 87.0% / 89.8% (2 confident changes) |
+| basal-2.0-mini | H100 | 96.6% / 90.5% / 92.3% (2 starts, identical) | 1 (margin 0.107) | 0.090 | 100% / 88.1% / 91.1% |
+| basal-2.0-mini | RTX PRO 6000 Blackwell | 93.2% / 88.9% / 90.7% (2 starts, identical) | 1 (margin 0.091) | 0.099 | 96.6% / 87.0% / 89.8% (2 confident changes) |
 | basal-2.0-4.5B | RTX PRO 6000 Blackwell | 76.3% / 83.2% / 84.6% (1 start) | 0 (every change at a margin under 0.015) | 0.037 | not measured |
 
-Small models lose more under FP8: FP8 moves basal-2.0-mini's probabilities by up to 0.08-0.10 and changes choices that
+Small models lose more under FP8: FP8 moves basal-2.0-mini's probabilities by up to 0.09-0.10 and changes choices that
 bf16 made with a clear margin; the 4.5B moves by under 0.04 and changes only near-ties. The 4.5B's lower raw agreement
 on this set comes from its near-ties: on the ten- and forty-question requests it gives three options about 0.34 each,
 and FP8 flips which one is on top. A compress request keeps a sentence by its rank, so close sentences swap at both
