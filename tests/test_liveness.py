@@ -40,7 +40,7 @@ def held_health(stall_s):
 
 
 def test_health_says_stalled_while_an_engine_call_runs_past_stall_s():
-    assert parser().parse_args([]).stall_s is None and parser().parse_args(["--stall-s", "60"]).stall_s == 60
+    assert parser().parse_args(["--stall-s", "60"]).stall_s == 60
     during, after = held_health(0.2)
     assert during.status_code == 503 and during.json()["status"] == "stalled" and during.json()["engine_call_s"] > 0.2
     assert after.status_code == 200 and after.json() == {"status": "ok", "running": 0, "queued": 0}
@@ -102,3 +102,99 @@ def test_metrics_count_the_errors_by_code():
     assert 'basal_request_errors_total{code="INVALID_REQUEST"} 2' in m
     assert 'basal_request_errors_total{code="OVERLOADED"} 1' in m and 'basal_request_errors_total{code="TIMEOUT"} 0' in m
     assert "basal_requests_failed_total 3" in m
+
+
+def stalled_run(monkeypatch, exit_on=False):
+    """A server with --stall-s auto (a 0.3 s floor, so a held engine call stalls at once): request a holds the engine
+    call, b waits in the queue; once the call is past its limit, c comes; then the call is let go and d comes."""
+    from basal.server import Server
+    monkeypatch.setattr(Server, "STALL_FLOOR_S", 0.3)
+    monkeypatch.setattr(Server, "STALL_POLL_S", 0.05)
+    eng = Engine()
+    srv = AppServer(eng)
+    srv.stall_s, srv.stall_exit = "auto", exit_on
+
+    async def go(c):
+        eng.go.clear()
+        a = asyncio.create_task(c.post("/v1/systemone", json=BODY))
+        while not eng.entered.is_set():
+            await asyncio.sleep(0.01)
+        b = asyncio.create_task(c.post("/v1/systemone", json=BODY))
+        ra, rb = await a, await b  # (both failed by the watchdog while the call still holds the engine)
+        health = await c.get("/health")
+        rc = await c.post("/v1/systemone", json=BODY)
+        eng.go.set()
+        while srv.stalled:
+            await asyncio.sleep(0.02)
+        return ra, rb, health, rc, await c.post("/v1/systemone", json=BODY), await c.get("/health")
+    return srv, asyncio.run(_with_app(srv, go))
+
+
+def test_a_stalled_engine_call_fails_its_requests_and_says_so(monkeypatch, capfd):
+    """--stall-s auto (the default): an engine call past its limit fails its requests and those queued behind it with
+    503 ENGINE_STALLED (Retry-After), prints every thread's stack once, answers /health 503 "stalled" and refuses new
+    requests until the call ends; then the server serves again. Before 3.0 a stuck call wedged the server silently
+    (/health "ok", every request waiting)."""
+    assert parser().parse_args([]).stall_s == "auto" and parser().parse_args(["--stall-s", "off"]).stall_s == "off"
+    assert parser().parse_args([]).stall_exit == "off"
+    srv, (ra, rb, health, rc, rd, after) = stalled_run(monkeypatch)
+    for r in (ra, rb, rc):
+        assert r.status_code == 503 and r.json()["code"] == "ENGINE_STALLED" and r.headers["retry-after"] == "5"
+    assert "past its limit" in ra.json()["error"] and "stalled (--stall-s)" in rc.json()["error"]
+    assert health.status_code == 503 and health.json()["status"] == "stalled"
+    assert rd.status_code == 200 and after.status_code == 200 and srv.stalls == 1
+    err = capfd.readouterr().err
+    assert err.count("Every thread's stack:") == 1 and "most recent call first" in err  # (once per stalled call)
+    assert "ended after" in err and "serving again" in err
+
+
+def test_stall_exit_on_exits_after_failing_the_requests(monkeypatch, capfd):
+    """--stall-exit on (the container image): after failing the requests the server exits with status 70, so that
+    its supervisor starts it again."""
+    import os
+    codes = []
+    monkeypatch.setattr(os, "_exit", codes.append)
+    srv, (ra, *_rest) = stalled_run(monkeypatch, exit_on=True)
+    assert codes == [70] and ra.status_code == 503 and "the server exits (--stall-exit on)" in capfd.readouterr().err
+
+
+def test_the_stall_limit_follows_the_expected_time():
+    """auto: STALL_FACTOR times the call's tokens at the lane's measured seconds per token, at least STALL_FLOOR_S; a
+    number S fails the call at the larger of S and that; off: never."""
+    srv = AppServer(Engine())
+    srv.stall_s, srv.call_rate, srv.long_rate = "auto", 1e-3, 1e-2
+    assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S
+    assert srv.stall_limit("main", 100_000) == srv.STALL_FACTOR * 100_000 * 1e-3 > srv.STALL_FLOOR_S
+    assert srv.stall_limit("long", 10_000) == srv.STALL_FACTOR * 10_000 * 1e-2
+    srv.stall_s = 30.0
+    assert srv.stall_limit("main", 100) == srv.STALL_FLOOR_S and srv.stall_limit("main", 100_000) == 2000
+    srv.stall_s = None
+    assert srv.stall_limit("main", 100_000) is None
+
+
+def test_a_stalled_long_lane_fails_its_requests_and_refuses_new_long_ones():
+    """A long-lane engine call past its limit fails its requests and the long lane's queue; new long requests get 503
+    while it runs, the main lane is not refused, and the server serves again once the call ends."""
+    from basal.server import EngineStalled
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        srv = AppServer(Engine())
+        srv.stall_s = "auto"
+        running, queued = loop.create_future(), loop.create_future()
+        srv.long_entries = [([[1, 2]], [[3]], queued, None, None, 0.0, 2)]
+        call = object()
+        srv.watch(call, "long", 2, [running])
+        srv.on_stall(call, srv.watched[call], 400.0)
+        refused = None
+        try:
+            await srv.ask([], None, lane="long")
+        except EngineStalled as e:
+            refused = e
+        assert srv.stalled == {"long": call} and not srv.long_entries
+        main = srv.stalled.get("main")
+        srv.unwatch(call)
+        return running.exception(), queued.exception(), refused, main, srv.stalled
+    a, b, refused, main, after = asyncio.run(go())
+    assert isinstance(a, EngineStalled) and isinstance(b, EngineStalled) and isinstance(refused, EngineStalled)
+    assert main is None and after == {}

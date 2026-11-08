@@ -139,8 +139,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     cancelled, so its work still waiting for the engine is dropped. Nobody reads this answer (the same body with
     every error format and on `/v1/decisions`); it shows in `--ui` and in the logs of a proxy in front of the server.
   Every error body also has a `code`: `INVALID_REQUEST` (422), `UNAUTHORIZED` (401), `FORBIDDEN` (403),
-  `PAYLOAD_TOO_LARGE` (413), `OUT_OF_MEMORY` or `OVERLOADED` (503), `TIMEOUT` (504), `INTERNAL_ERROR` (500) or
-  `CLIENT_DISCONNECTED` (499). The Python and TypeScript clients retry 429, 502, 503 and 504
+  `PAYLOAD_TOO_LARGE` (413), `OUT_OF_MEMORY`, `OVERLOADED` or `ENGINE_STALLED` (503; 3.0: an engine call stalled,
+  `--stall-s`), `TIMEOUT` (504), `INTERNAL_ERROR` (500) or `CLIENT_DISCONNECTED` (499). The Python and TypeScript clients retry 429, 502, 503 and 504
   with jittered backoff, after the `Retry-After` the server sends, when they are given `retries`
   ([INSTALL.md](INSTALL.md), [clients/typescript](../clients/typescript/README.md)).
   A 422 adds `detail`, a one-item body-location validation error; `error` retains the message.
@@ -227,9 +227,11 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   the engine: all their queue entries are still in the server's queue (the main queue, the `--scheduler` backlog or
   the `--long-lane` queue). `running` counts the others: in an
   engine call, or in the server's own work before or after one (a request with a second pass, such as `--orders auto`,
-  can be queued again). `running` and `queued` both 0 means that the server is idle. With `basal-serve --stall-s S`
-  it answers 503 `{"status": "stalled", ..., "engine_call_s": T}` while an engine call (main lane) has run longer
-  than S seconds, so a router stops sending it requests until it answers 200 again.
+  can be queued again). `running` and `queued` both 0 means that the server is idle. It answers 503 `{"status":
+  "stalled", ..., "engine_call_s": T}` while an engine call is stalled (3.0, `--stall-s auto`, the default: past 20
+  times its expected time, at least 300 s; its requests and those waiting get 503 `ENGINE_STALLED`), and with
+  `basal-serve --stall-s S` also while an engine call (main lane) has run longer than S seconds, so a router stops
+  sending it requests until it answers 200 again ([SERVING.md](SERVING.md#a-stalled-engine-call-30)).
   A server with a long lane (`--long-lane auto`, the default on the CUDA graph engine, or `on`) also returns
   `"long": {"running": R, "queued": Q}` (2.8): the requests among `running` whose work is in a long-lane engine call,
   and among `queued` those waiting in the long lane's queue. The main lane has the rest (`running - long.running`,

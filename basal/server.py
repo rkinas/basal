@@ -29,6 +29,7 @@ branch over the state; the state is computed once per request. `act`, `multi` an
 import argparse
 import asyncio
 import contextvars
+import faulthandler
 import functools
 import gc
 import hashlib
@@ -239,7 +240,16 @@ class Overloaded(RuntimeError):
     code = "OVERLOADED"
 
 
-ERROR_CODES = ("INVALID_REQUEST", "OVERLOADED", "TIMEOUT", "OUT_OF_MEMORY", "INTERNAL_ERROR")
+STALL_FLOOR_S, STALL_FACTOR = 300.0, 20  # --stall-s auto: stalled past max(floor, factor x its expected time)
+
+
+class EngineStalled(RuntimeError):
+    """An engine call ran far past its expected time (--stall-s, Server.on_stall): its requests, those waiting behind
+    it and new ones of its lane get HTTP 503 with Retry-After (another server may answer) until the call ends."""
+    code = "ENGINE_STALLED"
+
+
+ERROR_CODES = ("INVALID_REQUEST", "OVERLOADED", "TIMEOUT", "OUT_OF_MEMORY", "ENGINE_STALLED", "INTERNAL_ERROR")
 
 
 class Slot:
@@ -929,13 +939,13 @@ def out_of_memory(e):
 def http_status(e):
     """The status code of a failed request: 422 for an invalid request (RequestError: the client must change it),
     503 when the GPU ran out of memory (a retry may succeed: the server frees the request's memory) or more requests
-    are in flight than --max-requests (Overloaded), 504 past --request-timeout (TimedOut), 500 for any other server
-    error."""
+    are in flight than --max-requests (Overloaded) or an engine call stalled (EngineStalled), 504 past
+    --request-timeout (TimedOut), 500 for any other server error."""
     if isinstance(e, RequestError):
         return 422
     if isinstance(e, TimedOut):
         return 504
-    return 503 if isinstance(e, Overloaded) or out_of_memory(e) else 500
+    return 503 if isinstance(e, (Overloaded, EngineStalled)) or out_of_memory(e) else 500
 
 
 def _fail(futs, e):
@@ -1835,6 +1845,12 @@ class Server:
     queue_seconds = engine_seconds = 0.0  # time requests waited for the engine; time in engine calls (GET /metrics)
     engine_calls_done = 0
     calls_running = None  # {call: perf_counter at its start} of the engine calls running now (liveness)
+    # --stall-s (3.0): None (off), "auto" or seconds; the engine calls watched for a stall {call: [start, limit, its
+    # requests' futures, lane, prompt tokens, found stalled]}, the lanes stalled now {lane: call}, the stalls found
+    stall_s, stall_exit, watched, stalled, stalls = None, False, None, None, 0
+    call_rate = long_rate = 1 / 30000  # seconds per prompt token of an engine call (main lane; the long lane's)
+    STALL_FLOOR_S, STALL_FACTOR, STALL_POLL_S = STALL_FLOOR_S, STALL_FACTOR, 1.0  # --stall-s auto (module constants)
+    STALL_EXIT = 70  # --stall-exit on: the exit status of a stalled server
 
     def __init__(self, a):
         kind, quant, comp = serve_options(a)  # (every option check that needs no model, before anything is read)
@@ -1893,7 +1909,8 @@ class Server:
         self.max_branches = getattr(a, "max_branches", MAX_BRANCHES)
         self.max_requests = getattr(a, "max_requests", MAX_REQUESTS)
         self.request_timeout = getattr(a, "request_timeout", None)
-        self.stall_s = getattr(a, "stall_s", None)
+        self.stall_s = {"off": None}.get(getattr(a, "stall_s", "auto"), getattr(a, "stall_s", "auto"))
+        self.stall_exit = getattr(a, "stall_exit", "off") == "on"
         self.max_prompt = int(getattr(a, "max_prompt_mb", MAX_PROMPT_MB) * 2**20)
         self.max_body = int(getattr(a, "max_body_mb", MAX_BODY_BYTES / 2**20) * 2**20)
         self.orders = served_orders(a, self.fmt)
@@ -2456,19 +2473,97 @@ class Server:
             raise RequestError(f"images and audio are read in the canonical layout only (this server: --layout "
                                f"{self.layout})")
 
-    def engine_started(self):
-        """An engine call starts (the main lane or the long lane) -> its token for engine_done."""
+    def engine_started(self, tokens=0, futs=()):
+        """A main-lane engine call starts (tokens: its requests' prompt tokens, futs: their futures, for --stall-s) ->
+        its token for engine_done."""
         if self.calls_running is None:
             self.calls_running = {}
         token = object()
         self.calls_running[token] = time.perf_counter()
+        self.watch(token, "main", tokens, futs)
         return token
 
-    def engine_done(self, token):
+    def engine_done(self, token, tokens=0):
         t0 = self.calls_running.pop(token, None)
+        self.unwatch(token)
         if t0 is not None:
-            self.engine_seconds += time.perf_counter() - t0
+            dt = time.perf_counter() - t0
+            self.engine_seconds += dt
             self.engine_calls_done += 1
+            if tokens:  # (--stall-s auto: the expected time of a call)
+                self.call_rate = 0.8 * self.call_rate + 0.2 * dt / tokens
+
+    def stall_limit(self, lane, tokens):
+        """--stall-s: the seconds after which an engine call of `tokens` prompt tokens counts as stalled (None: never).
+        auto: STALL_FACTOR times its expected time (tokens x the lane's measured seconds per token), at least
+        STALL_FLOOR_S (a first compile, a long state on a slow GPU); a number S: /health answers 503 past S as before,
+        and the call is failed at the larger of S and the auto limit."""
+        if self.stall_s is None:
+            return None
+        rate = self.long_rate if lane == "long" else self.call_rate
+        auto = max(self.STALL_FLOOR_S, self.STALL_FACTOR * tokens * rate)
+        return auto if self.stall_s == "auto" else max(float(self.stall_s), auto)
+
+    def watch(self, token, lane, tokens, futs):
+        if self.stall_s is None:
+            return
+        if self.watched is None:
+            self.watched, self.stalled = {}, {}
+        self.watched[token] = [time.perf_counter(), self.stall_limit(lane, tokens), list(futs), lane, tokens, False]
+
+    def unwatch(self, token):
+        w = (self.watched or {}).pop(token, None)
+        if w is not None and self.stalled.get(w[3]) is token:  # a stalled call ended after all: serving again
+            del self.stalled[w[3]]
+            print(f"basal: the stalled engine call ({w[3]} lane) ended after {time.perf_counter() - w[0]:.0f} s; "
+                  "serving again", file=sys.stderr, flush=True)
+
+    async def stall_watch(self):
+        """--stall-s: an engine call past its limit (stall_limit) is stalled, once per call (on_stall)."""
+        while True:
+            await asyncio.sleep(self.STALL_POLL_S)
+            now = time.perf_counter()
+            for token, w in list((self.watched or {}).items()):
+                if not w[5] and w[1] is not None and now - w[0] > w[1]:
+                    w[5] = True
+                    self.on_stall(token, w, now - w[0])
+
+    def on_stall(self, token, w, seconds):
+        """A stalled engine call (a hung GPU call, a deadlock): one line, every thread's stack and the GPU's free
+        memory on stderr; its requests and those waiting in its lane get 503 ENGINE_STALLED, and so do new ones of
+        that lane while it runs (/health: 503 "stalled"); with --stall-exit on the server exits (STALL_EXIT), since a
+        stuck engine thread cannot be stopped from Python, so that its supervisor starts it again."""
+        t0, limit, futs, lane, tokens, _ = w
+        self.stalls += 1
+        self.stalled[lane] = token
+        print(f"basal: an engine call ({lane} lane, {len(futs)} queue entries, {tokens} prompt tokens) has run "
+              f"{seconds:.0f} s, past its limit of {limit:.0f} s (--stall-s): its requests and those waiting get 503 "
+              f"ENGINE_STALLED{'; the server exits (--stall-exit on)' if self.stall_exit else ''}. Every thread's stack:",
+              file=sys.stderr, flush=True)
+        faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+        try:
+            if torch.cuda.is_available():
+                free, total = torch.cuda.mem_get_info()
+                print(f"basal: GPU memory free: {free >> 20} of {total >> 20} MiB", file=sys.stderr, flush=True)
+        except Exception:  # noqa: BLE001  (a GPU that does not answer: the stacks above are what counts)
+            pass
+        err = EngineStalled(f"the engine call serving this request has run {seconds:.0f} s, past its limit of "
+                            f"{limit:.0f} s (--stall-s); retry on another server")
+        _fail(futs, err)
+        if lane == "long":
+            _fail([e[2] for e in getattr(self, "long_entries", None) or ()], err)
+            if getattr(self, "long_entries", None):
+                self.long_entries.clear()
+        else:
+            while not self.queue.empty():
+                _fail([self.queue.get_nowait()[2]], err)
+            _fail([x[0][2] for x in getattr(self, "backlog", None) or ()], err)
+            if getattr(self, "backlog", None):
+                self.backlog.clear()
+        if self.stall_exit:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(self.STALL_EXIT)
 
     def liveness(self):
         """-> (seconds the oldest engine call now running has run, seconds the oldest request queued now has waited);
@@ -2479,9 +2574,10 @@ class Server:
         return call, waited
 
     def health(self):
-        """GET /health -> (body, status): 200 {"status": "ok", running, queued}; with --stall-s S, 503 {"status":
-        "stalled", ...} while an engine call has run longer than S seconds (a hung GPU call: a router stops sending
-        this replica requests until it answers 200 again)."""
+        """GET /health -> (body, status): 200 {"status": "ok", running, queued}; 503 {"status": "stalled", ...} while
+        an engine call is stalled (--stall-s auto, the default: past its limit, Server.stall_limit), and with --stall-s
+        S also while one has run longer than S seconds (a hung GPU call: a router stops sending this replica requests
+        until it answers 200 again)."""
         body = {"status": "ok", **self.load()}
         long = self.lane_load()
         if long is not None:
@@ -2489,7 +2585,7 @@ class Server:
         stall = getattr(self, "stall_s", None)
         if stall is not None:
             call, _ = self.liveness()
-            if call > stall:
+            if self.stalled or stall != "auto" and call > stall:
                 return dict(body, status="stalled", engine_call_s=round(call, 3)), 503
         return body, 200
 
@@ -2523,6 +2619,9 @@ class Server:
         """Position probabilities of every prompt of every branch: [[probs per prompt] per branch]. cut: the number of
         tokens of the request's state prefix (the state cache's unit), passed to the engine with every entry. lane
         "long": the whole request is one entry of the long lane (--long-lane)."""
+        if self.stalled and self.stalled.get(lane) is not None:  # (--stall-s: its lane's engine call is stalled)
+            raise EngineStalled(f"an engine call of this server's {lane} lane is stalled (--stall-s); retry on "
+                                "another server")
         loop = asyncio.get_running_loop()
         # SOAM: the whole request is one queue entry (one packed row: state once, every branch after it);
         # otherwise one entry per branch (all option orders of one question share the prefix). A two-way model: one
@@ -2751,6 +2850,14 @@ class Server:
         # engine calls in flight: 2 for the CUDA graph engine (one call's host work overlaps the other's forwards)
         slots = asyncio.Semaphore(len(self.lanes) if getattr(self, "lanes", None)
                                   else max(1, getattr(self.backend, "inflight", 1)))
+        watch = loop.create_task(self.stall_watch()) if self.stall_s is not None else None  # (--stall-s)
+        try:
+            await self._work(loop, slots)
+        finally:
+            if watch is not None:
+                watch.cancel()
+
+    async def _work(self, loop, slots):
         last = 1  # queue entries in the previous call
         while True:
             await slots.acquire()
@@ -2857,6 +2964,8 @@ class Server:
             groups = [(e[0], e[1]) + ((e[4],) if e[4] else ()) for e in batch]
             t0 = time.perf_counter()
             self.gate.start()
+            call = object()
+            self.watch(call, "long", total, [e[2] for e in batch])  # (--stall-s)
             try:
                 out = await loop.run_in_executor(pool, functools.partial(self.backend.run_long, groups, batch[0][3],
                                                                          between=self.gate.between))
@@ -2868,6 +2977,8 @@ class Server:
                     self.long_to_main(batch, ex)              # main lane answers: they, and later ones, go there
                 else:
                     _fail([e[2] for e in batch], ex)
+            finally:
+                self.unwatch(call)
 
     def long_to_main(self, batch, ex=None):
         """--long-lane auto: its engine call failed (ex, not out of memory). Its requests go to the main queue, as
@@ -2919,11 +3030,12 @@ class Server:
                 for i in ix:  # (prompts, code ids[, state prefix length for the state cache])
                     cut = live[i][4] if len(live[i]) > 4 else None
                     groups.append((live[i][0], live[i][1]) + ((cut,) if cut else ()))
-                call = self.engine_started()
+                tokens = sum(max(map(len, live[i][0]), default=0) for i in ix)
+                call = self.engine_started(tokens, [live[i][2] for i in ix])
                 try:
                     out = await loop.run_in_executor(None, functools.partial(backend.run_shared, groups, pol, **kw))
                 finally:
-                    self.engine_done(call)
+                    self.engine_done(call, tokens)
                 if len(out) != len(ix):  # a short result must not leave requests waiting (zip would drop them)
                     raise RuntimeError(f"the engine returned {len(out)} results for {len(ix)} groups")
                 for i, o in zip(ix, out):
@@ -3615,6 +3727,16 @@ def _positive(kind):
     return read
 
 
+def _stall_arg(text):
+    """--stall-s: auto, off, or seconds above 0."""
+    if text in ("auto", "off"):
+        return text
+    try:
+        return _positive(float)(text)
+    except (ValueError, argparse.ArgumentTypeError):
+        raise argparse.ArgumentTypeError(f"auto, off or a number of seconds above 0, got {text!r}") from None
+
+
 def parser():
     ap = argparse.ArgumentParser(description="basal typed-decision server")
     add_engine_args(ap)
@@ -3658,10 +3780,18 @@ def parser():
     ap.add_argument("--request-timeout", dest="request_timeout", type=_positive(float), default=None, metavar="S",
                     help="a request not answered in S seconds answers 504 (code TIMEOUT); its work still queued is "
                          "dropped, an engine call already running finishes. Default: none")
-    ap.add_argument("--stall-s", dest="stall_s", type=_positive(float), default=None, metavar="S",
-                    help="GET /health answers 503 {\"status\": \"stalled\"} while an engine call (main lane) has run "
-                         "longer than S seconds, so a router stops sending requests to this server until it answers "
-                         "again. Default: off")
+    ap.add_argument("--stall-s", dest="stall_s", type=_stall_arg, default="auto", metavar="auto|S|off",
+                    help="an engine call stalled (a hung GPU call): auto (the default, 3.0) = one that has run past "
+                         f"{STALL_FACTOR} times its expected time (its prompt tokens at the measured speed), at "
+                         f"least {STALL_FLOOR_S:g} s. Then every thread's stack is printed once, its requests and "
+                         "those waiting get 503 ENGINE_STALLED (Retry-After), and GET /health answers 503 {\"status\": "
+                         "\"stalled\"} until it ends, so a router sends this server nothing. S: /health answers 503 "
+                         "while a call (main lane) has run longer than S seconds, as before 3.0, and the call is failed "
+                         "at the larger of S and the auto limit. off: neither")
+    ap.add_argument("--stall-exit", dest="stall_exit", choices=["on", "off"], default="off",
+                    help="on: a stalled server exits (status 70) after failing its requests, so that its supervisor "
+                         "starts it again (a stuck engine thread cannot be stopped from Python); the container image "
+                         "sets it. Default: off")
     ap.add_argument("--rank-max-candidates", dest="rank_max_candidates", type=int, default=rank.MAX_CANDIDATES,
                     metavar="N", help="rank questions (experimental): at most N candidates per request, all its rank "
                                       "questions together (HTTP 422 above; every 50 take one engine request through "
@@ -3755,8 +3885,8 @@ class Starting:
 
 def error_code(e):
     """The code of a failed request's error: INVALID_REQUEST (422), OVERLOADED (503 beyond --max-requests),
-    OUT_OF_MEMORY (503), TIMEOUT (504), INTERNAL_ERROR (500)."""
-    if isinstance(e, (Overloaded, TimedOut)):
+    OUT_OF_MEMORY (503), ENGINE_STALLED (503, --stall-s), TIMEOUT (504), INTERNAL_ERROR (500)."""
+    if isinstance(e, (Overloaded, TimedOut, EngineStalled)):
         return e.code
     return {422: "INVALID_REQUEST", 503: "OUT_OF_MEMORY", 500: "INTERNAL_ERROR"}[http_status(e)]
 
@@ -3807,7 +3937,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         return e
 
     def retry(e):  # (an overloaded server: when to ask again)
-        return {"Retry-After": "1"} if isinstance(e, Overloaded) else None
+        return {"Retry-After": "1"} if isinstance(e, Overloaded) else {"Retry-After": "5"} \
+            if isinstance(e, EngineStalled) else None
 
     def failed(e):
         body, status = error_body(logged(e), error_format)
@@ -3954,7 +4085,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                    [({}, round(srv.engine_seconds, 6))]),
                   ("basal_engine_calls_total", "engine calls (main lane)", "counter", [({}, srv.engine_calls_done)]),
                   ("basal_engine_call_running_seconds", "how long the oldest engine call running now has run (0: "
-                   "none; --stall-s: GET /health answers 503 above it)", "gauge", [({}, round(call, 3))]),
+                   "none; --stall-s S: GET /health answers 503 above it)", "gauge", [({}, round(call, 3))]),
+                  ("basal_engine_stalls_total", "engine calls found stalled (--stall-s: their requests got 503 "
+                   "ENGINE_STALLED)", "counter", [({}, srv.stalls)]),
                   ("basal_queue_oldest_seconds", "how long the oldest request waiting for the engine has waited",
                    "gauge", [({}, round(waited, 3))])]
         cache = getattr(srv.backend, "state_cache", None)

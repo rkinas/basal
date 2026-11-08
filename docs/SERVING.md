@@ -587,6 +587,27 @@ basal-serve --model qwen3-4b-basal --mode eager --calibration CALIBRATION.custom
   requests fits its temperatures and certifies its thresholds ([CALIBRATION.md](CALIBRATION.md)).
 - Expect lower accuracy than a basal model of the same size: the model reads the options zero-shot.
 
+## A stalled engine call (3.0)
+
+An engine call that never returns (a hung GPU call, a deadlock) used to wedge the server without a word: `/health`
+answered "ok" while every request waited. `--stall-s auto` (the default) watches every engine call of both lanes:
+
+- **The limit:** 20 times the call's expected time (its prompt tokens at the speed the lane has measured), at least
+  300 s, so a first compile or a long state on a slow GPU is not taken for a stall.
+- **Past it, once per call:** one line and every thread's stack on stderr (what to send in a bug report), and the
+  GPU's free memory. The call's requests and those waiting in its lane get 503 `ENGINE_STALLED` with `Retry-After: 5`,
+  so clients retry on another server; new requests of that lane get the same while the call runs, and `/health`
+  answers 503 `{"status": "stalled"}`, so a router or load balancer sends this server nothing. If the call ends after
+  all, the server serves again (one line says so).
+- **`--stall-exit on`** (set in the container image): the server exits with status 70 after failing the requests,
+  since a stuck engine thread cannot be stopped from Python; its supervisor (a container restart policy, systemd,
+  Kubernetes) starts it again. Elsewhere it is off: a server without a supervisor stays up, refusing requests, until
+  the call ends.
+- **`--stall-s S`:** `/health` answers 503 while a main-lane call has run longer than S seconds, as before 3.0, and the
+  call is failed at the larger of S and the automatic limit. `--stall-s off`: no watch at all.
+- **Cost:** one check a second on the event loop; no answer changes. A call that is legitimately far slower than its
+  expected time is failed (raise S, or turn it off, for workloads like that).
+
 ## Prometheus metrics
 
 `GET /metrics` (basal-serve and basal-router) answers in the Prometheus text format on the serving port, with no
@@ -610,12 +631,13 @@ basal-serve exports:
   above). They are families of their own, so a sum over `basal_requests_waiting` stays the total;
 - `basal_requests_total`, `basal_requests_failed_total` and `basal_request_seconds_total` (requests to
   `/v1/systemone` and `/v1/basal`), and `basal_request_errors_total{code=...}`, the failed ones by error code
-  (`INVALID_REQUEST`: the client's request; `OVERLOADED`, `TIMEOUT`: the load; `OUT_OF_MEMORY`, `INTERNAL_ERROR`: the
-  server);
+  (`INVALID_REQUEST`: the client's request; `OVERLOADED`, `TIMEOUT`: the load; `OUT_OF_MEMORY`, `ENGINE_STALLED`,
+  `INTERNAL_ERROR`: the server);
 - where that time goes: `basal_queue_wait_seconds_total` (requests waiting for their first engine call),
   `basal_engine_seconds_total` and `basal_engine_calls_total` (engine calls of the main lane), and as gauges
-  `basal_engine_call_running_seconds` (the oldest engine call running now; `--stall-s` makes `/health` answer 503
-  above it) and `basal_queue_oldest_seconds` (the oldest request waiting now);
+  `basal_engine_call_running_seconds` (the oldest engine call running now; `--stall-s S` makes `/health` answer 503
+  above it), `basal_engine_stalls_total` (engine calls found stalled, below) and `basal_queue_oldest_seconds` (the
+  oldest request waiting now);
 - with `--state-cache-gb` or `--prefix-cache on`: `basal_state_cache_bytes`, `_budget_bytes`, `_entries`,
   `_hits_total`, `_misses_total`, `_prefix_hits_total` and `_evictions_total` (all `basal_state_cache_...`). They
   count cache lookups, not client requests. With `--state-cache-dir` also `basal_state_cache_disk_bytes`,

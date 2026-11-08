@@ -68,10 +68,11 @@ ENV HOME=/home/basal \
 VOLUME ["/home/basal/.cache"]
 EXPOSE 8000
 
-# GET /health answers 503 until the model is loaded (and with --stall-s while an engine call hangs), 200 when it
-# serves; it needs no API key. The start period covers a first download and compile
+# GET /health answers 503 until the model is loaded (and while an engine call is stalled, --stall-s), 200 when it
+# serves; it needs no API key. The start period covers a first download and compile. --stall-exit on: a stalled
+# server fails its requests and exits (status 70), so that the container's restart policy starts it again
 HEALTHCHECK --interval=15s --timeout=5s --start-period=30m --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4)"]
 
-ENTRYPOINT ["basal-serve", "--host", "0.0.0.0", "--port", "8000", "--prepared", "auto"]
+ENTRYPOINT ["basal-serve", "--host", "0.0.0.0", "--port", "8000", "--prepared", "auto", "--stall-exit", "on"]
 CMD ["--model", "Remek/basal-2.0-4.5B", "--mode", "fast", "--template-prefix", "off"]
