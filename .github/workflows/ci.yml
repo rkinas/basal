@@ -38,8 +38,12 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
+      # uv pinned (without it setup-uv takes the newest release): the uv uv.lock is made and checked with (the
+      # Dockerfile's too), so a new uv release cannot change what CI resolves or builds. Move it when uv.lock moves to
+      # another uv
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
+          version: "0.10.9"
           python-version: ${{ matrix.python }}
       # the gate runs uv.lock's versions (floating ones run nightly: nightly.yml), with the CPU build of uv.lock's torch:
       # on Linux uv.lock pulls ~86 nvidia CUDA wheels (several GB) that no CPU test needs. --locked: a uv.lock that
@@ -60,6 +64,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
+          version: "0.10.9"
           python-version: "3.13"
       - run: uv build
       # every file git tracks under basal/ (web pages, fonts, examples, kernel configs) and nothing else, the
@@ -84,6 +89,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
+          version: "0.10.9"
           python-version: "3.12"
       - run: uv venv
       - run: uv export --locked --extra test --no-emit-project --no-hashes -o locked.txt
@@ -114,6 +120,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
+          version: "0.10.9"
           python-version: "3.13"
       - run: uv sync --locked --extra test
       - run: uv run --no-sync pytest -q -n 2 --dist loadfile  # whole files per worker: module fixtures load once
@@ -127,6 +134,7 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
+          version: "0.10.9"
           python-version: "3.13"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
