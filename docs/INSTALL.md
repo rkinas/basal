@@ -153,7 +153,7 @@ import asyncio
 from basal.client import AsyncBasal, choice, yes_no
 
 async def main():
-    async with AsyncBasal("http://127.0.0.1:8000", retries=2) as b:   # retries: a 503 (GPU out of memory) only
+    async with AsyncBasal("http://127.0.0.1:8000", retries=2) as b:   # retries: 429, 502, 503, 504, no connection
         a = await b.decide(state, {"dept": choice("Który dział?", {"it": "IT", "kasy": "Obsługa kas"}),
                                    "card": yes_no("Czy problem dotyczy płatności kartą?")})
         print(a["dept"]["choice"], a["card"]["noul"])
@@ -162,8 +162,39 @@ asyncio.run(main())
 ```
 
 Errors are `InvalidRequest` (422), `OutOfMemory` (503), `NotReady` (an `OutOfMemory`: the 503 of a server still
-starting or a router with no replica ready, retried the same way), `AuthError` (a `ServerError`: 401 / 403) and
-`ServerError` (500 and any other status), all `BasalError` with `.status` (a `RuntimeError`, as before). `http=` takes your own `httpx.Client` / `httpx.AsyncClient` (headers, proxies, transport).
+starting, with `--max-requests` in flight or a router with no replica ready), `AuthError` (a `ServerError`: 401 / 403)
+and `ServerError` (500 and any other status), all `BasalError` with `.status` and `.retry_after` (seconds, the reply's
+`Retry-After`; a `RuntimeError`, as before). No answer at all raises httpx's error (`httpx.ReadTimeout`,
+`httpx.ConnectError`, ...), as before. `http=` takes your own `httpx.Client` / `httpx.AsyncClient` (headers, proxies,
+transport).
+
+Timeouts, retries and fail-open (`Basal` and `AsyncBasal` alike):
+
+```python
+def fail_open(error, questions):              # once the retries are spent: answers instead of an error
+    log.warning("basal: %s", error)
+    return {}                                 # every question unanswered (None), as a skipped one
+
+b = Basal(url, timeout=10, retries=2, backoff=0.5, fail_open=fail_open)
+b.yes_no(state, "Is it urgent?", timeout=2)   # this call's own timeout
+b.decide(state, questions, fail_open=False)   # this call raises instead
+```
+
+- `timeout` (default 60) is what each attempt may take; every method (`health`, `models` and `capabilities` too)
+  takes its own `timeout=` for that call.
+- `retries` (default 0) retries what `basal.client.retryable(error)` says a later attempt may get past: HTTP 429,
+  502, 503 (out of GPU memory, a server still starting, `--max-requests` in flight: code `OVERLOADED`), 504
+  (`--request-timeout`: code `TIMEOUT`, or a proxy), a timeout, and a connection refused or closed before the reply.
+  Decisions change nothing on the server, so a retry is safe. The n-th retry waits `backoff` x 2^(n-1) seconds, at
+  random between half and all of it (clients refused together do not come back together), plus the server's
+  `Retry-After` (basal-serve sends `Retry-After: 1` with `OVERLOADED` and 5 while it starts); a `Retry-After` over 60
+  seconds ends the retries.
+- `fail_open(error, questions)` (default off) returns the answers by question name for `decide` and the methods built
+  on it (one question is named `q`; `preset`, `guard` and `route` too); a question it leaves out answers `None`. It
+  is called for failures of the server or the connection (HTTP 429 and 5xx, a reply without answers, a timeout, no
+  connection); a request the server refuses as it is (422, 401 / 403 and other 4xx) still raises, as do `request`,
+  `models`, `capabilities` and `health`. In `AsyncBasal` it may be a coroutine function. A call's own `fail_open=` replaces the
+  client's, and `False` turns it off for that call.
 
 ### FP8 checkpoints (basal engine)
 

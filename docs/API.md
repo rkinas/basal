@@ -104,7 +104,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     cancelled, so its work still waiting for the engine is dropped. Nobody reads this answer (the same body with
     every error format and on `/v1/decisions`); it shows in `--ui` and in the logs of a proxy in front of the server.
   Every error body also has a `code`: `INVALID_REQUEST` (422), `OUT_OF_MEMORY` or `OVERLOADED` (503), `TIMEOUT` (504),
-  `INTERNAL_ERROR` (500) or `CLIENT_DISCONNECTED` (499).
+  `INTERNAL_ERROR` (500) or `CLIENT_DISCONNECTED` (499). The Python and TypeScript clients retry 429, 502, 503 and 504
+  with jittered backoff, after the `Retry-After` the server sends, when they are given `retries`
+  ([INSTALL.md](INSTALL.md), [clients/typescript](../clients/typescript/README.md)).
   A 422 adds `detail`, a one-item body-location validation error; `error` retains the message.
 - **Trace (3.0)**: with `"trace": true` the response gains `"trace": {"<question>": {"candidates", "probabilities",
   "chosen", "threshold", "action", "reason"}}`, one object per question of the request, and its `answers` are the same

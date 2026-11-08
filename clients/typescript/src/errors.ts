@@ -1,7 +1,9 @@
 /** What went wrong:
  *  - "validation" (422): the request is invalid and must be changed;
- *  - "unavailable" (503): the GPU ran out of memory, or the server is still starting; a retry later or on another server may succeed;
- *  - "server" (500 and other statuses; 429, 502 and 504, from a proxy or a router in front, are retryable);
+ *  - "unavailable" (503): the GPU ran out of memory, or the server is still starting or has --max-requests in flight
+ *    (code OVERLOADED, with Retry-After); a retry later or on another server may succeed;
+ *  - "server" (500 and other statuses; 429, 502 and 504, from a proxy or a router in front or past basal-serve's
+ *    --request-timeout, are retryable);
  *  - "timeout" / "network": no answer, or the response broke off (the request may or may not have run). */
 export type ErrorKind = "validation" | "unavailable" | "server" | "timeout" | "network";
 
@@ -18,8 +20,14 @@ export class BasalError extends Error {
   readonly type?: string;
   /** The raw response body. */
   readonly body?: string;
+  /** Seconds, the response's Retry-After (basal-serve sends one with 503 OVERLOADED and while it starts). */
+  readonly retryAfter?: number;
 
-  constructor(kind: ErrorKind, detail: string, opts: { status?: number; type?: string; body?: string; cause?: unknown } = {}) {
+  constructor(
+    kind: ErrorKind,
+    detail: string,
+    opts: { status?: number; type?: string; body?: string; retryAfter?: number; cause?: unknown } = {},
+  ) {
     super(opts.status !== undefined ? `basal: HTTP ${opts.status}: ${detail}` : `basal: ${detail}`, { cause: opts.cause });
     this.name = "BasalError";
     this.kind = kind;
@@ -27,17 +35,35 @@ export class BasalError extends Error {
     this.status = opts.status;
     this.type = opts.type;
     this.body = opts.body;
+    this.retryAfter = opts.retryAfter;
   }
 
-  /** True for the errors where the same request may succeed later (429, 502, 503, 504, timeout, network). */
+  /** True for the errors where the same request may succeed later (429, 502, 503, 504, timeout, network): those the
+   *  client's `retries` retry. */
   get retryable(): boolean {
     return this.kind === "unavailable" || this.kind === "timeout" || this.kind === "network" ||
       (this.status !== undefined && RETRYABLE.has(this.status));
   }
 }
 
-/** The error of a non-200 response. */
-export function errorFromResponse(status: number, text: string): BasalError {
+/** True for the errors `failOpen` answers: the server's or the network's (HTTP 429 and 5xx, a response that is not
+ *  JSON, a timeout, a network error). A request the server refuses as it is (422, 401 / 403, other 4xx) must change,
+ *  so it still throws. */
+export function failsOpen(e: BasalError): boolean {
+  return e.status === undefined || e.status === 429 || e.status < 400 || e.status >= 500;
+}
+
+/** A Retry-After header in seconds (a number of seconds or an HTTP date; never below 0), undefined without a valid
+ *  one. */
+export function retryAfterOf(value: string | null | undefined): number | undefined {
+  const v = (value ?? "").trim();
+  if (!v) return undefined;
+  const s = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v) ? Number(v) : (Date.parse(v) - Date.now()) / 1000;
+  return Number.isFinite(s) ? Math.max(0, s) : undefined;
+}
+
+/** The error of a non-200 response; retryAfter: its Retry-After in seconds. */
+export function errorFromResponse(status: number, text: string, retryAfter?: number): BasalError {
   let detail = text;
   let type: string | undefined;
   try {
@@ -52,5 +78,5 @@ export function errorFromResponse(status: number, text: string): BasalError {
     // not JSON: the text is the detail
   }
   const kind: ErrorKind = status === 422 ? "validation" : status === 503 ? "unavailable" : "server";
-  return new BasalError(kind, detail, { status, type, body: text });
+  return new BasalError(kind, detail, { status, type, body: text, retryAfter });
 }

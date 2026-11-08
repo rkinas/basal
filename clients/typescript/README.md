@@ -17,7 +17,8 @@ cd clients/typescript && npm install && npm run build      # dist/
 ```ts
 import { Basal, imageFromBytes } from "basal-client";
 
-const basal = new Basal({ url: "http://127.0.0.1:8000" });   // apiKey, timeout (s), earlyExit, facts, headers, fetch
+const basal = new Basal({ url: "http://127.0.0.1:8000" });   // apiKey, timeout (s), retries, backoff, failOpen,
+                                                              // earlyExit, facts, headers, fetch
 
 // one question
 const a = await basal.choice(ticket, "Which department should handle this?", {
@@ -46,22 +47,54 @@ full.usage.skipped;
 ```
 
 Per-request fields (`facts`, `think`, `early_exit`, `lang`, `detail`, `media`, `images`, and any other field, sent
-as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel. Question fields `ask_if`,
+as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel, and the call's own `timeout`
+and `failOpen` (below). Question fields `ask_if`,
 `depends_on`, `coverage`, `max_error`, `option_keys` and `evidence` are in the types, as are rank questions
 (`{type: "rank", instructions: "Does {candidate} ...?", candidates}`, answered with a `RankAnswer`) and the
 answers of basal-router `--fallback` (`answered_by: "fallback"`: probabilities and confidence may be null). `basal.models()` and
 `basal.health()` read `GET /v1/models` and `GET /health`; `basal.capabilities()` reads `GET /v1/capabilities` (basal 3.0
 servers: question types, options, request fields and limits).
 
+## Timeouts, retries and fail-open
+
+```ts
+const basal = new Basal({
+  url, timeout: 10,                   // seconds each attempt may take, the body included (default 60)
+  retries: 2, backoff: 0.5,           // retry 429, 502, 503, 504, timeouts and network errors (default: no retries)
+  failOpen: (error, questions) => {   // once the retries are spent: answers instead of an error (default: off)
+    console.warn(`basal: ${error.message}`);
+    return {};                        // every question unanswered (null), as a skipped one
+  },
+});
+await basal.yesNo(ticket, "Is it urgent?", {}, { timeout: 2 });   // this call's own timeout
+await basal.decide(ticket, questions, { failOpen: false });       // this call throws instead
+```
+
+- `timeout` is what each attempt may take; a call's own `timeout` (also `models(signal, { timeout })`,
+  `capabilities(signal, { timeout })` and `health(signal, { timeout })`) overrides the client's for that call.
+- `retries` retries the errors whose `retryable` is true: HTTP 429, 502, 503 (out of GPU memory, a server still
+  starting, `--max-requests` in flight: code `OVERLOADED`), 504 (`--request-timeout`: code `TIMEOUT`, or a proxy), a
+  timeout and a network error. Decisions change nothing on the server, so a retry is safe. The n-th retry waits
+  `backoff` × 2^(n-1) seconds, at random between half and all of it (clients refused together do not come back
+  together), plus the server's `Retry-After` (basal-serve sends `Retry-After: 1` with `OVERLOADED` and 5 while it
+  starts). A `Retry-After` over 60 seconds ends the retries. Your `signal` also cancels a wait.
+- `failOpen(error, questions)` returns the answers by question name for `decide()` and the methods built on it
+  (`choice`, `yesNo`, `score`, `preset`, `guard`, `route`; their questions are named `q` for one question). A
+  question it leaves out answers `null`. It is called for failures of the server or the network (HTTP 429 and 5xx, a
+  response that is not JSON, a timeout, a network error); a request the server refuses as it is (422, 401 / 403 and
+  other 4xx) still throws, as do `request()`, `models()`, `capabilities()` and `health()`, and so does your own
+  abort. It may be `async`; a call's own `failOpen` replaces the client's, and `false` turns it off for that call.
+
 ## Errors
 
-Every failure throws a `BasalError` with `kind`, `status`, `detail` (the server's message) and `retryable`:
+Every failure throws a `BasalError` with `kind`, `status`, `detail` (the server's message), `retryable` and
+`retryAfter` (seconds, the response's `Retry-After`):
 
 | kind | when | retryable |
 |---|---|---|
 | `validation` | HTTP 422: the request must change | no |
 | `unavailable` | HTTP 503: the GPU ran out of memory, or the server is still starting | yes |
-| `server` | HTTP 500 and any other status | only 429, 502 and 504 (a proxy or router in front) |
+| `server` | HTTP 500 and any other status | only 429, 502 and 504 (a proxy or router in front, `--request-timeout`) |
 | `timeout`, `network` | no answer, or the response broke off (`timeout` covers the body too) | yes |
 
 Both error formats (`{"error": "..."}` and `basal-serve --error-format openai`) are read. A request you cancel with
@@ -78,7 +111,8 @@ BASAL_PYTHON=/path/to/env/bin/python npm test
 ```
 
 The stub reads the probabilities from weights written at the end of each option (`"first ~0.6"`); the tests use that
-to know the answer they expect. `python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
+to know the answer they expect. `test/retries.test.mjs` runs the timeouts, retries and fail-open against a scripted
+`node:http` server (statuses with `Retry-After`, slow answers, connections closed before an answer). `python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
 from `basal/presets.py`: the fixture holds the Python presets and the answers of its `lang_of`, `guard` and `route` on
 shared cases, which these tests compare `langOf`, `guard` and `route` with. A Python test
 (`tests/test_ts_presets.py`) fails when a change of `basal/presets.py` has not been regenerated into both files.

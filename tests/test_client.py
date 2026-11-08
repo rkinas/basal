@@ -1,6 +1,6 @@
 """basal.client: the request body of every question type, client defaults and request fields, the server's status codes
-as exceptions (a retry on 503 only), and AsyncBasal end to end through the app of basal-serve (http_app) with its
-batching worker and a stub engine. Then against other /v1/systemone servers of the same request shape (answers in the
+as exceptions (retries: tests/test_client_retries.py), and AsyncBasal end to end through the app of basal-serve
+(http_app) with its batching worker and a stub engine. Then against other /v1/systemone servers of the same request shape (answers in the
 shapes of vLLM's structured-diffusion example): the request bodies, the bearer token, noul answers that carry only
 "noul", and that basal-serve's answers come back unchanged."""
 import asyncio
@@ -89,7 +89,7 @@ def test_status_codes_are_exceptions(status, cls):
     assert e.value.status == status and isinstance(e.value, RuntimeError)  # the 2.4 client raised RuntimeError
 
 
-def test_only_out_of_memory_is_retried():
+def test_a_503_is_retried_and_a_422_is_not():
     sent, handler = recording(statuses=[503, 503])
     assert client(handler, retries=2).yes_no(STATE, "Late?") == {"n": "q"} and len(sent) == 3
     sent, handler = recording(statuses=[503, 503])

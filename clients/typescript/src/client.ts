@@ -1,4 +1,4 @@
-import { BasalError, errorFromResponse } from "./errors.js";
+import { BasalError, errorFromResponse, failsOpen, retryAfterOf } from "./errors.js";
 import { guard, route } from "./guard.js";
 import { PRESETS } from "./presets.js";
 import type {
@@ -21,13 +21,33 @@ import type {
   ScoreAnswer,
 } from "./types.js";
 
+/** What a decision call answers instead of throwing (`failOpen`): the answers by question name, from the error and the
+ *  call's questions. A question it leaves out answers null, as a skipped one. */
+export type FailOpen = (
+  error: BasalError,
+  questions: Questions,
+) => Record<string, Answer | null> | Promise<Record<string, Answer | null>>;
+
 export interface BasalOptions {
   /** Default "http://127.0.0.1:8000". */
   url?: string;
   /** Sends "Authorization: Bearer <key>" (servers behind a proxy, other /v1/systemone servers). */
   apiKey?: string;
-  /** Seconds, default 60: the whole call, the response body included (a number > 0). */
+  /** Seconds, default 60: what each attempt of a call may take, the response body included (a number > 0); a call's
+   *  own `timeout` overrides it. */
   timeout?: number;
+  /** Default 0: retries of a call that failed in a way a later attempt may get past (`retryable`: HTTP 429, 502, 503
+   *  or 504, a timeout, a network error). */
+  retries?: number;
+  /** Seconds, default 0.5: the n-th retry waits backoff × 2^(n-1), at random between half and all of it, plus the
+   *  server's Retry-After (basal-serve sends one with 503 OVERLOADED and while it starts). A Retry-After over 60 s
+   *  ends the retries. */
+  backoff?: number;
+  /** Off by default: once the retries are spent, decide() and the methods built on it answer `failOpen(error,
+   *  questions)` instead of throwing, for failures of the server or the network (HTTP 429 and 5xx, a response that is
+   *  not JSON, a timeout, a network error). A request the server refuses as it is (422, 401 / 403, other 4xx) still
+   *  throws, as do request(), models(), capabilities() and health(). */
+  failOpen?: FailOpen;
   /** Default early_exit of every request (--mode fast-exit servers, basal-1.0). */
   earlyExit?: RequestOptions["early_exit"];
   /** Default facts of every request: "auto" appends computed calendar / arithmetic facts to a Polish state. */
@@ -98,12 +118,58 @@ export function imageFromBytes(bytes: Uint8Array, contentType = "image/png"): Im
   return `data:${contentType};base64,${btoa(bin)}`;
 }
 
-type CallOptions = RequestOptions & { signal?: AbortSignal };
+/** Options of one call: request fields (sent as they are), a `signal` to cancel it (the backoff waits too), and its own
+ *  `timeout` in seconds (each attempt; else the client's). */
+export type CallOptions = RequestOptions & { signal?: AbortSignal; timeout?: number };
+/** decide() and the methods built on it: also the call's own `failOpen` (false: none; else the client's). */
+export type DecideOptions = CallOptions & { failOpen?: FailOpen | false };
+
+const MAX_WAIT = 60;  // seconds: the longest wait before a retry; a longer Retry-After ends the retries
+
+/** Whole milliseconds of a timeout in seconds (AbortSignal.timeout takes whole milliseconds). */
+function timeoutMs(timeout: unknown): number {
+  if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2 ** 32 - 1)
+    throw new RangeError(`timeout: a number of seconds > 0 (49 days at most), not ${String(timeout)}`);
+  return Math.max(1, Math.round(timeout * 1000));
+}
+
+/** Seconds to wait after failed attempt `attempt` (0: the first): backoff × 2^attempt, at random between half and all
+ *  of it (clients that failed together do not come back together), plus the server's Retry-After; undefined (no
+ *  retry) when the Retry-After is longer than 60 s. */
+export function retryWait(attempt: number, backoff: number, retryAfter?: number): number | undefined {
+  if (retryAfter !== undefined && retryAfter > MAX_WAIT) return undefined;
+  const step = Math.min(backoff * 2 ** Math.min(attempt, 64), MAX_WAIT);
+  return (retryAfter ?? 0) + step / 2 + Math.random() * (step / 2);
+}
+
+/** Waits ms, or rejects with the reason of `signal` when it aborts first. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const stop = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", stop);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", stop, { once: true });
+  });
+}
+
+function checkFailOpen(f: unknown, what: string): void {
+  if (f !== undefined && f !== false && typeof f !== "function")
+    throw new TypeError(`${what}: a function (error, questions) => answers, not ${String(f)}`);
+}
 
 export class Basal {
   readonly url: string;
   readonly origin: string;
   private readonly timeoutMs: number;
+  private readonly retries: number;
+  private readonly backoff: number;
+  private readonly failOpen?: FailOpen;
   private readonly headers: Record<string, string>;
   private readonly fetchImpl: typeof fetch;
   private readonly defaults: RequestOptions;
@@ -111,10 +177,16 @@ export class Basal {
   constructor(options: BasalOptions = {}) {
     this.origin = (options.url ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
     this.url = `${this.origin}/v1/systemone`;
-    const timeout = options.timeout ?? 60;
-    if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2 ** 32 - 1)
-      throw new RangeError(`timeout: a number of seconds > 0 (49 days at most), not ${String(timeout)}`);
-    this.timeoutMs = Math.max(1, Math.round(timeout * 1000));  // AbortSignal.timeout takes whole milliseconds
+    this.timeoutMs = timeoutMs(options.timeout ?? 60);
+    const retries = options.retries ?? 0;
+    if (!Number.isInteger(retries) || retries < 0) throw new RangeError(`retries: an integer >= 0, not ${String(retries)}`);
+    const backoff = options.backoff ?? 0.5;
+    if (typeof backoff !== "number" || !Number.isFinite(backoff) || backoff < 0)
+      throw new RangeError(`backoff: a number of seconds >= 0, not ${String(backoff)}`);
+    checkFailOpen(options.failOpen, "failOpen");
+    this.retries = retries;
+    this.backoff = backoff;
+    this.failOpen = options.failOpen || undefined;
     this.headers = { "content-type": "application/json", ...(options.headers ?? {}) };
     if (options.apiKey) this.headers["authorization"] = `Bearer ${options.apiKey}`;
     this.fetchImpl = options.fetch ?? ((...a) => fetch(...a));
@@ -123,8 +195,30 @@ export class Basal {
     if (options.facts) this.defaults.facts = options.facts;
   }
 
-  private async call(method: "GET" | "POST", path: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
-    const timeout = AbortSignal.timeout(this.timeoutMs);
+  /** One call: attempts until one succeeds, the error is not retryable or the retries are spent (then it throws). */
+  private async call(
+    method: "GET" | "POST",
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    timeout?: number,
+  ): Promise<unknown> {
+    const ms = timeout === undefined ? this.timeoutMs : timeoutMs(timeout);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.attempt(method, path, body, signal, ms);
+      } catch (e) {
+        const wait = e instanceof BasalError && e.retryable && attempt < this.retries
+          ? retryWait(attempt, this.backoff, e.retryAfter) : undefined;
+        if (wait === undefined) throw e;
+        await pause(wait * 1000, signal);
+      }
+    }
+  }
+
+  private async attempt(method: "GET" | "POST", path: string, body: unknown, signal: AbortSignal | undefined,
+    ms: number): Promise<unknown> {
+    const timeout = AbortSignal.timeout(ms);
     const sig = signal ? AbortSignal.any([signal, timeout]) : timeout;
     let r: Response;
     let text: string;
@@ -137,11 +231,11 @@ export class Basal {
       });
       text = await r.text();
     } catch (e) {
-      if (timeout.aborted) throw new BasalError("timeout", `no answer in ${this.timeoutMs / 1000} s`, { cause: e });
+      if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
       if (signal?.aborted) throw e;
       throw new BasalError("network", e instanceof Error ? e.message : String(e), { cause: e });
     }
-    if (r.status !== 200) throw errorFromResponse(r.status, text);
+    if (r.status !== 200) throw errorFromResponse(r.status, text, retryAfterOf(r.headers?.get("retry-after")));
     try {
       return JSON.parse(text);
     } catch (e) {
@@ -149,22 +243,35 @@ export class Basal {
     }
   }
 
-  /** The whole response of POST /v1/systemone: model, answers and usage. */
+  /** The whole response of POST /v1/systemone: model, answers and usage (it throws on failure; no `failOpen`). */
   async request<const Q extends Questions>(
     state: unknown,
     questions: Q,
     options: CallOptions = {},
   ): Promise<DecisionResponse<AnswersFor<Q>>> {
-    const { signal, ...fields } = options;
+    const { signal, timeout, failOpen: _, ...fields } = options as DecideOptions;
     const body = { state, questions, ...this.defaults, ...fields };
-    const res = (await this.call("POST", "/v1/systemone", body, signal)) as DecisionResponse;
+    const res = (await this.call("POST", "/v1/systemone", body, signal, timeout)) as DecisionResponse;
     const answers = Object.fromEntries(Object.entries(res.answers ?? {}).map(([k, a]) => [k, complete(a)]));
     return { ...res, answers } as DecisionResponse<AnswersFor<Q>>;
   }
 
-  /** The answers to named questions about `state` (text or JSON). A question skipped by ask_if has the answer null. */
-  async decide<const Q extends Questions>(state: unknown, questions: Q, options: CallOptions = {}): Promise<AnswersFor<Q>> {
-    return (await this.request(state, questions, options)).answers;
+  /** The answers to named questions about `state` (text or JSON). A question skipped by ask_if has the answer null.
+   *  With `failOpen` (the call's, else the client's), a failure of the server or the network answers what it returns. */
+  async decide<const Q extends Questions>(state: unknown, questions: Q, options: DecideOptions = {}): Promise<AnswersFor<Q>> {
+    const { failOpen, ...call } = options;
+    checkFailOpen(failOpen, "failOpen");
+    try {
+      return (await this.request(state, questions, call)).answers;
+    } catch (e) {
+      const f = failOpen === undefined ? this.failOpen : failOpen || undefined;
+      if (!f || !(e instanceof BasalError) || !failsOpen(e)) throw e;
+      const given: unknown = await f(e, questions);
+      if (!given || typeof given !== "object" || Array.isArray(given))
+        throw new TypeError(`failOpen must return the answers by question name, not ${String(given)}`, { cause: e });
+      const answers = { ...Object.fromEntries(Object.keys(questions).map((k) => [k, null])), ...given };
+      return Object.fromEntries(Object.entries(answers).map(([k, a]) => [k, complete(a)])) as AnswersFor<Q>;
+    }
   }
 
   /** One choice question. `criteria`: {key: description}, or a list of keys. Through basal-router --fallback the
@@ -173,7 +280,7 @@ export class Basal {
     state: unknown,
     question: string,
     criteria: Criteria,
-    extra: { coverage?: number; max_error?: number; option_keys?: "show" | "hide" } & CallOptions = {},
+    extra: { coverage?: number; max_error?: number; option_keys?: "show" | "hide" } & DecideOptions = {},
   ): Promise<ChoiceAnswer | FallbackChoiceAnswer> {
     const { coverage, max_error, option_keys, ...options } = extra;
     // basal-serve reads a list of keys as the map {key: null}; other servers need the map
@@ -187,7 +294,7 @@ export class Basal {
     state: unknown,
     question: string,
     sides: { yes?: string; no?: string } = {},
-    extra: { coverage?: number; max_error?: number } & CallOptions = {},
+    extra: { coverage?: number; max_error?: number } & DecideOptions = {},
   ): Promise<NoulAnswer> {
     const { coverage, max_error, ...options } = extra;
     const criteria: Record<string, string> = {};
@@ -202,7 +309,7 @@ export class Basal {
     state: unknown,
     question: string,
     levels: string[],
-    extra: { coverage?: number; max_error?: number } & CallOptions = {},
+    extra: { coverage?: number; max_error?: number } & DecideOptions = {},
   ): Promise<ScoreAnswer> {
     const { coverage, max_error, ...options } = extra;
     const q = defined({ type: "score", instructions: question, criteria: levels, coverage, max_error });
@@ -210,43 +317,59 @@ export class Basal {
   }
 
   /** The answers to a ready question set ("triage", "moderation", "compliance") about `state`. */
-  async preset(state: string, name: string, lang?: "pl" | "en", maxError?: number): Promise<Record<string, Answer | null>> {
-    return this.decide(state, presetQuestions(name, lang, state, maxError));
+  async preset(
+    state: string,
+    name: string,
+    lang?: "pl" | "en",
+    maxError?: number,
+    options: DecideOptions = {},
+  ): Promise<Record<string, Answer | null>> {
+    return this.decide(state, presetQuestions(name, lang, state, maxError), options);
   }
 
   /** Runs the "guard_input" / "guard_output" battery on `state` and decides pass / review / block / support
    *  (see guard() in basal/presets.py). `maxError` takes the thresholds from the model's calibration. */
   async guard(
     state: string,
-    opts: { kind?: "input" | "output"; policy?: string | GuardPolicy; lang?: "pl" | "en"; maxError?: number } = {},
+    opts: { kind?: "input" | "output"; policy?: string | GuardPolicy; lang?: "pl" | "en"; maxError?: number } &
+      CallFlow = {},
   ): Promise<GuardDecision & { answers: Record<string, Answer | null> }> {
-    const answers = await this.preset(state, `guard_${opts.kind ?? "input"}`, opts.lang, opts.maxError);
+    const answers = await this.preset(state, `guard_${opts.kind ?? "input"}`, opts.lang, opts.maxError, flow(opts));
     return { ...guard(answers, opts.policy ?? "strict", opts.maxError, opts.kind ?? "input"), answers };
   }
 
   /** Runs "route_intent" on `state`: the intent, or "human" on low confidence or abstain. */
   async route(
     state: string,
-    opts: { lang?: "pl" | "en"; minConfidence?: number; maxError?: number } = {},
+    opts: { lang?: "pl" | "en"; minConfidence?: number; maxError?: number } & CallFlow = {},
   ): Promise<RouteDecision & { answers: Record<string, Answer | null> }> {
-    const answers = await this.preset(state, "route_intent", opts.lang, opts.maxError);
+    const answers = await this.preset(state, "route_intent", opts.lang, opts.maxError, flow(opts));
     return { ...route(answers, opts.minConfidence, opts.maxError), answers };
   }
 
-  /** GET /v1/models. */
-  async models(signal?: AbortSignal): Promise<ModelInfo[]> {
-    return ((await this.call("GET", "/v1/models", undefined, signal)) as { models: ModelInfo[] }).models;
+  /** GET /v1/models; `options.timeout`: of this call. */
+  async models(signal?: AbortSignal, options: { timeout?: number } = {}): Promise<ModelInfo[]> {
+    return ((await this.call("GET", "/v1/models", undefined, signal, options.timeout)) as { models: ModelInfo[] }).models;
   }
 
-  /** GET /v1/capabilities (basal 3.0 servers): question types, options, request fields and limits. */
-  async capabilities(signal?: AbortSignal): Promise<Capabilities> {
-    return (await this.call("GET", "/v1/capabilities", undefined, signal)) as Capabilities;
+  /** GET /v1/capabilities (basal 3.0 servers): question types, options, request fields and limits.
+   *  `options.timeout`: of this call. */
+  async capabilities(signal?: AbortSignal, options: { timeout?: number } = {}): Promise<Capabilities> {
+    return (await this.call("GET", "/v1/capabilities", undefined, signal, options.timeout)) as Capabilities;
   }
 
-  /** GET /health: how many decision requests run and wait; both 0: the server is idle. */
-  async health(signal?: AbortSignal): Promise<Health> {
-    return (await this.call("GET", "/health", undefined, signal)) as Health;
+  /** GET /health: how many decision requests run and wait; both 0: the server is idle. `options.timeout`: of this
+   *  call. */
+  async health(signal?: AbortSignal, options: { timeout?: number } = {}): Promise<Health> {
+    return (await this.call("GET", "/health", undefined, signal, options.timeout)) as Health;
   }
+}
+
+/** What guard() and route() pass on to their call: its signal, timeout and failOpen. */
+type CallFlow = { signal?: AbortSignal; timeout?: number; failOpen?: FailOpen | false };
+
+function flow(o: CallFlow): DecideOptions {
+  return defined({ signal: o.signal, timeout: o.timeout, failOpen: o.failOpen });
 }
 
 function defined<T extends Record<string, unknown>>(o: T): T {

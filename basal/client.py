@@ -14,10 +14,22 @@ response (with "usage"). Keyword options of a method go into the question ("opti
 request fields ("facts", "lang", "think", "media", ...) are client defaults or keywords of decide.
 
 Errors follow the server's status codes, all a BasalError (a RuntimeError) with .status: InvalidRequest (422, change the
-request), OutOfMemory (503, the GPU ran out of memory; retried `retries` times, waiting backoff, 2 x backoff, ...),
-NotReady (an OutOfMemory: a 503 of a server still starting or with --max-requests in flight, or of a router with no
-replica ready; retried the same way), AuthError (a ServerError: 401 / 403, a missing, wrong or not permitted API key) and ServerError (500 and any
-other status). The message is the server's error text (an OpenAI-style error: "<type>: <message>").
+request), OutOfMemory (503, the GPU ran out of memory), NotReady (an OutOfMemory: a 503 of a server still starting or
+with --max-requests in flight, or of a router with no replica ready), AuthError (a ServerError: 401 / 403, a missing,
+wrong or not permitted API key) and ServerError (500 and any other status). The message is the server's error text (an
+OpenAI-style error: "<type>: <message>"). No answer at all (a timeout, a connection refused or closed before the reply)
+raises httpx's error, as before.
+
+Timeouts, retries and fail-open: `timeout` (seconds, default 60) is what each attempt of a call may take, and every
+method takes its own `timeout=` for that call. `retries` (default 0) retries a call that failed in a way a later
+attempt may get past (`retryable`: HTTP 429, 502, 503 or 504, a timeout, a connection refused or closed before the
+reply); the n-th retry waits backoff x 2^(n-1) seconds, at random between half and all of it, plus the server's
+Retry-After when it sends one (basal-serve does with 503 OVERLOADED and while it starts). `fail_open` (off by default)
+answers instead of raising: fail_open(error, questions) is called once the retries are spent and returns the answers
+by question name (a question it leaves out answers None, as a skipped one); it is called for failures of the server
+or the connection (HTTP 429 and 5xx, a reply without answers, a timeout, no connection), while a request the server
+refuses as it is (422, 401 / 403 and other 4xx) still raises. It applies to decide and the methods built on it;
+request, models, capabilities and health raise.
 
 It also talks to other servers of the same /v1/systemone request shape, such as vLLM's structured-diffusion example
 (examples/features/structured_diffusion): `api_key` sends "Authorization: Bearer <key>", choice criteria given as a
@@ -26,9 +38,19 @@ gets "probabilities" and "confidence" from it, as basal-serve computes them. The
 not calibrated by basal: basal's certified thresholds (max_error) do not apply to them.
 """
 import asyncio
+import datetime
+import email.utils
+import inspect
+import math
+import random
 import time
 
 import httpx
+
+RETRIED_STATUS = frozenset((429, 502, 503, 504))  # too many requests, a gateway without its server, unavailable, too late
+RETRIED_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)  # a timeout, no connection, or
+#                                                                                           one closed before the reply
+MAX_WAIT = 60.0  # seconds: the longest wait before a retry; a longer Retry-After ends the retries
 
 
 def complete(answer):
@@ -41,9 +63,18 @@ def complete(answer):
 
 
 class BasalError(RuntimeError):
-    def __init__(self, status, message):
+    """A failed request: .status, the HTTP status; .retry_after, the seconds of the reply's Retry-After (None without
+    one)."""
+
+    def __init__(self, status, message, retry_after=None):
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
+
+    @property
+    def retryable(self):
+        """True for HTTP 429, 502, 503 and 504: a later attempt may succeed (what `retries` retries)."""
+        return self.status in RETRIED_STATUS
 
 
 class InvalidRequest(BasalError):
@@ -68,6 +99,80 @@ class NotReady(OutOfMemory):
     and retried the same way."""
 
 
+def retryable(e):
+    """True for a failure a later attempt of the same request may get past, which `retries` retries: a BasalError of
+    HTTP 429, 502, 503 or 504, or httpx's timeout or connection error (refused, or closed before the reply)."""
+    return isinstance(e, BasalError) and e.retryable or isinstance(e, RETRIED_ERRORS)
+
+
+def fails_open(e):
+    """True for a failure `fail_open` answers: the server's or the connection's (HTTP 429 and 5xx, a reply that is not
+    JSON or has no answers, a timeout, no connection). A request the server refuses as it is (422, 401 / 403 and any
+    other 4xx) must change, so it still raises."""
+    if isinstance(e, BasalError):
+        return not 400 <= e.status < 500 or e.status == 429
+    return isinstance(e, RETRIED_ERRORS)
+
+
+def _retry_after(r):
+    """The reply's Retry-After in seconds (a number of seconds or an HTTP date; never below 0), None without a valid
+    one."""
+    v = r.headers.get("retry-after", "").strip()
+    if not v:
+        return None
+    try:
+        s = float(v)
+    except ValueError:
+        try:
+            d = email.utils.parsedate_to_datetime(v)
+        except (TypeError, ValueError, IndexError):
+            return None
+        if d.tzinfo is None:  # a date without a zone ("-0000") is UTC, as HTTP dates are
+            d = d.replace(tzinfo=datetime.timezone.utc)
+        s = d.timestamp() - time.time()
+    return max(0.0, s) if math.isfinite(s) else None
+
+
+def _wait(attempt, backoff, retry_after=None):
+    """Seconds to wait after failed attempt `attempt` (0: the first): backoff x 2^attempt, at random between half and
+    all of it (clients that failed together do not come back together), plus the server's Retry-After; None (no
+    retry) when the Retry-After is longer than MAX_WAIT."""
+    if retry_after is not None and retry_after > MAX_WAIT:
+        return None
+    step = min(backoff * 2.0 ** min(attempt, 64), MAX_WAIT)
+    return (retry_after or 0.0) + random.uniform(step / 2, step)
+
+
+def _pause(seconds):
+    time.sleep(seconds)
+
+
+async def _apause(seconds):
+    await asyncio.sleep(seconds)
+
+
+def _timeout(timeout):
+    """A call's own timeout for httpx: seconds > 0 or an httpx.Timeout."""
+    if isinstance(timeout, httpx.Timeout):
+        return timeout
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout < math.inf:
+        raise ValueError(f"timeout must be a number of seconds > 0, not {timeout!r}")
+    return timeout
+
+
+def _fail_open_of(f):
+    if f is not None and f is not False and not callable(f):
+        raise TypeError(f"fail_open must be a function (error, questions) -> answers, None or False, not {f!r}")
+    return f
+
+
+def _opened(e, questions, answers):
+    """The answers fail_open returned, by question name; a question it leaves out answers None."""
+    if not isinstance(answers, dict):
+        raise TypeError(f"fail_open must return the answers by question name, not {type(answers).__name__}") from e
+    return {**dict.fromkeys(questions), **answers}
+
+
 def _error(r):
     try:
         data = r.json()
@@ -87,7 +192,7 @@ def _error(r):
         cls = NotReady if starting else OutOfMemory
     else:
         cls = {422: InvalidRequest}.get(r.status_code, ServerError)
-    return cls(r.status_code, message)
+    return cls(r.status_code, message, _retry_after(r))
 
 
 def _json(r):
@@ -172,114 +277,150 @@ class _Client:
     """What Basal and AsyncBasal share: the request body and one method per question type (in AsyncBasal each
     returns a coroutine)."""
 
-    def __init__(self, url, early_exit, facts, lang, retries, backoff):
+    def __init__(self, url, early_exit, facts, lang, retries, backoff, fail_open):
         self.base = url.rstrip("/")
         self.url = self.base + "/v1/systemone"
         self.defaults = {k: v for k, v in (("early_exit", early_exit), ("facts", facts), ("lang", lang)) if v}
-        if not isinstance(retries, int) or retries < 0:
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise ValueError(f"retries must be an integer >= 0, not {retries!r}")
+        if isinstance(backoff, bool) or not isinstance(backoff, (int, float)) or not 0 <= backoff < math.inf:
+            raise ValueError(f"backoff must be a number of seconds >= 0, not {backoff!r}")
         self.retries, self.backoff = retries, backoff
+        self.fail_open = _fail_open_of(fail_open) or None
 
     def _body(self, state, questions, fields):
         return {"state": state, "questions": questions, **self.defaults,
                 **{k: v for k, v in fields.items() if v is not None}}
 
-    def choice(self, state, question, criteria, **opts):
-        return self._one(state, choice(question, criteria, **opts))
+    def _call(self, kw, timeout):
+        """The keywords of one HTTP request: the API key, and the call's own timeout (else the http client's)."""
+        if self.auth:
+            kw["headers"] = {**self.auth, **kw.get("headers", {})}
+        if timeout is not None:
+            kw["timeout"] = _timeout(timeout)
+        return kw
 
-    def yes_no(self, state, question, true=None, false=None, **opts):
-        return self._one(state, yes_no(question, true, false, **opts))
+    def _retry(self, e, attempt):
+        """The seconds to wait before another attempt after error e of attempt `attempt`, or None: e is raised."""
+        if attempt >= self.retries or not retryable(e):
+            return None
+        return _wait(attempt, self.backoff, getattr(e, "retry_after", None))
 
-    def score(self, state, question, levels, **opts):
-        return self._one(state, score(question, levels, **opts))
+    def _opener(self, e, fail_open):
+        """The fail_open that answers error e of a decision call (the call's own, else the client's), or None."""
+        f = self.fail_open if _fail_open_of(fail_open) is None else fail_open
+        return f if f and fails_open(e) else None
 
-    def multi(self, state, question, labels, **opts):
-        return self._one(state, multi(question, labels, **opts))
+    def choice(self, state, question, criteria, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, choice(question, criteria, **opts), timeout, fail_open)
 
-    def act(self, state, question, outcomes, costs, **opts):
-        return self._one(state, act(question, outcomes, costs, **opts))
+    def yes_no(self, state, question, true=None, false=None, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, yes_no(question, true, false, **opts), timeout, fail_open)
 
-    def tool(self, state, tools, question=None, **opts):
-        return self._one(state, tool(tools, question, **opts))
+    def score(self, state, question, levels, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, score(question, levels, **opts), timeout, fail_open)
 
-    def rank(self, state, question, candidates, **opts):
-        return self._one(state, rank(question, candidates, **opts))
+    def multi(self, state, question, labels, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, multi(question, labels, **opts), timeout, fail_open)
 
-    def classify(self, state, labels, **opts):
-        return self._one(state, classify(labels, **opts))
+    def act(self, state, question, outcomes, costs, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, act(question, outcomes, costs, **opts), timeout, fail_open)
 
-    def verify(self, state, claims, **opts):
-        return self._one(state, verify(claims, **opts))
+    def tool(self, state, tools, question=None, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, tool(tools, question, **opts), timeout, fail_open)
 
-    def compress(self, state, question=None, **opts):
-        return self._one(state, compress(question, **opts))
+    def rank(self, state, question, candidates, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, rank(question, candidates, **opts), timeout, fail_open)
 
-    def extract(self, state, schema, **opts):
-        return self._one(state, extract(schema, **opts))
+    def classify(self, state, labels, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, classify(labels, **opts), timeout, fail_open)
+
+    def verify(self, state, claims, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, verify(claims, **opts), timeout, fail_open)
+
+    def compress(self, state, question=None, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, compress(question, **opts), timeout, fail_open)
+
+    def extract(self, state, schema, *, timeout=None, fail_open=None, **opts):
+        return self._one(state, extract(schema, **opts), timeout, fail_open)
 
 
 class Basal(_Client):
     """A blocking client. http: an httpx.Client of your own (headers, transport, proxies); timeout and transport apply
-    otherwise. api_key: sent as "Authorization: Bearer <key>"."""
+    otherwise. api_key: sent as "Authorization: Bearer <key>". timeout, retries, backoff and fail_open: the module's
+    docstring."""
 
     def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
-                 backoff=0.5, http=None, transport=None, api_key=None):
-        super().__init__(url, early_exit, facts, lang, retries, backoff)
+                 backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
+        super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         self.http = http or httpx.Client(timeout=timeout, transport=transport)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
-    def _send(self, method, url, **kw):
-        if self.auth:
-            kw["headers"] = {**self.auth, **kw.get("headers", {})}
+    def _send(self, method, url, timeout=None, **kw):
+        kw = self._call(kw, timeout)
         for attempt in range(self.retries + 1):
-            r = self.http.request(method, url, **kw)
-            if r.status_code == 200:
-                return _json(r)
-            e = _error(r)
-            if not isinstance(e, OutOfMemory) or attempt == self.retries:
+            try:
+                r = self.http.request(method, url, **kw)
+            except RETRIED_ERRORS as exc:
+                e = exc
+            else:
+                if r.status_code == 200:
+                    return _json(r)
+                e = _error(r)
+            wait = self._retry(e, attempt)
+            if wait is None:
                 raise e
-            time.sleep(self.backoff * 2 ** attempt)
+            _pause(wait)
 
-    def request(self, body):
+    def request(self, body, *, timeout=None):
         """The whole response to a request body (answers, model, usage)."""
-        return self._send("POST", self.url, json=body)
+        return self._send("POST", self.url, timeout, json=body)
 
-    def decide(self, state, questions, **fields):
-        """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, ...)."""
-        return {k: complete(a) for k, a in _answers(self.request(self._body(state, questions, fields))).items()}
+    def decide(self, state, questions, *, timeout=None, fail_open=None, **fields):
+        """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, ...). timeout: of
+        this call; fail_open: of this call (False: none), else the client's."""
+        try:
+            answers = _answers(self.request(self._body(state, questions, fields), timeout=timeout))
+        except (BasalError, httpx.TransportError) as e:
+            f = self._opener(e, fail_open)
+            if f is None:
+                raise
+            answers = _opened(e, questions, f(e, questions))
+        return {k: complete(a) for k, a in answers.items()}
 
-    def _one(self, state, q):
-        return self.decide(state, {"q": q})["q"]
+    def _one(self, state, q, timeout=None, fail_open=None):
+        return self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open)["q"]
 
-    def preset(self, state, name, lang=None, max_error=None):
+    def preset(self, state, name, lang=None, max_error=None, *, timeout=None, fail_open=None):
         """The answers to a ready question set (basal/presets.py: triage, moderation, compliance, guard_input,
         guard_output, route_intent) about state; max_error adds the abstain flag to every answer. The wording is in
         `lang`, else the client's `lang`, else the language of the state."""
         from .presets import questions
-        return self.decide(state, questions(name, lang or self.defaults.get("lang"), state, max_error))
+        return self.decide(state, questions(name, lang or self.defaults.get("lang"), state, max_error),
+                           timeout=timeout, fail_open=fail_open)
 
-    def guard(self, state, kind="input", policy="strict", lang=None, max_error=None):
+    def guard(self, state, kind="input", policy="strict", lang=None, max_error=None, *, timeout=None, fail_open=None):
         """Run the guard_input / guard_output battery on state -> presets.guard(): {"action": pass | review | block |
         support, "reason", "checks"} plus "answers". max_error takes the thresholds from the model's calibration."""
         from .presets import guard
-        answers = self.preset(state, "guard_" + kind, lang, max_error)
+        answers = self.preset(state, "guard_" + kind, lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**guard(answers, policy, max_error, expect=kind), "answers": answers}
 
-    def route(self, state, lang=None, min_confidence=0.6, max_error=None):
+    def route(self, state, lang=None, min_confidence=0.6, max_error=None, *, timeout=None, fail_open=None):
         """Run route_intent on state -> presets.route(): the intent, or "human" on low confidence / abstain."""
         from .presets import route
-        answers = self.preset(state, "route_intent", lang, max_error)
+        answers = self.preset(state, "route_intent", lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**route(answers, min_confidence, max_error), "answers": answers}
 
-    def models(self):
-        return self._send("GET", self.base + "/v1/models")["models"]
+    def models(self, *, timeout=None):
+        return self._send("GET", self.base + "/v1/models", timeout)["models"]
 
-    def capabilities(self):
+    def capabilities(self, *, timeout=None):
         """GET /v1/capabilities (basal 3.0 servers): question types, options, request fields and limits."""
-        return self._send("GET", self.base + "/v1/capabilities")
+        return self._send("GET", self.base + "/v1/capabilities", timeout)
 
-    def health(self):
-        return self._send("GET", self.base + "/health")
+    def health(self, *, timeout=None):
+        return self._send("GET", self.base + "/health", timeout)
 
     def close(self):
         self.http.close()
@@ -295,55 +436,69 @@ class AsyncBasal(_Client):
     """The asyncio client: the methods of Basal as coroutines. http: an httpx.AsyncClient of your own."""
 
     def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
-                 backoff=0.5, http=None, transport=None, api_key=None):
-        super().__init__(url, early_exit, facts, lang, retries, backoff)
+                 backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
+        super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
-    async def _send(self, method, url, **kw):
-        if self.auth:
-            kw["headers"] = {**self.auth, **kw.get("headers", {})}
+    async def _send(self, method, url, timeout=None, **kw):
+        kw = self._call(kw, timeout)
         for attempt in range(self.retries + 1):
-            r = await self.http.request(method, url, **kw)
-            if r.status_code == 200:
-                return _json(r)
-            e = _error(r)
-            if not isinstance(e, OutOfMemory) or attempt == self.retries:
+            try:
+                r = await self.http.request(method, url, **kw)
+            except RETRIED_ERRORS as exc:
+                e = exc
+            else:
+                if r.status_code == 200:
+                    return _json(r)
+                e = _error(r)
+            wait = self._retry(e, attempt)
+            if wait is None:
                 raise e
-            await asyncio.sleep(self.backoff * 2 ** attempt)
+            await _apause(wait)
 
-    async def request(self, body):
-        return await self._send("POST", self.url, json=body)
+    async def request(self, body, *, timeout=None):
+        return await self._send("POST", self.url, timeout, json=body)
 
-    async def decide(self, state, questions, **fields):
-        answers = _answers(await self.request(self._body(state, questions, fields)))
+    async def decide(self, state, questions, *, timeout=None, fail_open=None, **fields):
+        """As Basal.decide; fail_open may be a coroutine function."""
+        try:
+            answers = _answers(await self.request(self._body(state, questions, fields), timeout=timeout))
+        except (BasalError, httpx.TransportError) as e:
+            f = self._opener(e, fail_open)
+            if f is None:
+                raise
+            answers = f(e, questions)
+            answers = _opened(e, questions, await answers if inspect.isawaitable(answers) else answers)
         return {k: complete(a) for k, a in answers.items()}
 
-    async def _one(self, state, q):
-        return (await self.decide(state, {"q": q}))["q"]
+    async def _one(self, state, q, timeout=None, fail_open=None):
+        return (await self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open))["q"]
 
-    async def preset(self, state, name, lang=None, max_error=None):
+    async def preset(self, state, name, lang=None, max_error=None, *, timeout=None, fail_open=None):
         from .presets import questions
-        return await self.decide(state, questions(name, lang or self.defaults.get("lang"), state, max_error))
+        return await self.decide(state, questions(name, lang or self.defaults.get("lang"), state, max_error),
+                                 timeout=timeout, fail_open=fail_open)
 
-    async def guard(self, state, kind="input", policy="strict", lang=None, max_error=None):
+    async def guard(self, state, kind="input", policy="strict", lang=None, max_error=None, *, timeout=None,
+                    fail_open=None):
         from .presets import guard
-        answers = await self.preset(state, "guard_" + kind, lang, max_error)
+        answers = await self.preset(state, "guard_" + kind, lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**guard(answers, policy, max_error, expect=kind), "answers": answers}
 
-    async def route(self, state, lang=None, min_confidence=0.6, max_error=None):
+    async def route(self, state, lang=None, min_confidence=0.6, max_error=None, *, timeout=None, fail_open=None):
         from .presets import route
-        answers = await self.preset(state, "route_intent", lang, max_error)
+        answers = await self.preset(state, "route_intent", lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**route(answers, min_confidence, max_error), "answers": answers}
 
-    async def models(self):
-        return (await self._send("GET", self.base + "/v1/models"))["models"]
+    async def models(self, *, timeout=None):
+        return (await self._send("GET", self.base + "/v1/models", timeout))["models"]
 
-    async def capabilities(self):
-        return await self._send("GET", self.base + "/v1/capabilities")
+    async def capabilities(self, *, timeout=None):
+        return await self._send("GET", self.base + "/v1/capabilities", timeout)
 
-    async def health(self):
-        return await self._send("GET", self.base + "/health")
+    async def health(self, *, timeout=None):
+        return await self._send("GET", self.base + "/health", timeout)
 
     async def aclose(self):
         await self.http.aclose()

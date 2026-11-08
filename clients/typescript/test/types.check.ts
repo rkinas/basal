@@ -5,6 +5,7 @@ import {
   type Answer,
   type ChoiceAnswer,
   type DecisionResponse,
+  type FailOpen,
   type FallbackChoiceAnswer,
   type MultiAnswer,
   type NoulAnswer,
@@ -54,6 +55,23 @@ async function check(b: Basal) {
   const skipped: string[] | undefined = full.usage.skipped;
   const cut: number | undefined = full.usage.truncated?.dropped_tokens;
   void [skipped, cut];
+
+  // timeouts, retries and fail-open: per client and per call
+  const failOpen: FailOpen = (error, questions) => {
+    const wait: number | undefined = error.retryAfter;
+    void wait;
+    return Object.fromEntries(Object.keys(questions).map((k) => [k, null]));
+  };
+  const robust = new Basal({ timeout: 5, retries: 2, backoff: 0.2, failOpen });
+  await robust.yesNo("s", "?", {}, { timeout: 1, failOpen: false });
+  await robust.decide("s", { q: { type: "noul", instructions: "?" } }, { timeout: 1, failOpen: async () => ({}) });
+  await robust.guard("s", { kind: "output", timeout: 1, failOpen: () => ({}) });
+  await robust.route("s", { timeout: 1 });
+  await robust.preset("s", "triage", "en", undefined, { timeout: 1, failOpen });
+  await robust.health(undefined, { timeout: 1 });
+  await robust.capabilities(undefined, { timeout: 1 });
+  // @ts-expect-error failOpen returns the answers by name
+  new Basal({ failOpen: () => 5 });
 
   // @ts-expect-error a choice question needs criteria
   await b.decide("s", { q: { type: "choice", instructions: "?" } });
