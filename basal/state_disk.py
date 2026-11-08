@@ -234,6 +234,16 @@ def _digest(view):
     return hashlib.blake2b(view, digest_size=32).hexdigest()
 
 
+def _digests_written(items):
+    """The digests of a state's tensors, on the writer's pool; one after another once the interpreter is exiting:
+    Python shuts its pools down before the atexit callbacks, among them close, which writes what is still queued."""
+    try:
+        jobs = [_DIGESTS_WRITE.submit(_digest, x) for x in items]
+    except RuntimeError:  # (cannot schedule new futures after interpreter shutdown)
+        return [_digest(x) for x in items]
+    return [j.result() for j in jobs]
+
+
 def _lock(fd, wait):
     """flock(fd) exclusively, waiting up to wait seconds -> whether it was taken."""
     deadline = time.monotonic() + wait
@@ -681,7 +691,7 @@ class DiskTier:
                              "data_offsets": [offset, offset + len(data)]}
                 items.append(data)
                 offset += len(data)
-        header["__metadata__"] = self._meta(len(kv), tokens, list(_DIGESTS_WRITE.map(_digest, items)))
+        header["__metadata__"] = self._meta(len(kv), tokens, _digests_written(items))
         raw = json.dumps(header, separators=(",", ":")).encode()
         raw += b" " * (-len(raw) % 8)
         fd = os.open(name, WRITE_FLAGS, 0o600, dir_fd=d)

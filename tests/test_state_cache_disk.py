@@ -885,4 +885,47 @@ def test_states_of_another_cache_bit_depth_are_not_read(model_dir, tmp_path, mon
     assert again.run_shared(g2) == want
     st = again.state_cache.stats()
     assert st["disk_loads"] == st["disk_prefix_loads"] == 0
+
+
+EXIT_CHILD = """import random, sys, time
+from basal import state_disk
+from tests.test_engine import tiny
+from tests.test_engine16 import Stub
+from tests.test_state_cache import requests
+state_disk.DiskTier.QUEUE_BYTES = 64 << 20
+write = state_disk.DiskTier._write
+def slow(self, *a):
+    time.sleep(0.3)  # (the process exits while the state waits for the writer)
+    return write(self, *a)
+state_disk.DiskTier._write = slow
+be = Stub(tiny())
+be._state_disk(sys.argv[1], sys.argv[2], 1.0, {"dtype": "float32"}, 1, 16)
+rnd = random.Random(15)
+be.run_shared(requests(random.Random(16), [1] + [rnd.randrange(3, 50) for _ in range(20)], 1))
+print("queued", len(be.state_cache.disk.pending))
+"""
+
+
+def test_a_clean_exit_writes_the_queued_states(model_dir, tmp_path):
+    """A server exiting cleanly (a rolling restart, SIGTERM) writes the states still queued: the engine's atexit
+    callback closes the tier after Python has shut its thread pools down, so the writer then computes a file's digests
+    itself. The state was lost before ("cannot schedule new futures after interpreter shutdown")."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    repo = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(x for x in (repo, os.environ.get("PYTHONPATH")) if x))
+    root = tmp_path / "states"
+    r = subprocess.run([sys.executable, "-c", EXIT_CHILD, str(model_dir), str(root)], capture_output=True, text=True,
+                       env=env, cwd=repo, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.split() == ["queued", "1"]
+    assert "not written" not in r.stderr, r.stderr
+    assert len(list(root.glob("*/*/*.state"))) == 1
+    rnd = random.Random(15)
+    g = requests(random.Random(16), [1] + [rnd.randrange(3, 50) for _ in range(20)], 1)
+    again = engine(model_dir, root)
+    assert again.state_cache.stats()["disk_entries"] == 1
+    assert again.run_shared(g) == Stub(tiny()).run_shared(g)
+    assert again.state_cache.stats()["disk_loads"] == 1
     again.state_cache.close()
