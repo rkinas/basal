@@ -1,7 +1,8 @@
 """--think auto with every request basal-serve takes (a stub readout 2, no vLLM): a question skipped by ask_if (null)
-and task / rank questions do not break the think pass, whatever the request's think; only plain questions think. The
-sidecar's log file is closed with it."""
+and task / rank questions do not break the think pass, whatever the request's think; only plain questions think; an
+extract's second round of decisions keeps the request's think. The sidecar's log file is closed with it."""
 import asyncio
+import re
 import threading
 
 import pytest
@@ -81,3 +82,46 @@ def test_facts_are_read_off_the_event_loop(monkeypatch):
                                                     "questions": {"q": Q}})
     loop, out = asyncio.run(go())
     assert len(seen) == 1 and loop not in seen and out["answers"]["q"]["think"]["tokens"] == 1
+
+
+STATE = "Invoice no: FV/12\nSeller: ACME Ltd\nTotal: 120.50 EUR"
+EXTRACT = {"x": {"type": "extract", "schema": {"type": "object", "properties": {"seller": {"type": "string"}}}}}
+
+
+def seller(prompt, ids):
+    """Readout 1 picks the seller's line, then "ACME Ltd" among its spans (the second round of an extract field)."""
+    s = "".join(map(chr, prompt))
+    opts = re.findall(r"^[A-J]\. (.*)$", s, re.M)[-len(ids):]
+    line = "Which line" in s.split("<user>")[-1]
+    w = [9 if (line and "ACME" in o) or (not line and o == "ACME Ltd") else 1 for o in opts]
+    return [x / sum(w) for x in w]
+
+
+class Spans(Probe):
+    """Readout 2 picks the first option of every question it reads: the line's first span, "Seller: ACME Ltd"."""
+
+    def __init__(self, think):
+        super().__init__()
+        self.pos_probs, self.think = seller, think
+
+    async def think_one(self, q):
+        self.thought.append(q["name"])
+        n = len(q["options"])
+        return ([0.9] + [0.1 / (n - 1)] * (n - 1), "note", 1, 0), None
+
+
+@pytest.mark.parametrize("server,request_think,reread", [
+    ("auto", "off", False),  # the request's think holds for its second round too
+    ("auto", "force", True),  # (a request that thinks: its second round as before)
+    ("auto", "auto", True),
+    ("auto", None, True),    # (none given: the server's)
+    ("off", None, False),
+])
+def test_an_extract_second_round_keeps_the_requests_think(server, request_think, reread):
+    s = Spans(server)
+    body = {"state": STATE, "questions": EXTRACT}
+    if request_think is not None:
+        body["think"] = request_think
+    out = asyncio.run(s._run(body))
+    assert (s.thought == ["x::s::seller"]) is reread
+    assert out["answers"]["x"]["data"] == {"seller": "Seller: ACME Ltd" if reread else "ACME Ltd"}

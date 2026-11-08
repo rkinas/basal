@@ -284,7 +284,9 @@ def second_round(out, body, plans, max_options=255):
                                                   line=_shown(state[a:b]), field=_field_text(path, spec))}
     if not qs:
         return None
-    return {k: v for k, v in body.items() if k in ("state", "lang", "facts")} | {"questions": qs}
+    # (the request's think too: a think server reads the span decisions of a request that thinks, never of one that
+    # does not, "think": "off")
+    return {k: v for k, v in body.items() if k in ("state", "lang", "facts", "think")} | {"questions": qs}
 
 
 def _field_text(path, spec):
