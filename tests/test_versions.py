@@ -41,3 +41,28 @@ def test_the_container_image_installs_this_release():
 def test_a_release_s_archive_is_named_as_it_was_built():
     assert released_name("2.8.0", "basal-engine") == "basal" and released_name("3.0.0", "basal-engine") == "basal-engine"
     assert released_name("3.1.2", "basal-engine") == "basal-engine"
+
+
+def test_the_container_image_s_flags_are_this_release_s():
+    """Every flag of the Dockerfile's ENTRYPOINT and CMD is one this tree's basal-serve takes, with a value it accepts.
+    On the release commit the image installs this tree's version (test above), so a flag the parser refuses would make
+    every start of the release's image fail ("unrecognized arguments"). In 3.0 the ENTRYPOINT gained --stall-exit
+    while the ARG still installed 2.8.0, which has no such flag."""
+    import contextlib
+    import io
+
+    import pytest
+
+    from basal.server import parser
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    entry = json.loads(re.search(r"^ENTRYPOINT (\[.*\])$", docker, re.M)[1])
+    cmd = json.loads(re.search(r"^CMD (\[.*\])$", docker, re.M)[1])
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert entry[0] == "basal-serve" and re.search(r'^basal-serve = "basal\.server:main"$', pyproject, re.M)
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(err):
+            a = parser().parse_args(entry[1:] + cmd)  # (basal.server.main parses its arguments with this parser)
+    except SystemExit:
+        pytest.fail(f"basal-serve refuses the image's arguments {entry[1:] + cmd}: {err.getvalue().strip()}")
+    assert (a.host, a.port, a.prepared, a.stall_exit) == ("0.0.0.0", 8000, "auto", "on")
