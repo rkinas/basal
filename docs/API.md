@@ -37,7 +37,8 @@ URL (the official SDK was not tested). `POST /v1/basal` is the same endpoint; th
   "early_exit": "off" | "0.999" | "0.995" | "0.99" | "0.98",  // optional, --mode fast-exit only (basal-1.0)
   "media": [{"type": "image" | "audio", "data": "<base64>"}],  // optional, --media on servers only (basal-omni)
   "detail": "default" | "high",                     // optional, image tokens 280 / 1,120 (with media)
-  "lang": "pl" | "en"                               // optional, the prompt language when the state text does not show it
+  "lang": "pl" | "en",                              // optional, the prompt language when the state text does not show it
+  "errors": "request" | "per_question"              // optional (3.0), default "request": see "Errors per question"
 }
 ```
 
@@ -104,6 +105,25 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   Every error body also has a `code`: `INVALID_REQUEST` (422), `OUT_OF_MEMORY` or `OVERLOADED` (503), `TIMEOUT` (504),
   `INTERNAL_ERROR` (500) or `CLIENT_DISCONNECTED` (499).
   A 422 adds `detail`, a one-item body-location validation error; `error` retains the message.
+- **Errors per question (3.0)**: by default one invalid question fails its whole request (422). With `"errors":
+  "per_question"`, a question that would fail it is answered with `{"error": "<the message of that 422>", "code":
+  "INVALID_REQUEST"}`, the other questions are answered as the same request without it, and the response is 200 with
+  `usage.errors` naming the questions answered with an error (in request order; `usage` counts the questions
+  answered). A valid request is answered as without the field. Per question are a question's own fields (its type,
+  options, task or rank fields, evidence, numbers, text), its `ask_if` / `depends_on` (unknown names, values, a
+  question it names that has an error), and a prompt over the context. The request's own checks still fail it as
+  before: the body, `state`, `media`, `lang`, `facts`, `early_exit`, an `ask_if` cycle, `--max-branches` and
+  `--max-prompt-mb`. `"errors": "request"` is the default; any other value answers 422. On `/v1/systemone` and
+  `/v1/basal` (and through basal-router); `/v1/decisions` keeps OpenAI's error shape.
+
+  ```jsonc
+  // {"state": "...", "errors": "per_question", "questions": {"team": {...}, "x": {"type": "colour"}}}
+  {"model": "basal-2.0-mini",
+   "answers": {"team": {"type": "choice", "choice": "billing", ...},
+               "x": {"error": "question 'x': unknown type 'colour'", "code": "INVALID_REQUEST"}},
+   "usage": {"input_tokens": 41, "output_tokens": 0, "questions": 1, "branches": 1, "latency_ms": 12.3,
+             "errors": ["x"]}}
+  ```
 
   `basal-serve --error-format openai` answers `{"error": {"message": "...", "type": "validation_error" |
   "server_error", "code": 422}}` instead, with the same status codes, for clients of OpenAI-style servers.

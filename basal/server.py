@@ -506,6 +506,24 @@ def answer_id(q, ans):
     return ans["choice"] if q["type"] == "choice" else max(ans["probabilities"], key=ans["probabilities"].get)
 
 
+GATES = ("ask_if", "depends_on")
+
+
+def ungated(q):
+    """A question without its ask_if / depends_on (checked on its own fields)."""
+    return {k: v for k, v in q.items() if k not in GATES} if isinstance(q, dict) else q
+
+
+def gate_names(q):
+    """The question names a question's ask_if / depends_on give, in order ([] for none, or for fields that give no
+    names)."""
+    if not isinstance(q, dict):
+        return []
+    ask, dep = q.get("ask_if"), q.get("depends_on")
+    names = (list(ask) if isinstance(ask, dict) else []) + (list(dep) if isinstance(dep, list) else [])
+    return list(dict.fromkeys(x for x in names if isinstance(x, str)))
+
+
 def ask_gates(questions, qs):
     """The questions' depends_on / ask_if (as in vLLM's structured-diffusion example) -> [(name, {question: canonical
     answers})] of the questions with an ask_if, each after every question it names. Checked: known names, no cycle,
@@ -2058,13 +2076,23 @@ class Server:
         i = max(range(len(longest)), key=longest.__getitem__)
         if longest[i] <= limit[0]:
             return
-        q = qs[branches[i][0]]
-        hint = "shorten the state, the question or the options"
-        if q["type"] == "tool":
-            hint = ("lower description_chars, give fewer tools, or shortlist the tools first (an embedding or keyword "
-                    "prefilter to about 30-50)")
-        raise RequestError(f"question {q['name']!r}: the prompt is {longest[i]} tokens (state, question and options), "
-                           f"more than the {limit[0]} tokens of {limit[1]}; {hint}")
+
+        def message(j):
+            q = qs[branches[j][0]]
+            hint = "shorten the state, the question or the options"
+            if q["type"] == "tool":
+                hint = ("lower description_chars, give fewer tools, or shortlist the tools first (an embedding or "
+                        "keyword prefilter to about 30-50)")
+            return (f"question {q['name']!r}: the prompt is {longest[j]} tokens (state, question and options), more "
+                    f"than the {limit[0]} tokens of {limit[1]}; {hint}")
+        e = RequestError(message(i))
+        # (every question over the context, by the name the request gave it (a task question's, for its parts), with
+        # the message of its longest prompt: "errors": "per_question" answers each with its own)
+        e.questions = {}
+        for j in sorted(range(len(longest)), key=longest.__getitem__, reverse=True):
+            if longest[j] > limit[0]:
+                e.questions.setdefault(qs[branches[j][0]]["name"].split(tasks.SEP)[0], message(j))
+        raise e
 
     async def serve(self, body):
         """One client request (POST /v1/systemone, /v1/basal, /v1/decisions or an MCP tool call): decide, which admits
@@ -2081,15 +2109,102 @@ class Server:
         self.clients += 1
         try:
             timeout = getattr(self, "request_timeout", None)
+            # ("errors": a client request's own field; decide_each strips it and decides the request as before)
+            deciding = self.decide_each(body) if isinstance(body, dict) and "errors" in body else self.decide(body)
             if timeout is None:
-                return await self.decide(body)
+                return await deciding
             try:
-                return await asyncio.wait_for(self.decide(body), timeout)
+                return await asyncio.wait_for(deciding, timeout)
             except asyncio.TimeoutError:
                 raise TimedOut(f"no answer within this server's --request-timeout of {timeout:g} s") from None
         finally:
             self.in_flight -= 1
             self.clients -= 1
+
+    async def decide_each(self, body):
+        """A request with "errors" (3.0): "request" (the default) decides it as without the field, so one invalid
+        question fails the whole request (422); "per_question" answers a question that would fail it with {"error",
+        "code": "INVALID_REQUEST"} (the message of that 422) and the others as the same request without it does
+        (HTTP 200; usage.errors names them). A valid request is decided once, as without the field. Only when it fails
+        are its questions checked one by one, without the engine: each on its own fields over the request's state and
+        fields (a check of the request itself, or a limit such as --max-branches or --max-prompt-mb, fails the request
+        as before); a question whose ask_if / depends_on names one that failed fails too; the rest is then decided,
+        and a question whose prompt is over the context is answered with its error as well."""
+        mode = body.get("errors")
+        if mode not in ("request", "per_question"):
+            raise RequestError('errors must be "request" or "per_question"')
+        rest, t0 = {k: v for k, v in body.items() if k != "errors"}, time.perf_counter()
+        try:
+            return await self.decide(rest)
+        except RequestError as e:
+            if mode == "request" or not isinstance(rest.get("questions"), dict) or not rest["questions"]:
+                raise
+            first = e
+        questions, bad = rest["questions"], {}
+
+        def gated_on_bad():  # (an ask_if / depends_on naming a question that failed: it fails too, transitively)
+            changed = True
+            while changed:
+                changed = False
+                for name, q in questions.items():
+                    x = None if name in bad else next((x for x in gate_names(q) if x in bad), None)
+                    if x is not None:
+                        bad[name] = f"question {name!r}: depends on question {x!r}, which has an error"
+                        changed = True
+
+        over = {n: m for n, m in (getattr(first, "questions", None) or {}).items() if n in questions}
+        if over:  # every check before the engine passed, and these prompts are over the context
+            bad.update(over)
+            gated_on_bad()
+        else:
+            self.admit(dict(rest, questions={"q": {"type": "noul"}}))  # (the request's own checks: its error fails it)
+            limit = getattr(self, "max_branches", MAX_BRANCHES)
+            if sum(branch_count(q) if isinstance(q, dict) else 1 for q in questions.values()) > limit \
+                    or sum(len(gate_names(q)) for q in questions.values()) > limit \
+                    or len(questions) * len(_text(rest["state"])) > getattr(self, "max_prompt", MAX_PROMPT_MB * 2**20):
+                raise first  # (over --max-branches, or a state per question over --max-prompt-mb: as a whole)
+            small = {k: v for k, v in rest.items() if k not in ("questions", "media", "images")}
+            for name, q in questions.items():  # each question on its own fields (without its gates), over the state
+                try:
+                    self.admit(dict(small, questions={name: ungated(q)}))
+                except RequestError as e:
+                    bad[name] = str(e)
+            gated_on_bad()
+            for name, q in questions.items():  # its gates, over the questions they name (names, values, types)
+                if name not in bad and ("ask_if" in q or "depends_on" in q):
+                    named = {x: ungated(questions[x]) for x in gate_names(q) if x in questions and x != name}
+                    try:
+                        self.admit(dict(small, questions={name: q, **named}))
+                    except RequestError as e:
+                        bad[name] = str(e)
+            gated_on_bad()
+            if not bad:  # (no question of its own failed it: the request's error, as without the field)
+                raise first
+        out = None
+        for _ in range(2):  # the rest (once more without the questions whose prompts are over the context)
+            left = {n: q for n, q in questions.items() if n not in bad}
+            if not left:
+                break
+            try:
+                out = await self.decide(dict(rest, questions=left))
+                break
+            except RequestError as e:
+                over = {n: m for n, m in (getattr(e, "questions", None) or {}).items() if n in left}
+                if not over:
+                    raise
+                bad.update(over)
+                gated_on_bad()
+        else:
+            raise first
+        if out is None:  # (every question failed)
+            out = {"model": self.name, "answers": {},
+                   "usage": {"input_tokens": 0, "output_tokens": 0, "questions": 0, "branches": 0}}
+        answers = out["answers"]
+        out["answers"] = {n: {"error": bad[n], "code": "INVALID_REQUEST"} if n in bad else answers.get(n)
+                          for n in questions}
+        out["usage"]["errors"] = [n for n in questions if n in bad]
+        out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)  # (every pass of the request)
+        return out
 
     reading = 0  # requests whose body the HTTP routes are reading (not yet in flight)
 

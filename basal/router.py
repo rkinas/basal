@@ -230,6 +230,11 @@ def blend_answer(answer, members):
 GATES = ("ask_if", "depends_on")
 
 
+def failed(answer):
+    """An answer that is a question's error ({"error", "code"}: basal-serve's "errors": "per_question")."""
+    return isinstance(answer, dict) and "error" in answer and "type" not in answer
+
+
 def ungated(questions, names):
     """The named questions of a request without ask_if / depends_on: what a cascade level or a blend model is asked
     again (the questions a gate names may not be among them; the router applies the gates to the final answers)."""
@@ -555,6 +560,8 @@ class Router:
         for _ in range(len(order) + 1):
             todo, open_ = [], set()  # (open: asked now, or gated on a question that is)
             for name, ask in order:
+                if failed(answers.get(name)):  # ("errors": "per_question": the replica's error stays the answer)
+                    continue
                 if any(x in open_ for x in ask):
                     open_.add(name)
                 elif not gates_pass(answers, ask):
@@ -709,7 +716,7 @@ class Router:
         named = len(self.levels) > 1
         level = {} if level_out is None else level_out
         for q, a in answers.items():
-            if isinstance(a, dict):
+            if isinstance(a, dict) and not failed(a):  # (an error answer stays as the replica gave it)
                 a["answered_by"] = "first"
                 if named:
                     a["level"], a["model"] = 1, resp.get("model")
@@ -735,7 +742,7 @@ class Router:
                     if k == 1:
                         done.append(q)
         self.answered["escalated"] += len(done)
-        self.answered["first"] += sum(1 for a in answers.values() if isinstance(a, dict)) - len(done)
+        self.answered["first"] += sum(1 for a in answers.values() if isinstance(a, dict) and not failed(a)) - len(done)
         for k in level.values():
             self.by_level[k] += 1
         below = [b for _, b in self.levels] if named else self.levels[0][1]
