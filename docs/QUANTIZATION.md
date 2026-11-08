@@ -144,10 +144,14 @@ eager on MPS, and the median of 7 (mini) or 5 (omni) interleaved runs:
 | top answer = eager bf16, `mlx-lm` -> `basal` | 178 -> 178 / 184 | 181 -> 181 / 184 |
 | top answer = default path | 184 / 184 | 184 / 184 |
 | mean / largest probability change vs the default path | 0.0001 / 0.0008 | 0.0019 / 0.070 |
-| one prompt (ms) | 93 -> 90 | 225 -> 131 |
-| one question, two orders (ms) | 126 -> 121 | 222 -> 179 |
+| one prompt (ms) | 93 -> 90 | 175 -> 105 |
+| one question, two orders (ms) | 126 -> 121 | 193 -> 155 |
 | four questions x two orders over 1,000 tokens (ms) | 972 -> 972 | 1,717 -> 1,462 |
 | one prompt over 3,000 tokens (ms) | 1,877 -> 1,922 | 5,341 -> 3,003 |
+
+The basal-omni-1.0-mini-MLX one-prompt and one-question rows were measured again on 8 Nov 2026 (Apple M4 Pro 24 GB,
+basal 3.0 development tree `ee919dc`, mlx 0.32.4, `basal-bench` on the 44 bundled examples; in 2.5 they were 225 -> 131
+and 222 -> 179 ms); the other rows are the 2.5 measurement.
 
 In fp32 (basal-2.0-mini) both forwards give eager-fp32's top answer on all 184 readouts. The gain is where the skipped
 layers are: basal-omni at its readout rows, little for Llama (one layer of 32). The shipped `CALIBRATION.mlx.json`
@@ -166,6 +170,11 @@ but further from float32. Apple M4 Pro, 1,700 held-out decisions, against CUDA e
 `--mlx-compute bf16` read the 1,700 single prompts in 0.136 s each on a 48 GB M4 Pro, 1.25x the GGUF Q8_0 path's
 0.171 s on the same Mac. For comparison, CUDA's own bf16 path (eager) agrees with float32 on 99.48% of the 17,000
 readouts, with 3 changed at a margin >= 0.05.
+
+The default float32 compute on a 24 GB M4 Pro (8 Nov 2026, basal 3.0 development tree `ee919dc`, mlx 0.32.4): 34 ms for
+one prompt and 55 ms for one question in two orders, 17.4 decisions/s (`basal-bench`, the 44 bundled examples), 3.8 GB
+of MLX memory at its peak; the 81 requests of our backend parity set in 52.9 s one at a time, with CUDA float32's top
+answer on all 660 decisions ([HARDWARE.md](HARDWARE.md#basal-omni-on-apple-silicon-mlx-apple-m4-pro-24-gb)).
 
 - `-MLX-8bit`: affine 8-bit decoder weights (group 64, a bf16 scale and bias per group);
 - `-MLX-fp4`: MLX `nvfp4` decoder weights (4-bit floating point E2M1, group 16, FP8 scales);

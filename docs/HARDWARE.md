@@ -355,9 +355,33 @@ Serve with `basal-serve --model Remek/<model>-MLX-8bit --mode mlx` ([QUANTIZATIO
 
 For Ollama (GGUF), see [QUANTIZATION.md](QUANTIZATION.md#gguf-for-ollama-and-llamacpp).
 
-basal-omni on a Mac: `--mlx-forward basal` (2.5, opt-in) runs the last 19 of 42 layers at the readout rows only; on an
-Apple M4 Pro basal-omni-1.0-mini-MLX answers one question in two orders in 179 instead of 222 ms
+### basal-omni on Apple Silicon (MLX, Apple M4 Pro 24 GB)
+
+Measured 8 Nov 2026 on an Apple M4 Pro (24 GB, macOS 15.7), basal 3.0 development tree `ee919dc`, mlx 0.32.4, mlx-lm
+0.32.2, `--mode mlx` with its defaults, one model at a time. Parity set: 81 requests of our backend parity set (1 to 40
+questions each, states of up to about 6,000 tokens, `compress` and multi-question requests; 660 decisions), read one at
+a time and then 4 in flight; the reference is the same 81 requests on CUDA (an H100, eager float32, 4 Nov 2026), with
+the same weights. `basal-bench`: the 44 bundled examples (2 orders / 1 order: median latency of one decision). Memory:
+MLX's allocator peak in `basal-bench`.
+
+| model | weights | memory | `basal-bench` 2 / 1 orders (ms), dec/s | parity set, one at a time: total, median request | parity set, 4 in flight | top answer = CUDA float32 | largest probability change |
+|---|---|---|---|---|---|---|---|
+| basal-omni-1.0-mini | `-MLX` (8-bit port) | 8.4 GB | 193 / 175, 5.1 | 235 s, 1.23 s | 264 s | 0.997 (2 of 660 changed, both at a margin below 0.002) | 0.095 (0.041 with the bf16 file's temperatures) |
+| | `-MLX`, `--mlx-forward basal` | 8.5 GB | 155 / 105, 6.5 | | | | |
+| basal-omni-pico | its bf16 repository, float32 compute | 3.8 GB | 55 / 34, 17.4 | 52.9 s, 0.28 s | 49.5 s | 1.000 | 0.0014 |
+
+For scale, CUDA (the H100, eager bf16) answers the same 81 requests in 9-12 s. The mini port's probabilities use its
+own `CALIBRATION.mlx.json`; with the temperatures of the bf16 model's `CALIBRATION.json` the largest change from CUDA
+float32 is 0.041, so the rest is the port's calibration. `--mlx-forward basal` (2.5, opt-in) runs the last 19 of 42
+layers at the readout rows only: one question in two orders in 155 instead of 193 ms
 ([QUANTIZATION.md](QUANTIZATION.md#mlx-apple-silicon)).
+
+MLX gains no throughput from requests in flight together: at 4 in flight the parity set took 12% longer on
+basal-omni-1.0-mini-MLX and the same time on pico, and batching moves the probabilities slightly (mini: 60 of 81
+requests byte-identical to one at a time, at most 0.03, the top answers unchanged; pico: 52 of 81, at most 4e-7).
+For the answers a request gets alone whatever else is in flight, serve with `--deterministic` (one request per engine
+call): with it, pico's 81 requests at 4 in flight were byte-identical to one at a time, which were byte-identical to
+the default's (same Mac and tree).
 
 basal-omni-pico on a Mac (`--mode mlx`) computes in float32 from its bf16 weights (unless `--mlx-compute bf16`). MLX
 runs float32 matmuls in TF32 on an M5's GPU by default, so basal-serve sets `MLX_ENABLE_TF32=0` when it loads pico for

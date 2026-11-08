@@ -264,8 +264,12 @@ and global attention, per-layer inputs (E4B), KV sharing, the final logit softca
 ```bash
 python llama.cpp/convert_hf_to_gguf.py basal-omni-1.0-mini --outtype q8_0 --outfile basal-omni-1.0-mini-Q8_0.gguf
 basal-serve --model ./basal-omni-1.0-mini --mode gguf --gguf basal-omni-1.0-mini-Q8_0.gguf --port 8000
-basal-serve --model ./basal-omni-1.0-mini --mode mlx --port 8000        # Apple Silicon, bf16 weights (mlx-q8: 8-bit)
+basal-serve --model Remek/basal-omni-1.0-mini-MLX --mode mlx --port 8000   # Apple Silicon: the 8-bit port (8.4 GB peak, note (7))
+basal-serve --model ./basal-omni-1.0-mini --mode mlx --port 8000           # the bf16 weights (15 GB; mlx-q8: 8-bit at load time)
 ```
+
+On a 24 GB Mac use the `-MLX` port: with the bf16 weights the longest prompts run out of GPU memory there (note (1)
+below).
 
 Ready files: [`Remek/basal-omni-1.0-mini-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-mini-GGUF) and
 [`Remek/basal-omni-1.0-max-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-max-GGUF) (Q8_0 and Q6_K, Modelfiles for
@@ -299,6 +303,7 @@ F16 file, without an importance matrix.
 | mini | GGUF Q8_0 | 7.9 GB | Metal | 0.9887 | 0.9992 | +0.1 pt | -0.003 | 1.2 | pass |
 | mini | MLX bf16 | 15 GB | Metal | 0.9933 | 0.9992 | -0.1 pt | +0.001 | 1.0 | pass (1) |
 | mini | MLX `mlx-q8` | 8 GB | Metal | 0.9893 | 0.9992 | +0.1 pt | +0.001 | 0.8 | pass |
+| mini | MLX 8-bit port (`-MLX`) | 8.6 GB | Metal | 0.9874 | 1.0000 | – | – | – | – (7) |
 | mini | Ollama 0.35.0, Q8_0 | 7.9 GB | Metal | 0.9800 | 0.9961 | +0.3 pt | +0.003 | 2.1 | pass (2) |
 | max | GGUF F16 | 23.8 GB | CUDA | 0.9930 | 0.9995 | +0.0 pt | +0.001 | 9.2 | pass |
 | max | GGUF Q8_0 | 12.7 GB | CUDA | 0.9868 | 0.9983 | -0.1 pt | -0.001 | 8.9 | pass |
@@ -325,6 +330,12 @@ bf16, on the same M4 Pro (24 GB), 8 in flight, 18-19 Oct: every 8th development 
 with 2-10 options). One question takes 525 ms; long prompts can run out of GPU memory at 24 GB. Its own
 `CALIBRATION.mlx.json` (calibration run on every 2nd item, 4,280 test decisions) automates 35% of decisions at
 `max_error` 1% and 80% at 5%.
+(7) [`Remek/basal-omni-1.0-mini-MLX`](https://huggingface.co/Remek/basal-omni-1.0-mini-MLX) on an Apple M4 Pro (24
+GB), measured 8 Nov 2026 with the basal 3.0 development tree `ee919dc`, not on the development decisions: 81 requests of
+our backend parity set (242 choice / noul / score decisions, 238 of them with 2-10 options), one request at a time,
+against CUDA eager bf16 (an H100, 4 Nov 2026), with the port's own `CALIBRATION.mlx.json`. The 3 changed answers are
+near-ties (bf16 margins below 0.003). That set has no gold answers, so no accuracy, ECE or gate verdict; nothing ran out
+of memory (MLX peak 8.4 GB). Times: [HARDWARE.md](HARDWARE.md#basal-omni-on-apple-silicon-mlx-apple-m4-pro-24-gb).
 For comparison on the same GPU: eager bf16 985 s (mini) and 2,157 s (max) for the 10,606 decisions at 8 in flight, vLLM
 bf16 415 s and 840 s; GGUF Q8_0 646 s and 1,186 s at 16. Use Q8_0 (or Q6_K where memory is short); Q5_K_M and Q4_K_M
 move too many close decisions.

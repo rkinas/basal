@@ -38,7 +38,7 @@ basal-2.0 (4.5B); replace the repository name for mini or max.
 | **basal engine, FP8** | `fp8` | NVIDIA sm89+ (Hopper, Blackwell) | the `-FP8` checkpoints in the same engine (bf16 weights are quantised on load) | `basal-serve --model Remek/basal-2.0-4.5B-FP8 --mode fp8 --template-prefix off` |
 | **vLLM** | `vllm` | NVIDIA GPUs | an alternative CUDA server for bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only) | `basal-serve --model Remek/basal-2.0-4.5B --mode vllm` (extra `basal[vllm]`) |
 | **SGLang** | `sglang` | NVIDIA GPUs | an alternative CUDA server (measured with basal-1.5) | `basal-serve --model Remek/basal-2.0-4.5B --mode sglang` (own environment) |
-| **MLX** | `mlx` (default on a Mac with `basal[mlx]`) | Apple Silicon | Macs: the `-MLX-8bit` ports | `basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx` (extra `basal[mlx]`) |
+| **MLX** | `mlx` (default on a Mac with `basal[mlx]`) | Apple Silicon | Macs: the `-MLX-8bit` ports (basal-2.0), the `-MLX` ports (basal-omni), basal-omni-pico's bf16 repository | `basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx` (extra `basal[mlx]`) |
 | **Ollama** | `ollama` | CPU, Apple Silicon, consumer GPUs | local and desktop use with the `-GGUF` files (up to 20 options per question) | `basal-serve --model ./basal-2.0-4.5B-GGUF --mode ollama --ollama-model basal-2.0-4.5b:q8_0` |
 | **llama.cpp** | `llamacpp`; `gguf` | CPU, Apple Silicon, consumer GPUs | `llama-server` with the `-GGUF` files, or the file in process (`--mode gguf`, extra `basal[gguf]`) | `basal-serve --model ./basal-2.0-4.5B-GGUF --mode llamacpp` |
 | **LM Studio** | none: LM Studio answers itself | Apple Silicon, CPU, consumer GPUs | the `-GGUF` files as decision models in LM Studio 0.4.26+ (`/v1/systemone`, `/v1/decisions`): choice, yes/no and score, up to 26 options | `basal-export-gguf ... --systemone`, then `lms import` ([below](#lm-studio-gguf-as-a-decision-model)) |
@@ -305,6 +305,22 @@ and the output head stay in bf16, because the decision is read from the output h
 computed once into a KV cache shared by all its questions. With `basal[mlx]` installed, `mlx` is the default mode on a
 Mac; `--mode mlx` also loads a bf16 model directory, and `--mode mps` runs the PyTorch engine on the Mac's GPU
 instead ([HARDWARE.md](HARDWARE.md#apple-silicon)). How the ports work: [PORTS.md](PORTS.md).
+
+basal-omni on a Mac uses its own repositories:
+
+```bash
+basal-serve --model Remek/basal-omni-1.0-mini-MLX --mode mlx --port 8000   # the 8-bit port of basal-omni-1.0-mini
+basal-serve --model Remek/basal-omni-pico --mode mlx --port 8000           # pico: its bf16 repository, float32 compute
+```
+
+- **basal-omni ports are named `-MLX`** (8-bit, with their own `CALIBRATION.mlx.json`): `basal-omni-1.0-mini-MLX`,
+  `basal-omni-1.0-max-MLX`, `basal-omni-1.1-max-MLX`. basal-omni-1.0-mini-MLX took 8.4 GB of MLX memory at its peak on
+  a 24 GB Apple M4 Pro (8 Nov 2026, basal 3.0 development tree `ee919dc`); the bf16 weights of basal-omni-1.0-mini are
+  15 GB, and on a 24 GB Mac its longest prompts run out of GPU memory, so use the port there
+  ([OMNI.md](OMNI.md#gguf-llamacpp-ollama-and-mlx-text)).
+- **basal-omni-pico has no MLX port**: `--mode mlx` reads its bf16 repository and computes in float32, 3.8 GB at its
+  peak on the same Mac and tree ([QUANTIZATION.md](QUANTIZATION.md#mlx-apple-silicon)).
+- Speed and agreement with CUDA on that Mac: [HARDWARE.md](HARDWARE.md#basal-omni-on-apple-silicon-mlx-apple-m4-pro-24-gb).
 
 ### Ollama and llama.cpp (GGUF)
 

@@ -243,7 +243,11 @@ In such a file the certified confidence thresholds are copied from the bf16 mode
   the state.
 - **Memory.** The MLX backend wires its weights and caps MLX's buffer cache at 2 GB. Without the cap the cache grew
   towards the whole recommended working set (17 GB on a 24 GB Mac), one entry per new input shape, and pushed the
-  machine into swap. The 4-bit ports fit 8 GB Macs; bf16 needs about 12 GB free.
+  machine into swap. Per model: the 4-bit ports of the 4.5B models fit 8 GB Macs, and their bf16 weights need about
+  12 GB free; basal-omni-1.0-mini's bf16 weights alone are 15 GB, so on a 24 GB Mac serve its 8-bit `-MLX` port (8.4
+  GB of MLX memory at its peak), and basal-omni-pico, computed in float32 from its bf16 repository, takes 3.8 GB (Apple
+  M4 Pro 24 GB, 8 Nov 2026, basal 3.0 development tree `ee919dc`;
+  [HARDWARE.md](HARDWARE.md#basal-omni-on-apple-silicon-mlx-apple-m4-pro-24-gb)).
 - **Top-20.** Both HTTP engines return the 20 most likely tokens at the answer position; a letter outside them counts as
   probability 0 (it is below the 20th token). The option letters dominate the answer position, so this does not change
   decisions.
