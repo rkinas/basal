@@ -388,8 +388,9 @@ def test_warm_warms_each_familys_first_shapes_then_captures_largest_first(prefix
             k[0] == "x" and k[3] == firsts[k[1:3]]]
     assert warmed == want and len(warmed) < len(caps)  # the grid's order, each once
     assert be._cold == set(caps) - set(warmed) and be.cold_retries == 0
-    assert (f"basal: {len(caps)} CUDA graphs captured, {len(caps) - len(warmed)} of them without a warm-up call "
-            "(0 needed one after all)") in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"basal: {len(caps)} CUDA graphs captured, {len(caps) - len(warmed)} of them without a warm-up call" in out
+    assert "fell back" not in out
     plain, pass2 = [k for k in caps if k[0] != "x"], [k for k in caps if k[0] == "x"]
     assert caps == plain + pass2 and plain and pass2
     assert [_graph_tokens(k) for k in plain] == sorted(map(_graph_tokens, plain), reverse=True)
@@ -397,38 +398,77 @@ def test_warm_warms_each_familys_first_shapes_then_captures_largest_first(prefix
     check(be, groups(random.Random(7)))
 
 
-def test_a_cold_capture_that_fails_is_warmed_up_and_captured_again(monkeypatch, capsys):
-    """A shape captured without a warm-up call whose forward would compile again raises inside the capture under
-    fail_on_recompile (the stub recompiles only when that stance is off: it records the stance it runs under), is
-    warmed up and captured again, a line says so and cold_retries counts it; shapes that are warmed up never take that
-    path. Running out of memory, which a warm-up cannot help, is raised as before."""
+@pytest.mark.parametrize("prefix", [False, True])
+def test_a_failed_cold_capture_falls_back_to_the_warm_up_of_every_shape(prefix, capsys):
+    """A shape captured without a warm-up call whose forward would compile again raises inside its capture under
+    fail_on_recompile (the stub raises once, for the first cold plain graph of more than one row, as Dynamo does for a
+    shape the graphs compiled so far do not cover). The start then falls back to the warm-up of before: the graphs
+    captured so far are dropped, every shape not warmed up yet is warmed up in the grid's order before any capture
+    (each compiled forward sees its shapes in the order it saw them before, so it compiles where it did: a compile at
+    the failing shape gave other kernels on a GPU), then every graph is captured again, in the same order and outside
+    fail_on_recompile, and the start-up line says the start fell back. Replays still answer as separate forwards.
+    Running out of memory in a cold capture is raised as before, without a warm-up."""
     from torch._dynamo import eval_frame
-    calls = []
-    be = GraphBackend.__new__(GraphBackend)
-    be.graphs, be._warmed, be._cold, be._deferred = {}, {}, set(), {}
-    be._warm_up = lambda fn, static: calls.append("warm")
 
-    def record(key, fn, static):
-        calls.append(eval_frame._stance.stance)
-        if eval_frame._stance.stance == "fail_on_recompile" and "warm" not in calls[2:]:  # its first call: no warm-up
-            raise RuntimeError("Detected recompile when torch.compile stance is 'fail_on_recompile'")
-        be.graphs[key] = ("graph",)
-        return be.graphs[key]
-    be._record = record
-    for key in (("p", 1, 16), ("p", 1, 32), ("p", 1, 48)):  # the third length: captured cold
-        GraphBackend._capture(be, key, None)
-    assert be._cold == {("p", 1, 48)} and calls == ["warm", "warm"]
-    GraphBackend._record_cold(be, ("p", 1, 48), None, ())
-    assert calls == ["warm", "warm", "fail_on_recompile", "warm", "default"] and ("p", 1, 48) in be.graphs
-    assert "needed a warm-up call" in capsys.readouterr().out and be.cold_retries == 1
+    from basal.engine import _graph_tokens
+
+    class Fallback(Stub):
+        SUFFIX_LENS = PREFIX_SFX = [8, 16]
+        PREFIX_ROWS = [1, 2, 4]
+
+        def _capture(self, key, fn, *static):  # the engine's _capture, its steps observed
+            self.events.append(("request", key))
+            self.key_of[id(static[0])] = key
+            return GraphBackend._capture(self, key, fn, *static)
+
+        def _warm_up(self, fn, static):
+            self.events.append(("warm", self.key_of[id(static[0])]))
+            fn(*static)
+
+        def _record(self, key, fn, static):
+            stance = eval_frame._stance.stance
+            if stance == "fail_on_recompile" and key[0] == "p" and key[1] > 1 and self.failed is None:
+                self.failed = key
+                raise RuntimeError("Detected recompile when torch.compile stance is 'fail_on_recompile'")
+            self.events.append(("capture", key, stance))
+            r = Replay(fn, static)
+            self.graphs[key] = (r, *static, r.out)
+            return self.graphs[key]
+
+    Fallback.prefix = prefix
+    be = Fallback(tiny())
+    be.events, be.key_of, be.failed = [], {}, None
+    be.warm()
+    ev = be.events
+    requests = list(dict.fromkeys(e[1] for e in ev if e[0] == "request"))
+    cold = [k for k in requests if k in be._cold]
+    assert be.failed in cold and be.cold_retries == 1
+    first = next(i for i, e in enumerate(ev) if e[0] == "capture")  # (before the failure: the larger graphs)
+    late = [i for i, e in enumerate(ev) if e[0] == "warm" and i > first]
+    assert [ev[i][1] for i in late] == cold  # every shape not warmed up yet, in the grid's order, once
+    assert all(e[0] == "warm" for e in ev[late[0]: late[-1] + 1])  # before any capture
+    caps = [e for e in ev[late[-1] + 1:] if e[0] == "capture"]
+    keys = [k for _, k, _ in caps]
+    assert sorted(keys) == sorted(requests) and set(be.graphs) == set(requests)
+    assert {stance for _, _, stance in caps} == {"default"}
+    plain, pass2 = [k for k in keys if k[0] != "x"], [k for k in keys if k[0] == "x"]
+    assert keys == plain + pass2
+    assert [_graph_tokens(k) for k in plain] == sorted(map(_graph_tokens, plain), reverse=True)
+    assert [_graph_tokens(k) for k in pass2] == sorted(map(_graph_tokens, pass2))
+    out = capsys.readouterr().out
+    assert f"graph {be.failed} needed a warm-up call" in out
+    assert f"basal: {len(requests)} CUDA graphs captured after the warm-up of every shape" in out and "fell back" in out
+    check(be, groups(random.Random(7)))
+
+    calls = []
 
     def oom(key, fn, static):
         calls.append("oom")
         raise torch.OutOfMemoryError("CUDA out of memory")
-    be._record = oom
+    be._record, be._warm_up = oom, lambda fn, static: calls.append("warm")
     with pytest.raises(torch.OutOfMemoryError):
         GraphBackend._record_cold(be, ("p", 1, 64), None, ())
-    assert calls[-1] == "oom" and be.cold_retries == 1  # no warm-up, no second capture
+    assert calls == ["oom"]  # no warm-up, no second capture
 
 
 @pytest.mark.parametrize("card", [24, 1000])

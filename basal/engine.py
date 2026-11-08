@@ -28,6 +28,7 @@ Backends:
 """
 import copy
 import functools
+import gc
 import hashlib
 import json
 import os
@@ -752,6 +753,14 @@ class _EagerGraph:
 
     def replay(self):
         _copy_same(self.out, self.fn(*self.static))
+
+
+class _ColdCaptureFailed(Exception):
+    """GraphBackend._record_cold: graph `key`, captured without a warm-up call, needed one (why: the error)."""
+
+    def __init__(self, key, why):
+        super().__init__(f"graph {key}: {why}")
+        self.key, self.why = key, why
 
 
 def _graph_tokens(key):
@@ -2415,10 +2424,11 @@ class GraphBackend(EagerBackend):
         return self.graphs[key]
 
     def _record_cold(self, key, fn, static):
-        """_record of a shape whose forward has not run before. A compiled forward that would compile again for it
-        raises inside the capture (fail_on_recompile: a RuntimeError) instead of compiling there, as does what else a
-        capture cannot do (CUDA's capture errors); then the shape is warmed up and captured as before, and a line says
-        so. Running out of memory, which a warm-up cannot help, and errors of other kinds are raised as before."""
+        """_record of a shape whose forward has not run before, under fail_on_recompile: a compiled forward that would
+        compile again for it raises inside the capture (a RuntimeError) instead of compiling there, as does what else a
+        capture cannot do (CUDA's capture errors) -> _ColdCaptureFailed, which _capture_deferred answers with the
+        warm-up of before. Running out of memory, which a warm-up cannot help, and errors of other kinds are raised as
+        before."""
         try:
             with torch.compiler.set_stance("fail_on_recompile"):
                 return self._record(key, fn, static)
@@ -2426,19 +2436,19 @@ class GraphBackend(EagerBackend):
             raise
         except RuntimeError as e:
             self.graphs.pop(key, None)
-            self.cold_retries += 1
-            print(f"basal: graph {key} needed a warm-up call ({type(e).__name__}: {str(e)[:120]})", flush=True)
-            self._warm_up(fn, static)
-            return self._record(key, fn, static)
+            raise _ColdCaptureFailed(key, f"{type(e).__name__}: {str(e)[:120]}") from e
 
     def _cold_line(self):
-        """warm(): one start-up line of how the graphs were captured: how many without a warm-up call (_needs_warm_up)
-        and how many of those needed one after all (_record_cold; each also has a line of its own). None when every
-        graph was warmed up (Gemma 4, Qwen3.5, fast-exit)."""
+        """warm(): one start-up line of how the graphs were captured: how many without a warm-up call
+        (_needs_warm_up), or that a shape needed one after all, so the start fell back to the warm-up of every shape
+        (_capture_deferred). None when every graph was warmed up anyway (Gemma 4, Qwen3.5, fast-exit)."""
         cold = sum(1 for k in self._cold or () if k in self.graphs)
-        if cold:
-            print(f"basal: {len(self.graphs)} CUDA graphs captured, {cold} of them without a warm-up call "
-                  f"({self.cold_retries} needed one after all)", flush=True)
+        if self.cold_retries:
+            print(f"basal: {len(self.graphs)} CUDA graphs captured after the warm-up of every shape: a shape captured "
+                  "without a warm-up call needed one, so this start fell back to the slower start-up of before",
+                  flush=True)
+        elif cold:
+            print(f"basal: {len(self.graphs)} CUDA graphs captured, {cold} of them without a warm-up call", flush=True)
 
     def _capture_deferred(self):
         """warm(): capture the graphs warmed up so far, the one with the most tokens first. Every graph's memory stays
@@ -2453,10 +2463,37 @@ class GraphBackend(EagerBackend):
         memory stays free after the capture (_room: free memory less what the last capture took): each keeps 10-20 MB
         outside the pool for its kernels (basal-2.0-mini / 4.5B, RTX 4090), 264 of them about 5 GB on basal-2.0-4.5B,
         which therefore did not start on a 16 GB card. A pass 2 without its graph runs uncompiled, as one beyond the
-        grid does (_tree_hidden); the plain and compact graphs, which a forward cannot do without, are all captured."""
-        deferred, self._deferred = self._deferred, None
-        cold = self._cold or ()
+        grid does (_tree_hidden); the plain and compact graphs, which a forward cannot do without, are all captured.
 
+        The shapes past a family's first ones are captured without a warm-up call, under fail_on_recompile
+        (_record_cold). If one of them needs a compile after all, a compile there would see that shape instead of the
+        one the grid's order showed first, and Inductor would generate other kernels for every later shape (other last
+        bits: basal-2.0-mini on an RTX PRO 6000, a test tree that warmed up one plain shape only, 0 of 12,224 readouts
+        identical to the warm-up of every shape). So the first such failure falls back to the warm-up of before: the
+        graphs captured so far are dropped (their memory back to the pool), every shape not warmed up yet is warmed up
+        in the grid's order (each compiled forward then sees its shapes in the order it saw them before, so it compiles
+        where it did before), and every graph is captured again, as before."""
+        deferred, self._deferred = self._deferred, None
+        cold = set(self._cold or ())
+        try:
+            self._capture_all(deferred, cold)
+        except _ColdCaptureFailed as e:
+            for key in deferred:
+                self.graphs.pop(key, None)
+            gc.collect()  # the dropped graphs' memory back to the allocator, and the pool's blocks back to the GPU,
+            if self.dev.type == "cuda":  # before the warm-ups: the peak stays the warm-up of before's (a 16 GB card)
+                torch.cuda.empty_cache()
+            self.cold_retries += 1
+            print(f"basal: graph {e.key} needed a warm-up call ({e.why}): every shape is warmed up as before and the "
+                  "graphs are captured again", flush=True)
+            for key, (fn, static) in deferred.items():  # (in the order they were asked for: the grid's)
+                if key in cold:
+                    self._warm_up(fn, static)
+            self._capture_all(deferred, ())
+
+    def _capture_all(self, deferred, cold):
+        """_capture_deferred's captures: the plain and compact graphs the most tokens first, then the pass-2 graphs the
+        smallest first while _room; the keys in `cold` without a warm-up call before (_record_cold)."""
         def rec(key):
             self._measured(self._record_cold if key in cold else self._record, key, *deferred[key])
         keys = sorted(deferred, key=_graph_tokens, reverse=True)
