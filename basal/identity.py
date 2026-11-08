@@ -37,13 +37,12 @@ import json
 import random
 import statistics
 import time
-from pathlib import Path
 
 import torch
 
-from .agree import QUESTIONS, build, compare, decisions, orders  # noqa: F401 (shared with basal-agree)
+from .agree import QUESTIONS, build, compare, decisions, orders, own_questions  # noqa: F401 (shared with basal-agree)
 from .engine import ATTN, GraphBackend, resolve
-from .jsonl import read_lines
+from .jsonl import finite, write_json
 from .server import default_orders, lean_arg, merge_arg, nvfp4_args
 from .prompt import model_format
 
@@ -152,8 +151,7 @@ def main(argv=None):
             raise SystemExit(f"--against {a.against}: a different tokenizer")
     qs = None
     if a.questions:
-        qs = [json.loads(x) for x in read_lines(a.questions) if x.strip()]
-        qs = [q for q in qs if "options" in q and 2 <= len(q["options"]) <= (255 if fmt == 2 else 10)][: a.n_questions]
+        qs = own_questions(a.questions, fmt, a.n_questions)
     single, multi, long = build(ref_be.tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
     rnd = random.Random(a.seed)
     origin = list(range(len(single)))  # index >= a.n_single: an item of --questions
@@ -209,12 +207,11 @@ def main(argv=None):
         print(f"{r['path']:<15}{r['readouts']:>9}{r['agreement']:>9.4f}{r['max_dp']:>10.2e}{r['p99_dp']:>10.2e}"
               f"{str(r['near_ties']) + '/' + str(r['disagreements']):>7}{d:>10}  {r['gate']}")
     if a.out:
-        Path(a.out).write_text(json.dumps(dict(model=a.model, dtype=a.dtype, quant=a.quant, prompt_format=fmt,
-                                               attention=be.attn, reference_attention=a.reference_attn,
-                                               merged_layers=be.merged, reference_merge=a.reference_merge,
-                                               lean=be.lean is not None, reference_lean=a.reference_lean,
-                                               tree="flex" if be.flex else "dense",
-                                               reference=a.reference, against=a.against,
-                                               questions=a.questions and len(qs), rows=rows),
-                                          indent=1), encoding="utf-8")
+        write_json(a.out, finite(dict(model=a.model, dtype=a.dtype, quant=a.quant, prompt_format=fmt,
+                                      attention=be.attn, reference_attention=a.reference_attn,
+                                      merged_layers=be.merged, reference_merge=a.reference_merge,
+                                      lean=be.lean is not None, reference_lean=a.reference_lean,
+                                      tree="flex" if be.flex else "dense",
+                                      reference=a.reference, against=a.against,
+                                      questions=a.questions and len(qs), rows=rows)), indent=1)
     return rows

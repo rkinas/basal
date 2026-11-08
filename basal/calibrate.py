@@ -111,7 +111,7 @@ from . import __version__
 from . import tasks as task_types
 from .cli import add_api_key, headers, positive, refused
 from .engine import resolve
-from .jsonl import read_lines
+from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
 from .server import (MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
                      calibration_file, calibration_name, certified, check_calibration, default_mode, identity_mismatch,
@@ -1736,6 +1736,16 @@ def engine_name(kind, quant, preset=None):
     return calibration_name(kind, quant, preset) or {"graph": "fast", "exit": "fast"}.get(kind, kind or "unknown")
 
 
+def write_out(path, cal):
+    """The calibration file at --out, whole or not at all (an interrupted write leaves the file that was there); a
+    NaN or an infinity in it stops the tool, naming where, and writes nothing (basal-serve would read it as a
+    threshold)."""
+    try:
+        write_json(path, cal, indent=1)
+    except JSONLError as e:
+        raise SystemExit(f"basal-calibrate: no calibration file written: {e}") from None
+
+
 def refit(a, targets, reference, reference_name):
     """--from-rows: the fit on the probabilities a --save-rows run recorded (no engine). The baseline is --calibration,
     else the file that run compared with."""
@@ -1804,7 +1814,7 @@ def refit(a, targets, reference, reference_name):
     if a.report_only:
         print("\n--report-only: no file written")
     else:
-        Path(a.out).write_text(json.dumps(cal, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_out(a.out, cal)
         print(f"\nwrote {a.out} (calibration file {head['fmt']}, engine {cal['engine']}, refitted from {a.input})")
     summary(small + cert_notes(report, None, targets))
     if a.strict:
@@ -2067,9 +2077,9 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         head.update(layout=a.layout, adapter=c.adapter, revision=c.revision, model_files=c.files,
                     model_content=c.content,
                     baseline_why=c.base_why if c.baseline else None)  # (its thresholds left out: the refit too)
-        with open(a.save_rows, "w", encoding="utf-8") as f:
-            for x in [head] + rows:
-                f.write(json.dumps(x, ensure_ascii=False) + "\n")
+        # whole or not at all; a readout without a probability (a NaN) is written as null, which --from-rows drops
+        # with the same reason (it wrote the token NaN, which is not JSON)
+        write(a.save_rows, (finite(x) for x in [head] + rows))
     cal["engine"] = engine_name(c.kind, c.quant, c.preset)
     good = clean_rows(rows)[0]
     cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in good),
@@ -2113,7 +2123,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
     if a.report_only:
         print("\n--report-only: no file written")
     else:
-        Path(a.out).write_text(json.dumps(cal, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        write_out(a.out, cal)
         print(f"\nwrote {a.out} (calibration file {c.fmt}, engine {cal['engine']})\n"
               f"  basal-serve --model {a.model or '<model>'} --mode {c.mode}"
               + (f" --adapter {a.adapter}" if getattr(a, "adapter", None) else "") + f" --calibration {a.out}")

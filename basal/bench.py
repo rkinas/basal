@@ -29,7 +29,7 @@ from . import adapter as adapter_module
 from .cli import positive
 from .engine import (EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend, MLXBackend,
                      MPSBackend, OllamaBackend, SGLangBackend, VLLMBackend, resolve)
-from .jsonl import read_lines
+from .jsonl import records, write_json
 from .prompt import letter_ids, max_options, model_format, render
 from .server import MODES, adapter_refused, adapter_refused_kind, default_mode
 
@@ -154,13 +154,7 @@ def numbered_questions(paths, n, seed=0):
         paths = [paths]
     qs = []
     for p in paths:
-        for i, line in enumerate(read_lines(p), 1):
-            if not line.strip():
-                continue
-            try:
-                q = json.loads(line)
-            except ValueError as e:
-                raise ValueError(f"{p}:{i}: not JSON ({e})") from None
+        for i, q in records(p):  # a line that is not JSON: a JSONLError (a ValueError) "<p>:<i>: not JSON (...)"
             if isinstance(q, (str, list)):  # a text or a list is no question: skipped, as it always was
                 continue
             if not isinstance(q, dict):
@@ -366,7 +360,7 @@ def main():
               f"{float('nan') if r['mem_gb'] is None else r['mem_gb']:>6.1f}")
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(json.dumps(rows, indent=1, allow_nan=False), encoding="utf-8")
+        write_json(a.out, rows, indent=1)
 
 
 if __name__ == "__main__":

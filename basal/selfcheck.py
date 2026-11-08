@@ -33,6 +33,7 @@ from pathlib import Path
 
 from . import __version__, synth
 from .cli import add_api_key, headers, refused
+from .jsonl import JSONLError, write_json
 from .textio import read_text
 
 TIE = 0.02
@@ -113,7 +114,10 @@ def make_reference(url, out, note="", key=None):
                                          for k, a in res["answers"].items()}})
     ref = {"format": 1, "model": (info["name"] or "").removesuffix("-GGUF"), "engine": info["mode"], "basal": __version__,
            "note": note or "probabilities of basal's native engine, uncalibrated", "items": items}
-    Path(out).write_text(json.dumps(ref, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    try:  # whole or not at all
+        write_json(out, ref, separators=(",", ":"))
+    except JSONLError as e:  # a NaN probability: no reference to compare with
+        raise SystemExit(f"basal-selfcheck: no reference written: {e}") from None
     print(f"wrote {out}: {len(items)} requests, {sum(len(i['answers']) for i in items)} readouts", file=sys.stderr)
 
 

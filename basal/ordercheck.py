@@ -23,9 +23,9 @@ import json
 import statistics
 import sys
 import time
-from pathlib import Path
 
 from .engine import resolve
+from .jsonl import finite, write_json
 from .prompt import letter_ids, model_format, render
 
 
@@ -157,7 +157,7 @@ def main(argv=None):
         print(f"  {label} options: n {b['n']}, flip reversed {b['flip_reversed']:.3f}, rotated "
               f"{b['flip_rotated']:.3f}, any {b['flip_any']:.3f}", flush=True)
     if a.out:
-        Path(a.out).write_text(json.dumps(r, indent=1), encoding="utf-8")
+        write_json(a.out, finite(r), indent=1)  # whole or not at all; a rate without a value: null
     return r
 
 

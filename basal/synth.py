@@ -7,8 +7,9 @@ The texts are meaningless as decisions; only their shape (length, language, opti
   python -m basal.synth --n 500 --tokens 1500 --out synth.jsonl
 """
 import argparse
-import json
 import random
+
+from .jsonl import write
 
 CHARS_PER_TOKEN = {"pl": 2.1, "en": 1.85}  # Bielik v3 tokenizers on these logs (dates and amounts; measured)
 
@@ -84,9 +85,7 @@ def main():
     ap.add_argument("--long-tokens", dest="long_tokens", type=int, nargs=2, default=(3000, 10000))
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
-    with open(a.out, "w", encoding="utf-8") as f:
-        for it in items(a.n, a.tokens, a.seed, a.options, long_frac=a.long_frac, long_tokens=tuple(a.long_tokens)):
-            f.write(json.dumps(it, ensure_ascii=False) + "\n")
+    write(a.out, items(a.n, a.tokens, a.seed, a.options, long_frac=a.long_frac, long_tokens=tuple(a.long_tokens)))
 
 
 if __name__ == "__main__":

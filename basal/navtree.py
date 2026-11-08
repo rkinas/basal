@@ -11,12 +11,11 @@ heading path. Passages longer than max_chars are split at sentence ends; with mi
 heading are merged. A cluster is described without generation: its most central titles and its top terms.
 """
 import html.parser
-import json
 import re
 from pathlib import Path
 
+from .jsonl import records
 from .tasks import units
-from .textio import open_text
 
 SUFFIXES = {".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html", ".txt": "text",
             ".jsonl": "jsonl"}
@@ -187,19 +186,15 @@ def documents(inputs, skip=()):
             if kind is None:
                 raise ValueError(f"{f}: unknown document type (one of {', '.join(SUFFIXES)})")
             rel = f.relative_to(root) if root.is_dir() else Path(f.name)
-            if kind == "jsonl":
-                with open_text(f) as h:  # a BOM (Notepad) or UTF-16 (PowerShell 5) too
-                    for n, line in enumerate(h):
-                        if not line.strip():
-                            continue
-                        d = json.loads(line)
-                        k = next((x for x in ("markdown", "html", "text") if isinstance(d.get(x), str)), None)
-                        if k is None:
-                            raise ValueError(f"{f}:{n + 1}: a document needs text, markdown or html")
-                        if d.get("title") is not None and not isinstance(d["title"], str):
-                            raise ValueError(f"{f}:{n + 1}: title must be a string, got {type(d['title']).__name__}")
-                        yield str(d.get("id", f"{rel.with_suffix('').as_posix()}:{n + 1}")), d.get("title"), \
-                            d.get("group"), k, d[k]
+            if kind == "jsonl":  # a BOM (Notepad) or UTF-16 (PowerShell 5) too; a line not a JSON object: its place
+                for n, d in records(f, objects=True):
+                    k = next((x for x in ("markdown", "html", "text") if isinstance(d.get(x), str)), None)
+                    if k is None:
+                        raise ValueError(f"{f}:{n}: a document needs text, markdown or html")
+                    if d.get("title") is not None and not isinstance(d["title"], str):
+                        raise ValueError(f"{f}:{n}: title must be a string, got {type(d['title']).__name__}")
+                    yield str(d.get("id", f"{rel.with_suffix('').as_posix()}:{n}")), d.get("title"), \
+                        d.get("group"), k, d[k]
             else:
                 yield rel.with_suffix("").as_posix(), None, \
                     rel.parent.as_posix() if rel.parent != Path(".") else None, kind, \

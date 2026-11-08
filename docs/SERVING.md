@@ -694,7 +694,8 @@ A full request is sent with all its fields (`media`, `facts`, `lang`, `think`, .
 `group`, `family` and fields whose name starts with `_`.
 Each output line contains `id`, the full `answers` (probabilities, confidence) and the server `latency_ms`; simple items
 also get `prediction` (index of the chosen option), `option`, `confidence` and, when `gold` is given, `correct`. A line
-that is not valid (not JSON, a simple item without options) or whose request fails gets `error`, and the run goes on.
+that is not valid (not JSON, a simple item without options) or whose request fails gets `error`, and the run goes on;
+so does an answer with a NaN or an infinity (another server's), which JSON cannot hold: every output line is JSON.
 Answers are written as they arrive, in input order, to `<output>.part`, which becomes `<output>` at the end (an
 interrupted run keeps its answers so far there). An existing `--output` file is replaced when the run ends (an
 interrupted run leaves it as it was); `--output` cannot be the `--input` file. At the end `basal-run` prints a summary

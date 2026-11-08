@@ -41,9 +41,9 @@ import json
 import sys
 import time
 
+from .jsonl import JSONLError, records, write
 from .prompt import lang_of
 from .rank import chunks
-from .textio import open_text
 
 LABELS = {
     "en": {"topic": ("Topic", "Topics"), "page": ("Page", "Pages"), "section": ("Section", "Sections"),
@@ -114,13 +114,12 @@ class Tree:
 
     @classmethod
     def load(cls, path):
-        with open_text(path) as f:  # a BOM (Notepad) or UTF-16 (PowerShell 5) too
-            return cls(json.loads(line) for line in f if line.strip())
+        """A BOM (Notepad) or UTF-16 (PowerShell 5) too; a line that is not JSON: a JSONLError with its place."""
+        return cls(rec for _, rec in records(path))
 
     def save(self, path):
-        with open(path, "w", encoding="utf-8") as f:
-            for i in sorted(self.nodes, key=self.pos.get):
-                f.write(json.dumps(self.nodes[i], ensure_ascii=False) + "\n")
+        """The nodes in reading order, the file whole or not at all (an interrupted build leaves the old tree)."""
+        write(path, (self.nodes[i] for i in sorted(self.nodes, key=self.pos.get)))
 
     @property
     def roots(self):
@@ -419,9 +418,12 @@ def main(argv=None):
     a = parser().parse_args(argv)
     if a.cmd == "build":
         from .navtree import build
-        nodes = build(a.inputs, split_long=a.split_long, group_dirs=a.group_dirs, clusters=a.clusters,
-                      max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang,
-                      skip=[a.out])
+        try:  # a document that cannot be read (its file and line); nothing is written then
+            nodes = build(a.inputs, split_long=a.split_long, group_dirs=a.group_dirs, clusters=a.clusters,
+                          max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang,
+                          skip=[a.out])
+        except ValueError as e:
+            raise SystemExit(f"basal-navigate build: {e}") from None
         tree = Tree(nodes)
         tree.save(a.out)
         kinds = {}
@@ -435,8 +437,14 @@ def main(argv=None):
     levels = json.loads(a.levels) if a.levels else [{"keep": a.keep or LEVEL["keep"]}]
     final = {"top": a.top, "chunk": a.final_chunk, "multiply": a.multiply, "choice_context": a.choice_context,
              **({"per_page": json.loads(a.per_page)} if a.per_page else {})}
+    try:
+        tree = Tree.load(a.tree)
+    except JSONLError as e:
+        raise SystemExit(f"basal-navigate: {e}") from None
+    except ValueError as e:  # a node without an id or a text, a duplicate id, a cycle
+        raise SystemExit(f"basal-navigate: {a.tree}: {e}") from None
     with Basal(a.url, timeout=a.timeout, api_key=a.api_key) as client:
-        nav = Navigator(client, Tree.load(a.tree), levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
+        nav = Navigator(client, tree, levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
                         split_at=a.split_at)
         if a.query is not None:
             r = nav.search(a.query, k=a.k)
@@ -447,16 +455,15 @@ def main(argv=None):
                 print(f"{n:>3}  {h['score']:.3f}  {h['id']}  {h['text'][:100]}")
             print(f"{r['latency_ms']:.0f} ms, {sum(s['requests'] for s in r['stages'])} requests", file=sys.stderr)
             return
-        with open_text(a.queries) as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                q = json.loads(line)
+        try:  # read as they go (a pipe too); a line that is not a JSON object stops it with its place
+            for _, q in records(a.queries, objects=True):
                 r = nav.search(q.get("turns") or q["query"], k=a.k, pin=q.get("pin", ()), extra=q.get("extra", ()))
                 print(json.dumps({"id": q.get("id"), "passages": [h["id"] for h in r["passages"]],
                                   "scores": [h["score"] for h in r["passages"]], "latency_ms": r["latency_ms"],
                                   "stages": [{k: v for k, v in s.items() if k != "kept"} for s in r["stages"]]},
                                  ensure_ascii=False), flush=True)
+        except JSONLError as e:
+            raise SystemExit(f"basal-navigate: --queries {e}") from None
 
 
 if __name__ == "__main__":

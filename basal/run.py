@@ -41,6 +41,7 @@ from pathlib import Path
 import httpx
 
 from .cli import add_api_key, headers, positive, refused
+from .jsonl import dumps, finite
 from .textio import open_text
 
 LOCAL = ("id", "gold", "group", "family")  # a line's own fields (as basal-calibrate reads them), never sent
@@ -247,7 +248,12 @@ async def run(a, transport=None):
                 graded.append(r["correct"])
 
         def write(f, r):
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            try:
+                line = dumps(r)
+            except ValueError as e:  # a NaN or an infinity (another server's answer): no JSON line, so an error line
+                r = failed(finite(r.get("id")), f"the answer cannot be written as JSON: {e}")
+                line = dumps(r)
+            f.write(line + "\n")
             count(r)
 
         held = []  # the last lines the server did not answer, not written yet (written when an answer follows)

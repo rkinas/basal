@@ -128,7 +128,9 @@ directly.
   title and top headings; passages are paragraphs, list items and table rows (HTML: `p`, `li`, `tr`, `dt`, `dd`,
   `pre`, `blockquote`) with their heading path; longer than `--max-chars` (2,000) they are split at sentence ends; a
   page's id is its path in its input without the suffix (`guide/install`), with the input's folder in front when two
-  inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document;
+  inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document, and it is
+  written whole or not at all (a build that fails or is interrupted leaves the tree that was there); a JSONL line that
+  is not a JSON object stops the build with its file and line, as it stops `search` in the tree or in `--queries`;
 - `--split-long N` adds a section per top heading under pages with more than N passages;
 - `--group-dirs` makes folders (or JSONL `group`) topics above their pages;
 - `--clusters K [--max-children M]` groups the pages into K topics by k-means over TF-IDF vectors of their title and

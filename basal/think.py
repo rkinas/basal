@@ -37,7 +37,7 @@ import torch
 from . import rank, server, tasks
 from .cli import positive
 from .engine import resolve
-from .jsonl import read_lines
+from .jsonl import read_lines, write
 from .prompt import PREFILL, RequestError, render
 from .server import (Server, act_answer, certified, check_calibration, plain_limits, refuse_lean_flex, temper,
                      temperature)
@@ -352,7 +352,7 @@ def rows_main(argv):
             row["think"] = {k: v for k, v in th.items() if k != "no_think"}
         rows.append(row)
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(a.out).write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8")
+    write(a.out, rows)  # whole or not at all
     s = dict(summary(rows), failed=failed, wall_s=round(time.time() - t0, 1), think_mode=a.think, data=a.data)
     print(json.dumps(s))
     return s

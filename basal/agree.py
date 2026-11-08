@@ -41,7 +41,7 @@ from pathlib import Path
 
 from . import synth
 from .cli import positive
-from .jsonl import read_lines
+from .jsonl import JSONLError, finite, records, write_json
 from .prompt import letter_ids, model_format, render
 
 GATE = 0.99
@@ -270,6 +270,16 @@ def backend_factory(spec, md, a, fmt):
 PROBE = "Stan: zażalenie złożono 3 marca 2026 r. State: 12.50 EUR"
 
 
+def own_questions(path, fmt, n):
+    """The --questions items (basal-agree, basal-identity): the lines that are JSON objects with 2 to 10 options (255
+    in prompt format 2), the first n. A line that is not JSON stops the tool with its file and line."""
+    try:
+        qs = [q for _, q in records(path) if isinstance(q, dict)]
+    except JSONLError as e:
+        raise SystemExit(f"--questions {e}") from None
+    return [q for q in qs if "options" in q and 2 <= len(q["options"]) <= (255 if fmt == 2 else 10)][:n]
+
+
 def gold_items(qs, offset):
     """(item index, gold) of the questions whose gold is an option index; the others are left out, and said."""
     gold = [(offset + i, q["gold"]) for i, q in enumerate(qs)
@@ -330,8 +340,7 @@ def main(argv=None):
             raise SystemExit(f"{spec}: the weights {w} have a different tokenizer from {a.model}")
     qs = []
     if a.questions:
-        qs = [json.loads(x) for x in read_lines(a.questions) if x.strip()]
-        qs = [q for q in qs if "options" in q and 2 <= len(q["options"]) <= (255 if fmt == 2 else 10)][: a.n_questions]
+        qs = own_questions(a.questions, fmt, a.n_questions)
     single, multi, long = build(tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
     sets = {"single": single, "multi": multi, "long": long}
     gold = gold_items(qs, a.n_single)
@@ -375,8 +384,8 @@ def main(argv=None):
                   f"(paired 95% CI of the difference [{lo:+.4f}, {hi:+.4f}], {len(gold)} items)")
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(json.dumps(dict(model=model, revision=revision, reference=a.reference, version=__version__,
-                                               questions=len(qs), rows=rows), indent=1), encoding="utf-8")
+        write_json(a.out, finite(dict(model=model, revision=revision, reference=a.reference, version=__version__,
+                                      questions=len(qs), rows=rows)), indent=1)  # a metric without a value: null
     return 0 if all(r["gate"] == "pass" for r in rows) else 1
 
 

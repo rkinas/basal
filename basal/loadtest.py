@@ -21,6 +21,7 @@ import httpx
 from . import synth
 from .bench import DEFAULT_QUESTIONS, questions_or_exit
 from .cli import add_api_key, headers, refused
+from .jsonl import finite, write_json
 
 
 def body(q, early_exit=None, questions=1):
@@ -105,7 +106,7 @@ async def run(a):
     print(json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in out.items()}))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
+        write_json(a.out, finite(out), indent=1)  # whole or not at all; a rate without a value: null
 
 
 async def determinism(a, bodies):
@@ -140,7 +141,7 @@ async def determinism(a, bodies):
     print(json.dumps(out))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        Path(a.out).write_text(json.dumps(out, indent=1), encoding="utf-8")
+        write_json(a.out, finite(out), indent=1)
 
 
 def main():

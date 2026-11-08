@@ -51,7 +51,11 @@ answer `"calibration": "unvalidated"`. A format-2 model may ship an optional `CA
 - `--min-family 30`: the CERT decisions of a type that a family needs for its own ECE.
 - `--min-per-set 30`: the FIT questions that a label set needs before its `fallback_threshold` is fitted.
 - `--save-rows FILE`: also write the uncalibrated probabilities of every decision (decision questions only: task
-  answers depend on the served temperatures, so their thresholds are fitted with the engine).
+  answers depend on the served temperatures, so their thresholds are fitted with the engine). A probability the
+  server did not return is written as `null` (3.0; before, the token `NaN`, which is not JSON), and `--from-rows`
+  leaves that row out as before. This file and the `--out` file are written whole or not at all: an interrupted or
+  failed run leaves the file that was there. A calibration with a NaN or an infinity is not written: the run stops and
+  names where it is.
 - `--from-rows`: the input is such a file, and the fit runs again without a model, for example after a change of
   `--targets`, `--min-family` or `--reference`.
 
