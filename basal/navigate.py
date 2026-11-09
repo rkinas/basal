@@ -132,15 +132,18 @@ class Tree:
 
     def leaves(self, i):
         """The passages under node i (or i itself), in reading order."""
-        out, stack = [], [i]
+        return list(self.iter_leaves(i))
+
+    def iter_leaves(self, i):
+        """leaves(i) one at a time: a reader that stops early does not walk the rest of the subtree."""
+        stack = [i]
         while stack:
             j = stack.pop()
             kids = self.children.get(j)
             if kids:
                 stack += reversed(kids)
             else:
-                out.append(j)
-        return out
+                yield j
 
     def title(self, i):
         x = self.nodes[i]

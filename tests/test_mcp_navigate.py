@@ -155,6 +155,44 @@ def test_read_page_stops_at_max_chars():
     assert r.structured_content["passages"] == [{"id": "p#0", "text": "y" * 100}] and r.structured_content["truncated"]
 
 
+class Counted(dict):
+    """A Tree's children, counting the nodes whose children were read."""
+
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.reads = 0
+
+    def get(self, *a):
+        self.reads += 1
+        return super().get(*a)
+
+
+def test_read_page_keeps_a_large_node_within_max_chars():
+    """A topic of 5,000 pages × 10 passages: read_page(topic, max_chars=100) listed all 5,000 children and walked all
+    50,000 passages before the cut, on the event loop; a 10,000-character passage came back whole as `text` next to
+    its 100-character cut. Now: the first 100 children and children_total, a walk that stops at the cut, and the
+    node's own text within max_chars too."""
+    nodes = [{"id": "t", "kind": "topic", "text": "Topic"}]
+    for i in range(5000):
+        nodes += [{"id": f"p{i}", "parent": "t", "kind": "page", "text": f"Page {i}"}]
+        nodes += [{"id": f"p{i}#{j}", "parent": f"p{i}", "kind": "passage", "text": "z" * 50} for j in range(10)]
+    nodes += [{"id": "long", "parent": "p0", "kind": "passage", "text": "X" * 10_000}]
+    tree = Tree(nodes)
+    tree.children = Counted(tree.children)
+    srv = mcp_server.build(Engine().decide, navigate=(tree, {}))
+    topic, leaf = session(srv, ("read_page", {"id": "t", "max_chars": 100}),
+                          ("read_page", {"id": "long", "max_chars": 100}))
+    t = topic.structured_content
+    assert [c["id"] for c in t["children"]] == [f"p{i}" for i in range(100)] and t["children_total"] == 5000
+    assert [x["id"] for x in t["passages"]] == ["p0#0", "p0#1"] and t["truncated"]
+    assert tree.children.reads < 50  # (the walk stopped at the third passage, not after 55,000 nodes)
+    x = leaf.structured_content
+    assert x["text"] == "X" * 100 and x["passages"] == [{"id": "long", "text": "X" * 100}] and x["truncated"]
+    assert "children_total" not in x
+    [small] = session(srv, ("read_page", {"id": "p1", "max_chars": 1000}))
+    assert "children_total" not in small.structured_content and not small.structured_content["truncated"]
+
+
 def test_a_cancelled_search_sends_no_more_requests():
     """The search's thread: its request in flight is cancelled on the event loop, and the next one is refused."""
     async def go():

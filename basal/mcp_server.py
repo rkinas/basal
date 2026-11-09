@@ -15,6 +15,7 @@ import json
 from typing import Annotated, Any, Literal
 
 INSTALL = 'MCP needs the mcp package: uv pip install "basal-engine[mcp]"'
+READ_CHILDREN = 100  # the children read_page lists (children_total: how many there are, when more)
 
 HOW = """basal ({model}) answers typed questions about a state in one forward pass, without generating text, and \
 returns calibrated probabilities. Use it for routing, yes/no checks, scores and label sets when you want a fast, \
@@ -262,19 +263,24 @@ def add_navigate(srv, tool, ask, ro, ToolError, Field, Model, tree, settings):
     async def read_page(
             id: Annotated[str, Field(description="A node id: a passage's page from navigate, or any node.")],
             max_chars: Annotated[int, Field(ge=100, le=1_000_000,
-                                            description="At most this much passage text.")] = 20_000) -> dict[str, Any]:
+                                            description="At most this much text: the node's own, and that of the "
+                                                        "passages under it.")] = 20_000) -> dict[str, Any]:
         """Read a page of the document collection (or any node of its tree): its kind, title, text and the heading
-        it is under, its children, and the passages under it in reading order (up to max_chars; `truncated` says
-        when there were more)."""
+        it is under, its first 100 children (children_total: how many, when there are more), and the passages under
+        it in reading order (the node's text and the passages' each up to max_chars; `truncated` says when there was
+        more)."""
         if id not in tree.nodes:
             raise ToolError(f"no node {id!r} in the tree")
         x = tree.nodes[id]
-        out = {"id": id, "kind": x.get("kind"), "title": x.get("title"), "text": x["text"], "group": tree.group(id),
+        kids = tree.children.get(id, [])
+        own = x["text"][:max_chars]  # (a passage's own text is also its first passage: both within max_chars)
+        out = {"id": id, "kind": x.get("kind"), "title": x.get("title"), "text": own, "group": tree.group(id),
                "parent": x.get("parent"), "page": page_of(id),
                "children": [{"id": c, "kind": tree.nodes[c].get("kind"), "title": tree.title(c)}
-                            for c in tree.children.get(id, [])]}
+                            for c in kids[:READ_CHILDREN]],
+               "children_total": len(kids) if len(kids) > READ_CHILDREN else None}
         passages, left, cut = [], max_chars, False
-        for p in tree.leaves(id):
+        for p in tree.iter_leaves(id):  # (a generator: the walk stops with the cut)
             text = tree.nodes[p]["text"]
             if len(text) > left:
                 cut = True
@@ -286,7 +292,8 @@ def add_navigate(srv, tool, ask, ro, ToolError, Field, Model, tree, settings):
             left -= len(text)
             if cut:
                 break
-        return {**{k: v for k, v in out.items() if v is not None}, "passages": passages, "truncated": cut}
+        return {**{k: v for k, v in out.items() if v is not None}, "passages": passages,
+                "truncated": cut or len(own) < len(x["text"])}
 
 
 def http(server, host, models=None, navigate=None):

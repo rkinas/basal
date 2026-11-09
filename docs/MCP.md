@@ -31,8 +31,9 @@ Given a [basal-navigate](NAVIGATE.md#basal-navigate) tree, the MCP server also s
   question), `text`, `page` (the page it is on), `group` (the headings it is under) and `path`. The result also gives
   the server's rank `requests` and `latency_ms`.
 - `read_page`: a node of the tree by `id`, usually a passage's `page`: its kind, title, text, the headings it is
-  under, its children, and the text of the passages under it in reading order, at most `max_chars` (20,000;
-  `truncated` says when there were more). It sends no request.
+  under, its first 100 children (with `children_total` when it has more), and the text of the passages under it in
+  reading order, at most `max_chars` (20,000); the node's own text is cut at `max_chars` too, and `truncated` says
+  when either was cut. It sends no request.
 
 ```bash
 basal-navigate build docs/ -o tree.jsonl
