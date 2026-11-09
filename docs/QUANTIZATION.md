@@ -530,6 +530,75 @@ Reproducibility: the checkpoints were quantised with nvidia-modelopt 0.47.0, whi
 quantisation environment pins transformers 5.14.1 (the basal engine pins 5.17.0); vLLM 0.30.0 serves the checkpoints
 from its own environment.
 
+## Qwen3.5 in FP8 at load time (3.0)
+
+The CUDA graph engine can quantise a Qwen3.5 model's projections as it loads it (`--mode fp8`), in one of two layouts:
+
+- **row** (`--fp8-scaling row`, the default for Qwen3.5): one scale per weight row and one per token, and one cuBLAS
+  FP8 GEMM with row-wise scales. It uses fast accumulation, as the FP8 checkpoints do; `--deterministic` or
+  `--fp8-accum full` turns it off.
+- **block** (`--fp8-scaling block`): basal-omni's block FP8, with 128 x 128 weight blocks and 128-feature activation
+  tiles. On an H100 without flashinfer it runs a Triton block GEMM, which is slower than bf16.
+
+Both layouts quantise the attention's q / k / v and o_proj, Gated DeltaNet's input projections (qkv, z) and its
+output projection, and the MLP, as Qwen's own FP8 checkpoints do. These stay as loaded:
+
+- Gated DeltaNet's small b and a projections;
+- the first and the last two layers (`--fp8-bf16-layers`);
+- the embeddings, the norms, the convolution, the recurrent state and the readout.
+
+Plain `--mode fp8` serves a model only at a shape (hidden size, layers) that passed the paired gate below, and only
+with its own calibration: `CALIBRATION.fp8.json` in the model folder, or `--calibration`. No shape has passed yet.
+Any other shape is refused in one line, before a weight is read.
+
+`--fp8-experimental on` serves such a shape anyway:
+
+- at start-up, one warning line gives the trade-off measured at that shape (the table below), or says that none was
+  measured;
+- the model's own `CALIBRATION.fp8.json` is still needed;
+- `/v1/capabilities`, `/v1/models` and `/metrics` name the mode `fp8 (experimental)`.
+
+At a shape that passed, the flag changes nothing. Qwen's own FP8 checkpoints run with `--mode vllm`.
+
+**The gate.** Each check is paired against bf16 on the same certification decisions. Each mode has its own fitted
+calibration and is held to its own per-type thresholds, as basal-serve applies them. Every check takes the change
+(FP8 minus bf16) and its 95 % bootstrap interval over the split groups:
+
+- **Answers accepted at the 1 % target:** change at least -1.5 points, interval's lower end at least -3.0 points.
+- **Answers accepted at the 5 % target:** change at least -1.0 points, lower end at least -2.0 points.
+- **Error of the accepted answers:** change at most +0.3 points at 1 %, interval's upper end at most +0.6 points. At
+  5 %, change at most +0.5 points and upper end at most +1.0 points.
+- **Scope:** all types together, and every question type with at least 500 certification decisions. A smaller type is
+  reported but does not decide.
+- **Every development slice's accuracy, the Polish ones included:** change at least -0.5 points, lower end at least
+  -1.0 points.
+
+**Measured so far** on a Qwen3.5-4B fine-tune (hidden size 2560, 32 layers), on one H100:
+
+- 7,468 calibration decisions (2,209 certified), asked as single choice and split by item;
+- 35,008 decisions over twelve development slices.
+
+| | row, 2 bf16 layers | row, 0 | block, 2 | block, 0 |
+|---|---|---|---|---|
+| speed against bf16 (1, 2, 4 and 8 clients) | 1.02-1.07x | 1.00-1.08x | 0.22-0.24x | not measured |
+| top answer as bf16 | 99.00% | 98.89% | 99.07% | 99.04% |
+| accepted at 1 % (bf16 69.71%) | -1.09 points (-1.67 to -0.59) | -0.36 (-0.86 to +0.14) | -1.04 (-1.49 to -0.63) | **-1.81** (-2.49 to -1.22) |
+| their error (bf16 1.17%) | -0.18 points (-0.44 to +0.01) | +0.01 (-0.00 to +0.02) | -0.31 (-0.63 to -0.06) | -0.37 (-0.69 to -0.10) |
+| accepted at 5 % (bf16 86.87%) | -0.09 points | +0.45 | +0.05 | -0.05 |
+| their error (bf16 4.22%) | +0.16 points (upper +0.51) | +0.03 (+0.44) | +0.05 (+0.36) | -0.05 (+0.31) |
+| lowest development slice | -0.40 points (-1.00 to +0.20) | **-0.68** (Polish general knowledge, -1.17 to -0.23) | -0.47 (actions, **-1.07** to +0.13) | -0.47 (actions, **-1.07** to +0.20) |
+| the rule on these decisions | passes | fails | fails | fails |
+
+Bold marks a value beyond the rule. Row scaling with two bf16 layers kept every check on these decisions. The rule
+itself is run on the calibration set as the release packages hold it: each question asked as its type (single choice,
+yes / no, score), and the set split by groups of questions that share a state (7,389 requests in 6,407 groups). That
+run decides the shape; until it passes, the shape is served only with `--fp8-experimental on`.
+
+On Qwen3.5-9B (hidden size 4096, 32 layers; the base model's text decoder), row scaling with two bf16 layers ran
+1.12-1.16x bf16's speed on an H100 at 1-8 clients (median 62 -> 55 ms). Its accuracy on the calibration set and the
+Polish development slice was the same as bf16's or better, and the answers that changed were near ties. The full gate
+was not run on it.
+
 ## basal-1.0: the ModelOpt checkpoints
 
 The `Remek/basal-1.0-4.5B-FP8` / `-NVFP4` and `Remek/basal-1.0-1.5B-FP8` / `-NVFP4` repositories were produced with

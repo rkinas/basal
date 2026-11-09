@@ -22,10 +22,12 @@ readout, and changes three things:
 The layers are transformers' own modules (projections, norms, MLP, rotary embedding); the Gated DeltaNet kernel is fla's
 (flash-linear-attention), as in the eager reference. Not here (refused before loading, with what to use instead):
 nvfp4, int8.
-- **Block FP8** (--mode fp8, 3.0): the projections of the layers quantised at load time to basal-omni's block FP8
-  (basal/fp8block.py; Qwen35Graph._fp8), as in Qwen's own FP8 checkpoints (in_proj's b and a stay bf16); the first and
-  the last --fp8-bf16-layers layers, the embeddings, the norms, the convolution, the recurrent state and the readout as
-  loaded; served at the shapes of GDN_FP8_SHAPES only (its accuracy gate), with the model's own CALIBRATION.fp8.json.
+- **FP8** (--mode fp8, 3.0): the projections of the layers quantised at load time, row-scaled (--fp8-scaling row, the
+  default: one scale per weight row and per token, cuBLAS's FP8 GEMM) or in basal-omni's block FP8 (--fp8-scaling
+  block; basal/fp8block.py), as in Qwen's own FP8 checkpoints (in_proj's b and a stay bf16; Qwen35Graph._fp8); the
+  first and the last --fp8-bf16-layers layers, the embeddings, the norms, the convolution, the recurrent state and the
+  readout as loaded. Served at the shapes of GDN_FP8_SHAPES (its accuracy gate), other shapes only with
+  --fp8-experimental on (their measured trade-off reported at start-up), with the model's own CALIBRATION.fp8.json.
 - **State cache** (--state-cache-gb, 2.5): a request cut at its state boundary keeps its root as a full-state checkpoint:
   the attention layers' keys and values of the state and, per Gated DeltaNet layer, the recurrent state and convolution
   tail after its last token. A later request with the same state copies them where pass 1 would have written them and
@@ -117,9 +119,21 @@ def refused(quant=None, state_cache_gb=0, prefix=False, batches="default", lean=
 
 
 # the Qwen3.5 shapes (hidden size, decoder layers) whose FP8 at load time (--mode fp8) kept the paired accuracy rule
-# against bf16, each with its own calibration (docs/QUANTIZATION.md), per scaling ("block" / "row"): none yet
+# against bf16, each with its own calibration (docs/QUANTIZATION.md), per scaling ("block" / "row"): none yet. Another
+# shape serves only with --fp8-experimental on, which reports its measured trade-off (GDN_FP8_MEASURED) at start-up
 GDN_FP8_SHAPES = {"block": {}, "row": {}}
-GDN_FP8_DEFAULT = "block"  # --fp8-scaling auto for a Qwen3.5 model
+GDN_FP8_DEFAULT = "row"  # --fp8-scaling auto for a Qwen3.5 model: as fast as bf16 or faster; block ran at 0.22-0.24x
+# the trade-off against bf16 measured at a shape that has not passed (docs/QUANTIZATION.md), which --fp8-experimental
+# on reports at start-up: (scaling, hidden size, layers, --fp8-bf16-layers) -> (the model measured; its speed against
+# bf16 on an H100 at 1-8 clients; the change of the answers accepted at the 1 % and 5 % targets, in points; the lowest
+# and the highest change of a dev slice's accuracy, in points), None where it was not measured
+GDN_FP8_MEASURED = {
+    ("row", 2560, 32, 2): ("Qwen3.5-4B", "1.02-1.07x", (-1.09, -0.09), (-0.40, 0.20)),
+    ("row", 2560, 32, 0): ("Qwen3.5-4B", "1.00-1.08x", (-0.36, 0.45), (-0.68, 0.25)),
+    ("block", 2560, 32, 2): ("Qwen3.5-4B", "0.22-0.24x", (-1.04, 0.05), (-0.47, 0.10)),
+    ("block", 2560, 32, 0): ("Qwen3.5-4B", None, (-1.81, -0.05), (-0.47, 0.12)),
+    ("row", 4096, 32, 2): ("Qwen3.5-9B", "1.12-1.16x", None, None),
+}
 
 
 def fp8_scaling_of_gdn(scaling):
@@ -127,22 +141,54 @@ def fp8_scaling_of_gdn(scaling):
     return GDN_FP8_DEFAULT if scaling in (None, "auto") else scaling
 
 
-def fp8_shape_refused(model_dir, scaling="auto"):
+def _gdn_shape(model_dir):
+    c = _decoder_config(model_dir) or {}
+    return c.get("hidden_size"), c.get("num_hidden_layers")
+
+
+def fp8_shape_passed(model_dir, scaling="auto"):
+    """Whether the Qwen3.5 model's shape passed the FP8 gate in this scaling (GDN_FP8_SHAPES), from config.json."""
+    return _gdn_shape(model_dir) in (GDN_FP8_SHAPES.get(fp8_scaling_of_gdn(scaling)) or {})
+
+
+def fp8_shape_refused(model_dir, scaling="auto", experimental=False):
     """None when the Qwen3.5 model at model_dir may serve in FP8 (--mode fp8) with this scaling: its shape passed the
-    gate in it (GDN_FP8_SHAPES), or BASAL_EXPERIMENTAL_GDN_FP8=1 (development: the gate's own runs); else why not, read
+    gate in it (GDN_FP8_SHAPES), --fp8-experimental on (experimental: served with its trade-off reported,
+    fp8_experimental_warning), or BASAL_EXPERIMENTAL_GDN_FP8=1 (development: the gate's own runs); else why not, read
     from config.json before any weight is loaded."""
-    if os.environ.get("BASAL_EXPERIMENTAL_GDN_FP8") == "1":
+    if experimental or os.environ.get("BASAL_EXPERIMENTAL_GDN_FP8") == "1" or fp8_shape_passed(model_dir, scaling):
         return None
     scaling = fp8_scaling_of_gdn(scaling)
-    c = _decoder_config(model_dir) or {}
-    shape = (c.get("hidden_size"), c.get("num_hidden_layers"))
-    gated = GDN_FP8_SHAPES.get(scaling) or {}
-    if shape in gated:
-        return None
-    passed = ", ".join(gated.values()) or "no Qwen3.5 model yet"
+    shape = _gdn_shape(model_dir)
+    passed = ", ".join((GDN_FP8_SHAPES.get(scaling) or {}).values()) or "no Qwen3.5 model yet"
     return (f"--mode fp8 on Qwen3.5 ({scaling} FP8 at load time) passed its accuracy gate on {passed}; this model "
             f"(hidden size {shape[0]}, {shape[1]} layers) is refused. Serve it with --mode fast (bf16), or its FP8 "
-            "checkpoint with --mode vllm")
+            "checkpoint with --mode vllm; --fp8-experimental on serves it anyway, with its measured trade-off "
+            "(docs/QUANTIZATION.md)")
+
+
+def fp8_experimental_warning(model_dir, scaling="auto", fp8_bf16_layers=2):
+    """The start-up warning of --fp8-experimental on for a Qwen3.5 model in FP8 whose shape has not passed the gate:
+    the trade-off measured at its shape (GDN_FP8_MEASURED) or that none was, and where to read about it; None when the
+    shape passed (plain --mode fp8)."""
+    if fp8_shape_passed(model_dir, scaling):
+        return None
+    scaling = fp8_scaling_of_gdn(scaling)
+    hidden, layers = _gdn_shape(model_dir)
+    keep = 2 if fp8_bf16_layers is None else fp8_bf16_layers
+    head = (f"--fp8-experimental on: Qwen3.5 in {scaling} FP8 at load time has not passed its accuracy gate at this "
+            f"shape (hidden size {hidden}, {layers} layers, --fp8-bf16-layers {keep}); ")
+    m = GDN_FP8_MEASURED.get((scaling, hidden, layers, keep))
+    if m is None:
+        return head + "its trade-off against bf16 was not measured. See docs/QUANTIZATION.md (Qwen3.5 in FP8)"
+    model, speed, share, slices = m
+    parts = [f"speed {speed} bf16's (H100, 1-8 clients)" if speed else "speed not measured"]
+    parts.append(f"answers accepted at the 1 % / 5 % targets {share[0]:+.2f} / {share[1]:+.2f} points" if share else
+                 "accuracy not gated")
+    if slices:
+        parts.append(f"dev-slice accuracy {slices[0]:+.2f} to {slices[1]:+.2f} points")
+    return (head + f"measured on {model} against bf16: {'; '.join(parts)}. Its answers carry this trade-off: see "
+            "docs/QUANTIZATION.md (Qwen3.5 in FP8)")
 
 
 def options_refused(state_cache_bits=16, global_attn="flex", state_cache_dir=None):
@@ -1003,9 +1049,11 @@ class GDNGraphBackend(GraphBackend):
                  merge="auto", lean=False, tree="dense", state_cache_gb=0, prefix=False, batches="default",
                  readout_layer="off", template="off", gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=2,
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
-                 device=None, global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0):
+                 device=None, global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
+                 fp8_experimental=False):
         # (fp8_scaling .. quant_load: GraphBackend's quantisation options, which basal-serve passes to every graph
-        # engine; of them block FP8 (--mode fp8) runs here, with fp8_bf16_layers, the others are refused.
+        # engine; of them FP8 (--mode fp8) runs here, with fp8_bf16_layers, the others are refused. fp8_experimental:
+        # --fp8-experimental on, FP8 at a shape that has not passed its gate.
         # graph_memory_gb: the pass-2 graphs captured, _pin_memory). device: "mps" / "cpu" (GDNMPSBackend: no CUDA
         # graphs, uncompiled)
         if compile == "layer":
@@ -1014,7 +1062,8 @@ class GDNGraphBackend(GraphBackend):
         if compile:
             persist_compile_cache()  # before anything compiles (GraphBackend.__init__)
         compiled_calls_beside_compiles()  # (GraphBackend.__init__)
-        why = fp8_shape_refused(model_dir, fp8_scaling) if quant == "fp8" else None  # (FP8: the gated shapes, first)
+        why = fp8_shape_refused(model_dir, fp8_scaling, fp8_experimental) if quant == "fp8" else None  # (the gated
+        # shapes, first)
         why = why or refused(quant, state_cache_gb, prefix, batches, lean, tree, readout_layer, template,
                              device is None, fp8_scaling)  # before loading
         why = why or options_refused(state_cache_bits, global_attn, state_cache_dir)  # (state_cache_disk_gb: unused)
@@ -1031,7 +1080,7 @@ class GDNGraphBackend(GraphBackend):
             torch.backends.cuda.enable_cudnn_sdp(False)  # before capture: a captured graph keeps its attention kernel
             os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:2")  # (GraphBackend.__init__)
         self.fp8_checkpoint = False
-        # --mode fp8: block FP8 weights at load time (Qwen35Graph._fp8), the first and the last fp8_bf16_layers bf16
+        # --mode fp8: FP8 weights at load time (Qwen35Graph._fp8), the first and the last fp8_bf16_layers bf16
         self.fp8_scaling = fp8_scaling_of_gdn(fp8_scaling) if quant == "fp8" else "row"
         self.fp8_bf16_layers = (2 if fp8_bf16_layers is None else fp8_bf16_layers) if quant == "fp8" else None
         self.graph_memory = graph_memory_bytes(graph_memory_gb)

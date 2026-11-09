@@ -59,8 +59,9 @@ from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
 from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
-from .gdn_graph import (default_fast as gdn_default_fast, fp8_shape_refused as gdn_fp8_shape_refused, is_gdn,
-                        options_refused as gdn_options_refused, refused as gdn_refused)
+from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warning as gdn_fp8_experimental_warning,
+                        fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
+                        refused as gdn_refused)
 from . import decision_log, rank, tasks
 from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
                       named_options, read_multipart, request_json, text_of)
@@ -1990,6 +1991,10 @@ class Server:
         attn = getattr(a, "attn", "auto")
         what = gdn = None
         self.gdn_graph = False  # a Qwen3.5 (Gated DeltaNet) model in the CUDA graph engine
+        # --fp8-experimental on: Qwen3.5 in FP8 at a shape that has not passed its gate (its trade-off reported at
+        # start-up; GET /v1/capabilities, /v1/models and /metrics name the mode "fp8 (experimental)")
+        experimental = getattr(a, "fp8_experimental", "off") == "on"
+        self.fp8_experimental, self.mode_label, warning = False, None, None
         if kind in ("graph", "exit"):  # before the weights are downloaded (mps: MPSBackend, when it shares prefixes)
             what = _recurrent(a.model, a.revision)
             gdn = bool(what) and _gdn(a.model, a.revision)
@@ -2002,12 +2007,15 @@ class Server:
                                   lean_arg(getattr(a, "lean", "off")), getattr(a, "tree", "dense"),
                                   getattr(a, "readout_layer", "off"), getattr(a, "template_prefix", "off"),
                                   fp8_scaling=getattr(a, "fp8_scaling", "auto"))
-                if not why and (a.quant or quant) == "fp8":  # block FP8: the gated shapes, with its own calibration
+                if not why and (a.quant or quant) == "fp8":  # FP8: the gated shapes, with its own calibration
                     meta = resolve(a.model, a.revision, metadata_only=True)
-                    why = gdn_fp8_shape_refused(meta, getattr(a, "fp8_scaling", "auto"))
+                    why = gdn_fp8_shape_refused(meta, getattr(a, "fp8_scaling", "auto"), experimental)
                     if not why and getattr(a, "quant_load", "gpu") != "gpu":
                         why = "--quant-load cpu: basal-omni (Gemma 4) only; a Qwen3.5 model is quantised on the GPU"
                     why = why or gdn_fp8_calibration_refused(meta, a)
+                    if experimental and kind == "graph":  # (None at a shape that passed: plain --mode fp8)
+                        warning = gdn_fp8_experimental_warning(meta, getattr(a, "fp8_scaling", "auto"),
+                                                               getattr(a, "fp8_bf16_layers", 2))
                 # --long-lane on Qwen3.5: bf16 answers 0.12 pt further from fp32 than eager's (five questions per state),
                 # so only with --long-lane-gdn on
                 if not why and getattr(a, "long_lane", "off") == "on" and getattr(a, "long_lane_gdn", "off") != "on":
@@ -2020,6 +2028,12 @@ class Server:
                                                  getattr(a, "state_cache_dir", None))  # (the engine's, in one line)
                 if why:
                     raise SystemExit(f"{a.model}: {why}")
+                if warning:  # (once every check passed)
+                    print(f"basal: warning: {warning}", flush=True)
+                    self.fp8_experimental, self.mode_label = True, "fp8 (experimental)"
+        if experimental and not (kind == "graph" and gdn and (a.quant or quant) == "fp8"):
+            raise SystemExit("--fp8-experimental on: for a Qwen3.5 model in --mode fp8 only (FP8 at a shape that has not "
+                             "passed its accuracy gate)")
         if kind in ("graph", "exit") and (a.quant or quant) == "fp8" and fp8_refused():
             raise SystemExit(fp8_refused())
         if kind == "graph" and not (what and gdn):  # GraphBackend's own option checks (engine.graph_options), on the
@@ -2163,7 +2177,8 @@ class Server:
                                         quant_load=getattr(a, "quant_load", "gpu"),
                                         state_cache_bits=getattr(a, "state_cache_bits", 16),
                                         graph_memory_gb=getattr(a, "graph_memory_gb", None), **nvfp4_args(a, md, quant),
-                                        adapter=self.adapter, **state_disk_args(a))
+                                        adapter=self.adapter, **state_disk_args(a),
+                                        **({"fp8_experimental": True} if self.fp8_experimental else {}))
             if getattr(a, "state_cache_lock", "off") == "on":  # before lane() copies the backend
                 self.backend.state_cache_lock = True
         self.lanes = None  # --lanes N: the backend and N - 1 copies (GraphBackend.lane), each serving one request
@@ -3943,10 +3958,16 @@ def add_engine_args(ap):
                          "only its own tokens over its keys and values (auto: on)")
     ap.add_argument("--fp8-scaling", dest="fp8_scaling", choices=["auto", "row", "block"], default="auto",
                     help="--mode fp8: row = torchao, one scale per token and per weight row; block = scales per 128 x "
-                         "128 weight block and per 128 features of each token (basal-omni ultra only; other "
+                         "128 weight block and per 128 features of each token (basal-omni ultra and Qwen3.5 models; other "
                          "basal-omni models are refused); auto: block for basal-omni, row otherwise")
+    ap.add_argument("--fp8-experimental", dest="fp8_experimental", choices=["on", "off"], default="off",
+                    help="--mode fp8 with a Qwen3.5 model whose shape has not passed the FP8 accuracy gate: on serves it "
+                         "anyway, with a start-up warning of the trade-off measured at its shape (speed, accepted "
+                         "answers, dev-slice accuracy; docs/QUANTIZATION.md), its own CALIBRATION.fp8.json still "
+                         "needed; GET /v1/capabilities then names the mode \"fp8 (experimental)\" (off: refused)")
     ap.add_argument("--fp8-bf16-layers", dest="fp8_bf16_layers", type=int, default=FP8_BF16_LAYERS,
-                    help="--mode fp8 with block scaling, int8, nvfp4: the first and the last this many decoder layers "
+                    help="--mode fp8 with block scaling (a Qwen3.5 model: either scaling), int8, nvfp4: the first "
+                         "and the last this many decoder layers "
                          f"keep bf16 weights (default {FP8_BF16_LAYERS}; 0 = every layer quantised)")
     ap.add_argument("--quant-load", dest="quant_load", choices=["gpu", "cpu"], default="gpu",
                     help="--mode fp8 (block scaling) / int8 / nvfp4 with basal-omni: where the bf16 weights are held "
@@ -4506,12 +4527,19 @@ def mcp_navigation(a):
     return navigation(a.mcp_tree, a.mcp_navigate) if a.mcp_tree else None
 
 
+def served_mode(srv, a):
+    """The mode GET /v1/capabilities, /v1/models and /metrics name: --mode's, or the server's label ("fp8
+    (experimental)": a Qwen3.5 model in FP8 at a shape that has not passed its gate, --fp8-experimental on)."""
+    return getattr(srv, "mode_label", None) or a.mode
+
+
 def served_app(srv, a, mcp=None, ui=None):
     """The ASGI app basal-serve runs: http_app behind the API keys (protect), request ids, the UI page and, when
     auth.allowed_hosts says so (a loopback --host without --api-keys, or --allowed-hosts), the Host / Origin check."""
     from .auth import ApiKeys, allowed_hosts, host_check, protect, request_ids
     origins = [origin.strip() for origin in a.cors_origins.split(",") if origin.strip()]
-    app = protect(http_app(srv, a.mode, mcp, a.error_format, ui), ApiKeys(a.api_keys) if a.api_keys else None, origins)
+    app = protect(http_app(srv, served_mode(srv, a), mcp, a.error_format, ui),
+                  ApiKeys(a.api_keys) if a.api_keys else None, origins)
     app = request_ids(ui.page(app) if ui is not None else app)
     hosts = allowed_hosts(a.host, getattr(a, "allowed_hosts", None), a.api_keys)
     if hosts is not None:  # (outermost: a request from a page of another site is refused before anything reads it)
