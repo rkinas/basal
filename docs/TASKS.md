@@ -194,7 +194,8 @@ list field. Each item is **one line of the document**, and each value is still e
   branches against the limit.
 - Limits: a list field reads the state line by line, at most 600 lines (split longer documents); the lines of an item
   written over several lines are not joined (each line taken is an item of its own); arrays inside an item, and
-  arrays of booleans, are refused (422).
+  arrays of booleans, are refused (422), as is a list or text field over a state with no text line (empty, or only
+  blank lines such as an empty page after OCR).
 
 ## Summaries with another model
 

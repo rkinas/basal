@@ -182,6 +182,22 @@ def test_a_list_field_needs_text_and_at_most_600_lines():
         extract(server(), "\n".join(f"line {i}" for i in range(601)), SCHEMA)
 
 
+@pytest.mark.parametrize("state", ["\n\n", "   ", " \n \n"])
+def test_a_state_with_no_text_line_is_empty_for_list_and_text_fields(state):
+    """A list or text field over a state with no text line (a blank page after OCR) is refused as over an empty state
+    (422), alone or beside another question, before any engine call. Before, a list field alone expanded to no decision
+    question at all and answered 500."""
+    strings = {"type": "array", "items": {"type": "string"}}
+    srv = server()
+    for questions in ({"x": {"type": "extract", "schema": {"type": "object", "properties": {"items": strings}}}},
+                      {"x": {"type": "extract", "schema": {"type": "object", "properties": {"items": strings}}},
+                       "y": {"type": "noul", "instructions": "Is it paid?"}},
+                      {"x": {"type": "extract", "schema": {"type": "object", "properties": {"n": {"type": "string"}}}}}):
+        with pytest.raises(RequestError, match="taken from the state's text, which is empty"):
+            asyncio.run(asyncio.wait_for(srv._run({"state": state, "questions": questions}), 30))
+    assert srv.entries == 0
+
+
 def test_an_items_spans_skip_its_list_marker_and_keep_its_brackets():
     text = "- Paper cups 8 oz (pack of 50) | 10\n2. Kubek „Morze” | 4\n"
     (a, b), (c, d) = tasks.units(text, "line")

@@ -559,7 +559,7 @@ def expand(body, max_options=255):
             for fi, (path, kind, spec) in enumerate(fields):
                 f = _field_text(path, spec)
                 if kind == "list":  # one yes / no per line: is it an item? (its fields: second_round, per item)
-                    if not text:
+                    if not text.strip():  # (blank: no line to ask, "\n" as an empty page after OCR)
                         raise ValueError(f"question {name!r}: list field {path!r} is taken from the state's text, "
                                          "which is empty")
                     lines = units(text, "line")
@@ -590,7 +590,7 @@ def expand(body, max_options=255):
                                             "criteria": {"true": w["yes"], "false": w["no"], "__missing__": w["missing"]},
                                             "option_keys": "hide"}
                 else:
-                    if not text:
+                    if not text.strip():  # (blank: no line to choose)
                         raise ValueError(f"question {name!r}: field {path!r} is taken from the state's text, which is "
                                          "empty (fields from media: enum and boolean only)")
                     regions = regions or line_regions(text, max_options - 1)
