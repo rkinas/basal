@@ -1,7 +1,7 @@
 """Models with recurrent-state layers (Qwen3.5: Gated DeltaNet / linear attention beside full attention). Since 2.4
 the CUDA graph engine (--mode fast, fast-nocompile) serves Qwen3.5 decoders through basal/gdn_graph.py, which carries
-the recurrent state from the root into every branch; fast-exit, fp8, nvfp4, mps and every other recurrent model stay
-refused from config.json, before any weights are read. --mode fp8 stops before loading on GPUs below compute capability
+the recurrent state from the root into every branch; fast-exit, nvfp4, mps, fp8 at a shape that has not passed its gate
+(tests/test_gdn_fp8.py) and every other recurrent model stay refused from config.json, before any weights are read. --mode fp8 stops before loading on GPUs below compute capability
 8.9. No GPU needed (the graph test at the end runs where CUDA and fla are installed)."""
 import inspect
 import json

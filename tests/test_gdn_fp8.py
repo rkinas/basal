@@ -1,0 +1,274 @@
+"""Block FP8 for Qwen3.5 in the CUDA graph engine (--mode fp8, basal/gdn_graph.py): the projections of the layers
+quantised at load time to basal-omni's block FP8 (basal/fp8block.py), the merged in_proj padded to whole 128-row
+blocks, the edge layers (--fp8-bf16-layers), the norms, the convolution, the recurrent state, the embeddings and the
+readout as loaded; served at the gated shapes only (GDN_FP8_SHAPES) with the model's own calibration. On the CPU the
+GEMM is the same maths dequantised; the bf16 forward is the one it was."""
+import pytest
+import torch
+import torch.nn.functional as F
+from test_recurrent import GROUPS, ROOT, gdn_backend, max_dp, write_config
+from transformers import Qwen3_5ForCausalLM, Qwen3_5TextConfig
+
+import basal.gdn_graph as gdn_module
+import basal.server as server_module
+from basal import fp8block
+from basal.engine import GraphBackend
+from basal.gdn_graph import GDN_FP8_SHAPES, Qwen35Graph, _gdn_in, _gdn_in8, _lin8, fp8_shape_refused, pad_rows
+from basal.server import Server, parser
+
+GDN, ATT = "linear_attention", "full_attention"
+LAYERS = (GDN, ATT, GDN, GDN, ATT, GDN)
+
+
+def tiny(d=None, layers=LAYERS, v_heads=2, dtype=torch.float32):
+    """A tiny Qwen3.5 whose projections fit 128 x 128 blocks (in_proj: 384 qkv + 128 z + 2 b + 2 a = 516 rows, padded
+    to 640), saved to d when given."""
+    torch.manual_seed(0)
+    m = Qwen3_5ForCausalLM(Qwen3_5TextConfig(
+        vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=len(layers), layer_types=list(layers),
+        num_attention_heads=2, num_key_value_heads=1, head_dim=64, linear_num_key_heads=2, linear_num_value_heads=v_heads,
+        linear_key_head_dim=64, linear_value_head_dim=64 * 2 // v_heads, max_position_embeddings=256,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5,
+                         "mrope_section": [6, 5, 5], "mrope_interleaved": True})).eval().to(dtype)
+    if d is not None:
+        m.save_pretrained(d)
+    return m
+
+
+def ids(T=13, b=2):
+    return torch.randint(3, 64, (b, T), generator=torch.Generator().manual_seed(1))
+
+
+# the shapes
+
+@pytest.mark.parametrize("name, hidden, k_heads, v_heads", [("0.8B", 1024, 16, 16), ("2B", 2048, 16, 16),
+                                                            ("4B", 2560, 16, 32), ("9B", 4096, 16, 32)])
+def test_in_proj_pads_b_and_a_into_a_block_row_of_their_own(name, hidden, k_heads, v_heads):
+    """Qwen3.5's merged in_proj (qkv, z, b, a) is never a multiple of 128 rows: b and a have one row per value head.
+    qkv and z are whole blocks, so padding to the next 128 puts b and a in a block row of their own (their own
+    scales), and every other projection of these sizes fits the blocks as it is."""
+    kd, vd = k_heads * 128, v_heads * 128
+    sizes = (2 * kd + vd, vd, v_heads, v_heads)
+    assert sum(sizes) % 128 and sum(sizes[:2]) % 128 == 0
+    w = torch.zeros(sum(sizes), hidden)
+    p = pad_rows(w)
+    assert p.shape == (sum(sizes[:2]) + 128, hidden) and torch.equal(p[: sum(sizes)], w) and not p[sum(sizes):].any()
+    assert pad_rows(p) is p  # (whole blocks: unchanged)
+
+
+def test_fp8_layers_hold_block_fp8_weights_and_keep_the_rest():
+    """Every projection of a layer between the edge layers becomes block FP8 (q / k / v and o, the padded in_proj and
+    out_proj, gate / up and down); the norms, the convolution, A_log / dt_bias, the embeddings and the head stay as
+    loaded, and the first and last `keep` layers stay bf16."""
+    m = tiny()
+    g = Qwen35Graph(m, fp8=True, keep=1)
+    assert g.fp8 == 4 * 4 and [bool(x.get("fp8")) for x in g.args] == [False, True, True, True, True, False]
+    x = g.args[2]  # a Gated DeltaNet layer
+    q, s = x["w_in"]
+    assert q.dtype == torch.float8_e4m3fn and q.shape == (640, 128) and s.shape == (5, 1)
+    assert s[4, 0] == pad_rows(torch.cat([m.model.layers[2].linear_attn.in_proj_b.weight,
+                                          m.model.layers[2].linear_attn.in_proj_a.weight])).abs().amax() / 448
+    a = m.model.layers[2].linear_attn
+    assert type(a.in_proj_qkv) is fp8block.BlockFP8Linear and type(a.in_proj_b) is torch.nn.Linear
+    assert a.conv1d.weight.dtype == a.A_log.dtype == torch.float32 and type(a.norm.weight) is torch.nn.Parameter
+    assert all(type(t) is tuple for t in (x["out"], x["mlp"][1], x["mlp"][2]))
+    assert g.args[4]["w_qkv"][0].shape == (384, 128) and type(g.args[4]["o"]) is tuple
+    edge = m.model.layers[0]
+    assert type(edge.mlp.down_proj) is torch.nn.Linear and "out" not in g.args[0] and g.args[0]["w_in"].dtype == \
+        torch.float32
+    assert m.model.embed_tokens.weight.dtype == torch.float32 and type(m.lm_head) is torch.nn.Linear
+    assert g.f8 is not None and g.f8["conv"] is g.f["conv"] and g.f8["rms"] is g.f["rms"]
+
+
+# the GEMM
+
+def test_the_padded_in_proj_gives_the_dequantised_product_of_its_real_rows():
+    """The FP8 in_proj (padded) through _lin8: its real rows are the product of the quantised activations and the
+    dequantised weight, b and a included; the padding is dropped by _gdn_in8, which splits as _gdn_in does."""
+    torch.manual_seed(0)
+    sizes = (384, 128, 2, 2)
+    w, x = torch.randn(516, 128) / 8, torch.randn(1, 5, 128)
+    q, s = fp8block.quantize(pad_rows(w))
+    y = _lin8(x, (q, s))
+    qa, sa = fp8block.act_quant(x.reshape(5, 128))
+    want = fp8block._reference(qa, sa, q, s, torch.float32).view(1, 5, 640)
+    assert torch.equal(y, want) and not y[..., 516:].any()
+    nw, A_log, dt_bias = torch.zeros(128), torch.zeros(2), torch.zeros(2)
+    got = _gdn_in8(x, nw, (q, s), A_log, dt_bias, None, 1e-6, sizes)
+    deq = (q.float().view(5, 128, 1, 128) * s[:, None, :, None]).view(640, 128)[:516]
+    close = _gdn_in(x, nw, deq, A_log, dt_bias, None, 1e-6, sizes)
+    for a, b in zip(got, close):  # (the activations' e4m3 rounding only)
+        assert a.shape == b.shape and (a - b).norm() <= 0.05 * b.norm() + 1e-6
+
+
+def test_exact_fp8_values_give_the_exact_product():
+    """Weights and activations that e4m3 holds exactly (each block's largest value 448 x a power of two) go through the
+    block GEMM unchanged: _lin8 is then exactly x @ w.T."""
+    torch.manual_seed(0)
+    w = torch.randn(256, 256).clamp(-400, 400).to(torch.float8_e4m3fn).float()
+    w[::128, ::128] = 448.0  # every 128 x 128 block holds 448
+    w = w * 2.0 ** -6
+    x = torch.randn(4, 256).clamp(-400, 400).to(torch.float8_e4m3fn).float()
+    x[:, ::128] = 448.0
+    x = x * 2.0 ** -3
+    assert torch.equal(_lin8(x, fp8block.quantize(w)), x @ w.t())
+
+
+# the whole forward
+
+def test_the_fp8_forward_stays_close_to_bf16_and_answers_like_it():
+    """The FP8 graph forward against the unquantised one (float64: no rounding but FP8's): close layer after layer
+    (each FP8 product is off by a few percent on random weights), through every pass of the engine too."""
+    ref = tiny(dtype=torch.float64)
+    with torch.no_grad():
+        want = Qwen35Graph(ref).forward(ids())
+    got = Qwen35Graph(tiny(dtype=torch.float64), fp8=True, keep=0).forward(ids())
+    # (measured: cosine 0.9965, relative error 0.083 over 6 layers of random weights; a wrong scale or a dropped
+    # padding row would leave neither)
+    assert F.cosine_similarity(got.flatten(), want.flatten(), 0) > 0.99 and (got - want).norm() < 0.15 * want.norm()
+    assert not torch.equal(got, want)  # (FP8 did run)
+
+
+def test_the_build_and_its_answers_are_deterministic():
+    """Two FP8 builds of the same weights: the same FP8 values and scales, and bit-identical hidden states."""
+    a, b = Qwen35Graph(tiny(), fp8=True, keep=0), Qwen35Graph(tiny(), fp8=True, keep=0)
+    for x, y in zip(a.args, b.args):
+        for k in ("w_in", "w_qkv", "out", "o"):
+            if k in x:
+                assert torch.equal(x[k][0].view(torch.uint8), y[k][0].view(torch.uint8)) and torch.equal(x[k][1], y[k][1])
+    assert torch.equal(a.forward(ids()), b.forward(ids()))
+
+
+def test_the_bf16_forward_is_built_as_before():
+    """Without fp8 nothing of it is built: no FP8 layer, every layer's weights the model's own tensors (the merged ones
+    and the modules' weights), f8 None, and every compiled function called with tensors only, in the order of the bf16
+    forward; its hidden states equal those of the bf16 layers of an FP8 build with every layer kept bf16."""
+    m = tiny()
+    g = Qwen35Graph(m)
+    assert g.fp8 == 0 and g.f8 is None and g.f8_eager is None
+    assert not any(k in x for x in g.args for k in ("fp8", "out", "o"))
+    assert all(type(lay.mlp.down_proj) is torch.nn.Linear for lay in m.model.layers)
+    calls = []
+
+    def logged(name, fn):
+        def call(*a):
+            assert all(t is None or isinstance(t, torch.Tensor) for t in a), (name, [type(t) for t in a])
+            calls.append(name)
+            return fn(*a)
+        return call
+    g.f = {k: logged(k, f) for k, f in g.f.items()}
+    h = g.forward(ids())
+    per = {GDN: ["gdn_in", "conv", "gdn_out", "mlp"], ATT: ["att_in", "att_out", "mlp"]}
+    assert calls == [c for k in LAYERS for c in per[k]] + ["rms"]
+    kept = Qwen35Graph(tiny(), fp8=True, keep=len(LAYERS))  # (every layer an edge layer: bf16)
+    assert kept.fp8 == 0 and torch.equal(kept.forward(ids()), h)
+
+
+# the engine
+
+@pytest.fixture
+def fp8_allowed(monkeypatch):
+    """The gate bypass of development runs, and no FP8 GPU check (the CPU)."""
+    monkeypatch.setenv("BASAL_EXPERIMENTAL_GDN_FP8", "1")
+    monkeypatch.setattr(gdn_module, "fp8_refused", lambda: None)
+
+
+def test_the_engine_answers_in_fp8_close_to_bf16_with_the_state_cache_and_the_long_lane(monkeypatch, tmp_path,
+                                                                                       fp8_allowed):
+    """GraphBackend of a Qwen3.5 model with --mode fp8: its two passes, the state cache (a cached root answers as the
+    computed one) and the long lane (uncompiled FP8 layers) give the answers of the main lane, close to bf16's."""
+    tiny(tmp_path / "tiny")
+    bf16 = gdn_backend(monkeypatch, tmp_path / "tiny").run_shared(GROUPS)
+    be = gdn_backend(monkeypatch, tmp_path / "tiny", quant="fp8", fp8_bf16_layers=0, state_cache_gb=0.01)
+    assert be.net.fp8 == 4 * len(LAYERS) and be.fp8_scaling == "block"
+    cut = [len(ROOT), len(ROOT), None, 30]
+    groups = [(p, i, c) if c else (p, i) for (p, i), c in zip(GROUPS, cut)]
+    first = be.run_shared(groups)
+    assert 0 < max_dp(first, bf16) < 0.1
+    again = be.run_shared(groups[:2])
+    assert be.counts.get("pass1 cached eager") == 1 and max_dp(again, first[:2]) < 1e-6
+    calls = []
+    long = be.run_long([g + (len(ROOT),) if len(g[0][0]) > len(ROOT) else g for g in GROUPS], None,
+                       between=calls.append)
+    assert max_dp(long, first) < 1e-5 and calls[:3] == [0, 1, 2]
+
+
+def test_fp8_is_refused_at_shapes_that_did_not_pass_the_gate(monkeypatch, tmp_path):
+    """--mode fp8 on Qwen3.5: refused in one line naming the gate, before any weight is read, at every shape not in
+    GDN_FP8_SHAPES (none yet); a gated shape, or BASAL_EXPERIMENTAL_GDN_FP8=1 (the gate's runs), passes."""
+    monkeypatch.delenv("BASAL_EXPERIMENTAL_GDN_FP8", raising=False)
+    d = write_config(tmp_path / "q", {"model_type": "qwen3_5_text", "layer_types": [GDN, ATT], "hidden_size": 2048,
+                                      "num_hidden_layers": 24})
+    why = fp8_shape_refused(d)
+    assert why == ("--mode fp8 on Qwen3.5 (block FP8 at load time) passed its accuracy gate on no Qwen3.5 model yet; "
+                   "this model (hidden size 2048, 24 layers) is refused. Serve it with --mode fast (bf16), or its FP8 "
+                   "checkpoint with --mode vllm") and GDN_FP8_SHAPES == {}
+    with pytest.raises(ValueError, match="passed its accuracy gate on no Qwen3.5 model yet"):  # (before the load)
+        GraphBackend(str(d), quant="fp8")
+    monkeypatch.setitem(GDN_FP8_SHAPES, (2048, 24), "basal-omni nano (2B)")
+    assert fp8_shape_refused(d) is None
+    monkeypatch.setattr(gdn_module, "GDN_FP8_SHAPES", {(4096, 32): "basal-omni max (9B)"})
+    assert "passed its accuracy gate on basal-omni max (9B); this model (hidden size 2048" in fp8_shape_refused(d)
+    monkeypatch.setenv("BASAL_EXPERIMENTAL_GDN_FP8", "1")
+    assert fp8_shape_refused(d) is None
+
+
+@pytest.mark.parametrize("args, said", [
+    ([], "passed its accuracy gate on no Qwen3.5 model yet"),
+    (["--fp8-scaling", "row"], "--fp8-scaling row: Qwen3.5 (Gated DeltaNet) models take block FP8 only"),
+    (["--quant-load", "cpu"], "--quant-load cpu: basal-omni (Gemma 4) only"),
+])
+def test_the_server_refuses_fp8_on_qwen35_before_the_download(monkeypatch, tmp_path, args, said):
+    monkeypatch.delenv("BASAL_EXPERIMENTAL_GDN_FP8", raising=False)
+    monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
+    d = write_config(tmp_path / "q", {"model_type": "qwen3_5_text", "layer_types": [GDN, ATT], "hidden_size": 2048,
+                                      "num_hidden_layers": 24})
+    if args:
+        monkeypatch.setenv("BASAL_EXPERIMENTAL_GDN_FP8", "1")
+
+    def resolve(name, revision=None, metadata_only=False):
+        assert metadata_only, "the weights must not be downloaded for a refused model"
+        return d
+    monkeypatch.setattr(server_module, "resolve", resolve)
+    with pytest.raises(SystemExit, match="Remek/basal-omni-nano: ") as e:
+        Server(parser().parse_args(["--model", "Remek/basal-omni-nano", "--mode", "fp8"] + args))
+    assert said in str(e.value)
+
+
+def test_fp8_on_qwen35_needs_its_own_calibration(monkeypatch, tmp_path):
+    """A gated shape is served in FP8 only with its own calibration (CALIBRATION.fp8.json, or --calibration): FP8 moves
+    the probabilities, so the bf16 file's thresholds do not hold; with one the server goes on to the download."""
+    monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
+    monkeypatch.setattr(server_module, "fp8_refused", lambda: None)
+    monkeypatch.setitem(GDN_FP8_SHAPES, (2048, 24), "basal-omni nano (2B)")
+    d = write_config(tmp_path / "q", {"model_type": "qwen3_5_text", "layer_types": [GDN, ATT], "hidden_size": 2048,
+                                      "num_hidden_layers": 24})
+
+    class Downloaded(Exception):
+        pass
+
+    def resolve(name, revision=None, metadata_only=False):
+        if not metadata_only:
+            raise Downloaded
+        return d
+    monkeypatch.setattr(server_module, "resolve", resolve)
+    base = ["--model", "Remek/basal-omni-nano", "--mode", "fp8"]
+    with pytest.raises(SystemExit, match="needs its own calibration: CALIBRATION.fp8.json"):
+        Server(parser().parse_args(base))
+    (d / "CALIBRATION.fp8.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(Downloaded):
+        Server(parser().parse_args(base))
+    (d / "CALIBRATION.fp8.json").unlink()
+    cal = tmp_path / "cal.json"
+    cal.write_text("{}", encoding="utf-8")
+    with pytest.raises(Downloaded):
+        Server(parser().parse_args(base + ["--calibration", str(cal)]))
+
+
+def test_other_quantisations_stay_refused_for_qwen35():
+    for quant in ("nvfp4", "int8"):
+        assert gdn_module.refused(quant, device=False).startswith(f"--mode {quant} is not available for Qwen3.5")
+    assert gdn_module.refused("fp8", device=False) is None
+    assert gdn_module.refused(None, device=False) is None

@@ -20,8 +20,12 @@ readout, and changes three things:
   values and recurrent state inside the graph, so the pass-2 graphs do not depend on the exact root length.
 
 The layers are transformers' own modules (projections, norms, MLP, rotary embedding); the Gated DeltaNet kernel is fla's
-(flash-linear-attention), as in the eager reference. Not here (refused before loading, with what to use instead): fp8 /
-nvfp4.
+(flash-linear-attention), as in the eager reference. Not here (refused before loading, with what to use instead):
+nvfp4, int8.
+- **Block FP8** (--mode fp8, 3.0): the projections of the layers quantised at load time to basal-omni's block FP8
+  (basal/fp8block.py; Qwen35Graph._fp8), the first and the last --fp8-bf16-layers layers, the embeddings, the norms,
+  the convolution, the recurrent state and the readout as loaded; served at the shapes of GDN_FP8_SHAPES only (its
+  accuracy gate), with the model's own CALIBRATION.fp8.json.
 - **State cache** (--state-cache-gb, 2.5): a request cut at its state boundary keeps its root as a full-state checkpoint:
   the attention layers' keys and values of the state and, per Gated DeltaNet layer, the recurrent state and convolution
   tail after its last token. A later request with the same state copies them where pass 1 would have written them and
@@ -44,10 +48,11 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from . import adapter as adapter_module
+from . import fp8block
 from .blockquant import fuse
 from .engine import (GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention, compact_refused,
-                     compile_untimed, compiled_calls_beside_compiles, graph_memory_bytes, persist_compile_cache,
-                     set_attention, torch_varlen_available)
+                     compile_untimed, compiled_calls_beside_compiles, fp8_refused, graph_memory_bytes,
+                     persist_compile_cache, set_attention, torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
@@ -88,23 +93,48 @@ def fla_rule():
 
 
 def refused(quant=None, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
-            readout_layer="off", template="off", device=True):
+            readout_layer="off", template="off", device=True, fp8_scaling="auto"):
     """Why GDNGraphBackend cannot serve a Qwen3.5 model with these settings (None: it can), before anything is loaded.
-    Only quantisation is refused: the state cache, the prefix cache, compact rows, template prefixes and the long lane
-    run since 2.5 (their arguments stay for the callers). device: also check for a CUDA GPU and fla (the server checks
-    the settings before the download, the engine both).
+    Of the quantisations only block FP8 (--mode fp8) runs, at the shapes of GDN_FP8_SHAPES (fp8_shape_refused, which
+    reads the model); the state cache, the prefix cache, compact rows, template prefixes and the long lane run since
+    2.5 (their arguments stay for the callers). device: also check for a CUDA GPU and fla (the server checks the
+    settings before the download, the engine both).
     --lean / --tree flex change nothing here, as for basal-omni's Gemma 4 forward: Qwen35Graph is lean already (one
     compiled function per layer kind, called with each layer's weights), and its pass 2 has no trie mask (one row per
     leaf)."""
-    if quant:
+    if quant and quant != "fp8":
         return (f"--mode {quant} is not available for Qwen3.5 (Gated DeltaNet) models: the CUDA graph engine serves "
-                "them in bf16 (--mode fast); --mode vllm runs their FP8 checkpoints")
+                "them in bf16 (--mode fast) or block FP8 (--mode fp8); --mode vllm runs their FP8 checkpoints")
+    if quant == "fp8" and fp8_scaling not in ("auto", "block"):
+        return (f"--fp8-scaling {fp8_scaling}: Qwen3.5 (Gated DeltaNet) models take block FP8 only (--fp8-scaling auto "
+                "or block)")
     if device and not torch.cuda.is_available():
         return "the CUDA graph engine needs a CUDA GPU; serve Qwen3.5 models with --mode eager here"
     if device and fla_rule() is None:
         return ("the CUDA graph engine runs Qwen3.5's Gated DeltaNet layers with flash-linear-attention: pip install "
                 "flash-linear-attention (or serve with --mode eager)")
     return None
+
+
+# the Qwen3.5 shapes (hidden size, decoder layers) whose block FP8 at load time (--mode fp8) kept the paired accuracy
+# rule against bf16, each with its own calibration (docs/QUANTIZATION.md): none yet
+GDN_FP8_SHAPES = {}
+
+
+def fp8_shape_refused(model_dir):
+    """None when the Qwen3.5 model at model_dir may serve in block FP8 (--mode fp8): its shape passed the gate
+    (GDN_FP8_SHAPES), or BASAL_EXPERIMENTAL_GDN_FP8=1 (development: the gate's own runs); else why not, read from
+    config.json before any weight is loaded."""
+    if os.environ.get("BASAL_EXPERIMENTAL_GDN_FP8") == "1":
+        return None
+    c = _decoder_config(model_dir) or {}
+    shape = (c.get("hidden_size"), c.get("num_hidden_layers"))
+    if shape in GDN_FP8_SHAPES:
+        return None
+    passed = ", ".join(GDN_FP8_SHAPES.values()) or "no Qwen3.5 model yet"
+    return (f"--mode fp8 on Qwen3.5 (block FP8 at load time) passed its accuracy gate on {passed}; this model (hidden "
+            f"size {shape[0]}, {shape[1]} layers) is refused. Serve it with --mode fast (bf16), or its FP8 checkpoint "
+            "with --mode vllm")
 
 
 def options_refused(state_cache_bits=16, global_attn="flex", state_cache_dir=None):
@@ -478,6 +508,67 @@ def _att_out(h, o, gate, o_w):
     return h + F.linear(o.transpose(1, 2).reshape(b, T, -1) * torch.sigmoid(gate), o_w)
 
 
+# --- block FP8 (--mode fp8): the functions above with their projections through block-scaled FP8 weights. A separate
+# set, so that the bf16 forward (the functions above, and the graphs built from them) stays as it is.
+
+def _lin8(x, w):
+    """x [..., K] through a block-scaled FP8 weight w = (e4m3 values [N, K], fp32 scales [N / 128, K / 128])
+    (fp8block.linear: flashinfer's SM90 kernel on Hopper where it is installed, else the Triton block GEMM; on the CPU
+    the same maths dequantised)."""
+    return fp8block.linear(x, *w)
+
+
+def _mlp8(h, nw, gu, down, eps):
+    """_mlp with FP8 gate / up (one GEMM) and down."""
+    g, u = _lin8(_rms(h, nw, eps), gu).chunk(2, -1)
+    return h + _lin8(F.silu(g) * u, down)
+
+
+def _gdn_in8(h, nw, w_in, A_log, dt_bias, mask, eps, sizes):
+    """_gdn_in with the four input projections in one FP8 GEMM, its weight padded to a multiple of 128 outputs (b and a,
+    one per value head, in a block row of their own): the padding's outputs are dropped."""
+    qkv, z, b, a = _lin8(_rms(h, nw, eps), w_in)[..., :sum(sizes)].split(sizes, -1)
+    beta = b.sigmoid()
+    g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
+    if mask is not None:  # padding: no update (beta 0), no decay (g 0)
+        beta = beta * mask[..., None]
+        g = g * mask[..., None]
+    return qkv, z, beta, g
+
+
+def _gdn_out8(h, o, z, gw, out_w, eps):
+    """_gdn_out with an FP8 out_proj."""
+    dt, shape = o.dtype, o.shape
+    x = o.reshape(-1, shape[-1]).float()
+    x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    x = gw * x.to(dt)
+    x = (x * F.silu(z.reshape(-1, shape[-1]).float())).to(dt)
+    return h + _lin8(x.reshape(*shape[:2], -1), out_w)
+
+
+def _att_in8(h, nw, w_qkv, qn, kn, cos, sin, eps, sizes, d, r):
+    """_att_in with q (and its gate) / k / v in one FP8 GEMM."""
+    b, T, _ = h.shape
+    H, Hkv = sizes[0] // (2 * d), sizes[1] // d
+    qg, k, v = _lin8(_rms(h, nw, eps), w_qkv).split(sizes, -1)
+    q, gate = torch.chunk(qg.view(b, T, H, d * 2), 2, dim=-1)
+    q = _rotary(_rms(q, qn, eps).transpose(1, 2), cos, sin, r)
+    k = _rotary(_rms(k.view(b, T, Hkv, d), kn, eps).transpose(1, 2), cos, sin, r)
+    return q, k, v.view(b, T, Hkv, d).transpose(1, 2), gate.reshape(b, T, H * d)
+
+
+def _att_out8(h, o, gate, o_w):
+    """_att_out with an FP8 o_proj."""
+    b, T = gate.shape[:2]
+    return h + _lin8(o.transpose(1, 2).reshape(b, T, -1) * torch.sigmoid(gate), o_w)
+
+
+def pad_rows(w, block=128):
+    """w [N, K] with zero rows appended up to a multiple of `block` outputs (the block FP8 GEMM's whole tiles)."""
+    n = -w.shape[0] % block
+    return w if not n else torch.cat([w, w.new_zeros(n, w.shape[1])])
+
+
 class Qwen35Graph:
     """The forward of a Qwen3.5 decoder for GDNGraphBackend, layer by layer as transformers' Qwen3_5DecoderLayer (its
     modules' weights and maths; the projections that read one input are one GEMM):
@@ -490,9 +581,14 @@ class Qwen35Graph:
     compile (--mode fast): the parts between the Gated DeltaNet kernels and the attention (norms, projections, gates,
     rotary embedding, MLP) as torch.compile functions of dynamic shapes, one per kind for every layer. On CUDA the
     convolution is fla's kernel in both modes.
+
+    fp8 (--mode fp8): block FP8 weights at load time (_fp8) for the projections of every layer but the first and the
+    last `keep` (--fp8-bf16-layers), run by a second set of functions (f8: the same maths, the projections through
+    fp8block.linear); the bf16 layers and every other weight (embeddings, norms, convolution, the readout) are as
+    loaded, and the bf16 set of functions is the same with or without fp8.
     """
 
-    def __init__(self, model, compile=False):
+    def __init__(self, model, compile=False, fp8=False, keep=2):
         from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
         self.m = model.model
         cfg = self.m.config
@@ -563,6 +659,73 @@ class Qwen35Graph:
         if conv is not None:
             fns["conv"] = self.f_eager["conv"] = lambda qkv, w, c0: _conv_fla(qkv, w, c0, cs, conv)
         self.f = fns
+        # --mode fp8: the FP8 layers' functions (f8; f8_eager for the long lane), the convolution and the final norm
+        # shared with f; None without fp8 (every layer runs f)
+        self.f8 = self.f8_eager = None
+        self.fp8 = self._fp8(keep) if fp8 else 0
+        if fp8:
+            f8 = dict(mlp=lambda h, nw, gu, down: _mlp8(h, nw, gu, down, eps),
+                      gdn_in=lambda h, nw, w, A_log, dt_bias, mask: _gdn_in8(h, nw, w, A_log, dt_bias, mask, eps, gs),
+                      gdn_out=lambda h, o, z, gw, out_w: _gdn_out8(h, o, z, gw, out_w, geps),
+                      att_in=lambda h, nw, w, qn, kn, cos, sin: _att_in8(h, nw, w, qn, kn, cos, sin, eps, qs, d, rd),
+                      att_out=_att_out8)
+            self.f8_eager = dict(self.f_eager, **f8)
+            if compile:  # (untimed, as f: identical answers at every start)
+                f8 = {k: compile_untimed(f, dynamic=True) for k, f in f8.items()}
+            self.f8 = dict(self.f, **f8)
+
+    def _fns(self, x):
+        """The functions of a layer's args x: f8 for a layer with FP8 weights, else f."""
+        return self.f8 if x.get("fp8") else self.f
+
+    @torch.no_grad()
+    def _fp8(self, keep):
+        """Block-scaled FP8 weights (basal/fp8block.py: 128 x 128 blocks, activations in 1 x 128 tiles) for the
+        projections of every layer but the first and the last `keep`: q (with its gate) / k / v and o_proj of the
+        attention layers, the merged in_proj (qkv, z, b, a; padded with zero rows to a multiple of 128, so b and a share
+        a block row of their own) and out_proj of the Gated DeltaNet layers, the merged gate / up and down of every MLP.
+        The modules' bf16 weights are dropped as it goes (their parts become FP8 modules; b and a, which do not fill a
+        block, keep a bf16 copy for transformers' forward), so the bf16 copy is freed layer by layer. -> the number of
+        FP8 GEMMs."""
+        BLOCK, BlockFP8Linear = fp8block.BLOCK, fp8block.BlockFP8Linear
+        cuda = next(self.m.parameters()).device.type == "cuda"
+        if cuda:
+            fp8block.sm90()  # which GEMM the layers run, decided before they are compiled
+        n, L = 0, len(self.layers)
+
+        def quant(w, mod=None, names=(), sizes=()):
+            """(FP8 values, scales) of a weight (padded to whole 128-row blocks); the modules of its parts become
+            views of it (BlockFP8Linear), or bf16 copies where a part does not fill whole blocks."""
+            q, s = BlockFP8Linear.FORMAT.quantize(pad_rows(w, BLOCK))
+            o = 0
+            for name, k in zip(names, sizes):
+                if o % BLOCK == 0 and k % BLOCK == 0:
+                    setattr(mod, name, BlockFP8Linear(q[o: o + k], s[o // BLOCK: (o + k) // BLOCK]))
+                else:
+                    lin = getattr(mod, name)
+                    lin.weight = torch.nn.Parameter(lin.weight.detach().clone(), requires_grad=False)
+                o += k
+            return q, s
+
+        for i, (x, kind, lay) in enumerate(zip(self.args, self.kinds, self.layers)):
+            if i < keep or i >= L - keep:
+                continue
+            m, a = lay.mlp, x["a"]
+            nw, gu, down = x["mlp"]
+            x["mlp"] = (nw, quant(gu, m, ("gate_proj", "up_proj"), (m.gate_proj.out_features, m.up_proj.out_features)),
+                        quant(down, m, ("down_proj",), (down.shape[0],)))
+            if kind == "linear_attention":
+                names = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+                x["w_in"] = quant(x["w_in"], a, names, x["sizes"])
+                x["out"] = quant(a.out_proj.weight, a, ("out_proj",), (a.out_proj.out_features,))
+            else:
+                x["w_qkv"] = quant(x["w_qkv"], a, ("q_proj", "k_proj", "v_proj"), x["sizes"])
+                x["o"] = quant(a.o_proj.weight, a, ("o_proj",), (a.o_proj.out_features,))
+            x["fp8"] = True
+            n += 4
+            if cuda:
+                torch.cuda.empty_cache()
+        return n
 
     def _rope(self, h, pos):
         return self.m.rotary_emb(h, pos[None].expand(3, *pos.shape))  # text: the same position in all three sections
@@ -571,7 +734,7 @@ class Qwen35Graph:
         """h + Qwen3_5GatedDeltaNet(input_layernorm(h)) without a cache: mask [b, T] zeroes beta and g of padding
         (pass 1), out = (state [b, ...], tail [b, ...]) receives the state and convolution tail at token lens - 1; s0 /
         c0: the state and tail the rows continue (pass 2)."""
-        a, f = x["a"], self.f
+        a, f = x["a"], self._fns(x)
         b, T, _ = h.shape
         qkv, z, beta, g = f["gdn_in"](h, x["nw"], x["w_in"], a.A_log, a.dt_bias, mask)
         w = a.conv1d.weight  # [channels, 1, kernel]
@@ -592,16 +755,16 @@ class Qwen35Graph:
             ix = lens[:, None] - n + torch.arange(n, device=h.device)[None] + (0 if c0 is None else n)
             t = src.gather(1, ix.clamp_min(0)[..., None].expand(-1, -1, src.shape[-1]))
             out[1].copy_(t * (ix >= 0)[..., None])  # before position 0: zeros (a root shorter than the tail)
-        return f["gdn_out"](h, o, z.reshape(b, T, -1, a.head_v_dim), a.norm.weight, a.out_proj.weight)
+        return f["gdn_out"](h, o, z.reshape(b, T, -1, a.head_v_dim), a.norm.weight, x.get("out", a.out_proj.weight))
 
     def _attention(self, x, h, cos, sin, out=None, prefix=None):
         """h + Qwen3_5Attention(input_layernorm(h)) (queries with an output gate, q / k norms, partial rotary
         embedding). out = (K, V) buffers [b, kv heads, T, d] it fills (pass 1); prefix = (root K, root V [b, kv heads,
         Lk, d], allow [b, 1, groups * T, Lk + T]): the rows attend to their root and causally to themselves (pass 2)."""
-        a = x["a"]
+        a, f = x["a"], self._fns(x)
         b, T, _ = h.shape
         d = a.head_dim
-        q, k, v, gate = self.f["att_in"](h, x["nw"], x["w_qkv"], a.q_norm.weight, a.k_norm.weight, cos, sin)
+        q, k, v, gate = f["att_in"](h, x["nw"], x["w_qkv"], a.q_norm.weight, a.k_norm.weight, cos, sin)
         if out is not None:
             out[0].copy_(k)
             out[1].copy_(v)
@@ -614,7 +777,7 @@ class Qwen35Graph:
             kk, vv = torch.cat([pk, k], 2), torch.cat([pv, v], 2)
             o = F.scaled_dot_product_attention(q.reshape(b, kk.shape[1], G * T, d), kk, vv, attn_mask=allow,
                                                scale=a.scaling).reshape(b, -1, T, d)
-        return self.f["att_out"](h, o, gate, a.o_proj.weight)
+        return f["att_out"](h, o, gate, x.get("o", a.o_proj.weight))
 
     between = None  # the long lane's copy (GDNGraphBackend._long_net): called with i before layer i
 
@@ -629,7 +792,7 @@ class Qwen35Graph:
             else:
                 h = att(x, h, ia)
                 ia += 1
-            h = self.f["mlp"](h, *x["mlp"])
+            h = self._fns(x)["mlp"](h, *x["mlp"])
         return self.f["rms"](h, self.m.norm.weight)
 
     @torch.no_grad()
@@ -694,7 +857,7 @@ class Qwen35Graph:
         """_gdn over compact rows [1, T] (cu, ci: _rule_varlen's; ci None: no CUDA, each prompt on its own with
         transformers' kernel, as _gdn): every prompt from its own recurrent state and convolution tail, st = (s0
         [prompts, ...], c0 [prompts, ...]), or from zero (st None)."""
-        a, f = x["a"], self.f
+        a, f = x["a"], self._fns(x)
         T = h.shape[1]
         qkv, z, beta, g = f["gdn_in"](h, x["nw"], x["w_in"], a.A_log, a.dt_bias, None)
         w = a.conv1d.weight
@@ -715,18 +878,18 @@ class Qwen35Graph:
                                        initial_state=None if s0 is None else s0[i: i + 1],
                                        use_qk_l2norm_in_kernel=True)[0])
             o = torch.cat(parts, 1)
-        return f["gdn_out"](h, o, z.reshape(1, T, -1, a.head_v_dim), a.norm.weight, a.out_proj.weight)
+        return f["gdn_out"](h, o, z.reshape(1, T, -1, a.head_v_dim), a.norm.weight, x.get("out", a.out_proj.weight))
 
     def _attention_varlen(self, x, h, cos, sin, cu, i, ro=None):
         """_attention over compact rows: each prompt attends causally to itself (and to its template prefix's keys and
         values, cu = (cu, cu_k, gather, template keys / values) as for engine._varlen_attention); ro: the readout
         positions, where alone the output gate, o_proj and the rest of the layer run (--readout-layer on)."""
-        a = x["a"]
-        q, k, v, gate = self.f["att_in"](h, x["nw"], x["w_qkv"], a.q_norm.weight, a.k_norm.weight, cos, sin)
+        a, f = x["a"], self._fns(x)
+        q, k, v, gate = f["att_in"](h, x["nw"], x["w_qkv"], a.q_norm.weight, a.k_norm.weight, cos, sin)
         o = self.varlen(q, k, v, cu, a.scaling, i)  # [1, T, heads, d]
         if ro is not None:
             h, o, gate = h[:, ro], o[:, ro], gate[:, ro]
-        return self.f["att_out"](h, o.transpose(1, 2), gate, a.o_proj.weight)
+        return f["att_out"](h, o.transpose(1, 2), gate, x.get("o", a.o_proj.weight))
 
     @torch.no_grad()
     def forward_compact(self, ids, pos, cu, ci=None, tix=None, cu_k=None, gather=None, ro=None):
@@ -773,17 +936,25 @@ class GDNGraphBackend(GraphBackend):
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  device=None, global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0):
         # (fp8_scaling .. quant_load: GraphBackend's quantisation options, which basal-serve passes to every graph
-        # engine; quantisation is refused here. graph_memory_gb: the pass-2 graphs captured, _pin_memory). device:
-        # "mps" / "cpu" (GDNMPSBackend: no CUDA graphs, uncompiled)
+        # engine; of them block FP8 (--mode fp8) runs here, with fp8_bf16_layers, the others are refused.
+        # graph_memory_gb: the pass-2 graphs captured, _pin_memory). device: "mps" / "cpu" (GDNMPSBackend: no CUDA
+        # graphs, uncompiled)
         if compile == "layer":
             raise ValueError(f"{model_dir}: --compile-scope layer: the bf16 Llama forward only (Qwen3.5's compiled "
                              "code is per layer kind already)")
         if compile:
             persist_compile_cache()  # before anything compiles (GraphBackend.__init__)
         compiled_calls_beside_compiles()  # (GraphBackend.__init__)
-        why = refused(quant, state_cache_gb, prefix, batches, lean, tree, readout_layer, template,
-                      device is None)  # before loading
+        why = fp8_shape_refused(model_dir) if quant == "fp8" else None  # (block FP8: the gated shapes, first)
+        why = why or refused(quant, state_cache_gb, prefix, batches, lean, tree, readout_layer, template,
+                             device is None, fp8_scaling)  # before loading
         why = why or options_refused(state_cache_bits, global_attn, state_cache_dir)  # (state_cache_disk_gb: unused)
+        if not why and quant == "fp8":  # block FP8: a GPU with FP8 tensor cores, edge layers >= 0, loaded on the GPU
+            why = fp8_refused() if device is None else None
+            if not why and fp8_bf16_layers is not None and fp8_bf16_layers < 0:
+                why = f"--fp8-bf16-layers {fp8_bf16_layers}: give 0 or more layers"
+            if not why and quant_load != "gpu":
+                why = "--quant-load cpu: basal-omni (Gemma 4) only; a Qwen3.5 model is quantised on the GPU"
         if why:
             raise ValueError(f"{model_dir}: {why}")
         cuda = torch.cuda.is_available() if device is None else device == "cuda"
@@ -791,6 +962,9 @@ class GDNGraphBackend(GraphBackend):
             torch.backends.cuda.enable_cudnn_sdp(False)  # before capture: a captured graph keeps its attention kernel
             os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:2")  # (GraphBackend.__init__)
         self.fp8_checkpoint = False
+        # --mode fp8: block FP8 weights at load time (Qwen35Graph._fp8), the first and the last fp8_bf16_layers bf16
+        self.fp8_scaling = "block" if quant == "fp8" else "row"
+        self.fp8_bf16_layers = (2 if fp8_bf16_layers is None else fp8_bf16_layers) if quant == "fp8" else None
         self.graph_memory = graph_memory_bytes(graph_memory_gb)
         self.attn = set_attention(attn)  # the causal plain rows; pass 2 runs SDPA with its mask
         # --batches compact (opt-in; auto keeps padded rows here): single prompts packed into one row, each starting on
@@ -817,7 +991,8 @@ class GDNGraphBackend(GraphBackend):
         self.model = self.model.to("cuda" if cuda else device or "cpu").eval()
         self.dev = next(self.model.parameters()).device
         self.prefill = PREFILL
-        self.net = Qwen35Graph(self.model, compile=compile and cuda)
+        self.net = Qwen35Graph(self.model, compile=compile and cuda, fp8=quant == "fp8",
+                               keep=self.fp8_bf16_layers or 0)
         self.conv_kernel = self.net.conv_kernel  # (reported at start-up)
         self.fla_pinned = fla_pin() if cuda else 0  # (after Qwen35Graph imported fla's kernels)
         # (reported at start-up: pinned = this GPU's recorded configs, kept = an earlier start's, nothing timed either
@@ -1388,7 +1563,7 @@ class GDNGraphBackend(GraphBackend):
         """The forward of the long lane: the same layers and weights, uncompiled (the long lane's thread runs it while
         the main lane's graphs replay), between(i) called before layer i."""
         net = copy.copy(self.net)
-        net.f, net.between = self.net.f_eager, between
+        net.f, net.f8, net.between = self.net.f_eager, self.net.f8_eager, between
         return net
 
     @torch.no_grad()

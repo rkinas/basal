@@ -59,8 +59,8 @@ from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
 from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
-from .gdn_graph import (default_fast as gdn_default_fast, is_gdn, options_refused as gdn_options_refused,
-                        refused as gdn_refused)
+from .gdn_graph import (default_fast as gdn_default_fast, fp8_shape_refused as gdn_fp8_shape_refused, is_gdn,
+                        options_refused as gdn_options_refused, refused as gdn_refused)
 from . import decision_log, rank, tasks
 from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
                       named_options, read_multipart, request_json, text_of)
@@ -130,6 +130,16 @@ def nvfp4_calibration_refused(md, kind, quant, a):
     name = quant.upper() if quant == "nvfp4" else quant
     return (f"--mode {quant} with basal-omni needs its own calibration: CALIBRATION.{quant}.json in the model folder "
             f"or --calibration <file> (fitted on {name} readouts; the bf16 thresholds do not hold)")
+
+
+def gdn_fp8_calibration_refused(md, a):
+    """None, or why a Qwen3.5 model in block FP8 (--mode fp8) is refused: FP8 moves its probabilities, so it serves only
+    with its own calibration, fitted on FP8 readouts (CALIBRATION.fp8.json in the model folder, or --calibration);
+    --no-calibration serves it uncalibrated, as any model."""
+    if a.calibration or getattr(a, "no_calibration", False) or (Path(md) / "CALIBRATION.fp8.json").exists():
+        return None
+    return ("--mode fp8 on Qwen3.5 needs its own calibration: CALIBRATION.fp8.json in the model folder or "
+            "--calibration <file> (fitted on FP8 readouts; the bf16 thresholds do not hold)")
 
 
 def default_mode(model=None, revision=None):
@@ -1990,7 +2000,14 @@ class Server:
                 why = gdn_refused(a.quant or quant, getattr(a, "state_cache_gb", 0),
                                   getattr(a, "prefix_cache", "off") == "on", getattr(a, "batches", "default"),
                                   lean_arg(getattr(a, "lean", "off")), getattr(a, "tree", "dense"),
-                                  getattr(a, "readout_layer", "off"), getattr(a, "template_prefix", "off"))
+                                  getattr(a, "readout_layer", "off"), getattr(a, "template_prefix", "off"),
+                                  fp8_scaling=getattr(a, "fp8_scaling", "auto"))
+                if not why and (a.quant or quant) == "fp8":  # block FP8: the gated shapes, with its own calibration
+                    meta = resolve(a.model, a.revision, metadata_only=True)
+                    why = gdn_fp8_shape_refused(meta)
+                    if not why and getattr(a, "quant_load", "gpu") != "gpu":
+                        why = "--quant-load cpu: basal-omni (Gemma 4) only; a Qwen3.5 model is quantised on the GPU"
+                    why = why or gdn_fp8_calibration_refused(meta, a)
                 # --long-lane on Qwen3.5: bf16 answers 0.12 pt further from fp32 than eager's (five questions per state),
                 # so only with --long-lane-gdn on
                 if not why and getattr(a, "long_lane", "off") == "on" and getattr(a, "long_lane_gdn", "off") != "on":
