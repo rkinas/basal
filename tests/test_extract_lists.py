@@ -98,6 +98,42 @@ def test_max_items_keeps_the_most_probable_in_document_order():
     assert [i["text"][0] for i in f["items"]] == ["2", "3"] and f["dropped"] == 1 and f["count"] == 2
 
 
+def test_an_item_field_with_one_candidate_span_is_still_asked():
+    """An item's line with one candidate span: each text or number field of an object item still gets its choice, that
+    span or "not stated", because the line being an item does not say which fields it holds. Before, the one span was
+    copied into every such field with confidence 1 ("Apple" as the serial number too)."""
+    schema = {"type": "object", "properties": {"items": {"type": "array", "items": {"type": "object", "properties": {
+        "name": {"type": "string"}, "serial_number": {"type": "string"}}}}}}
+
+    def pref(s, o):
+        q = s.split("<user>")[-1]
+        if "one item of the list" in q:
+            return 9 if o == "Yes" else 1
+        if "serial number" in q:  # (no serial number in the line)
+            return 9 if o == "Not stated in the document" else 1
+        return 9 if o == "Apple" else 1
+    srv = server(by_text(pref))
+    x = extract(srv, "Apple", schema)["answers"]["x"]
+    assert x["data"]["items"] == [{"name": "Apple", "serial_number": None}]
+    fields = x["fields"]["items"]["items"][0]["fields"]
+    assert fields["name"]["span_probability"] == pytest.approx(0.9)
+    assert fields["serial_number"]["value"] is None and fields["serial_number"]["confidence"] == pytest.approx(0.9)
+    body = {"state": "Apple", "questions": {"x": {"type": "extract", "schema": schema}}}
+    expanded, plans = tasks.expand(body)
+    r2 = tasks.second_round({"answers": {k: {"noul": 0.99} for k in expanded["questions"]}}, body, plans)
+    assert {k: list(q["criteria"]) for k, q in r2["questions"].items()} == {
+        "x::i::0::0::0": ["S0", "__missing__"], "x::i::0::0::1": ["S0", "__missing__"]}
+
+
+def test_a_list_of_values_takes_a_lines_one_candidate_as_its_item():
+    """A list of strings or numbers: the line is the item, so its one candidate span is the value with no decision
+    (being an item was the line's own yes / no)."""
+    body = {"state": "Apple", "questions": {"x": {"type": "extract", "schema": {"type": "object", "properties": {
+        "names": {"type": "array", "items": {"type": "string"}}}}}}}
+    expanded, plans = tasks.expand(body)
+    assert tasks.second_round({"answers": {k: {"noul": 0.99} for k in expanded["questions"]}}, body, plans) is None
+
+
 def test_no_item_is_an_empty_list():
     x = extract(server(reader(lambda line: False)), INVOICE, SCHEMA)["answers"]["x"]
     assert x["data"]["items"] == [] and x["fields"]["items"]["count"] == 0
@@ -105,8 +141,8 @@ def test_no_item_is_an_empty_list():
 
 def test_the_cost_is_one_decision_per_line_then_one_per_item_field():
     """Round 1: one yes / no per line of the state per list field; round 2: per item one decision per field (a text or
-    number field only when its line has more than one candidate span). The worst case of round 2 is counted against
-    --max-branches before the run."""
+    number field when its line has a candidate span; of a list of values, when it has more than one). The worst case
+    of round 2 is counted against --max-branches before the run."""
     body = {"state": INVOICE, "questions": {"x": {"type": "extract", "schema": SCHEMA}}}
     expanded, plans = tasks.expand(body)
     lines = len(tasks.units(INVOICE, "line"))

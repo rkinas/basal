@@ -400,10 +400,12 @@ def item_cands(state, a, b, cap):
 
 def item_questions(name, p, path, state, w, max_options):
     """The second-round decisions of a list field's items (list_items chose them): per item and field of an item, the
-    span of a text / number field among the line's candidate spans (none when it has one candidate or none), or the
-    value of an enum / boolean field, both asked about that line."""
+    span of a text / number field among the line's candidate spans or "not stated", or the value of an enum / boolean
+    field, both asked about that line. A field of an object item is asked with one candidate too (the line being an
+    item does not say it holds that field); an item that is one value takes its line's only candidate unasked."""
     x, qs = p["lists"][path], {}
     x["cands"] = {}
+    scalar = len(x["props"]) == 1 and x["props"][0][0] == ""
     for j, r in enumerate(x["chosen"]):
         a, b = x["lines"][r]
         line, cands = _shown(state[a:b]), item_cands(state, a, b, x["cap"])
@@ -412,7 +414,7 @@ def item_questions(name, p, path, state, w, max_options):
             key = f"{name}{SEP}i{SEP}{x['index']}{SEP}{j}{SEP}{k}"
             f = _field_text(".".join(s for s in (path, ip) if s), spec)
             if kind in TEXT_KINDS:
-                if len(cands) > 1:
+                if len(cands) > 1 or cands and not scalar:
                     crit = {f"S{c}": state[s:e] for c, (s, e) in enumerate(cands)}
                     crit[MISSING] = w["missing"]
                     qs[key] = {"type": "choice", "criteria": crit, "option_keys": "hide",
@@ -622,8 +624,8 @@ def _automated(cal, task, conf, risks):
 
 
 def _item_value(name, x, j, k, kind, spec, cands, second, state, lang):
-    """One field of one item of a list field, from its second-round decision (none: the line's only candidate, or no
-    candidate at all) -> its answer {"value", ...}."""
+    """One field of one item of a list field, from its second-round decision (none: an item that is one value and its
+    line's only candidate, or no candidate at all) -> its answer {"value", ...}."""
     b2 = (second or {}).get(f"{name}{SEP}i{SEP}{x['index']}{SEP}{j}{SEP}{k}")
     if kind not in TEXT_KINDS:  # enum / boolean: a choice over its values
         if b2 is None:  # (finish without a second round)
@@ -635,7 +637,7 @@ def _item_value(name, x, j, k, kind, spec, cands, second, state, lang):
                 "source": "choice"}
     if not cands:
         return {"value": None, "confidence": None, "source": "span"}
-    if b2 is None:  # one candidate: the line itself
+    if b2 is None:  # one candidate of an item that is one value: the line itself
         c, p_span = 0, 1.0
     elif b2["choice"] == MISSING:
         return {"value": None, "span_probability": b2["probabilities"][MISSING],

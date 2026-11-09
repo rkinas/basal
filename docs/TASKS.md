@@ -176,18 +176,20 @@ list field. Each item is **one line of the document**, and each value is still e
   the lines with P(yes) ≥ 0.5, in document order; with more than `maxItems` (default 50), the most probable ones, and
   `dropped` counts the others. No item: an empty list.
 - **The fields of an item:** in the second round, for each item, a text or number field is the choice of its exact
-  span among that line's candidate spans (as for text fields; a list marker such as `- ` or `2.` is skipped, and a
-  closing bracket or quote stays with its opener), an enum or boolean field a choice over its values ("Line: ...
-  What is the value of the field: items / unit?"). Items that are one value (an array of strings or numbers) are the
-  span itself. Numbers are read as for number fields.
+  span among that line's candidate spans or "not stated" (as for text fields; a list marker such as `- ` or `2.` is
+  skipped, and a closing bracket or quote stays with its opener), an enum or boolean field a choice over its values
+  ("Line: ... What is the value of the field: items / unit?"). A field is asked even when its line has one candidate
+  span: that the line is an item does not say it holds the field (a line `Apple` gives a name, and no serial number).
+  Items that are one value (an array of strings or numbers) are the span itself, unasked when the line has one
+  candidate. Numbers are read as for number fields.
 - `confidence` of the list is the probability that the set of lines taken is right (the product of every line's
   decision); each item has its line's `probability` and each of its fields its own `confidence`. `automated` is null:
   no threshold is certified for a list (basal-calibrate leaves list fields out).
 - **Cost:** still one request and two rounds of decisions, all over one shared state. Round 1 adds one yes / no per
-  line of the state per list field. Round 2 adds, per item, one decision per field of the item (none for a text or
-  number field whose line has only one candidate span). `--max-branches` counts the worst case before the run: every
-  line of the state, plus `min(maxItems, lines) × fields` for the second round; a request over it answers 422 before
-  any engine work. The 16 made-up invoices and orders of `tests/data/extract_line_items.jsonl` (9 lines, 3.4 items
+  line of the state per list field. Round 2 adds, per item, one decision per field of the item (none for an item
+  that is one value and whose line has only one candidate span). `--max-branches` counts the worst case before the
+  run: every line of the state, plus `min(maxItems, lines) × fields` for the second round; a request over it answers
+  422 before any engine work. The 16 made-up invoices and orders of `tests/data/extract_line_items.jsonl` (9 lines, 3.4 items
   of 2-3 fields each on average) take about 11 first-round and 9 second-round branches per request, and count 36
   branches against the limit.
 - Limits: a list field reads the state line by line, at most 600 lines (split longer documents); the lines of an item
