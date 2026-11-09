@@ -23,9 +23,9 @@ The layers are transformers' own modules (projections, norms, MLP, rotary embedd
 (flash-linear-attention), as in the eager reference. Not here (refused before loading, with what to use instead):
 nvfp4, int8.
 - **Block FP8** (--mode fp8, 3.0): the projections of the layers quantised at load time to basal-omni's block FP8
-  (basal/fp8block.py; Qwen35Graph._fp8), the first and the last --fp8-bf16-layers layers, the embeddings, the norms,
-  the convolution, the recurrent state and the readout as loaded; served at the shapes of GDN_FP8_SHAPES only (its
-  accuracy gate), with the model's own CALIBRATION.fp8.json.
+  (basal/fp8block.py; Qwen35Graph._fp8), as in Qwen's own FP8 checkpoints (in_proj's b and a stay bf16); the first and
+  the last --fp8-bf16-layers layers, the embeddings, the norms, the convolution, the recurrent state and the readout as
+  loaded; served at the shapes of GDN_FP8_SHAPES only (its accuracy gate), with the model's own CALIBRATION.fp8.json.
 - **State cache** (--state-cache-gb, 2.5): a request cut at its state boundary keeps its root as a full-state checkpoint:
   the attention layers' keys and values of the state and, per Gated DeltaNet layer, the recurrent state and convolution
   tail after its last token. A later request with the same state copies them where pass 1 would have written them and
@@ -525,9 +525,11 @@ def _mlp8(h, nw, gu, down, eps):
 
 
 def _gdn_in8(h, nw, w_in, A_log, dt_bias, mask, eps, sizes):
-    """_gdn_in with the four input projections in one FP8 GEMM, its weight padded to a multiple of 128 outputs (b and a,
-    one per value head, in a block row of their own): the padding's outputs are dropped."""
-    qkv, z, b, a = _lin8(_rms(h, nw, eps), w_in)[..., :sum(sizes)].split(sizes, -1)
+    """_gdn_in with qkv and z in one FP8 GEMM and b and a (one row per value head) in one bf16 GEMM, as Qwen's own FP8
+    checkpoints keep in_proj_b / in_proj_a: w_in = (FP8 values of qkv + z, their scales, the bf16 weight of b + a)."""
+    x = _rms(h, nw, eps)
+    qkv, z = _lin8(x, w_in[:2]).split(sizes[:2], -1)
+    b, a = F.linear(x, w_in[2]).split(sizes[2:], -1)
     beta = b.sigmoid()
     g = -A_log.float().exp() * F.softplus(a.float() + dt_bias)
     if mask is not None:  # padding: no update (beta 0), no decay (g 0)
@@ -561,12 +563,6 @@ def _att_out8(h, o, gate, o_w):
     """_att_out with an FP8 o_proj."""
     b, T = gate.shape[:2]
     return h + _lin8(o.transpose(1, 2).reshape(b, T, -1) * torch.sigmoid(gate), o_w)
-
-
-def pad_rows(w, block=128):
-    """w [N, K] with zero rows appended up to a multiple of `block` outputs (the block FP8 GEMM's whole tiles)."""
-    n = -w.shape[0] % block
-    return w if not n else torch.cat([w, w.new_zeros(n, w.shape[1])])
 
 
 class Qwen35Graph:
@@ -682,11 +678,12 @@ class Qwen35Graph:
     def _fp8(self, keep):
         """Block-scaled FP8 weights (basal/fp8block.py: 128 x 128 blocks, activations in 1 x 128 tiles) for the
         projections of every layer but the first and the last `keep`: q (with its gate) / k / v and o_proj of the
-        attention layers, the merged in_proj (qkv, z, b, a; padded with zero rows to a multiple of 128, so b and a share
-        a block row of their own) and out_proj of the Gated DeltaNet layers, the merged gate / up and down of every MLP.
-        The modules' bf16 weights are dropped as it goes (their parts become FP8 modules; b and a, which do not fill a
-        block, keep a bf16 copy for transformers' forward), so the bf16 copy is freed layer by layer. -> the number of
-        FP8 GEMMs."""
+        attention layers, in_proj's qkv and z (merged) and out_proj of the Gated DeltaNet layers, the merged gate / up
+        and down of every MLP. in_proj's b and a (one row per value head) stay bf16, one GEMM of their own, as in Qwen's
+        FP8 checkpoints (modules_to_not_convert: in_proj_a, in_proj_b, conv1d). The modules' bf16 weights are dropped as
+        it goes (their parts become FP8 modules, views of the merged FP8 weight; a part that does not fill whole blocks
+        keeps a bf16 copy for transformers' forward), so the bf16 copy is freed layer by layer. -> the number of FP8
+        GEMMs."""
         BLOCK, BlockFP8Linear = fp8block.BLOCK, fp8block.BlockFP8Linear
         cuda = next(self.m.parameters()).device.type == "cuda"
         if cuda:
@@ -694,9 +691,11 @@ class Qwen35Graph:
         n, L = 0, len(self.layers)
 
         def quant(w, mod=None, names=(), sizes=()):
-            """(FP8 values, scales) of a weight (padded to whole 128-row blocks); the modules of its parts become
-            views of it (BlockFP8Linear), or bf16 copies where a part does not fill whole blocks."""
-            q, s = BlockFP8Linear.FORMAT.quantize(pad_rows(w, BLOCK))
+            """(FP8 values, scales) of a weight of whole 128 x 128 blocks; the modules of its parts become views of it
+            (BlockFP8Linear), or bf16 copies where a part does not fill whole blocks."""
+            if w.shape[0] % BLOCK or w.shape[1] % BLOCK:
+                raise ValueError(f"block FP8: a {tuple(w.shape)} projection is not in whole 128 x 128 blocks")
+            q, s = BlockFP8Linear.FORMAT.quantize(w)
             o = 0
             for name, k in zip(names, sizes):
                 if o % BLOCK == 0 and k % BLOCK == 0:
@@ -714,9 +713,13 @@ class Qwen35Graph:
             nw, gu, down = x["mlp"]
             x["mlp"] = (nw, quant(gu, m, ("gate_proj", "up_proj"), (m.gate_proj.out_features, m.up_proj.out_features)),
                         quant(down, m, ("down_proj",), (down.shape[0],)))
-            if kind == "linear_attention":
-                names = ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
-                x["w_in"] = quant(x["w_in"], a, names, x["sizes"])
+            if kind == "linear_attention":  # qkv and z FP8; b and a a bf16 weight of their own (views: the modules')
+                sizes, w = x["sizes"], x["w_in"]
+                n8 = sizes[0] + sizes[1]
+                ba = w[n8:].clone()
+                a.in_proj_b.weight = torch.nn.Parameter(ba[: sizes[2]], requires_grad=False)
+                a.in_proj_a.weight = torch.nn.Parameter(ba[sizes[2]:], requires_grad=False)
+                x["w_in"] = (*quant(w[:n8], a, ("in_proj_qkv", "in_proj_z"), sizes[:2]), ba)
                 x["out"] = quant(a.out_proj.weight, a, ("out_proj",), (a.out_proj.out_features,))
             else:
                 x["w_qkv"] = quant(x["w_qkv"], a, ("q_proj", "k_proj", "v_proj"), x["sizes"])

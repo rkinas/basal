@@ -1,7 +1,7 @@
 """Block FP8 for Qwen3.5 in the CUDA graph engine (--mode fp8, basal/gdn_graph.py): the projections of the layers
-quantised at load time to basal-omni's block FP8 (basal/fp8block.py), the merged in_proj padded to whole 128-row
-blocks, the edge layers (--fp8-bf16-layers), the norms, the convolution, the recurrent state, the embeddings and the
-readout as loaded; served at the gated shapes only (GDN_FP8_SHAPES) with the model's own calibration. On the CPU the
+quantised at load time to basal-omni's block FP8 (basal/fp8block.py), in_proj's b and a kept bf16 as in Qwen's own FP8
+checkpoints, the edge layers (--fp8-bf16-layers), the norms, the convolution, the recurrent state, the embeddings and
+the readout as loaded; served at the gated shapes only (GDN_FP8_SHAPES) with the model's own calibration. On the CPU the
 GEMM is the same maths dequantised; the bf16 forward is the one it was."""
 import pytest
 import torch
@@ -13,7 +13,7 @@ import basal.gdn_graph as gdn_module
 import basal.server as server_module
 from basal import fp8block
 from basal.engine import GraphBackend
-from basal.gdn_graph import GDN_FP8_SHAPES, Qwen35Graph, _gdn_in, _gdn_in8, _lin8, fp8_shape_refused, pad_rows
+from basal.gdn_graph import GDN_FP8_SHAPES, Qwen35Graph, _gdn_in, _gdn_in8, _lin8, fp8_shape_refused
 from basal.server import Server, parser
 
 GDN, ATT = "linear_attention", "full_attention"
@@ -21,8 +21,8 @@ LAYERS = (GDN, ATT, GDN, GDN, ATT, GDN)
 
 
 def tiny(d=None, layers=LAYERS, v_heads=2, dtype=torch.float32):
-    """A tiny Qwen3.5 whose projections fit 128 x 128 blocks (in_proj: 384 qkv + 128 z + 2 b + 2 a = 516 rows, padded
-    to 640), saved to d when given."""
+    """A tiny Qwen3.5 whose projections fit 128 x 128 blocks (in_proj: 384 qkv + 128 z in FP8, 2 b + 2 a bf16), saved
+    to d when given."""
     torch.manual_seed(0)
     m = Qwen3_5ForCausalLM(Qwen3_5TextConfig(
         vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=len(layers), layer_types=list(layers),
@@ -43,33 +43,36 @@ def ids(T=13, b=2):
 
 @pytest.mark.parametrize("name, hidden, k_heads, v_heads", [("0.8B", 1024, 16, 16), ("2B", 2048, 16, 16),
                                                             ("4B", 2560, 16, 32), ("9B", 4096, 16, 32)])
-def test_in_proj_pads_b_and_a_into_a_block_row_of_their_own(name, hidden, k_heads, v_heads):
+def test_in_proj_splits_into_fp8_qkv_z_and_bf16_b_a(name, hidden, k_heads, v_heads):
     """Qwen3.5's merged in_proj (qkv, z, b, a) is never a multiple of 128 rows: b and a have one row per value head.
-    qkv and z are whole blocks, so padding to the next 128 puts b and a in a block row of their own (their own
-    scales), and every other projection of these sizes fits the blocks as it is."""
+    qkv and z are whole blocks (8192 rows at 2B, 12288 at 4B and 9B), and b and a stay bf16, as in Qwen's FP8
+    checkpoints; a projection that is not in whole blocks is refused at load rather than given unwritten outputs."""
     kd, vd = k_heads * 128, v_heads * 128
     sizes = (2 * kd + vd, vd, v_heads, v_heads)
-    assert sum(sizes) % 128 and sum(sizes[:2]) % 128 == 0
-    w = torch.zeros(sum(sizes), hidden)
-    p = pad_rows(w)
-    assert p.shape == (sum(sizes[:2]) + 128, hidden) and torch.equal(p[: sum(sizes)], w) and not p[sum(sizes):].any()
-    assert pad_rows(p) is p  # (whole blocks: unchanged)
+    assert sum(sizes) % 128 and sum(sizes[:2]) % 128 == 0 and hidden % 128 == 0
+    assert sum(sizes[:2]) == {"0.8B": 8192, "2B": 8192, "4B": 12288, "9B": 12288}[name]
+    m = tiny(layers=(GDN, ATT, GDN))
+    a = m.model.layers[0].linear_attn
+    a.in_proj_z = torch.nn.Linear(128, 64, bias=False)  # (z no longer whole blocks)
+    with pytest.raises(ValueError, match=r"a \(448, 128\) projection is not in whole 128 x 128 blocks"):
+        Qwen35Graph(m, fp8=True, keep=0)
 
 
 def test_fp8_layers_hold_block_fp8_weights_and_keep_the_rest():
-    """Every projection of a layer between the edge layers becomes block FP8 (q / k / v and o, the padded in_proj and
-    out_proj, gate / up and down); the norms, the convolution, A_log / dt_bias, the embeddings and the head stay as
-    loaded, and the first and last `keep` layers stay bf16."""
+    """Every projection of a layer between the edge layers becomes block FP8 (q / k / v and o, in_proj's qkv and z,
+    out_proj, gate / up and down); in_proj's b and a, the norms, the convolution, A_log / dt_bias, the embeddings and the
+    head stay as loaded, and the first and last `keep` layers stay bf16."""
     m = tiny()
+    a = m.model.layers[2].linear_attn
+    ba0 = torch.cat([a.in_proj_b.weight, a.in_proj_a.weight]).clone()
     g = Qwen35Graph(m, fp8=True, keep=1)
     assert g.fp8 == 4 * 4 and [bool(x.get("fp8")) for x in g.args] == [False, True, True, True, True, False]
     x = g.args[2]  # a Gated DeltaNet layer
-    q, s = x["w_in"]
-    assert q.dtype == torch.float8_e4m3fn and q.shape == (640, 128) and s.shape == (5, 1)
-    assert s[4, 0] == pad_rows(torch.cat([m.model.layers[2].linear_attn.in_proj_b.weight,
-                                          m.model.layers[2].linear_attn.in_proj_a.weight])).abs().amax() / 448
-    a = m.model.layers[2].linear_attn
+    q, s, ba = x["w_in"]
+    assert q.dtype == torch.float8_e4m3fn and q.shape == (512, 128) and s.shape == (4, 1)
+    assert ba.dtype == torch.float32 and torch.equal(ba, ba0)  # b and a as loaded, one weight
     assert type(a.in_proj_qkv) is fp8block.BlockFP8Linear and type(a.in_proj_b) is torch.nn.Linear
+    assert a.in_proj_b.weight.data_ptr() == ba.data_ptr()  # (the module's weight a view of it, no second copy)
     assert a.conv1d.weight.dtype == a.A_log.dtype == torch.float32 and type(a.norm.weight) is torch.nn.Parameter
     assert all(type(t) is tuple for t in (x["out"], x["mlp"][1], x["mlp"][2]))
     assert g.args[4]["w_qkv"][0].shape == (384, 128) and type(g.args[4]["o"]) is tuple
@@ -82,23 +85,22 @@ def test_fp8_layers_hold_block_fp8_weights_and_keep_the_rest():
 
 # the GEMM
 
-def test_the_padded_in_proj_gives_the_dequantised_product_of_its_real_rows():
-    """The FP8 in_proj (padded) through _lin8: its real rows are the product of the quantised activations and the
-    dequantised weight, b and a included; the padding is dropped by _gdn_in8, which splits as _gdn_in does."""
+def test_in_proj_gives_the_dequantised_qkv_z_and_the_bf16_b_a():
+    """_gdn_in8: qkv and z are the product of the quantised activations and the dequantised FP8 weight, b and a (so beta
+    and g) the bf16 product as in _gdn_in, and the outputs split as _gdn_in's."""
     torch.manual_seed(0)
     sizes = (384, 128, 2, 2)
     w, x = torch.randn(516, 128) / 8, torch.randn(1, 5, 128)
-    q, s = fp8block.quantize(pad_rows(w))
-    y = _lin8(x, (q, s))
-    qa, sa = fp8block.act_quant(x.reshape(5, 128))
-    want = fp8block._reference(qa, sa, q, s, torch.float32).view(1, 5, 640)
-    assert torch.equal(y, want) and not y[..., 516:].any()
-    nw, A_log, dt_bias = torch.zeros(128), torch.zeros(2), torch.zeros(2)
-    got = _gdn_in8(x, nw, (q, s), A_log, dt_bias, None, 1e-6, sizes)
-    deq = (q.float().view(5, 128, 1, 128) * s[:, None, :, None]).view(640, 128)[:516]
-    close = _gdn_in(x, nw, deq, A_log, dt_bias, None, 1e-6, sizes)
-    for a, b in zip(got, close):  # (the activations' e4m3 rounding only)
-        assert a.shape == b.shape and (a - b).norm() <= 0.05 * b.norm() + 1e-6
+    q, s = fp8block.quantize(w[:512])
+    nw, A_log, dt_bias = torch.zeros(128), torch.randn(2), torch.randn(2)
+    qkv, z, beta, g = _gdn_in8(x, nw, (q, s, w[512:]), A_log, dt_bias, None, 1e-6, sizes)
+    xn = gdn_module._rms(x, nw, 1e-6)
+    qa, sa = fp8block.act_quant(xn.reshape(5, 128))
+    want = fp8block._reference(qa, sa, q, s, torch.float32).view(1, 5, 512)
+    assert torch.equal(torch.cat([qkv, z], -1), want)
+    _, _, beta0, g0 = _gdn_in(x, nw, w, A_log, dt_bias, None, 1e-6, sizes)
+    assert torch.allclose(beta, beta0, atol=1e-6) and torch.allclose(g, g0, atol=1e-6)  # (bf16 / fp32 as before)
+    assert qkv.shape == (1, 5, 384) and z.shape == (1, 5, 128) and beta.shape == g.shape == (1, 5, 2)
 
 
 def test_exact_fp8_values_give_the_exact_product():
