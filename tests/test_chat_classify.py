@@ -112,6 +112,27 @@ def test_none_can_be_set_by_the_request():
     assert list(crit) == ["1", "2", "0"]
 
 
+@pytest.mark.parametrize("said", [
+    "Rate from 0 to 10 how much it is about the mother.",  # ("other" inside "mother")
+    "Use 0 indexing at the beginning.",                    # ("inn" inside "beginning")
+    "Innovation score 0 means low.",                       # ("Inn" at the start of an English word)
+    "Press the brake when the gauge shows 0.",             # ("brak" inside "brake")
+    "Nonetheless, rows start at 0.",                       # ("none" inside "Nonetheless")
+])
+def test_none_words_inside_other_words_add_no_0_option(said):
+    assert chat.ZERO.search(said) is None
+    _, crit = chat.to_systemone(chat_body(system="Pick one.\n1. a\n2. b\n" + said))
+    assert "0" not in crit
+
+
+@pytest.mark.parametrize("said", ["Answer 0 if none fits.", "0 = other", "Or 0 for others.", "0 when nothing applies.",
+                                  "Jeśli żadna nie pasuje, odpowiedz 0.", "0 oznacza brak.", "0 – inne",
+                                  "Gdy nic nie pasuje, odpowiedz 0.", "If no category applies, answer 0."])
+def test_the_none_phrases_still_add_the_0_option(said):
+    _, crit = chat.to_systemone(chat_body(system="Pick one.\n1. a\n2. b\n" + said))
+    assert list(crit) == ["1", "2", "0"]
+
+
 def test_a_zero_in_the_text_to_classify_is_no_none_option():
     _, crit = chat.to_systemone(chat_body(system="1. paid\n2. unpaid", user="Balance: 0, nothing is due."))
     assert "0" not in crit

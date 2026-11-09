@@ -28,7 +28,10 @@ import uuid
 from .decisions import DecisionsError
 
 ITEM = re.compile(r"^\s*(?:\[(\d{1,3})\]|\(?(\d{1,3})\s*[.):\-–]|(\d{1,3})\s*=)\s*(\S.*?)\s*$")
-NONE_WORDS = r"(none|no\s+\w+\s+(fits?|applies|matches)|nothing|neither|not\s+(listed|any)|other|żadn|nic\b|brak|inn)"
+NONE_WORDS = (r"(?<!\w)(?:none|nothing|neither|others?|not\s+(?:listed|any)|no\s+\w+\s+(?:fits?|applies|matches)"
+              r"|żaden|żadn(?:a|e|y|ej|ego|ych|ym|ą)|nic|brak(?:u)?|inn(?:a|e|y|i|ej|ego|ych|ym|ą))(?!\w)")
+# (whole words: "other" is no part of "mother", "inn" of "beginning"; the Polish words by their forms, so "brake" and
+# "Innovation" are not read as "brak" or "inne")
 ZERO_NUM = r"(?<![\w.,])0(?![\w,]|\.\d)"  # a 0 on its own (not 0.5, 0,5, 10 or 01)
 ZERO = re.compile(ZERO_NUM + r".{0,48}" + NONE_WORDS + "|" + NONE_WORDS + r".{0,48}" + ZERO_NUM, re.I)
 QUESTION = {"en": "Which numbered option fits the text?", "pl": "Która z ponumerowanych opcji pasuje do tekstu?"}

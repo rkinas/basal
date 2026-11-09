@@ -332,7 +332,7 @@ What it reads, and nothing else:
   prompt-format-1 models, 20 in `ollama` mode). A `0.` line in the list is the "none" option.
 - **"0" (none):** also an option when the prompt says to answer 0 for none ("or 0 if none fits", "answer 0 when no
   category applies", "jeśli żadna nie pasuje, odpowiedz 0"), read outside the list (and, when the list is in the system
-  messages, not in the text to classify). `"basal": {"none": true}` or `false` in the request decides it instead.
+  messages, not in the text to classify), from whole words ("mother" or "brake" is no "other" or "brak"). `"basal": {"none": true}` or `false` in the request decides it instead.
 - **The state** is the last user message (its text parts), **the question** the system messages (`developer` too),
   else "Which numbered option fits the text?" (in Polish for a Polish text).
 - **The reply:** `choices[0].message.content` is the number as text (`"0"` for none), `finish_reason` `"stop"`;
