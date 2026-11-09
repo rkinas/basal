@@ -660,12 +660,14 @@ class Qwen35Graph:
         root = (torch.arange(Lk, device=dev)[None] < plen[:, None])[:, None].expand(b, S, Lk)
         own = torch.ones(S, S, dtype=torch.bool, device=dev).tril()[None].expand(b, S, S)
         allow = torch.cat([root, own], -1)[:, None, None].expand(b, 1, G, S, Lk + S).reshape(b, 1, G * S, Lk + S)
-        roots = [(k.index_select(0, unit), v.index_select(0, unit)) for k, v in kv]
-        states = [(s.index_select(0, unit), c.index_select(0, unit)) for s, c in st]
+        # each layer gathers its own roots' keys and values (attention) or state and tail (Gated DeltaNet) for the rows
+        # when it runs, not every layer's before layer 0: the same gathers, but only one layer's are alive at a time,
+        # in a captured graph's pool too
         return self._layers(
             h,
-            lambda x, h, i: self._gdn(x, h, s0=states[i][0], c0=states[i][1]),
-            lambda x, h, i: self._attention(x, h, cos, sin, prefix=(*roots[i], allow)))
+            lambda x, h, i: self._gdn(x, h, s0=st[i][0].index_select(0, unit), c0=st[i][1].index_select(0, unit)),
+            lambda x, h, i: self._attention(x, h, cos, sin, prefix=(kv[i][0].index_select(0, unit),
+                                                                    kv[i][1].index_select(0, unit), allow)))
 
 
     @torch.no_grad()

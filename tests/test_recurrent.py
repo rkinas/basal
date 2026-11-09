@@ -561,6 +561,42 @@ def test_branches_continue_the_root_state(monkeypatch, tmp_path):
     assert max_dp(good, be.run_shared(GROUPS[:2])) > 1e-3
 
 
+def test_pass2_gathers_each_layers_roots_at_that_layer(monkeypatch, tmp_path):
+    """Pass 2 (forward_suffix) gathers a layer's root keys / values (attention) or state / tail (Gated DeltaNet) for
+    its rows when that layer runs, so only one layer's gathers are alive at a time; they were all gathered before
+    layer 0 and alive to the end (in a captured graph's pool too). The rows answer bit for bit as with every gather
+    made first."""
+    import weakref
+    tiny_qwen35(tmp_path / "tiny", layers=("linear_attention", "full_attention") * 3)
+    be = gdn_backend(monkeypatch, tmp_path / "tiny")
+    net, sfx = be.net, be.fwd_sfx
+    live, seen, on, calls = weakref.WeakSet(), [], [False], []
+    select = torch.Tensor.index_select
+
+    def tracked(self, *a, **k):
+        out = select(self, *a, **k)
+        if on[0]:
+            live.add(out)
+        return out
+
+    def traced(ids, pos, unit, plen, kv, st):
+        on[0] = True
+        try:
+            out = sfx(ids, pos, unit, plen, kv, st)
+        finally:
+            on[0] = False
+        first = ([(k.index_select(0, unit), v.index_select(0, unit)) for k, v in kv],  # (every gather made first)
+                 [(s.index_select(0, unit), c.index_select(0, unit)) for s, c in st])
+        calls.append((out, sfx(ids, pos, torch.arange(len(unit)), plen, *first)))
+        return out
+    monkeypatch.setattr(torch.Tensor, "index_select", tracked)
+    net.between = lambda j: seen.append(len(live)) if on[0] else None  # (called before each layer)
+    be.fwd_sfx = traced
+    be.run_shared(GROUPS)
+    assert calls and all(torch.equal(a, b) for a, b in calls)
+    assert len(seen) == 6 * len(calls) and max(seen) == 0  # (before: all 12 gathers alive from layer 0 on)
+
+
 def test_leaves_of_a_trie():
     """One pass-2 row per leaf: the path of blocks below the root; each readout in the first row through its block."""
     pack = GraphBackend._pack([[1, 2, 3, 4, 5], [1, 2, 3, 4, 6], [1, 2, 3, 7], [1, 2, 3]])
