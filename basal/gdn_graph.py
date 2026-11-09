@@ -107,6 +107,18 @@ def refused(quant=None, state_cache_gb=0, prefix=False, batches="default", lean=
     return None
 
 
+def options_refused(state_cache_bits=16, global_attn="flex", state_cache_dir=None):
+    """Why GDNGraphBackend refuses these state-cache and attention options for a Qwen3.5 model, or None; basal-serve
+    asks before the model is downloaded, the engine again before it is loaded."""
+    if state_cache_bits != 16:
+        return "--state-cache-bits 8 is for attention keys and values; recurrent states are cached as computed"
+    if global_attn != "flex":
+        return f"--global-attn {global_attn}: basal-omni (Gemma 4) only"
+    if state_cache_dir:
+        return "--state-cache-dir: not for Qwen3.5 models yet (their states carry the recurrent state)"
+    return None
+
+
 def default_fast():
     """Whether a Qwen3.5 model gets --mode fast without --mode: on a capability of ACCELERATED_ARCHITECTURES with fla
     importable. Checked on H100 (sm90) and RTX 5060 Ti (sm120); other capabilities (sm121, GB10, among them) get
@@ -769,12 +781,7 @@ class GDNGraphBackend(GraphBackend):
         compiled_calls_beside_compiles()  # (GraphBackend.__init__)
         why = refused(quant, state_cache_gb, prefix, batches, lean, tree, readout_layer, template,
                       device is None)  # before loading
-        if state_cache_bits != 16 and not why:
-            why = "--state-cache-bits 8 is for attention keys and values; recurrent states are cached as computed"
-        if global_attn != "flex" and not why:
-            why = f"--global-attn {global_attn}: basal-omni (Gemma 4) only"
-        if state_cache_dir and not why:  # (state_cache_disk_gb: GraphBackend's, unused here)
-            why = "--state-cache-dir: not for Qwen3.5 models yet (their states carry the recurrent state)"
+        why = why or options_refused(state_cache_bits, global_attn, state_cache_dir)  # (state_cache_disk_gb: unused)
         if why:
             raise ValueError(f"{model_dir}: {why}")
         cuda = torch.cuda.is_available() if device is None else device == "cuda"

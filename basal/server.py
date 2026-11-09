@@ -53,13 +53,14 @@ from .signals import exit_on_sigterm
 from .disconnect import CLIENT_GONE, until_disconnect  # (torch-free: basal-router uses it too)
 from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend,
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
-                     VLLM_PRESETS, VLLMBackend, fp8_refused, gemma_fast_kernels, graph_options, recurrent_layers,
-                     recurrent_refused, resolve, set_fp8_fast_accum)
+                     VLLM_PRESETS, VLLMBackend, fp8_refused, gdn_mps_refused, gemma_fast_kernels, graph_options,
+                     recurrent_layers, recurrent_refused, resolve, set_fp8_fast_accum)
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
 from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
-from .gdn_graph import default_fast as gdn_default_fast, is_gdn, refused as gdn_refused
+from .gdn_graph import (default_fast as gdn_default_fast, is_gdn, options_refused as gdn_options_refused,
+                        refused as gdn_refused)
 from . import decision_log, rank, tasks
 from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
                       named_options, read_multipart, request_json, text_of)
@@ -1959,6 +1960,8 @@ class Server:
                            "agree with float32 0.12 pt less often than --mode eager's)")
                 if not why and getattr(a, "lanes", 1) > 1:
                     why = "--lanes is not available for Qwen3.5 (Gated DeltaNet) models"
+                why = why or gdn_options_refused(getattr(a, "state_cache_bits", 16), getattr(a, "global_attn", "flex"),
+                                                 getattr(a, "state_cache_dir", None))  # (the engine's, in one line)
                 if why:
                     raise SystemExit(f"{a.model}: {why}")
         if kind in ("graph", "exit") and (a.quant or quant) == "fp8" and fp8_refused():
@@ -2071,6 +2074,8 @@ class Server:
                                       state_cache_gb=getattr(a, "state_cache_gb", 0),
                                       prefix=getattr(a, "prefix_cache", "off") == "on", adapter=self.adapter)
         elif kind == "mps":
+            if shared and os.environ.get("BASAL_EXPERIMENTAL_GDN_MPS") != "1" and is_gdn(md):  # (one line, not
+                raise SystemExit(gdn_mps_refused(a.model))  # MPSBackend's ValueError with a traceback)
             self.backend = MPSBackend(md, a.dtype, shared=shared, device=a.device, adapter=self.adapter)
         elif kind == "gguf":
             self.backend = GGUFBackend(md, a.gguf)

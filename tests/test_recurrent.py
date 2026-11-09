@@ -126,8 +126,15 @@ def test_gdn_engine_needs_cuda_and_fla(monkeypatch, qwen35):
 
 @pytest.mark.parametrize("args, words", [(["--mode", "fast-exit"], "--mode fast-exit keeps"),
                                          (["--mode", "fp8"], "--mode fp8"), (["--mode", "nvfp4"], "--mode nvfp4"),
-                                         (["--mode", "fast", "--long-lane", "on"], "--long-lane")])
-def test_server_refuses_qwen35_settings_before_download(monkeypatch, qwen35, args, words):
+                                         (["--mode", "fast", "--long-lane", "on"], "--long-lane"),
+                                         # the engine's refusals, in one line before the download (they came after it,
+                                         # as a ValueError with a traceback)
+                                         (["--mode", "fast", "--state-cache-gb", "4", "--state-cache-dir", "DIR"],
+                                          "--state-cache-dir: not for Qwen3.5 models yet"),
+                                         (["--mode", "fast", "--state-cache-gb", "4", "--state-cache-bits", "8"],
+                                          "--state-cache-bits 8 is for attention keys and values"),
+                                         (["--mode", "fast", "--global-attn", "triton"], "--global-attn triton")])
+def test_server_refuses_qwen35_settings_before_download(monkeypatch, tmp_path, qwen35, args, words):
     monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
 
@@ -135,9 +142,21 @@ def test_server_refuses_qwen35_settings_before_download(monkeypatch, qwen35, arg
         assert metadata_only, "the weights must not be downloaded for a refused model"
         return str(qwen35)
     monkeypatch.setattr(server_module, "resolve", resolve)
-    with pytest.raises(SystemExit, match="Qwen3.5|--mode fast") as e:
+    args = [str(tmp_path / "states") if x == "DIR" else x for x in args]
+    with pytest.raises(SystemExit, match="Remek/basal-omni-pico: ") as e:
         Server(parser().parse_args(["--model", "Remek/basal-omni-pico"] + args))
     assert words in str(e.value)
+
+
+def test_server_refuses_qwen35_in_mps_in_one_line(monkeypatch, qwen35):
+    """basal-serve --mode mps of a Qwen3.5 model (prefix sharing on): one line naming the Mac paths, before the engine
+    is built; it was MPSBackend's ValueError, printed with a traceback."""
+    no_load(monkeypatch)
+    monkeypatch.delenv("BASAL_EXPERIMENTAL_GDN_MPS", raising=False)
+    monkeypatch.setattr(server_module, "resolve", lambda name, revision=None, metadata_only=False: str(qwen35))
+    with pytest.raises(SystemExit, match="--mode mps is not served for Qwen3.5") as e:
+        Server(parser().parse_args(["--model", "Remek/basal-omni-pico", "--mode", "mps", "--no-calibration"]))
+    assert "--mode mlx" in str(e.value)
 
 
 def test_qwen35_long_lane_is_opt_in(monkeypatch, qwen35):
