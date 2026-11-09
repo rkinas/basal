@@ -222,6 +222,49 @@ def test_a_cancelled_search_sends_no_more_requests():
     assert outcome == [concurrent.futures.CancelledError, concurrent.futures.CancelledError]
 
 
+def test_a_stop_between_the_check_and_the_send_still_cancels_that_request():
+    """stop() right after request() found it not stopped, before it scheduled the send: stop() found no request to
+    cancel, and the request went out uncancelled (the search's thread then waited for its answer). The check and the
+    send are one step now: stop() waits for it, then cancels that request."""
+    async def go():
+        outcome, done = [], []
+
+        async def ask(body):
+            try:
+                await asyncio.sleep(3)
+            except asyncio.CancelledError:
+                done.append("cancelled")
+                raise
+            done.append("answered")
+            return {"answers": {}}
+        asks = mcp_server._Asks(ask, asyncio.get_running_loop())
+
+        class Racing(threading.Event):
+            """is_set() answers what it read, after a stop() on another thread had its chance to run."""
+            first = True
+
+            def is_set(self):
+                was = super().is_set()
+                if Racing.first:
+                    Racing.first = False
+                    t = threading.Thread(target=asks.stop)
+                    t.start()
+                    t.join(0.5)  # (the lock: stop() waits until the request is scheduled)
+                return was
+        asks.stopped = Racing()
+
+        def search():
+            try:
+                outcome.append(asks.request({"state": "1"}))
+            except concurrent.futures.CancelledError as e:
+                outcome.append(type(e))
+        await asyncio.wait_for(asyncio.to_thread(search), 10)
+        await asyncio.sleep(0.1)
+        return outcome, done
+    outcome, done = asyncio.run(go())
+    assert outcome == [concurrent.futures.CancelledError] and "answered" not in done
+
+
 def test_navigation_checks_the_tree_and_the_settings(tmp_path):
     t = tmp_path / "tree.jsonl"
     Tree(NODES).save(t)

@@ -75,27 +75,30 @@ def navigation(tree, settings=None):
 class _Asks:
     """basal.navigate.Navigator's client (request(body) -> the response), used from the worker thread a search runs in:
     each request goes to `ask` on the event loop, with `model` when given. stop() cancels the request in flight and
-    refuses the next, so a cancelled tool call sends no more requests."""
+    refuses the next, so a cancelled tool call sends no more requests. A lock makes the check and the send one step: a
+    stop() between them would otherwise find no request to cancel and let that one out."""
 
     def __init__(self, ask, loop, model=None):
         import threading
         self.ask, self.loop, self.model = ask, loop, model
-        self.stopped, self.pending = threading.Event(), None
+        self.stopped, self.pending, self.lock = threading.Event(), None, threading.Lock()
 
     def request(self, body):
         import asyncio
         import concurrent.futures
-        if self.stopped.is_set():
-            raise concurrent.futures.CancelledError()
         if self.model is not None:
             body = {**body, "model": self.model}
-        self.pending = asyncio.run_coroutine_threadsafe(self.ask(body), self.loop)
-        return self.pending.result()
+        with self.lock:  # (held for the check and the scheduling only, never while waiting for the answer)
+            if self.stopped.is_set():
+                raise concurrent.futures.CancelledError()
+            self.pending = pending = asyncio.run_coroutine_threadsafe(self.ask(body), self.loop)
+        return pending.result()
 
     def stop(self):
-        self.stopped.set()
-        if self.pending is not None:
-            self.pending.cancel()
+        with self.lock:
+            self.stopped.set()
+            if self.pending is not None:
+                self.pending.cancel()
 
 
 def available():
