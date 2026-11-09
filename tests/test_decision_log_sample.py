@@ -157,6 +157,39 @@ def test_the_draw_is_uniform_keyed_and_repeatable():
     assert D.drawn(a, "x", 0.5, content) == D.drawn(a, "x", 0.5, content)
 
 
+RANK = {"type": "rank", "instructions": "Is {candidate} relevant?", "candidates": ["apple", "banana", "cherry"],
+        "top": 0, "chunk": 2}
+
+
+@pytest.mark.parametrize("rate", ["1", "0.5"])
+def test_a_rank_question_takes_its_requests_draw_and_names_itself_on_their_lines(tmp_path, engine, monkeypatch,  # noqa: F811
+                                                                                   rate):
+    """A drawn request's rank answer is marked like its other automated answers, and the requests the rank question
+    sends (two screening chunks here) take the client request's draw and name the client's question and their step."""
+    from tests.test_trace import Backend  # (the stub engine that reads options without weights: the yes / no screen)
+    monkeypatch.setattr(S, "EagerBackend", Backend)
+    srv = served(tmp_path, "--review-sample", rate, "--log-requests")
+    outs = decide(srv, *({"id": f"rank-{i}", "state": f"Find the relevant item {i}.",
+                          "questions": {"r": RANK, "covered": YES}} for i in range(12)))
+    log = lines(tmp_path)
+    by_id = {}
+    for line in log:
+        by_id.setdefault(line["id"], []).append(line)
+    for i, out in enumerate(outs):
+        drawn = out["answers"]["covered"].get("review") is True
+        assert out["answers"]["r"].get("review") is (True if drawn else None)
+        mine = by_id[f"rank-{i}"]
+        assert len(mine) == 3 and all(x["review_sample"]["in"] is drawn for x in mine)  # (one draw per client request)
+        parts = sorted((x["rank"]["step"], x["rank"]["chunk"]) for x in mine if "rank" in x)
+        assert parts == [("screen", 0), ("screen", 1)]
+        assert all(x["rank"]["question"] == "r" and x["rank"]["chunks"] == 2 for x in mine if "rank" in x)
+        assert [list(x["answers"]) for x in mine if "rank" not in x] == [["covered"]]
+    if rate == "1":
+        assert all(o["answers"]["r"]["review"] is True for o in outs)
+    else:
+        assert 0 < sum(o["answers"]["r"].get("review") is True for o in outs) < 12
+
+
 def test_without_the_sample_no_answer_changes(tmp_path, engine):  # noqa: F811
     plain = decide(served(tmp_path, log=False), BODY)[0]
     logged = decide(served(tmp_path), BODY)[0]

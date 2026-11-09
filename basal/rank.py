@@ -230,11 +230,12 @@ async def every(aws):
         raise
 
 
-async def sub(srv, body):
-    """A sub-request through Server.decide, counted in flight (GET /health) like a client request."""
+async def sub(srv, body, review=None, part=None):
+    """A sub-request through Server.decide, counted in flight (GET /health) like a client request; review: the client
+    request's audit draw, which its sub-requests take; part: its place in the rank question, on its log line."""
     srv.in_flight += 1
     try:
-        out = await srv.decide(body)
+        out = await srv.decide(body, review=review, part=part)
     finally:
         srv.in_flight -= 1
     if out["usage"].get("truncated"):
@@ -243,7 +244,7 @@ async def sub(srv, body):
     return out
 
 
-async def screen(srv, state, spec, fields):
+async def screen(srv, state, spec, fields, review=None):
     """Every candidate's P(yes) -> (scores, the requests' bodies and lists, their responses)."""
     if not spec["chunk"] and getattr(srv, "dual", False):
         # a dual model reads a request of several questions in header groups of at most 4, each reading the whole
@@ -256,7 +257,8 @@ async def screen(srv, state, spec, fields):
         text, names = listing(spec["cands"], idx, spec["label"], spec["title"])
         bodies.append(dict(fields, state=compose(state, text, spec["order"]), questions=questions(spec, idx, names)))
         parts.append((idx, names))
-    outs = await every(sub(srv, b) for b in bodies)
+    outs = await every(sub(srv, b, review, {"question": spec["name"], "step": "screen", "chunk": n,
+                                            "chunks": len(bodies)}) for n, b in enumerate(bodies))
     yes = [0.0] * len(spec["cands"])
     for (idx, _), out in zip(parts, outs):
         for n, i in enumerate(idx):
@@ -264,9 +266,9 @@ async def screen(srv, state, spec, fields):
     return yes, bodies, parts, list(outs)
 
 
-async def rank_one(srv, state, spec, fields):
+async def rank_one(srv, state, spec, fields, review=None):
     """One rank question -> (its answer, its sub-responses)."""
-    yes, bodies, parts, outs = await screen(srv, state, spec, fields)
+    yes, bodies, parts, outs = await screen(srv, state, spec, fields, review)
     cands, prior = spec["cands"], spec["prior"]
     score = [y * prior.get(k, 1.0) for y, (k, _, _) in zip(yes, cands)]
     order = sorted(range(len(cands)), key=lambda i: -score[i])  # stable: ties keep the candidates' order
@@ -284,7 +286,8 @@ async def rank_one(srv, state, spec, fields):
             body = dict(fields, state=compose(state, text, spec["order"]))
         crit = {str(i): names[i] for i in short}
         q = {"type": "choice", "instructions": spec["choice"], "criteria": crit, "option_keys": "hide"}
-        out = await sub(srv, dict(body, questions={"choice": q}))
+        out = await sub(srv, dict(body, questions={"choice": q}), review,
+                        {"question": spec["name"], "step": "choice"})
         outs.append(out)
         probs = out["answers"]["choice"]["probabilities"]
         choice = {i: float(probs[str(i)]) for i in short}
@@ -324,15 +327,16 @@ def admit(srv, body):
     return state, specs, others
 
 
-async def decide(srv, body):
+async def decide(srv, body, review=None):
     """A request with rank questions (Server.decide sends it here): the rank questions through their own requests, the
-    others as one request over the state; the usage sums them all."""
+    others as one request over the state; the usage sums them all. review: the client request's audit draw, which every
+    request of it takes (its rank answers are marked by Server.decide)."""
     t0 = time.perf_counter()
     state, specs, others = admit(srv, body)
     fields = {k: v for k, v in body.items() if k not in ("state", "questions")}
-    jobs = [rank_one(srv, state, s, fields) for s in specs]
+    jobs = [rank_one(srv, state, s, fields, review) for s in specs]
     if others:
-        jobs.append(srv.decide(dict(body, questions=others)))
+        jobs.append(srv.decide(dict(body, questions=others), review=review))
     res = await every(jobs)
     answers, subs = {}, []
     if others:

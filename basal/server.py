@@ -3272,18 +3272,22 @@ class Server:
         o2 = await self.ask(again, pol, None, lane)  # (no state-cache cut: the state comes twice)
         return {j: (b2[2], o) for j, b2, o in zip(redo, again, o2)}, n_tok
 
-    async def decide(self, body, log=True):
+    async def decide(self, body, log=True, review=None, part=None):
         """A request's response. log: write its line of --log-decisions (False: a task's second round, whose decisions
-        go on the client request's line; one line per request the server is sent)."""
+        go on the client request's line; one line per request the server is sent). review: the client request's
+        draw (decision_log.review_of) for a request a rank question sends, else drawn here; part: such a request's
+        place in the rank question ({"question", "step", ...}), on its log line."""
         t0 = time.perf_counter()
         orig = body
         body, plans = self.admit(body)  # (every check that needs no engine work, before any)
-        if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
-            return await rank.decide(self, body)
         rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
-        review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
-                                        self.request_sha256(orig) if rate else None) \
-            if log and (self.log or rate) else None
+        if review is None and log and (self.log or rate):
+            review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
+                                            self.request_sha256(orig) if rate else None)
+        if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
+            out = await rank.decide(self, body, review)  # (its requests take this request's draw)
+            self.mark_review(out, review)
+            return out
         pol = body.get("early_exit")
         pol = None if pol is None else str(pol)
         state = body["state"]
@@ -3345,7 +3349,7 @@ class Server:
                 for k in ("input_tokens", "branches"):
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
         if self.log and log:  # (before finish, which turns the decisions into the task answers)
-            self.log_decision(body, {"answers": {**out["answers"], **(a2 or {})}}, review, orig)
+            self.log_decision(body, {"answers": {**out["answers"], **(a2 or {})}}, review, orig, part)
         if plans:  # the task answers from their decision answers
             out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None), a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
@@ -3354,11 +3358,17 @@ class Server:
             skipped = skip_answers(out["answers"], gates, qs)
             if skipped:
                 out["usage"]["skipped"] = skipped
-        if review is not None and review["in"]:  # --review-sample: the drawn request's automated answers to a person
+        self.mark_review(out, review)
+        return out
+
+    @staticmethod
+    def mark_review(out, review):
+        """--review-sample: a drawn request's automated answers go to a person ("review": true); its deferred ones go
+        anyway."""
+        if review is not None and review["in"]:
             for a in out["answers"].values():
                 if isinstance(a, dict) and not decision_log.deferred(a):
                     a["review"] = True
-        return out
 
     async def second_readout(self, body, out, qs, log=True):
         """The answers of a request after its readout, before ask_if decides which are skipped: as they are here; the
@@ -3581,7 +3591,7 @@ class Server:
             payload += [media, body.get("lang")]
         return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
-    def log_decision(self, body, out, review=None, request=None):
+    def log_decision(self, body, out, review=None, request=None, part=None):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
         feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
         request_sha256: the sha256 of the request's state and questions, and of its media and language when it has
@@ -3612,6 +3622,8 @@ class Server:
                "serving": getattr(self, "log_serving", None) or {"model": self.name}}
         if review["rate"]:
             rec["review_sample"] = {"p": review["rate"], "in": review["in"]}
+        if part is not None:  # (a request of a rank question: the client's question it is part of)
+            rec["rank"] = part
         if getattr(self, "log_requests", False):
             rec["request"] = decision_log.logged_request(request if request is not None else body)
         line = finite(rec)

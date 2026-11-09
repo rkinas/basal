@@ -40,10 +40,10 @@ def server(weight):
     srv.calls = []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         if not any(rank.is_rank(q) for q in body["questions"].values()):
             srv.calls.append(body)
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     return srv
 
@@ -202,9 +202,9 @@ def test_rank_in_flight_counts_its_requests():
     seen = []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         seen.append((srv.in_flight, srv.queued))
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 2, "chunk": 2,
                                                  "candidates": ["a", "b", "c", "d"]}}})
@@ -220,16 +220,16 @@ def test_a_failed_rank_request_cancels_its_other_requests(others):
     started, finished = [], []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         if any(rank.is_rank(q) for q in body["questions"].values()):
-            return await decide(body)
+            return await decide(body, **kw)
         i = len(started)
         started.append(i)
         if i == 0:
             raise RequestError("the first chunk is longer than the context")
         await asyncio.sleep(0.3)  # (a long preparation)
         finished.append(i)
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     body = {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 2,
                                                "candidates": list("abcdefgh")}}}

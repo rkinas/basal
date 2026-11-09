@@ -303,7 +303,9 @@ benchmarking a GPU.
   answer served). From 3.0 a request with an `extract` text field is one line too: its second round of decisions
   (which span of the chosen line is the value, `<name>::s::<field>`) goes on the request's line, after the line
   decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
-  ([NAVIGATE.md](NAVIGATE.md)). A request with `"errors": "per_question"` is logged with the questions it answered;
+  ([NAVIGATE.md](NAVIGATE.md)); from 3.0 each such line names the client's question and its step, `"rank":
+  {"question", "step": "screen" | "choice", "chunk", "chunks"}` (a screening chunk's number and their count), and
+  takes the client request's `--review-sample` draw, which also marks the rank answer. A request with `"errors": "per_question"` is logged with the questions it answered;
   one whose every question failed served no decision and writes no line. A response from `--response-cache-mb`
   writes its request's lines again, each with the hit's own `request_id` and `"cache": "hit"`.
 
