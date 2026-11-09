@@ -33,6 +33,11 @@ async function check(b: Basal) {
   const set: string[] | undefined = r.c?.answer_set;
   const p: number | undefined = r.y?.probabilities.true;
   void [choice, set, p];
+  // a multi answer has a threshold only with objective "threshold" (else objective and expected_score)
+  // @ts-expect-error threshold may be absent
+  const th: number = r.m!.threshold;
+  const thOrNot: number | undefined = r.m?.threshold;
+  void [th, thOrNot];
   if (r.c && r.c.answered_by !== "fallback") {  // basal's own answer: calibrated probabilities
     const conf: number = r.c.confidence;
     const probs: Record<string, number> = r.c.probabilities;

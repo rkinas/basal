@@ -205,7 +205,9 @@ export interface MultiAnswer extends AnswerExtras {
   type: "multi";
   selected: string[];
   probabilities: Record<string, number>;
-  threshold: number;
+  /** With objective "threshold" (the default): the threshold applied; with another objective, objective and
+   *  expected_score instead. */
+  threshold?: number;
   set_confidence: number;
   expected_score?: number;
   objective?: string;
