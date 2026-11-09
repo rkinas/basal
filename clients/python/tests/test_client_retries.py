@@ -5,6 +5,7 @@ connection errors with jittered backoff that honours Retry-After, and fail_open'
 The defaults (timeout 60, no retries, no fail-open) behave as before."""
 import asyncio
 import email.utils
+import gzip
 import json
 import random
 import socket
@@ -61,6 +62,8 @@ class Stub:
                     payload = {"model": "m", "usage": {}, "answers": {
                         k: {"type": "noul", "noul": 0.9} for k in (body or {}).get("questions", {})}}
                 data = json.dumps(payload).encode()
+                if headers.get("Content-Encoding") == "gzip":
+                    data = gzip.compress(data)
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -262,6 +265,34 @@ def test_a_call_timeout_overrides_the_client_timeout(stub):
     s = stub(slow(2.0, OK))
     with pytest.raises(httpx.ReadTimeout):
         Basal(s.url).request({"state": "s", "questions": {}}, timeout=httpx.Timeout(0.2))
+
+
+def test_a_timed_out_attempt_ends_with_its_connection(stub, waits):
+    """An attempt past its deadline ends: its thread closes the reply at the next chunk, so no attempt thread and no
+    active pool connection is left after the timeout and its retries (they kept receiving the reply, each holding a
+    connection, while the retries took more), and the caller's deadline stays that of each attempt."""
+    s = stub(trickle(0.05))  # about 3.5 s a reply: far longer than the attempts and the wait below
+    b = Basal(s.url, timeout=0.1, retries=2, backoff=0)
+    t = time.monotonic()
+    with pytest.raises(httpx.ReadTimeout, match="no answer in 0.1 s"):
+        b.yes_no("s", "Late?")
+    took = time.monotonic() - t
+    assert len(s.seen) == 3 and 0.3 <= took < 0.9 and len(waits) == 2
+
+    def attempts():
+        return [x for x in threading.enumerate() if x.name == "basal-attempt"]
+    end = time.monotonic() + 1.0
+    while attempts() and time.monotonic() < end:
+        time.sleep(0.02)
+    assert attempts() == []
+    assert [str(c) for c in b.http._transport._pool.connections if "ACTIVE" in str(c)] == []
+    b.close()
+
+
+def test_a_reply_read_within_the_deadline_is_decoded_as_httpx_decodes_it(stub):
+    """The attempt reads the reply's bytes as they come and builds the reply from them: a gzip body is decoded."""
+    s = stub((200, None, {"Content-Encoding": "gzip"}))
+    assert Basal(s.url, timeout=5).yes_no("s", "Late?")["noul"] == 0.9
 
 
 def test_a_timeout_bounds_the_whole_attempt(stub):

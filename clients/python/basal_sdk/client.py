@@ -280,24 +280,45 @@ def _late(seconds, request):
     return httpx.ReadTimeout(f"no answer in {seconds:g} s (timeout)", request=request)
 
 
-def _within(seconds, send, request):
-    """send() within seconds of elapsed time, else httpx.ReadTimeout. send runs in a daemon thread with the caller's
-    context variables (tracing); one past its deadline is left to end on httpx's own timeouts, its reply dropped."""
+def _within(seconds, http, request):
+    """http.send(request) within seconds of elapsed time, else httpx.ReadTimeout at exactly that time. The attempt runs
+    in a daemon thread with the caller's context variables (tracing) and reads the reply as it comes, checking the
+    deadline at every chunk: past it, the thread closes the reply, so its connection is closed rather than held for a
+    body nobody reads, and ends. Before the reply's headers, or when the server sends nothing more, httpx's own
+    timeouts (the same seconds per read) end it."""
+    deadline = time.monotonic() + seconds
     done, box, ctx = threading.Event(), [], contextvars.copy_context()
+
+    def attempt():
+        r = http.send(request, stream=True)
+        if r.is_stream_consumed:  # (a transport that answers with a reply already in memory: httpx.MockTransport)
+            return r
+        try:
+            raw = []
+            for chunk in r.iter_raw():
+                if time.monotonic() > deadline:
+                    return None  # (the caller has its ReadTimeout already)
+                raw.append(chunk)
+            # (the bytes as sent: Content-Encoding is decoded as httpx decodes a reply it reads itself)
+            return httpx.Response(r.status_code, headers=r.headers, content=b"".join(raw), request=request)
+        finally:
+            r.close()
 
     def run():
         try:
-            box.append((True, ctx.run(send)))
+            box.append((True, ctx.run(attempt)))
         except BaseException as e:  # (raised in the caller's thread)
             box.append((False, e))
         finally:
             done.set()
     threading.Thread(target=run, name="basal-attempt", daemon=True).start()
-    if not done.wait(seconds):
+    if not done.wait(max(0.0, deadline - time.monotonic())):
         raise _late(seconds, request)
     ok, value = box[0]
     if not ok:
         raise value
+    if value is None:  # (the attempt saw its deadline pass as the caller's wait ended)
+        raise _late(seconds, request)
     return value
 
 
@@ -508,7 +529,7 @@ class Basal(_Client):
         for attempt in range(self.retries + 1):
             try:
                 req = self.http.build_request(method, url, **kw)
-                r = self.http.send(req) if limit is None else _within(limit, lambda: self.http.send(req), req)
+                r = self.http.send(req) if limit is None else _within(limit, self.http, req)
             except RETRIED_ERRORS as exc:
                 e = exc
             else:
