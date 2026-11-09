@@ -2510,6 +2510,12 @@ class Server:
                                "or ask fewer questions / labels per request")
         return n
 
+    def option_cap(self):
+        """The most options a question can have here: the prompt format's (max_options), or fewer when the engine
+        reads fewer option codes (max_codes: Ollama's 20). Task questions and rank shortlists are built within it."""
+        cap = getattr(self.backend, "max_codes", None)
+        return self.max_options if cap is None else min(self.max_options, cap)
+
     def admit(self, body):
         """Every check of a request that needs no engine work, in one place before any of it (the facts, media
         decoding, rendering, the queue), so an invalid request answers 422 before the engine runs, never after: the
@@ -2543,7 +2549,8 @@ class Server:
             return body, None
         orig, plans = body, None
         if any(tasks.is_task(q) for q in body["questions"].values()):  # classify / verify / compress / extract
-            body, plans = tasks.expand(body, self.max_options)  # (each claim, unit or field: a question of its own)
+            # (each claim, unit or field: a question of its own; a text field's lines grouped within the option cap)
+            body, plans = tasks.expand(body, self.option_cap())
             check_branches(body["questions"], max_branches, tasks_of=plans,
                            later=sum(p.get("later", 0) for p in plans.values()))
         qs = to_items("", body["questions"], self.max_options, force_lang=lang or "en")  # (read, nothing rendered)
@@ -3358,7 +3365,7 @@ class Server:
                                   reread)
         a2 = None
         if plans:  # extract's spans need a second round of decisions
-            r2 = tasks.second_round(out, orig, plans, self.max_options)
+            r2 = tasks.second_round(out, orig, plans, self.option_cap())
             if r2 is not None:
                 out2 = await self.decide(r2, log=False)
                 a2 = out2["answers"]

@@ -352,3 +352,34 @@ def test_parse_number_reads_a_polish_thousands_dot_and_stops_at_a_list():
     state = "Faktura na kwotę 2.500 zł do zapłaty w ciągu 14 dni."
     assert task_units("e", q, {"kwota": "2.500"}, state) == [("kwota", ("number", 2500))]          # read as served
     assert task_units("e", q, {"kwota": "2.500"}, state, "en") == [("kwota", ("number", 2.5))]
+
+
+def test_an_engine_that_reads_fewer_options_builds_task_questions_within_them():
+    """An engine that reads at most max_codes option codes (Ollama: 20): an extract text field groups the lines of the
+    state into at most max_codes - 1 regions and caps its spans the same, so a document of more lines is answered
+    within the cap instead of refused for its option count; a rank question's top is checked against the cap before
+    any engine work. Before, the lines were grouped only above the prompt format's limit and the request got 422."""
+    from basal.prompt import RequestError
+    state = "\n".join(f"Line {i}: item {i}" for i in range(7)) + "\nInvoice no: FV/12"  # 8 lines
+    widths = []
+
+    def pref(s, o):
+        q = s.split("<user>")[-1]
+        if "Which line" in q:
+            return 9 if "FV/12" in o else 1
+        return 9 if o == "FV/12" else 1
+    stub = by_text(pref)
+
+    def engine(prompt, ids):
+        widths.append(len(ids))
+        return stub(prompt, ids)
+    srv = FakeServer(engine)
+    srv.backend.max_codes, srv.backend.max_codes_reason = 5, "a test cap"
+    schema = {"type": "object", "properties": {"number": {"type": "string"}}}
+    x = run(srv, {"state": state, "questions": {"x": {"type": "extract", "schema": schema}}})["answers"]["x"]
+    assert x["data"] == {"number": "FV/12"} and widths and max(widths) <= 5
+    rank_q = {"type": "rank", "instructions": "Does {candidate} fit?", "candidates": list("abcdefgh"), "top": 8}
+    entries = srv.entries
+    with pytest.raises(RequestError, match="top must be an integer from 0 to 5"):
+        run(srv, {"state": "Which letter?", "questions": {"r": rank_q}})
+    assert srv.entries == entries  # (refused before its requests ran)

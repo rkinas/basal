@@ -316,7 +316,7 @@ def admit(srv, body):
     if lang not in ("pl", "en"):
         raise RequestError('lang must be "pl" or "en"')
     cap = getattr(srv, "rank_max", MAX_CANDIDATES)
-    specs = [parse(n, q, srv.max_options, lang, cap) for n, q in body["questions"].items() if is_rank(q)]
+    specs = [parse(n, q, srv.option_cap(), lang, cap) for n, q in body["questions"].items() if is_rank(q)]
     total = sum(len(s["cands"]) for s in specs)
     if total > cap:  # every 50 candidates are one request through the queue every client shares
         raise RequestError(f"{total} rank candidates in this request, more than the {cap} this server takes per "
