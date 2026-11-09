@@ -134,6 +134,29 @@ def test_compress_threshold_and_keep_ratio():
     assert len(c["kept"]) == 1
 
 
+def test_compress_min_keep_is_at_least_0():
+    """min_keep keeps at least that many of the most probable units (0: none beyond the threshold), read with int() as
+    in 2.8 (2.0 and "2" are 2). A negative one is refused (422), as are true / false and a value int() cannot read.
+    Before, -1 kept every unit but one (order[:-1])."""
+    from basal.prompt import RequestError
+    state = "The order was placed on Monday. The weather was sunny. The total is 120 EUR. Our office has a cat."
+    srv = FakeServer(by_text(lambda s, o: 1 if o == "Yes" else 9))  # (every unit at P(yes) 0.1, below the threshold)
+    q = {"type": "compress", "instructions": "When was the order placed?"}
+
+    def kept(**kw):
+        return run(srv, {"state": state, "questions": {"c": dict(q, **kw)}})["answers"]["c"]["kept"]
+    assert kept(min_keep=0) == [] and len(kept()) == 1  # (the default: 1)
+    assert len(kept(min_keep=2)) == len(kept(min_keep=2.0)) == len(kept(min_keep="2")) == 2  # (as 2.8 reads them)
+    entries = srv.entries
+    for bad, said in ((-1, "min_keep must be at least 0, not -1"),
+                      (True, "min_keep must be a number of units, not true"),
+                      ("x", 'min_keep must be a number of units, not "x"'),
+                      ([1], "min_keep must be a number of units, not [1]")):
+        with pytest.raises(RequestError, match=re.escape(said)):
+            kept(min_keep=bad)
+    assert srv.entries == entries  # (refused before any engine call)
+
+
 def test_extract_choice_fields():
     schema = {"type": "object", "properties": {"method": {"enum": ["transfer", "card"]}, "paid": {"type": "boolean"},
                                                "number": {"type": "string", "description": "invoice number"}}}

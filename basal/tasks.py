@@ -551,8 +551,17 @@ def expand(body, max_options=255):
             keep_ratio, thr = q.get("keep_ratio"), float(q.get("threshold", 0.5))
             if keep_ratio is not None and not 0 < float(keep_ratio) <= 1:
                 raise ValueError(f"question {name!r}: keep_ratio must be in (0, 1]")
+            raw = q.get("min_keep", 1)  # (read with int() as in 2.8: 2.0 and "2" are 2, 2.5 is 2)
+            try:
+                min_keep = None if isinstance(raw, bool) else int(raw)
+            except (TypeError, ValueError, OverflowError):
+                min_keep = None
+            if min_keep is None:
+                raise ValueError(f"question {name!r}: min_keep must be a number of units, not {json.dumps(raw)}")
+            if min_keep < 0:  # (a negative one kept every unit but the last few: order[:-1])
+                raise ValueError(f"question {name!r}: min_keep must be at least 0, not {json.dumps(raw)}")
             plans[name] = dict(type=t, spans=spans, unit=unit, keep_ratio=keep_ratio, threshold=thr,
-                               min_keep=int(q.get("min_keep", 1)))
+                               min_keep=min_keep)
         elif t == "extract":
             fields, regions, lists = list(leaves(q.get("schema") or {})), None, {}
             pre = (str(q["instructions"]) + "\n") if q.get("instructions") else ""

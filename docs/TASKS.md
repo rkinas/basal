@@ -87,7 +87,9 @@ same answer there reads `"automated": {"0.01": null, "0.05": true}`.)
 - Every unit (`sentence`, `line` or `paragraph`) gets one yes/no question, "does it hold information needed to answer
   the question?", all over one shared state. Without `instructions`, "does it hold important information?".
 - `keep_ratio`: keep the most probable units up to that share of the characters; otherwise `threshold` (default 0.5).
-  `min_keep` (default 1). `compressed` is a drop-in replacement for the state in a call to another model.
+  `min_keep` (default 1): at least that many of the most probable units are kept; at least 0, read as a whole number
+  (`2.0` and `"2"` are 2).
+  `compressed` is a drop-in replacement for the state in a call to another model.
 - At most 600 units per request; split longer documents or use a larger unit. The models were trained on states of up
   to about 6,000 tokens.
 - Cost grows with the number of units: every unit is a question that repeats its text. A 5,000-word paper split into
