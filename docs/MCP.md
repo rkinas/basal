@@ -44,8 +44,8 @@ basal-mcp --url http://127.0.0.1:8000 --tree tree.jsonl     # the stdio bridge: 
 
 `--mcp-navigate` (`basal-mcp --navigate`) takes the settings of `basal.navigate.Navigator` as JSON: `levels`, `final`,
 `style`, `lang`, `wording`, `chunk`, `order`, `turns` and `split_at`, as in the Python API; without it a search uses
-the defaults of `basal-navigate search`. The tree and its settings are checked when the server starts, before a model
-loads. A cancelled tool call sends no more requests. Without a tree there are only `decide` and `decide_many`, as
+the defaults of `basal-navigate search`. The tree and its settings (each level's `keep`, `min_p`, `sure` and `chunk`
+too) are checked when the server starts, before a model loads. A cancelled tool call sends no more requests. Without a tree there are only `decide` and `decide_many`, as
 before.
 
 ## Several models

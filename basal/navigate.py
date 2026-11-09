@@ -167,6 +167,21 @@ class Tree:
         return f"[{x['path']}] {x['text']}" if x.get("path") else x["text"]
 
 
+def check_level(n, b):
+    """Level n's budget, before a search uses it: keep a whole number of at least 1, min_p and sure numbers from 0 to 1
+    (or null), chunk a whole number of at least 0; ValueError naming the level and the field (other keys are left)."""
+    def whole(v):
+        return isinstance(v, int) and not isinstance(v, bool)
+    if "keep" in b and not (whole(b["keep"]) and b["keep"] >= 1):
+        raise ValueError(f"level {n}: keep must be a whole number of at least 1, not {b['keep']!r}")
+    for k in ("min_p", "sure"):
+        v = b.get(k)
+        if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1):
+            raise ValueError(f"level {n}: {k} must be a number from 0 to 1 (or null), not {v!r}")
+    if "chunk" in b and not (whole(b["chunk"]) and b["chunk"] >= 0):
+        raise ValueError(f"level {n}: chunk must be a whole number of at least 0, not {b['chunk']!r}")
+
+
 def select(ranking, budget):
     """The kept (id, score) of a level's ranking (best first) under a budget {"keep", "min_p", "sure"}."""
     out = ranking[: budget.get("keep", LEVEL["keep"])]
@@ -208,6 +223,8 @@ class Navigator:
                  order="state_first", turns=6, split_at=0):
         self.client, self.tree, self.split_at = client, tree, split_at
         self.levels = [dict(b) for b in (levels or [LEVEL])]
+        for n, b in enumerate(self.levels):
+            check_level(n, b)
         self.final = {**FINAL, **(final or {})}
         self.style, self.lang, self.wording, self.chunk, self.order, self.turns = style, lang, wording or {}, chunk, \
             order, turns

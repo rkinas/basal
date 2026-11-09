@@ -239,6 +239,26 @@ def test_navigation_checks_the_tree_and_the_settings(tmp_path):
         mcp_server.navigation(str(t))
 
 
+@pytest.mark.parametrize("level, why", [
+    ({"keep": "10"}, r"keep must be a whole number of at least 1, not '10'"),
+    ({"keep": 0}, r"keep must be a whole number of at least 1, not 0"),
+    ({"keep": 2.5}, r"keep must be a whole number"), ({"keep": True}, r"keep must be a whole number"),
+    ({"min_p": "0.5"}, r"min_p must be a number from 0 to 1 \(or null\), not '0.5'"),
+    ({"sure": 1.5}, r"sure must be a number from 0 to 1"), ({"min_p": -0.1}, r"min_p must be a number"),
+    ({"chunk": -1}, r"chunk must be a whole number of at least 0, not -1"), ({"chunk": "5"}, r"chunk must be")])
+def test_a_level_a_search_cannot_use_stops_the_start(tmp_path, level, why):
+    """--mcp-navigate '{"levels": [{"keep": "10"}]}' started, and every navigate call then failed with a TypeError
+    ('<=' between int and str); MCP.md says the settings are checked when the server starts."""
+    t = tmp_path / "tree.jsonl"
+    Tree(NODES).save(t)
+    with pytest.raises(SystemExit, match=r"^basal: the navigate settings: level 0: " + why):
+        mcp_server.navigation(str(t), json.dumps({"levels": [level]}))
+    with pytest.raises(ValueError, match="level 1: "):
+        Navigator(None, Tree(NODES), levels=[{"keep": 2}, level])
+    ok = [{"keep": 3, "min_p": 0, "sure": 1}, {"keep": 1, "min_p": None, "chunk": 0}, {"min_p": 0.25, "x": "kept"}]
+    assert mcp_server.navigation(str(t), json.dumps({"levels": ok}))[1] == {"levels": ok}
+
+
 @pytest.mark.parametrize("parent", [[], {}, 3, True])
 def test_a_node_whose_parent_is_no_id_stops_the_start_with_a_message(tmp_path, parent):
     """"parent": [] made Tree's lookup raise TypeError (unhashable), which neither --mcp-tree's check nor
