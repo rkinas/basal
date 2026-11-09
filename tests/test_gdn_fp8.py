@@ -230,7 +230,9 @@ def test_the_engine_answers_in_fp8_close_to_bf16_with_the_state_cache_and_the_lo
     calls = []
     long = be.run_long([g + (len(ROOT),) if len(g[0][0]) > len(ROOT) else g for g in GROUPS], None,
                        between=calls.append)
-    assert max_dp(long, first) < 1e-5 and calls[:3] == [0, 1, 2]
+    # (row: each token's activations take their own e4m3 scale, so a last-bit difference of the CPU's fp32 GEMMs
+    # between the lanes' batch shapes can move a value by an e4m3 step; on Linux it moved them by up to 0.0027)
+    assert max_dp(long, first) < (1e-5 if be.fp8_scaling == "block" else 1e-2) and calls[:3] == [0, 1, 2]
 
 
 def test_fp8_is_refused_at_shapes_that_did_not_pass_the_gate(monkeypatch, tmp_path):
