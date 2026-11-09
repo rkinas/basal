@@ -348,6 +348,156 @@ and 1.1 requests/s with five questions over long states, no errors.
 basal-serve --model Remek/basal-omni-1.0-ultra --mode fp8 --quant-load cpu --graph-memory-gb 10 --port 8000
 ```
 
+## Qwen3.5 in block FP8 with vLLM (experimental, 3.0)
+
+The CUDA graph engine has no FP8 for Qwen3.5 (Gated DeltaNet) models such as basal-omni-pico: it refuses `--mode fp8`
+and `--mode nvfp4` for them before loading. `--mode vllm` serves a Qwen3.5 checkpoint written in Qwen's own block-FP8
+format instead, the format of Qwen's FP8 releases (such as `Qwen/Qwen3.5-27B-FP8`). It is experimental and opt-in, and
+no basal model ships in it: you write the port from a bf16 checkpoint with the script below. It saves memory, it is
+not faster at 4B, and it changes more decisions than bf16 does.
+
+> **Quality warning.** On a development 4B Qwen3.5 checkpoint, the port gave the top answer of the same checkpoint in
+> bf16 under vLLM on 98.6% of 35,008 decisions, and at the 5% error target it automated 1.57 points fewer of the `noul`
+> decisions (80.6% -> 79.0%, 95% interval -3.00 to -0.14 points). Keeping every `down_proj` in bf16 recovered the
+> pooled share but not `noul` (also -1.57 points), and cost 0.93 accuracy points on the agent-action items (95%
+> interval -1.67 to -0.27). The model's `CALIBRATION.json` was fitted in bf16 and is not certified for the port: fit
+> its own before automating decisions with it. For decisions that must match bf16, serve bf16 (`--mode fast`, or
+> `--mode vllm` on the bf16 checkpoint).
+
+**The format** (what vLLM reads):
+
+- `config.json` gets `"quantization_config": {"quant_method": "fp8", "activation_scheme": "dynamic",
+  "weight_per_tensor": false, "act_per_tensor": false, "weight_block_size": [128, 128], "modules_to_not_convert":
+  [...]}`.
+- In FP8: every decoder layer's `q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj` and `down_proj`, and
+  each linear-attention layer's `in_proj_qkv`, `in_proj_z` and `out_proj`. Each weight is `float8_e4m3fn` `[out, in]`
+  with a bf16 `weight_scale_inv` `[ceil(out / 128), ceil(in / 128)]`: one scale per 128 x 128 block, the block's
+  largest absolute value / 448 (E4M3's largest), and the weight is the block divided by it. No bf16 first or last
+  layers, and no calibration data.
+- In bf16 (`modules_to_not_convert`, as in Qwen's releases): the output head, the token embeddings, and each
+  linear-attention layer's `conv1d`, `in_proj_a` and `in_proj_b`; with `--keep-down` also every `down_proj`.
+- Activations: quantised at run time (`dynamic`), one scale per 128 consecutive input features of each token.
+
+The script takes a text-only Qwen3.5 checkpoint (`Qwen3_5ForCausalLM`, the form basal's Qwen3.5 models ship in) and
+runs on the CPU (a 4B model in a few minutes; torch and safetensors):
+
+```python
+# block_fp8.py SRC OUT [--keep-down]: a text-only Qwen3.5 checkpoint (Qwen3_5ForCausalLM, bf16) in Qwen's block FP8
+import json, re, shutil, sys
+from pathlib import Path
+import torch
+from safetensors import safe_open
+from safetensors.torch import save_file
+
+src, out, keep_down = Path(sys.argv[1]), Path(sys.argv[2]), "--keep-down" in sys.argv[3:]
+FP8 = re.compile(r"\.layers\.\d+\.(self_attn\.[qkvo]_proj|mlp\.(gate|up|down)_proj"
+                 r"|linear_attn\.(in_proj_qkv|in_proj_z|out_proj))\.weight$")
+BF16 = re.compile(r"(embed_tokens|\.linear_attn\.(conv1d|in_proj_a|in_proj_b)"
+                  + (r"|\.mlp\.down_proj" if keep_down else "") + r")\.weight$")
+
+
+def block_fp8(w, B=128, MAX=448.0):  # -> e4m3 [out, in], bf16 weight_scale_inv [ceil(out / 128), ceil(in / 128)]
+    o, i = w.shape
+    p = torch.zeros(-(-o // B) * B, -(-i // B) * B)
+    p[:o, :i] = w.float()
+    b = p.view(p.shape[0] // B, B, p.shape[1] // B, B)
+    s = (b.abs().amax(dim=(1, 3)) / MAX).clamp(min=1e-12).to(torch.bfloat16)
+    q = (b / s.float()[:, None, :, None]).clamp(-MAX, MAX).to(torch.float8_e4m3fn)
+    return q.view(p.shape)[:o, :i].contiguous(), s
+
+
+cfg = json.loads((src / "config.json").read_text())
+assert cfg["architectures"] == ["Qwen3_5ForCausalLM"] and "quantization_config" not in cfg
+out.mkdir(parents=True)
+weight_map, keep = {}, ["lm_head"]
+for shard in sorted(p.name for p in src.glob("*.safetensors")):
+    t = {}
+    with safe_open(str(src / shard), "pt") as f:
+        for k in f.keys():
+            t[k] = f.get_tensor(k)
+            if BF16.search(k):
+                keep.append(k[: -len(".weight")])
+            elif FP8.search(k):
+                t[k], t[k + "_scale_inv"] = block_fp8(t[k])
+    save_file(t, str(out / shard), metadata={"format": "pt"})
+    weight_map.update(dict.fromkeys(t, shard))
+cfg["quantization_config"] = {"quant_method": "fp8", "activation_scheme": "dynamic", "weight_per_tensor": False,
+                              "act_per_tensor": False, "weight_block_size": [128, 128],
+                              "modules_to_not_convert": keep[:1] + sorted(keep[1:])}
+(out / "config.json").write_text(json.dumps(cfg, indent=2))
+(out / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}, indent=2))
+for name in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "generation_config.json", "basal.json"):
+    if (src / name).exists():  # not CALIBRATION.json: it was fitted on the bf16 model
+        shutil.copyfile(src / name, out / name)
+```
+
+Then serve the port in vLLM's environment (`basal-engine[vllm]`, [install](INSTALL.md)) and fit its calibration on
+your labelled requests ([CALIBRATION.md](CALIBRATION.md)); `--mode vllm` loads `CALIBRATION.vllm.json` from the
+model's folder:
+
+```bash
+python block_fp8.py ./my-qwen35-model ./my-qwen35-model-FP8      # --keep-down: every down_proj stays in bf16
+basal-serve --model ./my-qwen35-model-FP8 --mode vllm --no-calibration --port 8000
+basal-calibrate labelled.jsonl --url http://127.0.0.1:8000 --model ./my-qwen35-model --out CALIBRATION.vllm.json
+cp CALIBRATION.vllm.json ./my-qwen35-model-FP8/                 # then restart basal-serve without --no-calibration
+```
+
+Measured on a development 4B Qwen3.5 checkpoint, one H100 80 GB, vLLM 0.33.0 (torch 2.14, CUDA 13.0), against the
+same checkpoint in bf16 under vLLM, with the CUDA graph engine's bf16 beside it for scale. Every serving fitted its
+own calibration with `basal-calibrate` on a calibration set of 7,468 decisions; the shares and errors are those of its
+2,209 held-out decisions (1,343 choice, 700 `noul`, 166 `score`), each type at its own threshold, with paired 95%
+intervals; the top answers and accuracies cover 35,008 development decisions in 12 sets, the calibration set among
+them. Speed: `basal-loadtest
+--synthetic 1500` (states of about 1,500 tokens, one question each, 400 requests at each number of clients; p50 over
+40 requests one at a time).
+
+| | bf16, `--mode vllm` (reference) | bf16, `--mode fast` | block FP8 | block FP8, `down_proj` in bf16 |
+|---|---|---|---|---|
+| checkpoint on disk / weights in GPU memory | 7.9 GB / 7.94 GiB | 7.9 GB / - | 4.6 GB / 4.66 GiB | 5.3 GB / 5.34 GiB |
+| top answer as the reference | - | 99.74% | 98.63% | 98.70% |
+| automated at 1%, pooled (error) | 60.66% (0.60%) | 60.75% (0.67%) | 61.48% (0.81%) | 62.15% (0.66%) |
+| automated at 5%, pooled (error) | 84.43% (4.08%) | 84.74%, +0.32 pt [+0.05, +0.63] (4.06%) | 83.66%, -0.77 pt [-1.40, -0.09] (4.27%) | 84.65%, +0.23 pt [-0.41, +0.86] (4.12%) |
+| automated at 5%, choice (error) | 93.22% (3.99%) | 93.15% (3.92%) | 93.52% (4.22%) | 93.67% (4.13%) |
+| automated at 5%, `noul` (error) | 80.57% (4.61%) | 81.71%, +1.14 pt [+0.43, +2.00] (4.72%) | 79.00%, -1.57 pt [-3.00, -0.14] (4.70%, +0.09 pt [+0.01, +0.19]) | 79.00%, -1.57 pt [-2.86, -0.43] (4.52%) |
+| automated at 5%, `score` | 29.52% | 29.52% | 23.49%, -6.02 pt [-9.64, -2.41] | 35.54%, +6.02 pt [+2.41, +9.64] |
+| accuracy, agent-action items (1,501) | 91.54% | 91.47%, -0.07 pt [-0.40, +0.27] | 91.07%, -0.47 pt [-1.13, +0.13] | 90.61%, -0.93 pt [-1.67, -0.27] |
+| accuracy, the calibration set (7,468) | 89.86% | 89.82% | 89.65% | 89.65% |
+| decisions/s at 1 / 2 / 4 / 8 clients (FlashInfer's kernel) | 26.3 / 29.4 / 33.2 / 39.8 | not measured | 20.0 / 21.5 / 27.7 / 41.2 | 21.3 / 22.8 / 29.2 / 41.2 |
+| p50, one client | 37.6 ms | - | 50.1 ms | 47.5 ms |
+
+The agent-action items are 1,501 choice decisions on the next action (in games, web pages, JSON tool calls and agent
+traces); no other set's accuracy interval lay below 0 for either port. `score` has 166 held-out decisions, so its ±6
+points are 10 decisions either way.
+
+Why, and what to check before you serve it:
+
+- **What moves the decisions.** Each value keeps 3 mantissa bits, and the activations are quantised as they arrive,
+  in 128-feature tiles of each token, each tile scaled to its own largest value, in every layer: the rounding follows
+  each prompt's numbers and adds up over the decoder. The engine's block FP8 for ultra (above) keeps its first and
+  last two layers in bf16 and serves a 31B model; this format quantises every layer of a 4B one. On Qwen's base
+  Qwen3.5-4B in the same text-only form (1,000 synthetic decisions over 1,500-token states), FP8 moved the option
+  probabilities by 0.031 on average (at most 0.258) and gave bf16's top answer on 90.2% (99.6% where bf16's margin was
+  at least 0.2); a second start of the bf16 server moved them by 0.0007 (at most 0.057) and changed none.
+- **No speed gain at 4B.** With FlashInfer's kernel (the table) the ports are 12-27% slower than bf16 at 1 to 4
+  clients and 3.5% faster at 8. With DeepGEMM's kernel, on Qwen's base Qwen3.5-4B (the same load): bf16 27.2 / 30.1 /
+  33.7 / 39.5 decisions/s, FP8 22.8 / 24.6 / 30.9 / 41.5, p50 36 -> 44 ms: 8-18% slower at 1 to 4 clients, 5% faster
+  at 8.
+- **vLLM picks the kernel by the machine.** It chooses the block-FP8 GEMM at start-up and names it in its log
+  (`Selected ... for Fp8LinearMethod`). On one H100 node it chose FlashInfer's
+  (`FlashInferFp8DeepGEMMDynamicBlockScaledKernel`); on another, in the same environment, it chose it too and stopped
+  at start-up with "FlashInfer backend is not available": FlashInfer's kernels were disabled there (no
+  `flashinfer-cubin` package, and no nvcc and ninja to build them).
+  `VLLM_DISABLED_KERNELS=FlashInferFp8DeepGEMMDynamicBlockScaledKernel` makes it take DeepGEMM's (`DeepGemmFp8BlockScaledMMKernel`), which the shares and accuracies above were read with.
+  The two kernels round differently, and FlashInfer's was not checked against bf16.
+- **DeepGEMM needs nvcc 12.9 or newer.** It compiles its kernels when vLLM starts (about 2,000 shapes on a first
+  start), with the toolkit in `CUDA_HOME`; with CUDA 12.8 vLLM stops with "NVCC version must be at least 12.9". Point
+  `CUDA_HOME` and `PATH` at a 12.9 or newer toolkit (we used 13.0).
+- **No state cache, and no repeatable preset.** basal's state cache (`--state-cache-gb`) belongs to the CUDA graph
+  engine and does not run with `--mode vllm`; vLLM's own prefix cache stays on (its `align` mode for Qwen3.5).
+  `--vllm-preset deterministic` is refused for Qwen3.5 models (vLLM's batch-invariant kernels do not cover their
+  recurrent state), so answers on near-ties can vary from run to run.
+
+## basal-1.5: the ModelOpt checkpoints
 
 `Remek/basal-1.5-4.5B-FP8` / `-NVFP4`, `Remek/basal-1.5-max-FP8` / `-NVFP4` and `Remek/basal-1.5-mini-FP8` were produced with [NVIDIA Model Optimizer](https://github.com/NVIDIA/Model-Optimizer) post-training quantisation
 (`FP8_DEFAULT_CFG` / `NVFP4_DEFAULT_CFG`), calibrated on basal-1.5 calibration decisions, with the token embeddings and

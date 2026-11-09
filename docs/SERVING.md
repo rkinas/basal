@@ -13,7 +13,7 @@ benchmarking a GPU.
 | `fast-nocompile` | same without compilation (start-up in seconds instead of minutes) | any CUDA GPU |
 | `fp8` | the `-FP8` ModelOpt checkpoints natively; bf16 weights quantised to FP8 at load time (torchao) | GPUs with FP8 (sm89+): Hopper, Blackwell |
 | `nvfp4` | `fast` with bf16 weights quantised to NVFP4 at load time (torchao, experimental; costs accuracy; not the basal-1.5 / 1.0 `-NVFP4` checkpoints) | Blackwell |
-| `vllm` | vLLM backend, readout from the option codes' log-probabilities; bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only), and the basal-1.5 / 1.0 `-NVFP4` checkpoints; `--vllm-preset deterministic` for repeatable answers, basal-omni media with `--media on` ([OMNI.md](OMNI.md#vllm---mode-vllm)) | CUDA GPUs supported by vLLM |
+| `vllm` | vLLM backend, readout from the option codes' log-probabilities; bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only), and the basal-1.5 / 1.0 `-NVFP4` checkpoints; Qwen3.5 models' block-FP8 ports (experimental, [QUANTIZATION.md](QUANTIZATION.md#qwen35-in-block-fp8-with-vllm-experimental-30)); `--vllm-preset deterministic` for repeatable answers, basal-omni media with `--media on` ([OMNI.md](OMNI.md#vllm---mode-vllm)) | CUDA GPUs supported by vLLM |
 | `sglang` | SGLang backend, same readout | CUDA GPUs supported by SGLang |
 | `eager` | plain PyTorch reference; `--device cuda\|mps\|cpu` (default: `BASAL_DEVICE`, else CUDA, else Apple Silicon, else CPU) | any GPU, Apple Silicon (MPS) or CPU |
 | `fast-exit` | `fast` + trained early-exit heads, exit policy chosen per request | models that ship `exit_heads/` (basal-1.0 only) |
@@ -54,7 +54,11 @@ benchmarking a GPU.
   1,700 held-out decisions against eager float32: with five questions per state the same top answer on 99.39% (8,500
   readouts, 52 changed) against eager bf16's 99.51% (42); single questions 99.71%, two option orders 99.65%, both
   99.46%, within 0.1 pt of eager bf16's. No speed was measured for it. `--mode vllm` and `--mode gguf` serve Qwen3.5 models
-  too. Other models with recurrent-state layers (Qwen3-Next, Mamba and other hybrids) are refused by every
+  too. `--mode vllm` also serves their port in Qwen's block-FP8 format, the FP8 for Qwen3.5 while the CUDA graph engine
+  has none (3.0, experimental): it saves memory (a 4B model's weights 4.7 instead of 7.9 GiB), is not faster at 4B, and
+  changes more decisions than bf16 (the top answer on 1.4% of them; 1.57 points fewer `noul` decisions automated at
+  the 5% target), so not for decisions that must match bf16; the port, its calibration and the kernels vLLM picks for
+  it: [QUANTIZATION.md](QUANTIZATION.md#qwen35-in-block-fp8-with-vllm-experimental-30). Other models with recurrent-state layers (Qwen3-Next, Mamba and other hybrids) are refused by every
   shared-prefix engine and run `eager` without `--mode`.
   - **`--mode eager` is a correctness fallback for Qwen3.5, not a serving mode.** It reads every prompt on its own
     (no shared prefix), so it answers about 30 to 40 times fewer decisions per second than `fast`: on an H100 with the
