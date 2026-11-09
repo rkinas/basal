@@ -530,8 +530,10 @@ def _calibrate(a):
         raise SystemExit(f"basal-navigate calibrate: {e}") from None
     write_file(a.out, result, a.coverage, a.labels, a.tree, model, settings, a.seed, a.cert_share)
     for f in result["fitted"]:
+        lost = (f"; {f['lost']} lost at the levels above, the server's scores having moved since the last pass"
+                if f.get("lost") else "")
         print(f"depth {f['depth']}: {f['n']} FIT queries, cut-off {f['threshold']:.4f} (the {f['k']}-th smallest "
-              f"answer score, miscoverage {f['alpha']:.4g})", file=sys.stderr)
+              f"answer score, miscoverage {f['alpha']:.4g}{lost})", file=sys.stderr)
     r = result["report"]
     for name in ("cert_cutoff", "cert_given_levels"):
         if name in r:

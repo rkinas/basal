@@ -144,7 +144,7 @@ def calibrate(client, tree, labels, coverage=0.9, max_keep=50, levels=None, sett
     cut, fitted, alive, requests = [], [], {q["line"]: set(q["gold"]) for q in fit}, 0
     for d in range(depth):
         nav = Navigator(client, tree, levels=cut + [{"keep": max_keep, "min_p": 0.0}], **settings)
-        scores, rankings = [], {}
+        scores, rankings, lost = [], {}, 0
         for q in fit:
             pages = {g for g in alive[q["line"]] if len(paths[g]) > d}  # (an answer page above this level is reached)
             if not pages:
@@ -156,8 +156,12 @@ def calibrate(client, tree, labels, coverage=0.9, max_keep=50, levels=None, sett
             ranking = dict(level["ranking"] or []) if level else {}
             branches = {paths[g][d] for g in pages}
             score = max((ranking[b] for b in branches if b in ranking), default=None)
-            if score is None:  # (cannot happen: the levels above kept a branch of each live answer page)
-                raise CutoffError(f"line {q['line']}: its answer page is not among the candidates at depth {d}")
+            if score is None:  # the levels above pruned its answer pages in this pass, though they kept them in the
+                # last: the server's scores moved between the passes (a warm state cache, other queries in between).
+                # Lost at a level above, as for a new query; this level is fitted on the others.
+                alive[q["line"]] = {g for g in alive[q["line"]] if len(paths[g]) <= d}
+                lost += 1
+                continue
             scores.append(score)
             rankings[q["line"]] = (level["ranking"], pages)
         try:
@@ -169,7 +173,7 @@ def calibrate(client, tree, labels, coverage=0.9, max_keep=50, levels=None, sett
         level = {"min_p": float(t), "keep": max_keep}
         cut.append(level)
         fitted.append({"depth": d, "n": len(scores), "alpha": float(alpha), "k": math.floor((len(scores) + 1) * alpha),
-                       "threshold": float(t)})
+                       "threshold": float(t), "lost": lost})
         for line, (ranking, pages) in rankings.items():  # the answer pages still reachable below the cut
             kept = {i for i, _ in select(ranking, level)}
             alive[line] = {g for g in alive[line] if len(paths[g]) <= d or paths[g][d] in kept}

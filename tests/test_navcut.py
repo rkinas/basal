@@ -10,6 +10,7 @@ import math
 import random
 import re
 import statistics
+import sys
 from fractions import Fraction
 
 import pytest
@@ -154,6 +155,32 @@ def test_the_search_with_the_cutoff_keeps_what_the_calibration_measured():
             assert len(level["kept"]) <= 30
         hits += bool(navcut.reached(tree, trace, q["gold"]))
     assert hits / len(cert) == r["report"]["cert_cutoff"]["coverage"]
+
+
+def test_scores_that_move_between_passes_lose_a_query_instead_of_stopping(monkeypatch):
+    """calibrate searches each FIT query again from the top at every level. When the server's scores move between
+    passes (a warm --state-cache-gb server: up to 0.036 in NAVIGATE.md), the answer branch that sat at a level's
+    cut-off can fall below it in the next pass. That query's answer page is then lost at the level above, as it would be
+    for a new query, and the level below is fitted on the others, counting it as lost, instead of the run stopping
+    with "cannot happen" after hundreds of requests."""
+    drift, cut = [0.0], navcut.cutoff
+    here = sys.modules[__name__]
+    exact = here.score
+
+    def moved(scores, alpha):  # after the first level's pass every score is 0.003 lower
+        drift[0] = 0.003
+        return cut(scores, alpha)
+    monkeypatch.setattr(navcut, "cutoff", moved)
+    monkeypatch.setattr(here, "score", lambda query, text: max(1e-6, exact(query, text) - drift[0]))
+    lost = []
+    for seed in range(4):
+        drift[0] = 0.0
+        r = calibrate(Client(), stub_tree(), labels_for(120, seed), coverage=0.8, max_keep=30, seed=seed)
+        assert [f["depth"] for f in r["fitted"]] == [0, 1] and r["fitted"][0]["lost"] == 0
+        f = r["fitted"][1]
+        lost.append(f["lost"])
+        assert f["n"] + f["lost"] <= 60 and r["report"]["cert_cutoff"]["queries"] == 60
+    assert lost == [1, 0, 0, 1], lost  # (seeds 0 and 3 put an answer branch at the cut-off below its level's top one)
 
 
 def test_too_few_queries_for_the_coverage_are_refused():

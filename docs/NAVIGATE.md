@@ -139,13 +139,17 @@ basal-navigate search tree.jsonl "How long does a visa take?" --levels @cutoff.j
   (split conformal). A new query's answer branch then scores at least that with probability at least `1 - alpha`, so
   every level keeps it with probability at least `coverage` (a union bound: conservative). When `n < 1 / alpha - 1`
   that quantile does not exist, and the tool stops and says how many queries the level needs, rather than rounding.
+  Each level searches its queries again from the top. If the server's scores have moved since the last pass (a warm
+  `--state-cache-gb` server, see below), a level above can now prune an answer branch that sat at its cut-off. That
+  query is then lost there, as a new one would be: the level is fitted on the others, and the report counts it
+  (`lost`).
 - **The levels it writes**: `{"min_p": <cut-off>, "keep": --max-keep}` for each level down to the answer pages (at
   least one branch, at most `--max-keep`, 50; the cap can only cost coverage, and CERT measures it with the cap), then
   `--levels` for the levels inside the pages (default `keep` 10).
-- **The report**, also in the file: per level the n, alpha and cut-off; on CERT, the share of queries whose answer
-  page was opened and the pages opened (mean, 90th percentile, max), and the same for the given `--levels`. On a stub
-  tree of 30 pages (`tests/test_navcut.py`, 8 seeds of 160 synthetic queries) `--coverage 0.9` opened 2.4 pages on
-  average with a CERT coverage of 0.92, where `keep` 10 opened 10.
+- **The report**, also in the file: per level the n, alpha, cut-off and FIT queries lost; on CERT, the share of
+  queries whose answer page was opened and the pages opened (mean, 90th percentile, max), and the same for the given
+  `--levels`. On a stub tree of 30 pages (`tests/test_navcut.py`, 8 seeds of 160 synthetic queries) `--coverage 0.9`
+  opened 2.4 pages on average with a CERT coverage of 0.92, where `keep` 10 opened 10.
 - **`--levels @cutoff.json`** checks the file against the server: a cut-off fitted on another model (name or revision
   in `GET /v1/models`) stops the search unless `--force`, since its scores are that model's; another mode or noul
   temperature, another tree (its sha256) or other settings (`--style`, `--lang`, `--chunk`, `--order`) warn. `@FILE`
