@@ -103,6 +103,18 @@ def test_more_pages_than_max_pages_and_more_text_than_max_chars_are_refused(tmp_
     assert P.read(p, page_chars=4)["pages"][:2] == ["Page", "Page"]  # a page's text is cut, the file read
 
 
+@pytest.mark.parametrize("answer, message", [
+    ('{"error": "chars", "page": 5}', r"more than 10,000,000 characters of text by page 5 \(a fixed limit: split the "
+                                      r"PDF\)$"),
+    ('{"error": "memory"}', r"it needs more than the 2048 MB of memory its reader may use \(a fixed limit\)$")])
+def test_a_limit_without_an_option_says_it_is_fixed(tmp_path, monkeypatch, answer, message):
+    """basal-navigate build has --pdf-max-mb, --pdf-max-pages and --pdf-seconds; the text and memory limits have no
+    option, and their messages say so instead of leaving the reader to look for one."""
+    p = manual(tmp_path)
+    monkeypatch.setattr(P.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, answer, ""))
+    refused(p, message)
+
+
 def heavy(tmp_path, pages=6, mb=10):
     """`pages` pages, each one Flate stream of `mb` MB of text operators (BT (a) Tj ET, half a million of them):
     under pypdf's 75 MB a stream, 25 KB a page on disk, about 2 s and 350 MB of objects a page to extract."""

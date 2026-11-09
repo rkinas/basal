@@ -4,11 +4,13 @@ pages, a content stream that never ends) cannot take the builder's memory or tim
 
   read(path) -> {"pages": [text of page 1, ...], "outline": [(page index, depth, title), ...], "unreadable": n}
 
-PDFError (a ValueError) says what is wrong or which limit a file crossed. The limits (LIMITS; each a keyword of read):
-max_mb (the file, checked before it is opened), max_pages, seconds (the whole file, wall clock; the child's CPU time
-too), page_chars (the text kept of a page), max_chars (all the pages of a file), memory_mb (the child's address space;
-Linux only, where the kernel enforces it). pypdf itself stops a stream that decompresses past 75 MB: that page is
-counted unreadable and the others are read. An encrypted PDF is read when the empty password opens it, else refused.
+PDFError (a ValueError) says what is wrong or which limit a file crossed, and the basal-navigate build option that
+raises it (max_mb, max_pages, seconds) or that the limit is fixed there (max_chars, memory_mb). The limits (LIMITS;
+each a keyword of read): max_mb (the file, checked before it is opened), max_pages, seconds (the whole file, wall
+clock; the child's CPU time too), page_chars (the text kept of a page), max_chars (all the pages of a file), memory_mb
+(the child's address space; Linux only, where the kernel enforces it). pypdf itself stops a stream that decompresses
+past 75 MB: that page is counted unreadable and the others are read. An encrypted PDF is read when the empty password
+opens it, else refused.
 """
 import importlib.util
 import json
@@ -116,7 +118,8 @@ except Exception as e:
 
 
 class PDFError(ValueError):
-    """A PDF that cannot be read, or one beyond a limit: the message names the file and the option to raise."""
+    """A PDF that cannot be read, or one beyond a limit: the message names the file, and the option that raises the
+    limit or that the limit is fixed."""
 
 
 def available():
@@ -173,7 +176,8 @@ def read(path, **limits):
         "encrypted": "encrypted with a password: give an unencrypted copy" + (f" ({out['why']})" if out.get("why")
                                                                               else ""),
         "pages": f"{out.get('pages')} pages, more than the {lim['max_pages']} a PDF may have (--pdf-max-pages)",
-        "chars": f"more than {lim['max_chars']:,} characters of text by page {out.get('page')}",
-        "memory": f"it needs more than the {lim['memory_mb']} MB of memory its reader may use",
+        "chars": f"more than {lim['max_chars']:,} characters of text by page {out.get('page')} (a fixed limit: "
+                 "split the PDF)",
+        "memory": f"it needs more than the {lim['memory_mb']} MB of memory its reader may use (a fixed limit)",
         "unreadable": f"not a PDF pypdf can read ({out.get('why')})",
     }.get(error, error))

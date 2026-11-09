@@ -179,7 +179,9 @@ directly.
   most `--pdf-max-mb` (100) on disk, checked before it is opened, `--pdf-max-pages` (2,000) and `--pdf-seconds` (300,
   wall clock; the reader's CPU time too), 100,000 characters kept per page and 10 million per file, and 2 GB of
   memory for the reader on Linux (where the kernel enforces it). pypdf itself gives up a stream that decompresses past
-  75 MB; that page is left out. A file beyond a limit stops the build with the option to raise;
+  75 MB; that page is left out. A file beyond `--pdf-max-mb`, `--pdf-max-pages` or `--pdf-seconds` stops the build
+  with that option to raise; one past the 10 million characters or the reader's memory stops it too, at a fixed limit
+  that no option raises (split such a PDF);
 - `--split-long N` adds a section per top heading under pages with more than N passages;
 - `--group-dirs` makes folders (or JSONL `group`) topics above their pages, and a PDF the topic of its pages
   (`Document manual: <its top outline headings>`);
