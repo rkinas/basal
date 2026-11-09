@@ -1,6 +1,7 @@
 // The client where there is no Node (Cloudflare Workers, Deno, Bun, browsers): dist/ imports only its own modules, and
 // the edge checks (edge_checks.mjs, through edge_smoke.mjs) pass in a node whose own globals throw when read, without
-// AbortSignal.any and AbortSignal.timeout, and under deno and bun when they are installed (DENO / BUN: their paths).
+// AbortSignal.any and AbortSignal.timeout, without RegExp lookbehind (Safari before 16.4: the client builds no such
+// pattern, not even at import), and under deno and bun when they are installed (DENO / BUN: their paths).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
@@ -26,6 +27,7 @@ describe("edge runtimes", () => {
       const specs = [...code.matchAll(/(?:^|\n)\s*(?:import|export)\b[^;]*?\bfrom\s*["']([^"']+)["']/g)].map((m) => m[1]);
       for (const s of specs) assert.match(s, /^\.\/[\w-]+\.js$/, `${f} imports ${s}`);
       assert.doesNotMatch(code, /\brequire\s*\(|\bimport\s*\(/, `${f}: require() or a dynamic import`);
+      assert.doesNotMatch(code, /\(\?<[=!]/, `${f}: a RegExp lookbehind (a SyntaxError in Safari before 16.4)`);
     }
     const tsconfig = JSON.parse(readFileSync(path.join(root, "tsconfig.json"), "utf8"));
     assert.deepEqual(tsconfig.compilerOptions.types, []);  // no @types/node in src: Node's globals do not compile
@@ -34,7 +36,8 @@ describe("edge runtimes", () => {
   const smoke = path.join("test", "edge_smoke.mjs");
   for (const [name, preload] of [["node without its own globals", ["./test/no_node_globals.mjs"]],
     ["node without AbortSignal.any and AbortSignal.timeout", ["./test/no_abort_helpers.mjs"]],
-    ["both", ["./test/no_node_globals.mjs", "./test/no_abort_helpers.mjs"]]])
+    ["both", ["./test/no_node_globals.mjs", "./test/no_abort_helpers.mjs"]],
+    ["node without RegExp lookbehind", ["./test/no_lookbehind.mjs"]]])
     test(name, () => {
       const r = run(process.execPath, [...preload.flatMap((p) => ["--import", p]), smoke]);
       assert.equal(r.status, 0, r.out);

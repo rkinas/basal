@@ -74,9 +74,12 @@ export function complete<A>(answer: A): A {
 }
 
 // lang_of of basal_sdk/presets.py: its \b is a Unicode word boundary, and (?-i:...) words count in lower case only (a
-// pattern of each kind here, as JavaScript before ES2025 has no inline flags; their matches cannot overlap).
+// pattern of each kind here, as JavaScript before ES2025 has no inline flags; their matches cannot overlap). The
+// boundary before a word is the text's start or a character taken with the word, not a lookbehind: Safari before 16.4
+// has none, and a pattern with one is a SyntaxError when it is built (at import). A match ends before the character
+// after its word, so the next word can still take it, and every word is counted as with \b.
 const W = "[\\p{L}\\p{N}_]";
-const word = (alternatives: string) => `(?<!${W})(?:${alternatives})(?!${W})`;
+const word = (alternatives: string) => `(?:^|[^\\p{L}\\p{N}_])(?:${alternatives})(?!${W})`;
 const PL = [
   new RegExp(`[ąćęłńóśźż]|${word("nie|się|sie|jest|są|że|ze|jak|czy|mnie|mam|mogę|moge|dla|przez|już|juz|ale|bo|też" +
     "|tez|jestem|mój|moj|moje|moim|kiedy|dlaczego|proszę|prosze")}`, "giu"),
