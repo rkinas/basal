@@ -332,8 +332,8 @@ def second_round(out, body, plans, max_options=255):
     if not qs:
         return None
     # (the request's think too: a think server reads the span decisions of a request that thinks, never of one that
-    # does not, "think": "off")
-    return {k: v for k, v in body.items() if k in ("state", "lang", "facts", "think")} | {"questions": qs}
+    # does not, "think": "off"; and its early_exit: a fast-exit server reads them at the request's policy, as round 1)
+    return {k: v for k, v in body.items() if k in ("state", "lang", "facts", "think", "early_exit")} | {"questions": qs}
 
 
 def _field_text(path, spec):

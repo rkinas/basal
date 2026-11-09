@@ -256,3 +256,20 @@ def test_the_line_item_set_is_valid_and_its_gold_is_reachable():
                         assert any(tasks.parse_number(t, props[k] == "integer", p["lang"]) == v for t in texts), \
                             (row["id"], k, v)
             assert len(set(taken)) == len(taken), row["id"]  # (each item a line of its own)
+
+
+def test_the_second_round_keeps_the_requests_early_exit():
+    """The span and item decisions of an extract request (its second round) are read at the request's early_exit,
+    as its first round is, on a fast-exit server; before, they ran at the server's default policy."""
+    srv = server()
+    srv.backend.policies = {"0.99": object()}  # (a fast-exit engine's policies)
+    seen, ask = [], srv.ask
+
+    async def recording(branches, pol, *a, **kw):
+        seen.append(pol)
+        return await ask(branches, pol, *a, **kw)
+    srv.ask = recording
+    body = {"state": INVOICE, "early_exit": "0.99", "questions": {"x": {"type": "extract", "schema": SCHEMA}}}
+    out = asyncio.run(asyncio.wait_for(srv._run(body), 30))
+    assert out["answers"]["x"]["data"]["items"][0]["name"] == "HDMI cable 2 m"
+    assert seen == ["0.99", "0.99"]  # (the first round, then the spans and the items)
