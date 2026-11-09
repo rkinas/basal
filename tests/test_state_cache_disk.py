@@ -498,14 +498,14 @@ def test_metrics_count_a_prefix_read_from_disk_once(model_dir, tmp_path, monkeyp
 
 
 def test_a_dir_the_engine_cannot_use_is_named():
-    """--state-cache-dir where the graph engine keeps no state cache (block FP8 serves without it; no prefix sharing
-    keeps none) is named in one start-up warning instead of being dropped without a word."""
+    """--state-cache-dir where block FP8 serves without the state cache is named in one start-up warning instead of
+    being dropped without a word; without prefix sharing basal-serve names it with --state-cache-gb, in one line
+    (test_state_cache.py), so the engine adds none."""
     from basal.engine import state_disk_unused
-    cache = StateCache(1 << 20)
-    assert state_disk_unused(8, cache) is None
-    why = state_disk_unused(0, cache)
+    assert state_disk_unused(8, True) is None
+    why = state_disk_unused(0, True)
     assert why.startswith("basal: warning: --state-cache-dir is not used") and "--mode fp8 (block scaling)" in why
-    assert "--soam off" in state_disk_unused(8, None)
+    assert state_disk_unused(8, False) is None and state_disk_unused(0, False) is None
 
 
 def test_disk_flags():

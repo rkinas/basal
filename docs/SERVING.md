@@ -90,7 +90,9 @@ benchmarking a GPU.
   K orders). Measure first whether it helps your model and data with `basal-bench --order-check` (below).
 - **SOAM** (`--soam on`, default; off for a two-way model, below): every question and option order of a request is one
   packed row over the state.
-  `--soam off` restores the per-question path of basal-1.0 (same answers in fp32). See [SOAM.md](SOAM.md).
+  `--soam off` restores the per-question path of basal-1.0 (same answers in fp32). See [SOAM.md](SOAM.md). With
+  `--orders 1` as well, the CUDA graph engine shares no prefix and caches none: `--state-cache-gb`, `--prefix-cache
+  on` and `--state-cache-dir` are then not used, and the start-up prints one warning naming those given.
 - **Start-up**: `fast` compiles and captures CUDA graphs for all input shapes before accepting requests (several
   minutes the first time, about half with a warm compile cache). A request with several branches (option orders,
   questions, `multi` labels) runs in two exact passes: the state once, keeping its keys and values, then all branches
@@ -279,8 +281,8 @@ benchmarking a GPU.
     2.5's known limits is fixed, so `--state-cache-lock on`, which removed it at ~8% lower throughput at 8 clients,
     is no longer needed; 3.0: `--state-cache-dir DIR` also keeps every cached state as a file in DIR, up to
     `--state-cache-disk-gb` (20), read back on a miss, after a restart too, with the answers the memory cache gives:
-    see [the disk tier](#the-state-caches-disk-tier-30)), `--prefix-cache`,
-    `--long-lane`. Measurements:
+    see [the disk tier](#the-state-caches-disk-tier-30); `fast-exit` keeps no state cache, and a start-up warning
+    says the flag is not used), `--prefix-cache`, `--long-lane`. Measurements:
     [HARDWARE.md](HARDWARE.md#kernels-of-the-cuda-graph-engine-one-h100).
 - **vLLM options (2.3):** `--vllm-preset default | deterministic` (deterministic: batch-invariant kernels, no prefix
   cache, no chunked prefill; repeatable answers at a throughput cost) loads `CALIBRATION.vllm.<preset>.json` when the

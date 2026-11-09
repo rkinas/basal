@@ -194,6 +194,65 @@ def test_state_cache_dir_is_refused_off_posix(monkeypatch, tmp_path):
     assert not (tmp_path / "d").exists()
 
 
+SHARING_OFF = ": with --orders 1 and --soam off the engine shares no prefix, so it caches none"
+
+
+def built_server(monkeypatch, tmp_path, args, name="GraphBackend"):
+    """basal-serve's start-up with these arguments up to its engine (name in basal.server), which is not built ->
+    (the engine's keyword arguments, the warnings printed that a flag is not used)."""
+    import io
+    import json
+    from contextlib import redirect_stdout
+
+    import basal.server as server_module
+
+    class Built(Exception):
+        pass
+
+    def backend(md, dtype, quant=None, compile=False, **kw):
+        raise Built(kw)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+    monkeypatch.setattr(server_module, "resolve", lambda *_, **__: tmp_path)
+    monkeypatch.setattr(server_module, name, backend)
+    out = io.StringIO()
+    with redirect_stdout(out), pytest.raises(Built) as e:
+        server_module.Server(server_module.parser().parse_args(["--model", "m"] + args))
+    return e.value.args[0], [ln for ln in out.getvalue().splitlines() if "not used" in ln]
+
+
+@pytest.mark.parametrize("flags, named", [
+    (["--state-cache-gb", "4"], "--state-cache-gb is"),
+    (["--prefix-cache", "on"], "--prefix-cache is"),
+    (["--state-cache-gb", "4", "--prefix-cache", "on"], "--state-cache-gb and --prefix-cache are"),
+    (["--state-cache-gb", "4", "--state-cache-dir", "DIR"], "--state-cache-gb and --state-cache-dir are"),
+    (["--state-cache-gb", "4", "--prefix-cache", "on", "--state-cache-dir", "DIR"],
+     "--state-cache-gb, --prefix-cache and --state-cache-dir are"),
+])
+def test_caches_without_prefix_sharing_are_named(monkeypatch, tmp_path, flags, named):
+    """--orders 1 with --soam off: the graph engine shares no prefix, so it caches no state or prefix; basal-serve
+    names the cache flags given in one start-up line, before the engine is built. With prefix sharing on (SOAM, or two
+    option orders) nothing is printed. They used to be dropped silently."""
+    flags = [str(tmp_path / "states") if f == "DIR" else f for f in flags]
+    for sharing, shared in ((["--orders", "1", "--soam", "off"], False), (["--orders", "1", "--soam", "on"], True),
+                            (["--orders", "2", "--soam", "off"], True)):
+        kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast"] + sharing + flags)
+        assert kw["shared"] is shared
+        assert lines == ([] if shared else [f"basal: warning: {named} not used{SHARING_OFF}"])
+    kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast", "--orders", "1", "--soam", "off"])
+    assert lines == []  # (no cache flag given)
+
+
+def test_a_state_cache_in_the_early_exit_engine_is_named(monkeypatch, tmp_path):
+    """--mode fast-exit keeps no state cache: --state-cache-gb is named in one start-up warning (not refused, so a 2.8
+    start command keeps starting); without it nothing is printed."""
+    kw, lines = built_server(monkeypatch, tmp_path, ["--mode", "fast-exit", "--state-cache-gb", "4"],
+                             "ExitGraphBackend")
+    assert "state_cache_gb" not in kw
+    assert lines == ["basal: warning: --state-cache-gb is not used: the early-exit engine (--mode fast-exit) keeps no "
+                     "state cache"]
+    assert built_server(monkeypatch, tmp_path, ["--mode", "fast-exit"], "ExitGraphBackend")[1] == []
+
+
 def test_state_cache_lock_flag():
     from basal.server import Server, parser
     assert parser().parse_args([]).state_cache_lock == "off"

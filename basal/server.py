@@ -978,6 +978,25 @@ def state_disk_supported():
     return supported()
 
 
+def caches_unused(a, kind, shared):
+    """The cache flags given that the engine will not use -> one start-up warning naming them, else None: the CUDA
+    graph engine without prefix sharing (--orders 1 with --soam off) caches no state or prefix (--state-cache-gb,
+    --prefix-cache on, --state-cache-dir); the early-exit engine (--mode fast-exit) keeps no state cache."""
+    if kind == "exit" and getattr(a, "state_cache_gb", 0):
+        return ("basal: warning: --state-cache-gb is not used: the early-exit engine (--mode fast-exit) keeps no state "
+                "cache")
+    if shared or kind != "graph":
+        return None
+    flags = [f for f, given in (("--state-cache-gb", getattr(a, "state_cache_gb", 0)),
+                                ("--prefix-cache", getattr(a, "prefix_cache", "off") == "on"),
+                                ("--state-cache-dir", getattr(a, "state_cache_dir", None))) if given]
+    if not flags:
+        return None
+    named = f"{flags[0]} is" if len(flags) == 1 else f"{', '.join(flags[:-1])} and {flags[-1]} are"
+    return (f"basal: warning: {named} not used: with --orders 1 and --soam off the engine shares no prefix, so it "
+            "caches none")
+
+
 def state_disk_args(a):
     """The disk tier's GraphBackend arguments (--state-cache-dir); none without it, so other engines' signatures are
     left alone."""
@@ -2011,6 +2030,9 @@ class Server:
         if why:
             raise SystemExit(why)
         shared = self.orders != 1 or self.soam  # prefix sharing: option orders, or the questions of a request
+        note = caches_unused(a, kind, shared)
+        if note:
+            print(note, flush=True)
         base = Path(a.model).name or Path(a.model).resolve().name  # --model . : the directory's name
         self.name = a.name or (f"{base}+{self.adapter.name}" if self.adapter else base)
         quant = a.quant or quant

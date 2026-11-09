@@ -708,14 +708,15 @@ def state_cache_used(state_cache_gb, quant, fp8_scaling):
     return state_cache_gb
 
 
-def state_disk_unused(used, cache):
-    """--state-cache-dir where the graph engine keeps no state cache (used 0: block FP8, state_cache_used; cache None:
-    no prefix sharing, --orders 1 with --soam off) -> its start-up warning (the disk tier is not built), else None."""
-    if used and cache is not None:
+def state_disk_unused(used, shared):
+    """--state-cache-dir where block FP8 serves without the state cache (used 0, state_cache_used) -> its start-up
+    warning (the disk tier is not built), else None. Without prefix sharing (not shared: --orders 1 with --soam off)
+    the engine keeps no state cache either; basal-serve names --state-cache-gb and DIR for it in one line before the
+    engine is built (server.caches_unused), so None."""
+    if used or not shared:
         return None
-    why = "the state cache is off with --mode fp8 (block scaling)" if not used else \
-        "the engine keeps no state cache without prefix sharing (--orders 1 with --soam off)"
-    return f"basal: warning: --state-cache-dir is not used: {why}, so no state is kept on disk"
+    return ("basal: warning: --state-cache-dir is not used: the state cache is off with --mode fp8 (block scaling), so "
+            "no state is kept on disk")
 
 
 # basal-omni quantised at load time (--mode fp8 with block scaling, --mode nvfp4 --nvfp4-amax, --mode int8) serves only
@@ -1774,11 +1775,11 @@ class GraphBackend(EagerBackend):
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
         self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and shared else None
-        unused = state_disk_unused(used, self.state_cache) if state_cache_dir else None
+        unused = state_disk_unused(used, shared) if state_cache_dir else None
         if unused:
             print(unused, flush=True)
-        elif state_cache_dir:  # --state-cache-dir: the disk tier (two-way, dual and prefix-bidirectional models are
-            # refused by graph_options)
+        if state_cache_dir and used and self.state_cache is not None:  # --state-cache-dir: the disk tier (two-way,
+            # dual and prefix-bidirectional models are refused by graph_options)
             options = dict(dtype=dtype, quant=quant, fp8_checkpoint=self.fp8_checkpoint, fp8_scaling=fp8_scaling,
                            fp8_bf16_layers=fp8_bf16_layers, nvfp4_amax=nvfp4_amax, nvfp4_scope=nvfp4_scope,
                            quant_load=quant_load, compile=compile, attn=self.attn, merge=merge, lean=lean, tree=tree,
