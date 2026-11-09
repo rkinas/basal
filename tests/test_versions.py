@@ -91,3 +91,19 @@ def test_the_container_image_s_flags_are_this_release_s():
     except SystemExit:
         pytest.fail(f"basal-serve refuses the image's arguments {entry[1:] + cmd}: {err.getvalue().strip()}")
     assert (a.host, a.port, a.prepared, a.stall_exit) == ("0.0.0.0", 8000, "auto", "on")
+
+
+def test_the_docs_pull_the_image_the_release_workflow_pushes():
+    """From 3.0.0 the release workflow pushes ghcr.io/rkinas/basal-serve:<version>, so INSTALL.md pulls that tag and no
+    doc or fragment says that no image is published (INSTALL.md and a 3.0 fragment did, while README, UPGRADING and
+    another fragment named the image). Before 3.0.0 the docs pull 3.0.0, the first published image; on a release
+    commit they pull its own (the release script moves the tag)."""
+    workflow = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert re.search(r"^ +IMAGE: ghcr\.io/rkinas/basal-serve$", workflow, re.M)
+    docs = [ROOT / "README.md", *sorted((ROOT / "docs").glob("*.md")), *sorted((ROOT / "docs" / "changes").glob("*.md"))]
+    said = [p.name for p in docs if p.name != "WHATS_NEW.md" and "No image is published" in p.read_text(encoding="utf-8")]
+    assert said == []
+    install = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
+    want = __version__ if int(__version__.split(".")[0]) >= 3 else "3.0.0"
+    assert set(re.findall(r"ghcr\.io/rkinas/basal-serve:([0-9][\w.]*)", install)) == {want}
+    assert f"docker pull ghcr.io/rkinas/basal-serve:{want}\n" in install

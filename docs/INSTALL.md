@@ -278,16 +278,18 @@ ties, and accuracy moved by −0.8 to +1.4 points against them on a development 
 
 The repository's `Dockerfile` builds `basal-serve` with the install above in an image: Python 3.12, torch 2.11.0 and
 torchvision 0.26.0 for CUDA 12.8, FlashAttention 3, flash-linear-attention 0.5.2 and `basal-engine[fp8,media]` of the
-release. No image is published: build it once (no clone needed; the default branch's `Dockerfile` installs the latest
-release), then start it with your model:
+release. Each release's image is published on ghcr.io (`:3` follows the latest 3.x): pull it and start it with your
+model.
 
 ```bash
-docker build -t basal-serve https://github.com/rkinas/basal.git
-docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache basal-serve \
+docker pull ghcr.io/rkinas/basal-serve:3.0.0
+docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.0 \
     --model Remek/basal-2.0-4.5B --mode fast --template-prefix off
 ```
 
-The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as it is.
+The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as it is. To build the same image
+yourself (no clone needed; the default branch's `Dockerfile` installs the latest release), run
+`docker build -t basal-serve https://github.com/rkinas/basal.git` and give `basal-serve` as the image name.
 
 - **It needs** Linux on x86_64, an NVIDIA driver for CUDA 12.8 or newer (`nvidia-smi` shows it top right) and the
   NVIDIA Container Toolkit, which gives `docker run` its `--gpus` flag. A driver too old for CUDA 12.8 stops the start
@@ -313,9 +315,9 @@ The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as
 - **Files from the host:** a model directory with `-v /data/my-model:/models/my-model:ro` and
   `--model /models/my-model`; an API key file with `-v "$PWD/keys.json:/keys.json:ro"` and `--api-keys /keys.json`;
   a token for a private model repository with `-e HF_TOKEN`.
-- **Size and start:** the image takes 14.8 GB on disk (4.9 GB compressed), most of it torch's CUDA libraries. Its
-  first build took 12.5 minutes, downloads included, and left 24 GB of build cache (`docker builder prune` removes
-  it), so leave about 45 GB free for a build. A first start also downloads the model into the volume
+- **Size and start:** the image takes 14.8 GB on disk (4.9 GB compressed, what `docker pull` downloads), most of it
+  torch's CUDA libraries. Building it yourself took 12.5 minutes, downloads included, and left 24 GB of build cache
+  (`docker builder prune` removes it), so leave about 45 GB free for a build. A first start also downloads the model into the volume
   (basal-2.0-4.5B: about 19 GB, its `think/` weights included) and, in `--mode fast`, compiles it. A later start with
   the same volume skips the download and most of the compiling. Measured with the image (basal-2.0-4.5B as above, an
   RTX PRO 6000 Blackwell, the model already downloaded, basal 3.0 development tree, 8 Nov 2026): ready in 265 s with a
