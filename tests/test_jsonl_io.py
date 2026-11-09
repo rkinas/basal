@@ -191,6 +191,21 @@ def test_the_temp_file_is_private_from_its_creation(tmp_path):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["new.jsonl", "private.jsonl"]  # (no temp file left)
 
 
+@pytest.mark.skipif(os.name == "nt" or not os.path.exists("/dev/stdout"), reason="/dev/stdout")
+def test_dev_stdout_redirected_to_a_file_is_written_there(tmp_path):
+    """--out /dev/stdout > file: /dev/stdout is then a regular file, so the write went to a temp file next to its
+    real path (under /dev/fd/ on macOS: FileNotFoundError, the file left empty; on Linux the file's contents were
+    replaced). A path under /dev/ is written directly, appended where the shell appends (>>)."""
+    out = tmp_path / "out.jsonl"
+    out.write_text('{"old": 1}\n', encoding="utf-8")
+    code = 'from basal import jsonl; jsonl.write("/dev/stdout", [{"a": 1}]); jsonl.write_json("/dev/stdout", {"b": 2})'
+    with open(out, "a", encoding="utf-8") as f:  # (>>)
+        r = subprocess.run([sys.executable, "-c", code], stdout=f, stderr=subprocess.PIPE, text=True, timeout=60,
+                           env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])})
+    assert r.returncode == 0, r.stderr
+    assert strict_lines(out) == [{"old": 1}, {"a": 1}, {"b": 2}]
+
+
 @pytest.mark.skipif(not os.path.exists("/dev/null"), reason="no /dev/null")
 def test_a_device_is_written_directly():
     jsonl.write("/dev/null", [{"a": 1}])

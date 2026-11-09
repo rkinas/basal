@@ -120,10 +120,14 @@ def atomic(path):
     """A text file (UTF-8, "\n" line ends) that replaces `path` whole when the block ends: written into a temp file
     in the same directory, flushed to disk and renamed over it; an error (or a kill) midway leaves `path` as it was.
     A symbolic link is followed (its target is replaced); the mode of a file it replaces is kept. A path that is not
-    a regular file (/dev/stdout, a FIFO) is written directly."""
+    a regular file (a FIFO) is written directly, and so is one under /dev/ or /proc/ (/dev/stdout, /dev/fd/3): a
+    shell's `> file` makes /dev/stdout a regular file, but a temp file cannot go next to it (/dev/fd/ on macOS) and
+    renaming over its real path (Linux) would replace a file the shell may append to (`>>`). Those are opened for
+    appending, so they keep what the shell's redirection put there."""
     path = Path(path)
-    if path.exists() and not path.is_file():
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
+    device = str(path).startswith(("/dev/", "/proc/"))
+    if device or (path.exists() and not path.is_file()):
+        with open(path, "a" if device else "w", encoding="utf-8", newline="\n") as f:
             yield f
         return
     real = Path(os.path.realpath(path))
