@@ -1915,7 +1915,7 @@ class Server:
     STALL_FLOOR_S, STALL_FACTOR, STALL_POLL_S = STALL_FLOOR_S, STALL_FACTOR, 1.0  # --stall-s auto (module constants)
     # --stall-s auto before the first main-lane call ends: call_rate's prior (30k tokens/s) is the CUDA graph engine's;
     # any other engine is taken to be as slow as CPU eager can be (20 tokens/s; a 4B model runs 20-100 there), so a
-    # long first request is not failed at the 300 s floor (#374). The first call that ends sets the measured speed
+    # long first request is not failed at the 300 s floor. The first call that ends sets the measured speed
     FAST_PRIOR_KINDS, SLOW_PRIOR = ("graph", "exit"), 1 / 20
     kind = None  # the engine kind (MODES), set at start-up
     STALL_EXIT = 70  # --stall-exit on: the exit status of a stalled server
@@ -2659,7 +2659,7 @@ class Server:
                 self.backlog.clear()
             # the drained entries were counted pending in the lane gate (ask) and no engine call will count them done
             # (forward does for its own batch, the stalled call's included, when it ends); left pending, the long lane
-            # waited at every slice for a main-lane call to end, and a long request alone on the server hung (#369)
+            # waited at every slice for a main-lane call to end, and a long request alone on the server hung
             if drained and getattr(self, "gate", None) is not None:
                 self.gate.main_dropped(drained)
         if self.stall_exit:

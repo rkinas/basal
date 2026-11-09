@@ -103,7 +103,7 @@ def _compile(fn):
     4; 22 Oct). In this mode every such kernel has one config, chosen without timing. Set per compile: Dynamo resets the
     global switch after every frame it traces (it restores torch.use_deterministic_algorithms, which sets it).
     Pointwise kernels too (engine.compile_untimed): deterministic mode left them timed, and two cold starts of a dual
-    model picked other block shapes for 17 of 36 of them and answered its long rank requests differently (#311)."""
+    model picked other block shapes for 17 of 36 of them and answered its long rank requests differently."""
     from .engine import compile_untimed
     return compile_untimed(fn)
 

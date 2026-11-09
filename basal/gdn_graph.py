@@ -546,7 +546,7 @@ class Qwen35Graph:
             # 2.3.4: otherwise Inductor times some reduction kernels at their first launch and keeps the faster config,
             # and what its cache holds then depends on its history, so two starts could round differently; and pointwise
             # autotuning off (engine.compile_untimed), which deterministic mode left on: each start timed the pointwise
-            # kernels' block shapes and kept its own (basal-omni, #311)
+            # kernels' block shapes and kept its own (basal-omni)
             fns = {k: compile_untimed(f, dynamic=True) for k, f in fns.items()}
         if conv is not None:
             fns["conv"] = self.f_eager["conv"] = lambda qkv, w, c0: _conv_fla(qkv, w, c0, cs, conv)

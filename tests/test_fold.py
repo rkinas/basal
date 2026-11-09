@@ -76,7 +76,7 @@ def test_pick_and_norm_name():
 
 def test_folds_qwen35s_offset_norm(tmp_path):
     """Qwen3.5's final norm scales by 1 + weight (Qwen3_5RMSNorm), so the folded weight is (1 + w) / T - 1, not w / T:
-    with w / T the folded basal-omni-pico gave other logits (max |z_folded * T - z| 1.02 on this tiny model, #359)."""
+    with w / T the folded basal-omni-pico gave other logits (max |z_folded * T - z| 1.02 on this tiny model)."""
     from test_mlx import tiny_qwen35
     src, out = tmp_path / "pico", tmp_path / "pico-folded"
     m = tiny_qwen35(src)
@@ -111,7 +111,7 @@ def test_refuses_a_decoder_whose_norm_it_does_not_know(tmp_path):
 def test_folded_calibration_holds_for_the_folded_files(tmp_path):
     """The folded CALIBRATION files record the folded folder's own model_content, so they hold for it (the server's
     identity check, --strict-calibration), and keep the source's identity apart as provenance; the source's
-    model_content left in place named other files (#361)."""
+    model_content left in place named other files."""
     from basal.server import identity_mismatch, model_content_id
     src, out = tmp_path / "m", tmp_path / "folded"
     save(tiny_llama(), src)
@@ -133,7 +133,7 @@ def test_folded_calibration_holds_for_the_folded_files(tmp_path):
 def test_implicit_temperatures_are_folded_too():
     """A type the calibration leaves out takes temperature 1, so the folded file gives it 1 / T, and basal-serve serves
     its probabilities from the folded logits as the original's at 1 (before, it stayed at 1: noul [0.881, 0.119] became
-    [0.731, 0.269] at T = 2, #362). The folded-in defaults are named, so they do not count as fitted temperatures."""
+    [0.731, 0.269] at T = 2). The folded-in defaults are named, so they do not count as fitted temperatures."""
     from basal.server import fitted_temperatures, temper, temperature
     src = {"temperature_per_prim": {"choice": 2.0}}
     T = 2.0

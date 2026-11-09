@@ -1087,7 +1087,7 @@ def compile_untimed(fn, **kw):
     its first candidate config) and coordinate-descent tuning off. With pointwise autotuning on, each start timed the
     pointwise kernels' block shapes and kept its own picks: two cold starts of a dual basal-omni model picked
     differently for 17 of the 36 kernels they timed, and its long rank requests (states read in chunks, beyond the
-    graphs) answered differently from start to start (#311). compile_llama's note has why a block shape changes the
+    graphs) answered differently from start to start. compile_llama's note has why a block shape changes the
     last bits (the rotary embeddings)."""
     options = {"triton.autotune_pointwise": False, "coordinate_descent_tuning": False,
                "deterministic": os.environ.get("TORCHINDUCTOR_DETERMINISTIC", "1") == "1"}

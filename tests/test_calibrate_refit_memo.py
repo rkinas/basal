@@ -1,4 +1,4 @@
-"""fit_temperature's memo (#92): the per-row NLLs computed once and reused by the leave-one-family-out fits give the
+"""fit_temperature's memo: the per-row NLLs computed once and reused by the leave-one-family-out fits give the
 mean NLLs of the per-temperature loop bit for bit, so the same temperatures, ties included (the first minimum)."""
 import numpy as np
 

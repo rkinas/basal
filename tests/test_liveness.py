@@ -175,7 +175,7 @@ def test_the_stall_limit_follows_the_expected_time():
 def test_a_slow_engines_first_long_call_is_not_taken_for_a_stall():
     """--stall-s auto on an engine other than the CUDA graph engine (CPU --mode eager, gguf, ...): before its first call
     ends, the expected speed is SLOW_PRIOR (20 tokens/s), not the graph engine's 30k, so a 20k-token first request on a
-    CPU is not failed at the 300 s floor (#374); the first call that ends replaces the prior with its measured speed,
+    CPU is not failed at the 300 s floor; the first call that ends replaces the prior with its measured speed,
     and later ones average into it. The CUDA graph engine keeps its prior."""
     srv = AppServer(Engine())
     srv.stall_s, srv.kind = "auto", "eager"
@@ -224,7 +224,7 @@ def test_a_main_lane_stall_leaves_no_pending_entries_in_the_lane_gate(capfd):
     pending in the lane gate when they were queued, and no engine call counts them done. They are dropped from it, so
     once the stalled call ends the gate is empty and a long-lane call alone on the server does not wait at its slice
     boundaries for a main-lane call that never comes (before: 3 stayed pending and between() waited until the stall
-    watcher failed the long call too, #369)."""
+    watcher failed the long call too)."""
     import threading
 
     from basal.server import EngineStalled, LaneGate
@@ -261,7 +261,7 @@ def test_a_stalled_media_call_fails_its_request_and_those_waiting(monkeypatch, c
     """A media engine call (--media on) is a watched engine call too: past its limit it fails its request and the media
     requests waiting for the media thread behind it (503 ENGINE_STALLED), /health answers 503, new media requests are
     refused while it runs, and once it ends the server serves media again; the engine-call metrics count media calls.
-    Before, a hung media forward wedged the server silently (#370)."""
+    Before, a hung media forward wedged the server silently."""
     import threading
 
     from test_media import MediaServer, png

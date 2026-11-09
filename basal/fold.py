@@ -24,10 +24,10 @@ from pathlib import Path
 CALIBRATIONS = "CALIBRATION*.json"
 # the final norm's scale per decoder (config.json model_type, a multimodal config's text_config): "scale" multiplies by
 # the weight (transformers' LlamaRMSNorm, Gemma4RMSNorm), "offset" by 1 + weight (Qwen3_5RMSNorm). A decoder not here
-# is refused rather than folded by a guess: dividing an offset norm's weight by T gives other probabilities (#359)
+# is refused rather than folded by a guess: dividing an offset norm's weight by T gives other probabilities
 NORMS = {"llama": "scale", "gemma4": "scale", "gemma4_text": "scale", "qwen3_5": "offset", "qwen3_5_text": "offset"}
 # the question types basal-serve asks a temperature for (server.temperature; act and tool questions take their base
-# type, multi noul's): a type a calibration leaves out takes 1, which a folded file must give as 1 / T (#362)
+# type, multi noul's): a type a calibration leaves out takes 1, which a folded file must give as 1 / T
 TEMPERATURE_TYPES = ("choice", "noul", "score")
 
 

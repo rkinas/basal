@@ -389,7 +389,7 @@ def test_warm_captures_largest_first_then_long_pass2():
 def test_compiled_layers_in_inductor_deterministic_mode(monkeypatch, env, want):
     """The compiled layer functions ask Inductor for its deterministic mode per compile, with pointwise autotuning and
     coordinate-descent tuning off (engine.compile_untimed: no kernel config chosen by timing, so two cold starts, and a
-    cold and a warm compile cache, give the same probabilities; #311); TORCHINDUCTOR_DETERMINISTIC=0 turns deterministic
+    cold and a warm compile cache, give the same probabilities); TORCHINDUCTOR_DETERMINISTIC=0 turns deterministic
     mode off only."""
     seen = []
     monkeypatch.setattr(torch, "compile", lambda fn, **kw: seen.append(kw) or fn)

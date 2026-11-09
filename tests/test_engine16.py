@@ -813,7 +813,7 @@ def test_basals_other_compiled_functions_time_nothing(monkeypatch):
     layer functions, the block-quantised activations and the FP8 checkpoints' cast: Inductor's deterministic mode,
     pointwise autotuning off and coordinate-descent tuning off, so no kernel is timed at a first launch. With pointwise
     autotuning on (deterministic mode alone), two cold starts of a dual basal-omni model kept other block shapes for 17
-    of 36 kernels and answered its long rank requests differently (#311). TORCHINDUCTOR_DETERMINISTIC=0 drops
+    of 36 kernels and answered its long rank requests differently. TORCHINDUCTOR_DETERMINISTIC=0 drops
     deterministic mode only."""
     import basal.engine as engine
     import basal.gemma4_graph as g4
@@ -833,7 +833,7 @@ def test_basals_other_compiled_functions_time_nothing(monkeypatch):
 def test_every_torch_compile_in_basal_goes_through_its_untimed_wrappers():
     """No compiled function of basal reaches torch.compile except through compile_llama (the Llama forwards: pointwise
     autotuning off; --mode fp8 also deterministic) or compile_untimed (the rest): a bare torch.compile would time its
-    kernels at their first launch and could answer differently at every cold start (#176, #278, #311)."""
+    kernels at their first launch and could answer differently at every cold start."""
     import ast
     import pathlib
 
