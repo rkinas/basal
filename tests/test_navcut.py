@@ -278,6 +278,36 @@ def test_a_levels_file_saved_on_windows_is_read(tmp_path):
     assert navcut.load_levels(f"@{f}") == [{"keep": 4}]
 
 
+def test_search_inputs_that_are_wrong_stop_with_a_message(tmp_path, served):
+    """A wrong --levels, --per-page or --queries line stops basal-navigate search with what is wrong (SystemExit), as
+    the other inputs do, not a traceback; "pin": null is no pin."""
+    tree_file = tmp_path / "tree.jsonl"
+    stub_tree().save(tree_file)
+    search = ["search", str(tree_file), "Question 0-0 [t2p1]", "--top", "0"]
+    for levels, said in [('{"keep": 3}', "must be a list of objects"), ("[3]", "must be a list of objects"),
+                         ('[{"keep": "3"}]', 'level 1: keep must be a whole number of at least 1, not "3"'),
+                         ('[{"keep": 2}, {"min_p": "x"}]', "level 2: min_p must be a number"),
+                         ('[{"keep": 2', "--levels: not JSON")]:
+        with pytest.raises(SystemExit, match=re.escape(said)):
+            main(search + ["--levels", levels])
+    for per_page, said in [("[[3", "--per-page: not JSON"), ('{"a": 1}', "pairs of whole numbers"),
+                           ("[[3, -1]]", "pairs of whole numbers")]:
+        with pytest.raises(SystemExit, match=re.escape(said)):
+            main(search + ["--per-page", per_page])
+    f = tmp_path / "cut.json"
+    f.write_text(json.dumps({"basal_navigate_cutoff": navcut.FORMAT, "coverage": 0.9}), encoding="utf-8")
+    with pytest.raises(CutoffError, match='a basal-navigate calibrate file without its "levels"'):
+        navcut.load_levels(f"@{f}")
+    queries = tmp_path / "queries.jsonl"
+    for line, said in [({"id": 1}, 'queries.jsonl:2: needs a "query"'), ({"turns": [{"role": "user"}]}, '"turns"'),
+                       ({"query": "q [t0p0]", "pin": "t0"}, '"pin" must be a list of node ids')]:
+        queries.write_text(json.dumps({"query": "q [t0p0]"}) + "\n" + json.dumps(line) + "\n", encoding="utf-8")
+        with pytest.raises(SystemExit, match=re.escape(said)):
+            main(["search", str(tree_file), "--queries", str(queries), "--top", "0"])
+    queries.write_text(json.dumps({"id": "a", "query": "q [t0p0]", "pin": None, "extra": None}) + "\n", encoding="utf-8")
+    main(["search", str(tree_file), "--queries", str(queries), "--top", "0"])
+
+
 def test_the_calibration_needs_labels_too_few_for_the_coverage_say_so(tmp_path, served):
     tree_file, labels = tmp_path / "tree.jsonl", tmp_path / "labels.jsonl"
     stub_tree().save(tree_file)

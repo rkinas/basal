@@ -515,6 +515,38 @@ def _warn_order(client):
         print(ORDER_WARNING, file=sys.stderr)
 
 
+def _per_page(text):
+    """--per-page: [[up to rank, at most n passages (0: all)], ...], or SystemExit saying what is wrong."""
+    try:
+        pp = json.loads(text)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"basal-navigate: --per-page: not JSON: {e}") from None
+    if not isinstance(pp, list) or not all(
+            isinstance(x, list) and len(x) == 2 and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                                                        for v in x) for x in pp):
+        raise SystemExit(f"basal-navigate: --per-page: a list of [up to rank, at most n] pairs of whole numbers "
+                         f"([[3, 0], [10, 10]]), not {text}")
+    return pp
+
+
+def _query_line(q, where):
+    """A --queries line -> (its query or turns, pin, extra), or SystemExit naming the line and what is wrong: "query"
+    a text or "turns" a list of texts or {"role", "text"}; "pin" and "extra" lists of node ids (null: none)."""
+    query = q.get("turns") or q.get("query")
+    if isinstance(query, list):
+        if not all(isinstance(t, str) or isinstance(t, dict) and isinstance(t.get("text"), str) for t in query):
+            raise SystemExit(f'basal-navigate: {where}: "turns" must be a list of texts or {{"role", "text"}} objects')
+    elif not isinstance(query, str) or not query:
+        raise SystemExit(f'basal-navigate: {where}: needs a "query" (a text) or "turns" (a list)')
+    ids = []
+    for k in ("pin", "extra"):
+        v = q.get(k) or []
+        if not isinstance(v, list) or not all(isinstance(i, str) for i in v):
+            raise SystemExit(f'basal-navigate: {where}: "{k}" must be a list of node ids')
+        ids.append(v)
+    return query, *ids
+
+
 def _calibrate(a):
     from basal_sdk.client import Basal
     from .navcut import CutoffError, calibrate, load_levels, model_entry, read_labels, write_file
@@ -572,7 +604,7 @@ def main(argv=None):
     if (a.query is None) == (a.queries is None):
         raise SystemExit("give a query or --queries")
     final = {"top": a.top, "chunk": a.final_chunk, "multiply": a.multiply, "choice_context": a.choice_context,
-             **({"per_page": json.loads(a.per_page)} if a.per_page else {})}
+             **({"per_page": _per_page(a.per_page)} if a.per_page else {})}
     tree = _tree(a.tree)
     with Basal(a.url, timeout=a.timeout, api_key=a.api_key) as client:
         if a.order == "state_first":
@@ -596,8 +628,9 @@ def main(argv=None):
             print(f"{r['latency_ms']:.0f} ms, {sum(s['requests'] for s in r['stages'])} requests", file=sys.stderr)
             return
         try:  # read as they go (a pipe too); a line that is not a JSON object stops it with its place
-            for _, q in records(a.queries, objects=True):
-                r = nav.search(q.get("turns") or q["query"], k=a.k, pin=q.get("pin", ()), extra=q.get("extra", ()))
+            for n, q in records(a.queries, objects=True):
+                query, pin, extra = _query_line(q, f"--queries {a.queries}:{n}")
+                r = nav.search(query, k=a.k, pin=pin, extra=extra)
                 print(json.dumps({"id": q.get("id"), "passages": [h["id"] for h in r["passages"]],
                                   "scores": [h["score"] for h in r["passages"]], "latency_ms": r["latency_ms"],
                                   "stages": [{k: v for k, v in s.items() if k != "kept"} for s in r["stages"]]},

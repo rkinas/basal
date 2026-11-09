@@ -222,11 +222,34 @@ def write_file(path, result, coverage, labels_path, tree_path, model, settings, 
                       "report": result["report"]}, indent=1)
 
 
+LEVEL_KEYS = {"keep": 1, "chunk": 0, "min_p": None, "sure": None}  # a level's budget: whole numbers from 1 / 0, numbers
+
+
+def check_levels(levels, where):
+    """Levels given to --levels -> themselves, or CutoffError naming what is wrong: a list of objects whose keep and
+    chunk are whole numbers (keep at least 1) and min_p and sure numbers."""
+    if not isinstance(levels, list) or not all(isinstance(b, dict) for b in levels):
+        raise CutoffError(f'{where}: the levels must be a list of objects, one per depth ([{{"keep": 10}}, ...])')
+    for i, b in enumerate(levels):
+        for k, low in LEVEL_KEYS.items():
+            v = b.get(k)
+            if v is None:
+                continue
+            if isinstance(v, bool) or not isinstance(v, int if low is not None else (int, float)) or \
+                    low is not None and v < low:
+                want = f"a whole number of at least {low}" if low is not None else "a number"
+                raise CutoffError(f"{where}: level {i + 1}: {k} must be {want}, not {json.dumps(v)}")
+    return levels
+
+
 def load_levels(spec, client=None, tree_path=None, settings=None, force=False, warn=print):
     """--levels: JSON, or "@file": a list of levels or a cutoff file (checked against the served model, the tree and
     the settings: another model stops unless force; another tree or other settings warn)."""
     if not spec.startswith("@"):
-        return json.loads(spec)
+        try:
+            return check_levels(json.loads(spec), "--levels")
+        except json.JSONDecodeError as e:
+            raise CutoffError(f"--levels: not JSON: {e}") from None
     path = spec[1:]
     try:  # (saved on Windows too: Notepad's BOM, PowerShell 5's UTF-16)
         with open_text(path) as f:
@@ -234,9 +257,12 @@ def load_levels(spec, client=None, tree_path=None, settings=None, force=False, w
     except (OSError, ValueError) as e:
         raise CutoffError(f"--levels {spec}: {e}") from None
     if isinstance(data, list):
-        return data
+        return check_levels(data, f"--levels {spec}")
     if not isinstance(data, dict) or data.get("basal_navigate_cutoff") != FORMAT:
         raise CutoffError(f"--levels {spec}: not a list of levels or a basal-navigate calibrate file")
+    if "levels" not in data:  # (a cut-off file edited by hand)
+        raise CutoffError(f"--levels {spec}: a basal-navigate calibrate file without its \"levels\"")
+    check_levels(data["levels"], f"--levels {spec}")
     want, have = data.get("model") or {}, model_entry(client) if client is not None else None
     if have is not None and want and (have["name"], have["revision"]) != (want.get("name"), want.get("revision")):
         msg = (f"--levels {spec} was fitted on {want.get('name')} (revision {want.get('revision')}), the server "
