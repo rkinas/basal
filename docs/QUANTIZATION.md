@@ -597,13 +597,15 @@ Bold marks a value beyond the rule. In both block columns the English test slice
 layers, row's Polish slice holds (+0.06 points), but its yes / no questions lose more at 1 % (-2.21 points, against
 -1.47 with none).
 
-The same shape in row FP8 with two bf16 layers, on three Qwen3.5-4B merges, each against its own bf16:
+The same shape with two bf16 layers, on three Qwen3.5-4B merges, each against its own bf16 (the checks beyond the rule):
 
-| merge | accepted at 1 %, all types | yes / no at 1 % | other checks beyond the rule | the rule |
-|---|---|---|---|---|
-| TIES | **-2.21** points (-2.85 to -1.57) | **-5.59** (-7.36 to -3.93) | the actions slice **-0.53** (**-1.01** to -0.13) | fails |
-| DELLA | -0.74 (-1.28 to -0.23) | none certified | error at 1 % +0.13 (upper **+0.63**); single choice at 5 % **-1.12**; two slices' lower ends **-1.12** and **-1.08** | fails |
-| SLERP (self) | -0.83 (-1.33 to -0.37) | **-2.21** (**-3.46** to -1.17) | none | fails |
+| merge | row | block |
+|---|---|---|
+| TIES | all types at 1 % **-2.21** points; yes / no at 1 % **-5.59**; the actions slice **-0.53** (lower end **-1.01**) | yes / no error at 1 % **+0.34** points (upper **+1.08**); the actions slice **-0.87** (**-1.39**) |
+| DELLA | error at 1 % upper **+0.63**; single choice at 5 % **-1.12**; two slices' lower ends **-1.12** and **-1.08** | all types at 5 % **-1.01**; single choice at 5 % **-1.20**; yes / no at 5 % lower end **-2.21**; the English test slice **-0.54** (**-1.13**) |
+| SLERP (self) | yes / no at 1 % **-2.21** (**-3.46**) | yes / no at 5 % **-1.47** |
+
+All six fail the rule. Their top answers are the same as their bf16's on 98.7-99.0% of the decisions.
 
 A first run asked every question as single choice and split the set by item (7,468 decisions, 2,209 certified). On it,
 row FP8 with two bf16 layers kept every check, and the other three configurations failed. The typed run above decides.
