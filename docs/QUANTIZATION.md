@@ -573,26 +573,41 @@ calibration and is held to its own per-type thresholds, as basal-serve applies t
 - **Every development slice's accuracy, the Polish ones included:** change at least -0.5 points, lower end at least
   -1.0 points.
 
-**Measured so far** on a Qwen3.5-4B fine-tune (hidden size 2560, 32 layers), on one H100:
+**Measured so far** on a Qwen3.5-4B fine-tune (hidden size 2560, 32 layers), on one H100, against its bf16. The
+calibration set is used as the release packages hold it: 7,389 requests in 6,407 groups of questions that share a
+state, each question asked as its type. That gives 2,174 certification decisions: 1,337 single choice, 680 yes / no,
+and 157 score (reported only). There are 34,929 decisions over twelve development slices.
 
-- 7,468 calibration decisions (2,209 certified), asked as single choice and split by item;
-- 35,008 decisions over twelve development slices.
+| | row, 2 bf16 layers | row, 0 |
+|---|---|---|
+| speed against bf16 (1, 2, 4 and 8 clients) | 1.02-1.07x | 1.00-1.08x |
+| top answer as bf16 | 98.99% | 98.90% |
+| accepted at 1 %, all types (bf16 60.90%) | -1.33 points (-1.86 to -0.82) | -0.41 (-0.87 to +0.05) |
+| single choice (bf16 79.66%) | -1.05 (-1.72 to -0.51) | +0.07 (-0.52 to +0.66) |
+| yes / no (bf16 38.09%) | **-2.21** (**-3.42** to -1.16) | -1.47 (-2.50 to -0.58) |
+| their error, all types (bf16 0.68%) | -0.22 points (upper +0.01) | -0.07 (upper +0.01) |
+| accepted at 5 %, all types (bf16 85.46%) | -0.14 points (-0.74 to +0.46) | -0.18 (-0.70 to +0.36) |
+| their error (bf16 4.09%) | +0.28 points (upper +0.64) | +0.22 (upper +0.54) |
+| lowest development slice | -0.27 points (-0.81 to +0.27) | **-0.75** (Polish general knowledge, -1.27 to -0.23) |
+| the rule | fails: yes / no at 1 % | fails: the Polish slice |
 
-| | row, 2 bf16 layers | row, 0 | block, 2 | block, 0 |
+Bold marks a value beyond the rule. The yes / no questions are where row FP8 loses most: fewer of them are accepted at
+the 1 % target. With two bf16 layers the Polish slice holds (+0.06 points), but the yes / no questions lose more at 1 %
+(-2.21 points, against -1.47 with none).
+
+The same shape in row FP8 with two bf16 layers, on three Qwen3.5-4B merges, each against its own bf16:
+
+| merge | accepted at 1 %, all types | yes / no at 1 % | other checks beyond the rule | the rule |
 |---|---|---|---|---|
-| speed against bf16 (1, 2, 4 and 8 clients) | 1.02-1.07x | 1.00-1.08x | 0.22-0.24x | not measured |
-| top answer as bf16 | 99.00% | 98.89% | 99.07% | 99.04% |
-| accepted at 1 % (bf16 69.71%) | -1.09 points (-1.67 to -0.59) | -0.36 (-0.86 to +0.14) | -1.04 (-1.49 to -0.63) | **-1.81** (-2.49 to -1.22) |
-| their error (bf16 1.17%) | -0.18 points (-0.44 to +0.01) | +0.01 (-0.00 to +0.02) | -0.31 (-0.63 to -0.06) | -0.37 (-0.69 to -0.10) |
-| accepted at 5 % (bf16 86.87%) | -0.09 points | +0.45 | +0.05 | -0.05 |
-| their error (bf16 4.22%) | +0.16 points (upper +0.51) | +0.03 (+0.44) | +0.05 (+0.36) | -0.05 (+0.31) |
-| lowest development slice | -0.40 points (-1.00 to +0.20) | **-0.68** (Polish general knowledge, -1.17 to -0.23) | -0.47 (actions, **-1.07** to +0.13) | -0.47 (actions, **-1.07** to +0.20) |
-| the rule on these decisions | passes | fails | fails | fails |
+| TIES | **-2.21** points (-2.85 to -1.57) | **-5.59** (-7.36 to -3.93) | the actions slice -0.53 (-1.01 to -0.13) | fails |
+| DELLA | -0.74 (-1.28 to -0.23) | none certified | error at 1 % +0.13 (upper **+0.63**); single choice at 5 % **-1.12**; two slices' lower ends **-1.12** and **-1.08** | fails |
+| SLERP (self) | -0.83 (-1.33 to -0.37) | **-2.21** (**-3.46** to -1.17) | none | fails |
 
-Bold marks a value beyond the rule. Row scaling with two bf16 layers kept every check on these decisions. The rule
-itself is run on the calibration set as the release packages hold it: each question asked as its type (single choice,
-yes / no, score), and the set split by groups of questions that share a state (7,389 requests in 6,407 groups). That
-run decides the shape; until it passes, the shape is served only with `--fp8-experimental on`.
+Block FP8 was run on a first set of these decisions, asked as single choice and split by item (7,468 decisions, 2,209
+certified). Its speed was 0.22-0.24x bf16's. With two bf16 layers, accepted at 1 % changed by -1.04 points (-1.49 to
+-0.63), and the actions slice by -0.47 (lower end **-1.07**). With none, accepted at 1 % changed by **-1.81** points.
+Both fail the rule. On that first set, row FP8 with two bf16 layers passed, and with none it failed on the Polish slice.
+The typed run above is the one the rule is decided on.
 
 On Qwen3.5-9B (hidden size 4096, 32 layers; the base model's text decoder), row scaling with two bf16 layers ran
 1.12-1.16x bf16's speed on an H100 at 1-8 clients (median 62 -> 55 ms). Its accuracy on the calibration set and the

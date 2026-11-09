@@ -125,14 +125,16 @@ GDN_FP8_SHAPES = {"block": {}, "row": {}}
 GDN_FP8_DEFAULT = "row"  # --fp8-scaling auto for a Qwen3.5 model: as fast as bf16 or faster; block ran at 0.22-0.24x
 # the trade-off against bf16 measured at a shape that has not passed (docs/QUANTIZATION.md), which --fp8-experimental
 # on reports at start-up: (scaling, hidden size, layers, --fp8-bf16-layers) -> (the model measured; its speed against
-# bf16 on an H100 at 1-8 clients; the change of the answers accepted at the 1 % and 5 % targets, in points; the lowest
-# and the highest change of a dev slice's accuracy, in points), None where it was not measured
+# bf16 on an H100 at 1-8 clients; the change of the answers accepted at the 1 % and 5 % targets, all types, in points;
+# the lowest and the highest change of a dev slice's accuracy, in points; the question type that changed most at a
+# target: (type, target in %, change in points)), None where it was not measured
 GDN_FP8_MEASURED = {
-    ("row", 2560, 32, 2): ("Qwen3.5-4B", "1.02-1.07x", (-1.09, -0.09), (-0.40, 0.20)),
-    ("row", 2560, 32, 0): ("Qwen3.5-4B", "1.00-1.08x", (-0.36, 0.45), (-0.68, 0.25)),
-    ("block", 2560, 32, 2): ("Qwen3.5-4B", "0.22-0.24x", (-1.04, 0.05), (-0.47, 0.10)),
-    ("block", 2560, 32, 0): ("Qwen3.5-4B", None, (-1.81, -0.05), (-0.47, 0.12)),
-    ("row", 4096, 32, 2): ("Qwen3.5-9B", "1.12-1.16x", None, None),
+    ("row", 2560, 32, 2): ("Qwen3.5-4B", "1.02-1.07x", (-1.33, -0.14), (-0.27, 0.25), ("yes / no", 1, -2.21)),
+    ("row", 2560, 32, 0): ("Qwen3.5-4B", "1.00-1.08x", (-0.41, -0.18), (-0.75, 0.18), ("yes / no", 1, -1.47)),
+    # (block: on the gate's first items, every question asked as single choice and split by item)
+    ("block", 2560, 32, 2): ("Qwen3.5-4B", "0.22-0.24x", (-1.04, 0.05), (-0.47, 0.10), None),
+    ("block", 2560, 32, 0): ("Qwen3.5-4B", None, (-1.81, -0.05), (-0.47, 0.12), None),
+    ("row", 4096, 32, 2): ("Qwen3.5-9B", "1.12-1.16x", None, None, None),
 }
 
 
@@ -181,10 +183,12 @@ def fp8_experimental_warning(model_dir, scaling="auto", fp8_bf16_layers=2):
     m = GDN_FP8_MEASURED.get((scaling, hidden, layers, keep))
     if m is None:
         return head + "its trade-off against bf16 was not measured. See docs/QUANTIZATION.md (Qwen3.5 in FP8)"
-    model, speed, share, slices = m
+    model, speed, share, slices, weakest = m
     parts = [f"speed {speed} bf16's (H100, 1-8 clients)" if speed else "speed not measured"]
     parts.append(f"answers accepted at the 1 % / 5 % targets {share[0]:+.2f} / {share[1]:+.2f} points" if share else
                  "accuracy not gated")
+    if weakest:
+        parts[-1] += f" ({weakest[0]} questions at {weakest[1]} %: {weakest[2]:+.2f})"
     if slices:
         parts.append(f"dev-slice accuracy {slices[0]:+.2f} to {slices[1]:+.2f} points")
     return (head + f"measured on {model} against bf16: {'; '.join(parts)}. Its answers carry this trade-off: see "

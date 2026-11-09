@@ -269,13 +269,14 @@ def test_the_experimental_warning_gives_the_trade_off_measured_at_the_shape(monk
         return write_config(tmp_path / name, {"model_type": "qwen3_5_text", "layer_types": [GDN, ATT],
                                               "hidden_size": hidden, "num_hidden_layers": layers})
     four, nine, other = shape("4b", 2560, 32), shape("9b", 4096, 32), shape("2b", 2048, 24)
-    model, speed, share, slices = GDN_FP8_MEASURED[("row", 2560, 32, 2)]
+    model, speed, share, slices, (kind, target, change) = GDN_FP8_MEASURED[("row", 2560, 32, 2)]
     assert fp8_experimental_warning(four) == (
         "--fp8-experimental on: Qwen3.5 in row FP8 at load time has not passed its accuracy gate at this shape (hidden "
         f"size 2560, 32 layers, --fp8-bf16-layers 2); measured on {model} against bf16: speed {speed} bf16's (H100, 1-8 "
-        f"clients); answers accepted at the 1 % / 5 % targets {share[0]:+.2f} / {share[1]:+.2f} points; dev-slice "
-        f"accuracy {slices[0]:+.2f} to {slices[1]:+.2f} points. Its answers carry this trade-off: see "
-        "docs/QUANTIZATION.md (Qwen3.5 in FP8)")
+        f"clients); answers accepted at the 1 % / 5 % targets {share[0]:+.2f} / {share[1]:+.2f} points ({kind} "
+        f"questions at {target} %: {change:+.2f}); dev-slice accuracy {slices[0]:+.2f} to {slices[1]:+.2f} points. Its "
+        "answers carry this trade-off: see docs/QUANTIZATION.md (Qwen3.5 in FP8)")
+    assert "(yes / no questions at 1 %: -2.21)" in fp8_experimental_warning(four)
     assert "--fp8-bf16-layers 0); measured on Qwen3.5-4B" in fp8_experimental_warning(four, "row", 0)
     assert "in block FP8" in fp8_experimental_warning(four, "block")
     assert "speed not measured" in fp8_experimental_warning(four, "block", 0)
