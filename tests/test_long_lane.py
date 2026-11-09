@@ -6,6 +6,8 @@ import json
 import threading
 import time
 
+import pytest
+
 from basal.server import LaneGate
 from tests.test_server import FakeServer
 
@@ -161,7 +163,26 @@ def test_the_long_lane_is_on_by_default_where_it_applies():
     assert long_lane_auto_off("graph", parser().parse_args(["--long-lane-gdn", "on"]), gdn=True) is None
 
 
-LONG = {"state": "Long state, a document. " * 30, "questions": {"q": Q, "r": dict(Q, instructions="And?")}}
+@pytest.mark.parametrize("args, gdn, kind, note", [
+    ([], True, "graph", " no long lane (a Qwen3.5 model without --long-lane-gdn on)"),
+    (["--long-lane-gdn", "on"], True, "graph", ""),
+    (["--deterministic"], False, "graph", " no long lane (--deterministic: answers independent of load)"),
+    ([], False, "graph", ""),
+    ([], False, "eager", ""),  # (no long lane in any engine but the CUDA graph engine: nothing to say)
+    (["--long-lane", "off"], True, "graph", ""),
+])
+def test_the_ready_line_says_why_the_graph_engine_has_no_long_lane(args, gdn, kind, note):
+    """The ready line names a long lane that --long-lane auto (the default) or eager left out of the CUDA graph engine
+    and why: a Qwen3.5 model's default (--long-lane-gdn off) gave no long lane without a word."""
+    from basal.server import Server, long_lane_note, parser
+    srv = object.__new__(Server)
+    srv.two_way, srv.gdn_graph = None, gdn
+    srv.long_lane_setup(kind, parser().parse_args(args))
+    assert long_lane_note(srv) == note
+    assert (srv.long_tokens is None) == (note != "" or kind != "graph" or "off" in args)
+
+
+LONG ={"state": "Long state, a document. " * 30, "questions": {"q": Q, "r": dict(Q, instructions="And?")}}
 SHORT = {"state": "Short.", "questions": {"q": Q}}
 
 

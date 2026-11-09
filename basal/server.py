@@ -937,6 +937,13 @@ def long_lane_auto_off(kind, a, two_way=None, gdn=False):
     return None
 
 
+def long_lane_note(srv):
+    """The ready line's words on the long lane: why --long-lane auto / eager gave the CUDA graph engine none (a
+    Qwen3.5 model without --long-lane-gdn on, a two-way model, --lanes, --deterministic), else nothing."""
+    off = getattr(srv, "long_off", None)
+    return f" no long lane ({off})" if off else ""
+
+
 def _answer(fut, res):
     if not fut.done():
         fut.set_result(res)
@@ -1900,6 +1907,7 @@ class Server:
     long_queued = long_running = 0  # --long-lane: the requests of `queued` / `running` whose work is the long lane's
     clients = 0  # client requests in flight (serve; not the sub-requests of rank): --long-lane auto's other traffic
     long_auto = long_failed = False  # --long-lane auto is on; its engine call failed (long requests in the main lane)
+    long_off = None  # --long-lane auto / eager left the CUDA graph engine without a long lane: why (long_lane_setup)
     long_fits_main = False  # --long-lane auto (3.0): a long request within the main lane's graphs stays there while no
     # short request waits (lane_of); --long-lane eager: every long request goes to the long lane under load (2.8)
     waiting = None
@@ -2221,15 +2229,23 @@ class Server:
         if getattr(a, "scheduler", "off") in ("on", "auto") and kind == "graph" and not a.deterministic \
                 and getattr(a, "long_lane", "off") != "on" and not self.one_request:
             self.backlog, self.sched_tokens, self.sched_rate = [], a.long_tokens, 1 / 30000
-        self.long_tokens = None  # --long-lane: requests whose longest prompt has more tokens go to the long lane
+        self.long_lane_setup(kind, a)
+
+    def long_lane_setup(self, kind, a):
+        """--long-lane: requests whose longest prompt has more than --long-tokens tokens go to the long lane (on, or
+        auto / eager where long_lane_auto_off allows one); the CUDA graph engine left without one by auto / eager keeps
+        why in long_off, which the ready line names (long_lane_note)."""
+        self.long_tokens = None
         mode = getattr(a, "long_lane", "off")
         if mode == "on":
             if kind != "graph":
                 raise SystemExit("--long-lane needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4)")
             self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
-        elif mode in ("auto", "eager") and long_lane_auto_off(kind, a, self.two_way, self.gdn_graph) is None:
-            self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
-            self.long_auto, self.long_fits_main = True, mode == "auto"
+        elif mode in ("auto", "eager") and kind == "graph":
+            self.long_off = long_lane_auto_off(kind, a, self.two_way, self.gdn_graph)
+            if self.long_off is None:
+                self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
+                self.long_auto, self.long_fits_main = True, mode == "auto"
 
     def long_lane(self, tokens, slice_s, cuda=True, share=0.5):
         """Turn on the long lane: requests whose longest prompt has more than `tokens` tokens are answered by
@@ -4487,6 +4503,7 @@ def main():
         + (f" forward {fwd}" if isinstance(fwd, str) else "") \
         + (" compute bfloat16" if getattr(srv.backend, "compute", None) == "bfloat16" else "") \
         + (f" adapter {srv.adapter.name} ({srv.backend.adapter_modules} layers)" if srv.adapter else "") \
+        + long_lane_note(srv) \
         + (f" calibration {srv.cal_file if srv.adapter else Path(srv.cal_file).name}" if srv.cal else " uncalibrated")
     # everything built so far (weights, graphs, compiled code) lives as long as the server: out of the garbage
     # collector's sight, so a full collection no longer walks it (up to 1.4 s each at the end of start-up on 4.5B, and
