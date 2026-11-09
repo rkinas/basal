@@ -172,8 +172,9 @@ directly.
   text: `manual/p12`, titled `manual (p. 12)`, its passages the page's paragraphs (split at sentence ends past
   `--max-chars`) under the heading path of the PDF's outline at that page; the page reads as its title, the outline
   headings that start on it and the start of its text. Pages without text (scanned: run OCR first) and pages pypdf
-  cannot read are left out and counted on stderr. An encrypted PDF is read when it opens without a password. Without
-  the extra, a PDF stops the build with the install line;
+  cannot read are left out and counted on stderr. A character a broken font map gives that UTF-8 cannot hold (a lone
+  surrogate) is read as U+FFFD (�). An encrypted PDF is read when it opens without a password. Without the extra, a
+  PDF stops the build with the install line;
 - a PDF is read in a separate process within limits, so a hostile file cannot take the build's memory or time: at
   most `--pdf-max-mb` (100) on disk, checked before it is opened, `--pdf-max-pages` (2,000) and `--pdf-seconds` (300,
   wall clock; the reader's CPU time too), 100,000 characters kept per page and 10 million per file, and 2 GB of

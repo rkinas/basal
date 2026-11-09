@@ -531,7 +531,10 @@ def main(argv=None):
         except ValueError as e:
             raise SystemExit(f"basal-navigate build: {e}") from None
         tree = Tree(nodes)
-        tree.save(a.out)
+        try:  # (a text the file cannot hold, such as a lone surrogate from a JSONL document's "\ud800")
+            tree.save(a.out)
+        except ValueError as e:
+            raise SystemExit(f"basal-navigate build: {e}") from None
         kinds = {}
         for x in tree.nodes.values():
             kinds[x.get("kind")] = kinds.get(x.get("kind"), 0) + 1

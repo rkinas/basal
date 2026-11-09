@@ -201,3 +201,29 @@ def test_the_cli_takes_the_limits(tmp_path):
 def test_an_unknown_limit_is_refused(tmp_path):
     with pytest.raises(TypeError, match="unknown PDF limit"):
         P.read(manual(tmp_path), max_pagez=3)
+
+
+def test_a_lone_surrogate_in_a_pdfs_text_is_read_as_a_replacement_character(tmp_path):
+    """pypdf decodes a ToUnicode CMap with surrogatepass, so <41> <D800> gives a lone U+D800 in the page text (and in
+    an outline title), which UTF-8 cannot hold: the build stopped with a traceback naming the tree's record 1 and
+    wrote nothing. The reader gives U+FFFD for it; a surrogate pair stays its character."""
+    cmap = {f"{ord(c):02X}": f"{ord(c):04X}" for c in "Helo wrd.Scnthi"}
+    p = make_pdf(tmp_path / "odd.pdf", [["Hello A world P.", "", "Second sentence here."]],
+                 to_unicode={**cmap, "41": "D800", "50": "D83DDE00"})  # (A: a lone surrogate, P: a pair)
+    r = P.read(p)
+    assert r["pages"][0].splitlines() == ["Hello � world \U0001f600.", "Second sentence here."]
+    out = tmp_path / "tree.jsonl"
+    main(["build", str(p), "-o", str(out)])
+    assert "Hello � world \U0001f600." in out.read_text(encoding="utf-8")
+
+
+def test_a_text_the_tree_file_cannot_hold_stops_the_build_with_a_message(tmp_path):
+    """A JSONL document whose text is "\\ud800" (valid JSON, not valid UTF-8): a SystemExit naming the tree file, not
+    a traceback; the tree that was there is left."""
+    docs = tmp_path / "docs.jsonl"
+    docs.write_text(json.dumps({"id": "a", "text": "x \ud800 y"}) + "\n", encoding="utf-8")
+    out = tmp_path / "tree.jsonl"
+    out.write_text("old\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"^basal-navigate build: .*tree\.jsonl: record \d+: .*surrogates not allowed"):
+        main(["build", str(docs), "-o", str(out)])
+    assert out.read_text(encoding="utf-8") == "old\n"

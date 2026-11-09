@@ -49,6 +49,12 @@ except ImportError:
     say(error="nopypdf")
 logging.disable(logging.WARNING)  # pypdf's notes on malformed files: not the builder's output
 
+
+def clean(t):
+    """Lone surrogates (pypdf decodes a ToUnicode CMap's <D800> with surrogatepass) as U+FFFD, a pair as its character:
+    the tree is written as UTF-8, which has no lone surrogate."""
+    return t.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
 def outline(r):
     """(page index, depth, title) of the outline's entries in its order, by page (a nested list: the children of the
     entry before it; 6 levels, a["outline"] entries at most)."""
@@ -67,7 +73,7 @@ def outline(r):
             except Exception:
                 continue
             if isinstance(page, int) and page >= 0:
-                out.append((page, depth, str(x.title)[:200]))
+                out.append((page, depth, clean(str(x.title))[:200]))
     walk(r.outline, 0)
     return sorted(out, key=lambda e: e[0])  # (stable: an entry's order within its page is kept)
 
@@ -91,7 +97,7 @@ try:
             raise
         except Exception:  # a page pypdf cannot read (a stream past its 75 MB, a broken one): no text, counted
             t, bad = "", bad + 1
-        t = t[: a["page_chars"]]
+        t = clean(t)[: a["page_chars"]]
         total += len(t)
         if total > a["max_chars"]:
             say(error="chars", page=i + 1)
