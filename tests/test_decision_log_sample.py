@@ -91,6 +91,23 @@ def test_log_requests_keeps_media_as_their_sha256_and_size(tmp_path, engine):  #
     assert first["request_sha256"] == other["request_sha256"]  # (the key: of the request as sent, as before)
 
 
+def test_a_media_digest_is_of_the_bytes_the_request_reads():
+    """Every encoding the request path takes (basal/media.py) names the same file: URL-safe, unpadded, wrapped, and a
+    data: URL in any case. Text that is not base64 (which the request's checks refuse) is hashed as it is."""
+    import base64
+    png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 3 + b"\xfb\xff\xfe"  # (bytes whose base64 has + and /)
+    std = base64.b64encode(png).decode()
+    safe = base64.urlsafe_b64encode(png).decode()
+    assert "-" in safe or "_" in safe
+    want = {"type": "image", "sha256": hashlib.sha256(png).hexdigest(), "bytes": len(png)}
+    for data in (std, safe, safe.rstrip("="), "\n".join(std[i:i + 76] for i in range(0, len(std), 76)),
+                 "data:image/png;base64," + std, "DATA:image/png;base64," + safe, "Data:image/png;base64," + std):
+        assert D.media_digest("image", data) == want, data[:30]
+    bad = "not base64 at all!"
+    assert D.media_digest("image", bad) == {"type": "image", "sha256": hashlib.sha256(bad.encode()).hexdigest(),
+                                            "bytes": len(bad)}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
 def test_the_log_is_private(tmp_path, engine):  # noqa: F811
     served(tmp_path)

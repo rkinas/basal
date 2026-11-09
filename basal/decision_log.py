@@ -33,8 +33,6 @@ from deferred decisions alone would describe the hard tail only. The secret is r
 --review-secret FILE gives it (servers that must draw the same sample, e.g. behind a router).
 
 The log file is created 0600, and an existing one is made 0600 (it may hold requests)."""
-import base64
-import binascii
 import hashlib
 import hmac
 import os
@@ -162,12 +160,13 @@ def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=No
 
 
 def media_digest(kind, data):
-    """A media item's base64 (or data: URL) -> {"type", "sha256", "bytes"} of the file it holds."""
-    text = data.split(",", 1)[1] if isinstance(data, str) and data.startswith("data:") and "," in data else data
+    """A media item's base64 (or data: URL) -> {"type", "sha256", "bytes"} of the file it holds, decoded as the request
+    path decodes it (basal/media.py: a data: URL in any case, wrapped lines, the URL-safe alphabet, missing padding)."""
+    from .media import _raw
     try:
-        raw = base64.b64decode(text if isinstance(text, (str, bytes)) else b"")
-    except (binascii.Error, ValueError):
-        raw = str(text).encode()  # (not base64: refused by the request's checks; its text is what is hashed)
+        raw = _raw(data, 0)
+    except ValueError:  # (not base64, or over the size limit: refused by the request's checks; its text is hashed)
+        raw = data.encode("utf-8", "surrogatepass") if isinstance(data, str) else str(data).encode()
     return {"type": kind, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
 
 
