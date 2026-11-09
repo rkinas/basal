@@ -97,6 +97,9 @@ class Tree:
         for n, x in enumerate(nodes):
             if not isinstance(x, dict) or not isinstance(x.get("id"), str) or not isinstance(x.get("text"), str):
                 raise ValueError(f"node {n}: needs a string id and a string text")
+            if not isinstance(x.get("parent"), (str, type(None))):  # ([] or {} cannot be looked up as an id)
+                raise ValueError(f"node {n}: parent must be a node id (a string) or null, not "
+                                 f"{type(x['parent']).__name__}")
             if x["id"] in self.nodes:
                 raise ValueError(f"node {n}: duplicate id {x['id']!r}")
             self.nodes[x["id"]] = x

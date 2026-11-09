@@ -239,6 +239,21 @@ def test_navigation_checks_the_tree_and_the_settings(tmp_path):
         mcp_server.navigation(str(t))
 
 
+@pytest.mark.parametrize("parent", [[], {}, 3, True])
+def test_a_node_whose_parent_is_no_id_stops_the_start_with_a_message(tmp_path, parent):
+    """"parent": [] made Tree's lookup raise TypeError (unhashable), which neither --mcp-tree's check nor
+    basal-navigate's loader caught: a traceback at start-up. Now a ValueError naming the node, as for a missing id."""
+    t = tmp_path / "tree.jsonl"
+    t.write_text(json.dumps({"id": "a", "text": "x"}) + "\n" + json.dumps({"id": "b", "text": "y", "parent": parent})
+                 + "\n", encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"the navigate tree .*tree\.jsonl: node 1: parent must be a node id \(a "
+                                         r"string\) or null, not " + type(parent).__name__):
+        mcp_server.navigation(str(t))
+    from basal.navigate import main
+    with pytest.raises(SystemExit, match=r"^basal-navigate: .*tree\.jsonl: node 1: parent must be a node id"):
+        main(["search", str(t), "a question"])
+
+
 def test_basal_serve_checks_mcp_tree_before_a_model_loads(monkeypatch, tmp_path):
     monkeypatch.setattr(server_module, "resolve", lambda *_, **__: pytest.fail("must reject before loading a model"))
     t = tmp_path / "tree.jsonl"
