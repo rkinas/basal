@@ -255,6 +255,14 @@ benchmarking a GPU.
     capped that tail (long requests waited up to 18 s) and cost the short ones (7.2 s median against 1.8 s with `auto`)
     and some throughput (7.1 against 8.4 decisions/s); `eager` made it longer (up to 61 s, 4.1 decisions/s). A faster
     long lane (graphs per layer) would shorten it; not in 3.0.
+  - **A long request waits at most about 30 s for the GPU** (3.0). Both lanes queue their work on the GPU in order,
+    so under a full main queue each long-lane layer waited behind the main lane's calls queued before it, and a long
+    request advanced about one layer per main-lane call: Gemma 4 31B on an RTX PRO 6000 at 32 clients, 29 of 1,000
+    requests waited 300 to 596 s while the others were answered in about 2 s. Now, once a long-lane request has
+    waited 30 s, its lane's engine call holds the GPU until it ends: it no longer gives way between layers, and the
+    main lane starts no engine call meanwhile (the calls already running finish first). Short requests then wait for
+    that call, as with `--long-lane off`, and keep their order. The answers do not change: each lane computes as
+    before, only when.
   - Answers are not bit-identical to engine v1.5.0's (other GEMM row counts); `--deterministic` stays reproducible on a
     given GPU.
 - **Kernels of the CUDA graph engine** (`fast`, `fast-nocompile`, `fp8`, `nvfp4`, `fast-exit`):

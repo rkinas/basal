@@ -1065,9 +1065,17 @@ class LaneGate:
     behind more than that), and when the main lane has work, the long lane has run for at least `slice_s` since it
     last resumed and its recent share of the GPU's busy time is at least `share`, it lets its queued layers finish and
     waits for the main lane's next engine call to end (or for the main lane to go idle). Below its share it keeps
-    running, so long requests advance under constant short traffic; the busy times decay with a 2 s time constant."""
+    running, so long requests advance under constant short traffic; the busy times decay with a 2 s time constant.
+
+    That share is not enough under a full main queue: both lanes queue their work on the GPU in order, so each long
+    layer waits behind the main lane's engine calls queued before it (and that wait counts as the long lane's busy
+    time), and a long request advanced about one layer per main-lane call (Gemma 4 31B, 32 clients: long requests
+    waited 300-600 s while short ones were answered in 2 s). So a long-lane request waits at most about MAX_WAIT_S:
+    once one has waited that long, the long lane's call holds the GPU (hold): it no longer yields, and the main lane
+    starts no engine call until it ends (main_turn), its calls in flight finishing first."""
 
     TAU = 2.0  # seconds: memory of the busy-time shares
+    MAX_WAIT_S = 30.0  # seconds a long-lane request may wait before its lane's call holds the GPU
 
     def __init__(self, slice_s, cuda=True, share=0.5):
         self.slice, self.cuda, self.share = slice_s, cuda, share
@@ -1077,6 +1085,23 @@ class LaneGate:
         self.resumed, self.last, self.yields = 0.0, None, 0
         self.busy = {"long": 0.0, "main": 0.0}
         self.t_busy = self.mark = time.perf_counter()
+        self.held, self.holds, self.opened = False, 0, None  # hold: the long lane's call has the GPU (opened: the
+        # main lane's asyncio.Event, set while it may start engine calls)
+
+    def hold(self, on):
+        """The long lane's call holds the GPU (on) or no longer (off); on the event loop's thread."""
+        if self.opened is None:
+            self.opened = asyncio.Event()
+            self.opened.set()
+        if on and not self.held:
+            self.holds += 1
+        self.held = on
+        (self.opened.clear if on else self.opened.set)()
+
+    async def main_turn(self):
+        """The main lane may start an engine call: at once, unless the long lane's call holds the GPU (hold)."""
+        while self.held:
+            await self.opened.wait()
 
     def _account(self, lane, dt):
         now = time.perf_counter()
@@ -1120,7 +1145,7 @@ class LaneGate:
         with self.cv:
             self._account("long", now - self.mark)
         self.mark = now
-        if self.pending and now - self.resumed >= self.slice and self.long_share() >= self.share:
+        if not self.held and self.pending and now - self.resumed >= self.slice and self.long_share() >= self.share:
             if self.cuda:
                 torch.cuda.current_stream().synchronize()
             with self.cv:
@@ -2738,6 +2763,8 @@ class Server:
             _fail([e[2] for e in getattr(self, "long_entries", None) or ()], err)
             if getattr(self, "long_entries", None):
                 self.long_entries.clear()
+            if getattr(self, "gate", None) is not None:  # (a stalled long call never keeps the main lane waiting)
+                self.gate.hold(False)
         elif lane == "media":  # the media requests waiting for the one media thread behind it
             _fail(list(self.media_futs or ()), err)
         else:
@@ -3053,7 +3080,10 @@ class Server:
 
     async def _work(self, loop, slots):
         last = 1  # queue entries in the previous call
+        gate = getattr(self, "gate", None)
         while True:
+            if gate is not None:  # (--long-lane: a long request that has waited MAX_WAIT_S has the GPU first)
+                await gate.main_turn()
             await slots.acquire()
             if getattr(self, "one_request", False):  # (no --scheduler backlog with it: one_request_refused)
                 first = await self.queue.get()
@@ -3160,6 +3190,14 @@ class Server:
             self.gate.start()
             call = object()
             self.watch(call, "long", total, [e[2] for e in batch])  # (--stall-s)
+            # a bounded wait: once a long request (of this call, or one still waiting for the lane) has waited
+            # MAX_WAIT_S, this call holds the GPU until it ends (LaneGate)
+            age = t0 - min(e[5] for e in batch + self.long_entries)
+            timer = None
+            if age >= self.gate.MAX_WAIT_S:
+                self.gate.hold(True)
+            else:
+                timer = loop.call_later(self.gate.MAX_WAIT_S - age, self.gate.hold, True)
             try:
                 out = await loop.run_in_executor(pool, functools.partial(self.backend.run_long, groups, batch[0][3],
                                                                          between=self.gate.between))
@@ -3174,6 +3212,9 @@ class Server:
                 else:
                     _fail([e[2] for e in batch], ex)
             finally:
+                if timer is not None:
+                    timer.cancel()
+                self.gate.hold(False)
                 self.unwatch(call)
 
     long_ooms = 0  # --long-lane: engine calls of the long lane that ran out of GPU memory (their requests: main lane)
