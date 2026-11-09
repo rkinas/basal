@@ -6,7 +6,13 @@ reads the same answers as the Python client (basal-sdk, `clients/python`), with 
 - Web APIs only, no runtime dependencies: Node >= 18.17, Cloudflare Workers, Deno, Bun and browsers (below).
 - Types for questions, answers (`choice`, `noul`, `score`, `multi`, `act`, `tool`), answer sets, abstain, `ask_if`,
   images, usage and errors. `decide()` returns answers typed by the question's `type`.
-- Not published to npm yet: build it from this directory (below).
+- On npm from basal 3.0.0, at the version of the basal release it belongs to:
+
+```bash
+npm install basal-client
+```
+
+Or build it from this directory:
 
 ```bash
 cd clients/typescript && npm install && npm run build      # dist/

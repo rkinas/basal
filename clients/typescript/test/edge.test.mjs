@@ -33,6 +33,13 @@ describe("edge runtimes", () => {
     assert.deepEqual(tsconfig.compilerOptions.types, []);  // no @types/node in src: Node's globals do not compile
   });
 
+  test("the README installs the package by its npm name, and builds it from source as the alternative", () => {
+    const readme = readFileSync(path.join(root, "README.md"), "utf8");
+    const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
+    assert.match(readme, new RegExp(`^npm install ${pkg.name}\\b`, "m"));
+    assert.doesNotMatch(readme, /not published to npm/i);
+  });
+
   const smoke = path.join("test", "edge_smoke.mjs");
   for (const [name, preload] of [["node without its own globals", ["./test/no_node_globals.mjs"]],
     ["node without AbortSignal.any and AbortSignal.timeout", ["./test/no_abort_helpers.mjs"]],
