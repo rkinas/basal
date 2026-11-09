@@ -190,6 +190,62 @@ def test_a_rank_question_takes_its_requests_draw_and_names_itself_on_their_lines
         assert 0 < sum(o["answers"]["r"].get("review") is True for o in outs) < 12
 
 
+KIND = {"type": "classify", "labels": ["apple ~0.6", "banana ~0.4"]}  # (confidence about 0.6)
+
+
+def act(wrong, defer):
+    return {"type": "act", "instructions": "Act?", "criteria": {"true": "Yes ~0.6", "false": "No ~0.4"},
+            "costs": {"wrong": wrong, "defer": defer}}
+
+
+@pytest.mark.parametrize("thresholds,p", [({"0.01": 0.99, "0.05": 0.99}, 1.0),  # automated at neither target
+                                          ({"0.01": 0.99, "0.05": 0.5}, 0.1),   # at 5%: automated there
+                                          ({"0.01": 0.5, "0.05": 0.5}, 0.1),
+                                          (None, 1.0)])                         # no certificate: automated nowhere
+def test_a_task_decision_takes_the_review_probability_of_its_task_answer(tmp_path, engine, thresholds, p):  # noqa: F811
+    srv = served(tmp_path, "--review-sample", "0.1")
+    if thresholds is not None:
+        srv.cal["task_thresholds"] = {"classify": thresholds}
+    out, = decide(srv, {"state": "s", "questions": {"kind": KIND}})
+    assert set(out["answers"]["kind"]["automated"]) == {"0.01", "0.05"}
+    assert lines(tmp_path)[0]["answers"]["kind::labels"]["review_p"] == p
+
+
+def test_an_act_that_picks_its_defer_action_is_deferred_without_max_error(tmp_path, engine):  # noqa: F811
+    body = {"state": "s", "questions": {"defers": act(9, 1), "acts": act(1, 9), "covered": YES}}
+    out, = decide(served(tmp_path, "--review-sample", "0.1"), body)
+    assert out["answers"]["defers"]["action"] == "defer" and "deferred" not in out["answers"]["defers"]  # (as before)
+    assert out["answers"]["acts"]["action"] == "true"
+    answers = lines(tmp_path)[0]["answers"]
+    assert answers["defers"]["review_p"] == 1.0 and answers["acts"]["review_p"] == 0.1 == answers["covered"]["review_p"]
+    out, = decide(served(tmp_path, "--review-sample", "1"), body)  # (every request drawn)
+    assert "review" not in out["answers"]["defers"]  # (a person sees it anyway)
+    assert out["answers"]["acts"]["review"] is True and out["answers"]["covered"]["review"] is True
+
+
+def test_a_deferred_task_answer_is_not_marked_for_review(tmp_path, engine):  # noqa: F811
+    srv = served(tmp_path, "--review-sample", "1")
+    srv.cal["task_thresholds"] = {"classify": {"0.01": 0.99, "0.05": 0.99}}
+    out, = decide(srv, {"state": "s", "questions": {"kind": KIND, "covered": YES}})
+    assert "review" not in out["answers"]["kind"] and out["answers"]["covered"]["review"] is True
+    srv.cal["task_thresholds"] = {"classify": {"0.01": 0.5, "0.05": 0.5}}
+    out, = decide(srv, {"state": "s", "questions": {"kind": KIND}})
+    assert out["answers"]["kind"]["review"] is True
+
+
+def test_defer_rules():
+    assert D.not_automated({"0.01": False, "0.05": None}) and not D.not_automated({"0.01": False, "0.05": True})
+    assert D.not_automated(False) and not D.not_automated(True) and not D.not_automated({})
+    assert D.defer_action({"type": "act", "costs": {"wrong": 1, "defer": 2}}) == "defer"
+    assert D.defer_action({"type": "act", "costs": {"a": {}, "human": {}}}) == "human"
+    assert D.defer_action({"type": "act", "costs": {"a": {}, "b": {}}, "defer_action": "b"}) == "b"
+    assert D.defer_action({"type": "choice"}) is None
+    verify = {"type": "verify", "claims": {"x": {"automated": {"0.05": True}}, "y": {"automated": {"0.05": None}}}}
+    assert D.deferred(verify) and not D.deferred({"type": "verify", "claims": {"x": {"automated": {"0.05": True}}}})
+    assert D.deferred({"type": "extract", "fields": {"total": {"automated": {"0.05": False}}}})
+    assert not D.deferred({"type": "compress", "kept": []})
+
+
 def test_without_the_sample_no_answer_changes(tmp_path, engine):  # noqa: F811
     plain = decide(served(tmp_path, log=False), BODY)[0]
     logged = decide(served(tmp_path), BODY)[0]

@@ -7,8 +7,10 @@ A line (one per request, as before) also holds:
   and "group": the request body's own fields, null when it has none;
 - "serving": what the decisions were served with: model, revision, adapter, mode, layout, orders and the sha256 of
   the calibration file (null without one), so labels are joined only to decisions of one configuration;
-- per answer "review_p": the probability that basal-serve sent the decision to a person: 1 when it deferred (abstain,
-  a deferred act, a task answer not automated), the --review-sample rate when it was automated (0 without the flag);
+- per answer "review_p": the probability that basal-serve sent the decision to a person: 1 when it deferred (abstain;
+  an act whose action is the defer action, with or without max_error; a task answer, or one of its claims or fields,
+  automated at none of its max_error targets, a decision of a task taking its task answer's), the --review-sample rate
+  when it was automated (0 without the flag);
 - "review_sample" (--review-sample): {"p": the rate, "in": whether this request was drawn};
 - "request" (--log-requests): the request body as received, so the line can become a labelled request again. It holds
   the state in plain text: in most uses personal data. Off by default. Its images and audio ("media", and the
@@ -74,11 +76,39 @@ def drawn(key, ident, rate, content=None):
     return int.from_bytes(h[:8], "big") / 2 ** 64 < rate
 
 
-def deferred(answer):
-    """Whether basal-serve sent this answer to a person: abstain (max_error), a deferred act, a task answer that is not
-    automated."""
-    return isinstance(answer, dict) and (answer.get("abstain") is True or answer.get("deferred") is True
-                                         or answer.get("automated") is False)
+def defer_action(question):
+    """The defer action of an act question as basal-serve reads it (act_spec): its defer_action, else "defer" or
+    "human" among its costs; None for another question."""
+    if not isinstance(question, dict) or question.get("type") != "act":
+        return None
+    costs = question.get("costs") if isinstance(question.get("costs"), dict) else {}
+    return question.get("defer_action") or next((a for a in ("defer", "human") if a in costs), None)
+
+
+def not_automated(flags):
+    """A task answer's `automated` (a bool, or {max_error: true | false | null}) that lets it be used at no target: false,
+    or false or null (no certificate) at every target."""
+    if isinstance(flags, bool):
+        return not flags
+    return isinstance(flags, dict) and bool(flags) and not any(v is True for v in flags.values())
+
+
+def deferred(answer, question=None):
+    """Whether basal-serve sent this answer to a person: abstain (max_error); an act whose action is the defer action
+    (deferred with max_error, or the cheapest without: question gives the defer action); a task answer, or one of a
+    verify answer's claims or an extract answer's fields, automated at none of its targets (not_automated)."""
+    if not isinstance(answer, dict):
+        return False
+    if answer.get("abstain") is True or answer.get("deferred") is True:
+        return True
+    d = defer_action(question)
+    if d is not None and answer.get("type") == "act" and answer.get("action") == d:
+        return True
+    if "automated" in answer and not_automated(answer["automated"]):
+        return True
+    parts = {"verify": answer.get("claims"), "extract": answer.get("fields")}.get(answer.get("type"))
+    return isinstance(parts, dict) and any(isinstance(x, dict) and "automated" in x and not_automated(x["automated"])
+                                           for x in parts.values())
 
 
 def body_field(body, name):
@@ -97,9 +127,9 @@ def review_of(body, request_id, rate=None, key=None, content=None):
             "in": bool(rate) and drawn(key, own if own is not None else rid, rate, content)}
 
 
-def review_p(answer, review):
+def review_p(answer, review, question=None):
     """The probability that this decision went to a person: 1 deferred, else the sample's rate (0 without one)."""
-    return 1.0 if deferred(answer) else float(review["rate"] or 0.0)
+    return 1.0 if deferred(answer, question) else float(review["rate"] or 0.0)
 
 
 def calibration_sha256(path):

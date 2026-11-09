@@ -3286,7 +3286,7 @@ class Server:
                                             self.request_sha256(orig) if rate else None)
         if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
             out = await rank.decide(self, body, review)  # (its requests take this request's draw)
-            self.mark_review(out, review)
+            self.mark_review(out, review, orig["questions"])
             return out
         pol = body.get("early_exit")
         pol = None if pol is None else str(pol)
@@ -3348,26 +3348,27 @@ class Server:
                 a2 = out2["answers"]
                 for k in ("input_tokens", "branches"):
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
-        if self.log and log:  # (before finish, which turns the decisions into the task answers)
-            self.log_decision(body, {"answers": {**out["answers"], **(a2 or {})}}, review, orig, part)
+        decisions = {**out["answers"], **(a2 or {})}  # (the log's: before finish turns them into the task answers)
         if plans:  # the task answers from their decision answers
             out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None), a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+        if self.log and log:  # (a task's decisions take the review probability of its task answer)
+            self.log_decision(body, {"answers": decisions}, review, orig, part, final=out["answers"])
         out = await self.second_readout(orig, out, qs, log)
         if gates:  # (after a second readout: the gates read the answers the request gets)
             skipped = skip_answers(out["answers"], gates, qs)
             if skipped:
                 out["usage"]["skipped"] = skipped
-        self.mark_review(out, review)
+        self.mark_review(out, review, orig["questions"])
         return out
 
     @staticmethod
-    def mark_review(out, review):
+    def mark_review(out, review, questions):
         """--review-sample: a drawn request's automated answers go to a person ("review": true); its deferred ones go
-        anyway."""
+        anyway (decision_log.deferred, with each answer's question)."""
         if review is not None and review["in"]:
-            for a in out["answers"].values():
-                if isinstance(a, dict) and not decision_log.deferred(a):
+            for name, a in out["answers"].items():
+                if isinstance(a, dict) and not decision_log.deferred(a, questions.get(name)):
                     a["review"] = True
 
     async def second_readout(self, body, out, qs, log=True):
@@ -3591,7 +3592,7 @@ class Server:
             payload += [media, body.get("lang")]
         return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
-    def log_decision(self, body, out, review=None, request=None, part=None):
+    def log_decision(self, body, out, review=None, request=None, part=None, final=None):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
         feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
         request_sha256: the sha256 of the request's state and questions, and of its media and language when it has
@@ -3613,10 +3614,18 @@ class Server:
             if isinstance(v, (list, tuple)):
                 return [finite(x) for x in v]
             return v
+        questions = body.get("questions") if isinstance(body.get("questions"), dict) else {}
+        final = final or {}
+
+        def review_p(k, a):  # (a task's decision <task>::<part>: as its task answer, which says whether it is automated)
+            task = k.split(tasks.SEP, 1)[0]
+            if k not in final and tasks.SEP in k and task in final:
+                return decision_log.review_p(final[task], review)
+            return decision_log.review_p(a, review, questions.get(k))
         rec = {"ts": time.time(), "model": self.name, "request_sha256": h, "reviewed": None,
                "answers": {k: {**{f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
                                                                       "tools", "probabilities", "confidence")},
-                               "review_p": decision_log.review_p(a, review)}
+                               "review_p": review_p(k, a)}
                            for k, a in out["answers"].items()},
                "request_id": review["request_id"], "id": review["id"], "group": review["group"],
                "serving": getattr(self, "log_serving", None) or {"model": self.name}}
