@@ -39,6 +39,16 @@ def test_one_gemm_kernel_for_both_formats():
     assert fp8block.grid is int8block.grid is blockquant.grid
 
 
+def test_the_block_gemm_addresses_rows_as_multiples_of_the_tiles_only_where_they_divide():
+    """The kernel's ALIGNED path takes the row strides as (K // 128) * 128 and (N // BN) * BN, which are K and N only
+    where the tiles divide them: the launch passes it from aligned(), and any other K or N keeps the strides as they
+    are."""
+    assert blockquant.aligned(5376, 16384) and blockquant.aligned(21504, 5376) and blockquant.aligned(128, 128)
+    assert not blockquant.aligned(320, 256) and not blockquant.aligned(256, 192) and not blockquant.aligned(64, 128)
+    src = inspect.getsource(blockquant.BlockFormat._build)
+    assert "ALIGNED=aligned(K, N)" in src
+
+
 def test_fuse_makes_the_layers_views_of_one_weight():
     torch.manual_seed(0)
     mods = [torch.nn.Linear(16, n, bias=False) for n in (8, 4, 4)]

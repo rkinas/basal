@@ -5,10 +5,12 @@ slices in fp32 (the tensor cores' FP8 accumulator never sums more than 128 produ
 scales (one scale per output row of the weight and per token of the input), which failed the port gate on
 basal-omni-1.1-max by 0.0001 (2-10 options at margin >= 0.2, 20 Oct).
 
-The GEMM: on Hopper flashinfer's SM90 block-scaled kernel (DeepGEMM's, compiled on first use of a shape; it quantises
-the bf16 activations itself) when flashinfer is installed: 1.0-1.45x cuBLAS bf16 on 1.1-max / ultra shapes (H100, 20
-Oct). Elsewhere one Triton kernel with fixed tiles (128 x 128 x 128, no split of the reduction: a row's output does
-not depend on the other rows), which is correct but not faster than bf16 (0.6-0.9x on the H100).
+The GEMM: on Hopper flashinfer's SM90 block-scaled kernel (DeepGEMM's, compiled with nvcc on first use of a shape; it
+quantises the bf16 activations itself) when flashinfer is installed: 1.05-1.7x cuBLAS bf16 at ultra's shapes, the same
+bits from one process to the next and a row's output independent of the other rows (flashinfer 0.7.3, H100, 10 Nov).
+Elsewhere one Triton kernel with fixed tiles (128 x 128 x 128, no split of the reduction: a row's output does not
+depend on the other rows): at ultra's shapes and 1,000 rows or more 0.75-0.95x cuBLAS bf16 on the H100, 1.1-1.45x on an
+RTX PRO 6000 Blackwell.
 
 The blocks, the Triton GEMM and the layer are basal/blockquant.py's, shared with --mode int8 (FP8: the format
 FORMAT, values saturated to +-448 and cast to e4m3).

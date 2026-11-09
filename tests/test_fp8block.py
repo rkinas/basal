@@ -1,6 +1,8 @@
 """Block-scaled FP8 (basal/fp8block.py, --mode fp8 on basal-omni): 128 x 128 weight blocks and 1 x 128
 activation tiles with their own scales; on CPU the GEMM's maths dequantised, on CUDA the Triton kernel (equal to it,
 and the same output for a row whatever the rows around it)."""
+import re
+
 import pytest
 import torch
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig
@@ -146,6 +148,70 @@ def test_kernel_equals_the_maths_and_ignores_the_other_rows(M):
     alone = fp8block.gemm(qa[-1:], sa[-1:], q, s, torch.bfloat16)
     many = fp8block.gemm(torch.cat([qa, qa]), torch.cat([sa, sa]), q, s, torch.bfloat16)
     assert torch.equal(alone[0], many[M - 1]) and torch.equal(many[M - 1], many[2 * M - 1])
+
+
+def _wide(ttgir):
+    """True when a compiled kernel has a blocked layout giving each thread 16 consecutive FP8 values of a row."""
+    return bool(re.search(r"sizePerThread = \[(1, 16|16, 1)\]", ttgir))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_compiled_gemm_loads_16_bytes_when_k_is_a_symbol(tmp_path, monkeypatch):
+    """A compiled layer with K as a symbol (dynamic shapes; basal-omni-1.0-ultra's o_proj in --mode fp8 on an H100,
+    K = s // 4 in Inductor's code): Inductor then compiles the GEMM without knowing that K divides by 16, and with K as
+    the row stride that kernel loaded every operand byte by byte (about 25x slower; ultra in block FP8 ran at 0.39x
+    bf16's speed). The kernel Inductor compiles must load 16 bytes at a time, and give the bits of the eager GEMM."""
+    from torch._inductor import config
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path / "triton"))
+    torch._dynamo.reset()
+    torch.manual_seed(0)
+    x = torch.randn(77, 384, device="cuda", dtype=torch.bfloat16)
+    w, ws = fp8block.quantize(torch.randn(256, 384, device="cuda") / 32)
+    q, s = fp8block.FORMAT.act_quant_ops(x)
+    f = torch.compile(lambda q, s, w, ws: fp8block.gemm(q, s, w, ws, torch.bfloat16), dynamic=True)
+    with config.patch(compile_threads=1):  # (compiled in this process, into tmp_path)
+        y = f(q, s, w, ws)
+    torch._dynamo.reset()
+    assert torch.equal(y, fp8block.gemm(q, s, w, ws, torch.bfloat16))
+    irs = [p.read_text() for p in tmp_path.rglob("kernel.ttgir")]
+    assert irs and all(_wide(ir) for ir in irs)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_kernel_takes_the_aligned_strides_only_where_the_tiles_divide():
+    """Inside a compiled layer Inductor can pass K as a symbol of unknown divisibility (basal-omni-1.0-ultra's o_proj
+    in --mode fp8): with K itself as the row stride Triton then loaded every operand byte by byte. The ALIGNED path
+    (strides (K // 128) * 128, (N // BN) * BN) compiles to 16-byte loads whatever Triton knows of K and gives the bits
+    of the kernel that knows K. A K that is not a multiple of 128 takes the strides as they are."""
+    from basal import blockquant
+
+    def run(kernel, q, s, w, ws, aligned):
+        (M, K), N = q.shape, w.shape[0]
+        c = torch.empty(M, N, device="cuda", dtype=torch.bfloat16)
+        k = kernel[blockquant.grid(M, N)](q, s, w, ws, c, M, N, K, BK=128, INT=False, ALIGNED=aligned,
+                                          num_stages=fp8block.CONFIG["num_stages"], **blockquant.TILES)
+        return c, k.asm["ttgir"]
+
+    torch.manual_seed(0)
+    known, symbol = blockquant._kernel(), blockquant._kernel(do_not_specialize=("M", "N", "K"))
+    x = torch.randn(77, 384, device="cuda", dtype=torch.bfloat16)
+    w, ws = fp8block.quantize(torch.randn(256, 384, device="cuda") / 32)
+    q, s = fp8block.FORMAT.act_quant_ops(x)
+    y, ir = run(known, q, s, w, ws, True)
+    y_sym, ir_sym = run(symbol, q, s, w, ws, True)
+    y_old, ir_old = run(symbol, q, s, w, ws, False)
+    assert _wide(ir) and _wide(ir_sym) and not _wide(ir_old)  # (the unaligned path, K unknown: byte loads)
+    assert torch.equal(y_sym, y) and torch.equal(y_old, y) and torch.equal(fp8block.gemm(q, s, w, ws, torch.bfloat16), y)
+    # K = 320: two whole 128-deep slices of a 320-wide row; the op keeps the stride 320 (the aligned path would read
+    # rows 256 apart)
+    qr = (torch.randn(77, 320, device="cuda") * 8).to(fp8block.E4M3)
+    wr = (torch.randn(256, 320, device="cuda") * 8).to(fp8block.E4M3)
+    sr, wsr = torch.rand(77, 2, device="cuda") + 0.5, torch.rand(2, 2, device="cuda") + 0.5
+    assert not blockquant.aligned(320, 256)
+    y_r = fp8block.gemm(qr, sr, wr, wsr, torch.bfloat16)
+    assert torch.equal(y_r, run(known, qr, sr, wr, wsr, False)[0])
+    assert not torch.equal(y_r, run(known, qr, sr, wr, wsr, True)[0])
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and fp8block.sm90()), reason="Hopper with flashinfer")

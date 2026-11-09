@@ -301,12 +301,30 @@ refuses them for every other basal-omni model before any weight is loaded.
 | bf16 layers | the first and the last 2 decoder layers (`--fp8-bf16-layers`), embeddings and head | the same |
 | top answer as bf16 (calibration test) | 99.3% | 97.6% |
 | error of the answers accepted at the 1% target | 0.57% (bf16 0.47%) | 0.72% |
-| speed | H100: 8.1 decisions/s single (bf16 6.0, 1.35x), 5.9 questions/s with several per request (1.23x); 52.9 GB peak at 16 clients (bf16 74.1 GB) | RTX PRO 6000 Blackwell: scoring 2.3x faster than bf16 on the same GPU |
+| speed (one question over a ~1.5k-token state, 1 / 8 clients) | H100, the documented install: 5.3 / 5.2 requests/s (bf16 6.1 / 5.9, 0.87x; 2.3 / 2.4 before 3.0); with flashinfer (below): 7.7 / 7.5 (1.26x). RTX PRO 6000 Blackwell: 2.7 / 2.4 (bf16 2.25 / 2.1, 1.2x). 52.9 GB peak at 16 clients on the H100 (bf16 74.1 GB) | RTX PRO 6000 Blackwell: scoring 2.3x faster than bf16 on the same GPU |
 
 Both kept the paired check against bf16 that a quantised mode has to pass (accepted answers at the 1% and 5% targets,
 with confidence bounds), NVFP4 by a narrow margin. Use block FP8 when ultra has to fit one 80 GB GPU with room for
 traffic; use NVFP4 when throughput on Blackwell matters more than the last half point of accuracy. `--nvfp4-scope mlp`
 quantises the MLP only (1.6x); it was not better than the full variant.
+
+Block FP8's GEMM is basal's own Triton kernel unless flashinfer is installed on a Hopper GPU: then it is flashinfer's
+SM90 block-scaled kernel (DeepGEMM's), which is faster than bf16 on the H100 where the Triton kernel is not (table).
+Neither the `fp8` extra nor the container image installs it:
+
+- **Install it in the same command as torch**, so that both are resolved together:
+  `uv pip install torch==2.11.0 torchvision==0.26.0 flashinfer-python==0.7.3 --index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match`.
+  Installed on its own, flashinfer-python 0.7.3 replaced torch 2.11.0 with 2.15.0 and Triton 3.6.0 with 3.9.0.
+- **It needs nvcc**: its kernels are compiled at first use with the CUDA toolkit's nvcc (on `PATH`, in `CUDA_HOME` or
+  in `/usr/local/cuda`), which the image's CUDA base does not include.
+- Two cold starts with it gave byte-identical answers, and its GEMM gives a row the same bits whatever the rows around
+  it. Its answers are not the Triton kernel's: it quantises the activations itself.
+
+Before 3.0, block FP8 ran at 2.3 / 2.4 requests/s on the H100 without flashinfer (0.39x bf16). There one projection's
+layer was compiled with its input width as a symbol, and the Triton kernel compiled for it read its operands one byte
+at a time (about 25x slower than the other projections' kernels at 1,000 rows and more). 3.0's kernel addresses its
+rows as multiples of 128 and loads 16 bytes at a time there too, with the same answers to the bit. `--mode int8` runs
+the same kernel: 2.3 / 2.4 requests/s on the H100 before, 5.2 / 5.1 now.
 
 The state cache is off in block FP8: `--state-cache-gb` is not used there (a warning at start-up), since continuing a
 cached state gave NaN answers on ultra (H100). Requests are then served as without the cache. The 2.5.0 notes

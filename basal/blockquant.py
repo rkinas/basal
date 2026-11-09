@@ -60,15 +60,23 @@ def reference(q, s, w, ws, dtype):
     return (x @ y.t()).to(dtype)
 
 
-def _kernel():
+def aligned(K, N, config=TILES):
+    """True when the block GEMM can address its rows as multiples of the tiles (K % 128 == 0 and N % BN == 0: every
+    weight fits() keeps): its launches then pass ALIGNED, else the kernel takes K and N as they are. A plain bool
+    (inside a compiled layer K can be a symbol: the test is then a guard on its divisibility)."""
+    return bool(K % BLOCK == 0) and bool(N % config["BN"] == 0)
+
+
+def _kernel(do_not_specialize=()):
     """The block GEMM's Triton kernel (one for every format; INT: int8 operands, each slice's product exact in
-    int32)."""
+    int32). do_not_specialize: arguments Triton compiles without knowing their divisibility (tests: as Inductor passes
+    a size it holds as a symbol)."""
     import triton
     import triton.language as tl
 
-    @triton.jit
+    @triton.jit(do_not_specialize=do_not_specialize)
     def kernel(a, a_s, b, b_s, c, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
-               GROUP_M: tl.constexpr, INT: tl.constexpr):
+               GROUP_M: tl.constexpr, INT: tl.constexpr, ALIGNED: tl.constexpr):
         # a [M, K], a_s [M, K / BK]; b [N, K] (both K-major, as Hopper's FP8 MMA takes them), b_s [N / BK, K / BK];
         # c [M, N]. Programs in groups of GROUP_M row tiles (weight tiles reused from L2); rows past M read row
         # (r mod M) and are not stored.
@@ -84,8 +92,15 @@ def _kernel():
         ra = (rm % M).to(tl.int64)
         rk = tl.arange(0, BK)
         nk = K // BK
-        ap = a + ra[:, None] * K + rk[None, :]
-        bp = b + rn.to(tl.int64)[None, :] * K + rk[:, None]
+        if ALIGNED:
+            # K = nk * BK and N = nn * BN (aligned(), on the host): the row strides as multiples of BK and BN, so Triton
+            # knows every row starts 16-byte aligned and moves 16 bytes at a time, also where Inductor passes K or N
+            # as a symbol of unknown divisibility (with K itself, that variant loaded every operand byte by byte)
+            sk, sn = nk * BK, nn * BN
+        else:
+            sk, sn = K, N
+        ap = a + ra[:, None] * sk + rk[None, :]
+        bp = b + rn.to(tl.int64)[None, :] * sk + rk[:, None]
         asp = a_s + ra * nk
         bsp = b_s + (rn // BK) * nk
         acc = tl.zeros((BM, BN), dtype=tl.float32)
@@ -100,7 +115,7 @@ def _kernel():
             bp += BK
             asp += 1
             bsp += 1
-        cp = c + rm.to(tl.int64)[:, None] * N + rn[None, :]
+        cp = c + rm.to(tl.int64)[:, None] * sn + rn[None, :]
         tl.store(cp, acc.to(c.dtype.element_ty), mask=(rm < M)[:, None])
 
     return kernel
@@ -155,8 +170,8 @@ class BlockFormat:
             N = w.shape[0]
             c = torch.empty((M, N), dtype=dtype, device=q.device)
             if M:
-                wrap_triton(kernel)[grid(M, N)](q, s, w, ws, c, M, N, K, BK=BLOCK, INT=integer, num_stages=stages,
-                                                **TILES)
+                wrap_triton(kernel)[grid(M, N)](q, s, w, ws, c, M, N, K, BK=BLOCK, INT=integer,
+                                                ALIGNED=aligned(K, N), num_stages=stages, **TILES)
             return c
 
         return op
