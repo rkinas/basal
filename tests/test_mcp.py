@@ -188,6 +188,32 @@ def test_bridge_forwards_over_http_and_reports_errors():
     assert r.is_error and "422" in r.content[0].text and "unknown question type: guess" in r.content[0].text
 
 
+def test_a_bridge_timeout_tells_the_agent_what_happened():
+    """str() of httpx's timeouts is empty: past basal-mcp --timeout the agent saw "Error executing tool decide: " and
+    nothing to act on. Now the server, the time and the flag; a connection error names its type."""
+    def silent(request):
+        raise httpx.ReadTimeout("", request=request)
+
+    decide = mcp_server.remote("http://basal:8000", timeout=0.5, transport=httpx.MockTransport(silent))
+    r = call(mcp_server.build(decide), "decide", {"state": "s", "question": "q?", "type": "noul"})
+    assert r.is_error and r.content[0].text.endswith(
+        "the basal server at http://basal:8000 did not answer within 0.5 s (basal-mcp --timeout; ReadTimeout)")
+
+    def refused(request):
+        raise httpx.ConnectError("All connection attempts failed", request=request)
+
+    decide = mcp_server.remote("http://basal:8000", transport=httpx.MockTransport(refused))
+    r = call(mcp_server.build(decide), "decide", {"state": "s", "question": "q?", "type": "noul"})
+    assert r.is_error and r.content[0].text.endswith(
+        "the basal server at http://basal:8000: ConnectError: All connection attempts failed")
+
+    async def mute(body):
+        raise RuntimeError()
+
+    r = call(mcp_server.build(mute), "decide", {"state": "s", "question": "q?", "type": "noul"})
+    assert r.is_error and r.content[0].text.endswith(": RuntimeError")  # (an exception without a message: its type)
+
+
 def test_bridge_model_option_names_the_model_in_every_request():
     seen = []
 

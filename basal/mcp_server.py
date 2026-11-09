@@ -148,7 +148,8 @@ def build(decide, model="basal", models=None, navigate=None):
         try:
             return await decide(body)
         except Exception as e:  # noqa: BLE001
-            raise ToolError(str(e)) from e  # the message of the HTTP API's error, so the agent can fix its call
+            # the message of the HTTP API's error, so the agent can fix its call (an exception without one: its type)
+            raise ToolError(str(e) or type(e).__name__) from e
 
     @tool
     async def decide_one(
@@ -316,7 +317,7 @@ def http(server, host, models=None, navigate=None):
 
 def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
     """decide over HTTP for the bridge: POST <url>/v1/systemone (with `model` when given, and the bearer api_key); the
-    server's error message on HTTP errors."""
+    server's error message on HTTP errors, and what failed when there is no answer (a timeout: --timeout)."""
     import httpx
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -325,7 +326,13 @@ def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
     async def decide(body):
         if model is not None:
             body = {"model": model, **body}
-        r = await client.post("/v1/systemone", json=body)
+        try:
+            r = await client.post("/v1/systemone", json=body)
+        except httpx.TimeoutException as e:  # (str() of httpx's timeouts is empty: the agent saw no reason)
+            raise ValueError(f"the basal server at {url} did not answer within {timeout} s (basal-mcp --timeout; "
+                             f"{type(e).__name__})") from None
+        except httpx.HTTPError as e:
+            raise ValueError(f"the basal server at {url}: {type(e).__name__}: {e}") from None
         if r.status_code != 200:
             try:
                 msg = r.json()["error"]
