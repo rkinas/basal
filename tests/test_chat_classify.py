@@ -133,6 +133,24 @@ def test_the_none_phrases_still_add_the_0_option(said):
     assert list(crit) == ["1", "2", "0"]
 
 
+def test_a_numbered_list_in_the_text_is_not_read_when_the_system_has_the_options():
+    s1, crit = chat.to_systemone(chat_body(system="1. late delivery\n2. double charge\n3. other",
+                                           user="1. my order is late\n2. I was charged twice"))
+    assert crit == {"1": "late delivery", "2": "double charge", "3": "other"}
+    assert s1["state"] == "1. my order is late\n2. I was charged twice"
+
+
+def test_a_user_message_with_two_numbered_lists_is_refused():
+    """Without a list in the system messages the user message's list is the options; a user message with two lists
+    (the template's and one in the text it classifies) is refused, not read by its first or last list."""
+    user = "Text:\n1. my order is late\n2. I was charged twice\n\nCategories:\n1. Billing\n2. Shipping\n3. Other"
+    r = post(server(), {"model": "m", "messages": [{"role": "user", "content": user}]})
+    assert r.status_code == 400 and "2 numbered lists" in r.json()["error"]["message"]
+    assert r.json()["error"]["param"] == "messages"
+    _, crit = chat.to_systemone(chat_body(system="", user="Categories:\n1. Billing\n2. Shipping\nText: where is it?"))
+    assert list(crit) == ["1", "2"]  # (one list: read as before)
+
+
 def test_a_zero_in_the_text_to_classify_is_no_none_option():
     _, crit = chat.to_systemone(chat_body(system="1. paid\n2. unpaid", user="Balance: 0, nothing is due."))
     assert "0" not in crit

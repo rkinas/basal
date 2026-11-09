@@ -329,7 +329,11 @@ What it reads, and nothing else:
 - **The options:** the first numbered list of the system messages, else of the last user message: one option per
   line, `1. text`, `1) text`, `(1) text`, `1: text`, `1 - text`, `[1] text` or `1 = text`, numbered from 1 without a
   gap (blank lines between them are fine), at least two and at most what the model takes (255; 10 for
-  prompt-format-1 models, 20 in `ollama` mode). A `0.` line in the list is the "none" option.
+  prompt-format-1 models, 20 in `ollama` mode). A `0.` line in the list is the "none" option. **Put the options in a
+  system message:** the user message is also the text to classify, and a numbered list in it (a customer's "1. my
+  order is late / 2. I was charged twice") is read as the options when the system messages hold none. A user message
+  with two or more lists is refused then (which one is the options is not clear), but one with a single list is
+  taken: a template whose only per-line list is the text's own gets the text's options.
 - **"0" (none):** also an option when the prompt says to answer 0 for none ("or 0 if none fits", "answer 0 when no
   category applies", "jeśli żadna nie pasuje, odpowiedz 0"), read outside the list (and, when the list is in the system
   messages, not in the text to classify), from whole words ("mother" or "brake" is no "other" or "brak"). `"basal": {"none": true}` or `false` in the request decides it instead.

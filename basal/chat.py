@@ -17,8 +17,9 @@ argmax of a calibrated `choice` question, in the shape of a chat completion whos
                 and the options read; usage counts the prompt's tokens and 1 completion token
 
 Refused with OpenAI's error object (HTTP 400): "stream", n > 1, tools or functions, a response_format other than text,
-a message that is not system / user (one classification turn, no history), image or audio parts, and a prompt
-without such a list. "model", temperature, top_p, max_tokens, seed, stop and user are accepted and do not matter: the
+a message that is not system / user (one classification turn, no history), image or audio parts, a prompt without
+such a list, and a user message with several lists when the system messages have none (which one is the options is
+not clear: the text to classify may hold a list of its own). "model", temperature, top_p, max_tokens, seed, stop and user are accepted and do not matter: the
 answer is the decision's argmax."""
 import math
 import re
@@ -58,13 +59,12 @@ def _text(content, where):
     return "\n".join(out)
 
 
-def options(text):
-    """The numbered list of a prompt -> ({"1": text, ...} in order, the "0" item's text or None, the text without the
-    list's lines), or (None, None, text): the first run of lines numbered 1, 2, ... without a gap (blank lines may
-    stand between them; a "0" item may come first or last), with at least two numbered from 1."""
-    lines = text.split("\n")
-    run, best = [], None
-    for i, line in enumerate(lines + ["<end>"]):
+def lists(text):
+    """Every numbered list of a text, in order: each a run of lines numbered 1, 2, ... without a gap (blank lines may
+    stand between them; a "0" item may come first or last), with at least two numbered from 1 -> [[(line index,
+    number, text), ...], ...]."""
+    out, run = [], []
+    for i, line in enumerate(text.split("\n") + ["<end>"]):
         if not line.strip():
             continue
         m = ITEM.match(line)
@@ -73,9 +73,16 @@ def options(text):
             run.append((i, n, m.group(4)))
             continue
         if sum(1 for _, k, _ in run if k) >= 2:
-            best = run
-            break
+            out.append(run)
         run = [(i, n, m.group(4))] if m and n in (0, 1) else []
+    return out
+
+
+def options(text):
+    """The numbered list of a prompt -> ({"1": text, ...} in order, the "0" item's text or None, the text without the
+    list's lines), or (None, None, text): its first list (lists)."""
+    lines, found = text.split("\n"), lists(text)
+    best = found[0] if found else None
     if best is None:
         return None, None, text
     taken = {i for i, _, _ in best}
@@ -120,7 +127,11 @@ def to_systemone(body, max_options=255):
     instr, state = "\n".join(system), user[-1]
     opts, zero, rest = options(instr)
     where_opts = "system"
-    if opts is None:
+    if opts is None:  # (the user message's list: the only one it holds, which the text to classify might be)
+        if len(lists(state)) > 1:
+            raise DecisionsError(f"the user message holds {len(lists(state))} numbered lists, and which one is the "
+                                 "options is not clear: put the options in a system message (a numbered list in the "
+                                 "text to classify is then never read as options)", "messages")
         opts, zero, rest = options(state)
         where_opts = "user"
     if opts is None:
