@@ -319,9 +319,11 @@ benchmarking a GPU.
   - per question `review_p`: the probability that basal-serve sent the decision to a person. It is 1 when it
     deferred, the `--review-sample` rate when it was automated, and 0 without that option. Deferred are: `abstain`;
     an `act` whose action is its defer action, deferred by `max_error` or the cheapest without it; and a task answer
-    automated at none of its targets (its `automated` false or null, without a certificate, at every `max_error`;
-    for `verify` and `extract`, any claim or field so). A task's decisions (`<name>::<part>`) take their task
-    answer's, and the same rule decides which answers of a drawn request get `"review": true`.
+    whose `automated` is false at one `max_error` target and true at none (for `verify` and `extract`, any claim or
+    field so). A task answer without a task certificate (`automated` null at every target) is not deferred:
+    basal-serve sends it to no one and its client decides, so it gets the rate, and a drawn one gets `"review":
+    true`. A task's decisions (`<name>::<part>`) take their task answer's, and the same rule decides which answers of
+    a drawn request get `"review": true`.
 
   The file is created with mode 0600, and an existing one is made 0600.
 - `--log-requests` (3.0; off by default; needs `--log-decisions`) also stores every request body in the log, as

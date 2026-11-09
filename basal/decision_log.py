@@ -9,8 +9,9 @@ A line (one per request, as before) also holds:
   the calibration file (null without one), so labels are joined only to decisions of one configuration;
 - per answer "review_p": the probability that basal-serve sent the decision to a person: 1 when it deferred (abstain;
   an act whose action is the defer action, with or without max_error; a task answer, or one of its claims or fields,
-  automated at none of its max_error targets, a decision of a task taking its task answer's), the --review-sample rate
-  when it was automated (0 without the flag);
+  not automated at one of its max_error targets and automated at none, a decision of a task taking its task answer's;
+  an answer with no task certificate, automated null at every target, is not deferred: basal-serve sends it to no
+  one, its client decides), the --review-sample rate otherwise (0 without the flag);
 - "review_sample" (--review-sample): {"p": the rate, "in": whether this request was drawn};
 - "request" (--log-requests): the request body as received, so the line can become a labelled request again. It holds
   the state in plain text: in most uses personal data. Off by default. Its images and audio ("media", and the
@@ -86,17 +87,22 @@ def defer_action(question):
 
 
 def not_automated(flags):
-    """A task answer's `automated` (a bool, or {max_error: true | false | null}) that lets it be used at no target: false,
-    or false or null (no certificate) at every target."""
+    """A task answer's `automated` (a bool, or {max_error: true | false | null}) that sends it to a person: false, or
+    false at one target and true at none. Null (no task certificate, at every target or as the value) is no deferral:
+    basal-serve sends such an answer to no one, and its client decides."""
     if isinstance(flags, bool):
         return not flags
-    return isinstance(flags, dict) and bool(flags) and not any(v is True for v in flags.values())
+    if not isinstance(flags, dict):
+        return False
+    vals = list(flags.values())
+    return any(v is False for v in vals) and not any(v is True for v in vals)
 
 
 def deferred(answer, question=None):
     """Whether basal-serve sent this answer to a person: abstain (max_error); an act whose action is the defer action
     (deferred with max_error, or the cheapest without: question gives the defer action); a task answer, or one of a
-    verify answer's claims or an extract answer's fields, automated at none of its targets (not_automated)."""
+    verify answer's claims or an extract answer's fields, not automated at a target and at none automated
+    (not_automated; null, without a certificate, is not deferred)."""
     if not isinstance(answer, dict):
         return False
     if answer.get("abstain") is True or answer.get("deferred") is True:
