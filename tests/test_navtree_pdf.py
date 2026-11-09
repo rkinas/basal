@@ -186,6 +186,20 @@ def test_without_the_extra_a_pdf_says_what_to_install(tmp_path, monkeypatch):
     assert not out.exists()
 
 
+def test_a_pypdf_the_isolated_reader_does_not_see_is_named_not_the_install_line(tmp_path, monkeypatch):
+    """pypdf found here only through PYTHONPATH or the user site: the reader child (python -I) answers "no pypdf",
+    and the message says where this process found it and where the reader needs it, not "install the extra"."""
+    p = manual(tmp_path)
+    monkeypatch.setattr(P.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a[0], 0, '{"error": "nopypdf"}',
+                                                                                          ""))
+    import pypdf
+    with pytest.raises(P.PDFError, match=r"manual\.pdf: the PDF reader runs isolated \(python -I: no PYTHONPATH, no "
+                                         r"user site\) and has no pypdf, which this process finds in ") as e:
+        P.read(p)
+    assert str(P.Path(pypdf.__file__).parent.parent) in str(e.value) and sys.prefix in str(e.value)
+    assert "PDF input needs the pdf extra" not in str(e.value)
+
+
 def test_the_cli_takes_the_limits(tmp_path):
     p = make_pdf(tmp_path / "long.pdf", [[f"Page {i}."] for i in range(3)])
     out = tmp_path / "tree.jsonl"

@@ -24,7 +24,8 @@ LIMITS = {"max_mb": 100, "max_pages": 2000, "seconds": 300, "page_chars": 100_00
 OUTLINE = 10_000  # outline entries kept (titles cut at 200 characters, depth at most 6)
 
 # The child: only the standard library and pypdf (no basal), started isolated (-I: no current folder, no PYTHON*
-# variables), its answer one JSON object on stdout.
+# variables such as PYTHONPATH, no user site), its answer one JSON object on stdout. A pypdf this process finds only
+# through PYTHONPATH or the user site is not the child's: read() says so (_isolated) instead of the install line.
 _CHILD = r'''
 import json, logging, sys
 a = json.loads(sys.argv[1])
@@ -119,8 +120,19 @@ class PDFError(ValueError):
 
 
 def available():
-    """None when pypdf imports here, else the install hint."""
+    """None when pypdf imports here (this process: its PYTHONPATH and user site too), else the install hint."""
     return None if importlib.util.find_spec("pypdf") is not None else INSTALL
+
+
+def _isolated():
+    """The child's "no pypdf": the install line, or, when this process has pypdf (found through PYTHONPATH or the user
+    site, which the isolated child does not read), where it is and where the reader needs it."""
+    spec = importlib.util.find_spec("pypdf")
+    if spec is None:
+        return INSTALL
+    where = Path(spec.origin).parent.parent if spec.origin else "PYTHONPATH or the user site"
+    return (f"the PDF reader runs isolated (python -I: no PYTHONPATH, no user site) and has no pypdf, which this "
+            f"process finds in {where}; install it into {sys.prefix}: uv pip install \"basal-engine[pdf]\"")
 
 
 def read(path, **limits):
@@ -157,7 +169,7 @@ def read(path, **limits):
     if error is None:
         return {"pages": out["pages"], "outline": [tuple(x) for x in out["outline"]], "unreadable": out["unreadable"]}
     raise PDFError(f"{path}: " + {
-        "nopypdf": INSTALL,
+        "nopypdf": _isolated(),
         "encrypted": "encrypted with a password: give an unencrypted copy" + (f" ({out['why']})" if out.get("why")
                                                                               else ""),
         "pages": f"{out.get('pages')} pages, more than the {lim['max_pages']} a PDF may have (--pdf-max-pages)",
