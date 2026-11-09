@@ -2004,7 +2004,7 @@ class Server:
                                   fp8_scaling=getattr(a, "fp8_scaling", "auto"))
                 if not why and (a.quant or quant) == "fp8":  # block FP8: the gated shapes, with its own calibration
                     meta = resolve(a.model, a.revision, metadata_only=True)
-                    why = gdn_fp8_shape_refused(meta)
+                    why = gdn_fp8_shape_refused(meta, getattr(a, "fp8_scaling", "auto"))
                     if not why and getattr(a, "quant_load", "gpu") != "gpu":
                         why = "--quant-load cpu: basal-omni (Gemma 4) only; a Qwen3.5 model is quantised on the GPU"
                     why = why or gdn_fp8_calibration_refused(meta, a)

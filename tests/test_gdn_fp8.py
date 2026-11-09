@@ -118,22 +118,55 @@ def test_exact_fp8_values_give_the_exact_product():
 
 # the whole forward
 
-def test_the_fp8_forward_stays_close_to_bf16_and_answers_like_it():
+def test_exact_row_fp8_values_give_the_exact_product():
+    """Row scaling: weights whose rows and activations whose tokens e4m3 holds exactly (each row's largest value 448 x a
+    power of two) go through _linr unchanged, so it is exactly x @ w.T; row_quantize gives each row the scale of its
+    own amax, so the parts of a merged weight keep their own scales."""
+    torch.manual_seed(0)
+    w = torch.randn(256, 256).clamp(-400, 400).to(torch.float8_e4m3fn).float()
+    w[:, 0] = 448.0
+    w = w * 2.0 ** -6
+    w[128:] *= 2.0 ** 5  # (the second part of a merged weight, at another scale)
+    x = torch.randn(4, 256).clamp(-400, 400).to(torch.float8_e4m3fn).float()
+    x[:, 0] = 448.0
+    x = x * 2.0 ** -3
+    q, s = gdn_module.row_quantize(w)
+    assert s.shape == (1, 256) and torch.equal(s[0, :128], torch.full((128,), 2.0 ** -6))
+    assert torch.equal(s[0, 128:], torch.full((128,), 2.0 ** -1))
+    assert torch.equal(gdn_module._linr(x, (q, s)), x @ w.t())
+
+
+@pytest.mark.parametrize("scaling", ["block", "row"])
+def test_the_fp8_forward_stays_close_to_bf16_and_answers_like_it(scaling):
     """The FP8 graph forward against the unquantised one (float64: no rounding but FP8's): close layer after layer
     (each FP8 product is off by a few percent on random weights), through every pass of the engine too."""
     ref = tiny(dtype=torch.float64)
     with torch.no_grad():
         want = Qwen35Graph(ref).forward(ids())
-    got = Qwen35Graph(tiny(dtype=torch.float64), fp8=True, keep=0).forward(ids())
-    # (measured: cosine 0.9965, relative error 0.083 over 6 layers of random weights; a wrong scale or a dropped
-    # padding row would leave neither)
+    got = Qwen35Graph(tiny(dtype=torch.float64), fp8=True, keep=0, scaling=scaling).forward(ids())
+    # (measured, block: cosine 0.9965, relative error 0.083 over 6 layers of random weights; a wrong scale or a
+    # dropped part would leave neither)
     assert F.cosine_similarity(got.flatten(), want.flatten(), 0) > 0.99 and (got - want).norm() < 0.15 * want.norm()
     assert not torch.equal(got, want)  # (FP8 did run)
 
 
-def test_the_build_and_its_answers_are_deterministic():
+def test_row_fp8_layers_keep_their_merges_and_b_a_in_bf16():
+    """Row scaling: the same projections as block FP8, merged as in bf16 (every row its own scale), the modules' parts
+    RowFP8Linear views of the merged weight, b and a bf16."""
+    m = tiny()
+    g = Qwen35Graph(m, fp8=True, keep=1, scaling="row")
+    assert g.fp8 == 4 * 4 and g.scaling == "row"
+    q, s, ba = g.args[2]["w_in"]
+    assert q.dtype == torch.float8_e4m3fn and q.shape == (512, 128) and s.shape == (1, 512) and ba.shape == (4, 128)
+    a = m.model.layers[2].linear_attn
+    assert type(a.in_proj_qkv) is gdn_module.RowFP8Linear and a.in_proj_qkv.weight.data_ptr() == q.data_ptr()
+    assert type(a.in_proj_b) is torch.nn.Linear and type(m.model.layers[4].self_attn.k_proj) is gdn_module.RowFP8Linear
+
+
+@pytest.mark.parametrize("scaling", ["block", "row"])
+def test_the_build_and_its_answers_are_deterministic(scaling):
     """Two FP8 builds of the same weights: the same FP8 values and scales, and bit-identical hidden states."""
-    a, b = Qwen35Graph(tiny(), fp8=True, keep=0), Qwen35Graph(tiny(), fp8=True, keep=0)
+    a, b = (Qwen35Graph(tiny(), fp8=True, keep=0, scaling=scaling) for _ in range(2))
     for x, y in zip(a.args, b.args):
         for k in ("w_in", "w_qkv", "out", "o"):
             if k in x:
@@ -175,14 +208,17 @@ def fp8_allowed(monkeypatch):
     monkeypatch.setattr(gdn_module, "fp8_refused", lambda: None)
 
 
+@pytest.mark.parametrize("scaling", ["auto", "row"])
 def test_the_engine_answers_in_fp8_close_to_bf16_with_the_state_cache_and_the_long_lane(monkeypatch, tmp_path,
-                                                                                       fp8_allowed):
-    """GraphBackend of a Qwen3.5 model with --mode fp8: its two passes, the state cache (a cached root answers as the
-    computed one) and the long lane (uncompiled FP8 layers) give the answers of the main lane, close to bf16's."""
+                                                                                       fp8_allowed, scaling):
+    """GraphBackend of a Qwen3.5 model with --mode fp8 (auto: block for now; row): its two passes, the state cache (a
+    cached root answers as the computed one) and the long lane (uncompiled FP8 layers) give the answers of the main
+    lane, close to bf16's."""
     tiny(tmp_path / "tiny")
     bf16 = gdn_backend(monkeypatch, tmp_path / "tiny").run_shared(GROUPS)
-    be = gdn_backend(monkeypatch, tmp_path / "tiny", quant="fp8", fp8_bf16_layers=0, state_cache_gb=0.01)
-    assert be.net.fp8 == 4 * len(LAYERS) and be.fp8_scaling == "block"
+    be = gdn_backend(monkeypatch, tmp_path / "tiny", quant="fp8", fp8_bf16_layers=0, state_cache_gb=0.01,
+                     fp8_scaling=scaling)
+    assert be.net.fp8 == 4 * len(LAYERS) and be.fp8_scaling == be.net.scaling == {"auto": "block"}.get(scaling, scaling)
     cut = [len(ROOT), len(ROOT), None, 30]
     groups = [(p, i, c) if c else (p, i) for (p, i), c in zip(GROUPS, cut)]
     first = be.run_shared(groups)
@@ -197,36 +233,40 @@ def test_the_engine_answers_in_fp8_close_to_bf16_with_the_state_cache_and_the_lo
 
 def test_fp8_is_refused_at_shapes_that_did_not_pass_the_gate(monkeypatch, tmp_path):
     """--mode fp8 on Qwen3.5: refused in one line naming the gate, before any weight is read, at every shape not in
-    GDN_FP8_SHAPES (none yet); a gated shape, or BASAL_EXPERIMENTAL_GDN_FP8=1 (the gate's runs), passes."""
+    GDN_FP8_SHAPES of its scaling (none yet; auto is block); a gated shape, or BASAL_EXPERIMENTAL_GDN_FP8=1 (the gate's
+    runs), passes."""
     monkeypatch.delenv("BASAL_EXPERIMENTAL_GDN_FP8", raising=False)
     d = write_config(tmp_path / "q", {"model_type": "qwen3_5_text", "layer_types": [GDN, ATT], "hidden_size": 2048,
                                       "num_hidden_layers": 24})
     why = fp8_shape_refused(d)
     assert why == ("--mode fp8 on Qwen3.5 (block FP8 at load time) passed its accuracy gate on no Qwen3.5 model yet; "
                    "this model (hidden size 2048, 24 layers) is refused. Serve it with --mode fast (bf16), or its FP8 "
-                   "checkpoint with --mode vllm") and GDN_FP8_SHAPES == {}
-    with pytest.raises(ValueError, match="passed its accuracy gate on no Qwen3.5 model yet"):  # (before the load)
-        GraphBackend(str(d), quant="fp8")
-    monkeypatch.setitem(GDN_FP8_SHAPES, (2048, 24), "basal-omni nano (2B)")
-    assert fp8_shape_refused(d) is None
-    monkeypatch.setattr(gdn_module, "GDN_FP8_SHAPES", {(4096, 32): "basal-omni max (9B)"})
+                   "checkpoint with --mode vllm") and GDN_FP8_SHAPES == {"block": {}, "row": {}}
+    assert "(row FP8 at load time) passed its accuracy gate on no Qwen3.5 model yet" in fp8_shape_refused(d, "row")
+    for scaling in ("auto", "row"):
+        with pytest.raises(ValueError, match="passed its accuracy gate on no Qwen3.5 model yet"):  # (before the load)
+            GraphBackend(str(d), quant="fp8", fp8_scaling=scaling)
+    monkeypatch.setitem(GDN_FP8_SHAPES["block"], (2048, 24), "basal-omni nano (2B)")
+    assert fp8_shape_refused(d) is None and fp8_shape_refused(d, "block") is None
+    assert "(row FP8 at load time)" in fp8_shape_refused(d, "row")  # (each scaling its own gate)
+    monkeypatch.setattr(gdn_module, "GDN_FP8_SHAPES", {"block": {(4096, 32): "basal-omni max (9B)"}, "row": {}})
     assert "passed its accuracy gate on basal-omni max (9B); this model (hidden size 2048" in fp8_shape_refused(d)
     monkeypatch.setenv("BASAL_EXPERIMENTAL_GDN_FP8", "1")
-    assert fp8_shape_refused(d) is None
+    assert fp8_shape_refused(d) is None and fp8_shape_refused(d, "row") is None
 
 
-@pytest.mark.parametrize("args, said", [
-    ([], "passed its accuracy gate on no Qwen3.5 model yet"),
-    (["--fp8-scaling", "row"], "--fp8-scaling row: Qwen3.5 (Gated DeltaNet) models take block FP8 only"),
-    (["--quant-load", "cpu"], "--quant-load cpu: basal-omni (Gemma 4) only"),
+@pytest.mark.parametrize("args, bypass, said", [
+    ([], False, "(block FP8 at load time) passed its accuracy gate on no Qwen3.5 model yet"),
+    (["--fp8-scaling", "row"], False, "(row FP8 at load time) passed its accuracy gate on no Qwen3.5 model yet"),
+    (["--quant-load", "cpu"], True, "--quant-load cpu: basal-omni (Gemma 4) only"),
 ])
-def test_the_server_refuses_fp8_on_qwen35_before_the_download(monkeypatch, tmp_path, args, said):
+def test_the_server_refuses_fp8_on_qwen35_before_the_download(monkeypatch, tmp_path, args, bypass, said):
     monkeypatch.delenv("BASAL_EXPERIMENTAL_GDN_FP8", raising=False)
     monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
     d = write_config(tmp_path / "q", {"model_type": "qwen3_5_text", "layer_types": [GDN, ATT], "hidden_size": 2048,
                                       "num_hidden_layers": 24})
-    if args:
+    if bypass:
         monkeypatch.setenv("BASAL_EXPERIMENTAL_GDN_FP8", "1")
 
     def resolve(name, revision=None, metadata_only=False):
@@ -244,7 +284,7 @@ def test_fp8_on_qwen35_needs_its_own_calibration(monkeypatch, tmp_path):
     monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
     monkeypatch.setattr(server_module, "fp8_refused", lambda: None)
-    monkeypatch.setitem(GDN_FP8_SHAPES, (2048, 24), "basal-omni nano (2B)")
+    monkeypatch.setitem(GDN_FP8_SHAPES["block"], (2048, 24), "basal-omni nano (2B)")
     d = write_config(tmp_path / "q", {"model_type": "qwen3_5_text", "layer_types": [GDN, ATT], "hidden_size": 2048,
                                       "num_hidden_layers": 24})
 
@@ -272,5 +312,6 @@ def test_fp8_on_qwen35_needs_its_own_calibration(monkeypatch, tmp_path):
 def test_other_quantisations_stay_refused_for_qwen35():
     for quant in ("nvfp4", "int8"):
         assert gdn_module.refused(quant, device=False).startswith(f"--mode {quant} is not available for Qwen3.5")
-    assert gdn_module.refused("fp8", device=False) is None
+    for scaling in ("auto", "block", "row"):
+        assert gdn_module.refused("fp8", device=False, fp8_scaling=scaling) is None
     assert gdn_module.refused(None, device=False) is None
