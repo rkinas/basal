@@ -23,6 +23,11 @@ uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v2.8.0.tar.gz"
 ```
 
+**`--mode fast` needs a C compiler on the host**, as in 2.x: Triton builds the launcher of its kernels with it. 3.0
+says so at start, before the model downloads, instead of failing inside Triton after the load. Install one with
+`sudo apt install gcc libc6-dev`, or, without root, `uv pip install ziglang` with `CC` set to a script that runs
+`python -m ziglang cc` ([INSTALL](INSTALL.md#nvidia-gpu-the-basal-engine-recommended)).
+
 When both are installed, `basal-serve`, `basal-router` and `basal-calibrate` say so in one line at start; the fix is
 `pip uninstall basal basal-engine` (uv: `uv pip uninstall basal basal-engine`), then installing `basal-engine` again.
 The extras keep their names (`basal-engine[fp8]`, `[media]`, `[mlx]`, `[mcp]`, ...), and 3.0 adds `[pdf]`.

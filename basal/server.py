@@ -162,6 +162,36 @@ def default_mode(model=None, revision=None):
     return "eager"
 
 
+COMPILER_FIX = ("install one: sudo apt install gcc libc6-dev; or, without root, uv pip install ziglang and set CC to a "
+                "script that runs python -m ziglang cc (docs/INSTALL.md)")
+
+
+def compiler_refused(mode, model=None, revision=None, env=None, which=None, platform=None):
+    """None, or the one line that refuses a start whose engine runs Triton on a Linux host without a C compiler.
+    Triton (torch.compile in the compiled modes, flash-linear-attention in Qwen3.5's CUDA graph engine, the strix
+    kernels) builds the launcher of its kernels when it first runs them, with $CC, else gcc or clang on PATH
+    (triton/runtime/build.py; CC is one program, run without a shell). Without one the start failed inside Triton,
+    after the model had downloaded and loaded. A check of PATH only (shutil.which): nothing is compiled here. Windows
+    is left out (triton-windows brings its own compiler), and macOS has no Triton."""
+    import shutil
+    which = which or shutil.which
+    if not (platform or sys.platform).startswith("linux"):
+        return None
+    kind, _, comp = MODES[mode]
+    if not (comp or kind == "strix" or kind in ("graph", "exit") and model is not None and _gdn(model, revision)):
+        return None
+    cc = (os.environ if env is None else env).get("CC")
+    if cc:
+        if which(cc):
+            return None
+        why = f"CC={cc!r} is not a program on PATH (Triton runs it as one command, without a shell)"
+    elif which("gcc") or which("clang"):
+        return None
+    else:
+        why = "CC is unset and there is no gcc or clang on PATH"
+    return f"basal: --mode {mode} builds Triton kernels, which needs a C compiler: {why}; {COMPILER_FIX}"
+
+
 def _config_unreadable(probe, model, e):
     """The warning for a model whose config.json a probe could not read: the probe answers its default, the cause
     (a permission error, a full disk) is no longer swallowed with it."""
@@ -4484,6 +4514,9 @@ def main():
     refuse_lean_flex(a.lean, a.tree)  # before default_mode, which resolves the model on CUDA GPUs without FA3
     a.mode = a.mode or default_mode(a.model, a.revision)
     validate_quant(a.mode, a.quant)
+    why = compiler_refused(a.mode, a.model, a.revision)  # (before the model downloads and loads, not inside Triton)
+    if why:
+        raise SystemExit(why)
     a.mcp_navigation = mcp_navigation(a)  # (before the model loads: the tree and its settings are checked first)
     import uvicorn
 

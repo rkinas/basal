@@ -320,7 +320,7 @@ def main(argv=None):
                     help="write into the local model directory, as prepared/<key> (to ship with the model: basal-serve "
                          "--prepared auto finds it there, also in the model's Hugging Face repository)")
     a, rest = ap.parse_known_args(argv)
-    from .server import MODES, Server, add_engine_args, default_mode, parser, refuse_lean_flex
+    from .server import MODES, Server, add_engine_args, compiler_refused, default_mode, parser, refuse_lean_flex
     s = parser().parse_args(rest + ["--prepared", "off"])  # (this start compiles what a later one loads)
     if a.into_model and (a.out or not Path(s.model).is_dir()):
         raise SystemExit("--into-model: give --model as a local model directory, without --out")
@@ -332,6 +332,9 @@ def main(argv=None):
     if kind not in ("graph", "exit") or not comp:
         raise SystemExit(f"basal-prepare: --mode {s.mode} compiles nothing to prepare (the CUDA graph engine's "
                          "compiled modes: fast, fp8, nvfp4, ...)")
+    why = compiler_refused(s.mode, s.model, s.revision)  # (as basal-serve: before the model loads)
+    if why:
+        raise SystemExit(why)
     defaults = vars(add_engine_args(argparse.ArgumentParser()).parse_args([]))
     keyed = ("model", "revision", "mode", "dtype", "attn", "prepared")  # (mode, dtype and attention are in the key)
     flags = {k: v for k, v in sorted(vars(s).items()) if k in defaults and k not in keyed and v != defaults[k]}

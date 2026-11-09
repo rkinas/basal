@@ -88,6 +88,19 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
   `basal-engine` needs (`import basal` then finds an empty package). `basal-serve`, `basal-router` and
   `basal-calibrate` print a warning at start while both are installed: then `uv pip uninstall basal basal-engine` and
   install `basal-engine` again.
+- **A C compiler on the host for `--mode fast`** (and `fast-exit`, `fp8`, `nvfp4`, `int8`, and basal-omni-pico's
+  flash-linear-attention in any CUDA graph mode): Triton builds the launcher of its kernels with the host's C compiler
+  at the first start. A minimal Ubuntu or a slim container has none; `basal-serve` then refuses to start, before the
+  model downloads, and says so. Install one with `sudo apt install gcc libc6-dev` (or `build-essential`). Without
+  root, zig's compiler from PyPI works. Triton runs `CC` as one program, without a shell, so point it at a small
+  script:
+
+  ```bash
+  uv pip install ziglang
+  printf '#!/bin/sh\nexec "%s" -m ziglang cc "$@"\n' "$(command -v python)" > ~/basal-env/bin/zig-cc
+  chmod +x ~/basal-env/bin/zig-cc
+  export CC=~/basal-env/bin/zig-cc      # in the shell that starts basal-serve
+  ```
 - **Use a fresh environment on cloud GPU images.** Their system Python often ships a `torchvision` built for another
   torch, which breaks `transformers` ("operator torchvision::nms does not exist"). The text models do not need
   torchvision (the `basal-engine[media]` extra for basal-omni installs it).
