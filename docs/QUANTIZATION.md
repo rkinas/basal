@@ -357,12 +357,13 @@ no basal model ships in it: you write the port from a bf16 checkpoint with the s
 not faster at 4B, and it changes more decisions than bf16 does.
 
 > **Quality warning.** On a development 4B Qwen3.5 checkpoint, the port gave the top answer of the same checkpoint in
-> bf16 under vLLM on 98.6% of 35,008 decisions, and at the 5% error target it automated 1.57 points fewer of the `noul`
-> decisions (80.6% -> 79.0%, 95% interval -3.00 to -0.14 points). Keeping every `down_proj` in bf16 recovered the
-> pooled share but not `noul` (also -1.57 points), and cost 0.93 accuracy points on the agent-action items (95%
-> interval -1.67 to -0.27). The model's `CALIBRATION.json` was fitted in bf16 and is not certified for the port: fit
-> its own before automating decisions with it. For decisions that must match bf16, serve bf16 (`--mode fast`, or
-> `--mode vllm` on the bf16 checkpoint).
+> bf16 under vLLM on 98.6% of 35,008 decisions. At the 5% error target it automated 1.57 points fewer of the `noul`
+> decisions (80.6% -> 79.0%, 95% interval -3.00 to -0.14 points), and at the 1% target the error of the `noul`
+> decisions it automated rose from 0.36% to 1.02%. Keeping every `down_proj` in bf16 recovered the pooled share but
+> not `noul` (again -1.57 points at 5%, 0.98% error at 1%), and cost 0.93 accuracy points on the agent-action items
+> (95% interval -1.67 to -0.27). The model's `CALIBRATION.json` was fitted in bf16 and is not certified for the
+> port: fit its own before automating decisions with it. For decisions that must match bf16, serve bf16 (`--mode
+> fast`, or `--mode vllm` on the bf16 checkpoint).
 
 **The format** (what vLLM reads):
 
@@ -456,18 +457,21 @@ them. Speed: `basal-loadtest
 | checkpoint on disk / weights in GPU memory | 7.9 GB / 7.94 GiB | 7.9 GB / - | 4.6 GB / 4.66 GiB | 5.3 GB / 5.34 GiB |
 | top answer as the reference | - | 99.74% | 98.63% | 98.70% |
 | automated at 1%, pooled (error) | 60.66% (0.60%) | 60.75% (0.67%) | 61.48% (0.81%) | 62.15% (0.66%) |
+| automated at 1%, `noul` (error) | 39.86% (0.36%) | 39.57% (0.36%) | 42.00% (1.02%, +0.66 pt [-0.03, +1.72]) | 43.71% (0.98%, +0.62 pt [-0.06, +1.65]) |
 | automated at 5%, pooled (error) | 84.43% (4.08%) | 84.74%, +0.32 pt [+0.05, +0.63] (4.06%) | 83.66%, -0.77 pt [-1.40, -0.09] (4.27%) | 84.65%, +0.23 pt [-0.41, +0.86] (4.12%) |
 | automated at 5%, choice (error) | 93.22% (3.99%) | 93.15% (3.92%) | 93.52% (4.22%) | 93.67% (4.13%) |
 | automated at 5%, `noul` (error) | 80.57% (4.61%) | 81.71%, +1.14 pt [+0.43, +2.00] (4.72%) | 79.00%, -1.57 pt [-3.00, -0.14] (4.70%, +0.09 pt [+0.01, +0.19]) | 79.00%, -1.57 pt [-2.86, -0.43] (4.52%) |
 | automated at 5%, `score` | 29.52% | 29.52% | 23.49%, -6.02 pt [-9.64, -2.41] | 35.54%, +6.02 pt [+2.41, +9.64] |
 | accuracy, agent-action items (1,501) | 91.54% | 91.47%, -0.07 pt [-0.40, +0.27] | 91.07%, -0.47 pt [-1.13, +0.13] | 90.61%, -0.93 pt [-1.67, -0.27] |
+| accuracy, English test set (1,479) | 70.99% | 70.93%, -0.07 pt [-0.47, +0.34] | 70.72%, -0.27 pt [-1.01, +0.54] | 70.45%, -0.54 pt [-1.28, +0.20] |
 | accuracy, the calibration set (7,468) | 89.86% | 89.82% | 89.65% | 89.65% |
 | decisions/s at 1 / 2 / 4 / 8 clients (FlashInfer's kernel) | 26.3 / 29.4 / 33.2 / 39.8 | not measured | 20.0 / 21.5 / 27.7 / 41.2 | 21.3 / 22.8 / 29.2 / 41.2 |
 | p50, one client | 37.6 ms | - | 50.1 ms | 47.5 ms |
 
 The agent-action items are 1,501 choice decisions on the next action (in games, web pages, JSON tool calls and agent
-traces); no other set's accuracy interval lay below 0 for either port. `score` has 166 held-out decisions, so its ±6
-points are 10 decisions either way.
+traces), and the English test set 1,479 choice, `noul` and `score` decisions across many domains; no other set's
+accuracy interval lay below 0 for either port. `score` has 166 held-out decisions, so its ±6 points are 10 decisions
+either way.
 
 Why, and what to check before you serve it:
 
@@ -487,8 +491,9 @@ Why, and what to check before you serve it:
   (`FlashInferFp8DeepGEMMDynamicBlockScaledKernel`); on another, in the same environment, it chose it too and stopped
   at start-up with "FlashInfer backend is not available": FlashInfer's kernels were disabled there (no
   `flashinfer-cubin` package, and no nvcc and ninja to build them).
-  `VLLM_DISABLED_KERNELS=FlashInferFp8DeepGEMMDynamicBlockScaledKernel` makes it take DeepGEMM's (`DeepGemmFp8BlockScaledMMKernel`), which the shares and accuracies above were read with.
-  The two kernels round differently, and FlashInfer's was not checked against bf16.
+  `VLLM_DISABLED_KERNELS=FlashInferFp8DeepGEMMDynamicBlockScaledKernel` makes it take DeepGEMM's
+  (`DeepGemmFp8BlockScaledMMKernel`), which the shares and accuracies above were read with. The two kernels round
+  differently, and FlashInfer's was not checked against bf16.
 - **DeepGEMM needs nvcc 12.9 or newer.** It compiles its kernels when vLLM starts (about 2,000 shapes on a first
   start), with the toolkit in `CUDA_HOME`; with CUDA 12.8 vLLM stops with "NVCC version must be at least 12.9". Point
   `CUDA_HOME` and `PATH` at a 12.9 or newer toolkit (we used 13.0).
