@@ -345,9 +345,9 @@ What it reads, and nothing else:
   tokens and 1 completion token. `model`, `temperature`, `top_p`, `max_tokens`, `seed`, `stop` and `user` are
   accepted and change nothing: the answer is the decision's most probable option.
 - **Refused** with OpenAI's error object (HTTP 400, `invalid_request_error`, `param` naming the field): `stream`,
-  `n` other than 1, `tools` / `functions`, a `response_format` other than `{"type": "text"}`, a message that is not
-  system / developer / user (one classification turn: no assistant turns or few-shot history), image or audio parts,
-  and a prompt without such a list. Any other chat request is not a classification prompt and answers 400 the same
+  `n` other than 1 (null is 1), `tools` / `functions`, a `response_format` other than `{"type": "text"}`, a message
+  that is not system / developer / user (one classification turn: no assistant turns or few-shot history), image or
+  audio parts, a prompt without such a list, and a user message with several (above). Any other chat request is not a classification prompt and answers 400 the same
   way. The errors made before the route (401, 403, 413, and basal-router's own 502, 503 and 504) have OpenAI's
   shape too, as on `/v1/decisions`.
 

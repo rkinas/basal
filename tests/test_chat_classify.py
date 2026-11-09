@@ -151,6 +151,12 @@ def test_a_user_message_with_two_numbered_lists_is_refused():
     assert list(crit) == ["1", "2"]  # (one list: read as before)
 
 
+def test_n_null_is_the_default():
+    r = post(server(), chat_body(n=None))
+    assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "1"
+    assert post(server(), chat_body(n=1)).status_code == 200
+
+
 def test_a_zero_in_the_text_to_classify_is_no_none_option():
     _, crit = chat.to_systemone(chat_body(system="1. paid\n2. unpaid", user="Balance: 0, nothing is due."))
     assert "0" not in crit

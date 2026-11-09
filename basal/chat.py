@@ -97,7 +97,7 @@ def to_systemone(body, max_options=255):
     for k, why in REFUSED.items():
         if body.get(k) not in (None, False, [], {}):
             raise DecisionsError(why, k)
-    if body.get("n", 1) != 1:
+    if body.get("n") not in (None, 1):  # (null: the default, as OpenAI reads it)
         raise DecisionsError("n must be 1: the answer is the decision's argmax", "n")
     k = body.get("top_logprobs")
     if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
