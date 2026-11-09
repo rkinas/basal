@@ -326,6 +326,21 @@ export type Traced<O, A> = O extends { trace: true } ? (A extends object ? A & {
 export type AnswersOf<Q extends Questions, O = {}> = { [K in keyof Q]: Shaped<O, AnswerFor<Q[K]>> | null };
 /** An answer A of decide() and the methods built on it, as the call's options O shape it (`errors`, `trace`). */
 export type Shaped<O, A> = Traced<O, PerQuestion<O, A>>;
+/** Whether failOpen may answer a call with options O of a client made with options C: the call's own failOpen
+ *  function, else (unless the call gives failOpen: false) the client's. The types see a failOpen given as a
+ *  function where the client is made or called; one inside an object typed BasalOptions is not seen. */
+export type MayFailOpen<C, O> = O extends { failOpen: false } ? false
+  : O extends { failOpen: (...args: never[]) => unknown } ? true
+  : C extends { failOpen: (...args: never[]) => unknown } ? true : false;
+/** An answer failOpen may have given: the caller's own, so null for a question it leaves out, and without the trace
+ *  `trace: true` gives a server's answer (optional here). */
+export type FailOpenShaped<O, A> = (O extends { trace: true } ? PerQuestion<O, A> & { trace?: QuestionTrace }
+  : PerQuestion<O, A>) | null;
+/** The answer of a one-question method (choice, yesNo, score) of a client made with options C, called with O. */
+export type CallAnswer<C, O, A> = MayFailOpen<C, O> extends true ? FailOpenShaped<O, A> : Shaped<O, A>;
+/** The answers of decide() of a client made with options C, called with O. */
+export type DecideAnswersOf<C, Q extends Questions, O = {}> = MayFailOpen<C, O> extends true
+  ? { [K in keyof Q]: FailOpenShaped<O, AnswerFor<Q[K]>> } : AnswersOf<Q, O>;
 /** The answers in request()'s response with options O (the trace is the response's own `trace`). */
 export type ResponseAnswersOf<Q extends Questions, O = {}> = { [K in keyof Q]: PerQuestion<O, AnswerFor<Q[K]>> | null };
 

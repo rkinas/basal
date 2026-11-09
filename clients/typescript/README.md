@@ -125,6 +125,9 @@ await basal.decide(ticket, questions, { failOpen: false });       // this call t
   response that is not JSON, a timeout, a network error); a request the server refuses as it is (422, 401 / 403 and
   other 4xx) still throws, as do `request()`, `models()`, `capabilities()` and `health()`, and so does your own
   abort. It may be `async`; a call's own `failOpen` replaces the client's, and `false` turns it off for that call.
+  The types follow it: with a `failOpen` function (given to `new Basal({ failOpen })` or to the call), `yesNo`,
+  `choice`, `score` and `decide()` answer `... | null`, and with `trace: true` their `trace` is optional, since your
+  answers have none. A `failOpen` inside an object typed `BasalOptions` is not seen by the types.
 
 ## Edge runtimes
 

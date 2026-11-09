@@ -75,6 +75,23 @@ async function check(b: Basal) {
   await robust.capabilities(undefined, { timeout: 1 });
   // @ts-expect-error failOpen returns the answers by name
   new Basal({ failOpen: () => 5 });
+  // with failOpen (the client's or the call's) an answer may be null (a question it leaves out) and has no trace
+  const opened = new Basal({ failOpen: () => ({}) });
+  const fo = await opened.yesNo("s", "?");
+  ok<Equal<typeof fo, NoulAnswer | null>>();
+  // @ts-expect-error a fail-open answer may be null
+  const foNoul: number = fo.noul;
+  const foTraced = await opened.yesNo("s", "?", {}, { trace: true });
+  ok<Equal<typeof foTraced, (NoulAnswer & { trace?: QuestionTrace }) | null>>();
+  const foChoice = await opened.choice("s", "?", ["a", "b"]);
+  ok<Equal<typeof foChoice, ChoiceAnswer | FallbackChoiceAnswer | null>>();
+  const callOpened = await b.yesNo("s", "?", {}, { failOpen: () => ({}) });
+  ok<Equal<typeof callOpened, NoulAnswer | null>>();
+  const notOpened = await opened.yesNo("s", "?", {}, { failOpen: false });
+  ok<Equal<typeof notOpened, NoulAnswer>>();
+  const foDecide = await opened.decide("s", { y: { type: "noul", instructions: "?" } }, { trace: true });
+  ok<Equal<typeof foDecide.y, (NoulAnswer & { trace?: QuestionTrace }) | null>>();
+  void foNoul;
 
   // basal 3.0 servers: trace and errors per question shape the answers' types; files are Blobs; capabilities typed
   const Y = { y: { type: "noul", instructions: "?" } } as const;

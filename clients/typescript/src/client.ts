@@ -3,10 +3,11 @@ import { guard, route } from "./guard.js";
 import { PRESETS } from "./presets.js";
 import type {
   Answer,
-  AnswersOf,
+  CallAnswer,
   Capabilities,
   ChoiceAnswer,
   Criteria,
+  DecideAnswersOf,
   DecisionResponse,
   FallbackChoiceAnswer,
   Health,
@@ -21,7 +22,6 @@ import type {
   ResponseAnswersOf,
   RouteDecision,
   ScoreAnswer,
-  Shaped,
 } from "./types.js";
 
 /** What a decision call answers instead of throwing (`failOpen`): the answers by question name, from the error and the
@@ -263,7 +263,9 @@ function checkFailOpen(f: unknown, what: string): void {
     throw new TypeError(`${what}: a function (error, questions) => answers, not ${String(f)}`);
 }
 
-export class Basal {
+/** C: the options the client was made with, as written (`new Basal({ failOpen })`): with a failOpen function the
+ *  decision methods' answers may be null and without a trace (types.ts MayFailOpen). */
+export class Basal<C extends BasalOptions = {}> {
   readonly url: string;
   readonly origin: string;
   private readonly timeoutMs: number;
@@ -274,7 +276,7 @@ export class Basal {
   private readonly fetchImpl: typeof fetch;
   private readonly defaults: RequestOptions;
 
-  constructor(options: BasalOptions = {}) {
+  constructor(options: C = {} as C) {
     this.origin = (options.url ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
     this.url = `${this.origin}/v1/systemone`;
     this.timeoutMs = timeoutMs(options.timeout ?? 60);
@@ -383,15 +385,16 @@ export class Basal {
     state: unknown,
     questions: Q,
     options: O = {} as O,
-  ): Promise<AnswersOf<Q, O>> {
+  ): Promise<DecideAnswersOf<C, Q, O>> {
     const { failOpen, ...call } = options as DecideOptions;
     checkFailOpen(failOpen, "failOpen");
     try {
       const res = await this.request(state, questions, call);
       const traces = call.trace === true && res.trace && typeof res.trace === "object" ? res.trace : undefined;
-      if (!traces) return res.answers as AnswersOf<Q, O>;
+      if (!traces) return res.answers as DecideAnswersOf<C, Q, O>;
       return Object.fromEntries(Object.entries(res.answers).map(([k, a]) =>
-        [k, a && typeof a === "object" && traces[k] !== undefined ? { ...a, trace: traces[k] } : a])) as AnswersOf<Q, O>;
+        [k, a && typeof a === "object" && traces[k] !== undefined ? { ...a, trace: traces[k] } : a])) as
+        DecideAnswersOf<C, Q, O>;
     } catch (e) {
       const f = failOpen === undefined ? this.failOpen : failOpen || undefined;
       if (!f || !(e instanceof BasalError) || !failsOpen(e)) throw e;
@@ -399,7 +402,8 @@ export class Basal {
       if (!given || typeof given !== "object" || Array.isArray(given))
         throw new TypeError(`failOpen must return the answers by question name, not ${String(given)}`, { cause: e });
       const answers = { ...Object.fromEntries(Object.keys(questions).map((k) => [k, null])), ...given };
-      return Object.fromEntries(Object.entries(answers).map(([k, a]) => [k, complete(a)])) as AnswersOf<Q, O>;
+      return Object.fromEntries(Object.entries(answers).map(([k, a]) => [k, complete(a)])) as
+        DecideAnswersOf<C, Q, O>;
     }
   }
 
@@ -410,13 +414,14 @@ export class Basal {
     question: string,
     criteria: Criteria,
     extra: E = {} as E,
-  ): Promise<Shaped<E, ChoiceAnswer | FallbackChoiceAnswer>> {
+  ): Promise<CallAnswer<C, E, ChoiceAnswer | FallbackChoiceAnswer>> {
     const { coverage, max_error, option_keys, ...options } = extra as { coverage?: number; max_error?: number;
       option_keys?: "show" | "hide" } & DecideOptions;
     // basal-serve reads a list of keys as the map {key: null}; other servers need the map
     const crit = Array.isArray(criteria) ? Object.fromEntries(criteria.map((k) => [k, null])) : criteria;
     const q = defined({ type: "choice", instructions: question, criteria: crit, coverage, max_error, option_keys });
-    return (await this.decide(state, { q } as Questions, options))["q"] as Shaped<E, ChoiceAnswer | FallbackChoiceAnswer>;
+    return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, ChoiceAnswer |
+      FallbackChoiceAnswer>;
   }
 
   /** One yes/no question; `sides.yes` and `sides.no` describe the two outcomes (optional). */
@@ -425,13 +430,13 @@ export class Basal {
     question: string,
     sides: { yes?: string; no?: string } = {},
     extra: E = {} as E,
-  ): Promise<Shaped<E, NoulAnswer>> {
+  ): Promise<CallAnswer<C, E, NoulAnswer>> {
     const { coverage, max_error, ...options } = extra as { coverage?: number; max_error?: number } & DecideOptions;
     const criteria: Record<string, string> = {};
     if (sides.yes) criteria["true"] = sides.yes;
     if (sides.no) criteria["false"] = sides.no;
     const q = defined({ type: "noul", instructions: question, criteria, coverage, max_error });
-    return (await this.decide(state, { q } as Questions, options))["q"] as Shaped<E, NoulAnswer>;
+    return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, NoulAnswer>;
   }
 
   /** One score question; `levels` lowest first. */
@@ -440,10 +445,10 @@ export class Basal {
     question: string,
     levels: string[],
     extra: E = {} as E,
-  ): Promise<Shaped<E, ScoreAnswer>> {
+  ): Promise<CallAnswer<C, E, ScoreAnswer>> {
     const { coverage, max_error, ...options } = extra as { coverage?: number; max_error?: number } & DecideOptions;
     const q = defined({ type: "score", instructions: question, criteria: levels, coverage, max_error });
-    return (await this.decide(state, { q } as Questions, options))["q"] as Shaped<E, ScoreAnswer>;
+    return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, ScoreAnswer>;
   }
 
   /** The answers to a ready question set ("triage", "moderation", "compliance") about `state`. */
