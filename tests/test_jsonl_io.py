@@ -170,6 +170,27 @@ def test_a_link_is_followed_and_the_mode_kept(tmp_path):
     assert stat.S_IMODE(target.stat().st_mode) == 0o640
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_the_temp_file_is_private_from_its_creation(tmp_path):
+    """The temp file holds the new contents before the rename: it is made 0600 (and exclusively), whatever the
+    umask, so a 0600 file's replacement is never readable by others midway (it was 0644 under umask 022 until the
+    end). The file then gets the mode it replaces, or a new file the umask's (0644 here), as before."""
+    private, new = tmp_path / "private.jsonl", tmp_path / "new.jsonl"
+    private.write_text("old\n", encoding="utf-8")
+    os.chmod(private, 0o600)
+    mask = os.umask(0o022)
+    try:
+        for path, final in ((private, 0o600), (new, 0o644)):
+            with jsonl.atomic(path) as f:
+                f.write("sensitive\n")
+                f.flush()
+                assert stat.S_IMODE(os.stat(f.name).st_mode) == 0o600
+            assert stat.S_IMODE(path.stat().st_mode) == final and path.read_text(encoding="utf-8") == "sensitive\n"
+    finally:
+        os.umask(mask)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["new.jsonl", "private.jsonl"]  # (no temp file left)
+
+
 @pytest.mark.skipif(not os.path.exists("/dev/null"), reason="no /dev/null")
 def test_a_device_is_written_directly():
     jsonl.write("/dev/null", [{"a": 1}])

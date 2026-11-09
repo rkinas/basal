@@ -13,6 +13,7 @@ import math
 import os
 import secrets
 import shutil
+import stat
 from pathlib import Path
 
 from .textio import open_text, read_text
@@ -103,6 +104,17 @@ def finite(obj):
     return obj
 
 
+def _new_file_mode(directory):
+    """The mode a new file gets in directory under this process's umask (0644 under 022), read from a file made
+    there and removed: os.umask would set the process-wide mask to read it, under other threads' feet."""
+    probe = Path(directory) / f".mode.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+    try:
+        return stat.S_IMODE(os.stat(probe).st_mode)
+    finally:
+        probe.unlink()
+
+
 @contextlib.contextmanager
 def atomic(path):
     """A text file (UTF-8, "\n" line ends) that replaces `path` whole when the block ends: written into a temp file
@@ -117,12 +129,17 @@ def atomic(path):
     real = Path(os.path.realpath(path))
     tmp = real.with_name(f".{real.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
-        with open(tmp, "x", encoding="utf-8", newline="\n") as f:
+        # the temp file holds the new contents: private (0600) and our own (O_EXCL) from its creation, whatever the
+        # umask; it gets its final mode only once they are written
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+        with open(fd, "w", encoding="utf-8", newline="\n", closefd=True) as f:
             yield f
             f.flush()
             os.fsync(f.fileno())
         if real.exists():
             shutil.copymode(real, tmp)
+        else:
+            os.chmod(tmp, _new_file_mode(real.parent))
         os.replace(tmp, real)
     finally:
         with contextlib.suppress(FileNotFoundError):
