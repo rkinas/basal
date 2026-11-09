@@ -76,7 +76,10 @@ async function check(b: Basal) {
   await robust.guard("s", { kind: "output", timeout: 1, failOpen: () => ({}) });
   await robust.route("s", { timeout: 1 });
   await robust.preset("s", "triage", "en", undefined, { timeout: 1, failOpen });
-  await robust.health(undefined, { timeout: 1 });
+  const health = await robust.health(undefined, { timeout: 1 });
+  const longRunning: number | undefined = health.long?.running;  // (a server with a long lane)
+  const other: unknown = health["engine_call_s"];  // (fields a newer server adds)
+  void [longRunning, other];
   await robust.capabilities(undefined, { timeout: 1 });
   // @ts-expect-error failOpen returns the answers by name
   new Basal({ failOpen: () => 5 });

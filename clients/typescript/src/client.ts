@@ -494,8 +494,9 @@ export class Basal<C extends BasalOptions = {}> {
     return (await this.call("GET", "/v1/capabilities", undefined, signal, options.timeout)) as Capabilities;
   }
 
-  /** GET /health: how many decision requests run and wait; both 0: the server is idle. `options.timeout`: of this
-   *  call. */
+  /** GET /health: how many decision requests run and wait (`long`: those of the long lane); both 0: the server is
+   *  idle. Its 503 (still starting, or an engine call stalled) throws a BasalError "unavailable", as any 503 does.
+   *  `options.timeout`: of this call. */
   async health(signal?: AbortSignal, options: { timeout?: number } = {}): Promise<Health> {
     return (await this.call("GET", "/health", undefined, signal, options.timeout)) as Health;
   }

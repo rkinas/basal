@@ -158,7 +158,7 @@ Every failure throws a `BasalError` with `kind`, `status`, `detail` (the server'
 | kind | when | retryable |
 |---|---|---|
 | `validation` | HTTP 422: the request must change | no |
-| `unavailable` | HTTP 503: the GPU ran out of memory, or the server is still starting | yes |
+| `unavailable` | HTTP 503: the GPU ran out of memory (`OUT_OF_MEMORY`), the server is still starting, it has `--max-requests` in flight (`OVERLOADED`; behind basal-router also its own limits, or no replica ready), or an engine call stalled (`ENGINE_STALLED`, basal 3.0; `health()` throws it too, since `/health` answers 503 while it lasts) | yes |
 | `server` | HTTP 500 and any other status | only 429, 502 and 504 (a proxy or router in front, `--request-timeout`) |
 | `timeout`, `network` | no answer, or the response broke off (`timeout` covers the body too) | yes |
 

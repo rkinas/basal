@@ -419,10 +419,16 @@ export interface ModelInfo {
   [field: string]: unknown;
 }
 
+/** GET /health of a server that answers 200 ("ok"): health() throws a BasalError "unavailable" for its 503, while the
+ *  server starts or while an engine call is stalled ({"status": "stalled", "engine_call_s"}, basal 3.0). */
 export interface Health {
   status: string;
   running: number;
   queued: number;
+  /** A server with a long lane (--long-lane, basal 2.8): the requests among running and queued in that lane. */
+  long?: { running: number; queued: number };
+  /** Fields a newer server adds. */
+  [field: string]: unknown;
 }
 
 /** GET /v1/capabilities (basal 3.0): what the server takes; an empty list means it does not take that field. */
