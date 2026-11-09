@@ -315,7 +315,9 @@ benchmarking a GPU.
     `id` and `group` (the request body's own fields, null when it has none). The lines of a `rank` request share its
     `request_id`;
   - `serving`: `model`, `revision`, `adapter`, `mode`, `layout`, `orders` and `calibration_sha256` (the sha256 of
-    the calibration file in use, null without one);
+    the calibration file in use, null without one). A dual model's lines also have `dual_reading` (`--dual-reading`)
+    and `prefix_calibration_sha256`, the sha256 of its prefix reading's file (`CALIBRATION[.<engine>].<layout>.json`,
+    whose temperatures and thresholds its requests of several questions take; null when the main file serves both);
   - per question `review_p`: the probability that basal-serve sent the decision to a person. It is 1 when it
     deferred, the `--review-sample` rate when it was automated, and 0 without that option. Deferred are: `abstain`;
     an `act` whose action is its defer action, deferred by `max_error` or the cheapest without it; and a task answer

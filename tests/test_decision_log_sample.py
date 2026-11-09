@@ -340,3 +340,38 @@ def test_the_help_says_what_log_requests_stores(capsys):
         parser().parse_args(["--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "PRIVACY: the log then holds every state in plain text" in out
+
+
+DUAL = {"prompt": 2, "two_way": True,
+        "dual": {"modes": {"prefix_header": {"prefix_bidir": True, "layout": "header", "header_k": 4}}}}
+
+
+def dual_serving(tmp_path, model, header=None, *flags):
+    """The log's serving of a dual model (basal.json DUAL) with this CALIBRATION.header.json (None: none)."""
+    from tests.test_calibrate import SHIPPED
+    (model / "basal.json").write_text(json.dumps(DUAL), encoding="utf-8")
+    f = model / "CALIBRATION.header.json"
+    if header is None:
+        f.unlink(missing_ok=True)
+    else:
+        f.write_text(json.dumps(dict(SHIPPED, layout="header", **header)), encoding="utf-8")
+    srv = served(tmp_path, *flags)
+    assert srv.dual
+    return srv.log_serving, (hashlib.sha256(f.read_bytes()).hexdigest() if header is not None else None)
+
+
+def test_a_dual_models_prefix_calibration_is_in_the_serving_configuration(tmp_path, engine):  # noqa: F811
+    """A dual model's requests of several questions take their prefix reading's file (CALIBRATION.header.json): two
+    servers that differ only in that file, or in --dual-reading, log different serving configurations, which
+    basal-feedback keeps apart; a model that is not dual logs the fields of before."""
+    from basal.feedback import serving_key
+    plain = served(tmp_path).log_serving
+    assert set(plain) == {"model", "revision", "adapter", "mode", "layout", "orders", "calibration_sha256"}
+    (a, ha), (b, hb) = (dual_serving(tmp_path, engine, {"thresholds": {"0.05": {"confidence": c}}}) for c in (0.4, 0.9))
+    none, _ = dual_serving(tmp_path, engine)
+    pinned, _ = dual_serving(tmp_path, engine, None, "--dual-reading", "two-way")
+    assert a["calibration_sha256"] == b["calibration_sha256"] == none["calibration_sha256"]  # (the main file: the same)
+    assert (a["prefix_calibration_sha256"], b["prefix_calibration_sha256"]) == (ha, hb) and ha != hb
+    assert none["prefix_calibration_sha256"] is None and none["dual_reading"] == "auto"
+    assert pinned["dual_reading"] == "two-way"
+    assert len({serving_key({"serving": s}) for s in (a, b, none, pinned)}) == 4

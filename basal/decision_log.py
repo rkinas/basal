@@ -6,7 +6,9 @@ A line (one per request, as before) also holds:
 - "request_id": the request's X-Request-Id (or the one basal-serve generated and returned in that header), and "id"
   and "group": the request body's own fields, null when it has none;
 - "serving": what the decisions were served with: model, revision, adapter, mode, layout, orders and the sha256 of
-  the calibration file (null without one), so labels are joined only to decisions of one configuration;
+  the calibration file (null without one), and for a dual model also its --dual-reading and the sha256 of its prefix
+  reading's file (null when the main file serves both readings), so labels are joined only to decisions of one
+  configuration;
 - per answer "review_p": the probability that basal-serve sent the decision to a person: 1 when it deferred (abstain;
   an act whose action is the defer action, with or without max_error; a task answer, or one of its claims or fields,
   not automated at one of its max_error targets and automated at none, a decision of a task taking its task answer's;
@@ -148,10 +150,15 @@ def calibration_sha256(path):
     return h.hexdigest()
 
 
-def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=None, calibration=None):
-    """What a line's decisions were served with (computed once at start)."""
-    return {"model": name, "revision": revision, "adapter": adapter, "mode": mode, "layout": layout,
-            "orders": orders, "calibration_sha256": calibration_sha256(calibration)}
+def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=None, calibration=None, dual=None):
+    """What a line's decisions were served with (computed once at start). dual: a dual model's (its --dual-reading, the
+    file of its prefix reading or None): its requests of several questions take that file's temperatures and
+    certificates, so it is part of the configuration; another model's lines keep the fields of before."""
+    out = {"model": name, "revision": revision, "adapter": adapter, "mode": mode, "layout": layout,
+           "orders": orders, "calibration_sha256": calibration_sha256(calibration)}
+    if dual is not None:
+        out["dual_reading"], out["prefix_calibration_sha256"] = dual[0], calibration_sha256(dual[1])
+    return out
 
 
 def media_digest(kind, data):

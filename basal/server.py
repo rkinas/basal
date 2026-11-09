@@ -1138,7 +1138,8 @@ def response_cache(srv, a):
     from .response_cache import TTL_S, ResponseCache
     adapter = getattr(srv, "adapter", None)
     identity = json.dumps([srv.name, getattr(srv, "revision", None), getattr(srv, "model_files", None),
-                           adapter.identity if adapter else None, srv.cal, vars(a)], sort_keys=True, default=str)
+                           adapter.identity if adapter else None, srv.cal, getattr(srv, "cal_prefix", None), vars(a)],
+                          sort_keys=True, default=str)
     ttl = getattr(a, "response_cache_ttl", None)
     return ResponseCache(int(mb * 2**20), TTL_S if ttl is None else ttl, identity)
 
@@ -2207,9 +2208,10 @@ class Server:
         # the calibration file this server applies, hashed; none (null) without one: load_calibration reads nothing
         # with --no-calibration or when the file does not exist
         applied = None if a.no_calibration or not Path(self.cal_file).exists() else self.cal_file
+        dual = (self.dual_reading, self.cal_prefix_file) if getattr(self, "dual", False) else None  # (its prefix file)
         self.log_serving = decision_log.serving(
             self.name, self.revision, self.adapter.identity if self.adapter else None, a.mode, self.layout,
-            self.orders, applied) if self.log else None
+            self.orders, applied, dual) if self.log else None
         self.response_cache = response_cache(self, a)  # --response-cache-mb (None: off)
         self.chat_classify = getattr(a, "chat_classify", "off") == "on"  # POST /v1/chat/completions (basal/chat.py)
         self.letters = {}
