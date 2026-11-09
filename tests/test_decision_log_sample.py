@@ -113,12 +113,34 @@ def test_the_sample_marks_only_the_drawn_requests_automated_answers(tmp_path, en
     log = lines(tmp_path)
     key = D.secret(str(secret))
     for b, out, line in zip(bodies, outs, log):
-        drawn = D.drawn(key, b["id"], 0.5)
+        drawn = D.drawn(key, b["id"], 0.5, srv.request_sha256(b))
         assert line["review_sample"] == {"p": 0.5, "in": drawn}
         assert out["answers"]["covered"].get("review") is (True if drawn else None)
         assert "review" not in out["answers"]["unsure"]  # (abstained: a person sees it anyway)
         assert line["answers"]["covered"]["review_p"] == 0.5 and line["answers"]["unsure"]["review_p"] == 1.0
     assert 0 < sum(x["review_sample"]["in"] for x in log) < 40
+
+
+def test_an_id_seen_left_out_does_not_keep_other_requests_out(tmp_path, engine):  # noqa: F811
+    """The draw is of the id and the request's content: a client that found an id its probe was left out with, and
+    sends every later request under it, still has about the rate of them drawn."""
+    srv = served(tmp_path, "--review-sample", "0.5")
+    probe = next(o for o in ({**BODY, "id": f"probe-{i}"} for i in range(200))
+                 if not decide(srv, o)[0]["answers"]["covered"].get("review"))
+    later = decide(srv, *({**BODY, "id": probe["id"], "state": f"Another policy, number {j}."} for j in range(60)))
+    marked = sum(bool(o["answers"]["covered"].get("review")) for o in later)
+    assert 10 < marked < 50  # (0 when the id alone was drawn)
+
+
+def test_a_retry_of_the_same_request_is_drawn_as_its_first_try(tmp_path, engine):  # noqa: F811
+    srv = served(tmp_path, "--review-sample", "0.5")
+    bodies = [{**BODY, "id": f"t-{i}", "state": f"The policy covers fire, clause {i}."} for i in range(30)]
+    first, again = decide(srv, *bodies), decide(srv, *bodies)
+    assert [o["answers"]["covered"].get("review") for o in first] == \
+        [o["answers"]["covered"].get("review") for o in again]
+    log = lines(tmp_path)
+    assert [x["review_sample"]["in"] for x in log[:30]] == [x["review_sample"]["in"] for x in log[30:]]
+    assert 0 < sum(x["review_sample"]["in"] for x in log[:30]) < 30
 
 
 def test_the_draw_is_uniform_keyed_and_repeatable():
@@ -129,6 +151,10 @@ def test_the_draw_is_uniform_keyed_and_repeatable():
     assert [D.drawn(a, i, 0.1) for i in ids[:200]] == [D.drawn(a, i, 0.1) for i in ids[:200]]  # the same id, in or out
     assert [D.drawn(a, i, 0.1) for i in ids] != [D.drawn(b, i, 0.1) for i in ids]  # another secret, another sample
     assert all(D.drawn(a, i, 1.0) for i in ids[:50])
+    content = hashlib.sha256(b"one request").hexdigest()
+    with_content = [D.drawn(a, "the-same-id", 0.1, f"{j:064x}") for j in range(4000)]  # (one id, other contents)
+    assert abs(sum(with_content) / 4000 - 0.1) < 4 * (0.1 * 0.9 / 4000) ** 0.5
+    assert D.drawn(a, "x", 0.5, content) == D.drawn(a, "x", 0.5, content)
 
 
 def test_without_the_sample_no_answer_changes(tmp_path, engine):  # noqa: F811

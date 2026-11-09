@@ -3281,7 +3281,8 @@ class Server:
         if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
             return await rank.decide(self, body)
         rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
-        review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None)) \
+        review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
+                                        self.request_sha256(orig) if rate else None) \
             if log and (self.log or rate) else None
         pol = body.get("early_exit")
         pol = None if pol is None else str(pol)
@@ -3566,6 +3567,20 @@ class Server:
             out["usage"]["lane"] = lane  # (auto: only when it took the long lane; the main lane's answer is as off's)
         return out
 
+    @staticmethod
+    def request_sha256(body):
+        """The sha256 hex of a request's state and questions, and of its media (each item's sha256) and language when it
+        has them (a request without either keeps the key of before 2.8); the "images" alias is keyed as the media items
+        it stands for. The log's request_sha256, and with the id what the audit sample draws (decision_log.drawn)."""
+        payload = [body.get("state"), body.get("questions")]
+        items = body.get("media") if body.get("media") is not None else \
+            images_as_media(body["images"]) if body.get("images") is not None else []
+        media = [hashlib.sha256(str(m.get("data", "") if isinstance(m, dict) else m).encode()).hexdigest()
+                 for m in items]
+        if media or body.get("lang"):  # (a request without them keeps the key it always had)
+            payload += [media, body.get("lang")]
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+
     def log_decision(self, body, out, review=None, request=None):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
         feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
@@ -3575,16 +3590,10 @@ class Server:
         group, the serving configuration, every answer's review_p, the audit sample (--review-sample) and the request
         as received (request, default body; --log-requests)."""
         if review is None:
-            review = decision_log.review_of(request or body, REQUEST_ID.get(), getattr(self, "review_rate", None),
-                                            getattr(self, "review_key", None))
-        payload = [body.get("state"), body.get("questions")]
-        items = body.get("media") if body.get("media") is not None else \
-            images_as_media(body["images"]) if body.get("images") is not None else []
-        media = [hashlib.sha256(str(m.get("data", "") if isinstance(m, dict) else m).encode()).hexdigest()
-                 for m in items]
-        if media or body.get("lang"):  # (a request without them keeps the key it always had)
-            payload += [media, body.get("lang")]
-        h = hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+            rate = getattr(self, "review_rate", None)
+            review = decision_log.review_of(request or body, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
+                                            self.request_sha256(request or body) if rate else None)
+        h = self.request_sha256(body)
 
         def finite(v):  # a NaN / inf would be written as the non-standard JSON tokens NaN / Infinity
             if isinstance(v, float):

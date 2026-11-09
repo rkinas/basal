@@ -327,14 +327,22 @@ benchmarking a GPU.
   every image and recording (up to `--max-body-mb`); `basal-feedback` leaves such a request out, since it cannot be
   read again.
 - `--review-sample P` (3.0; off by default) draws a uniform sample of requests at rate P (0 < P ≤ 1) for a person to
-  check. A request is drawn when a keyed hash (HMAC-SHA256) of its id (the body's `id`, else its request id) is below
-  P. Its automated answers get `"review": true`; its deferred ones go to a person anyway. Its log line has
+  check. A request is drawn when a keyed hash (HMAC-SHA256) of its id (the body's `id`, else its request id) and of
+  its content (the sha256 of its state, questions, media and language, as `request_sha256` reads them, of the request
+  as sent) is below P. A retry of the same request is drawn as its first try was; the same id with other content is
+  another draw, so an id a client saw left out does not keep its other requests out. Its automated answers get
+  `"review": true`; its deferred ones go to a person anyway. Its log line has
   `"review_sample": {"p": P, "in": true | false}`. A uniform sample, automated and deferred decisions alike, is what a
   calibration can use. Labels of deferred decisions alone describe only the uncertain tail, and say nothing about the
   errors among the decisions basal accepts ([CALIBRATION.md](CALIBRATION.md)). The hash's key is random at every start
   unless `--review-secret FILE` (at least 16 bytes) gives it: servers behind a router that must draw the same sample
-  share one. A client that does not know the key cannot choose ids that stay out. `--review-sample` is refused with
-  `--response-cache-mb`, whose replayed bytes would carry an earlier request's marks.
+  share one. A client that does not know the key cannot choose a request that stays out. **What the sample still
+  trusts the client with:** the mark is in the response, so a client that sends a request again under another id
+  until its answer comes back unmarked can keep the answer it acts on out of review. The sample stays uniform over the
+  requests basal-serve answered (with `--log-decisions` every try is in the log, with its `review_sample`), not over
+  the answers a client used; where that matters, compare the log's requests per `id` or `group` with the decisions the
+  client recorded. `--review-sample` is refused with `--response-cache-mb`, whose replayed bytes would carry an
+  earlier request's marks.
 - `--response-cache-mb MB` (3.0; off by default) keeps the responses of decision requests (`/v1/systemone`,
   `/v1/basal`, `/v1/decisions`) in memory, at most MB MiB, the least recently used dropped first, each at most
   `--response-cache-ttl S` seconds (default 600). A request whose path and body bytes were answered before (HTTP 200)

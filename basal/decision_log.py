@@ -17,9 +17,13 @@ A line (one per request, as before) also holds:
 - "cache": "hit" on the line written again for a response served from --response-cache-mb (with its own request_id).
 
 The audit sample: a request is drawn when a keyed hash (HMAC-SHA256 under a per-server secret) of its id (the body's
-"id", else the request id) is below the rate, so the same id is always in or out under one secret, and a client that
-does not know the secret cannot choose ids to stay out. Its automated answers get "review": true; its deferred ones
-go to a person anyway. A uniform sample of requests, automated and deferred alike, is what the join keeps: labels
+"id", else the request id) and its content (the sha256 of its state, questions, media and language, as sent) is below
+the rate. A retry of the same request is in or out as the first try was; the same id with other content is another
+draw, so an id a client saw left out does not keep its other requests out, and a client that does not know the secret
+cannot choose a request that stays out. What it cannot stop: a client sees the mark, so one that sends a request
+again under another id until its answer comes back unmarked keeps the answer it acts on out of review (the sample stays
+uniform over the requests answered, which the log holds, not over the answers a client used). Its automated answers
+get "review": true; its deferred ones go to a person anyway. A uniform sample of requests, automated and deferred alike, is what the join keeps: labels
 from deferred decisions alone would describe the hard tail only. The secret is random at every start unless
 --review-secret FILE gives it (servers that must draw the same sample, e.g. behind a router).
 
@@ -59,10 +63,14 @@ def secret(path=None):
     return key
 
 
-def drawn(key, ident, rate):
-    """Whether the request of id `ident` is in the audit sample of `rate` under `key`: HMAC-SHA256 of the id as a
-    uniform number in [0, 1), below the rate."""
-    h = hmac.new(key, str(ident).encode("utf-8", "surrogatepass"), hashlib.sha256).digest()
+def drawn(key, ident, rate, content=None):
+    """Whether the request of id `ident` and content `content` (the sha256 hex of its state, questions, media and
+    language; None: the id alone) is in the audit sample of `rate` under `key`: HMAC-SHA256 of both as a uniform number
+    in [0, 1), below the rate."""
+    msg = str(ident).encode("utf-8", "surrogatepass")
+    if content is not None:  # (a fixed-length hex digest last: the message splits one way only)
+        msg += b"\0" + str(content).encode("ascii", "replace")
+    h = hmac.new(key, msg, hashlib.sha256).digest()
     return int.from_bytes(h[:8], "big") / 2 ** 64 < rate
 
 
@@ -79,13 +87,14 @@ def body_field(body, name):
     return v if isinstance(v, (str, int)) and not isinstance(v, bool) else None
 
 
-def review_of(body, request_id, rate=None, key=None):
-    """A request's review state: its ids, whether it is drawn (rate None: no sample) -> {"request_id", "id", "group",
-    "rate", "in"}. A request without a request id (served in process, not over HTTP) gets a generated one."""
+def review_of(body, request_id, rate=None, key=None, content=None):
+    """A request's review state: its ids, whether it is drawn (rate None: no sample; content: the request's sha256, see
+    drawn) -> {"request_id", "id", "group", "rate", "in"}. A request without a request id (served in process, not over
+    HTTP) gets a generated one."""
     rid = request_id or f"req_{uuid.uuid4().hex}"
     own = body_field(body, "id")
     return {"request_id": rid, "id": own, "group": body_field(body, "group"), "rate": rate,
-            "in": bool(rate) and drawn(key, own if own is not None else rid, rate)}
+            "in": bool(rate) and drawn(key, own if own is not None else rid, rate, content)}
 
 
 def review_p(answer, review):
