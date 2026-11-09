@@ -268,6 +268,16 @@ def test_levels_from_a_file_of_levels_and_bad_files(tmp_path):
         navcut.load_levels(f"@{tmp_path / 'missing.json'}")
 
 
+def test_a_levels_file_saved_on_windows_is_read(tmp_path):
+    """--levels @FILE as Notepad (a UTF-8 BOM) and PowerShell 5's > (UTF-16 with its BOM) save it, as the tree and the
+    labels next to it are read."""
+    f = tmp_path / "levels.json"
+    f.write_bytes(b"\xef\xbb\xbf" + b'[{"keep": 3}]')
+    assert navcut.load_levels(f"@{f}") == [{"keep": 3}]
+    f.write_bytes('[{"keep": 4}]\r\n'.encode("utf-16"))
+    assert navcut.load_levels(f"@{f}") == [{"keep": 4}]
+
+
 def test_the_calibration_needs_labels_too_few_for_the_coverage_say_so(tmp_path, served):
     tree_file, labels = tmp_path / "tree.jsonl", tmp_path / "labels.jsonl"
     stub_tree().save(tree_file)

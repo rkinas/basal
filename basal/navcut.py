@@ -33,6 +33,7 @@ from fractions import Fraction
 
 from .jsonl import JSONLError, records
 from .navigate import Navigator, select
+from .textio import open_text
 
 FORMAT = 1
 SETTINGS = ("style", "lang", "chunk", "order", "turns", "wording")
@@ -227,8 +228,8 @@ def load_levels(spec, client=None, tree_path=None, settings=None, force=False, w
     if not spec.startswith("@"):
         return json.loads(spec)
     path = spec[1:]
-    try:
-        with open(path, encoding="utf-8") as f:
+    try:  # (saved on Windows too: Notepad's BOM, PowerShell 5's UTF-16)
+        with open_text(path) as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
         raise CutoffError(f"--levels {spec}: {e}") from None

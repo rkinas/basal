@@ -153,7 +153,7 @@ basal-navigate search tree.jsonl "How long does a visa take?" --levels @cutoff.j
 - **`--levels @cutoff.json`** checks the file against the server: a cut-off fitted on another model (name or revision
   in `GET /v1/models`) stops the search unless `--force`, since its scores are that model's; another mode or noul
   temperature, another tree (its sha256) or other settings (`--style`, `--lang`, `--chunk`, `--order`) warn. `@FILE`
-  may also hold a plain list of levels.
+  may also hold a plain list of levels; a file saved on Windows (a BOM, UTF-16) is read as the tree is.
 
 ### The tree
 
