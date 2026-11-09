@@ -131,9 +131,8 @@ GDN_FP8_DEFAULT = "row"  # --fp8-scaling auto for a Qwen3.5 model: as fast as bf
 GDN_FP8_MEASURED = {
     ("row", 2560, 32, 2): ("Qwen3.5-4B", "1.02-1.07x", (-1.33, -0.14), (-0.27, 0.25), ("yes / no", 1, -2.21)),
     ("row", 2560, 32, 0): ("Qwen3.5-4B", "1.00-1.08x", (-0.41, -0.18), (-0.75, 0.18), ("yes / no", 1, -1.47)),
-    # (block: on the gate's first items, every question asked as single choice and split by item)
-    ("block", 2560, 32, 2): ("Qwen3.5-4B", "0.22-0.24x", (-1.04, 0.05), (-0.47, 0.10), None),
-    ("block", 2560, 32, 0): ("Qwen3.5-4B", None, (-1.81, -0.05), (-0.47, 0.12), None),
+    ("block", 2560, 32, 2): ("Qwen3.5-4B", "0.22-0.24x", (-0.14, -1.01), (-0.53, 0.10), ("yes / no", 5, -2.65)),
+    ("block", 2560, 32, 0): ("Qwen3.5-4B", None, (-0.37, -0.41), (-0.47, 0.12), ("yes / no", 5, -1.76)),
     ("row", 4096, 32, 2): ("Qwen3.5-9B", "1.12-1.16x", None, None, None),
 }
 
