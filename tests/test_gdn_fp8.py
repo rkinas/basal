@@ -252,6 +252,7 @@ def test_fp8_is_refused_at_shapes_that_did_not_pass_the_gate(monkeypatch, tmp_pa
         with pytest.raises(ValueError, match="passed its accuracy gate on no Qwen3.5 model yet"):  # (before the load)
             GraphBackend(str(d), quant="fp8", fp8_scaling=scaling)
     assert fp8_shape_refused(d, experimental=True) is None and fp8_shape_refused(d, "block", True) is None
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)  # (on a GPU host the load itself would start)
     with pytest.raises(ValueError, match="needs a CUDA GPU"):  # (the engine past the shape gate: --fp8-experimental on)
         GraphBackend(str(d), quant="fp8", fp8_experimental=True)
     monkeypatch.setitem(GDN_FP8_SHAPES["row"], (2048, 24), "basal-omni nano (2B)")
