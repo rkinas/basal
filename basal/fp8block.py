@@ -37,8 +37,9 @@ _SM90 = []
 
 
 def sm90():
-    """True where flashinfer's SM90 block-scaled GEMM runs: a Hopper GPU and flashinfer installed. Its kernels are
-    compiled at first use with nvcc: when nvcc is not on PATH, CUDA_HOME's or /usr/local/cuda's is added."""
+    """True where flashinfer's SM90 block-scaled GEMM runs: a Hopper GPU, flashinfer installed and nvcc, since its
+    kernels are compiled at first use with nvcc: when nvcc is not on PATH, CUDA_HOME's or /usr/local/cuda's is added;
+    with none of them (the container image's CUDA base) the Triton kernel."""
     if not _SM90:
         ok = torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
         if ok:
@@ -54,6 +55,8 @@ def sm90():
                     if d and os.path.exists(os.path.join(d, "bin", "nvcc")):
                         os.environ["PATH"] = os.path.join(d, "bin") + os.pathsep + os.environ.get("PATH", "")
                         break
+                else:  # (flashinfer would fail at its first GEMM)
+                    ok = False
         _SM90.append(ok)
         if not ok:  # the Triton kernel, before any layer is compiled
             FORMAT.build()

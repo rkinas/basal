@@ -316,7 +316,8 @@ Neither the `fp8` extra nor the container image installs it:
   `uv pip install torch==2.11.0 torchvision==0.26.0 flashinfer-python==0.7.3 --index-url https://download.pytorch.org/whl/cu128 --extra-index-url https://pypi.org/simple --index-strategy unsafe-best-match`.
   Installed on its own, flashinfer-python 0.7.3 replaced torch 2.11.0 with 2.15.0 and Triton 3.6.0 with 3.9.0.
 - **It needs nvcc**: its kernels are compiled at first use with the CUDA toolkit's nvcc (on `PATH`, in `CUDA_HOME` or
-  in `/usr/local/cuda`), which the image's CUDA base does not include.
+  in `/usr/local/cuda`), which the image's CUDA base does not include. Without nvcc the server takes the Triton
+  kernel, as where flashinfer is not installed.
 - Two cold starts with it gave byte-identical answers, and its GEMM gives a row the same bits whatever the rows around
   it. Its answers are not the Triton kernel's: it quantises the activations itself.
 

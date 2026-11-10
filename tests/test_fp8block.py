@@ -214,6 +214,32 @@ def test_kernel_takes_the_aligned_strides_only_where_the_tiles_divide():
     assert not torch.equal(y_r, run(known, qr, sr, wr, wsr, True)[0])
 
 
+@pytest.mark.parametrize("nvcc", [True, False])
+def test_sm90_takes_flashinfer_only_where_nvcc_is_found(monkeypatch, nvcc):
+    """flashinfer compiles its SM90 kernels with nvcc at first use: on a Hopper host without nvcc (on PATH, in
+    CUDA_HOME or /usr/local/cuda) the Triton kernel serves, as where flashinfer is not installed."""
+    import os
+    import shutil
+    import sys
+    import types
+    pkg, gemm = types.ModuleType("flashinfer"), types.ModuleType("flashinfer.gemm")
+    pkg.gemm = gemm
+    monkeypatch.setitem(sys.modules, "flashinfer", pkg)
+    monkeypatch.setitem(sys.modules, "flashinfer.gemm", gemm)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (9, 0))
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    monkeypatch.delenv("CUDA_HOME", raising=False)
+    monkeypatch.setenv("PATH", os.environ.get("PATH", ""))
+    exists = os.path.exists
+    monkeypatch.setattr(os.path, "exists", lambda p: nvcc if str(p).endswith("nvcc") else exists(p))
+    built = []
+    monkeypatch.setattr(fp8block.FORMAT, "build", lambda: built.append(1))
+    monkeypatch.setattr(fp8block, "_SM90", [])
+    assert fp8block.sm90() is nvcc
+    assert built == ([] if nvcc else [1])
+
+
 @pytest.mark.skipif(not (torch.cuda.is_available() and fp8block.sm90()), reason="Hopper with flashinfer")
 def test_sm90_kernel_equals_the_triton_kernel():
     """flashinfer's SM90 kernel (DeepGEMM's) and the Triton kernel compute the same block-scaled product."""
