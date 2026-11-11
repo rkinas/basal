@@ -188,6 +188,42 @@ def test_qwen35_long_lane_is_opt_in(monkeypatch, qwen35):
         Server(parser().parse_args(alone + ["--long-lane", "off"]))
 
 
+@pytest.mark.parametrize("mode", ["fast", "fast-nocompile", "fp8"])
+@pytest.mark.parametrize("flag, words", [
+    ({"two_way": True}, "read two-way"),
+    ({"two_way": {"max_prompt": 4096}}, "read two-way"),
+    ({"prefix_bidir": True}, "state prefix is read both ways"),
+    ({"dual": {"modes": {"prefix_header": {"prefix_bidir": True}}}}, "state prefix is read both ways"),
+    ({"option_isolation": True}, "isolated blocks"),
+])
+def test_qwen35_refuses_readings_it_cannot_serve_before_download(monkeypatch, qwen35, mode, flag, words):
+    """A Qwen3.5 model whose basal.json asks for a two-way, prefix-bidirectional (dual) or isolated-options reading is
+    refused in the GDN engine, before its weights are downloaded: it served such a model without a word, the server
+    planning two-way prompts (nothing shared between questions) that the engine read one way. Without the flag (or
+    with it false) the server goes on to download the weights."""
+    monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(gdn_module, "fla_rule", lambda: object())
+
+    class Downloaded(Exception):
+        pass
+
+    def resolve(name, revision=None, metadata_only=False):
+        if not metadata_only:
+            raise Downloaded
+        return str(qwen35)
+    monkeypatch.setattr(server_module, "resolve", resolve)
+    args = ["--model", "Remek/basal-omni-pico", "--mode", mode]
+    meta = qwen35 / "basal.json"
+    meta.write_text(json.dumps(flag), encoding="utf-8")
+    with pytest.raises(SystemExit, match="Remek/basal-omni-pico: ") as e:
+        Server(parser().parse_args(args))
+    assert words in str(e.value) and "read one way only" in str(e.value)
+    meta.write_text(json.dumps({k: False for k in flag if k != "dual"} or {"dual": {}}), encoding="utf-8")
+    if mode != "fp8":  # (fp8 then goes on to its gated shapes, which this config has none of)
+        with pytest.raises(Downloaded):
+            Server(parser().parse_args(args))
+
+
 @pytest.mark.parametrize("mode", ["fast", "fast-nocompile"])
 def test_server_refuses_fast_qwen35_without_cuda_before_download(monkeypatch, qwen35, mode):
     monkeypatch.setattr(gdn_module.torch.cuda, "is_available", lambda: False)

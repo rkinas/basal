@@ -2032,6 +2032,12 @@ class Server:
                                   lean_arg(getattr(a, "lean", "off")), getattr(a, "tree", "dense"),
                                   getattr(a, "readout_layer", "off"), getattr(a, "template_prefix", "off"),
                                   fp8_scaling=getattr(a, "fp8_scaling", "auto"))
+                if not why:  # two-way, prefix-bidirectional (dual) and isolated-options readings are Gemma 4's: the
+                    # GDN engine reads one way, and graph_options (which refuses them for other models) is not its path
+                    from .derive import reading_refused
+                    how = reading_refused(resolve(a.model, a.revision, metadata_only=True))
+                    why = how and (f"{how}: Qwen3.5 (Gated DeltaNet) models are read one way only in this version "
+                                   "(two-way, prefix-bidirectional and isolated-options readings run on Gemma 4 models)")
                 if not why and (a.quant or quant) == "fp8":  # FP8: the gated shapes, with its own calibration
                     meta = resolve(a.model, a.revision, metadata_only=True)
                     why = gdn_fp8_shape_refused(meta, getattr(a, "fp8_scaling", "auto"), experimental)
