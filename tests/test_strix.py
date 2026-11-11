@@ -311,7 +311,11 @@ class Made:
 
 
 def test_mode_selects_the_backend(monkeypatch, tmp_path):
+    """--mode strix builds StrixHaloFastBackend (a stub here), in basal-serve and basal-bench. The server refuses the
+    mode before anything loads without a ROCm build of PyTorch (host_refused; test_refused_without_rocm for the
+    backend's own check), so the test is a ROCm build: torch.version.hip is the only thing either check reads."""
     import basal.strix as strix_module
+    monkeypatch.setattr(torch.version, "hip", "6.4.0")
     monkeypatch.setattr(strix_module, "StrixHaloFastBackend", type("StrixHaloFastBackend", (Made,), {}))
     monkeypatch.setattr(server_module, "resolve", lambda *_, **kw: tmp_path)
     srv = server_module.Server(server_module.parser().parse_args(["--mode", "strix"]))

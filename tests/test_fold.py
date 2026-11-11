@@ -1,5 +1,6 @@
 """basal-fold-temperature: a temperature folded into the final norm and the soft cap gives the calibrated code logits
 (z / T) from a stock forward, and the folded model's calibration keeps every other temperature as its ratio."""
+import inspect
 import json
 
 import pytest
@@ -74,10 +75,18 @@ def test_pick_and_norm_name():
         norm_name(["a.layers.0.norm.weight"])
 
 
-def test_folds_qwen35s_offset_norm(tmp_path):
+def test_folds_qwen35s_offset_norm(tmp_path, monkeypatch):
     """Qwen3.5's final norm scales by 1 + weight (Qwen3_5RMSNorm), so the folded weight is (1 + w) / T - 1, not w / T:
-    with w / T the folded basal-omni-pico gave other logits (max |z_folded * T - z| 1.02 on this tiny model)."""
+    with w / T the folded basal-omni-pico gave other logits (max |z_folded * T - z| 1.02 on this tiny model). The
+    forwards run on the CPU with transformers' torch kernels of the Gated DeltaNet layers and their convolution:
+    transformers routes them to fla (or causal-conv1d) whenever it is installed, and those kernels need CUDA tensors
+    (as test_recurrent does)."""
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
+
     from test_mlx import tiny_qwen35
+    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn",
+                 "causal_conv1d_update"):
+        monkeypatch.setattr(q35, name, inspect.unwrap(getattr(q35, name)))
     src, out = tmp_path / "pico", tmp_path / "pico-folded"
     m = tiny_qwen35(src)
     (src / "CALIBRATION.json").write_text(json.dumps(CAL))
