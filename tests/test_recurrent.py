@@ -218,7 +218,7 @@ def test_qwen35_refuses_readings_it_cannot_serve_before_download(monkeypatch, qw
     with pytest.raises(SystemExit, match="Remek/basal-omni-pico: ") as e:
         Server(parser().parse_args(args))
     assert words in str(e.value) and "read one way only" in str(e.value)
-    meta.write_text(json.dumps({k: False for k in flag if k != "dual"} or {"dual": {}}), encoding="utf-8")
+    meta.write_text(json.dumps({k: False for k in flag if k != "dual"}), encoding="utf-8")  # (dual: no reading flag)
     if mode != "fp8":  # (fp8 then goes on to its gated shapes, which this config has none of)
         with pytest.raises(Downloaded):
             Server(parser().parse_args(args))
