@@ -565,7 +565,12 @@ def persist_compile_cache():
     Inductor writes its default there the first time it is asked (importing transformers' models already asks), and
     that one is replaced, Inductor's memoised paths cleared after the switch as its temporary_cache_dir does (the
     previous value back if that fails). Nothing changes without a usable home directory or a writable cache
-    directory."""
+    directory. Then Triton's cache directory follows it (pin_triton_cache)."""
+    _persist_inductor_cache()
+    pin_triton_cache()
+
+
+def _persist_inductor_cache():
     from torch._inductor.runtime.cache_dir_utils import default_cache_dir
 
     from . import INDUCTOR_CACHE_DIR_GIVEN
@@ -588,6 +593,28 @@ def persist_compile_cache():
             del os.environ["TORCHINDUCTOR_CACHE_DIR"]
         else:
             os.environ["TORCHINDUCTOR_CACHE_DIR"] = set_to
+
+
+def pin_triton_cache():
+    """TRITON_CACHE_DIR set, before anything compiles, to the directory Inductor puts it in when it compiles: <its cache
+    directory>/triton/<device>. Inductor sets it in the first start only, when it compiles a kernel, so the Triton
+    kernels basal and fla launch themselves (fla's Gated DeltaNet kernels and convolution, basal's attention and
+    quantisation kernels) were written there in a cold start, and every later start, whose compiled graphs came from
+    Inductor's cache (or a prepared directory), looked for them in Triton's default (~/.triton/cache) and compiled them
+    again: basal-omni-pico's first restart and its start after basal-prepare compiled 66 kernels and built 12
+    launchers, 14 s of 56 s, on an RTX PRO 6000 Blackwell (only a second restart found them: 42 s). A TRITON_CACHE_DIR
+    given is kept. A cached kernel is the compiled kernel itself: the same code, the same answers -> the directory, or
+    None when it was given or cannot be named."""
+    if os.environ.get("TRITON_CACHE_DIR"):
+        return None
+    try:
+        from torch._inductor.runtime.cache_dir_utils import triton_cache_dir
+        dev = torch.cuda.current_device() if torch.cuda.is_available() else 0
+        path = triton_cache_dir(dev)
+    except Exception:  # (no torch compiler, no CUDA device, no writable cache directory)
+        return None
+    os.environ["TRITON_CACHE_DIR"] = path
+    return path
 
 
 # config.json "layer_types" of attention layers; any other kind (Qwen3.5's linear_attention: Gated DeltaNet, Mamba,

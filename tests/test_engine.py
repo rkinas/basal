@@ -304,6 +304,41 @@ def test_graph_engine_keeps_the_compile_cache_across_reboots_unless_set(monkeypa
         assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == tmp_default
 
 
+def test_triton_cache_follows_the_compile_cache(monkeypatch, tmp_path):
+    """The compiling engine names Triton's cache directory before anything compiles: <Inductor's cache>/triton/<device>,
+    where Inductor puts it only in a start that compiles one of its kernels. Before, the Triton kernels basal and fla
+    launch themselves went there in a cold start and to ~/.triton/cache in every start whose graphs came from a cache
+    (a restart, a prepared start), which therefore compiled them all again. A TRITON_CACHE_DIR given is kept, and
+    Inductor's own kernels go to the same directory."""
+    import os
+
+    from torch._inductor.runtime.cache_dir_utils import default_cache_dir, triton_cache_dir
+    from torch._inductor.utils import clear_caches
+
+    import basal
+    from basal import engine
+    for var in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(var, str(tmp_path / "home"))
+    dev = str(torch.cuda.current_device()) if torch.cuda.is_available() else "0"
+    mine = tmp_path / "mine"
+    default = tmp_path / "home" / ".cache" / "basal" / "torchinductor"
+    for given, preset, triton, want in ((False, default_cache_dir(), None, default / "triton" / dev),
+                                        (True, mine, None, mine / "triton" / dev),
+                                        (False, default_cache_dir(), tmp_path / "t", tmp_path / "t")):
+        monkeypatch.setattr(basal, "INDUCTOR_CACHE_DIR_GIVEN", given)
+        monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(preset))
+        if triton is None:
+            monkeypatch.delenv("TRITON_CACHE_DIR", raising=False)
+        else:
+            monkeypatch.setenv("TRITON_CACHE_DIR", str(triton))
+        clear_caches()
+        engine.persist_compile_cache()
+        assert os.environ["TRITON_CACHE_DIR"] == str(want)
+        assert triton_cache_dir(int(dev)) == str(want)  # (Inductor's kernels: the same directory)
+    monkeypatch.undo()
+    clear_caches()
+
+
 def test_backends_split_flat_readouts_with_one_helper():
     """Every backend that reads groups as one flat list splits it with engine._split (one implementation), and the
     engine keeps no test-only reference path."""

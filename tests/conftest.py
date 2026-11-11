@@ -21,6 +21,18 @@ _SDPA = ("flash", "mem_efficient", "math", "cudnn")
 
 
 @pytest.fixture(autouse=True)
+def _restore_triton_cache_dir():
+    """A compiling engine names Triton's cache directory for the whole process (engine.pin_triton_cache): the value
+    before each test is restored after it, so no later test inherits a test's temporary directory."""
+    before = os.environ.get("TRITON_CACHE_DIR")
+    yield
+    if before is None:
+        os.environ.pop("TRITON_CACHE_DIR", None)
+    else:
+        os.environ["TRITON_CACHE_DIR"] = before
+
+
+@pytest.fixture(autouse=True)
 def _restore_sdpa_backends():
     """EagerBackend turns SDPA backends off process-wide (cuDNN on CUDA; flash and memory-efficient too for Gemma 4),
     and the switches also choose the CPU kernel. A test that builds one would otherwise change the attention kernel,

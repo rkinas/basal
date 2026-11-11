@@ -486,8 +486,9 @@ def fla_pin(path=None):
     GPU), so it autotunes as without a table. A GPU without a recorded table takes the picks an earlier start on this
     machine kept (kept_fla_configs); the kernels still timed keep theirs there for the next start, so a restart answers
     as the first start did (they were timed anew at every start: another restart could round differently). Triton's
-    own autotune cache cannot do this: its directory follows TRITON_CACHE_DIR, which Inductor sets only in a start
-    that compiles, so the first restart looked elsewhere and timed again. BASAL_FLA_PIN=0 turns it all off."""
+    own autotune cache could not do this: its directory followed TRITON_CACHE_DIR, which Inductor set only in a start
+    that compiles (engine.pin_triton_cache now sets it before anything compiles), so the first restart looked
+    elsewhere and timed again. BASAL_FLA_PIN=0 turns it all off."""
     global FLA_PINNED
     path = path or FLA_CONFIGS
     if os.environ.get("BASAL_FLA_PIN", "1") != "1" or not torch.cuda.is_available():
