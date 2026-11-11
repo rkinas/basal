@@ -440,7 +440,7 @@ requires-dist = [
     { name = "soundfile", marker = "extra == 'media'" },
     { name = "soundfile", marker = "extra == 'test'" },
     { name = "starlette", specifier = ">=0.47" },
-    { name = "torch", specifier = ">=2.11" },
+    { name = "torch", specifier = ">=2.11,<2.15" },
     { name = "torchao", marker = "extra == 'fp8'", specifier = "==0.18.0" },
     { name = "torchao", marker = "extra == 'nvfp4'", specifier = "==0.18.0" },
     { name = "torchvision", marker = "extra == 'media'" },

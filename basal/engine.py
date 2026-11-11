@@ -968,7 +968,7 @@ def attention_only(cfg):
 def cascade_ok(cfg):
     """The CPU branch pass of _cascade: attention-only models (attention_only); models with sliding-window or
     linear-attention layers keep the dense pass over the transformers cache, as does a torch without the CPU flash
-    kernel _attention_lse calls (a private aten op; basal pins only torch>=2.11)."""
+    kernel _attention_lse calls (a private aten op; basal pins only torch>=2.11,<2.15)."""
     return attention_only(cfg) and hasattr(torch.ops.aten, "_scaled_dot_product_flash_attention_for_cpu")
 
 
