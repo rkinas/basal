@@ -95,6 +95,50 @@ def fla_rule():
     return chunk_gated_delta_rule
 
 
+# the functions transformers' Gated DeltaNet layers (Qwen3.5, also Qwen3.5-MoE and Qwen3-Next) call by their
+# module-level names. Importing the model's module binds each to the kernel of flash-linear-attention (the rules) or
+# causal-conv1d (the convolution) when that package imports, else to transformers' torch version, whatever device the
+# tensors are on later
+TORCH_KERNEL_NAMES = ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn",
+                      "causal_conv1d_update")
+
+
+def torch_kernels_off_cuda(model):
+    """The transformers forward of `model` off CUDA (--mode eager on the CPU or Apple Silicon): its Gated DeltaNet
+    functions (TORCH_KERNEL_NAMES) run transformers' torch versions on tensors that are not on CUDA, whatever is
+    installed. Bound to fla's Triton kernels where fla is installed, they were called with CPU tensors too, and on a
+    host without a GPU Triton found no driver: every request failed. Each such function of the model's modules becomes
+    one that calls what transformers bound for CUDA tensors, and for any other the torch version with the arguments
+    transformers passes it when the package is missing: the answers off CUDA are those of a host without fla, to the
+    bit, and CUDA runs as before. -> the number of functions replaced (0: none in the model, or replaced already)."""
+    n = 0
+    for mod in {sys.modules.get(type(m).__module__) for m in model.modules()}:
+        for name in TORCH_KERNEL_NAMES:
+            f = getattr(mod, name, None)
+            plain = inspect.unwrap(f) if callable(f) else None
+            # transformers' wrapper of its own torch version (defined in that module), not yet replaced
+            if plain is None or plain is f or plain.__module__ != mod.__name__ or getattr(f, "basal_off_cuda", False):
+                continue
+            setattr(mod, name, _off_cuda(f, plain))
+            n += 1
+    return n
+
+
+def _off_cuda(bound, plain):
+    """bound (a function of TORCH_KERNEL_NAMES as transformers bound it) for CUDA tensors, plain (its torch version)
+    for any other, given the keyword arguments it takes (as transformers' wrapper passes them)."""
+    params = set(inspect.signature(plain).parameters)
+
+    @functools.wraps(bound)
+    def run(*args, **kw):
+        x = args[0] if args else next(iter(kw.values()))
+        if x.is_cuda:
+            return bound(*args, **kw)
+        return plain(*args, **{k: v for k, v in kw.items() if k in params})
+    run.basal_off_cuda = True
+    return run
+
+
 def refused(quant=None, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
             readout_layer="off", template="off", device=True, fp8_scaling="auto"):
     """Why GDNGraphBackend cannot serve a Qwen3.5 model with these settings (None: it can), before anything is loaded.

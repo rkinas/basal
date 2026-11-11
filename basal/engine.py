@@ -222,6 +222,11 @@ class EagerBackend(Capable):
             # differed: basal-omni-pico on an RTX PRO 6000 Blackwell, 12 of 36 answers identical between two starts)
             from .gdn_graph import eager_fla_configs
             self.fla_configs = eager_fla_configs(model_dir)
+        else:
+            # a Qwen3.5 model off CUDA: its Gated DeltaNet layers on transformers' torch versions also where fla is
+            # installed (transformers called fla's Triton kernels with CPU tensors: without a GPU every request failed)
+            from .gdn_graph import torch_kernels_off_cuda
+            torch_kernels_off_cuda(self.model)
         from .gemma4 import is_gemma4
         if is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni

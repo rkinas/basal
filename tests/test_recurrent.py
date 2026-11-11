@@ -821,6 +821,83 @@ def test_eager_on_the_cpu_leaves_fla_alone(monkeypatch, tmp_path):
     assert EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu").fla_configs is None
 
 
+# the functions transformers' Qwen3.5 layers call by name, each with the package whose kernel importing the model's
+# module binds it to when that package imports, and the package's name for it
+Q35_KERNELS = [("torch_chunk_gated_delta_rule", "fla", "chunk_gated_delta_rule"),
+               ("torch_recurrent_gated_delta_rule", "fla", "fused_recurrent_gated_delta_rule"),
+               ("causal_conv1d_fn", "causal_conv1d", "causal_conv1d_fn"),
+               ("causal_conv1d_update", "causal_conv1d", "causal_conv1d_update")]
+
+
+def bind_q35(monkeypatch, installed):
+    """transformers' Qwen3.5 module as its import leaves it: each function of Q35_KERNELS bound to its package's kernel
+    where flash-linear-attention and causal-conv1d import (installed: stubs, whose kernels fail on CPU tensors as
+    Triton does on a host without a GPU driver), else to transformers' torch version. -> the module."""
+    import sys
+    import types
+
+    from transformers.integrations.hub_kernels import use_kernel_func_from_hub_with_fallback
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
+
+    def kernel(x, *a, **k):
+        if not x.is_cuda:
+            raise RuntimeError("0 active drivers ([]). There should only be one.")
+        return "kernel"
+    mods = {name: types.ModuleType(name) if installed else None
+            for name in ("fla", "fla.ops", "fla.ops.gated_delta_rule", "causal_conv1d")}
+    if installed:
+        mods["fla"].__version__, mods["fla"].ops = "0.5.2", mods["fla.ops"]
+        mods["fla.ops"].gated_delta_rule = mods["fla.ops.gated_delta_rule"]
+        for _, pkg, fn in Q35_KERNELS:
+            setattr(mods["fla.ops.gated_delta_rule" if pkg == "fla" else pkg], fn, kernel)
+    for name, m in mods.items():
+        monkeypatch.setitem(sys.modules, name, m)
+    for name, pkg, fn in Q35_KERNELS:
+        monkeypatch.setattr(q35, name, use_kernel_func_from_hub_with_fallback(fn, pkg)(
+            inspect.unwrap(getattr(q35, name))))
+    return q35
+
+
+def test_eager_on_the_cpu_answers_as_without_fla_where_fla_is_installed(monkeypatch, tmp_path):
+    """--mode eager --device cpu where flash-linear-attention (and causal-conv1d) are installed: transformers binds
+    Qwen3.5's Gated DeltaNet functions to their kernels when it imports the model, for CPU tensors too, and on a host
+    without a GPU Triton found no driver: every request failed. The engine runs transformers' torch versions off CUDA
+    whatever is installed, so the answers are those of a host without these packages, to the bit: prompts batched with
+    padding, and prompts prefilled in parts through the cache, the last part of one a single token (the decode-step
+    functions)."""
+    monkeypatch.setattr(engine_module.AutoTokenizer, "from_pretrained", lambda *a, **k: Tok())
+    tiny_qwen35(tmp_path / "tiny")
+    parts = GROUPS + [([ROOT[:17]], [[40, 41]])]  # in parts of 8 tokens: 8, 8 and 1
+
+    def answers(be, unbound=False):
+        if unbound:  # transformers' functions as bound without these packages, whatever the backend did
+            bind_q35(monkeypatch, installed=False)
+        out = be.run_shared(GROUPS)
+        be.CHUNK = 8
+        return out, be.run_shared(parts)
+
+    bind_q35(monkeypatch, installed=False)
+    want = answers(EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu"), unbound=True)
+    q35 = bind_q35(monkeypatch, installed=True)
+    with pytest.raises(RuntimeError, match="0 active drivers"):  # (the stub is bound: transformers' own forward fails)
+        q35.torch_chunk_gated_delta_rule(*[torch.zeros(1, 2, 2, 8)] * 3, g=torch.zeros(1, 2, 2),
+                                         beta=torch.zeros(1, 2, 2))
+    assert answers(EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu")) == want
+
+
+def test_eager_off_cuda_keeps_the_kernels_for_cuda_tensors(monkeypatch, tmp_path):
+    """What the CPU backend changes is decided per call, by the tensors' device: a CUDA tensor still reaches fla's
+    and causal-conv1d's kernels (an eager backend on CUDA in the same process runs as before)."""
+    import types
+    monkeypatch.setattr(engine_module.AutoTokenizer, "from_pretrained", lambda *a, **k: Tok())
+    tiny_qwen35(tmp_path / "tiny")
+    q35 = bind_q35(monkeypatch, installed=True)
+    be = EagerBackend(str(tmp_path / "tiny"), "float32", device="cpu")
+    assert gdn_module.torch_kernels_off_cuda(be.model) == 0  # (replaced once, by the backend)
+    for name, _, _ in Q35_KERNELS:
+        assert getattr(q35, name)(types.SimpleNamespace(is_cuda=True), None, None) == "kernel"
+
+
 # the fla kernels basal's Qwen3.5 passes launch (the forward of the Gated DeltaNet rule, the convolution, the l2 norm)
 PASS_KERNELS = ["fla.modules.conv.triton.kernels.causal_conv1d_fwd_kernel", "fla.modules.l2norm.l2norm_fwd_kernel",
                 "fla.ops.common.chunk_delta_h.chunk_gated_delta_rule_fwd_kernel_h_blockdim64",
