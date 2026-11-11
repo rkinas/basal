@@ -385,6 +385,57 @@ def test_warm_captures_largest_first_then_long_pass2():
         assert torch.allclose(torch.tensor(r), e, atol=1e-6)
 
 
+def test_engine_calls_in_other_threads_compile_with_the_start_ups_settings(tmp_path, monkeypatch):
+    """torch 2.13 keeps a setting of Dynamo or Inductor in the thread that made it (a ContextVar; torch 2.11: one for
+    the process). The settings a graph engine makes at start-up, in the main thread (the recompile limit of 64, Dynamo
+    running compiled calls beside another thread's compile, Qwen3.5's precision casts), did not reach its engine calls,
+    which basal-serve runs in worker threads: there the limit was the default 8, and basal-omni's compiled
+    flex_attention (22 entries after warm-up) ran FlexAttention's unfused reference for every new shape class under
+    load. Each engine call (run_shared, run_long) now applies them in its own thread first."""
+    import threading
+
+    import torch._dynamo
+    import torch._inductor.config
+
+    from basal import engine
+    monkeypatch.setattr(engine, "COMPILE_SETTINGS", {}, raising=False)  # (restored after: other tests' settings)
+    seen = []
+
+    class Calls:  # the engine call's own work: what its thread's settings are then
+        stream = None
+
+        def _run_shared(self, groups, done):
+            seen.append((torch._dynamo.config.recompile_limit, torch._dynamo.config.force_compile_during_fx_trace,
+                         torch._inductor.config.emulate_precision_casts))
+            return []
+
+        def _units(self, groups):
+            self._run_shared(groups, None)
+            raise StopIteration
+
+    def worker():
+        GraphBackend.run_shared(Calls(), [])
+        try:
+            GraphBackend.run_long(Calls(), [])
+        except StopIteration:
+            pass
+    with torch._dynamo.config.patch(cache_size_limit=8, force_compile_during_fx_trace=False), \
+            torch._inductor.config.patch(emulate_precision_casts=False):  # (as in a new process; undone after)
+        try:
+            GraphBackend(str(tmp_path))  # no model there: it stops after the process-wide settings
+        except Exception:
+            pass
+        Gemma4Graph(tiny("e4b"), "flex")  # (flex: the recompile limit of 64)
+        if hasattr(engine, "compile_set"):
+            engine.compile_set("inductor", emulate_precision_casts=True)  # (as Qwen3.5's compiled layers)
+        main = (torch._dynamo.config.recompile_limit, torch._dynamo.config.force_compile_during_fx_trace)
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+    assert main == (64, True)
+    assert seen == [(64, True, True)] * 2, seen
+
+
 @pytest.mark.parametrize("env, want", [(None, True), ("1", True), ("0", False)])
 def test_compiled_layers_in_inductor_deterministic_mode(monkeypatch, env, want):
     """The compiled layer functions ask Inductor for its deterministic mode per compile, with pointwise autotuning and

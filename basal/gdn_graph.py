@@ -54,8 +54,8 @@ from . import fp8block
 from .blockquant import fuse
 from .fp8block import E4M3, FP8_MAX
 from .engine import (FP8_FAST_ACCUM, GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention,
-                     compact_refused, compile_untimed, compiled_calls_beside_compiles, fp8_refused, graph_memory_bytes,
-                     persist_compile_cache, set_attention, torch_varlen_available)
+                     compact_refused, compile_set, compile_untimed, compiled_calls_beside_compiles, fp8_refused,
+                     graph_memory_bytes, persist_compile_cache, set_attention, torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
@@ -739,13 +739,12 @@ class Qwen35Graph:
         self.f_eager = dict(fns)  # uncompiled (the long lane: run beside the graphs, from another thread)
         if compile:
             import torch._dynamo as dynamo
-            import torch._inductor.config as inductor
-            dynamo.config.cache_size_limit = max(dynamo.config.cache_size_limit, 64)  # (as the Llama forward)
+            compile_set("dynamo", cache_size_limit=max(dynamo.config.cache_size_limit, 64))  # (as the Llama forward)
             # the fused kernels round to bf16 where the uncompiled maths does (norms, gates, SwiGLU), so the compiled
             # forward gives the uncompiled one's numbers (tiny model, bf16, CPU: bit-identical; max diff 0.023
             # without). Without it the pico's top answers moved away from eager's (300 five-question x two-order
             # requests on an H100: 99.3% against 99.6% for fast-nocompile)
-            inductor.emulate_precision_casts = True
+            compile_set("inductor", emulate_precision_casts=True)
             # Inductor's deterministic mode (TORCHINDUCTOR_DETERMINISTIC=0: without it), as basal-omni's forward since
             # 2.3.4: otherwise Inductor times some reduction kernels at their first launch and keeps the faster config,
             # and what its cache holds then depends on its history, so two starts could round differently; and pointwise

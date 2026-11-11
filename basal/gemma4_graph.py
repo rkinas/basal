@@ -296,8 +296,8 @@ class Gemma4Graph:
         if compile or self.flex:  # flex: uncompiled code calls one compiled flex_attention (_flex_attention), an
             # entry per mask kind, head size and rows-only pass: 13 for mini's long states, past the default 8, after
             # which flex_attention runs its unfused reference (fast-nocompile, 2026-10-20)
-            import torch._dynamo as dynamo
-            dynamo.config.cache_size_limit = 64
+            from .engine import compile_set
+            compile_set("dynamo", cache_size_limit=64)
         self.args = self._layer_args()
         # one compiled function per layer part, with automatic dynamic shapes (a static compile, then the dimensions
         # that change: rows and tokens). The whole forward compiled as one graph took 15+ minutes of start-up on mini

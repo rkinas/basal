@@ -1582,10 +1582,44 @@ def compiled_calls_beside_compiles():
     basal traces no compiled function with torch.fx itself (CPU, torch 2.11: of a compiled function's calls beside a
     compile loop 6,416 of 66,668 failed, 0 of 70,464 with it, the results bit-identical). It also skips AOTAutograd's
     check of custom operators' aliasing at a compiled function's first call (a warning outside torch's CI). No lock,
-    so nothing waits: --state-cache-lock on's cost (8.19 instead of 8.88 requests/s, 2.5) is not paid. Process-wide,
-    as Dynamo's cache_size_limit."""
-    import torch._dynamo
-    torch._dynamo.config.force_compile_during_fx_trace = True
+    so nothing waits: --state-cache-lock on's cost (8.19 instead of 8.88 requests/s, 2.5) is not paid. For the whole
+    process, as Dynamo's cache_size_limit (compile_set)."""
+    compile_set("dynamo", force_compile_during_fx_trace=True)
+
+
+COMPILE_SETTINGS = {}  # basal's settings of torch's compiler, {(module, name): value} (compile_set), applied again in
+# every thread that runs the engine (compile_apply)
+
+
+def _compile_config(module):
+    if module == "dynamo":
+        import torch._dynamo
+        return torch._dynamo.config
+    import torch._inductor.config
+    return torch._inductor.config
+
+
+def compile_set(module, **kw):
+    """Settings of Dynamo ("dynamo") or Inductor ("inductor") meant for the whole process (cache_size_limit,
+    force_compile_during_fx_trace, Qwen3.5's emulate_precision_casts): set in the calling thread and kept in
+    COMPILE_SETTINGS for compile_apply. torch 2.11 keeps them process-wide; from torch 2.13 a setting holds in the
+    thread that made it (a ContextVar), so the ones made at start-up, in the main thread, did not reach the engine
+    calls the server runs in its worker threads: there the recompile limit was the default 8, and basal-omni's
+    compiled flex_attention, 22 entries after warm-up, ran FlexAttention's unfused reference for every shape class it
+    met under load from then on (--state-cache-gb, RTX PRO 6000 Blackwell)."""
+    cfg = _compile_config(module)
+    for k, v in kw.items():
+        setattr(cfg, k, v)
+        COMPILE_SETTINGS[(module, k)] = v
+
+
+def compile_apply():
+    """COMPILE_SETTINGS in the calling thread, where they differ (each engine call: GraphBackend.run_shared and
+    run_long, the fast-exit engine's run_shared). Nothing to do with torch 2.11, or in a thread that has them."""
+    for (module, k), v in COMPILE_SETTINGS.items():
+        cfg = _compile_config(module)
+        if getattr(cfg, k) != v:
+            setattr(cfg, k, v)
 
 
 class GraphBackend(EagerBackend):
@@ -1927,8 +1961,7 @@ class GraphBackend(EagerBackend):
         import importlib.util
         self.fuse_merge = bool(compile) and importlib.util.find_spec("triton") is not None
         if compile and self.fwd == self._forward:  # fuse normalisation / rotary / activation kernels, capture graphs
-            import torch._dynamo as dynamo
-            dynamo.config.cache_size_limit = 64
+            compile_set("dynamo", cache_size_limit=64)
             # pass 2 stays uncompiled: compiled graphs for its (rows, branch length, root length) grid took minutes
             # to capture; its graphs replay the normal forward
             det = quant == "fp8"  # (compile_llama: torchao's FP8 activations time their reductions otherwise)
@@ -3498,6 +3531,7 @@ class GraphBackend(EagerBackend):
         """All forwards of the call are launched first; each one's option probabilities are copied to pinned host
         memory behind it, so the readouts are collected in launch order while later forwards still run. done(k, res)
         (optional) is called for group k as soon as all its units are read out."""
+        compile_apply()  # (this thread: a server's worker)
         with torch.cuda.stream(self.stream) if self.stream is not None else nullcontext():
             return self._run_shared(groups, done)
 
@@ -3617,6 +3651,7 @@ class GraphBackend(EagerBackend):
         one decoder layer at a time (between(i) before layer i), over fresh key / value buffers, so it can run while
         the main lane's graphs replay; the state cache is shared with the main lane. -> the option probabilities of
         every prompt, as run_shared."""
+        compile_apply()
         units = self._units(groups)
         keys, hits = self._cache_keys(groups, units)
         self._extend_states(units, keys, hits)
@@ -3677,8 +3712,7 @@ class ExitGraphBackend(GraphBackend):
         self.bounds = [0] + self.exits + [n]
         self.segs = [self._seg_fn(a, b, b == n) for a, b in zip(self.bounds, self.bounds[1:])]
         if compile:
-            import torch._dynamo as dynamo
-            dynamo.config.cache_size_limit = 64
+            compile_set("dynamo", cache_size_limit=64)
             self.segs = [compile_llama(f, dynamic=True) for f in self.segs]
         self.stats = {}
         self._kv = None  # its segments read whole masked rows: the key / value buffer of pass 1 is never used
@@ -3741,6 +3775,7 @@ class ExitGraphBackend(GraphBackend):
 
     @torch.no_grad()
     def run_shared(self, groups, policy=None):
+        compile_apply()
         taus = self.policies[policy or self.default_policy]
         units = self._units(groups)
         res = [None] * len(units)
