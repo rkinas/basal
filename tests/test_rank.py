@@ -221,14 +221,14 @@ def test_rank_runs_a_bounded_number_of_its_requests_at_once(cap, most):
     seen, refused = [], []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         if not any(rank.is_rank(q) for q in body["questions"].values()):
             seen.append(srv.in_flight)
             try:
                 srv.overloaded()  # (as another client's request is admitted)
             except Exception as e:  # noqa: BLE001
                 refused.append(e)
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     out = run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 1,
                                                        "candidates": [f"c{i}" for i in range(600)]}}})
@@ -243,10 +243,10 @@ def test_rank_questions_of_one_request_share_the_bound():
     seen = []
     decide = srv.decide
 
-    async def spy(body):
+    async def spy(body, **kw):  # (kw: the client request's review draw, the rank part)
         if not any(rank.is_rank(q) for q in body["questions"].values()):
             seen.append(srv.in_flight)
-        return await decide(body)
+        return await decide(body, **kw)
     srv.decide = spy
     q = {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 1, "candidates": [f"c{i}" for i in range(200)]}
     out = run(srv, {"state": "Q?", "questions": {"a": q, "b": q, "c": q}})
