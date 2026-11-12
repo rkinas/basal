@@ -126,12 +126,12 @@ await basal.decide(ticket, questions, { failOpen: false });       // this call t
   together), plus the server's `Retry-After` (basal-serve sends `Retry-After: 1` with `OVERLOADED` and 5 while it
   starts). A `Retry-After` over 60 seconds ends the retries. Your `signal` also cancels a wait.
 - `failOpen(error, questions)` returns the answers by question name for `decide()` and the methods built on it
-  (`choice`, `yesNo`, `score`, `preset`, `guard`, `route`; their questions are named `q` for one question). A
-  question it leaves out answers `null`. It is called for failures of the server or the network (HTTP 429 and 5xx, a
-  response that is not JSON, a timeout, a network error); a request the server refuses as it is (422, 401 / 403 and
-  other 4xx) still throws, as do `request()`, `models()`, `capabilities()` and `health()`, and so does your own
-  abort. It may be `async`; a call's own `failOpen` replaces the client's, and `false` turns it off for that call.
-  The types follow it: with a `failOpen` function (given to `new Basal({ failOpen })` or to the call), `yesNo`,
+  (`choice`, `yesNo`, `score`, `preset`, `guard`, `route`; their questions are named `q` for one question). A question
+  it leaves out answers `null`. It is called for failures of the server or the network (HTTP 429 and 5xx, a response
+  that is not JSON or has no answers, a timeout, a network error); a request the server refuses as it is (422,
+  401 / 403 and other 4xx) still throws, as do `request()`, `models()`, `capabilities()` and `health()`, and so does
+  your own abort. It may be `async`; a call's own `failOpen` replaces the client's, and `false` turns it off for that
+  call. The types follow it: with a `failOpen` function (given to `new Basal({ failOpen })` or to the call), `yesNo`,
   `choice`, `score` and `decide()` answer `... | null`, and with `trace: true` their `trace` is optional, since your
   answers have none. A `failOpen` inside an object typed `BasalOptions` is not seen by the types.
 

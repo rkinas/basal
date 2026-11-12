@@ -271,6 +271,15 @@ describe("failOpen", () => {
     assert.deepEqual(kinds, ["network", "timeout", "server", "server"]);
   });
 
+  test("on a 200 response without answers (a proxy's own JSON), which is not retried", async () => {
+    const s = await stub({ body: { status: "ok" } });
+    const errors = [];
+    const b = new Basal({ url: s.url, retries: 2, backoff: 0, failOpen: (e) => (errors.push(e), {}) });
+    assert.equal(await b.yesNo("s", "Late?"), null);
+    assert.equal(s.seen.length, 1);
+    assert.ok(errors.length === 1 && errors[0].kind === "server" && errors[0].status === 200 && !errors[0].retryable);
+  });
+
   for (const status of [422, 401, 403, 413])
     test(`a request the server refuses as it is (${status}) still throws`, async () => {
       const s = await stub({ status, body: { error: "no" } });
