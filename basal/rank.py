@@ -12,8 +12,8 @@ text of several lines keeps them, each line after the first indented by two spac
 entry, and a group name is put on one line) and packed, in their order, into requests of `chunk` candidates (a group
 stays in one request when it fits). Each request's state is the request's own state and its list; every candidate in
 it is one yes / no question ("{candidate}" in the instructions names it), so the request reads its state once (SOAM)
-and judges its candidates side by side. All requests go through the server's queue together. A candidate's score is
-its calibrated P(yes), times its `prior` weight.
+and judges its candidates side by side. The requests go through the server's queue together, at most PARALLEL at
+once. A candidate's score is its calibrated P(yes), times its `prior` weight.
 
 Final choice (`top` >= 2): one choice question over the top `top` candidates by score, whose options are their names in
 the list; its probabilities reorder them, the others keep their score order. Its context is the screening request's
@@ -46,6 +46,7 @@ MARGIN = 96  # tokens kept free for a question and its options when a whole list
 # reads the whole state, so past it requests of CHUNK answer the same list faster: a one-way model in --mode fast
 # (RTX PRO 6000, 8 Nov 2026) took 1.08x the time of chunks at 8.7k tokens, 1.36x at 17.7k, 2.7x at 40k, 6.2x at 84k
 SHARED_TOKENS = 16384
+PARALLEL = 256  # requests of one rank question in flight at once (the default chunk's 200 for 10,000 candidates: all)
 
 
 def is_rank(q):
@@ -188,10 +189,13 @@ def questions(spec, idx, names):
 
 
 def fits(srv, state, spec, fields=None):
-    """Whether the whole list is read as one shared request (chunk 0): its state at most SHARED_TOKENS tokens, within
-    the server's context, and its prompts' text within its --max-prompt-mb, counted as Server.check_prompts counts it
-    (every prompt holds the shared state, so a long list in one context can pass the context and not the text limit);
-    True for a limit that is unknown."""
+    """Whether the whole list is read as one shared request (chunk 0): its candidates (a question each) within the
+    server's --max-branches, its state at most SHARED_TOKENS tokens, within the server's context, and its prompts' text
+    within its --max-prompt-mb, counted as Server.check_prompts counts it (every prompt holds the shared state, so a
+    long list in one context can pass the context and not the text limit); True for a limit that is unknown."""
+    from .server import MAX_BRANCHES, to_items  # (basal.server imports this module)
+    if len(spec["cands"]) > getattr(srv, "max_branches", MAX_BRANCHES):
+        return False
     idx = range(len(spec["cands"]))
     text, names = listing(spec["cands"], idx, spec["label"], spec["title"])
     whole = compose(state, text, spec["order"])
@@ -205,7 +209,6 @@ def fits(srv, state, spec, fields=None):
     check = getattr(srv, "check_prompts", None)
     if check is None:
         return True
-    from .server import to_items  # (basal.server imports this module)
     qs = to_items(whole, questions(spec, idx, names), getattr(srv, "max_options", MAX_OPTIONS),
                   force_lang=(fields or {}).get("lang"))
     try:
@@ -244,6 +247,14 @@ async def sub(srv, body, review=None, part=None):
     return out
 
 
+def parallel(srv):
+    """How many requests of one rank question run at once: PARALLEL, and at most half the server's --max-requests, so a
+    list in small chunks (10,000 requests at chunk 1) neither starts them all at once nor fills the cap other clients
+    are admitted under."""
+    from .server import MAX_REQUESTS  # (basal.server imports this module)
+    return max(1, min(PARALLEL, getattr(srv, "max_requests", MAX_REQUESTS) // 2))
+
+
 async def screen(srv, state, spec, fields, review=None):
     """Every candidate's P(yes) -> (scores, the requests' bodies and lists, their responses)."""
     if not spec["chunk"] and getattr(srv, "dual", False):
@@ -257,8 +268,13 @@ async def screen(srv, state, spec, fields, review=None):
         text, names = listing(spec["cands"], idx, spec["label"], spec["title"])
         bodies.append(dict(fields, state=compose(state, text, spec["order"]), questions=questions(spec, idx, names)))
         parts.append((idx, names))
-    outs = await every(sub(srv, b, review, {"question": spec["name"], "step": "screen", "chunk": n,
-                                            "chunks": len(bodies)}) for n, b in enumerate(bodies))
+    gate = asyncio.Semaphore(parallel(srv))
+
+    async def one(n, body):
+        async with gate:
+            return await sub(srv, body, review, {"question": spec["name"], "step": "screen", "chunk": n,
+                                                 "chunks": len(bodies)})
+    outs = await every(one(n, b) for n, b in enumerate(bodies))
     yes = [0.0] * len(spec["cands"])
     for (idx, _), out in zip(parts, outs):
         for n, i in enumerate(idx):
