@@ -375,9 +375,14 @@ export class Basal<C extends BasalOptions = {}> {
     const body = { state, questions, ...this.defaults, ...fields };
     const send = files === undefined || (Array.isArray(files) && files.length === 0) ? body
       : new Multipart(body, await mediaFiles(files));
-    const res = (await this.call("POST", "/v1/systemone", send, signal, timeout)) as DecisionResponse;
-    const answers = Object.fromEntries(Object.entries(res.answers ?? {}).map(([k, a]) => [k, complete(a)]));
-    return { ...res, answers } as DecisionResponse<ResponseAnswersOf<Q, O>>;
+    const res = await this.call("POST", "/v1/systemone", send, signal, timeout);
+    const found = res !== null && typeof res === "object" ? (res as { answers?: unknown }).answers : undefined;
+    // (a 200 of a proxy or gateway with its own JSON: an error as basal/client.py's, not a result without answers)
+    if (found === null || typeof found !== "object" || Array.isArray(found))
+      throw new BasalError("server", "the response has no answers", { status: 200, body: JSON.stringify(res) });
+    const answers = Object.fromEntries(
+      Object.entries(found as DecisionResponse["answers"]).map(([k, a]) => [k, complete(a)]));
+    return { ...(res as DecisionResponse), answers } as DecisionResponse<ResponseAnswersOf<Q, O>>;
   }
 
   /** The answers to named questions about `state` (text or JSON). A question skipped by ask_if has the answer null.
