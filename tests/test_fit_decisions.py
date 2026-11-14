@@ -301,6 +301,28 @@ def test_spaces_with_two_schemas_or_two_request_kinds():
     assert "late" not in records and "differ in facts" in refused["late"] and "urg" in records
 
 
+def test_spaces_without_a_rule_stay_in_final_and_every_row_is_counted(tmp_path, capsys):
+    # "late": half its requests asked with facts "auto", so it gets no rule; its decisions still count, as the baseline's
+    late = [dict(r, request=dict(COND, facts="auto")) if i % 2 else r for i, r in enumerate(noul_rows(400))]
+    rows = late + score_rows(600)
+    report = fd.run(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", rows), "--out", str(tmp_path / "R.json"),
+                     "--report", str(tmp_path / "P.json"), "--draws", "500"])
+    parts = [fd.split_of(r, False) for r in rows]
+    assert {p: report["split"][p]["n"] for p in ("fit", "gate", "final")} == \
+        {p: parts.count(p) for p in ("fit", "gate", "final")}
+    assert sum(report["split"][p]["n"] for p in ("fit", "gate", "final")) == len(rows) == 1000
+    assert report["total"]["n"] == parts.count("final")
+    sp = report["spaces"]["late"]
+    n_late = sum(p == "final" for p, r in zip(parts, rows) if r["answer_space"] == "late")
+    assert sp["status"] == "no_rule" and sp["method"] is None and "differ in facts" in sp["reason"]
+    assert sp["final"]["n"] == n_late > 0 and sp["final"]["gain"] == 0.0 and sp["final"]["wins"] == 0
+    assert sp["final"]["baseline"] == sp["final"]["rules"]
+    assert report["total"]["n"] == sum(x["final"]["n"] for x in report["spaces"].values())
+    assert report["total"]["wins"] == sum(x["final"]["wins"] for x in report["spaces"].values())
+    assert "late" not in dr.load(tmp_path / "R.json").rules
+    assert "no rule" in capsys.readouterr().out
+
+
 def test_overlap_and_test_only_spaces_are_refused():
     train, test = noul_rows(300), noul_rows(100, part="test", seed=6)
     fd.fit_spaces(train + test, args())  # groups "late-train-*" / "late-test-*": no overlap

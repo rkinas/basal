@@ -698,12 +698,16 @@ def measure(rows, rule_for, draws, seed, label):
     return out
 
 
-def evaluate_rows(rules, rows, draws, seed):
-    """Every row under the frozen file -> {spaces: {space: measures}, total}; FitError when a row has no rule."""
+def evaluate_rows(rules, rows, draws, seed, no_rule=()):
+    """Every row under the frozen file -> {spaces: {space: measures}, total}. The rows of the spaces in no_rule (the
+    fit gave them none) are decided as without a rule, the baseline (their gain 0) and count in the total; another
+    row without a rule is a FitError."""
+    def rule_for(r):
+        return baseline_rule(r["type"]) if r["answer_space"] in no_rule else rule_of(rules, r)
     errors = []
     for r in rows:
         try:
-            rule_of(rules, r)
+            rule_for(r)
         except dr.DecisionRulesError as e:
             errors.append(f"{r['part']} line {r['line']}, question {r['question']!r}: {e}")
     if errors:
@@ -711,8 +715,8 @@ def evaluate_rows(rules, rows, draws, seed):
     by = defaultdict(list)
     for r in rows:
         by[r["answer_space"]].append(r)
-    spaces = {s: measure(rs, lambda r: rule_of(rules, r), draws, seed, f"final:{s}") for s, rs in sorted(by.items())}
-    return {"spaces": spaces, "total": measure(rows, lambda r: rule_of(rules, r), draws, seed, "final:total")}
+    spaces = {s: measure(rs, rule_for, draws, seed, f"final:{s}") for s, rs in sorted(by.items())}
+    return {"spaces": spaces, "total": measure(rows, rule_for, draws, seed, "final:total")}
 
 
 # -- report --------------------------------------------------------------------------------------------------------
@@ -731,7 +735,7 @@ def text_summary(report, out, report_path):
     lines.append(f"  {'answer space':<{w}}  type   rule            status      n      baseline  rules   gain [95% CI]")
     for s, sp in spaces.items():
         m = sp.get("final") or {"n": 0}
-        rule = sp["method"] + (f" {sp['parameters']['threshold']:.4g}" if sp.get("parameters") else "")
+        rule = (sp["method"] or "no rule") + (f" {sp['parameters']['threshold']:.4g}" if sp.get("parameters") else "")
         ci = f" [{signed(m['ci95'][0])}, {signed(m['ci95'][1])}]" if m.get("ci95") else ""
         lines.append(f"  {s:<{w}}  {sp['type']:<5}  {rule:<14}  {sp['status']:<10}  {m['n']:<5}  "
                      f"{pct(m.get('baseline')):<8}  {pct(m.get('rules')):<6}  {signed(m.get('gain'))}{ci}")
@@ -741,7 +745,7 @@ def text_summary(report, out, report_path):
         lines.append(f"  {'total':<{w}}  {'':<5}  {'':<14}  {'':<10}  {t['n']:<5}  {pct(t['baseline']):<8}  "
                      f"{pct(t['rules']):<6}  {signed(t['gain'])}{ci}  ({t['wins']} wins, {t['losses']} losses)")
     for s, why in report.get("refused_spaces", {}).items():
-        lines.append(f"  {s}: no rule: {why}")
+        lines.append(f"  {s}: no rule ({why}): its decisions count as the baseline's")
     lines.append("  (gain: points of accuracy; baseline: the MAP answer the calibration certifies)")
     written = [x for x in (out, report_path) if x]
     if written:
@@ -790,14 +794,19 @@ def cmd_fit(a):
     data = rules_data(records, header, a, sources, tests, refused, with_test)
     write_json(a.out, data, indent=1)
     frozen = dr.load(a.out)  # FINAL reads the file as served, once
-    final_rows = [r for s, rec in records.items() for r in rec["parts"]["final"]]
-    final = evaluate_rows(frozen, final_rows, a.draws, a.seed) if final_rows else {"spaces": {}, "total": {"n": 0}}
+    part = [split_of(r, with_test) for r in rows]  # (every input row: the spaces without a rule too)
+    final_rows = [r for r, p in zip(rows, part) if p == "final"]
+    final = evaluate_rows(frozen, final_rows, a.draws, a.seed, refused) if final_rows else \
+        {"spaces": {}, "total": {"n": 0}}
     spaces = {}
-    for s, rec in records.items():
-        spaces[s] = space_report(s, rec)
+    for s in sorted(set(records) | set(refused)):
+        if s in records:
+            spaces[s] = space_report(s, records[s])
+        else:
+            t = next(r["type"] for r in rows if r["answer_space"] == s)
+            spaces[s] = {"type": t, "method": None, "parameters": {}, "status": "no_rule", "reason": refused[s]}
         spaces[s]["final"] = final["spaces"].get(s, {"n": 0})
-    split = {p: {"n": sum(len(rec["parts"][p]) for rec in records.values()),
-                 "groups": len({group_key(r) for rec in records.values() for r in rec["parts"][p]})}
+    split = {p: {"n": part.count(p), "groups": len({group_key(r) for r, q in zip(rows, part) if q == p})}
              for p in ("fit", "gate", "final")}
     report = {"format": REPORT_FORMAT, "experimental": True, "rules_id": frozen.id, "rules_sha256": frozen.sha256,
               "basal_version": __version__, "metric": METRIC, "inference_signature": header["inference_signature"],
