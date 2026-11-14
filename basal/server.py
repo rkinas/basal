@@ -62,7 +62,7 @@ from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warning as gdn_fp8_experimental_warning,
                         fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
                         refused as gdn_refused)
-from . import decision_log, rank, tasks
+from . import decision_log, decision_rules, rank, tasks
 from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
                       named_options, read_multipart, request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
@@ -549,6 +549,61 @@ def _needs_defer(name, spec):
 NO_CERTIFICATE = "no certified threshold for this type at this max_error"
 PLAIN = ("choice", "noul", "score")
 
+# Decision rules (experimental, docs/DECISION_RULES.md): a noul or score question opts in with "decision_rule": "<rule
+# id>" and its answer gains "decision"; a request without one takes the path of before, its answers byte-identical
+SELECTOR = "decision_rule"
+RULE_TYPES = ("noul", "score")
+NO_RULE_CERTIFICATE = ("the decision rule's answer has no certificate: the certified thresholds hold for the most "
+                       "probable answer only")
+
+
+class DecisionRuleRefused(RequestError):
+    """A decision_rule this server does not apply (HTTP 422, code INVALID_REQUEST): decision_rules_code says why, a
+    code of decision_rules.DecisionRulesError (no_rules, unknown_rule, schema_mismatch, unsupported_type,
+    request_mismatch) or the serving's own: invalid_selector, unsupported_media, unsupported_think (basal/think.py),
+    unsupported_routing and rules_mismatch (basal-router), unsupported_endpoint (/v1/decisions, a 400 there).
+    questions: {name: message} of every question refused once the request's questions were read over its state
+    (Server.decide), which "errors": "per_question" answers with their errors while it decides the rest; codes: their
+    codes."""
+
+    def __init__(self, code, message, questions=None, codes=None):
+        super().__init__(message)
+        self.decision_rules_code = code
+        if questions:
+            self.questions, self.codes = questions, codes or {}
+
+
+def selectors(questions):
+    """{name: its decision_rule} of the questions that give one ({} for none)."""
+    return {n: q[SELECTOR] for n, q in questions.items() if isinstance(q, dict) and SELECTOR in q}
+
+
+def check_selectors(body):
+    """The decision_rule of every question of a request that gives one, before anything else of it is read: a
+    non-empty string on a noul or score question (not multi, tool, act, choice, rank or a task), in a request without
+    media (rules are fitted on text) -> DecisionRuleRefused. Whether the rule exists and fits the question's schema is
+    read with the question (Server.rules_for)."""
+    questions = body["questions"]
+    sel = selectors(questions)
+    if sel and (body.get("media") is not None or body.get("images") is not None):
+        raise DecisionRuleRefused("unsupported_media", f"question {next(iter(sel))!r}: decision rules are not applied "
+                                                       "to requests with media (images or audio)")
+    for name, rule_id in sel.items():
+        q = questions[name]
+        if not isinstance(rule_id, str) or not rule_id:
+            raise DecisionRuleRefused("invalid_selector", f"question {name!r}: decision_rule must be the id of a rule "
+                                                          f"(a non-empty string), got {rule_id!r}")
+        t = q.get("type", "choice")
+        if t not in RULE_TYPES:
+            raise DecisionRuleRefused("unsupported_type", f"question {name!r}: decision rules apply to noul and score "
+                                                          f"questions, not to {t}")
+
+
+def rules_block(rules):
+    """GET /v1/models' "decision_rules": the --decision-rules file loaded (DecisionRules.describe: its id, sha256,
+    format, created, basal_version, metric and per rule the type, method and parameters), null without."""
+    return None if rules is None else rules.describe()
+
 
 def answer_ids(q):
     """The ask_if values that name each answer of a choice / noul / score item -> its canonical answer: noul yes / no
@@ -562,7 +617,10 @@ def answer_ids(q):
 
 
 def answer_id(q, ans):
-    """The canonical answer of a plain answer: noul "true" / "false" (true on a tie), the choice, the top score level."""
+    """The canonical answer of a plain answer: noul "true" / "false" (true on a tie), the choice, the top score level;
+    the decision rule's key for an answer with a "decision"."""
+    if isinstance(ans.get("decision"), dict):
+        return ans["decision"]["key"]
     if q["type"] == "noul":
         return "true" if ans["probabilities"]["true"] >= ans["probabilities"]["false"] else "false"
     return ans["choice"] if q["type"] == "choice" else max(ans["probabilities"], key=ans["probabilities"].get)
@@ -1263,14 +1321,17 @@ def order_average_arg(value):
 
 def models_payload(name, mode, policies, temperatures=None, prompt_format=None, orders=None, media=(),
                    calibration_warning=None, vllm_preset=None, layout=None, two_way=None, option_isolation=False,
-                   certified=None, context=None, adapter=None, buckets=None, revision=None, model_files=None):
+                   certified=None, context=None, adapter=None, buckets=None, revision=None, model_files=None,
+                   serving=None):
     """GET /v1/models in the official ModelMetadataList shape, plus the serving mode, early-exit levels, the
     temperatures in use ({} = uncalibrated probabilities, what basal-calibrate needs from a running server), the
     model's prompt format, the option orders served, why the --calibration file may not belong to the model, the
     --vllm-preset (--mode vllm), the two-way limits of a model trained with two-way reading, whether its options
     are read in isolated blocks and the --adapter identity (name@hash). revision and model_files (2.8): the Hugging
     Face commit served and its model_files digest, null when the model is no cache snapshot (or the digest cannot be
-    read); always present, so basal-calibrate --url tells a server that does not know them from an older one."""
+    read); always present, so basal-calibrate --url tells a server that does not know them from an older one.
+    serving (3.0, a server's: models_entry): the rest of what makes its probabilities (serving_fields) and its
+    "decision_rules", added last."""
     entry = {"name": name, "release_date": RELEASE_DATE,
              "description": "basal typed-decision model (choice / noul / score / act / multi / tool), Polish and "
                             "English",
@@ -1299,7 +1360,74 @@ def models_payload(name, mode, policies, temperatures=None, prompt_format=None, 
     if adapter:  # the LoRA adapter merged at load (basal-calibrate --url records it)
         entry["adapter"] = adapter
     entry["revision"], entry["model_files"] = revision, model_files  # (basal-calibrate --url records them)
+    entry.update(serving or {})
     return {"models": [entry]}
+
+
+def serving_fields(srv):
+    """The fields of decision_rules.SIGNATURE_FIELDS that GET /v1/models had not before 3.0, every one present (null
+    when it does not apply), so basal-fit-decisions --url and --decision-rules at start-up read the same inference
+    signature from the same entry: the engine version, the model folder's content (model_content_id, read once), the
+    quantisation, the sha256 of the calibration file applied, --mode fast-exit's default policy (a request without
+    "early_exit" takes it: decision_rules.request_conditions) and --reread's settings; and whether it runs
+    --deterministic (the fit's provenance, not the signature)."""
+    from . import __version__
+    reread = getattr(srv, "reread", None)
+    return {"engine_version": __version__, "model_content": content_of(srv), "quant": getattr(srv, "quant", None),
+            "calibration_sha256": getattr(srv, "cal_sha256", None),
+            "early_exit_default": getattr(srv, "early_exit_default", None),
+            "reread": None if reread is None else {
+                "threshold": reread, "combine": srv.reread_combine, "max_tokens": srv.reread_max,
+                "image": getattr(srv, "reread_image", None)},
+            "deterministic": bool(getattr(srv, "deterministic", False))}
+
+
+def content_of(srv):
+    """The served model folder's model_content_id, read the first time it is asked for (a few MiB per file), then kept;
+    None for a server without a model folder."""
+    if not hasattr(srv, "_model_content"):
+        md = getattr(srv, "md", None)
+        srv._model_content = model_content_id(md, getattr(srv, "kind", None)) if md is not None else None
+    return srv._model_content
+
+
+def models_entry(srv, mode):
+    """A server's GET /v1/models entry (mode: the mode it names, served_mode), with serving_fields and its
+    "decision_rules" (rules_block)."""
+    return models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps, srv.fmt, srv.orders,
+                          getattr(srv.backend, "media_kinds", ()), getattr(srv, "cal_mismatch", None),
+                          getattr(srv.backend, "preset", None), getattr(srv, "layout", None),
+                          getattr(srv, "two_way", None), getattr(srv, "iso", False),
+                          certified=None if getattr(srv, "cal_mismatch", None) else certified_table(srv.cal),
+                          context={"limit": srv.context[0] if srv.context else None, "overflow": srv.overflow,
+                                   "truncate_head": srv.trunc_head},
+                          adapter=srv.adapter.identity if getattr(srv, "adapter", None) else None,
+                          buckets=srv.cal.get("temperature_per_bucket"), revision=getattr(srv, "revision", None),
+                          model_files=getattr(srv, "model_files", None),
+                          serving={**serving_fields(srv),
+                                   "decision_rules": rules_block(getattr(srv, "decision_rules", None))})["models"][0]
+
+
+def load_decision_rules(path):
+    """--decision-rules FILE, read before the model (decision_rules.load validates it) -> the rules; SystemExit (the
+    server does not start) on a file that cannot be read or is not a valid rules file."""
+    try:
+        return decision_rules.load(path)
+    except decision_rules.DecisionRulesError as e:
+        raise SystemExit(f"--decision-rules {path}: {e} ({e.code})") from None
+    except OSError as e:
+        raise SystemExit(f"--decision-rules {path}: {e}") from None
+
+
+def check_rules_signature(rules, path, entry):
+    """The rules' inference signature against the server's own GET /v1/models entry (decision_rules.
+    inference_signature of it, as basal-fit-decisions --url computes it) -> SystemExit when they were fitted on another
+    serving: another model, adapter, mode, quantisation, layout, option orders, calibration, engine version, ..."""
+    try:
+        rules.check_signature(decision_rules.inference_signature(entry))
+    except decision_rules.DecisionRulesError as e:
+        raise SystemExit(f"--decision-rules {path}: {e} ({e.code}); fit the rules on this serving with "
+                         "basal-fit-decisions") from None
 
 
 SERVED_TYPES = QUESTION_TYPES + ("rank",) + tasks.TASKS  # the question types a request may ask (GET /v1/capabilities)
@@ -1998,6 +2126,9 @@ class Server:
 
     def __init__(self, a):
         kind, quant, comp = serve_options(a)  # (every option check that needs no model, before anything is read)
+        # --decision-rules (experimental): the file read and validated before any weights are; its inference signature
+        # is checked against this server's GET /v1/models entry once the engine and calibration are known
+        rules = load_decision_rules(a.decision_rules) if getattr(a, "decision_rules", None) else None
         # --adapter: read (and refused when it is not a plain LoRA) before any weights are downloaded
         self.adapter = adapter_module.read(a.adapter) if getattr(a, "adapter", None) else None
         if self.adapter and adapter_refused_kind(kind, a.quant or quant):
@@ -2305,6 +2436,10 @@ class Server:
         self.log_serving = decision_log.serving(
             self.name, self.revision, self.adapter.identity if self.adapter else None, a.mode, self.layout,
             self.orders, applied, dual) if self.log else None
+        # GET /v1/models' serving_fields: what else makes this server's probabilities (decision rules' signature)
+        self.cal_sha256, self.quant = decision_log.calibration_sha256(applied), quant
+        self.early_exit_default = a.early_exit if kind == "exit" else None
+        self.deterministic = bool(a.deterministic)
         self.response_cache = response_cache(self, a)  # --response-cache-mb (None: off)
         self.chat_classify = getattr(a, "chat_classify", "off") == "on"  # POST /v1/chat/completions (basal/chat.py)
         self.letters = {}
@@ -2325,6 +2460,12 @@ class Server:
                 and getattr(a, "long_lane", "off") != "on" and not self.one_request:
             self.backlog, self.sched_tokens, self.sched_rate = [], a.long_tokens, 1 / 30000
         self.long_lane_setup(kind, a)
+        self.decision_rules = None
+        if rules is not None:  # (refused at start-up when fitted on another serving: SystemExit)
+            check_rules_signature(rules, a.decision_rules, models_entry(self, served_mode(self, a)))
+            self.decision_rules = rules
+            print(f"basal: decision rules {rules.id} (experimental): {len(rules.rules)} rules, applied to the "
+                  "questions that select one", flush=True)
 
     def long_lane_setup(self, kind, a):
         """--long-lane: requests whose longest prompt has more than --long-tokens tokens go to the long lane (on, or
@@ -2495,7 +2636,7 @@ class Server:
             if mode == "request" or not isinstance(rest.get("questions"), dict) or not rest["questions"]:
                 raise
             first = e
-        questions, bad = rest["questions"], {}
+        questions, bad, codes = rest["questions"], {}, {}  # (codes: the decision_rules_code of a refused selector)
 
         def gated_on_bad():  # (an ask_if / depends_on naming a question that failed: it fails too, transitively)
             changed = True
@@ -2508,8 +2649,10 @@ class Server:
                         changed = True
 
         over = {n: m for n, m in (getattr(first, "questions", None) or {}).items() if n in questions}
-        if over:  # every check before the engine passed, and these prompts are over the context
+        if over:  # every check before the engine passed, and these prompts are over the context (or their decision
+            # rules were refused as the questions were read)
             bad.update(over)
+            codes.update(getattr(first, "codes", None) or {})
             gated_on_bad()
         else:
             self.admit(dict(rest, questions={"q": {"type": "noul"}}))  # (the request's own checks: its error fails it)
@@ -2524,6 +2667,8 @@ class Server:
                     self.admit(dict(small, questions={name: ungated(q)}))
                 except RequestError as e:
                     bad[name] = str(e)
+                    if getattr(e, "decision_rules_code", None):
+                        codes[name] = e.decision_rules_code
             gated_on_bad()
             for name, q in questions.items():  # its gates, over the questions they name (names, values, types)
                 if name not in bad and ("ask_if" in q or "depends_on" in q):
@@ -2548,6 +2693,7 @@ class Server:
                 if not over:
                     raise
                 bad.update(over)
+                codes.update(getattr(e, "codes", None) or {})
                 gated_on_bad()
         else:
             raise first
@@ -2555,8 +2701,9 @@ class Server:
             out = {"model": self.name, "answers": {},
                    "usage": {"input_tokens": 0, "output_tokens": 0, "questions": 0, "branches": 0}}
         answers = out["answers"]
-        out["answers"] = {n: {"error": bad[n], "code": "INVALID_REQUEST"} if n in bad else answers.get(n)
-                          for n in questions}
+        out["answers"] = {n: {"error": bad[n], "code": "INVALID_REQUEST",
+                              **({"decision_rules_code": codes[n]} if n in codes else {})} if n in bad else
+                          answers.get(n) for n in questions}
         out["usage"]["errors"] = [n for n in questions if n in bad]
         out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)  # (every pass of the request)
         return out
@@ -2622,6 +2769,7 @@ class Server:
         max_branches = getattr(self, "max_branches", MAX_BRANCHES)
         check_body(body, max_branches)
         check_json(body)
+        check_selectors(body)  # (decision rules: noul and score questions without media, before task expansion)
         pol = body.get("early_exit")
         if pol is not None:
             allowed = sorted(getattr(self.backend, "policies", {}))
@@ -3345,6 +3493,31 @@ class Server:
             return self.cal_prefix
         return self.cal
 
+    def rules_for(self, qs, body):
+        """{question name: decision_rules rule} of the request's questions that select a decision rule (their
+        selectors checked by check_selectors), resolved on the questions as the request reads them (to_items over its
+        state, so the schema hash takes the language the prompts do) and on the request's conditions (its facts mode
+        and effective early-exit policy, decision_rules.request_conditions): builtin:argmax-v1 without a file, any
+        other rule from --decision-rules. None when no question selects one: the request takes the path of before.
+        DecisionRuleRefused (422) names every question refused, before any engine work."""
+        sel = selectors(body["questions"])
+        if not sel:
+            return None
+        cond = decision_rules.request_conditions(body, getattr(self, "early_exit_default", None))
+        rules, refused = {}, {}
+        for q in qs:
+            name = q["name"]
+            if name in sel:
+                try:
+                    rules[name] = decision_rules.resolve(getattr(self, "decision_rules", None), sel[name], q, cond)
+                except decision_rules.DecisionRulesError as e:  # (its message names the question)
+                    refused[name] = (e.code, str(e))
+        if refused:
+            code, message = next(iter(refused.values()))
+            raise DecisionRuleRefused(code, message, {n: m for n, (_, m) in refused.items()},
+                                      {n: c for n, (c, _) in refused.items()})
+        return rules
+
     def canonical(self, q_type, perms, outs, q=None):
         """Position probabilities of every option order -> mean in the canonical order, then the type temperature (of
         the question's reading, cal_of)."""
@@ -3440,6 +3613,7 @@ class Server:
             await asyncio.get_running_loop().run_in_executor(None, self.media_of, body, pol)
         qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
         gates = ask_gates(orig["questions"], qs)
+        rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
         self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
         for q in qs:  # (the fitted fallback thresholds of that reading's calibration)
             stored_fallback(self.cal_of(q), q)
@@ -3473,7 +3647,7 @@ class Server:
             reread, n2, nm2 = await self.reread_image_pass(qs, branches, outs, m)
             n_tok, n_media = n_tok + n2, n_media + nm2
         out = await self.assemble(body, qs, branches, outs, m, n_tok, n_media, longest, second, truncation, lane, t0,
-                                  reread)
+                                  reread, rules)
         a2 = None
         if plans:  # extract's spans need a second round of decisions
             r2 = tasks.second_round(out, orig, plans, self.option_cap())
@@ -3643,11 +3817,14 @@ class Server:
                                                                           cut[0] if isinstance(cut, dict) else cut)
 
     async def assemble(self, body, qs, branches, outs, m, n_tok, n_media, longest, second, truncation, lane, t0,
-                       reread=None):
+                       reread=None, rules=None):
         """Answers and usage of a request from the position probabilities of its branches (and of the second reads of
-        --reread: {branch index: (perms, position probabilities)})."""
+        --reread: {branch index: (perms, position probabilities)}). rules: {question name: decision rule} (rules_for):
+        the rule applies once to the answer's probabilities (after the option orders' mean and the temperature), its
+        "decision" comes last in the answer, and every field before it is as without the rule, except "abstain"
+        under max_error for a decision no certificate covers."""
         loop = asyncio.get_running_loop()
-        per_q, again = [[] for _ in qs], {}
+        per_q, again, decided = [[] for _ in qs], {}, {}
         for j, (b, o) in enumerate(zip(branches, outs)):
             per_q[b[0]].append((b[2], o))
             if reread and j in reread:
@@ -3679,8 +3856,13 @@ class Server:
                 ans = {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": probs, "confidence": conf}
             if qi in again:
                 ans["reread"] = True
+            rule = rules.get(q["name"]) if rules else None
+            if rule is not None:  # (before the limits: max_error reads its certification)
+                decided[q["name"]] = decision_rules.apply(rule, q, probs)
             if q["type"] in ("choice", "noul", "score") and ("coverage" in q or "max_error" in q):
                 plain_limits(ans, q, probs, conf, cal)
+            if rule is not None and "max_error" in q and decided[q["name"]]["certification"] != "map":
+                ans["abstain"], ans["max_error"] = True, NO_RULE_CERTIFICATE
             answers[q["name"]] = ans
         ev_q = [q for q in qs if body["questions"][q["name"]].get("evidence")]
         if ev_q:  # evidence spans: character offsets into the request's state (facts block excluded; admitted: a
@@ -3695,6 +3877,8 @@ class Server:
         elif m is not None:  # the temperatures and certified thresholds were fitted on text, not on media
             for ans in answers.values():
                 ans["calibration"] = "text"
+        for name, d in decided.items():  # (last: the answer's other fields come first, as without the rule)
+            answers[name]["decision"] = d
         out = {"model": self.name, "answers": answers,
                "usage": {"input_tokens": n_tok, "output_tokens": 0, "questions": len(qs), "branches": len(branches),
                          "latency_ms": round((time.perf_counter() - t0) * 1000, 2)}}
@@ -4135,6 +4319,12 @@ def parser():
                     help="refuse to start when the --calibration file was fitted on another model, on a revision "
                          "with other model files (a commit to the card alone keeps it) or with another adapter "
                          "(default: a warning, and its thresholds are not applied)")
+    ap.add_argument("--decision-rules", dest="decision_rules", default=None, metavar="FILE",
+                    help="experimental: a decision rules file (basal-fit-decisions): a noul or score question that "
+                         "gives \"decision_rule\": \"<rule id>\" gets that rule's decision in its answer "
+                         "(\"decision\"); the other questions are answered as without it. Refused at start-up when "
+                         "the file was fitted on another serving (model, mode, calibration, option orders, ...; "
+                         "docs/DECISION_RULES.md). Off by default: builtin:argmax-v1 needs no file")
     ap.add_argument("--log-decisions", dest="log_decisions", default=None,
                     help="append a propensity log (JSONL, created 0600): per request its id, the serving configuration "
                          "and every decision's probabilities and review probability (basal/decision_log.py)")
@@ -4296,13 +4486,18 @@ def error_code(e):
 def error_body(e, error_format="basal"):
     """The body and status of a failed request: {"error": message, "code": code} (a 422 adds "detail"); with
     --error-format openai {"error": {"message", "type", "code"}}, the shape of OpenAI-style servers (vLLM's
-    structured-diffusion example among them)."""
+    structured-diffusion example among them). A refused decision rule (DecisionRuleRefused) adds its
+    "decision_rules_code" (in the error object of the openai format)."""
     status = http_status(e)
+    why = getattr(e, "decision_rules_code", None) if status == 422 else None
     if error_format == "openai":
         kind = "validation_error" if status == 422 else "server_error"
-        return {"error": {"message": str(e), "type": kind, "code": status}}, status
+        err = {"message": str(e), "type": kind, "code": status}
+        return {"error": {**err, "decision_rules_code": why} if why else err}, status
     code = error_code(e)
     body = {"error": str(e), "code": code}
+    if why:
+        body["decision_rules_code"] = why
     if status == 422:
         body["detail"] = [{"loc": ["body"], "msg": str(e), "type": "value_error"}]
     return body, status
@@ -4432,19 +4627,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
     chat_route = route(as_chat, decision_failed, cached=False)  # (each reply has its own id and time)
 
     async def models(_):
-        return JSONResponse(models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps,
-                                           srv.fmt, srv.orders, getattr(srv.backend, "media_kinds", ()),
-                                           getattr(srv, "cal_mismatch", None), getattr(srv.backend, "preset", None),
-                                           getattr(srv, "layout", None), getattr(srv, "two_way", None),
-                                           getattr(srv, "iso", False),
-                                           certified=None if getattr(srv, "cal_mismatch", None) else
-                                           certified_table(srv.cal),
-                                           context={"limit": srv.context[0] if srv.context else None,
-                                                    "overflow": srv.overflow, "truncate_head": srv.trunc_head},
-                                           adapter=srv.adapter.identity if getattr(srv, "adapter", None) else None,
-                                           buckets=srv.cal.get("temperature_per_bucket"),
-                                           revision=getattr(srv, "revision", None),
-                                           model_files=getattr(srv, "model_files", None)))
+        if not hasattr(srv, "_model_content"):  # (the model folder's content, read once: off the event loop)
+            await asyncio.get_running_loop().run_in_executor(None, content_of, srv)
+        return JSONResponse({"models": [models_entry(srv, mode)]})
 
     async def capabilities(_):
         return JSONResponse(capabilities_payload(srv, mode, mcp=bool(mcp), ui=ui is not None))

@@ -221,6 +221,14 @@ class ThinkServer(Server):
     def admit(self, body):  # (second_readout: the think pass, before ask_if reads the answers)
         if isinstance(body, dict) and body.get("think", self.think) not in ("off", "auto", "force"):
             raise RequestError('think must be "off", "auto" or "force"')
+        if self.think != "off" and isinstance(body, dict) and body.get("think", self.think) != "off" \
+                and isinstance(body.get("questions"), dict):
+            # (readout 2 replaces a thought answer's probabilities: the rule would decide on others than it was fitted
+            # on)
+            name = next(iter(server.selectors(body["questions"])), None)
+            if name is not None:
+                raise server.DecisionRuleRefused("unsupported_think", f"question {name!r}: decision rules are not "
+                                                 "applied in think mode: send the request with \"think\": \"off\"")
         return super().admit(body)
 
     async def second_readout(self, body, out, qs, log=True):

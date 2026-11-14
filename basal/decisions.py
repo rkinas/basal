@@ -22,11 +22,13 @@ MAX_QUESTIONS = 400  # the Decisions API's limit
 
 
 class DecisionsError(RequestError):
-    """An invalid /v1/decisions request; `param` names the field (OpenAI's error "param")."""
+    """An invalid /v1/decisions request; `param` names the field (OpenAI's error "param"); decision_rules_code: a
+    decision_rule this endpoint does not take (OpenAI's error "code")."""
 
-    def __init__(self, message, param=None):
+    def __init__(self, message, param=None, decision_rules_code=None):
         super().__init__(message)
         self.param = param
+        self.decision_rules_code = decision_rules_code
 
 
 def _value_key(value):
@@ -82,6 +84,9 @@ def to_systemone(body):
             raise DecisionsError("'name' must be a string", f"{where}.name")
         if "instructions" not in q:
             raise DecisionsError("missing required parameter: 'instructions'", f"{where}.instructions")
+        if "decision_rule" in q:  # (its answers carry no "decision": the selector would be dropped unseen)
+            raise DecisionsError("decision rules are not available on /v1/decisions: send the question to "
+                                 "/v1/systemone or /v1/basal", f"{where}.decision_rule", "unsupported_endpoint")
         instr, kind = _parts(q["instructions"], f"{where}.instructions"), q.get("type")
         if kind == "predicate":
             questions[where] = {"type": "noul", "instructions": instr}
@@ -149,4 +154,5 @@ def to_decision(out, specs):
 def error_body(e, status):
     """OpenAI's error object for a failed /v1/decisions request with this HTTP status."""
     kind = "invalid_request_error" if status < 500 else "server_error"
-    return {"error": {"message": str(e), "type": kind, "param": getattr(e, "param", None), "code": None}}
+    code = getattr(e, "decision_rules_code", None) if status < 500 else None
+    return {"error": {"message": str(e), "type": kind, "param": getattr(e, "param", None), "code": code}}
