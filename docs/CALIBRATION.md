@@ -239,6 +239,19 @@ keeps no thresholds.
 A question with `"max_error": r` on a `choice`, `noul` or `score` question gets `"abstain": true` when its
 confidence is below the type's certified threshold for *r* (step 3 of the method), or when the type has none.
 
+## Decision rules and the certificates (3.0, experimental)
+
+A certified threshold holds for the most probable answer: a decision counts as right when the most probable option is
+the gold one, at its confidence. For `score` too, the certified decision is the most probable level. `score` is the
+expected level, for ranking and averaging. To pick one level, take the most probable one in `probabilities`, the
+decision `max_error` certifies; rounding `score` is not certified.
+
+A decision rule (`basal-fit-decisions`, [DECISION_RULES.md](DECISION_RULES.md)) can pick another answer: a yes/no
+threshold other than the most probable side, or the rounded expected level. Such a decision says `"certification":
+"none"`, and with `max_error` its answer abstains: no threshold in this file covers it. Rules are fitted on the
+probabilities a server serves, so they belong to one calibration file: the rules file records its sha256, and a server
+with another file refuses to start with the rules. Refit the rules after every new `basal-calibrate` file.
+
 ## `multi`: the fallback threshold of a label set
 
 A `multi` question with a `fallback` label (see [FEATURES.md](FEATURES.md#label-constraints-exclusive-and-fallback))

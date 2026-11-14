@@ -1,0 +1,174 @@
+# Decision rules (experimental)
+
+**3.0, off by default.** A decision rule turns the probabilities of a `noul` or `score` answer into one decision, by a
+rule fitted on your own labelled requests: a yes/no threshold other than 0.5, or a score decoder (the most probable
+level, or the expected level rounded). `basal-fit-decisions` fits the rules per *answer space* (one exact question,
+asked over many states), `basal-serve --decision-rules RULES.json` serves them, and a question asks for one by its id.
+Every other field of the answer stays as it is; the answer gains a `decision`.
+
+The rules, the file format and the fields below may change in a later release.
+
+## Is it worth it?
+
+Gains, when there are any, are **per deployment**: a rule is fitted to one model, served one way, with one
+calibration file, on one question's labelled data. It can help one question and do nothing for another, and a rule that
+helped on one model can hurt on the next. `basal-fit-decisions` keeps a rule only when it beats the most probable
+answer on data it was not fitted on, and reports every rule it kept or rejected with its gain or loss on a final test
+part, nulls and losses included. Read that report before you serve the file, and measure again after any change to the
+model or the serving.
+
+A decision that is not the most probable answer has **no certificate**: the calibration's `max_error` thresholds hold
+for the most probable answer only (below).
+
+## Fit, then serve
+
+1. **Label requests** in basal-calibrate's input format ([CALIBRATION.md](CALIBRATION.md#input)): each question with
+   its `gold` answer, plus `"answer_space": "<id>"`, the id the rule will have. One answer space is one question
+   (the same instructions, options and language); give the same id to the same question over different states.
+2. **Serve the model the way you will serve it** (the same model, mode, quantisation, layout, option orders,
+   calibration file, `--reread`, early-exit default and engine version) and collect the served probabilities:
+
+   ```bash
+   basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --deterministic --port 8000 &
+   basal-fit-decisions fit labelled.jsonl --url http://127.0.0.1:8000 --out RULES.json --report REPORT.json
+   ```
+
+   The fitter reads the server's inference signature (`GET /v1/models`) before and after collecting, and fails rather
+   than drop a row (`--deterministic` makes the collected probabilities reproducible; without it the fitter warns). It
+   splits the data by group into fit, gate and final parts, keeps a rule only when it beats the most probable answer on
+   the gate part, and reports the final part once. `--test` keeps a file of your own for the final part, and
+   `--save-rows` / `--from-rows` fit again without a server.
+3. **Serve the rules** with the same setup:
+
+   ```bash
+   basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --decision-rules RULES.json --port 8000
+   ```
+
+   At start-up the server compares the file's inference signature with its own `GET /v1/models` entry and refuses to
+   start when any field differs (another model, adapter, mode, quantisation, layout, option orders, temperatures,
+   calibration file, early-exit default, `--reread` settings, media or engine version), naming the fields. Refit
+   after any of those changes, and after a new `basal-calibrate` file.
+4. **Ask for a rule** per question:
+
+   ```json
+   {"state": "...", "questions": {
+     "refund": {"type": "noul", "instructions": "Does the customer ask for a refund?", "decision_rule": "refund-asked"},
+     "urgency": {"type": "score", "instructions": "How urgent is this?", "criteria": ["low", "medium", "high"],
+                 "decision_rule": "builtin:argmax-v1"}}}
+   ```
+
+   A question without `decision_rule` is answered exactly as on a server without the file: loading the file changes
+   nothing by itself, and a request that selects no rule takes the same path, byte for byte.
+
+## The answer
+
+```jsonc
+{"type": "noul", "noul": 0.41, "probabilities": {"true": 0.41, "false": 0.59}, "confidence": 0.59,
+ "decision": {"key": "true", "index": 0, "method": "threshold", "rule_id": "refund-asked",
+              "rules_id": "<the file's id>", "rules_sha256": "<the sha256 of the file>", "probability": 0.41,
+              "certification": "none", "experimental": true}}
+```
+
+- `decision` comes last; every field before it is the answer the question gets without a rule (`probabilities`,
+  `confidence`, `noul`, `score`, `answer_set`, ...), except `abstain` under `max_error` (below).
+- `key` is the decided option: `"true"` / `"false"` for `noul`, a level's key for `score`; `index` its position;
+  `probability` its probability.
+- `method`: `threshold` (noul: `"true"` when P(true) ≥ the fitted threshold), `round` (score: the expected level
+  rounded half up), `argmax` (the most probable answer: noul `"true"` when P(true) ≥ P(false), score the first most
+  probable level), or `baseline` (a rule whose fit was rejected: the most probable answer).
+- `builtin:argmax-v1` needs no file and works on every 3.0 server: the most probable answer, as a `decision`.
+- The rule is applied once, to the served probabilities (after the option orders' mean and the temperature), never per
+  option order.
+- `ask_if` reads `decision.key` when the answer has one, so a gate on a question with a rule follows the rule's
+  decision.
+
+## Certificates
+
+`max_error` certifies the most probable answer: its thresholds were fitted on whether the most probable answer was
+right, at its confidence ([CALIBRATION.md](CALIBRATION.md)). For `score`, too, the certified decision is the most
+probable level, not the rounded expected level.
+
+- `"certification": "map"`: the decision is the most probable answer (`builtin:argmax-v1`, `argmax`, `baseline`). With
+  `max_error`, `abstain` is what it is without the rule.
+- `"certification": "none"`: any other decision (a fitted `threshold` or `round`). With `max_error` the answer gets
+  `"abstain": true`, and its `max_error` field says why: no certificate covers that decision.
+- `coverage` and `answer_set` do not change: the set is built from the probabilities, as without a rule.
+
+## What a rule applies to
+
+- **One question.** A rule applies only to the exact question it was fitted on: its type, language (as the server
+  reads it from the state and the question), instructions, options and `option_keys`. Another question, or the same
+  question in another language, is refused (`schema_mismatch`).
+- **Requests like the fitted ones.** A rule records the `facts` mode and the effective `early_exit` policy of the
+  requests it was fitted on; a request with others is refused (`request_mismatch`).
+- **Text only.** Requests with media are refused (`unsupported_media`).
+- **`noul` and `score` only.** Not `choice`, `multi`, `act`, `tool`, `rank` or the task types (`unsupported_type`).
+- **Not in think mode.** On a `--think auto` server, a request that selects a rule must send `"think": "off"`
+  (`unsupported_think`).
+- **Not on `/v1/decisions`** (400, `code` `unsupported_endpoint`): its answers have no `decision`.
+
+## Refusals
+
+A refused rule answers HTTP 422 before any engine work, with `"code": "INVALID_REQUEST"` and a `decision_rules_code`:
+
+| `decision_rules_code` | why |
+|---|---|
+| `no_rules` | the server has no `--decision-rules` file (only `builtin:argmax-v1` needs none) |
+| `unknown_rule` | the file has no rule of that id |
+| `schema_mismatch` | the rule was fitted on another question |
+| `request_mismatch` | the rule was fitted on requests with another `facts` mode or `early_exit` policy |
+| `unsupported_type` | not a `noul` or `score` question |
+| `invalid_selector` | `decision_rule` is not a non-empty string |
+| `unsupported_media` | the request has media |
+| `unsupported_think` | a think server, and the request does not send `"think": "off"` |
+| `unsupported_routing` | through basal-router with `--blend`, `--escalate` or `--fallback` |
+| `rules_mismatch` | through basal-router, whose replicas do not all serve the same rules |
+
+With `"errors": "per_question"` the refused question answers `{"error", "code": "INVALID_REQUEST",
+"decision_rules_code"}` and the others are answered. A file that does not load (`invalid_file`) or was fitted on
+another serving (`signature_mismatch`) stops the server at start-up.
+
+## GET /v1/models
+
+Every 3.0 entry has the fields the inference signature reads (`engine_version`, `model_content`, `quant`,
+`calibration_sha256`, `early_exit_default`, `reread`, beside `mode`, `revision`, `adapter`, `orders`, the
+temperatures, ...) and `deterministic`, with or without a file, and `"decision_rules"`: `null`, or the file's `id`,
+`sha256`, `format`, `created`, `basal_version`, `metric` and per rule its `type`, `method`, `parameters` and `request`
+conditions, with `"experimental": true`.
+
+## basal-router
+
+A request that selects a rule passes through only when every ready replica reports the same `decision_rules` (the
+same file's `id` and `sha256`, or none), so it is decided the same way whichever replica answers it; otherwise 422
+`rules_mismatch` (also while a rolling restart serves two files). With `--blend`, `--escalate` or `--fallback`, which
+replace an answer's probabilities, it is refused (`unsupported_routing`). A request without a rule is routed as before.
+
+## Clients
+
+```python
+from basal_sdk import Basal, BUILTIN_RULE, decision_of, yes_no
+
+b = Basal("http://127.0.0.1:8000")
+d = b.decision(state, yes_no("Does the customer ask for a refund?"), "refund-asked")   # a Decision
+d.key, d.certification, d.certified                                                     # "true", "none", False
+answers = b.decide(state, {"refund": yes_no("Does the customer ask for a refund?", decision_rule=BUILTIN_RULE)})
+decision_of(answers["refund"]).key
+```
+
+`AsyncBasal.decision` is the same coroutine; a refusal raises `InvalidRequest` with `.decision_rules_code`. In
+TypeScript, `decision_rule` is a field of `noul` and `score` questions (and of `yesNo` / `score`'s options), the answer's
+`decision` is a `DecisionInfo`, and a refusal is a `BasalError` with `decisionRulesCode`.
+
+## The same threshold with `act`
+
+A yes/no threshold *t* can also be served without a rules file, per request, as an `act` question's cost matrix
+`{"true": {"true": 0, "false": t}, "false": {"true": 1 - t, "false": 0}}`; for *t* = 0.3:
+
+```json
+{"type": "act", "instructions": "Does the customer ask for a refund?", "criteria": {"true": "yes", "false": "no"},
+ "costs": {"true": {"true": 0, "false": 0.3}, "false": {"true": 0.7, "false": 0}}}
+```
+
+The action is `"true"` when P(true) > *t* (on a tie, the action listed first). Unlike a decision rule, nothing checks
+that *t* was fitted for this question, model or calibration, and `act`'s `max_error` refuses automatic actions by the
+certified confidence of the most probable answer.

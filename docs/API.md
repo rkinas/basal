@@ -31,6 +31,8 @@ URL (the official SDK was not tested). `POST /v1/basal` is the same endpoint; th
     // optional on choice, noul and score questions:
     //   "coverage": 0.9                  (the answer set at this coverage; basal-calibrate --conformal)
     //   "max_error": 0.05                ("abstain" below the threshold certified for this target)
+    // optional on noul and score questions (3.0, experimental; see DECISION_RULES.md):
+    //   "decision_rule": "<rule id>"     (a rule of --decision-rules, or "builtin:argmax-v1": the answer's "decision")
   },
   "facts": "off" | "auto",                          // optional, default "off" (Polish calendar / money facts)
   "think": "auto" | "off" | "force",                // optional, --think auto servers only (basal-2.0 4.5B)
@@ -87,6 +89,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
                  // with "multi": true: "tools": [...] instead of "tool", and the fields of a multi answer
     // with "coverage": L, a choice / noul / score answer also has "answer_set": ["<key>", ...] (most probable
     //   first) and "coverage": L; with "max_error": "abstain": true | false
+    // with "decision_rule" (3.0, experimental), a noul / score answer ends with "decision": {"key", "index",
+    //   "method", "rule_id", "rules_id", "rules_sha256", "probability", "certification", "experimental": true}
     // with "evidence": true, any of the above (except multi) also has
     //   "evidence": [{"text": "...", "start": 102, "end": 153, "probability": 0.93}, ...]
   },
@@ -102,7 +106,15 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   (for `choice`, `noul` and `score` they sum to 1), so the runner-up and its margin are in the answer, and a rule
   such as "accept when the top answer has at least 0.9" is `confidence >= 0.9`; `max_error` gives a certified
   threshold instead ([Using the confidence](#using-the-confidence)).
-- `score` is the expected level (0 = first level); `legend` maps level keys to their texts.
+- `score` is the expected level (0 = first level), for ranking and averaging; `legend` maps level keys to their
+  texts. To pick one level, take the most probable one in `probabilities`, the decision `max_error` certifies;
+  rounding `score` is not certified.
+- **Decision rules (3.0, experimental)**: a `noul` or `score` question with `"decision_rule": "<rule id>"` gets the
+  rule's `decision` after its other fields, which stay as without the rule (with `max_error`, a decision no certificate
+  covers abstains). A rule is fitted per question on your labelled requests (`basal-fit-decisions`) and served with
+  `basal-serve --decision-rules`; `builtin:argmax-v1` needs no file. A refused rule answers 422 with a
+  `decision_rules_code` (`no_rules`, `unknown_rule`, `schema_mismatch`, `request_mismatch`, ...). See
+  [DECISION_RULES.md](DECISION_RULES.md).
 - **Cached responses (3.0)**: a server started with `--response-cache-mb` may answer a request it answered before
   (the same path and body bytes, or for `multipart/form-data` the same parts with any boundary, within
   `--response-cache-ttl`) from memory: the response is the same bytes as the first, `usage.latency_ms` included,

@@ -57,7 +57,9 @@ Exactly one option; probabilities sum to 1. Up to 255 options (prompt format 2).
 {"type": "noul", "instructions": "Was the item damaged?"}
 → {"type": "noul", "noul": 0.97, "probabilities": {"true": 0.97, "false": 0.03}, "confidence": 0.97}
 ```
-Optional `criteria: {"true": "...", "false": "..."}` words the two answers.
+Optional `criteria: {"true": "...", "false": "..."}` words the two answers. The most probable side is the decision
+`max_error` certifies; `"decision_rule"` (3.0, experimental) adds a fitted rule's `decision`
+([DECISION_RULES.md](DECISION_RULES.md)).
 
 ## score
 ```json
@@ -65,7 +67,10 @@ Optional `criteria: {"true": "...", "false": "..."}` words the two answers.
 → {"type": "score", "score": 1.62, "legend": {"0": "low", "1": "medium", "2": "high"},
    "probabilities": {"0": 0.05, "1": 0.28, "2": 0.67}, "confidence": 0.67}
 ```
-Levels lowest first; `score` is the expected level.
+Levels lowest first. `score` is the expected level, for ranking and averaging. To pick one level, take the most
+probable one in `probabilities`, the decision `max_error` certifies; rounding `score` is not certified.
+`"decision_rule"` (3.0, experimental) adds a fitted rule's `decision`: the most probable level or the rounded expected
+level, whichever was fitted on your data ([DECISION_RULES.md](DECISION_RULES.md)).
 
 ## multi
 ```json
