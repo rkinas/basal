@@ -142,12 +142,14 @@ another serving (`signature_mismatch`), or loaded on a server whose weights the 
 Every 3.0 entry carries every field of the inference signature, with or without a file: `null` where it does not
 apply, otherwise the value the server runs with (resolved where the server resolves it, such as the attention kernel;
 a file such as a `--gguf` file or exit heads by a digest of its content). They cover the model (`engine_version`,
-`model_content`, `revision`, `model_files`, `adapter`, ...), the engine and its numerics (`mode`, `quant`, `dtype`,
-`device`, the kernel and cache options, ...), how a request is read (`layout`, `soam`, `context`, `orders`,
-`orders_auto`, `reread`, `early_exit_default`, `think`, ...) and the calibration (`temperature_per_prim`,
-`temperature_per_bucket`, `calibration_sha256`, `prefix_calibration_sha256`). `deterministic` says whether the server
-runs `--deterministic`, and `serving_numerics` gives the GPU, `--graph-memory-gb` and the graph shapes the engine
-resolved (both recorded with a fit, not compared: `basal-fit-decisions evaluate` warns when they differ).
+`model_content`, `model_weights`, `revision`, `model_files`, `adapter`, ...; `model_weights` samples every tensor of a
+local folder, so rules fitted on a checkpoint are refused on one that differs from it in a single tensor), the engine
+and its numerics (`mode`, `quant`, `dtype`, `device`, the kernel and cache options, ...), how a request is read
+(`layout`, `soam`, `context`, `orders`, `orders_auto`, `reread`, `early_exit_default`, `think`, ...) and the
+calibration (`temperature_per_prim`, `temperature_per_bucket`, `calibration_sha256`, `prefix_calibration_sha256`).
+`deterministic` says whether the server runs `--deterministic`, and `serving_numerics` gives the GPU,
+`--graph-memory-gb` and the graph shapes the engine resolved (both recorded with a fit, not compared:
+`basal-fit-decisions evaluate` warns when they differ).
 `"decision_rules"` is `null`, or the file's `id`, `sha256`, `format`, `created`, `basal_version`, `metric` and per rule
 its `type`, `method`, `parameters` and `request` conditions, with `"experimental": true`.
 

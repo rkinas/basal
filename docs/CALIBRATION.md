@@ -353,9 +353,16 @@ option) and every answer is marked `"calibration": "unvalidated"`; with `--stric
 When both are Hugging Face snapshots (a revision on each side) the whole repository ID is compared, so `OrgA/basal-x`
 is not `OrgB/basal-x`. When a side has no revision (a local folder), the files decide: `basal-calibrate` records
 `fitted_on.model_content`, 16 hex digits over the same files' sizes and the sha256 of their content (a file up to 3
-MiB whole, a larger one by its first, middle and last MiB, so a few MiB are read per file), for any folder. A file
-fitted on `/data/run1/final` then does not hold for `/data/run2/final`, another checkpoint in a folder of the same
-name, and holds for a copy of the same weights under any name. A file without `fitted_on.model_content` (written
+MiB whole, a larger one by its first, middle and last MiB, so a few MiB are read per file), for any folder, and (3.0)
+`fitted_on.model_weights`, 16 hex digits over the same files identified tensor by tensor: a `.safetensors` file by
+its header (every tensor's name, dtype, shape and offsets) and every tensor's first, middle and last 4 KiB (the whole
+tensor when smaller), any other file by its whole content (a large checkpoint in another format, such as `.bin`, is
+read whole once per process). `model_content` alone misses an edit of one tensor that lies outside the MiB it reads
+(an edited deep layer of a checkpoint kept the original's `model_content`); `model_weights` catches an edit of any
+tensor's start, middle or end. Each one the file records must match. A file fitted on `/data/run1/final` then does
+not hold for `/data/run2/final`, another checkpoint in a folder of the same name, nor for a checkpoint that differs
+from it in one tensor, and holds for a copy of the same weights under any name. A file written before 3.0 records
+`model_content` only and is compared by it, as before: refit it to tie it to the tensors too. A file without `fitted_on.model_content` (written
 before basal-calibrate recorded it) is matched by the last part of the path, as before, so a local copy of a model
 matches its Hugging Face name (`/data/basal-omni-1.0-max` = `Remek/basal-omni-1.0-max`); when such a file was fitted
 on a local folder, basal-serve warns at start-up that it is matched by the folder's name alone.
