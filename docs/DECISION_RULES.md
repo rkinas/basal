@@ -25,8 +25,9 @@ for the most probable answer only (below).
 1. **Label requests** in basal-calibrate's input format ([CALIBRATION.md](CALIBRATION.md#input)): each question with
    its `gold` answer, plus `"answer_space": "<id>"`, the id the rule will have. One answer space is one question
    (the same instructions, options and language); give the same id to the same question over different states.
-2. **Serve the model the way you will serve it** (the same model, mode, quantisation, layout, option orders,
-   calibration file, `--reread`, early-exit default and engine version) and collect the served probabilities:
+2. **Serve the model the way you will serve it** (every option that changes probabilities: the same model, engine
+   and its options, how requests are read, calibration file and engine version) and collect the served
+   probabilities:
 
    ```bash
    basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --deterministic --port 8000 &
@@ -45,9 +46,10 @@ for the most probable answer only (below).
    ```
 
    At start-up the server compares the file's inference signature with its own `GET /v1/models` entry and refuses to
-   start when any field differs (another model, adapter, mode, quantisation, layout, option orders, temperatures,
-   calibration file, early-exit default, `--reread` settings, media or engine version), naming the fields. Refit
-   after any of those changes, and after a new `basal-calibrate` file.
+   start when any field differs (another model, adapter, engine option, layout, option orders, context handling,
+   temperatures, calibration file, `--reread` settings, think mode or engine version), naming the fields. Options
+   that only change load (batching, lanes, caches filled by earlier requests) or what the server admits and logs are
+   not compared. Refit after any change that is, and after a new `basal-calibrate` file.
 4. **Ask for a rule** per question:
 
    ```json
@@ -132,9 +134,14 @@ another serving (`signature_mismatch`) stops the server at start-up.
 
 ## GET /v1/models
 
-Every 3.0 entry has the fields the inference signature reads (`engine_version`, `model_content`, `quant`,
-`calibration_sha256`, `early_exit_default`, `reread`, beside `mode`, `revision`, `adapter`, `orders`, the
-temperatures, ...) and `deterministic`, with or without a file, and `"decision_rules"`: `null`, or the file's `id`,
+Every 3.0 entry carries every field of the inference signature, with or without a file: `null` where it does not
+apply, otherwise the value the server runs with (resolved where the server resolves it, such as the attention kernel;
+a file such as a `--gguf` file or exit heads by a digest of its content). They cover the model (`engine_version`,
+`model_content`, `revision`, `model_files`, `adapter`, ...), the engine and its numerics (`mode`, `quant`, `dtype`,
+`device`, the kernel and cache options, ...), how a request is read (`layout`, `soam`, `context`, `orders`,
+`orders_auto`, `reread`, `early_exit_default`, `think`, ...) and the calibration (`temperature_per_prim`,
+`temperature_per_bucket`, `calibration_sha256`, `prefix_calibration_sha256`). `deterministic` says whether the server
+runs `--deterministic` (recorded with a fit, not compared). `"decision_rules"` is `null`, or the file's `id`,
 `sha256`, `format`, `created`, `basal_version`, `metric` and per rule its `type`, `method`, `parameters` and `request`
 conditions, with `"experimental": true`.
 

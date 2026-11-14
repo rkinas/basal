@@ -1,0 +1,210 @@
+"""GET /v1/models carries the inference signature of decision rules: every field of decision_rules.SIGNATURE_FIELDS,
+with the value the server runs with where it applies (null where it does not), and every basal-serve option that is in
+the signature (decision_rules.SERVE_OPTIONS) changes its field when a server is started with another value of it.
+
+Each server here is basal-serve's own Server, started on CPU with every engine's backend replaced by a stub that keeps
+the options it was given (no weights are read): its __init__ resolves the options as at a real start."""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from test_adapter import deltas, write_adapter
+from test_calibrate import SHIPPED, StubBackend
+
+from basal import __version__, decision_rules as dr
+from basal import server as server_module
+from basal import think as think_module
+from basal.server import Server, models_entry, parser
+
+BACKENDS = ("EagerBackend", "GraphBackend", "ExitGraphBackend", "VLLMBackend", "SGLangBackend", "MLXBackend",
+            "MPSBackend", "GGUFBackend", "OllamaBackend", "LlamaCppBackend")
+
+
+class Kept(StubBackend):
+    """The stub engine, keeping what a backend resolves from its options: vLLM's preset and context (--max-len), MLX's
+    forward and compute, the graph engine's attention kernel, and the media it takes."""
+
+    def __init__(self, *args, **kw):
+        super().__init__()
+        self.preset, self.forward, self.compute = kw.get("preset"), kw.get("forward"), kw.get("compute")
+        self.attn = kw.get("attn") if isinstance(kw.get("attn"), str) else None
+        self.context = kw.get("max_len")
+        self.media_kinds = ("image",) if kw.get("media") else ()
+
+
+class Sidecar:
+    """The think server's vLLM process, not started."""
+
+    def __init__(self, *_, **__):
+        pass
+
+    def wait_ready(self):
+        pass
+
+
+def model(root, name, weights=b"w", basal=None, **files):
+    """A model folder: its weights' bytes (model_content), basal.json, a shipped calibration and other files."""
+    md = Path(root) / name
+    md.mkdir(parents=True)
+    (md / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+    (md / "model.safetensors").write_bytes(weights * 64)
+    (md / "CALIBRATION.json").write_text(json.dumps(SHIPPED), encoding="utf-8")
+    if basal is not None:
+        (md / "basal.json").write_text(json.dumps(basal), encoding="utf-8")
+    for rel, data in files.items():
+        (md / rel).parent.mkdir(parents=True, exist_ok=True)
+        (md / rel).write_bytes(data)
+    return md
+
+
+@pytest.fixture
+def start(tmp_path, monkeypatch):
+    """start(*argv) -> the GET /v1/models entry of basal-serve started with argv (the --model folder as given; with
+    --revision, the snapshot of that revision next to it)."""
+    for name in BACKENDS:
+        monkeypatch.setattr(server_module, name, Kept)
+    monkeypatch.setattr(server_module, "fp8_refused", lambda: None)  # (the GPU checks of the graph engine's modes)
+    monkeypatch.setattr(server_module, "refuse_graph_options", lambda *_, **__: None)
+
+    def resolve(m, revision=None, **_):
+        return Path(m).parent / revision if revision else Path(m)
+    monkeypatch.setattr(server_module, "resolve", resolve)
+    monkeypatch.setattr(think_module, "resolve", resolve)
+    monkeypatch.setattr(think_module, "Sidecar", Sidecar)
+
+    def run(*argv):
+        a = parser().parse_args(list(argv))
+        a.mode = a.mode or "eager"
+        srv = (think_module.ThinkServer if a.think != "off" else Server)(a)
+        return models_entry(srv, a.mode)
+    return run
+
+
+def test_every_signature_field_is_in_the_entry_with_the_value_served(tmp_path, start):
+    md = model(tmp_path, "m")
+    entry = start("--mode", "eager", "--model", str(md))
+    assert set(dr.SIGNATURE_FIELDS) <= set(entry)
+    sig = dr.inference_signature(entry)
+    assert sig["engine_version"] == __version__ and sig["mode"] == "eager" and sig["dtype"] == "bfloat16"
+    assert sig["device"] == server_module.default_device() and sig["eager_attn"] == "math"
+    assert sig["calibration_sha256"] == hashlib.sha256((md / "CALIBRATION.json").read_bytes()).hexdigest()
+    assert sig["model_content"] == server_module.model_content_id(md)
+    assert sig["temperature_per_prim"] == SHIPPED["temperature_per_prim"] and sig["soam"] is True
+    assert sig["orders"] == 2 and sig["context"] == entry["context"] and sig["fp8_accum"] == "fast"
+    for k in ("attn", "gguf", "ollama_model", "mlx_forward", "vllm_preset", "long_lane", "think", "reread", "adapter",
+              "early_exit_default", "exit_heads", "nvfp4_amax", "fp8_scaling", "prefix_calibration_sha256"):
+        assert sig[k] is None, k  # (options the eager engine does not read, settings not given)
+    assert "deterministic" in entry and "deterministic" not in sig  # (provenance only)
+
+
+def cases(tmp_path):
+    """option -> (the argv of a server that reads it, its argv with another value of it)."""
+    md = model(tmp_path, "m")
+    other = model(tmp_path, "other", weights=b"v")
+    fmt2 = model(tmp_path, "fmt2", basal={"prompt": 2})
+    snaps = tmp_path / "models--org--m" / "snapshots"
+    r1 = model(snaps, "r1")
+    model(snaps, "r2", weights=b"r")  # (the snapshot --revision r2 resolves to)
+    gguf_a, gguf_b = tmp_path / "a.gguf", tmp_path / "b.gguf"
+    gguf_a.write_bytes(b"a" * 64)
+    gguf_b.write_bytes(b"b" * 64)
+    heads_a = model(tmp_path, "heads_a", **{"exit_heads/h.pt": b"1"}) / "exit_heads"
+    heads_b = model(tmp_path, "heads_b", **{"exit_heads/h.pt": b"2"}) / "exit_heads"
+    amax_a, amax_b = tmp_path / "amax_a.json", tmp_path / "amax_b.json"
+    amax_a.write_text(json.dumps({"layers": {}}), encoding="utf-8")
+    amax_b.write_text(json.dumps({"layers": {"0": 1.0}}), encoding="utf-8")
+    cal_b = tmp_path / "CAL_B.json"
+    cal_b.write_text(json.dumps(dict(SHIPPED, temperature_per_prim={"choice": 1.1, "noul": 1.2, "score": 1.3})),
+                     encoding="utf-8")
+    think_cal = tmp_path / "THINK.json"
+    think_cal.write_text(json.dumps({"temperature_per_prim": {"noul": 1.2}}), encoding="utf-8")
+    adapter = write_adapter(tmp_path / "edu", "mlx", deltas())
+    other_device = "cpu" if server_module.default_device() != "cpu" else "mps"
+
+    def on(mode, *extra, m=md):
+        return ["--mode", mode, "--model", str(m), *extra]
+
+    def pair(base, *alt):
+        return base, base + list(alt)
+    reread = on("eager", "--reread", "0.8", m=fmt2)
+    think = on("eager", "--think", "auto")
+    return {
+        "model": (on("eager"), on("eager", m=other)),
+        "revision": (on("eager", m=r1), on("eager", "--revision", "r2", m=r1)),
+        "adapter": pair(on("eager"), "--adapter", str(adapter)),
+        "gguf": (on("gguf", "--gguf", str(gguf_a)), on("gguf", "--gguf", str(gguf_b))),
+        "ollama_model": pair(on("ollama", "--ollama-model", "x"), "--ollama-model", "y"),
+        "mode": (on("eager"), on("mps")),
+        "quant": pair(on("fast"), "--quant", "int8"),
+        "dtype": pair(on("eager"), "--dtype", "float32"),
+        "device": pair(on("eager"), "--device", other_device),
+        "vllm_preset": pair(on("vllm"), "--vllm-preset", "deterministic"),
+        "vllm_fast_prefill": pair(on("vllm"), "--vllm-fast-prefill", "off"),
+        "eager_forward": pair(on("eager"), "--eager-forward", "hf"),
+        "eager_attn": pair(on("eager"), "--eager-attn", "auto"),
+        "mlx_packed": pair(on("mlx"), "--mlx-packed"),
+        "mlx_forward": pair(on("mlx"), "--mlx-forward", "basal"),
+        "mlx_compute": pair(on("mlx"), "--mlx-compute", "bf16"),
+        "attn": pair(on("fast"), "--attn", "fa2"),
+        "gemma_attn": pair(on("fast"), "--gemma-attn", "math"),
+        "global_attn": pair(on("fast"), "--global-attn", "triton"),
+        "merge": pair(on("fast"), "--merge", "off"),
+        "lean": pair(on("fast"), "--lean", "on"),
+        "compile_scope": pair(on("fast"), "--compile-scope", "layer"),
+        "tree": pair(on("fast"), "--tree", "flex"),
+        "batches": pair(on("fast"), "--batches", "fine"),
+        "readout_layer": pair(on("fast"), "--readout-layer", "on"),
+        "template_prefix": pair(on("fast"), "--template-prefix", "off"),
+        "prefix_cache": pair(on("fast"), "--prefix-cache", "on"),
+        "state_cache_bits": pair(on("fast", "--state-cache-gb", "1"), "--state-cache-bits", "8"),
+        "long_lane": pair(on("fast", "--long-lane", "on"), "--long-lane", "off"),
+        "long_lane_gdn": pair(on("fast", "--long-lane", "on"), "--long-lane-gdn", "on"),
+        "long_tokens": pair(on("fast", "--long-lane", "on"), "--long-tokens", "4096"),
+        "fp8_scaling": pair(on("fp8"), "--fp8-scaling", "block"),
+        "fp8_bf16_layers": pair(on("fp8"), "--fp8-bf16-layers", "4"),
+        "fp8_accum": pair(on("eager"), "--fp8-accum", "full"),
+        "nvfp4_amax": (on("nvfp4", "--nvfp4-amax", str(amax_a)), on("nvfp4", "--nvfp4-amax", str(amax_b))),
+        "nvfp4_scope": pair(on("nvfp4", "--nvfp4-amax", str(amax_a)), "--nvfp4-scope", "mlp"),
+        "layout": pair(on("eager", m=fmt2), "--layout", "qfirst"),
+        "soam": pair(on("eager"), "--soam", "off"),
+        "dual_reading": pair(on("eager", m=model(tmp_path, "dual", basal={"prompt": 2, "prefix_bidir": True,
+                                                                            "two_way": {"max_prompt": 4096}})),
+                             "--dual-reading", "prefix"),
+        "media": pair(on("eager"), "--media", "on"),
+        "max_len": pair(on("vllm"), "--max-len", "1024"),
+        "context_overflow": pair(on("eager"), "--context-overflow", "refuse"),
+        "truncate_head": pair(on("eager"), "--truncate-head", "0.5"),
+        "orders": pair(on("eager"), "--orders", "1"),
+        "order_average": pair(on("eager"), "--order-average", "4"),
+        "auto_tau": pair(on("eager", "--orders", "auto"), "--auto-tau", "0.7"),
+        "auto_band": pair(on("eager", "--orders", "auto"), "--auto-band", "0.1", "0.9"),
+        "reread": (on("eager", m=fmt2), reread),
+        "reread_combine": pair(reread, "--reread-combine", "second"),
+        "reread_max_tokens": pair(reread, "--reread-max-tokens", "1024"),
+        "reread_image": pair(reread + ["--media", "on"], "--reread-image", "560"),
+        "early_exit": pair(on("fast-exit"), "--early-exit", "0.99"),
+        "exit_heads": (on("fast-exit", "--exit-heads", str(heads_a)), on("fast-exit", "--exit-heads", str(heads_b))),
+        "think": (on("eager"), think),
+        "think_tokens": pair(think, "--think-tokens", "128"),
+        "think_calibration": pair(think, "--think-calibration", str(think_cal)),
+        "think_model": pair(think, "--think-model", str(other)),
+        "think_adapter": pair(think, "--think-adapter", str(adapter)),
+        "think_max_len": pair(think, "--think-max-len", "4096"),
+        "calibration": pair(on("eager"), "--calibration", str(cal_b)),
+        "no_calibration": pair(on("eager"), "--no-calibration"),
+    }
+
+
+def test_every_option_in_the_signature_changes_it(tmp_path, start, capsys):
+    """For every option decision_rules.SERVE_OPTIONS puts in the signature, a server started with another value of it
+    has another value of that field (so rules fitted with one value are refused by a server with the other)."""
+    table = cases(tmp_path)
+    assert set(table) == set(dr.SERVE_OPTIONS)  # (a new option in the signature needs its case here)
+    same = []
+    for option, (base, alt) in table.items():
+        field = dr.SERVE_OPTIONS[option]
+        a, b = dr.inference_signature(start(*base)), dr.inference_signature(start(*alt))
+        if a[field] == b[field]:
+            same.append((option, field, a[field]))
+    assert not same

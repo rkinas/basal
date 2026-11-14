@@ -34,7 +34,7 @@ from pathlib import Path
 import httpx
 import torch
 
-from . import rank, server, tasks
+from . import decision_log, rank, server, tasks
 from .cli import positive
 from .engine import resolve
 from .jsonl import read_lines, write
@@ -168,6 +168,17 @@ def answer(q, pl, cal):
     return plain_limits(ans, q, probs, conf, cal) if "coverage" in q or "max_error" in q else ans
 
 
+def think_signature(a, md, weights, adapter):
+    """--think auto's part of the inference signature (decision_rules.SIGNATURE_FIELDS "think"): the mode, the most
+    reasoning tokens, readout 2's calibration file (the sha256 of its bytes; null without one), the think weights and
+    adapter (by their content, server.path_digest) and the reasoning server's context."""
+    path = a.think_calibration
+    cal = None if path == "off" else Path(path) if path else Path(md) / "CALIBRATION.think.json"
+    return {"mode": a.think, "tokens": a.think_tokens,
+            "calibration_sha256": decision_log.calibration_sha256(cal) if cal is not None and cal.exists() else None,
+            "model": server.path_digest(weights), "adapter": server.path_digest(adapter), "max_len": a.think_max_len}
+
+
 class ThinkServer(Server):
     def __init__(self, a):
         self.think = a.think
@@ -184,6 +195,7 @@ class ThinkServer(Server):
         self.sidecar.wait_ready()
         super().__init__(a)
         self.think_cal, self.think_cal_name = think_calibration(md, a.think_calibration)
+        self.think_signature = think_signature(a, md, weights, adapter)  # (GET /v1/models)
         if self.think_cal:
             check_calibration(self.think_cal, self.fmt, self.think_cal_name)
         self.think_tokens = a.think_tokens

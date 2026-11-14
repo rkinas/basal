@@ -398,7 +398,8 @@ def test_the_adapters_calibration_file_is_served_with_its_name(served):
     assert srv.name == "model+edu"
     entry = TestClient(http_app(srv, "eager")).get("/v1/models").json()["models"][0]
     assert entry["name"] == "model+edu" and entry["adapter"] == ident
-    assert "adapter" not in TestClient(http_app(serve(md)[0], "eager")).get("/v1/models").json()["models"][0]
+    # without an adapter: null (3.0: every field of the decision rules' inference signature is in the entry)
+    assert TestClient(http_app(serve(md)[0], "eager")).get("/v1/models").json()["models"][0]["adapter"] is None
 
 
 def test_the_base_models_file_is_unvalidated_under_an_adapter(served):

@@ -53,8 +53,8 @@ from .signals import exit_on_sigterm
 from .disconnect import CLIENT_GONE, until_disconnect  # (torch-free: basal-router uses it too)
 from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend,
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
-                     VLLM_PRESETS, VLLMBackend, fp8_refused, gdn_mps_refused, gemma_fast_kernels, graph_options,
-                     recurrent_layers, recurrent_refused, resolve, set_fp8_fast_accum)
+                     VLLM_PRESETS, VLLMBackend, default_device, fp8_refused, gdn_mps_refused, gemma_fast_kernels,
+                     graph_options, recurrent_layers, recurrent_refused, resolve, set_fp8_fast_accum)
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
@@ -1383,22 +1383,90 @@ def models_payload(name, mode, policies, temperatures=None, prompt_format=None, 
     return {"models": [entry]}
 
 
+TORCH_KINDS = ("eager", "exit", "graph", "mps", "strix")  # the engines that run the model in this process's torch
+DTYPE_KINDS = TORCH_KINDS + ("vllm", "sglang", "tpu")  # the engines that load the weights in --dtype
+
+
+def engine_signature(a, kind, quant, comp, md, backend=None):
+    """The engine's part of the inference signature (decision_rules.SIGNATURE_FIELDS): each option as the server runs
+    with it, resolved by the backend where it resolves it (the attention kernel, MLX's forward and compute, the readout
+    layer), files by their content (path_digest); null for an option the engine kind does not read. kind, quant, comp:
+    serve_options' (quant: --quant or the mode's)."""
+    def g(name, default=None):
+        return getattr(a, name, default)
+
+    def resolved(attr, name, default=None):
+        v = getattr(backend, attr, None)
+        return v if isinstance(v, (str, bool, int)) and v is not None else g(name, default)
+    graph, fp8, nvfp4 = kind in ("graph", "exit"), quant == "fp8", quant == "nvfp4"
+    amax = g("nvfp4_amax") or (Path(md) / NVFP4_AMAX if nvfp4 and md is not None and (Path(md) / NVFP4_AMAX).exists()
+                               else None)
+    return {
+        "gguf": path_digest(g("gguf")) if kind == "gguf" else None,
+        "ollama_model": g("ollama_model") if kind == "ollama" else None,
+        "dtype": g("dtype", "bfloat16") if kind in DTYPE_KINDS else None,
+        "device": (g("device") or default_device()) if kind in ("eager", "mps") else None,
+        "vllm_fast_prefill": g("vllm_fast_prefill", "auto") if kind == "vllm" else None,
+        "eager_forward": g("eager_forward") if kind == "eager" else None,
+        "eager_attn": g("eager_attn", "math") if kind == "eager" else None,
+        "mlx_packed": bool(g("mlx_packed", False)) if kind == "mlx" else None,
+        "mlx_forward": resolved("forward", "mlx_forward", "mlx-lm") if kind == "mlx" else None,
+        "mlx_compute": resolved("compute", "mlx_compute", "auto") if kind == "mlx" else None,
+        "attn": resolved("attn", "attn", "auto") if graph else None,
+        "gemma_attn": g("gemma_attn", "auto") if kind == "graph" else None,
+        "global_attn": g("global_attn", "flex") if kind == "graph" else None,
+        "merge": g("merge", "auto") if graph else None,
+        "lean": g("lean", "off") if kind == "graph" else None,
+        "compile_scope": g("compile_scope", "model") if kind == "graph" and comp else None,
+        "tree": g("tree", "dense") if kind == "graph" else None,
+        "batches": g("batches", "auto") if kind == "graph" else None,
+        "readout_layer": resolved("readout_layer", "readout_layer", "off") if kind == "graph" else None,
+        "template_prefix": g("template_prefix", "auto") if kind == "graph" else None,
+        "prefix_cache": g("prefix_cache", "off") if kind in ("graph", "mlx") else None,
+        "state_cache_bits": g("state_cache_bits", 16) if kind == "graph" else None,
+        "fp8_scaling": g("fp8_scaling", "auto") if graph and fp8 else None,
+        "fp8_bf16_layers": g("fp8_bf16_layers", FP8_BF16_LAYERS) if graph and fp8 else None,
+        "fp8_accum": g("fp8_accum", "fast") if kind in TORCH_KINDS else None,
+        "nvfp4_amax": path_digest(amax) if kind == "graph" and nvfp4 else None,
+        "nvfp4_scope": g("nvfp4_scope", "all") if kind == "graph" and nvfp4 and amax else None,
+        "exit_heads": path_digest(g("exit_heads") or (Path(md) / "exit_heads" if md is not None else None))
+        if kind == "exit" else None,
+        "early_exit_default": g("early_exit", "off") if kind == "exit" else None}
+
+
+def long_lane_signature(a, long_tokens):
+    """The long lane's part of the inference signature: {mode, gdn, tokens} of --long-lane when the server runs one
+    (long_lane_setup gave it --long-tokens), else null."""
+    if long_tokens is None:
+        return None
+    return {"mode": getattr(a, "long_lane", "auto"), "gdn": getattr(a, "long_lane_gdn", "off"), "tokens": long_tokens}
+
+
 def serving_fields(srv):
     """The fields of decision_rules.SIGNATURE_FIELDS that GET /v1/models had not before 3.0, every one present (null
     when it does not apply), so basal-fit-decisions --url and --decision-rules at start-up read the same inference
     signature from the same entry: the engine version, the model folder's content (model_content_id, read once), the
-    quantisation, the sha256 of the calibration file applied, --mode fast-exit's default policy (a request without
-    "early_exit" takes it: decision_rules.request_conditions) and --reread's settings; and whether it runs
-    --deterministic (the fit's provenance, not the signature)."""
+    quantisation, the calibration files applied (the sha256 of their bytes), how a request is read (SOAM, a dual
+    model's reading, --orders auto's thresholds, --reread's settings, --mode fast-exit's default policy, which a
+    request without "early_exit" takes: decision_rules.request_conditions), the long lane, think mode and the engine's
+    options (engine_signature); and whether it runs --deterministic (the fit's provenance, not the signature)."""
     from . import __version__
     reread = getattr(srv, "reread", None)
-    return {"engine_version": __version__, "model_content": content_of(srv), "quant": getattr(srv, "quant", None),
-            "calibration_sha256": getattr(srv, "cal_sha256", None),
-            "early_exit_default": getattr(srv, "early_exit_default", None),
-            "reread": None if reread is None else {
-                "threshold": reread, "combine": srv.reread_combine, "max_tokens": srv.reread_max,
-                "image": getattr(srv, "reread_image", None)},
-            "deterministic": bool(getattr(srv, "deterministic", False))}
+    dual = getattr(srv, "dual", False)
+    out = {"engine_version": __version__, "model_content": content_of(srv), "quant": getattr(srv, "quant", None),
+           "calibration_sha256": getattr(srv, "cal_sha256", None),
+           "prefix_calibration_sha256": getattr(srv, "cal_prefix_sha256", None) if dual else None,
+           "soam": getattr(srv, "soam", None), "dual_reading": getattr(srv, "dual_reading", None) if dual else None,
+           "orders_auto": {"tau": srv.tau, "band": list(srv.band)} if getattr(srv, "orders", None) == "auto" else None,
+           "early_exit_default": getattr(srv, "early_exit_default", None),
+           "reread": None if reread is None else {
+               "threshold": reread, "combine": srv.reread_combine, "max_tokens": srv.reread_max,
+               "image": getattr(srv, "reread_image", None)},
+           "long_lane": getattr(srv, "long_lane_signature", None),
+           "think": getattr(srv, "think_signature", None),
+           "deterministic": bool(getattr(srv, "deterministic", False))}
+    out.update(getattr(srv, "engine_fields", None) or {})
+    return out
 
 
 def content_of(srv):
@@ -1411,9 +1479,10 @@ def content_of(srv):
 
 
 def models_entry(srv, mode):
-    """A server's GET /v1/models entry (mode: the mode it names, served_mode), with serving_fields and its
-    "decision_rules" (rules_block)."""
-    return models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps, srv.fmt, srv.orders,
+    """A server's GET /v1/models entry (mode: the mode it names, served_mode), with serving_fields, every field of
+    decision_rules.SIGNATURE_FIELDS (null where it does not apply; a field the entry had before keeps its form, such
+    as "layout" null for the canonical layout) and its "decision_rules" (rules_block)."""
+    entry = models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps, srv.fmt, srv.orders,
                           getattr(srv.backend, "media_kinds", ()), getattr(srv, "cal_mismatch", None),
                           getattr(srv.backend, "preset", None), getattr(srv, "layout", None),
                           getattr(srv, "two_way", None), getattr(srv, "iso", False),
@@ -1423,8 +1492,11 @@ def models_entry(srv, mode):
                           adapter=srv.adapter.identity if getattr(srv, "adapter", None) else None,
                           buckets=srv.cal.get("temperature_per_bucket"), revision=getattr(srv, "revision", None),
                           model_files=getattr(srv, "model_files", None),
-                          serving={**serving_fields(srv),
-                                   "decision_rules": rules_block(getattr(srv, "decision_rules", None))})["models"][0]
+                          serving=serving_fields(srv))["models"][0]
+    for k in decision_rules.SIGNATURE_FIELDS:  # (every one, null where it does not apply: adapter, layout, media, ...)
+        entry.setdefault(k, None)
+    entry["decision_rules"] = rules_block(getattr(srv, "decision_rules", None))
+    return entry
 
 
 def load_decision_rules(path):
@@ -1714,16 +1786,34 @@ def model_content(md):
         hidden = any(part.startswith(".") for part in rel.split("/"))
         if not f.is_file() or hidden or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
             continue
-        size, h = f.stat().st_size, hashlib.sha256()
-        with open(f, "rb") as fh:
-            if size <= 3 * SAMPLE:
-                h.update(fh.read())
-            else:
-                for at in (0, size // 2 - SAMPLE // 2, size - SAMPLE):
-                    fh.seek(at)
-                    h.update(fh.read(SAMPLE))
-        out[rel] = (size, h.hexdigest())
+        out[rel] = sampled(f)
     return out if any(r.endswith(WEIGHTS) for r in out) else None
+
+
+def sampled(f):
+    """(size, sha256 of a file's content sampled): the file whole up to 3 MiB, a larger one by its first, middle and
+    last MiB (model_content)."""
+    size, h = Path(f).stat().st_size, hashlib.sha256()
+    with open(f, "rb") as fh:
+        if size <= 3 * SAMPLE:
+            h.update(fh.read())
+        else:
+            for at in (0, size // 2 - SAMPLE // 2, size - SAMPLE):
+                fh.seek(at)
+                h.update(fh.read(SAMPLE))
+    return size, h.hexdigest()
+
+
+def path_digest(path):
+    """16 hex digits naming a file or a folder by its content (files_digest of each file's sampled content, by its
+    path in the folder), wherever it is: GET /v1/models' --gguf file, --nvfp4-amax file and exit heads. None without
+    one."""
+    p = Path(path) if path else None
+    if p is None or not p.exists():
+        return None
+    if p.is_file():
+        return files_digest({"": sampled(p)})
+    return files_digest({f.relative_to(p).as_posix(): sampled(f) for f in sorted(p.rglob("*")) if f.is_file()})
 
 
 def model_content_id(md, kind=None):
@@ -2371,6 +2461,7 @@ class Server:
                   flush=True)
         if self.adapter:  # every backend has consumed the factors (merged, or written to its PEFT directory)
             self.adapter.deltas.clear()
+        self.engine_fields = engine_signature(a, kind, quant, comp, md, self.backend)  # (GET /v1/models)
         self.tok = self.backend.tok
         self.once = once_ids(self.tok)  # the shared part of a request's prompts tokenized once (prompt.tokens_once)
         self.states_cached = states_cached(a, self.backend)
@@ -2457,7 +2548,8 @@ class Server:
             self.orders, applied, dual) if self.log else None
         # GET /v1/models' serving_fields: what else makes this server's probabilities (decision rules' signature)
         self.cal_sha256, self.quant = decision_log.calibration_sha256(applied), quant
-        self.early_exit_default = a.early_exit if kind == "exit" else None
+        self.cal_prefix_sha256 = decision_log.calibration_sha256(dual[1]) if dual and dual[1] is not None else None
+        self.early_exit_default = self.engine_fields["early_exit_default"]  # (a request without "early_exit")
         self.deterministic = bool(a.deterministic)
         self.response_cache = response_cache(self, a)  # --response-cache-mb (None: off)
         self.chat_classify = getattr(a, "chat_classify", "off") == "on"  # POST /v1/chat/completions (basal/chat.py)
@@ -2479,6 +2571,7 @@ class Server:
                 and getattr(a, "long_lane", "off") != "on" and not self.one_request:
             self.backlog, self.sched_tokens, self.sched_rate = [], a.long_tokens, 1 / 30000
         self.long_lane_setup(kind, a)
+        self.long_lane_signature = long_lane_signature(a, self.long_tokens)
         self.decision_rules = None
         if rules is not None:  # (refused at start-up when fitted on another serving: SystemExit)
             check_rules_signature(rules, a.decision_rules, models_entry(self, served_mode(self, a)))
