@@ -143,6 +143,8 @@ CONNECT_S = 10.0  # connecting to a replica (TCP): an unreachable host fails the
 SERVE = [sys.executable, "-m", "basal.server"]  # what --gpus starts per GPU (spawn)
 MAX_REQUESTS = 1024  # --max-requests: per replica of the main pool by default (basal-serve's own --max-requests)
 LIMITS = ("max_requests", "per_key")  # what an OVERLOADED answer was refused by (/metrics)
+DECIDING = ("/v1/systemone", "/v1/basal")  # the routes whose questions may select a decision rule (experimental)
+UNREAD = object()  # a replica's decision rules that could not be read (Router.rules_of)
 
 
 class Overloaded(RuntimeError):
@@ -299,6 +301,12 @@ def blend_answer(answer, members):
 GATES = ("ask_if", "depends_on")
 
 
+def selects_rule(req):
+    """Whether a request's questions select a decision rule (a question with "decision_rule")."""
+    qs = req.get("questions") if isinstance(req, dict) else None
+    return isinstance(qs, dict) and any(isinstance(q, dict) and "decision_rule" in q for q in qs.values())
+
+
 def traces_of(resp):
     """The response's "trace" by question name (a request with "trace": true), else None: the router keeps it with the
     answers, so a question whose answer it replaces gets the trace of its new answer."""
@@ -335,9 +343,12 @@ def gate_order(questions):
 
 def answer_key(answer):
     """The canonical answer of a choice / noul / score answer, as basal-serve's ask_if reads it: the choice, "true" /
-    "false" (true on a tie), the top score level; None for another answer or none."""
+    "false" (true on a tie), the top score level, the decision rule's key of an answer with a "decision"; None for
+    another answer or none."""
     if not isinstance(answer, dict):
         return None
+    if isinstance(answer.get("decision"), dict) and isinstance(answer["decision"].get("key"), str):
+        return answer["decision"]["key"]
     t, p = answer.get("type"), answer.get("probabilities")
     if t == "choice":
         return answer.get("choice")
@@ -542,6 +553,9 @@ class Router:
         self.scripts = {}
         self.ready = set()
         self.load = {r: 0 for r in self.replicas}
+        # a replica's GET /v1/models "decision_rules" (None: no file), read when a request that selects a rule first
+        # needs it, forgotten when the replica is not ready (a restart may load another file)
+        self.rules = {}
         self.prefix, self.holding = bool(prefix_affinity), bool(state_holders)
         self.hows = ROUTED + (("held",) if self.holding else ()) + (("prefix",) if self.prefix else ())
         self.routed = {(r, how): 0 for r in self.replicas for how in self.hows}
@@ -647,6 +661,8 @@ class Router:
             except Exception:  # noqa: BLE001  (down or still binding)
                 ok = False
             (self.ready.add if ok else self.ready.discard)(r)
+            if not ok:
+                self.rules.pop(r, None)
         await asyncio.gather(*(one(r) for r in self.replicas))
 
     async def forward(self, path, body, headers):
@@ -661,6 +677,12 @@ class Router:
         if path in ("/v1/decisions", "/v1/chat/completions"):  # as it is (OpenAI's shapes: the cascade, blend and
             # fallback read basal answers)
             return await self._send("main", path, body, headers, key)
+        if path in DECIDING and (selects_rule(req) if req is not None else b'"decision_rule"' in body):
+            why = await self.rules_refused(headers)
+            if why is not None:
+                code, message = why
+                out = dict(error_object(path, 422, message, "INVALID_REQUEST"), decision_rules_code=code)
+                return 422, json.dumps(out).encode(), "application/json"
         pool = "main"
         if any(name.startswith("script:") for name in self.rings):  # --route
             sc = script_of(req.get("state")) if req is not None else None
@@ -925,6 +947,45 @@ class Router:
         below = [b for _, b in self.levels] if named else self.levels[0][1]
         resp["cascade"] = {"below": below, "escalated": done}
         return json.dumps(resp, ensure_ascii=False).encode()
+
+    async def rules_of(self, r, headers):
+        """Replica r's decision rules: its GET /v1/models entry's "decision_rules" (None: none loaded), read once while
+        it stays ready; UNREAD when the entry has no such field (a basal-serve before 3.0) or cannot be read."""
+        if r not in self.rules:
+            try:
+                resp = await self.client.get(r + "/v1/models", timeout=10, headers=headers)
+                entry = resp.json()["models"][0] if resp.status_code == 200 else {}
+            except Exception:  # noqa: BLE001  (down, not JSON, another shape: asked again next time)
+                return UNREAD
+            if not isinstance(entry, dict) or "decision_rules" not in entry:
+                return UNREAD
+            self.rules[r] = entry["decision_rules"]
+        return self.rules[r]
+
+    async def rules_refused(self, headers):
+        """Why a request whose questions select a decision rule is refused here (decision_rules_code, message), or None
+        to pass it through: never under --blend, --escalate or --fallback, which replace a plain answer (its
+        decision would no longer be the rule's on the probabilities it gives); otherwise only when every ready replica
+        reports the same decision rules (the same file's id and sha256, or none), so the request is decided alike
+        whichever replica it reaches."""
+        if self.levels or self.blends or self.fallback:
+            what = ", ".join(f for f, on in (("--escalate", self.levels), ("--blend", self.blends),
+                                              ("--fallback", self.fallback)) if on)
+            return "unsupported_routing", (f"decision rules are not applied through a router with {what}, which "
+                                           "replaces answers: send the request to a router without them")
+        replicas = sorted(r for r in self.replicas if r in self.ready)
+        ask = {k: v for k, v in headers.items() if k not in ("content-type", "content-length")}
+        got = await asyncio.gather(*(self.rules_of(r, ask) for r in replicas))
+        seen = set()
+        for r, block in zip(replicas, got):
+            if block is UNREAD:
+                return "rules_mismatch", (f"replica {r} does not report its decision rules (GET /v1/models): every "
+                                          "replica must be basal-serve 3.0 or later for a request that selects a rule")
+            seen.add(None if not isinstance(block, dict) else (block.get("id"), block.get("sha256")))
+        if len(seen) > 1:
+            return "rules_mismatch", ("the replicas serve different decision rules (--decision-rules): a request that "
+                                      "selects a rule is decided only when every replica serves the same file")
+        return None
 
     async def _send(self, pool, path, body, headers, key=None):
         """One call of a replica of the pool, chosen by key (state_key of the request: None, by load); with
