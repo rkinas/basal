@@ -29,9 +29,9 @@ export interface SetAndAbstain {
  *  gains `decision` (DecisionInfo). */
 export interface DecisionRuleSelector {
   /** A rule of the server's --decision-rules file, or "builtin:argmax-v1" (the most probable answer; needs no file).
-   *  Refused (422 with `decision_rules_code`) for an unknown rule or a question it was not fitted on, with media, under
-   *  think (unless the request sends think "off"), on /v1/decisions and through a router's blend, cascade or
-   *  fallback. */
+   *  Refused with 422 and a `decision_rules_code` for an unknown rule, a question or request conditions it was not
+   *  fitted on, media, think (unless the request sends think "off"), and a router's blend, cascade or fallback. On
+   *  /v1/decisions (OpenAI's shape) a selector is refused with 400 and code `unsupported_endpoint`. */
   decision_rule?: string;
 }
 
@@ -466,7 +466,14 @@ export interface DecisionRulesInfo {
   created: string;
   basal_version: string;
   metric: string;
-  rules: Record<string, { type: "noul" | "score"; method: string; parameters: { threshold?: number } }>;
+  /** Per rule: its question type, method, parameters and the request conditions it was fitted under (a request with
+   *  another facts mode or early-exit policy is refused, `request_mismatch`). */
+  rules: Record<string, {
+    type: "noul" | "score";
+    method: string;
+    parameters: { threshold?: number };
+    request: { facts: "off" | "auto"; early_exit: string | null; media: false };
+  }>;
 }
 
 /** GET /health of a server that answers 200 ("ok"): health() throws a BasalError "unavailable" for its 503, while the

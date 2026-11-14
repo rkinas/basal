@@ -113,8 +113,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   rule's `decision` after its other fields, which stay as without the rule (with `max_error`, a decision no certificate
   covers abstains). A rule is fitted per question on your labelled requests (`basal-fit-decisions`) and served with
   `basal-serve --decision-rules`; `builtin:argmax-v1` needs no file. A refused rule answers 422 with a
-  `decision_rules_code` (`no_rules`, `unknown_rule`, `schema_mismatch`, `request_mismatch`, ...). See
-  [DECISION_RULES.md](DECISION_RULES.md).
+  `decision_rules_code` (`no_rules`, `unknown_rule`, `schema_mismatch`, `request_mismatch`, ...); `/v1/decisions`
+  refuses a `decision_rule` with 400 (`code` `unsupported_endpoint`). See [DECISION_RULES.md](DECISION_RULES.md).
 - **Cached responses (3.0)**: a server started with `--response-cache-mb` may answer a request it answered before
   (the same path and body bytes, or for `multipart/form-data` the same parts with any boundary, within
   `--response-cache-ttl`) from memory: the response is the same bytes as the first, `usage.latency_ms` included,

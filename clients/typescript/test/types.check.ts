@@ -6,6 +6,7 @@ import {
   type Answer,
   type ChoiceAnswer,
   type ChoiceQuestion,
+  type DecisionRulesInfo,
   type DecisionResponse,
   type FailOpen,
   type FallbackChoiceAnswer,
@@ -151,6 +152,12 @@ async function check(b: Basal) {
   // @ts-expect-error a choice question selects no decision rule
   const notRuled: ChoiceQuestion = { type: "choice", instructions: "?", criteria: ["a", "b"], decision_rule: "x" };
   void [key, certification, rulesId, decided.decision?.index, refused, notRuled];
+  // GET /v1/models' decision_rules: per rule its request conditions too
+  const info = (await b.models())[0]?.decision_rules;
+  const conditions: { facts: "off" | "auto"; early_exit: string | null; media: false } | undefined =
+    info?.rules["refund"]?.request;
+  const typed: DecisionRulesInfo | null | undefined = info;
+  void [conditions, typed];
 
   // @ts-expect-error a choice question needs criteria
   await b.decide("s", { q: { type: "choice", instructions: "?" } });

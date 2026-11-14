@@ -109,7 +109,8 @@ probable level, not the rounded expected level.
 
 ## Refusals
 
-A refused rule answers HTTP 422 before any engine work, with `"code": "INVALID_REQUEST"` and a `decision_rules_code`:
+On `/v1/systemone` and `/v1/basal` a refused rule answers HTTP 422 before any engine work, with `"code":
+"INVALID_REQUEST"` and a `decision_rules_code`:
 
 | `decision_rules_code` | why |
 |---|---|
@@ -125,7 +126,8 @@ A refused rule answers HTTP 422 before any engine work, with `"code": "INVALID_R
 | `rules_mismatch` | through basal-router, whose replicas do not all serve the same rules |
 
 With `"errors": "per_question"` the refused question answers `{"error", "code": "INVALID_REQUEST",
-"decision_rules_code"}` and the others are answered. A file that does not load (`invalid_file`) or was fitted on
+"decision_rules_code"}` and the others are answered. `/v1/decisions` refuses a `decision_rule` as it refuses its other
+invalid requests: HTTP 400 in OpenAI's error shape, with `"code": "unsupported_endpoint"`. A file that does not load (`invalid_file`) or was fitted on
 another serving (`signature_mismatch`) stops the server at start-up.
 
 ## GET /v1/models
