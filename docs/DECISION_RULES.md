@@ -8,6 +8,8 @@ Every other field of the answer stays as it is; the answer gains a `decision`.
 
 The rules, the file format and the fields below may change in a later release.
 
+The idea follows the experimental ReAnchor optimizer of DSPy; basal's implementation and its fitting rules are its own.
+
 ## Is it worth it?
 
 Gains, when there are any, are **per deployment**: a rule is fitted to one model, served one way, with one
@@ -15,7 +17,7 @@ calibration file, on one question's labelled data. It can help one question and 
 helped on one model can hurt on the next. `basal-fit-decisions` keeps a rule only when it beats the most probable
 answer on data it was not fitted on, and reports every rule it kept or rejected with its gain or loss on a final test
 part, nulls and losses included. Read that report before you serve the file, and measure again after any change to the
-model or the serving.
+model or the serving. The [worked example](#worked-example-typed-decisions) shows such a report on public data.
 
 A decision that is not the most probable answer has **no certificate**: the calibration's `max_error` thresholds hold
 for the most probable answer only (below).
@@ -63,6 +65,44 @@ for the most probable answer only (below).
 
    A question without `decision_rule` is answered exactly as on a server without the file: loading the file changes
    nothing by itself, and a request that selects no rule takes the same path, byte for byte.
+
+## Worked example: Typed Decisions
+
+Public data: the Typed Decisions benchmark ([`LocalLLaMA/typed-decisions`](https://huggingface.co/datasets/LocalLLaMA/typed-decisions),
+Apache-2.0) at revision `cc1a2e795f5160d417d4d7131a71d1ab60ea33ca`. Each case is one state of one of four workflows
+with five typed questions about it; `train` has 1,200 cases and `test` 400. Its gold labels are the mean of three
+samples of a teacher model, so they measure agreement with that teacher, not correctness.
+[`examples/decision_rules/typed_decisions.py`](../examples/decision_rules/typed_decisions.py) turns each split into
+labelled requests:
+
+- the noul and score questions only (the choice questions take no rule): 14 answer spaces, one per workflow and
+  question (`"<workflow>/<question>"`), with 4,200 decisions in `train` and 1,400 in `test`;
+- `gold` is the most probable option of the gold distribution. A tie (about 1% of the questions) goes to the first
+  option in the distribution's order, as the dataset's scorer counts accuracy: "no" for noul, the lower level for
+  score;
+- each case is its own group, its workflow its family.
+
+```bash
+pip install datasets   # the converter's one dependency (basal does not need it)
+python examples/decision_rules/typed_decisions.py --split train --out typed-decisions/train.jsonl
+python examples/decision_rules/typed_decisions.py --split test --out typed-decisions/test.jsonl
+basal-serve --model Remek/basal-omni-2.0-mini-preview --revision MODEL_REVISION --deterministic --port 8000 &
+basal-fit-decisions fit typed-decisions/train.jsonl --test typed-decisions/test.jsonl --url http://127.0.0.1:8000 \
+  --out RULES.json --report REPORT.json --save-rows rows.jsonl
+```
+
+With `--test`, the fit and gate parts are 80% and 20% of `train`, and `test` is the final part, reported once on the
+frozen file. Run: basal BASAL_VERSION, model revision MODEL_REVISION, SERVING_OPTIONS, on GPU_NAME.
+
+| answer space | type | rule | on gate | final n | most probable | with the rule | gain, points [95% CI] |
+|---|---|---|---|---|---|---|---|
+| (filled from REPORT.json) | | | | | | | |
+| **total** | | | | 1,400 | | | |
+
+Every space is listed, kept or not; "most probable" is the model's own answer (`builtin:argmax-v1`) and the gain is
+paired, decision by decision, with its interval from resampled cases. Gains are per deployment: they hold for this
+model served this way, and this benchmark's questions are the same in every case of a workflow, the case where a
+rule fitted to one exact question can help.
 
 ## The answer
 
