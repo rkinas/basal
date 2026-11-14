@@ -24,8 +24,9 @@ orders and temperatures, so a server with its calibration, without --think), --c
 inference signature of GET /v1/models (decision_rules.inference_signature) is read before and after, and must not
 change. A server whose weights it cannot identify is refused before any request (--mode ollama / llamacpp, or a GGUF
 file without its content digest: decision_rules.check_backend). A server without --deterministic can answer a
-request slightly differently under load: warned, and recorded in the file. --save-rows keeps the collected
-probabilities; --from-rows fits or evaluates from them without a server.
+request slightly differently under load: warned, and recorded in the file, as are its serving numerics (the GPU and
+the resolved graph shapes, which are not in the signature: evaluate warns when they differ). --save-rows keeps the
+collected probabilities; --from-rows fits or evaluates from them without a server.
 
 Method (fit):
   * split by a hash of the group (a group is never on two sides; the labels play no part): FIT / GATE / FINAL
@@ -264,7 +265,7 @@ def collect(url, parts, concurrency, api_key):
     if errors:
         raise problems(errors, f"{base}: requests without a usable answer")
     header = {"format": ROWS_FORMAT, "experimental": True, "basal_version": __version__, "inference_signature": sig,
-              "deterministic": before.get("deterministic")}
+              "deterministic": before.get("deterministic"), "serving_numerics": before.get("serving_numerics")}
     return header, rows
 
 
@@ -662,6 +663,7 @@ def rules_data(records, header, a, sources, tests, refused, with_test):
         raise FitError(f"--id {rid!r}: a non-empty printable string of at most {dr.MAX_ID} characters")
     created = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     prov = {"tool": "basal-fit-decisions", "sources_sha256": sources, "deterministic": header.get("deterministic"),
+            "serving_numerics": header.get("serving_numerics"),
             "split": ("FIT / GATE 80 / 20 of the training data, FINAL = the test data" if with_test else
                       "FIT / GATE / FINAL 60 / 20 / 20"),
             "grouping": "sha256 of the group", "folds": FOLDS, "min_groups": MIN_GROUPS, "retention": a.retention,
@@ -829,7 +831,8 @@ def cmd_fit(a):
              for p in ("fit", "gate", "final")}
     report = {"format": REPORT_FORMAT, "experimental": True, "rules_id": frozen.id, "rules_sha256": frozen.sha256,
               "basal_version": __version__, "metric": METRIC, "inference_signature": header["inference_signature"],
-              "deterministic": header.get("deterministic"), "evaluated_on": "FINAL", "split": split,
+              "deterministic": header.get("deterministic"), "serving_numerics": header.get("serving_numerics"),
+              "evaluated_on": "FINAL", "split": split,
               "retention": {"mode": a.retention, "alpha": a.alpha, "draws": a.draws, "seed": a.seed, "tests": [
                   {k: t[k] for k in ("name", "spaces", "n", "groups", "gain", "ci95", "p", "p_holm", "kept")}
                   for t in tests]},
@@ -840,6 +843,23 @@ def cmd_fit(a):
     return report
 
 
+def numerics_compared(fitted, evaluated):
+    """The serving numerics (GET /v1/models serving_numerics: the GPU and the resolved graph shapes) of the fit and of
+    the evaluating server -> {fitted, evaluated, differ: the keys that differ}, with a warning when they differ. They
+    are not in the signature: like batching under load they move answers only at the level of numeric noise."""
+    if fitted == evaluated:
+        differ = []
+    elif isinstance(fitted, dict) and isinstance(evaluated, dict):
+        differ = sorted(k for k in set(fitted) | set(evaluated) if fitted.get(k) != evaluated.get(k))
+    else:
+        differ = ["unknown"]  # (one side does not report them)
+    if differ:
+        print(f"warning: the evaluating server's serving numerics differ from the fit's ({', '.join(differ)}): its "
+              "answers can differ from the fit's at the level of numeric noise (as on another GPU, or under load)",
+              file=sys.stderr)
+    return {"fitted": fitted, "evaluated": evaluated, "differ": differ}
+
+
 def cmd_evaluate(a):
     rules = dr.load(a.rules)
     header, rows, _ = gather(a, {"test": a.data})
@@ -847,6 +867,7 @@ def cmd_evaluate(a):
         rules.check_signature(header["inference_signature"])
     except dr.DecisionRulesError as e:
         raise FitError(str(e)) from None
+    numerics = numerics_compared(rules.data["provenance"].get("serving_numerics"), header.get("serving_numerics"))
     result = evaluate_rows(rules, rows, a.draws, a.seed)
     spaces = {}
     for s, m in result["spaces"].items():
@@ -855,7 +876,8 @@ def cmd_evaluate(a):
                      "request": r.request, "final": m}
     report = {"format": REPORT_FORMAT, "experimental": True, "rules_id": rules.id, "rules_sha256": rules.sha256,
               "basal_version": __version__, "metric": METRIC, "inference_signature": header["inference_signature"],
-              "deterministic": header.get("deterministic"), "evaluated_on": "the given data",
+              "deterministic": header.get("deterministic"), "serving_numerics": numerics,
+              "evaluated_on": "the given data",
               "draws": a.draws, "seed": a.seed, "spaces": spaces, "total": result["total"]}
     if a.report:
         write_json(a.report, report, indent=1)

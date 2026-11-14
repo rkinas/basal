@@ -114,7 +114,10 @@ NOT_IN_SIGNATURE = {
     "state_cache_disk_gb": _CACHED,
     "ple_offload": "the same embedding rows, copied from host memory",
     "quant_load": "the same weights, quantised from host memory",
-    "graph_memory_gb": "graph sizes, as a GPU's free memory sets them: like the hardware, not in the signature",
+    "graph_memory_gb": "graph shapes (this value, else resolved from the GPU's free memory), like the GPU model and "
+                       "batching under load: numeric noise the rules tolerate; the rules file's provenance records the "
+                       "resolved shapes and the GPU (serving_numerics) and basal-fit-decisions evaluate warns when "
+                       "they differ",
     "prepared": "the compiled kernels of an earlier start",
     "fp8_experimental": "allows --mode fp8 for a model shape; the computation is the mode's",
     "strict_calibration": "refuses a calibration at start; the temperatures served are in the signature",

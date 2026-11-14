@@ -710,3 +710,32 @@ def test_remote_backends_are_refused_before_any_request(tmp_path, stub):
         fd.main(["fit", "--from-rows", write_rows(tmp_path / "r.jsonl", noul_rows(300), remote), "--out",
                  str(tmp_path / "x.json"), "--report", str(tmp_path / "x-report.json")])
 
+
+NUMERICS = {"gpu": "GPU A", "graph_memory_gb": None, "graph_shapes": {"token_budget": 8192, "plain": 2048,
+                                                                       "one_forward": 32768, "hash": "abc"}}
+
+
+def test_serving_numerics_are_recorded_and_evaluate_warns_when_they_differ(tmp_path, stub, capsys):
+    """Graph shapes and the GPU are not in the signature (numeric noise, as batching under load): the rules file
+    records them, and evaluate warns on a server whose numerics differ."""
+    base = {"name": "m", "mode": "eager", "deterministic": True}
+    s = stub(entry=dict(base, serving_numerics=NUMERICS))
+    data, out = labelled_file(tmp_path, 150), tmp_path / "R.json"
+    report = fd.run(["fit", data, "--url", s.url, "--out", str(out), "--report", str(tmp_path / "P.json"),
+                     "--draws", "200", "--save-rows", str(tmp_path / "rows.jsonl")])
+    assert dr.load(out).data["provenance"]["serving_numerics"] == NUMERICS == report["serving_numerics"]
+    assert fd.load_rows(tmp_path / "rows.jsonl")[0]["serving_numerics"] == NUMERICS
+    capsys.readouterr()
+    same = fd.run(["evaluate", str(out), data, "--url", s.url, "--draws", "200"])
+    assert "serving numerics" not in capsys.readouterr().err and same["serving_numerics"]["differ"] == []
+    other = dict(NUMERICS, gpu="GPU B", graph_shapes=dict(NUMERICS["graph_shapes"], token_budget=4096))
+    s2 = stub(entry=dict(base, serving_numerics=other))
+    ev = fd.run(["evaluate", str(out), data, "--url", s2.url, "--draws", "200"])  # a warning, not a refusal
+    err = capsys.readouterr().err
+    assert "warning: the evaluating server's serving numerics differ from the fit's (gpu, graph_shapes)" in err
+    assert ev["serving_numerics"] == {"fitted": NUMERICS, "evaluated": other, "differ": ["gpu", "graph_shapes"]}
+    unknown = stub(entry=base)  # a server that does not report them
+    fd.run(["evaluate", str(out), data, "--url", unknown.url, "--draws", "200"])
+    assert "serving numerics differ from the fit's (unknown)" in capsys.readouterr().err
+    assert "graph" in dr.NOT_IN_SIGNATURE["graph_memory_gb"] and "serving_numerics" in \
+        dr.NOT_IN_SIGNATURE["graph_memory_gb"]
