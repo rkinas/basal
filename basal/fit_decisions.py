@@ -20,8 +20,9 @@ score questions with their correct answer in "gold" and the answer space they be
   a question without answer_space or gold, and any request the server does not answer.
 
 Collection (--url): every request is sent to the server as it will be served (the probabilities after its option
-orders and temperatures, so a server with its calibration), --concurrency 1 by default; the inference signature of
-GET /v1/models (decision_rules.inference_signature) is read before and after, and must not change. A server without
+orders and temperatures, so a server with its calibration, without --think), --concurrency 1 by default; the
+inference signature of GET /v1/models (decision_rules.inference_signature) is read before and after, and must not
+change. A server without
 --deterministic can answer a request slightly differently under load: warned, and recorded in the file.
 --save-rows keeps the collected probabilities; --from-rows fits or evaluates from them without a server.
 
@@ -233,6 +234,9 @@ def collect(url, parts, concurrency, api_key):
     base = base_url(url)
     before = model_entry(base, api_key)
     sig = dr.inference_signature(before)
+    if sig["think"] not in (None, "off"):
+        raise FitError(f"{base}: the server runs --think, so requests without \"think\" reason before they are "
+                       "answered: decision rules are fitted on answers without think (start it without --think)")
     warning = deterministic_warning(before)
     if warning:
         print(warning, file=sys.stderr)

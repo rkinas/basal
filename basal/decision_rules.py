@@ -50,22 +50,79 @@ CODES = ("no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "req
          "invalid_file")
 SCHEMA_VERSION = 1  # schema_hash's "v"
 
-# The fields of a GET /v1/models entry that change the probabilities a server serves (inference_signature). A field
-# the entry does not have is null in the signature, so the server and basal-fit-decisions --url, reading the same
-# entry, get the same signature
+# The fields of a GET /v1/models entry that change the probabilities a server serves a request with (the
+# inference_signature). A field the entry does not have is null in the signature, so the server and
+# basal-fit-decisions --url, reading the same entry, get the same signature. Each holds the value the server runs with
+# (resolved where the server resolves it); a file's identity is a digest of its content
 SIGNATURE_FIELDS = (
-    "engine_version",          # basal's version
-    "model_content",           # the identity of the model folder's files by their content
-    "revision", "model_files",  # the Hugging Face commit served and its files' digest
-    "adapter",                 # the --adapter identity (name@sha256)
-    "mode", "quant", "vllm_preset",
-    "prompt_format", "layout", "option_isolation",
-    "orders",                  # --orders, or the K of --order-average
-    "temperature_per_prim", "temperature_per_bucket", "calibration_sha256",
-    "early_exit", "early_exit_default",
-    "reread",                  # null, or the --reread settings
-    "media",
+    "engine_version",                                   # basal's version
+    # the model: its files, adapter, GGUF file, Ollama model
+    "model_content", "revision", "model_files", "adapter", "gguf", "ollama_model",
+    # the engine and its numerics
+    "mode", "quant", "dtype", "device", "vllm_preset", "vllm_fast_prefill",
+    "eager_forward", "eager_attn", "mlx_packed", "mlx_forward", "mlx_compute",
+    "attn", "gemma_attn", "global_attn", "merge", "lean", "compile_scope", "tree", "batches", "readout_layer",
+    "template_prefix", "prefix_cache", "state_cache_bits", "long_lane",
+    "fp8_scaling", "fp8_bf16_layers", "fp8_accum", "nvfp4_amax", "nvfp4_scope",
+    # how a request is read
+    "prompt_format", "layout", "option_isolation", "soam", "dual_reading", "media", "context",
+    "orders", "orders_auto", "reread", "early_exit", "early_exit_default", "exit_heads", "think",
+    # the calibration
+    "temperature_per_prim", "temperature_per_bucket", "calibration_sha256", "prefix_calibration_sha256",
 )
+# Every basal-serve option -> the signature field that carries it (SERVE_OPTIONS), or why it changes no probability
+# a request is served with (NOT_IN_SIGNATURE). Every option of basal-serve is in exactly one of them (a test checks
+# its parser). Load (which requests share a forward, when they run, whether a state is cached from an earlier
+# request) is left out: its noise is the noise of serving under load, which --deterministic removes, and the rules
+# file records whether the fit was collected with it
+SERVE_OPTIONS = {
+    "model": "model_content", "revision": "revision", "adapter": "adapter", "gguf": "gguf",
+    "ollama_model": "ollama_model", "mode": "mode", "quant": "quant", "dtype": "dtype", "device": "device",
+    "vllm_preset": "vllm_preset", "vllm_fast_prefill": "vllm_fast_prefill", "eager_forward": "eager_forward",
+    "eager_attn": "eager_attn", "mlx_packed": "mlx_packed", "mlx_forward": "mlx_forward",
+    "mlx_compute": "mlx_compute", "attn": "attn", "gemma_attn": "gemma_attn", "global_attn": "global_attn",
+    "merge": "merge", "lean": "lean", "compile_scope": "compile_scope", "tree": "tree", "batches": "batches",
+    "readout_layer": "readout_layer", "template_prefix": "template_prefix", "prefix_cache": "prefix_cache",
+    "state_cache_bits": "state_cache_bits", "long_lane": "long_lane", "long_lane_gdn": "long_lane",
+    "long_tokens": "long_lane", "fp8_scaling": "fp8_scaling", "fp8_bf16_layers": "fp8_bf16_layers",
+    "fp8_accum": "fp8_accum", "nvfp4_amax": "nvfp4_amax", "nvfp4_scope": "nvfp4_scope", "layout": "layout",
+    "soam": "soam", "dual_reading": "dual_reading", "media": "media", "max_len": "context",
+    "context_overflow": "context", "truncate_head": "context", "orders": "orders", "order_average": "orders",
+    "auto_tau": "orders_auto", "auto_band": "orders_auto", "reread": "reread", "reread_combine": "reread",
+    "reread_max_tokens": "reread", "reread_image": "reread", "early_exit": "early_exit_default",
+    "exit_heads": "exit_heads", "think": "think", "think_tokens": "think", "think_calibration": "think",
+    "think_model": "think", "think_adapter": "think", "think_max_len": "think",
+    "calibration": "calibration_sha256", "no_calibration": "calibration_sha256",
+}
+_LOAD = "load: which requests share a forward or when they run (the noise --deterministic removes)"
+_CACHED = "load: whether a state was cached by an earlier request"
+_ADDRESS = "an address or a process setting of a server it talks to"
+_NOT_COMPUTED = "what the server admits, reports, logs or exposes, not what it computes"
+NOT_IN_SIGNATURE = {
+    "deterministic": _LOAD, "lanes": _LOAD, "max_batch": _LOAD, "wait_ms": _LOAD, "batch_window_ms": _LOAD,
+    "http_parallel": _LOAD, "gpu_memory": _LOAD, "vllm_overlap": _LOAD, "scheduler": _LOAD, "long_share": _LOAD,
+    "long_slice_ms": _LOAD,
+    "state_cache_gb": _CACHED, "state_cache_lock": _CACHED, "state_cache_dir": _CACHED,
+    "state_cache_disk_gb": _CACHED,
+    "ple_offload": "the same embedding rows, copied from host memory",
+    "quant_load": "the same weights, quantised from host memory",
+    "graph_memory_gb": "graph sizes, as a GPU's free memory sets them: like the hardware, not in the signature",
+    "prepared": "the compiled kernels of an earlier start",
+    "fp8_experimental": "allows --mode fp8 for a model shape; the computation is the mode's",
+    "strict_calibration": "refuses a calibration at start; the temperatures served are in the signature",
+    "ollama_url": _ADDRESS, "llamacpp_url": _ADDRESS, "think_url": _ADDRESS, "think_python": _ADDRESS,
+    "think_memory": _ADDRESS, "think_log": _ADDRESS,
+    "name": _NOT_COMPUTED, "log_decisions": _NOT_COMPUTED, "log_requests": _NOT_COMPUTED,
+    "review_sample": _NOT_COMPUTED, "review_secret": _NOT_COMPUTED,
+    "response_cache_mb": "returns an earlier response to the same request",
+    "response_cache_ttl": "returns an earlier response to the same request",
+    "chat_classify": _NOT_COMPUTED, "max_body_mb": _NOT_COMPUTED, "max_branches": _NOT_COMPUTED,
+    "max_requests": _NOT_COMPUTED, "max_prompt_mb": _NOT_COMPUTED, "request_timeout": _NOT_COMPUTED,
+    "stall_s": _NOT_COMPUTED, "stall_exit": _NOT_COMPUTED, "rank_max_candidates": "rank questions only",
+    "api_keys": _NOT_COMPUTED, "cors_origins": _NOT_COMPUTED, "allowed_hosts": _NOT_COMPUTED, "host": _NOT_COMPUTED,
+    "port": _NOT_COMPUTED, "error_format": _NOT_COMPUTED, "mcp": _NOT_COMPUTED, "mcp_tree": _NOT_COMPUTED,
+    "mcp_navigate": _NOT_COMPUTED, "ui": _NOT_COMPUTED,
+}
 FILE_KEYS = ("format", "id", "experimental", "created", "basal_version", "inference_signature", "metric", "rules",
              "provenance")
 RULE_KEYS = ("answer_space", "type", "schema_hash", "method", "parameters", "request", "fit")

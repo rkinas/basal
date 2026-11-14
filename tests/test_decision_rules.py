@@ -109,7 +109,8 @@ def test_inference_signature_takes_the_listed_fields_and_nulls_the_missing_ones(
     assert list(sig) == list(dr.SIGNATURE_FIELDS)
     assert sig["media"] == ["image"] and sig["adapter"] is None and sig["reread"] is None
     assert sig["temperature_per_prim"] == {"noul": 1.2, "score": 0.9} and "name" not in sig
-    assert inference_signature(entry(name="renamed", context={"limit": 8})) == inference_signature(entry())
+    assert inference_signature(entry(name="renamed", certified={"0.05": {}}, calibration_warning="x")) == \
+        inference_signature(entry())  # (fields of the entry that change no probability)
     sig["temperature_per_prim"]["noul"] = 5.0  # a copy: the entry is untouched
     assert e["temperature_per_prim"]["noul"] == 1.2
     with pytest.raises(ValueError):
@@ -252,6 +253,32 @@ def test_check_signature_names_every_differing_field(tmp_path):
         with pytest.raises(DecisionRulesError):
             load(write(tmp_path, rules_file(inference_signature=inference_signature(entry(orders=a))))) \
                 .check_signature(inference_signature(entry(orders=b)))
+
+
+def test_every_setting_that_changes_probabilities_is_in_the_signature(tmp_path):
+    rules = load(write(tmp_path, rules_file()))
+    changes = {"dtype": "float32", "orders_auto": {"tau": 0.5, "band": [0.2, 0.8]}, "dual_reading": "two-way",
+               "prefix_calibration_sha256": "e" * 64, "context": {"limit": 8192, "overflow": "truncate",
+                                                                   "truncate_head": 0.5},
+               "soam": False, "attn": "fa2", "reread": {"threshold": 0.7}, "think": {"mode": "auto"},
+               "exit_heads": "abc", "gguf": "abc", "device": "cpu", "batches": "compact", "long_lane": {"mode": "on"}}
+    for field, value in changes.items():
+        with pytest.raises(DecisionRulesError) as e:
+            rules.check_signature(inference_signature(entry(**{field: value})))
+        assert e.value.fields == (field,), field
+
+
+def test_every_basal_serve_option_is_classified():
+    """Each option of basal-serve either reaches a signature field or is named as changing no probability a request
+    is served with: a new option must be classified before it ships."""
+    from basal.server import parser
+    options = {a.dest for a in parser()._actions if a.dest != "help"}
+    signed, unsigned = set(dr.SERVE_OPTIONS), set(dr.NOT_IN_SIGNATURE)
+    assert not signed & unsigned
+    assert options == signed | unsigned, (sorted(options - signed - unsigned), sorted((signed | unsigned) - options))
+    assert set(dr.SERVE_OPTIONS.values()) <= set(dr.SIGNATURE_FIELDS)
+    assert all(isinstance(why, str) and why for why in dr.NOT_IN_SIGNATURE.values())
+    assert len(set(dr.SIGNATURE_FIELDS)) == len(dr.SIGNATURE_FIELDS)
 
 
 # -- resolve --------------------------------------------------------------------------------------------------------

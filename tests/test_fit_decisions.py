@@ -637,3 +637,12 @@ def test_the_cli_exits_0_on_success_and_writes_only_progress_to_stderr(tmp_path)
         assert r.returncode == 0 and r.stderr == "", (cmd[:3], r.returncode, r.stderr[-500:])
         assert "decision rules" in r.stdout and (tmp_path / "R.json").exists()
     assert fd.main(argv) is None
+
+
+def test_a_server_that_thinks_by_default_is_refused(tmp_path, stub):
+    """--think auto makes every request without "think" reason before its answer: not the answers rules are fitted
+    on."""
+    s = stub(entry={"name": "m", "mode": "eager", "deterministic": True, "think": {"mode": "auto", "tokens": 256}})
+    with pytest.raises(SystemExit, match="--think"):
+        fd.main(["fit", labelled_file(tmp_path, 40), "--url", s.url, "--out", str(tmp_path / "x.json")])
+    assert s.bodies == [] and not (tmp_path / "x.json").exists()
