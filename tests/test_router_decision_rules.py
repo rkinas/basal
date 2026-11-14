@@ -210,3 +210,39 @@ def test_a_replica_ready_during_the_check_is_not_chosen_unchecked():
         r = c.post("/v1/systemone", json=SELECTS)
     assert r.status_code == 200 and r.json()["model"] == "model-a"
     assert not [s for s in seen if s[0] == "POST" and s[1] == B]
+
+
+def test_a_replica_that_answered_503_is_read_again():
+    """A replica that answers a request 503 (starting: a restart, perhaps with another rules file) and is ready again
+    before the next poll sees it down is read again: its rules are not served from before. Ordinary routing is as
+    before (the replica stays in rotation)."""
+    entries, starting = {A: dict(RULES), B: dict(RULES)}, set()
+
+    def handler(req):
+        r = f"{req.url.scheme}://{req.url.host}"
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if req.url.path == "/v1/models":
+            return httpx.Response(200, json={"models": [{"decision_rules": entries[r]}]})
+        if r in starting:
+            return httpx.Response(503, json={"status": "starting"}, headers={"retry-after": "5"})
+        return httpx.Response(200, json={"model": "model-" + req.url.host, "answers": {}, "usage": {}})
+
+    async def go():
+        rt = R.Router([A, B], transport=httpx.MockTransport(handler))
+        await rt.poll()
+        key = next(f"Doc {i}" for i in range(1000) if rt.ring.pick(f"Doc {i}", rt.load, rt.ready, rt.factor) == A)
+        h = {"content-type": "application/json"}
+        first = await rt.forward("/v1/systemone", json.dumps(dict(SELECTS, state=key)).encode(), h)
+        starting.add(A)
+        during = await rt.forward("/v1/systemone", json.dumps(dict(PLAIN, state=key)).encode(), h)
+        entries[A]["sha256"] = "2" * 64  # (A is back, with another file, before any poll saw it down)
+        starting.clear()
+        await rt.poll()
+        after = await rt.forward("/v1/systemone", json.dumps(dict(SELECTS, state=key)).encode(), h)
+        ready = set(rt.ready)
+        await rt.client.aclose()
+        return first, during, after, ready
+    first, during, after, ready = asyncio.run(go())
+    assert first[0] == 200 and during[0] == 503 and ready == {A, B}
+    assert after[0] == 422 and json.loads(after[1])["decision_rules_code"] == "rules_mismatch"

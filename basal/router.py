@@ -973,9 +973,14 @@ class Router:
 
     def set_unready(self, r):
         """Replica r failed a poll or a call: not ready, and what it reported is forgotten (a new generation)."""
+        self.forget(r)
+        self.ready.discard(r)
+
+    def forget(self, r):
+        """What replica r reported (its decision rules) is forgotten: a new readiness generation, read again when a
+        request that selects a rule needs it. Its place in rotation is unchanged."""
         self.gen[r] = self.gen.get(r, 0) + 1
         self.rules.pop(r, None)
-        self.ready.discard(r)
 
     async def rules_of(self, r, headers):
         """Replica r's decision rules: its GET /v1/models entry's "decision_rules" (None: none loaded), read once per
@@ -1039,6 +1044,8 @@ class Router:
             resp = await asyncio.wait_for(self.client.post(r + path, content=body, headers=headers), self.timeout)
             if resp.status_code >= 500:
                 self.failed[r] += 1
+            if resp.status_code == 503:  # (starting, perhaps after a restart with another rules file, overloaded or
+                self.forget(r)  # stalled: its rules are read again before a request that selects one goes to it)
             if resp.status_code == 200 and key is not None and (self.prefix or self.holding):
                 self._remember(key, hs, pool, r)
             return resp.status_code, resp.content, resp.headers.get("content-type", "application/json")
