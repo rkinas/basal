@@ -86,23 +86,42 @@ labelled requests:
 pip install datasets   # the converter's one dependency (basal does not need it)
 python examples/decision_rules/typed_decisions.py --split train --out typed-decisions/train.jsonl
 python examples/decision_rules/typed_decisions.py --split test --out typed-decisions/test.jsonl
-basal-serve --model Remek/basal-omni-2.0-mini-preview --revision MODEL_REVISION --deterministic --port 8000 &
+basal-serve --model Remek/basal-omni-2.0-mini-preview --revision ecc44b121dc6922a053a59f9ad24c733549f3b72 \
+  --deterministic --port 8000 &
 basal-fit-decisions fit typed-decisions/train.jsonl --test typed-decisions/test.jsonl --url http://127.0.0.1:8000 \
   --out RULES.json --report REPORT.json --save-rows rows.jsonl
 ```
 
 With `--test`, the fit and gate parts are 80% and 20% of `train`, and `test` is the final part, reported once on the
-frozen file. Run: basal BASAL_VERSION, model revision MODEL_REVISION, SERVING_OPTIONS, on GPU_NAME.
+frozen file. The run: basal 3.0, model revision `ecc44b121dc6`, the server command as written (no `--mode`: `fast`,
+one option order) with `--deterministic`, on an NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition.
 
-| answer space | type | rule | on gate | final n | most probable | with the rule | gain, points [95% CI] |
-|---|---|---|---|---|---|---|---|
-| (filled from REPORT.json) | | | | | | | |
-| **total** | | | | 1,400 | | | |
+| answer space | type | rule served | fit and gate | test n | most probable | with the rules | gain, points [95% CI] | wins / losses |
+|---|---|---|---|---|---|---|---|---|
+| `agent_trace_observability/needs_review` | yes/no | most probable | a threshold, refused on gate with the yes/no bundle | 100 | 83.0% | 83.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `agent_trace_observability/risk` | score | most probable | no change: not better out of fold on fit | 100 | 69.0% | 69.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `agent_trace_observability/urgency` | score | most probable | no change: not better out of fold on fit | 100 | 50.0% | 50.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `customer_service/churn_risk` | score | `round` | kept on gate, with the score bundle | 100 | 75.0% | 77.0% | +2.0 [−2.0, +6.0] | 3 / 1 |
+| `customer_service/needs_human` | yes/no | most probable | no change: not better out of fold on fit | 100 | 78.0% | 78.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `customer_service/urgency` | score | most probable | no change: not better out of fold on fit | 100 | 70.0% | 70.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `invoice_processing/discrepancy_severity` | score | most probable | no change: not better out of fold on fit | 100 | 83.0% | 83.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `invoice_processing/duplicate` | yes/no | most probable | no change: not better out of fold on fit | 100 | 94.0% | 94.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `invoice_processing/matches_order` | yes/no | most probable | no change: not better out of fold on fit | 100 | 97.0% | 97.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `invoice_processing/urgency` | score | `round` | kept on gate, with the score bundle | 100 | 64.0% | 72.0% | +8.0 [+2.0, +14.0] | 9 / 1 |
+| `security_incidents/credential_compromise` | yes/no | most probable | a threshold, refused on gate with the yes/no bundle | 100 | 67.0% | 67.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `security_incidents/severity` | score | `round` | kept on gate, with the score bundle | 100 | 72.0% | 71.0% | −1.0 [−8.0, +6.0] | 6 / 7 |
+| `security_incidents/true_positive` | yes/no | most probable | a threshold, refused on gate with the yes/no bundle | 100 | 84.0% | 84.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| `security_incidents/urgency` | score | most probable | no change: not better out of fold on fit | 100 | 63.0% | 63.0% | 0.0 [0.0, 0.0] | 0 / 0 |
+| **total** | | | | 1,400 | 74.9% | 75.6% | **+0.6 [−0.1, +1.4]** | 18 / 9 |
 
-Every space is listed, kept or not; "most probable" is the model's own answer (`builtin:argmax-v1`) and the gain is
-paired, decision by decision, with its interval from resampled cases. Gains are per deployment: they hold for this
-model served this way, and this benchmark's questions are the same in every case of a workflow, the case where a
-rule fitted to one exact question can help.
+The three score `round` rules were kept together, as one bundle (the default `--retention bundle`); one of them,
+`security_incidents/severity`, loses a point on the test part, within its interval, which is why the report must be
+read before serving. `--retention per-space` keeps each space only on its own evidence.
+
+Every space is listed, kept or not; "most probable" is the model's own answer (`builtin:argmax-v1`), and the gain
+is paired, decision by decision, with its interval from resampled cases. Gains are per deployment: they hold for
+this model served this way, and this benchmark's questions are the same in every case of a workflow, the case where
+a rule fitted to one exact question can help.
 
 ## The answer
 
