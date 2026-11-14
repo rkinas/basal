@@ -80,3 +80,19 @@ def test_blocking_client_refusal_and_an_answer_without_decision():
 def test_decision_takes_a_yes_no_or_score_question_and_a_rule_id(question, rule):
     with pytest.raises(ValueError):
         replay(200, b"{}").decision(STATE, question, rule)
+
+
+def test_a_per_question_refusal_raises_invalid_request():
+    """decision() with errors="per_question": the refused question's error is raised as InvalidRequest with its code
+    (not a ServerError for an answer without a decision)."""
+    async def go(b):
+        with pytest.raises(InvalidRequest) as e:
+            await b.decision(STATE, NQ, "missing", errors="per_question")
+        return e.value
+    err = on_app(server(2), go)
+    assert err.status == 422 and err.decision_rules_code == "no_rules" and "missing" in str(err)
+    body = {"state": STATE, "errors": "per_question", "questions": {"q": dict(NOUL, decision_rule="missing")}}
+    content = post_all(server(2), [body])[0]
+    with pytest.raises(InvalidRequest) as e:
+        replay(200, content).decision(STATE, NQ, "missing", errors="per_question")
+    assert e.value.decision_rules_code == "no_rules"

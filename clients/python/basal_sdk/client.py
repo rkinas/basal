@@ -569,8 +569,12 @@ class _Client:
 
     @staticmethod
     def _decision(answer):
-        """decision()'s result: the answer's Decision; a ServerError for an answer without one (a server that does not
-        know decision rules ignores the field)."""
+        """decision()'s result: the answer's Decision. A QuestionError (errors="per_question") is raised as the
+        InvalidRequest it stands for, with its decision_rules_code; an answer without a decision is a ServerError (a
+        server that does not know decision rules ignores the field)."""
+        if isinstance(answer, QuestionError):
+            raise InvalidRequest(422, answer.message or "the question was refused",
+                                 decision_rules_code=answer.decision_rules_code)
         d = decision_of(answer)
         if d is None:
             raise ServerError(200, "the answer has no decision: the server does not apply decision rules (basal 3.0)")
