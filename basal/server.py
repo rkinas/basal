@@ -580,15 +580,11 @@ def selectors(questions):
 
 def check_selectors(body):
     """The decision_rule of every question of a request that gives one, before anything else of it is read: a
-    non-empty string on a noul or score question (not multi, tool, act, choice, rank or a task), in a request without
-    media (rules are fitted on text) -> DecisionRuleRefused. Whether the rule exists and fits the question's schema is
-    read with the question (Server.rules_for)."""
+    non-empty string on a noul or score question (not multi, tool, act, choice, rank or a task) -> DecisionRuleRefused.
+    Whether the request has media (media_selectors), and whether the rule exists and fits the question's schema
+    (Server.rules_for), are read once the whole request is admitted."""
     questions = body["questions"]
-    sel = selectors(questions)
-    if sel and (body.get("media") is not None or body.get("images") is not None):
-        raise DecisionRuleRefused("unsupported_media", f"question {next(iter(sel))!r}: decision rules are not applied "
-                                                       "to requests with media (images or audio)")
-    for name, rule_id in sel.items():
+    for name, rule_id in selectors(questions).items():
         q = questions[name]
         if not isinstance(rule_id, str) or not rule_id:
             raise DecisionRuleRefused("invalid_selector", f"question {name!r}: decision_rule must be the id of a rule "
@@ -597,6 +593,29 @@ def check_selectors(body):
         if t not in RULE_TYPES:
             raise DecisionRuleRefused("unsupported_type", f"question {name!r}: decision rules apply to noul and score "
                                                           f"questions, not to {t}")
+
+
+def decisions_last(out):
+    """A response whose answers may carry a "decision" (decision rules) -> the same, each decision moved after every
+    field added since the answer was built (a think server's "meta", --review-sample's "review"): the decision comes
+    last, every field before it as without the rule."""
+    for a in out["answers"].values():
+        if isinstance(a, dict) and "decision" in a:
+            a["decision"] = a.pop("decision")
+    return out
+
+
+def media_selectors(body):
+    """An admitted request with media and questions that select a decision rule -> DecisionRuleRefused naming each of
+    them (unsupported_media: rules are fitted on text), before its media is decoded; with "errors": "per_question" the
+    other questions are decided."""
+    if body.get("media") is None and body.get("images") is None:
+        return
+    sel = selectors(body["questions"])
+    if sel:
+        why = {n: f"question {n!r}: decision rules are not applied to requests with media (images or audio)" for n in sel}
+        raise DecisionRuleRefused("unsupported_media", next(iter(why.values())), why, dict.fromkeys(sel,
+                                                                                               "unsupported_media"))
 
 
 def rules_block(rules):
@@ -2681,7 +2700,9 @@ class Server:
             if not bad:  # (no question of its own failed it: the request's error, as without the field)
                 raise first
         out = None
-        for _ in range(2):  # the rest (once more without the questions whose prompts are over the context)
+        # the rest, again without the questions each pass found (prompts over the context, refused decision rules):
+        # every pass but the last removes at least one question, so there are at most as many as questions
+        for _ in range(len(questions) + 1):
             left = {n: q for n, q in questions.items() if n not in bad}
             if not left:
                 break
@@ -3587,6 +3608,7 @@ class Server:
         t0 = time.perf_counter()
         orig = body
         body, plans = self.admit(body)  # (every check that needs no engine work, before any)
+        media_selectors(body)  # (decision rules: refused per question with media, before it is decoded)
         rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
         if review is None and log and (self.log or rate):
             review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
@@ -3594,7 +3616,7 @@ class Server:
         if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
             out = await rank.decide(self, body, review)  # (its requests take this request's draw)
             self.mark_review(out, review, orig["questions"])
-            return out
+            return decisions_last(out)
         pol = body.get("early_exit")
         pol = None if pol is None else str(pol)
         state = body["state"]
@@ -3668,7 +3690,7 @@ class Server:
             if skipped:
                 out["usage"]["skipped"] = skipped
         self.mark_review(out, review, orig["questions"])
-        return out
+        return decisions_last(out)
 
     @staticmethod
     def mark_review(out, review, questions):

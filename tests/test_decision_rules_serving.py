@@ -251,8 +251,7 @@ REFUSED = [  # (request, its decision_rules_code)
     (one(dict(NOUL, decision_rule="refund-facts")), "request_mismatch"),            # fitted with them
     (one(dict(NOUL, decision_rule="")), "invalid_selector"),
     (one(dict(NOUL, decision_rule=["refund"])), "invalid_selector"),
-    (one(dict(NOUL, decision_rule=BUILTIN), images=["data:image/png;base64,iVBORw0KGgo="]), "unsupported_media"),
-]
+]  # (unsupported_media: on a server that takes media, test_a_media_request_refuses_only_the_questions_that_select_a_rule)
 
 
 @pytest.mark.parametrize("body, code", REFUSED)
@@ -395,3 +394,54 @@ def test_selectors_read_nothing_of_a_request_without_one(monkeypatch):
     srv.decision_rules = SimpleNamespace(rules={}, describe=lambda: {})
     for n, content in zip(REQUESTS, post_all(srv, list(REQUESTS.values()))):
         assert answers_bytes(content).decode() == REF[f"2/{n}"]
+
+
+# -- refusals among other failures, media, and the decision after every decoration ------------------------------------
+
+def test_per_question_errors_recover_from_every_kind_of_failure_at_once():
+    """"errors": "per_question" with an invalid question (admission), a refused rule (read with the questions) and a
+    prompt over the context in one request: each answers its error, and the rest is answered."""
+    srv = server(2)
+    srv.context = (500, "the test's context")
+    body = {"state": "s", "errors": "per_question", "questions": {
+        "bad": {"type": "score", "instructions": "One level?", "criteria": ["only"]},
+        "rule": {"type": "noul", "instructions": "Late?", "decision_rule": "missing"},
+        "long": {"type": "noul", "instructions": "X" * 1000},
+        "ok": {"type": "noul", "instructions": "Late?"}}}
+    r = post(srv, body)
+    assert r.status_code == 200, r.text
+    a = r.json()["answers"]
+    assert a["bad"]["code"] == a["rule"]["code"] == a["long"]["code"] == "INVALID_REQUEST"
+    assert a["rule"]["decision_rules_code"] == "no_rules"
+    assert "decision_rules_code" not in a["bad"] and "decision_rules_code" not in a["long"]
+    assert a["ok"]["type"] == "noul" and r.json()["usage"]["errors"] == ["bad", "rule", "long"]
+
+
+def test_a_media_request_refuses_only_the_questions_that_select_a_rule():
+    from test_media import MediaServer, png
+    image = [{"type": "image", "data": png()}]
+    qs = {"ruled": {"type": "noul", "instructions": "A receipt?", "decision_rule": BUILTIN},
+          "plain": {"type": "noul", "instructions": "A receipt?"}}
+    out = asyncio.run(MediaServer([0.7, 0.3]).respond({"state": "", "lang": "en", "media": image,
+                                                       "errors": "per_question", "questions": qs}))
+    a = out["answers"]
+    assert a["ruled"]["decision_rules_code"] == "unsupported_media" and a["plain"]["type"] == "noul"
+    assert out["usage"]["errors"] == ["ruled"]
+    srv = MediaServer([0.7, 0.3])
+    with pytest.raises(server_module.DecisionRuleRefused) as e:
+        asyncio.run(srv.respond({"state": "", "lang": "en", "media": image, "questions": qs}))
+    assert e.value.decision_rules_code == "unsupported_media" and srv.calls == []  # (before the media or engine)
+
+
+def test_the_decision_comes_after_every_decoration():
+    """--review-sample's "review" and a think server's "meta" are added after the answer is built: the decision still
+    comes last."""
+    from basal import decision_log
+    srv = server(2)
+    srv.review_rate, srv.review_key = 1.0, decision_log.secret(None)
+    a = json.loads(post_all(srv, [one(dict(NOUL, decision_rule=BUILTIN))])[0])["answers"]["q"]
+    assert a["review"] is True and list(a)[-1] == "decision"
+    think = ThinkApp()
+    think.review_rate, think.review_key = 1.0, decision_log.secret(None)
+    a = post(think, one(dict(NOUL, decision_rule=BUILTIN), think="off")).json()["answers"]["q"]
+    assert "meta" in a and a["review"] is True and list(a)[-1] == "decision"
