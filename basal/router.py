@@ -120,7 +120,8 @@ import sys
 import time
 
 from .metrics import prometheus
-from .request import MAX_BODY_BYTES, error_object, is_multipart, limit_body, named_options, parse_body, text_of
+from .request import (MAX_BODY_BYTES, RequestError, error_object, is_multipart, limit_body, named_options, parse_body,
+                      read_multipart, text_of)
 from .trace import _f as fmt, routed, skipped as skip_trace
 
 LOAD_FACTOR = 1.25
@@ -305,6 +306,18 @@ def selects_rule(req):
     """Whether a request's questions select a decision rule (a question with "decision_rule")."""
     qs = req.get("questions") if isinstance(req, dict) else None
     return isinstance(qs, dict) and any(isinstance(q, dict) and "decision_rule" in q for q in qs.values())
+
+
+def request_part(body, content_type):
+    """The JSON request of a multipart/form-data body (its "request" part, as parse_body reads it; its media parts are
+    not read), None when it has none or is no such body (the replica answers it)."""
+    if not is_multipart(content_type):
+        return None
+    try:
+        parts = read_multipart(body, content_type)
+    except RequestError:
+        return None
+    return next((parse_body(data) for name, _, data in parts if name == "request"), None)
 
 
 def traces_of(resp):
@@ -553,9 +566,10 @@ class Router:
         self.scripts = {}
         self.ready = set()
         self.load = {r: 0 for r in self.replicas}
-        # a replica's GET /v1/models "decision_rules" (None: no file), read when a request that selects a rule first
-        # needs it, forgotten when the replica is not ready (a restart may load another file)
-        self.rules = {}
+        # a replica's GET /v1/models "decision_rules" (None: no file) with the readiness generation it was read in,
+        # read when a request that selects a rule first needs it; a replica's generation changes every time it leaves
+        # or joins the ready ones (a failed call or poll, a restart that may load another file), which forgets it
+        self.rules, self.gen = {}, {r: 0 for r in self.replicas}
         self.prefix, self.holding = bool(prefix_affinity), bool(state_holders)
         self.hows = ROUTED + (("held",) if self.holding else ()) + (("prefix",) if self.prefix else ())
         self.routed = {(r, how): 0 for r in self.replicas for how in self.hows}
@@ -583,23 +597,24 @@ class Router:
                              f"takes at once (--max-requests-per-key {self.max_per_key}); retry later", "per_key")
         return Admitted(self, key)
 
-    def choose(self, key, pool="main", hs=None):
-        """(replica, how) for a request with routing key key (None: by load), among the replicas of pool: with
-        --state-holders the least loaded replica that answered the same state ("held"), with --prefix-affinity the one
-        that answered the longest beginning of it ("prefix"), each within the load bound; else the ring's ("state").
-        hs: key_blocks(key), when the caller has them."""
+    def choose(self, key, pool="main", hs=None, only=None):
+        """(replica, how) for a request with routing key key (None: by load), among the replicas of pool (and of
+        `only`, when given): with --state-holders the least loaded replica that answered the same state ("held"), with
+        --prefix-affinity the one that answered the longest beginning of it ("prefix"), each within the load bound;
+        else the ring's ("state"). hs: key_blocks(key), when the caller has them."""
+        ready = self.ready if only is None else self.ready & set(only)
         if key is not None:
             if self.holding:
                 r = self._held(key, pool)
-                if r is not None:
+                if r is not None and r in ready:
                     return r, "held"
             if self.prefix:
                 r = self._prefix(key_blocks(key) if hs is None else hs, pool, len(key))
-                if r is not None:
+                if r is not None and r in ready:
                     return r, "prefix"
-            r = self.rings[pool].pick(key, self.load, self.ready, self.factor)
+            r = self.rings[pool].pick(key, self.load, ready, self.factor)
             return r, "state"
-        ready = sorted(self.ready & set(self.pools[pool]))
+        ready = sorted(ready & set(self.pools[pool]))
         if not ready:
             return None, "load"
         a, b = self.rng.choice(ready), self.rng.choice(ready)
@@ -660,9 +675,7 @@ class Router:
                 ok = (await self.client.get(r + "/health", timeout=5)).status_code == 200
             except Exception:  # noqa: BLE001  (down or still binding)
                 ok = False
-            (self.ready.add if ok else self.ready.discard)(r)
-            if not ok:
-                self.rules.pop(r, None)
+            (self.set_ready if ok else self.set_unready)(r)
         await asyncio.gather(*(one(r) for r in self.replicas))
 
     async def forward(self, path, body, headers):
@@ -677,8 +690,11 @@ class Router:
         if path in ("/v1/decisions", "/v1/chat/completions"):  # as it is (OpenAI's shapes: the cascade, blend and
             # fallback read basal answers)
             return await self._send("main", path, body, headers, key)
-        if path in DECIDING and (selects_rule(req) if req is not None else b'"decision_rule"' in body):
-            why = await self.rules_refused(headers)
+        only = None  # (a request that selects a decision rule: the replicas whose rules were read for it)
+        selecting = path in DECIDING and selects_rule(req if req is not None else
+                                                      request_part(body, headers.get("content-type")))
+        if selecting:
+            why, only = await self.rules_refused(headers)
             if why is not None:
                 code, message = why
                 out = dict(error_object(path, 422, message, "INVALID_REQUEST"), decision_rules_code=code)
@@ -689,7 +705,7 @@ class Router:
             if sc is not None:
                 self.scripts[sc] = self.scripts.get(sc, 0) + 1
                 pool = f"script:{sc}" if f"script:{sc}" in self.rings else pool
-        status, content, ctype = await self._send(pool, path, body, headers, key)
+        status, content, ctype = await self._send(pool, path, body, headers, key, only)
         if status == 200 and req is not None and (self.levels or self.blends or self.fallback):
             content = await self._stages(path, req, content, headers, key)
             if b'"ask_if"' in body:
@@ -948,50 +964,71 @@ class Router:
         resp["cascade"] = {"below": below, "escalated": done}
         return json.dumps(resp, ensure_ascii=False).encode()
 
+    def set_ready(self, r):
+        """Replica r answers /health: ready (a replica that was not starts a new readiness generation)."""
+        if r not in self.ready:
+            self.gen[r] = self.gen.get(r, 0) + 1
+            self.rules.pop(r, None)
+            self.ready.add(r)
+
+    def set_unready(self, r):
+        """Replica r failed a poll or a call: not ready, and what it reported is forgotten (a new generation)."""
+        self.gen[r] = self.gen.get(r, 0) + 1
+        self.rules.pop(r, None)
+        self.ready.discard(r)
+
     async def rules_of(self, r, headers):
-        """Replica r's decision rules: its GET /v1/models entry's "decision_rules" (None: none loaded), read once while
-        it stays ready; UNREAD when the entry has no such field (a basal-serve before 3.0) or cannot be read."""
-        if r not in self.rules:
-            try:
-                resp = await self.client.get(r + "/v1/models", timeout=10, headers=headers)
-                entry = resp.json()["models"][0] if resp.status_code == 200 else {}
-            except Exception:  # noqa: BLE001  (down, not JSON, another shape: asked again next time)
-                return UNREAD
-            if not isinstance(entry, dict) or "decision_rules" not in entry:
-                return UNREAD
-            self.rules[r] = entry["decision_rules"]
-        return self.rules[r]
+        """Replica r's decision rules: its GET /v1/models entry's "decision_rules" (None: none loaded), read once per
+        readiness generation; UNREAD when the entry has no such field (a basal-serve before 3.0) or cannot be read."""
+        gen = self.gen.get(r, 0)
+        cached = self.rules.get(r)
+        if cached is not None and cached[0] == gen:
+            return cached[1]
+        try:
+            resp = await self.client.get(r + "/v1/models", timeout=10, headers=headers)
+            entry = resp.json()["models"][0] if resp.status_code == 200 else {}
+        except Exception:  # noqa: BLE001  (down, not JSON, another shape: asked again next time)
+            return UNREAD
+        if not isinstance(entry, dict) or "decision_rules" not in entry:
+            return UNREAD
+        if self.gen.get(r, 0) == gen:  # (kept only for the generation it was read in)
+            self.rules[r] = (gen, entry["decision_rules"])
+        return entry["decision_rules"]
 
     async def rules_refused(self, headers):
-        """Why a request whose questions select a decision rule is refused here (decision_rules_code, message), or None
-        to pass it through: never under --blend, --escalate or --fallback, which replace a plain answer (its
-        decision would no longer be the rule's on the probabilities it gives); otherwise only when every ready replica
-        reports the same decision rules (the same file's id and sha256, or none), so the request is decided alike
-        whichever replica it reaches."""
+        """For a request whose questions select a decision rule -> (why it is refused here: (decision_rules_code,
+        message), or None to pass it on; the replicas it may go to). Never under --blend, --escalate or --fallback,
+        which replace a plain answer (its decision would no longer be the rule's on the probabilities it gives);
+        otherwise only when every ready replica reports the same decision rules (the same file's id and sha256, or
+        none), so it is decided alike whichever replica it reaches. It goes only to the replicas whose rules were read
+        for it and that stayed ready meanwhile (one that became ready during the reading is checked by the next
+        request)."""
         if self.levels or self.blends or self.fallback:
             what = ", ".join(f for f, on in (("--escalate", self.levels), ("--blend", self.blends),
                                               ("--fallback", self.fallback)) if on)
-            return "unsupported_routing", (f"decision rules are not applied through a router with {what}, which "
-                                           "replaces answers: send the request to a router without them")
-        replicas = sorted(r for r in self.replicas if r in self.ready)
+            return ("unsupported_routing", f"decision rules are not applied through a router with {what}, which "
+                                           "replaces answers: send the request to a router without them"), None
+        gens = {r: self.gen.get(r, 0) for r in sorted(self.replicas) if r in self.ready}
         ask = {k: v for k, v in headers.items() if k not in ("content-type", "content-length")}
-        got = await asyncio.gather(*(self.rules_of(r, ask) for r in replicas))
+        got = await asyncio.gather(*(self.rules_of(r, ask) for r in gens))
         seen = set()
-        for r, block in zip(replicas, got):
+        for r, block in zip(gens, got):
             if block is UNREAD:
-                return "rules_mismatch", (f"replica {r} does not report its decision rules (GET /v1/models): every "
-                                          "replica must be basal-serve 3.0 or later for a request that selects a rule")
+                return ("rules_mismatch", f"replica {r} does not report its decision rules (GET /v1/models): every "
+                                          "replica must be basal-serve 3.0 or later for a request that selects a "
+                                          "rule"), None
             seen.add(None if not isinstance(block, dict) else (block.get("id"), block.get("sha256")))
         if len(seen) > 1:
-            return "rules_mismatch", ("the replicas serve different decision rules (--decision-rules): a request that "
-                                      "selects a rule is decided only when every replica serves the same file")
-        return None
+            return ("rules_mismatch", "the replicas serve different decision rules (--decision-rules): a request that "
+                                      "selects a rule is decided only when every replica serves the same file"), None
+        return None, {r for r, g in gens.items() if r in self.ready and self.gen.get(r, 0) == g}
 
-    async def _send(self, pool, path, body, headers, key=None):
-        """One call of a replica of the pool, chosen by key (state_key of the request: None, by load); with
+    async def _send(self, pool, path, body, headers, key=None, only=None):
+        """One call of a replica of the pool, chosen by key (state_key of the request: None, by load), among `only`
+        when given (a request that selects a decision rule: the replicas whose rules were read for it); with
         --prefix-affinity or --state-holders, a state the replica answers (200) is remembered for it."""
         hs = key_blocks(key) if self.prefix and key is not None else None
-        r, how = self.choose(key, pool, hs)
+        r, how = self.choose(key, pool, hs, only)
         if r is None:
             return 503, json.dumps(error_object(path, 503, "no basal replica is ready")).encode(), "application/json"
         self.load[r] += 1
@@ -1008,13 +1045,13 @@ class Router:
         except (asyncio.TimeoutError, httpx.TimeoutException) as e:
             self.failed[r] += 1
             if isinstance(e, httpx.ConnectTimeout):  # unreachable: out until its next /health poll. A call past the
-                self.ready.discard(r)  # deadline was slow (a large rank request): the replica stays in rotation
+                self.set_unready(r)  # deadline was slow (a large rank request): the replica stays in rotation
             what = "connecting" if isinstance(e, httpx.ConnectTimeout) else f"after {self.timeout:g} s"
             body = error_object(path, 504, f"replica {r}: timed out {what}")
             return 504, json.dumps(body).encode(), "application/json"
         except Exception as e:  # noqa: BLE001
             self.failed[r] += 1
-            self.ready.discard(r)
+            self.set_unready(r)
             return 502, json.dumps(error_object(path, 502, f"replica {r}: {type(e).__name__}")).encode(), \
                 "application/json"
         finally:

@@ -95,8 +95,8 @@ class RouterUI:
         the first choice made for it (the replica its pool and state give; cascade / blend calls come after)."""
         choose = self.router.choose
 
-        def chosen(key, pool="main", hs=None):
-            out = choose(key, pool, hs)
+        def chosen(key, pool="main", hs=None, only=None):
+            out = choose(key, pool, hs, only)
             box = PICK.get()
             if box is not None and not box:
                 box.extend(out)
