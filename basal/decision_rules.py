@@ -1,0 +1,377 @@
+"""Decision rules (experimental): how a plain noul or score answer's probabilities become one decision, fitted per
+answer space by basal-fit-decisions on labelled requests and served by basal-serve to the questions that ask for one.
+
+A rule decides from the served probabilities (after option orders and temperature); the answer keeps every field it
+had and gains a "decision" block (apply). Pure Python, no torch: basal-serve, basal-router and basal-fit-decisions all
+read it.
+
+  rules = load("RULES.json")                       # DecisionRulesError(code="invalid_file") on any problem
+  rules.check_signature(inference_signature(entry))  # entry: the server's GET /v1/models entry
+  rule = resolve(rules, "refund-late", item)       # item: one server.to_items() item
+  decision = apply(rule, item, probs)              # probs: {key: probability} of the item's keys
+
+Methods (the rule's "method"):
+  baseline   the answer the model's certificates cover (noul: "true" iff P(true) >= P(false), as answer_id; score: the
+             most probable level, the first in key order on a tie): what a fitted rule falls back to when its fit was
+             refused. certification "map".
+  argmax     the same decision, chosen for a score space by its fit (and by builtin:argmax-v1 for both types, which
+             needs no file: noul's threshold 0.5 with answer_id's tie rule). certification "map".
+  threshold  noul: "true" iff P(true) >= t. certification "none" (no certificate covers another threshold).
+  round      score: the expected level mu = sum(i * p_i) rounded half up, clip(floor(mu + 0.5), 0, K - 1) in exact
+             arithmetic (round_level). certification "none".
+
+The rules file (format basal.decision_rules/1, written by basal-fit-decisions):
+  {"format": "basal.decision_rules/1", "id": "...", "experimental": true, "created": "...", "basal_version": "...",
+   "inference_signature": {...}, "metric": "accuracy",
+   "rules": {"<rule_id>": {"answer_space": "<rule_id>", "type": "noul" | "score", "schema_hash": "<sha256 hex>",
+                           "method": "...", "parameters": {"threshold": t} | {}, "fit": {...}}},
+   "provenance": {...}}
+A rule applies only to the exact question it was fitted on (schema_hash: type, language, instructions, keys, options
+and option_keys), and only on a server whose inference signature (inference_signature) is the file's.
+"""
+import hashlib
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import MappingProxyType
+
+FORMAT = "basal.decision_rules/1"
+BUILTIN_ARGMAX = "builtin:argmax-v1"
+BUILTIN_PREFIX = "builtin:"  # rule ids a file may not define
+TYPES = ("noul", "score")  # the question types a rule applies to
+METHODS = {"noul": ("baseline", "threshold"), "score": ("baseline", "argmax", "round")}
+MAP_METHODS = ("baseline", "argmax")  # the decision answer_id gives, which the calibration's certificates cover
+CODES = ("no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "signature_mismatch", "invalid_file")
+SCHEMA_VERSION = 1  # schema_hash's "v"
+
+# The fields of a GET /v1/models entry that change the probabilities a server serves (inference_signature). A field
+# the entry does not have is null in the signature, so the server and basal-fit-decisions --url, reading the same
+# entry, get the same signature
+SIGNATURE_FIELDS = (
+    "engine_version",          # basal's version
+    "model_content",           # the identity of the model folder's files by their content
+    "revision", "model_files",  # the Hugging Face commit served and its files' digest
+    "adapter",                 # the --adapter identity (name@sha256)
+    "mode", "quant", "vllm_preset",
+    "prompt_format", "layout", "option_isolation",
+    "orders",                  # --orders, or the K of --order-average
+    "temperature_per_prim", "temperature_per_bucket", "calibration_sha256",
+    "early_exit", "early_exit_default",
+    "reread",                  # null, or the --reread settings
+    "media",
+)
+FILE_KEYS = ("format", "id", "experimental", "created", "basal_version", "inference_signature", "metric", "rules",
+             "provenance")
+RULE_KEYS = ("answer_space", "type", "schema_hash", "method", "parameters", "fit")
+MAX_ID = 200  # characters of a file id or a rule id
+
+
+class DecisionRulesError(ValueError):
+    """A decision rule that cannot be loaded or applied; .code names why (CODES): basal-serve answers a request's
+    no_rules / unknown_rule / schema_mismatch / unsupported_type with HTTP 422 and refuses a file with invalid_file or
+    signature_mismatch at start. .fields: the signature fields that differ (signature_mismatch), else ()."""
+
+    def __init__(self, code, message, fields=()):
+        if code not in CODES:
+            raise ValueError(f"unknown decision rules error code {code!r}")
+        super().__init__(message)
+        self.code, self.fields = code, tuple(fields)
+
+
+def _canonical(obj):
+    """The canonical JSON of obj: sorted keys, ensure_ascii=False, separators (",", ":"); no NaN or infinity."""
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def schema_hash(item):
+    """The sha256 hex of a question's schema: one server.to_items() item's type, effective language, instructions (its
+    text as read), keys, option texts and option_keys. The state, the question's name and its gold do not enter it."""
+    payload = {"v": SCHEMA_VERSION, "type": item["type"], "lang": item["lang"], "instructions": item["question"],
+               "keys": list(item["keys"]), "options": list(item["options"]), "option_keys": item.get("option_keys")}
+    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
+
+
+def inference_signature(model_entry):
+    """The fields of one GET /v1/models entry that change the probabilities it serves (SIGNATURE_FIELDS) -> {field:
+    value}, a field the entry lacks as null; the values as JSON reads them back (tuples as lists)."""
+    if not isinstance(model_entry, dict):
+        raise ValueError(f"a GET /v1/models entry is a JSON object, not {type(model_entry).__name__}")
+    return {k: json.loads(_canonical(model_entry.get(k))) for k in SIGNATURE_FIELDS}
+
+
+def _short(v, n=80):
+    s = json.dumps(v, ensure_ascii=False, sort_keys=True)
+    return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def signature_diff(fitted, served):
+    """The fields whose values differ between two signatures (a field one of them lacks counts as null), sorted."""
+    keys = set(fitted) | set(served)
+    return sorted(k for k in keys if _canonical(fitted.get(k)) != _canonical(served.get(k)))
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One rule: its id (the answer space it was fitted on; BUILTIN_ARGMAX for the builtin), the question type and
+    schema it applies to (None for the builtin: any noul or score question), its method and threshold (noul
+    "threshold" only), and the file it came from (None for the builtin)."""
+    rule_id: str
+    type: str | None
+    method: str
+    threshold: float | None = None
+    schema_hash: str | None = None
+    rules_id: str | None = None
+    rules_sha256: str | None = None
+    _fit: str = field(default="{}", repr=False)  # (the fit block as canonical JSON: the rule stays immutable)
+
+    @property
+    def answer_space(self):
+        return None if self.rule_id == BUILTIN_ARGMAX else self.rule_id
+
+    @property
+    def parameters(self):
+        return {"threshold": self.threshold} if self.method == "threshold" else {}
+
+    @property
+    def fit(self):
+        """The rule's fit block (a copy)."""
+        return json.loads(self._fit)
+
+    @property
+    def certification(self):
+        """"map": the decision answer_id gives, which the calibration's certificates cover; "none": another one."""
+        return "map" if self.method in MAP_METHODS else "none"
+
+
+BUILTIN = Rule(BUILTIN_ARGMAX, None, "argmax")
+
+
+@dataclass(frozen=True)
+class DecisionRules:
+    """A loaded rules file (load): its id, the sha256 of its bytes, the inference signature it was fitted with (a
+    copy per read) and its rules {rule_id: Rule} (read-only)."""
+    id: str
+    sha256: str
+    rules: MappingProxyType
+    _signature: str = field(repr=False)
+    _data: str = field(repr=False)
+
+    @property
+    def signature(self):
+        """The file's inference_signature (a copy)."""
+        return json.loads(self._signature)
+
+    @property
+    def data(self):
+        """The whole file as read (a copy)."""
+        return json.loads(self._data)
+
+    def describe(self):
+        """What GET /v1/models can show of the file: its id, sha256, format, created, basal_version, metric and per
+        rule the type, method and parameters."""
+        d = self.data
+        return {"id": self.id, "sha256": self.sha256, "format": FORMAT, "experimental": True, "created": d["created"],
+                "basal_version": d["basal_version"], "metric": d["metric"],
+                "rules": {k: {"type": r.type, "method": r.method, "parameters": r.parameters}
+                          for k, r in self.rules.items()}}
+
+    def check_signature(self, sig):
+        """The server's inference signature (inference_signature of its GET /v1/models entry) against the file's:
+        DecisionRulesError signature_mismatch naming every field that differs."""
+        fitted = self.signature
+        diff = signature_diff(fitted, sig)
+        if diff:
+            what = "; ".join(f"{k}: fitted {_short(fitted.get(k))}, served {_short(sig.get(k))}" for k in diff)
+            raise DecisionRulesError("signature_mismatch", f"decision rules {self.id!r} were fitted with another "
+                                     f"inference setup ({what}); fit them again on this server", fields=diff)
+
+
+def _invalid(where, why):
+    return DecisionRulesError("invalid_file", f"{where}: {why}")
+
+
+def _no_duplicates(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        dup = next(k for k in keys if keys.count(k) > 1)
+        raise ValueError(f"duplicate key {dup!r}")
+    return dict(pairs)
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def _id_ok(v):
+    return isinstance(v, str) and 0 < len(v) <= MAX_ID and v == v.strip() and v.isprintable()
+
+
+def _is_sha256(v):
+    return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+
+
+def _rule(where, rule_id, entry, rules_id, rules_sha256):
+    """One entry of a file's "rules" -> Rule; invalid_file naming the problem."""
+    at = f"{where}: rule {rule_id!r}"
+    if not _id_ok(rule_id):
+        raise _invalid(where, f"rule id {rule_id!r}: a non-empty printable string of at most {MAX_ID} characters, "
+                              "without spaces at its ends")
+    if rule_id.startswith(BUILTIN_PREFIX):
+        raise _invalid(where, f"rule id {rule_id!r}: ids starting with {BUILTIN_PREFIX!r} are the engine's own")
+    if not isinstance(entry, dict):
+        raise _invalid(at, "not an object")
+    keys = set(entry)
+    if keys != set(RULE_KEYS):
+        missing, extra = sorted(set(RULE_KEYS) - keys), sorted(keys - set(RULE_KEYS))
+        raise _invalid(at, "; ".join(x for x in (f"missing {', '.join(missing)}" if missing else "",
+                                                 f"unknown {', '.join(extra)}" if extra else "") if x))
+    if entry["answer_space"] != rule_id:
+        raise _invalid(at, f"answer_space {entry['answer_space']!r} must be its rule id")
+    t = entry["type"]
+    if t not in TYPES:
+        raise _invalid(at, f"type {t!r} (decision rules apply to {' and '.join(TYPES)})")
+    if not _is_sha256(entry["schema_hash"]):
+        raise _invalid(at, "schema_hash must be a lowercase sha256 hex")
+    method, params = entry["method"], entry["parameters"]
+    if method not in METHODS[t]:
+        raise _invalid(at, f"method {method!r} (a {t} rule: {', '.join(METHODS[t])})")
+    if not isinstance(params, dict):
+        raise _invalid(at, "parameters must be an object")
+    threshold = None
+    if method == "threshold":
+        t_ = params.get("threshold")
+        if set(params) != {"threshold"} or isinstance(t_, bool) or not isinstance(t_, (int, float)) \
+                or not math.isfinite(t_) or not 0.0 <= t_ <= 1.0:
+            raise _invalid(at, 'parameters must be {"threshold": t} with 0 <= t <= 1')
+        threshold = float(t_)
+    elif params:
+        raise _invalid(at, f"parameters must be {{}} for method {method!r}")
+    if not isinstance(entry["fit"], dict):
+        raise _invalid(at, "fit must be an object")
+    return Rule(rule_id, t, method, threshold, entry["schema_hash"], rules_id, rules_sha256, _canonical(entry["fit"]))
+
+
+def parse(raw, where="decision rules"):
+    """The bytes of a rules file -> DecisionRules, every field validated (invalid_file naming the first problem)."""
+    digest = hashlib.sha256(raw).hexdigest()
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
+        raise _invalid(where, f"not a JSON file ({e})") from None
+    if not isinstance(data, dict):
+        raise _invalid(where, "not a JSON object")
+    if data.get("format") != FORMAT:
+        raise _invalid(where, f"format {data.get('format')!r}, expected {FORMAT!r}")
+    keys = set(data)
+    if keys != set(FILE_KEYS):
+        missing, extra = sorted(set(FILE_KEYS) - keys), sorted(keys - set(FILE_KEYS))
+        raise _invalid(where, "; ".join(x for x in (f"missing {', '.join(missing)}" if missing else "",
+                                                    f"unknown {', '.join(extra)}" if extra else "") if x))
+    if not _id_ok(data["id"]):
+        raise _invalid(where, f"id {data['id']!r}: a non-empty printable string of at most {MAX_ID} characters, "
+                              "without spaces at its ends")
+    if data["experimental"] is not True:
+        raise _invalid(where, "experimental must be true (decision rules are an experimental feature)")
+    for k in ("created", "basal_version", "metric"):
+        if not isinstance(data[k], str) or not data[k]:
+            raise _invalid(where, f"{k} must be a non-empty string")
+    sig = data["inference_signature"]
+    if not isinstance(sig, dict):
+        raise _invalid(where, "inference_signature must be an object")
+    missing = [k for k in SIGNATURE_FIELDS if k not in sig]
+    if missing:
+        raise _invalid(where, f"inference_signature lacks {', '.join(missing)}")
+    if not isinstance(data["provenance"], dict):
+        raise _invalid(where, "provenance must be an object")
+    if not isinstance(data["rules"], dict) or not data["rules"]:
+        raise _invalid(where, "rules must be a non-empty object {rule_id: rule}")
+    rules = {k: _rule(where, k, v, data["id"], digest) for k, v in data["rules"].items()}
+    return DecisionRules(data["id"], digest, MappingProxyType(rules), _canonical(sig), _canonical(data))
+
+
+def load(path):
+    """A rules file -> DecisionRules (frozen): .id, .sha256 (of the file's bytes), .signature, .rules {rule_id: Rule}.
+    Everything is validated; any problem (an unreadable file too) is DecisionRulesError invalid_file."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError as e:
+        raise _invalid(str(path), f"cannot read it ({e.strerror or e})") from None
+    return parse(raw, str(path))
+
+
+def _where(item):
+    return f"question {item['name']!r}: " if item.get("name") is not None else ""
+
+
+def resolve(rules, rule_id, item):
+    """The rule a question asks for ("decision_rule": rule_id) -> Rule. builtin:argmax-v1 needs no file. Refusals
+    (DecisionRulesError): unsupported_type (not a noul or score question), no_rules (no file loaded), unknown_rule
+    (not in the file), schema_mismatch (the rule was fitted on another question schema)."""
+    at = _where(item)
+    if item.get("type") not in TYPES:
+        raise DecisionRulesError("unsupported_type", f"{at}decision rules apply to noul and score questions, not "
+                                                     f"{item.get('type')!r}")
+    if rule_id == BUILTIN_ARGMAX:
+        return BUILTIN
+    if not isinstance(rule_id, str) or not rule_id:
+        raise DecisionRulesError("unknown_rule", f"{at}decision_rule must be a rule id (a non-empty string), got "
+                                                 f"{_short(rule_id)}")
+    if rules is None:
+        raise DecisionRulesError("no_rules", f"{at}decision_rule {rule_id!r}: this server has no decision rules "
+                                             f"loaded (only {BUILTIN_ARGMAX!r} needs none)")
+    rule = rules.rules.get(rule_id)
+    if rule is None:
+        known = sorted(rules.rules)
+        listed = ", ".join(map(repr, known[:10])) + (f" and {len(known) - 10} more" if len(known) > 10 else "")
+        raise DecisionRulesError("unknown_rule", f"{at}decision_rule {rule_id!r} is not in the decision rules "
+                                                 f"{rules.id!r} (their rules: {listed}; {BUILTIN_ARGMAX!r} is built in)")
+    if schema_hash(item) != rule.schema_hash:
+        raise DecisionRulesError("schema_mismatch", f"{at}decision_rule {rule_id!r} was fitted on another question: "
+                                                    "its type, language, instructions, options or option_keys differ "
+                                                    "(a rule applies only to the exact question it was fitted on)")
+    return rule
+
+
+def _first_max(keys, probs):
+    """The key of the highest probability, the first in key order on a tie (as max() over the answer's probabilities,
+    and noul's answer_id: true on a tie)."""
+    best = keys[0]
+    for k in keys[1:]:
+        if probs[k] > probs[best]:
+            best = k
+    return best
+
+
+def decide(rule, keys, probs):
+    """The key a rule decides for the probabilities {key: p} of a question's keys (in order) -> (key, method)."""
+    if rule.method == "threshold":
+        return ("true" if probs["true"] >= rule.threshold else "false"), "threshold"
+    if rule.method == "round":
+        return keys[round_level(sum(i * probs[k] for i, k in enumerate(keys)), len(keys))], "round"
+    return _first_max(keys, probs), rule.method
+
+
+def round_level(mu, k):
+    """The expected level mu rounded half up and clipped to 0..k-1: floor(mu + 0.5) in exact arithmetic. (In floats
+    mu + 0.5 can round up to the next integer: 0.49999999999999994 + 0.5 == 1.0. mu - floor(mu) is exact, so the
+    fraction is compared instead.)"""
+    lo = math.floor(mu)
+    return min(max(lo + (1 if mu - lo >= 0.5 else 0), 0), k - 1)
+
+
+def apply(rule, item, probs):
+    """A resolved rule on a plain answer's probabilities -> the answer's "decision" block {key, index, method, rule_id,
+    rules_id, rules_sha256, probability (probs[key]), certification, experimental: true}. probs must give a finite
+    probability for every key of the item (a ValueError otherwise: the engine's fault, not the request's)."""
+    keys = [str(k) for k in item["keys"]]
+    bad = [k for k in keys if isinstance(probs.get(k), bool) or not isinstance(probs.get(k), (int, float))
+           or not math.isfinite(probs[k])]
+    if bad:
+        raise ValueError(f"{_where(item)}no finite probability for {', '.join(map(repr, bad[:5]))}")
+    if rule.type is not None and rule.type != item["type"]:
+        raise ValueError(f"{_where(item)}a {rule.type} rule on a {item['type']} question (resolve checks this)")
+    key, method = decide(rule, keys, probs)
+    return {"key": key, "index": keys.index(key), "method": method, "rule_id": rule.rule_id,
+            "rules_id": rule.rules_id, "rules_sha256": rule.rules_sha256, "probability": probs[key],
+            "certification": rule.certification, "experimental": True}
