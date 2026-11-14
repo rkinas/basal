@@ -291,7 +291,7 @@ def test_overlap_and_test_only_spaces_are_refused():
 def test_fit_from_rows_writes_rules_and_reports_final_on_the_frozen_file(tmp_path, capsys):
     rows_path = write_rows(tmp_path / "rows.jsonl", noul_rows(600) + score_rows(600))
     out, rep = tmp_path / "RULES.json", tmp_path / "REPORT.json"
-    report = fd.main(["fit", "--from-rows", rows_path, "--out", str(out), "--report", str(rep), "--draws", "2000"])
+    report = fd.run(["fit", "--from-rows", rows_path, "--out", str(out), "--report", str(rep), "--draws", "2000"])
     rules = dr.load(out)
     assert report["rules_sha256"] == rules.sha256 and report["rules_id"] == rules.id
     assert json.loads(rep.read_text(encoding="utf-8")) == report
@@ -303,7 +303,7 @@ def test_fit_from_rows_writes_rules_and_reports_final_on_the_frozen_file(tmp_pat
     assert report["total"]["n"] == report["split"]["final"]["n"]
     text = capsys.readouterr().out
     assert "late" in text and "threshold" in text and "total" in text and "experimental" in text
-    again = fd.main(["fit", "--from-rows", rows_path, "--out", str(tmp_path / "R2.json"), "--report",
+    again = fd.run(["fit", "--from-rows", rows_path, "--out", str(tmp_path / "R2.json"), "--report",
                      str(tmp_path / "P2.json"), "--draws", "2000"])
     assert again["rules_id"] == report["rules_id"]  # the id is a hash of the rules: the same fit, the same id
     assert dr.load(tmp_path / "R2.json").data["rules"] == rules.data["rules"]
@@ -311,7 +311,7 @@ def test_fit_from_rows_writes_rules_and_reports_final_on_the_frozen_file(tmp_pat
 
 def test_fit_with_a_test_part_reports_on_it(tmp_path):
     rows = noul_rows(500) + noul_rows(200, part="test", seed=12)
-    report = fd.main(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", rows), "--out",
+    report = fd.run(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", rows), "--out",
                       str(tmp_path / "R.json"), "--report", str(tmp_path / "P.json"), "--draws", "1000"])
     assert report["split"]["final"]["n"] == 200 and report["spaces"]["late"]["final"]["n"] == 200
     assert report["split"]["fit"]["n"] + report["split"]["gate"]["n"] == 500
@@ -323,7 +323,7 @@ def test_evaluate_from_rows_and_its_refusals(tmp_path, capsys):
     fd.main(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", noul_rows(600)), "--out", str(out),
              "--report", str(tmp_path / "P.json"), "--draws", "1000"])
     new = noul_rows(300, part="test", seed=21)
-    report = fd.main(["evaluate", str(out), "--from-rows", write_rows(tmp_path / "new.jsonl", new), "--draws", "1000",
+    report = fd.run(["evaluate", str(out), "--from-rows", write_rows(tmp_path / "new.jsonl", new), "--draws", "1000",
                       "--report", str(tmp_path / "E.json")])
     assert report["total"]["n"] == 300 and report["spaces"]["late"]["method"] == "threshold"
     other = dict(HEADER, inference_signature=dict(SIG, orders=2))
@@ -514,7 +514,7 @@ def test_fit_through_a_server_then_again_from_its_rows(tmp_path, stub, capsys):
     s = stub()
     data, rows = labelled_file(tmp_path), tmp_path / "rows.jsonl"
     out = tmp_path / "RULES.json"
-    report = fd.main(["fit", data, "--url", s.url, "--save-rows", str(rows), "--out", str(out), "--report",
+    report = fd.run(["fit", data, "--url", s.url, "--save-rows", str(rows), "--out", str(out), "--report",
                       str(tmp_path / "REPORT.json"), "--draws", "1000"])
     assert s.models_calls == 2 and len(s.bodies) == 150  # the signature before and after; one request per line
     assert all(not set(fd.LABELLED) & set(q) for b in s.bodies for q in b["questions"].values())
@@ -527,7 +527,7 @@ def test_fit_through_a_server_then_again_from_its_rows(tmp_path, stub, capsys):
     assert dr.resolve(rules, "late-pay", item, cond) is rules.rules["late-pay"]  # served as the server will resolve
     header, saved = fd.load_rows(rows)
     assert header["deterministic"] is True and len(saved) == 300
-    offline = fd.main(["fit", "--from-rows", str(rows), "--out", str(tmp_path / "R2.json"), "--report",
+    offline = fd.run(["fit", "--from-rows", str(rows), "--out", str(tmp_path / "R2.json"), "--report",
                        str(tmp_path / "P2.json"), "--draws", "1000"])
     assert offline["rules_id"] == report["rules_id"] and dr.load(tmp_path / "R2.json").data["rules"] == \
         rules.data["rules"]
@@ -538,10 +538,10 @@ def test_fit_through_a_server_with_a_test_file_and_evaluate(tmp_path, stub):
     s = stub()
     train, test = labelled_file(tmp_path, 150), labelled_file(tmp_path, 60, "t.jsonl", start=1000)
     out = tmp_path / "R.json"
-    report = fd.main(["fit", train, "--test", test, "--url", s.url, "--out", str(out), "--report",
+    report = fd.run(["fit", train, "--test", test, "--url", s.url, "--out", str(out), "--report",
                       str(tmp_path / "P.json"), "--draws", "500"])
     assert report["split"]["final"]["n"] == 120 and len(s.bodies) == 210
-    ev = fd.main(["evaluate", str(out), test, "--url", s.url, "--draws", "500"])
+    ev = fd.run(["evaluate", str(out), test, "--url", s.url, "--draws", "500"])
     assert ev["total"]["n"] == 120 and ev["total"]["rules"] == report["total"]["rules"]
     overlap = write_jsonl(tmp_path / "o.jsonl", [labelled_line(5, 0.3)])  # group cust-5 is in the training file
     with pytest.raises(SystemExit, match="share 1 id.*and 1 group"):
@@ -570,3 +570,20 @@ def test_server_failures_stop_the_run(tmp_path, stub, capsys):
 def test_the_entry_point_is_declared():
     from scripts import check_wheel
     assert check_wheel.scripts()["basal-fit-decisions"] == "basal.fit_decisions:main"
+
+
+def test_the_cli_exits_0_on_success_and_writes_only_progress_to_stderr(tmp_path):
+    """The console script runs sys.exit(main()): main must return None on success (a report dict exits 1)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    rows = write_rows(tmp_path / "rows.jsonl", noul_rows(300))
+    argv = ["fit", "--from-rows", rows, "--out", str(tmp_path / "R.json"), "--report", str(tmp_path / "P.json"),
+            "--draws", "200"]
+    script = "import sys; from basal.fit_decisions import main; sys.exit(main())"
+    for cmd in ([sys.executable, "-c", script, *argv], [sys.executable, "-m", "basal.fit_decisions", *argv]):
+        r = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        assert r.returncode == 0 and r.stderr == "", (cmd[:3], r.returncode, r.stderr[-500:])
+        assert "decision rules" in r.stdout and (tmp_path / "R.json").exists()
+    assert fd.main(argv) is None

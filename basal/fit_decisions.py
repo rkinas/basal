@@ -855,7 +855,8 @@ def parser():
     return ap
 
 
-def main(argv=None):
+def run(argv=None):
+    """The command of argv -> its report (SystemExit with the message of a refusal)."""
     a = parser().parse_args(argv)
     try:
         return cmd_fit(a) if a.command == "fit" else cmd_evaluate(a)
@@ -863,5 +864,10 @@ def main(argv=None):
         raise SystemExit(f"basal-fit-decisions: {e}") from None
 
 
+def main(argv=None):
+    """The console script (sys.exit(main())): None, exit status 0, once the command has run."""
+    run(argv)
+
+
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
