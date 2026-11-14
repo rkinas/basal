@@ -1,9 +1,11 @@
 // Compile-time checks (tsc --noEmit -p test/tsconfig.json): answers are typed by the question's type.
 import {
   Basal,
+  BasalError,
   type ActAnswer,
   type Answer,
   type ChoiceAnswer,
+  type ChoiceQuestion,
   type DecisionResponse,
   type FailOpen,
   type FallbackChoiceAnswer,
@@ -134,6 +136,21 @@ async function check(b: Basal) {
   const perKey: number | null | undefined = caps.router?.max_requests_per_key;
   const cache: number | undefined = caps.limits.response_cache?.ttl_s;
   void [reason, unchecked, why, failed, multipart, perKey, cache];
+
+  // decision rules (experimental): a noul or score question selects one; its answer's decision is typed
+  const ruled = await b.decide("s", {
+    y: { type: "noul", instructions: "?", decision_rule: "builtin:argmax-v1" },
+    s: { type: "score", instructions: "?", criteria: ["low", "high"], decision_rule: "refund" },
+  });
+  const key: string | undefined = ruled.y?.decision?.key;
+  const certification: "map" | "none" | undefined = ruled.s?.decision?.certification;
+  const rulesId: string | null | undefined = ruled.s?.decision?.rules_id;
+  const decided = await b.yesNo("s", "?", {}, { decision_rule: "builtin:argmax-v1" });
+  const refused: string | undefined = new BasalError("validation", "?", { status: 422, decisionRulesCode: "no_rules" })
+    .decisionRulesCode;
+  // @ts-expect-error a choice question selects no decision rule
+  const notRuled: ChoiceQuestion = { type: "choice", instructions: "?", criteria: ["a", "b"], decision_rule: "x" };
+  void [key, certification, rulesId, decided.decision?.index, refused, notRuled];
 
   // @ts-expect-error a choice question needs criteria
   await b.decide("s", { q: { type: "choice", instructions: "?" } });

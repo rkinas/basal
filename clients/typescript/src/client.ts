@@ -432,30 +432,34 @@ export class Basal<C extends BasalOptions = {}> {
       FallbackChoiceAnswer>;
   }
 
-  /** One yes/no question; `sides.yes` and `sides.no` describe the two outcomes (optional). */
-  async yesNo<E extends { coverage?: number; max_error?: number } & DecideOptions = {}>(
+  /** One yes/no question; `sides.yes` and `sides.no` describe the two outcomes (optional). `extra.decision_rule`
+   *  (experimental) selects a decision rule: the answer's `decision`. */
+  async yesNo<E extends { coverage?: number; max_error?: number; decision_rule?: string } & DecideOptions = {}>(
     state: unknown,
     question: string,
     sides: { yes?: string; no?: string } = {},
     extra: E = {} as E,
   ): Promise<CallAnswer<C, E, NoulAnswer>> {
-    const { coverage, max_error, ...options } = extra as { coverage?: number; max_error?: number } & DecideOptions;
+    const { coverage, max_error, decision_rule, ...options } = extra as { coverage?: number; max_error?: number;
+      decision_rule?: string } & DecideOptions;
     const criteria: Record<string, string> = {};
     if (sides.yes) criteria["true"] = sides.yes;
     if (sides.no) criteria["false"] = sides.no;
-    const q = defined({ type: "noul", instructions: question, criteria, coverage, max_error });
+    const q = defined({ type: "noul", instructions: question, criteria, coverage, max_error, decision_rule });
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, NoulAnswer>;
   }
 
-  /** One score question; `levels` lowest first. */
-  async score<E extends { coverage?: number; max_error?: number } & DecideOptions = {}>(
+  /** One score question; `levels` lowest first. `extra.decision_rule` (experimental) selects a decision rule: the
+   *  answer's `decision`. */
+  async score<E extends { coverage?: number; max_error?: number; decision_rule?: string } & DecideOptions = {}>(
     state: unknown,
     question: string,
     levels: string[],
     extra: E = {} as E,
   ): Promise<CallAnswer<C, E, ScoreAnswer>> {
-    const { coverage, max_error, ...options } = extra as { coverage?: number; max_error?: number } & DecideOptions;
-    const q = defined({ type: "score", instructions: question, criteria: levels, coverage, max_error });
+    const { coverage, max_error, decision_rule, ...options } = extra as { coverage?: number; max_error?: number;
+      decision_rule?: string } & DecideOptions;
+    const q = defined({ type: "score", instructions: question, criteria: levels, coverage, max_error, decision_rule });
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, ScoreAnswer>;
   }
 

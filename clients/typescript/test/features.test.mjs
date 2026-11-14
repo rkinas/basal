@@ -108,6 +108,36 @@ describe("errors per question", () => {
   });
 });
 
+describe("decision rules (experimental)", () => {
+  const BUILTIN = "builtin:argmax-v1";
+
+  test("a question that selects a rule gets its decision, after the answer as without it", async () => {
+    const y = { type: "noul", instructions: "Late?", criteria: SIDES };
+    const plain = await b.decide("x", { y });
+    const ruled = await b.decide("x", { y: { ...y, decision_rule: BUILTIN } });
+    const { decision, ...rest } = ruled.y;
+    assert.deepEqual(rest, plain.y);
+    assert.deepEqual(Object.keys(ruled.y).at(-1), "decision");
+    assert.equal(decision.key, "true");
+    assert.deepEqual([decision.rule_id, decision.rules_id, decision.method, decision.certification, decision.experimental],
+      [BUILTIN, null, "argmax", "map", true]);
+    const one = await b.yesNo("x", "Late?", SIDES, { decision_rule: BUILTIN });
+    assert.equal(one.decision.key, "true");
+    const level = await b.score("x", "How late?", ["on time ~0.1", "late ~0.7", "very late ~0.2"], { decision_rule: BUILTIN });
+    assert.deepEqual([level.decision.key, level.decision.index], ["1", 1]);
+  });
+
+  test("a refused rule is a validation error with its code, or a QuestionError per question", async () => {
+    const qs = { y: { type: "noul", instructions: "Late?", criteria: SIDES, decision_rule: "fitted" },
+      c: { type: "choice", instructions: "Which?", criteria: CHOICE } };
+    await assert.rejects(b.decide("x", qs),
+      (e) => e instanceof BasalError && e.kind === "validation" && e.decisionRulesCode === "no_rules");
+    const answers = await b.decide("x", qs, { errors: "per_question" });
+    assert.ok(isQuestionError(answers.y) && answers.y.decision_rules_code === "no_rules");
+    assert.equal(answers.c.type, "choice");
+  });
+});
+
 describe("capabilities", () => {
   test("say what the server takes, typed (trace, errors, media upload, response cache)", async () => {
     const plain = await b.capabilities();

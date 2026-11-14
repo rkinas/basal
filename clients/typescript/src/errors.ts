@@ -22,11 +22,15 @@ export class BasalError extends Error {
   readonly body?: string;
   /** Seconds, the response's Retry-After (basal-serve sends one with 503 OVERLOADED and while it starts). */
   readonly retryAfter?: number;
+  /** A 422 refusing a question's decision_rule (experimental): why (no_rules, unknown_rule, schema_mismatch, ...). */
+  readonly decisionRulesCode?: string;
 
   constructor(
     kind: ErrorKind,
     detail: string,
-    opts: { status?: number; type?: string; body?: string; retryAfter?: number; cause?: unknown } = {},
+    opts: {
+      status?: number; type?: string; body?: string; retryAfter?: number; decisionRulesCode?: string; cause?: unknown;
+    } = {},
   ) {
     super(opts.status !== undefined ? `basal: HTTP ${opts.status}: ${detail}` : `basal: ${detail}`, { cause: opts.cause });
     this.name = "BasalError";
@@ -36,6 +40,7 @@ export class BasalError extends Error {
     this.type = opts.type;
     this.body = opts.body;
     this.retryAfter = opts.retryAfter;
+    this.decisionRulesCode = opts.decisionRulesCode;
   }
 
   /** True for the errors where the same request may succeed later (429, 502, 503, 504, timeout, network): those the
@@ -66,17 +71,20 @@ export function retryAfterOf(value: string | null | undefined): number | undefin
 export function errorFromResponse(status: number, text: string, retryAfter?: number): BasalError {
   let detail = text;
   let type: string | undefined;
+  let decisionRulesCode: string | undefined;
   try {
-    const j = JSON.parse(text) as { error?: unknown };
+    const j = JSON.parse(text) as { error?: unknown; decision_rules_code?: unknown };
     if (typeof j.error === "string") detail = j.error;
     else if (j.error && typeof j.error === "object") {
-      const e = j.error as { message?: unknown; type?: unknown };
+      const e = j.error as { message?: unknown; type?: unknown; decision_rules_code?: unknown };
       if (typeof e.message === "string") detail = e.message;
       if (typeof e.type === "string") type = e.type;
+      if (typeof e.decision_rules_code === "string") decisionRulesCode = e.decision_rules_code;
     }
+    if (typeof j.decision_rules_code === "string") decisionRulesCode = j.decision_rules_code;
   } catch {
     // not JSON: the text is the detail
   }
   const kind: ErrorKind = status === 422 ? "validation" : status === 503 ? "unavailable" : "server";
-  return new BasalError(kind, detail, { status, type, body: text, retryAfter });
+  return new BasalError(kind, detail, { status, type, body: text, retryAfter, decisionRulesCode });
 }

@@ -25,20 +25,30 @@ export interface SetAndAbstain {
   max_error?: number;
 }
 
+/** Decision rules (experimental, basal 3.0 servers): a noul or score question selects one by its id, and its answer
+ *  gains `decision` (DecisionInfo). */
+export interface DecisionRuleSelector {
+  /** A rule of the server's --decision-rules file, or "builtin:argmax-v1" (the most probable answer; needs no file).
+   *  Refused (422 with `decision_rules_code`) for an unknown rule or a question it was not fitted on, with media, under
+   *  think (unless the request sends think "off"), on /v1/decisions and through a router's blend, cascade or
+   *  fallback. */
+  decision_rule?: string;
+}
+
 export interface ChoiceQuestion extends QuestionBase, SetAndAbstain {
   type: "choice";
   instructions: string;
   criteria: Criteria;
 }
 
-export interface NoulQuestion extends QuestionBase, SetAndAbstain {
+export interface NoulQuestion extends QuestionBase, SetAndAbstain, DecisionRuleSelector {
   type: "noul";
   instructions: string;
   /** {true: "...", false: "..."}, optional. */
   criteria?: { true?: string; false?: string } | Record<string, string | null>;
 }
 
-export interface ScoreQuestion extends QuestionBase, SetAndAbstain {
+export interface ScoreQuestion extends QuestionBase, SetAndAbstain, DecisionRuleSelector {
   type: "score";
   instructions: string;
   /** Level texts, lowest first (or a map level key -> text). */
@@ -151,7 +161,8 @@ interface AnswerExtras {
   coverage_note?: string;
   /** With "max_error": true when the confidence is below the certified threshold. */
   abstain?: boolean;
-  /** Present with "abstain" when no threshold is certified for the target (a note, not a number). */
+  /** Present with "abstain" when no threshold is certified for the target, or for the decision of a decision rule
+   *  with certification "none" (a note, not a number). */
   max_error?: string;
   evidence?: EvidenceSpan[];
   /** "unvalidated" when the calibration file does not belong to the served engine or option orders; "text" with
@@ -184,12 +195,33 @@ export interface FallbackChoiceAnswer extends AnswerExtras {
   basal: { choice?: string; confidence: number | null; model?: string };
 }
 
+/** An answer's `decision` (experimental): what its question's decision_rule decided on the answer's probabilities. */
+export interface DecisionInfo {
+  /** The decided option: "true" / "false" (noul) or a level's key (score). */
+  key: string;
+  /** Its position among the question's options. */
+  index: number;
+  method: "threshold" | "argmax" | "round" | "baseline";
+  rule_id: string;
+  /** The rules file's id and the sha256 of its bytes; null for builtin:argmax-v1. */
+  rules_id: string | null;
+  rules_sha256: string | null;
+  /** The decided option's probability. */
+  probability: number;
+  /** "map": the most probable answer, which the certified thresholds (max_error) cover; "none": another one, so
+   *  with max_error the answer abstains. */
+  certification: "map" | "none";
+  experimental: true;
+}
+
 export interface NoulAnswer extends AnswerExtras {
   type: "noul";
   /** Probability of yes. */
   noul: number;
   probabilities: { true: number; false: number };
   confidence: number;
+  /** With `decision_rule`: the rule's decision (last in the answer). */
+  decision?: DecisionInfo;
 }
 
 export interface ScoreAnswer extends AnswerExtras {
@@ -199,6 +231,8 @@ export interface ScoreAnswer extends AnswerExtras {
   legend: Record<string, string>;
   probabilities: Record<string, number>;
   confidence: number;
+  /** With `decision_rule`: the rule's decision, a level (last in the answer). */
+  decision?: DecisionInfo;
 }
 
 export interface MultiAnswer extends AnswerExtras {
@@ -315,6 +349,8 @@ export interface QuestionError {
   error: string;
   /** "INVALID_REQUEST". */
   code: string;
+  /** A refused decision_rule: why (no_rules, unknown_rule, schema_mismatch, unsupported_type, ...). */
+  decision_rules_code?: string;
   trace?: QuestionTrace;
 }
 
@@ -416,7 +452,21 @@ export interface ModelInfo {
   temperature_per_prim?: Record<string, number>;
   prompt_format?: number;
   orders?: number;
+  /** basal 3.0 servers: the --decision-rules file loaded (experimental), null without one. */
+  decision_rules?: DecisionRulesInfo | null;
   [field: string]: unknown;
+}
+
+/** GET /v1/models' `decision_rules`: the rules file a server serves (experimental). */
+export interface DecisionRulesInfo {
+  id: string;
+  sha256: string;
+  format: string;
+  experimental: true;
+  created: string;
+  basal_version: string;
+  metric: string;
+  rules: Record<string, { type: "noul" | "score"; method: string; parameters: { threshold?: number } }>;
 }
 
 /** GET /health of a server that answers 200 ("ok"): health() throws a BasalError "unavailable" for its 503, while the

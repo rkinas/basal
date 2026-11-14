@@ -42,6 +42,11 @@ answered (without it one invalid question fails the call with InvalidRequest); `
 sends images and audio as multipart/form-data parts instead of base64 inside the JSON: paths, bytes, binary file
 objects or (one of them, content type), read once before the first attempt, so a retry sends the same bytes.
 
+Decision rules (basal 3.0 servers, experimental): a yes_no or score question with decision_rule="<rule id>" (a rule
+of the server's --decision-rules file, or BUILTIN_RULE, which needs none) gets a "decision" in its answer: a Decision,
+whose .key is what the rule decided (decision_of(answer) reads it, None without one). decision() asks one such question
+and returns its Decision. A refused rule raises InvalidRequest (or answers a QuestionError) with .decision_rules_code.
+
 It also talks to other servers of the same /v1/systemone request shape, such as vLLM's structured-diffusion example
 (examples/features/structured_diffusion): `api_key` sends "Authorization: Bearer <key>", choice criteria given as a
 list of keys are sent as {key: null} (what basal-serve reads a list as), and a noul answer that carries only "noul"
@@ -91,10 +96,47 @@ class QuestionError(dict):
     def code(self):
         return self.get("code")
 
+    @property
+    def decision_rules_code(self):
+        """Why the question's decision_rule was refused (no_rules, unknown_rule, schema_mismatch, ...), else None."""
+        return self.get("decision_rules_code")
+
+
+BUILTIN_RULE = "builtin:argmax-v1"  # the decision rule every basal 3.0 server has: the most probable answer
+
+
+class Decision(dict):
+    """An answer's "decision" (experimental): what the question's decision_rule decided on its probabilities. A dict,
+    as the server sent it; the properties read it. key: the decided option ("true" / "false" for yes_no, a level's key
+    for score), index: its position, method: threshold / argmax / round / baseline, rule_id, rules_id and
+    rules_sha256: the rule and its file (None for the builtin), probability: the decided option's, certification:
+    "map" when the calibration's certificates cover it (the most probable answer), "none" otherwise."""
+
+    key = property(lambda self: self.get("key"))
+    index = property(lambda self: self.get("index"))
+    method = property(lambda self: self.get("method"))
+    rule_id = property(lambda self: self.get("rule_id"))
+    rules_id = property(lambda self: self.get("rules_id"))
+    rules_sha256 = property(lambda self: self.get("rules_sha256"))
+    probability = property(lambda self: self.get("probability"))
+    certification = property(lambda self: self.get("certification"))
+
+    @property
+    def certified(self):
+        """True when the calibration's certificates (max_error) cover the decision: certification "map"."""
+        return self.get("certification") == "map"
+
+
+def decision_of(answer):
+    """The Decision of an answer to a question with decision_rule, None for an answer without one (or None)."""
+    d = answer.get("decision") if isinstance(answer, dict) else None
+    return d if isinstance(d, Decision) else Decision(d) if isinstance(d, dict) else None
+
 
 def _shaped(answers, reply, body):
-    """decide's answers: complete(a); with "errors": "per_question", an error answer as a QuestionError; with "trace":
-    true, every answer that is a dict with its trace (the reply's, by question name) under "trace"."""
+    """decide's answers: complete(a); with "errors": "per_question", an error answer as a QuestionError; an answer's
+    "decision" as a Decision; with "trace": true, every answer that is a dict with its trace (the reply's, by question
+    name) under "trace"."""
     per_question = body.get("errors") == "per_question"
     traces = reply.get("trace") if body.get("trace") is True else None
     traces = traces if isinstance(traces, dict) else {}
@@ -103,6 +145,8 @@ def _shaped(answers, reply, body):
         a = complete(a)
         if per_question and isinstance(a, dict) and "error" in a and "type" not in a:
             a = QuestionError(a)
+        if isinstance(a, dict) and isinstance(a.get("decision"), dict):
+            a = type(a)(a, decision=Decision(a["decision"]))
         if isinstance(a, dict) and k in traces:
             a = type(a)(a, trace=traces[k])
         out[k] = a
@@ -174,10 +218,11 @@ class BasalError(RuntimeError):
     """A failed request: .status, the HTTP status; .retry_after, the seconds of the reply's Retry-After (None without
     one)."""
 
-    def __init__(self, status, message, retry_after=None):
+    def __init__(self, status, message, retry_after=None, decision_rules_code=None):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+        self.decision_rules_code = decision_rules_code  # (a 422 refusing a question's decision_rule: why)
 
     @property
     def retryable(self):
@@ -354,7 +399,10 @@ def _error(r):
         cls = NotReady if starting else OutOfMemory
     else:
         cls = {422: InvalidRequest}.get(r.status_code, ServerError)
-    return cls(r.status_code, message, _retry_after(r))
+    why = data.get("decision_rules_code") if isinstance(data, dict) else None
+    if why is None and isinstance(err, dict):
+        why = err.get("decision_rules_code")
+    return cls(r.status_code, message, _retry_after(r), why if isinstance(why, str) else None)
 
 
 def _json(r):
@@ -510,6 +558,24 @@ class _Client:
     def extract(self, state, schema, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
         return self._one(state, extract(schema, **opts), timeout, fail_open, trace, errors)
 
+    @staticmethod
+    def _ruled(question, rule):
+        """decision()'s question: a yes_no or score question (a dict) with its decision_rule."""
+        if not isinstance(question, dict) or question.get("type") not in ("noul", "score"):
+            raise ValueError("decision() takes a yes_no(...) or score(...) question")
+        if not isinstance(rule, str) or not rule:
+            raise ValueError(f"rule must be a decision rule's id, not {rule!r}")
+        return dict(question, decision_rule=rule)
+
+    @staticmethod
+    def _decision(answer):
+        """decision()'s result: the answer's Decision; a ServerError for an answer without one (a server that does not
+        know decision rules ignores the field)."""
+        d = decision_of(answer)
+        if d is None:
+            raise ServerError(200, "the answer has no decision: the server does not apply decision rules (basal 3.0)")
+        return d
+
 
 class Basal(_Client):
     """A blocking client. http: an httpx.Client of your own (headers, transport, proxies); timeout and transport apply
@@ -562,6 +628,13 @@ class Basal(_Client):
 
     def _one(self, state, q, timeout=None, fail_open=None, trace=None, errors=None):
         return self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open, trace=trace, errors=errors)["q"]
+
+    def decision(self, state, question, rule=BUILTIN_RULE, *, timeout=None, **fields):
+        """The Decision of one yes_no(...) or score(...) question under a decision rule (experimental): rule, its id in
+        the server's --decision-rules file, or BUILTIN_RULE. A refused rule raises InvalidRequest with
+        .decision_rules_code; fields: request fields (lang, facts, ...)."""
+        q = self._ruled(question, rule)
+        return self._decision(self.decide(state, {"q": q}, timeout=timeout, fail_open=False, **fields)["q"])
 
     def preset(self, state, name, lang=None, max_error=None, *, timeout=None, fail_open=None):
         """The answers to a ready question set (basal_sdk.presets: triage, moderation, compliance, guard_input,
@@ -669,6 +742,11 @@ class AsyncBasal(_Client):
     async def _one(self, state, q, timeout=None, fail_open=None, trace=None, errors=None):
         return (await self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open, trace=trace,
                                   errors=errors))["q"]
+
+    async def decision(self, state, question, rule=BUILTIN_RULE, *, timeout=None, **fields):
+        """As Basal.decision."""
+        q = self._ruled(question, rule)
+        return self._decision((await self.decide(state, {"q": q}, timeout=timeout, fail_open=False, **fields))["q"])
 
     async def preset(self, state, name, lang=None, max_error=None, *, timeout=None, fail_open=None):
         from .presets import questions
