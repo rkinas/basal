@@ -73,11 +73,11 @@ def start(tmp_path, monkeypatch):
     monkeypatch.setattr(think_module, "resolve", resolve)
     monkeypatch.setattr(think_module, "Sidecar", Sidecar)
 
-    def run(*argv):
+    def run(*argv, server=False):
         a = parser().parse_args(list(argv))
         a.mode = a.mode or "eager"
         srv = (think_module.ThinkServer if a.think != "off" else Server)(a)
-        return models_entry(srv, a.mode)
+        return srv if server else models_entry(srv, a.mode)
     return run
 
 
@@ -208,3 +208,58 @@ def test_every_option_in_the_signature_changes_it(tmp_path, start, capsys):
         if a[field] == b[field]:
             same.append((option, field, a[field]))
     assert not same
+
+
+# -- servers whose weights the signature cannot identify, and the serving numerics -------------------------------------
+def rules_file(path):
+    data = {"format": dr.FORMAT, "id": "r", "experimental": True, "created": "2026-11-14T00:00:00Z",
+            "basal_version": __version__, "metric": "accuracy", "provenance": {},
+            "inference_signature": dict.fromkeys(dr.SIGNATURE_FIELDS),
+            "rules": {"q": {"answer_space": "q", "type": "noul", "schema_hash": "0" * 64, "method": "baseline",
+                            "parameters": {}, "request": {"facts": "off", "early_exit": None, "media": False},
+                            "fit": {}}}}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+@pytest.mark.parametrize("mode", dr.REMOTE_MODES)
+def test_a_rules_file_is_refused_where_another_server_holds_the_weights(tmp_path, start, monkeypatch, mode):
+    """--mode ollama / llamacpp: the weights are another server's, which its address can change under the same
+    settings; a rules file is refused at start-up (unsupported_backend), before anything is started, and
+    builtin:argmax-v1, which needs no file, still answers there."""
+    md, rules = model(tmp_path, "m"), rules_file(tmp_path / "RULES.json")
+
+    class Started(Kept):
+        def __init__(self, *_, **__):
+            raise AssertionError("the backend was started")
+    for name in ("OllamaBackend", "LlamaCppBackend"):
+        monkeypatch.setattr(server_module, name, Started)
+    with pytest.raises(SystemExit, match="unsupported_backend") as e:
+        start("--mode", mode, "--model", str(md), "--decision-rules", str(rules))
+    assert f"--mode {mode}" in str(e.value) and dr.BUILTIN_ARGMAX in str(e.value)
+    for name in ("OllamaBackend", "LlamaCppBackend"):
+        monkeypatch.setattr(server_module, name, Kept)
+    srv = start("--mode", mode, "--model", str(md), server=True)
+    from decision_rules_cases import post_all
+    body = {"state": "s", "questions": {"q": {"type": "noul", "instructions": "Late?", "decision_rule": dr.BUILTIN_ARGMAX,
+                                              "criteria": {"true": "yes ~0.3", "false": "no ~0.7"}}}}
+    a = json.loads(post_all(srv, [body])[0])["answers"]["q"]
+    assert a["decision"]["key"] == "false" and a["decision"]["rule_id"] == dr.BUILTIN_ARGMAX
+
+
+def test_serving_numerics_are_reported_and_not_compared(tmp_path, start, monkeypatch):
+    """GET /v1/models' serving_numerics: the GPU, --graph-memory-gb and the graph shapes the engine resolved
+    (provenance); they are not in the inference signature."""
+    class Shaped(Kept):
+        def shapes(self):
+            return {"token_budget": 8192, "graphs": {"p": 3}, "hash": "abc"}
+    monkeypatch.setattr(server_module, "GraphBackend", Shaped)
+    md = model(tmp_path, "m")
+    plain, sized = start("--mode", "fast", "--model", str(md)), start("--mode", "fast", "--model", str(md),
+                                                                       "--graph-memory-gb", "2")
+    gpu = server_module.torch.cuda.get_device_name() if server_module.torch.cuda.is_available() else None
+    assert sized["serving_numerics"] == {"gpu": gpu, "graph_memory_gb": 2.0,
+                                         "graph_shapes": {"token_budget": 8192, "graphs": {"p": 3}, "hash": "abc"}}
+    assert plain["serving_numerics"]["graph_memory_gb"] is None
+    assert dr.inference_signature(plain) == dr.inference_signature(sized)
+    assert start("--mode", "eager", "--model", str(md))["serving_numerics"]["graph_shapes"] is None

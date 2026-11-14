@@ -49,7 +49,9 @@ for the most probable answer only (below).
    start when any field differs (another model, adapter, engine option, layout, option orders, context handling,
    temperatures, calibration file, `--reread` settings, think mode or engine version), naming the fields. Options
    that only change load (batching, lanes, caches filled by earlier requests) or what the server admits and logs are
-   not compared. Refit after any change that is, and after a new `basal-calibrate` file.
+   not compared. Refit after any change that is, and after a new `basal-calibrate` file. A rules file is refused on
+   a server whose weights the signature cannot identify (`unsupported_backend`): `--mode ollama` and `--mode
+   llamacpp`, whose weights another server holds; `builtin:argmax-v1` needs no file and works there too.
 4. **Ask for a rule** per question:
 
    ```json
@@ -130,7 +132,8 @@ On `/v1/systemone` and `/v1/basal` a refused rule answers HTTP 422 before any en
 With `"errors": "per_question"` the refused question answers `{"error", "code": "INVALID_REQUEST",
 "decision_rules_code"}` and the others are answered. `/v1/decisions` refuses a `decision_rule` as it refuses its other
 invalid requests: HTTP 400 in OpenAI's error shape, with `"code": "unsupported_endpoint"`. A file that does not load (`invalid_file`) or was fitted on
-another serving (`signature_mismatch`) stops the server at start-up.
+another serving (`signature_mismatch`), or loaded on a server whose weights the signature cannot identify
+(`unsupported_backend`), stops the server at start-up.
 
 ## GET /v1/models
 
@@ -141,9 +144,10 @@ a file such as a `--gguf` file or exit heads by a digest of its content). They c
 `device`, the kernel and cache options, ...), how a request is read (`layout`, `soam`, `context`, `orders`,
 `orders_auto`, `reread`, `early_exit_default`, `think`, ...) and the calibration (`temperature_per_prim`,
 `temperature_per_bucket`, `calibration_sha256`, `prefix_calibration_sha256`). `deterministic` says whether the server
-runs `--deterministic` (recorded with a fit, not compared). `"decision_rules"` is `null`, or the file's `id`,
-`sha256`, `format`, `created`, `basal_version`, `metric` and per rule its `type`, `method`, `parameters` and `request`
-conditions, with `"experimental": true`.
+runs `--deterministic`, and `serving_numerics` gives the GPU, `--graph-memory-gb` and the graph shapes the engine
+resolved (both recorded with a fit, not compared: `basal-fit-decisions evaluate` warns when they differ).
+`"decision_rules"` is `null`, or the file's `id`, `sha256`, `format`, `created`, `basal_version`, `metric` and per rule
+its `type`, `method`, `parameters` and `request` conditions, with `"experimental": true`.
 
 ## basal-router
 

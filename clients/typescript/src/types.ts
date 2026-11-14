@@ -454,6 +454,9 @@ export interface ModelInfo {
   orders?: number;
   /** basal 3.0 servers: the --decision-rules file loaded (experimental), null without one. */
   decision_rules?: DecisionRulesInfo | null;
+  /** basal 3.0 servers: the GPU, --graph-memory-gb and the graph shapes the engine resolved (provenance of a decision
+   *  rules fit; not in the inference signature). */
+  serving_numerics?: { gpu: string | null; graph_memory_gb: number | null; graph_shapes: Record<string, unknown> | null };
   [field: string]: unknown;
 }
 

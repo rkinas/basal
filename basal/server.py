@@ -1495,8 +1495,18 @@ def models_entry(srv, mode):
                           serving=serving_fields(srv))["models"][0]
     for k in decision_rules.SIGNATURE_FIELDS:  # (every one, null where it does not apply: adapter, layout, media, ...)
         entry.setdefault(k, None)
+    entry["serving_numerics"] = serving_numerics(srv)
     entry["decision_rules"] = rules_block(getattr(srv, "decision_rules", None))
     return entry
+
+
+def serving_numerics(srv):
+    """GET /v1/models' "serving_numerics" (provenance, not the inference signature): the GPU, --graph-memory-gb and
+    the graph shapes the engine resolved (its shapes(), null for an engine without graphs), which the GPU's free memory
+    can set. basal-fit-decisions records them with a fit and warns when an evaluation's differ."""
+    shapes = getattr(getattr(srv, "backend", None), "shapes", None)
+    return {"gpu": getattr(srv, "gpu_name", None), "graph_memory_gb": getattr(srv, "graph_memory_gb", None),
+            "graph_shapes": shapes() if callable(shapes) else None}
 
 
 def load_decision_rules(path):
@@ -1517,8 +1527,18 @@ def check_rules_signature(rules, path, entry):
     try:
         rules.check_signature(decision_rules.inference_signature(entry))
     except decision_rules.DecisionRulesError as e:
-        raise SystemExit(f"--decision-rules {path}: {e} ({e.code}); fit the rules on this serving with "
-                         "basal-fit-decisions") from None
+        hint = "; fit the rules on this serving with basal-fit-decisions" if e.code == "signature_mismatch" else ""
+        raise SystemExit(f"--decision-rules {path}: {e} ({e.code}){hint}") from None
+
+
+def refuse_backend(path, sig):
+    """--decision-rules on a server whose weights the inference signature cannot identify (decision_rules.
+    check_backend: --mode ollama / llamacpp, whose weights another server holds) -> SystemExit naming why;
+    builtin:argmax-v1 needs no file and stays available there."""
+    try:
+        decision_rules.check_backend(sig)
+    except decision_rules.DecisionRulesError as e:
+        raise SystemExit(f"--decision-rules {path}: {e} ({e.code})") from None
 
 
 SERVED_TYPES = QUESTION_TYPES + ("rank",) + tasks.TASKS  # the question types a request may ask (GET /v1/capabilities)
@@ -2238,6 +2258,8 @@ class Server:
         # --decision-rules (experimental): the file read and validated before any weights are; its inference signature
         # is checked against this server's GET /v1/models entry once the engine and calibration are known
         rules = load_decision_rules(a.decision_rules) if getattr(a, "decision_rules", None) else None
+        if rules is not None:  # (weights another server holds: refused before anything is started)
+            refuse_backend(a.decision_rules, {"mode": a.mode})
         # --adapter: read (and refused when it is not a plain LoRA) before any weights are downloaded
         self.adapter = adapter_module.read(a.adapter) if getattr(a, "adapter", None) else None
         if self.adapter and adapter_refused_kind(kind, a.quant or quant):
@@ -2548,6 +2570,9 @@ class Server:
             self.orders, applied, dual) if self.log else None
         # GET /v1/models' serving_fields: what else makes this server's probabilities (decision rules' signature)
         self.cal_sha256, self.quant = decision_log.calibration_sha256(applied), quant
+        # GET /v1/models' serving_numerics (provenance): the GPU and --graph-memory-gb
+        self.gpu_name = torch.cuda.get_device_name() if torch.cuda.is_available() else None
+        self.graph_memory_gb = getattr(a, "graph_memory_gb", None)
         self.cal_prefix_sha256 = decision_log.calibration_sha256(dual[1]) if dual and dual[1] is not None else None
         self.early_exit_default = self.engine_fields["early_exit_default"]  # (a request without "early_exit")
         self.deterministic = bool(a.deterministic)
