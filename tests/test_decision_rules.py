@@ -426,6 +426,20 @@ def test_round_halves_go_up_and_levels_are_clipped():
     assert [apply(rule, it, p)["key"] for p in ranked] == ["1", "1", "1", "2", "2", "2"]
 
 
+def test_round_decides_the_half_boundary_in_exact_arithmetic():
+    """mu = 0.75 * 0 + 2**-55 * 1 + nextafter(0.25, 0) * 2 is 0.5 - 2**-55 exactly, below the half: level 0. Summed in
+    floats it rounds to 0.5, which would give level 1."""
+    from fractions import Fraction
+    p = [0.75, 2.0**-55, math.nextafter(0.25, 0)]
+    assert sum(i * x for i, x in enumerate(p)) == 0.5  # the float sum crosses the boundary
+    assert sum(Fraction(i) * Fraction(x) for i, x in enumerate(p)) == Fraction(1, 2) - Fraction(1, 2**55)
+    rule = dr.Rule("s", "score", "round", None, "0" * 64)
+    assert apply(rule, item("urg"), dict(zip(("0", "1", "2"), p)))["key"] == "0"
+    above = [0.75 - 2.0**-54, 2.0**-55, 0.25]  # 0.5 + 2**-55 exactly: level 1
+    assert apply(rule, item("urg"), dict(zip(("0", "1", "2"), above)))["key"] == "1"
+    assert dr.expected_level(["0", "1", "2"], dict(zip(("0", "1", "2"), p))) == Fraction(1, 2) - Fraction(1, 2**55)
+
+
 def test_apply_needs_a_finite_probability_for_every_key():
     for p in ({"true": 0.5}, {"true": float("nan"), "false": 0.5}, {"true": None, "false": 1.0},
               {"true": True, "false": False}, {"true": float("inf"), "false": 0.0}):

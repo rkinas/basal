@@ -18,8 +18,8 @@ Methods (the rule's "method"):
   argmax     the same decision, chosen for a score space by its fit (and by builtin:argmax-v1 for both types, which
              needs no file: noul's threshold 0.5 with answer_id's tie rule). certification "map".
   threshold  noul: "true" iff P(true) >= t. certification "none" (no certificate covers another threshold).
-  round      score: the expected level mu = sum(i * p_i) rounded half up, clip(floor(mu + 0.5), 0, K - 1) in exact
-             arithmetic (round_level). certification "none".
+  round      score: the expected level mu = sum(i * p_i) rounded half up, clip(floor(mu + 0.5), 0, K - 1), both in
+             exact arithmetic (expected_level, round_level). certification "none".
 
 The rules file (format basal.decision_rules/1, written by basal-fit-decisions):
   {"format": "basal.decision_rules/1", "id": "...", "experimental": true, "created": "...", "basal_version": "...",
@@ -37,6 +37,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
 
@@ -460,16 +461,22 @@ def decide(rule, keys, probs):
     if rule.method == "threshold":
         return ("true" if probs["true"] >= rule.threshold else "false"), "threshold"
     if rule.method == "round":
-        return keys[round_level(sum(i * probs[k] for i, k in enumerate(keys)), len(keys))], "round"
+        return keys[round_level(expected_level(keys, probs), len(keys))], "round"
     return _first_max(keys, probs), rule.method
 
 
+def expected_level(keys, probs):
+    """mu = sum(i * p_i) over the keys in order, exactly (a Fraction of the probabilities as given): summed in floats
+    it can cross a half, 0.75 * 0 + 2**-55 * 1 + nextafter(0.25, 0) * 2 giving 0.5 for 0.5 - 2**-55."""
+    return sum((i * Fraction(probs[k]) for i, k in enumerate(keys)), Fraction(0))
+
+
 def round_level(mu, k):
-    """The expected level mu rounded half up and clipped to 0..k-1: floor(mu + 0.5) in exact arithmetic. (In floats
-    mu + 0.5 can round up to the next integer: 0.49999999999999994 + 0.5 == 1.0. mu - floor(mu) is exact, so the
-    fraction is compared instead.)"""
+    """The expected level mu rounded half up and clipped to 0..k-1: floor(mu + 0.5), compared exactly (mu a Fraction
+    from expected_level, or a float: in floats mu + 0.5 can round up to the next integer, 0.49999999999999994 + 0.5 ==
+    1.0, while mu - floor(mu) is exact)."""
     lo = math.floor(mu)
-    return min(max(lo + (1 if mu - lo >= 0.5 else 0), 0), k - 1)
+    return min(max(lo + (1 if mu - lo >= Fraction(1, 2) else 0), 0), k - 1)
 
 
 def apply(rule, item, probs):
