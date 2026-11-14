@@ -247,7 +247,7 @@ def test_the_error_type_and_its_codes():
     e = DecisionRulesError("no_rules", "m")
     assert isinstance(e, ValueError) and e.code == "no_rules" and e.fields == ()
     assert set(dr.CODES) == {"no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "request_mismatch",
-                             "signature_mismatch", "invalid_file"}
+                             "signature_mismatch", "unsupported_backend", "invalid_file"}
     with pytest.raises(ValueError, match="unknown decision rules error code"):
         DecisionRulesError("other", "m")
 
@@ -277,11 +277,43 @@ def test_every_setting_that_changes_probabilities_is_in_the_signature(tmp_path):
                "prefix_calibration_sha256": "e" * 64, "context": {"limit": 8192, "overflow": "truncate",
                                                                    "truncate_head": 0.5},
                "soam": False, "attn": "fa2", "reread": {"threshold": 0.7}, "think": {"mode": "auto"},
-               "exit_heads": "abc", "gguf": "abc", "device": "cpu", "batches": "compact", "long_lane": {"mode": "on"}}
+               "exit_heads": "0123456789abcdef", "gguf": "0123456789abcdef", "device": "cpu", "batches": "compact", "long_lane": {"mode": "on"}}
     for field, value in changes.items():
         with pytest.raises(DecisionRulesError) as e:
             rules.check_signature(inference_signature(entry(**{field: value})))
         assert e.value.fields == (field,), field
+
+
+def test_remote_backends_and_unidentified_gguf_files_are_refused(tmp_path):
+    """--mode ollama / llamacpp read the weights from another server: the same address can serve other weights under
+    the same signature, so no rules file applies there (the builtin does, it needs none). A GGUF file is identified
+    by its content, never by its path."""
+    rules = load(write(tmp_path, rules_file()))
+    for mode in ("ollama", "llamacpp"):
+        served = inference_signature(entry(mode=mode, ollama_model="basal:latest" if mode == "ollama" else None))
+        with pytest.raises(DecisionRulesError) as e:
+            rules.check_signature(served)
+        assert e.value.code == "unsupported_backend" and f"--mode {mode}" in str(e.value), mode
+        with pytest.raises(DecisionRulesError) as e:  # fitted there, served there: still refused
+            load(write(tmp_path, rules_file(inference_signature=served), f"{mode}.json"))
+        assert e.value.code == "invalid_file" and f"--mode {mode}" in str(e.value)
+        assert resolve(None, BUILTIN_ARGMAX, item(), PLAIN) is dr.BUILTIN  # the builtin needs no file
+    digest = "0123456789abcdef"
+    gguf = load(write(tmp_path, rules_file(inference_signature=inference_signature(entry(mode="gguf", gguf=digest))),
+                      "gguf.json"))
+    gguf.check_signature(inference_signature(entry(mode="gguf", gguf=digest)))
+    for bad in ("/models/basal-Q8_0.gguf", "basal-Q8_0.gguf", None, "ABCDEF0123456789", "0123"):
+        with pytest.raises(DecisionRulesError) as e:
+            gguf.check_signature(inference_signature(entry(mode="gguf", gguf=bad)))
+        assert e.value.code == "unsupported_backend" and "gguf" in str(e.value), bad
+        with pytest.raises(DecisionRulesError) as e:
+            load(write(tmp_path, rules_file(inference_signature=inference_signature(entry(mode="gguf", gguf=bad))),
+                       "bad.json"))
+        assert e.value.code == "invalid_file", bad
+    for field in ("nvfp4_amax", "exit_heads"):  # the other file identities: a digest or null
+        with pytest.raises(DecisionRulesError) as e:
+            rules.check_signature(inference_signature(entry(**{field: "/models/x/" + field})))
+        assert e.value.code == "unsupported_backend" and field in str(e.value)
 
 
 def test_every_basal_serve_option_is_classified():

@@ -689,3 +689,24 @@ def test_a_server_that_thinks_by_default_is_refused(tmp_path, stub):
         fd.main(["fit", labelled_file(tmp_path, 40), "--url", s.url, "--out", str(tmp_path / "x.json"),
                  "--report", str(tmp_path / "x-report.json")])
     assert s.bodies == [] and not (tmp_path / "x.json").exists()
+
+
+def test_remote_backends_are_refused_before_any_request(tmp_path, stub):
+    data = labelled_file(tmp_path, 40)
+    for entry, why in (({"mode": "ollama", "ollama_model": "basal:latest"}, "--mode ollama"),
+                       ({"mode": "llamacpp"}, "--mode llamacpp"),
+                       ({"mode": "gguf", "gguf": "/models/basal-Q8_0.gguf"}, "gguf")):
+        s = stub(entry=dict({"name": "m", "deterministic": True}, **entry))
+        with pytest.raises(SystemExit, match=why):
+            fd.main(["fit", data, "--url", s.url, "--out", str(tmp_path / "x.json"),
+                     "--report", str(tmp_path / "x-report.json")])
+        assert s.bodies == [] and not (tmp_path / "x.json").exists()
+    s = stub(entry={"name": "m", "mode": "gguf", "gguf": "0123456789abcdef", "deterministic": True})
+    fd.main(["fit", data, "--url", s.url, "--out", str(tmp_path / "g.json"), "--report", str(tmp_path / "g2.json"),
+             "--draws", "200"])
+    assert dr.load(tmp_path / "g.json").signature["gguf"] == "0123456789abcdef"
+    remote = dict(HEADER, inference_signature=dict(SIG, mode="llamacpp"))
+    with pytest.raises(SystemExit, match="--mode llamacpp"):
+        fd.main(["fit", "--from-rows", write_rows(tmp_path / "r.jsonl", noul_rows(300), remote), "--out",
+                 str(tmp_path / "x.json"), "--report", str(tmp_path / "x-report.json")])
+

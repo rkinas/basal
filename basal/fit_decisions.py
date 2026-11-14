@@ -22,9 +22,10 @@ score questions with their correct answer in "gold" and the answer space they be
 Collection (--url): every request is sent to the server as it will be served (the probabilities after its option
 orders and temperatures, so a server with its calibration, without --think), --concurrency 1 by default; the
 inference signature of GET /v1/models (decision_rules.inference_signature) is read before and after, and must not
-change. A server without
---deterministic can answer a request slightly differently under load: warned, and recorded in the file.
---save-rows keeps the collected probabilities; --from-rows fits or evaluates from them without a server.
+change. A server whose weights it cannot identify is refused before any request (--mode ollama / llamacpp, or a GGUF
+file without its content digest: decision_rules.check_backend). A server without --deterministic can answer a
+request slightly differently under load: warned, and recorded in the file. --save-rows keeps the collected
+probabilities; --from-rows fits or evaluates from them without a server.
 
 Method (fit):
   * split by a hash of the group (a group is never on two sides; the labels play no part): FIT / GATE / FINAL
@@ -240,6 +241,10 @@ def collect(url, parts, concurrency, api_key):
     base = base_url(url)
     before = model_entry(base, api_key)
     sig = dr.inference_signature(before)
+    try:
+        dr.check_backend(sig)
+    except dr.DecisionRulesError as e:
+        raise FitError(f"{base}: {e}") from None
     if sig["think"] not in (None, "off"):
         raise FitError(f"{base}: the server runs --think, so requests without \"think\" reason before they are "
                        "answered: decision rules are fitted on answers without think (start it without --think)")
@@ -782,6 +787,10 @@ def gather(a, parts):
         if any(parts.values()) or a.url or a.save_rows:
             raise FitError("--from-rows replaces the labelled files, --url and --save-rows")
         header, rows = load_rows(a.from_rows)
+        try:
+            dr.check_backend(header["inference_signature"])
+        except dr.DecisionRulesError as e:
+            raise FitError(f"{a.from_rows}: {e}") from None
         return header, rows, sha256_of({"rows": a.from_rows})
     if not a.url:
         raise FitError("give --url (a running basal-serve) or --from-rows")

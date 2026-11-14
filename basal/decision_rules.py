@@ -49,7 +49,13 @@ TYPES = ("noul", "score")  # the question types a rule applies to
 METHODS = {"noul": ("baseline", "threshold"), "score": ("baseline", "argmax", "round")}
 MAP_METHODS = ("baseline", "argmax")  # the decision answer_id gives, which the calibration's certificates cover
 CODES = ("no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "request_mismatch", "signature_mismatch",
-         "invalid_file")
+         "unsupported_backend", "invalid_file")
+# --mode values whose weights run in another server behind an address (--ollama-url / --llamacpp-url): the same
+# address can serve other weights under the same signature, so no rules file applies there (builtin:argmax-v1 does)
+REMOTE_MODES = ("ollama", "llamacpp")
+# signature fields that identify a file by its content: null, or a digest (lowercase hex, 16 to 64 digits), never a
+# path, which can hold other contents
+DIGEST_FIELDS = ("gguf", "nvfp4_amax", "exit_heads")
 SCHEMA_VERSION = 1  # schema_hash's "v"
 
 # The fields of a GET /v1/models entry that change the probabilities a server serves a request with (the
@@ -136,7 +142,8 @@ MAX_ID = 200  # characters of a file id or a rule id
 class DecisionRulesError(ValueError):
     """A decision rule that cannot be loaded or applied; .code names why (CODES): basal-serve answers a request's
     no_rules / unknown_rule / schema_mismatch / unsupported_type / request_mismatch with HTTP 422 and refuses a file
-    with invalid_file or signature_mismatch at start. .fields: the fields that differ (signature_mismatch: of the signature; request_mismatch: of the request
+    with invalid_file, signature_mismatch or unsupported_backend (a server whose weights it cannot identify) at
+    start. .fields: the fields that differ (signature_mismatch: of the signature; request_mismatch: of the request
     conditions), else ()."""
 
     def __init__(self, code, message, fields=()):
@@ -186,6 +193,30 @@ def _conditions_ok(c):
 def _short(v, n=80):
     s = json.dumps(v, ensure_ascii=False, sort_keys=True)
     return s if len(s) <= n else s[:n - 3] + "..."
+
+
+def _is_digest(v):
+    return isinstance(v, str) and 16 <= len(v) <= 64 and all(c in "0123456789abcdef" for c in v)
+
+
+def check_backend(sig):
+    """A signature whose weights are identified, else DecisionRulesError unsupported_backend: --mode ollama /
+    llamacpp (REMOTE_MODES: the weights of another server), --mode gguf without its file's content digest, or a file
+    field (DIGEST_FIELDS) that holds no content digest. builtin:argmax-v1 needs no file and so no such check."""
+    mode = sig.get("mode")
+    if mode in REMOTE_MODES:
+        raise DecisionRulesError("unsupported_backend", f"decision rules need weights the server identifies: --mode "
+                                                        f"{mode} reads them from another server, whose address can "
+                                                        "serve other weights under the same settings (the built-in "
+                                                        f"{BUILTIN_ARGMAX!r} needs no rules file)")
+    if mode == "gguf" and sig.get("gguf") is None:
+        raise DecisionRulesError("unsupported_backend", "decision rules need the GGUF file identified by its content: "
+                                                        "--mode gguf without a gguf content digest")
+    bad = [k for k in DIGEST_FIELDS if sig.get(k) is not None and not _is_digest(sig[k])]
+    if bad:
+        raise DecisionRulesError("unsupported_backend", "decision rules need files identified by their content: "
+                                 + ", ".join(f"{k} {_short(sig[k])}" for k in bad) + " is no content digest (a path "
+                                 "can hold other contents)")
 
 
 def signature_diff(fitted, served):
@@ -268,7 +299,9 @@ class DecisionRules:
 
     def check_signature(self, sig):
         """The server's inference signature (inference_signature of its GET /v1/models entry) against the file's:
-        DecisionRulesError signature_mismatch naming every field that differs."""
+        DecisionRulesError unsupported_backend for a server whose weights it cannot identify (check_backend), else
+        signature_mismatch naming every field that differs."""
+        check_backend(sig)
         fitted = self.signature
         diff = signature_diff(fitted, sig)
         if diff:
@@ -403,6 +436,10 @@ def _validated(data, digest, where):
     missing = [k for k in SIGNATURE_FIELDS if k not in sig]
     if missing:
         raise _invalid(where, f"inference_signature lacks {', '.join(missing)}")
+    try:
+        check_backend(sig)
+    except DecisionRulesError as e:
+        raise _invalid(where, f"fitted on {e}") from None
     if not isinstance(data["provenance"], dict):
         raise _invalid(where, "provenance must be an object")
     if not isinstance(data["rules"], dict) or not data["rules"]:
