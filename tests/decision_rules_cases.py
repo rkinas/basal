@@ -2,7 +2,10 @@
 the writer of their reference answers: tests/data/decision_rules_identity.json holds the bytes of every request's
 "answers" as basal-serve answered it before decision rules existed, through its app (http_app) and batching worker,
 with an engine whose position probabilities are a hash of each prompt (none of them uniform) and a calibration with
-temperatures, certified thresholds and conformal levels. This module uses only what that server had, so
+certified thresholds and conformal levels. Its temperatures are 1, so no answer goes through torch's float32 log and
+softmax (server.temper), whose last digits differ between platforms (macOS arm64 and Linux x86): every float of the
+answers is IEEE-exact Python arithmetic or a float32 conversion, the same bytes on every machine. This module uses
+only what that server had, so
 
   python tests/decision_rules_cases.py tests/data/decision_rules_identity.json
 
@@ -54,8 +57,10 @@ REQUESTS = {
                                                         "criteria": ["only"]}}},
 }
 
-# the calibration served: temperatures, certified thresholds at 0.05 (noul, score; none at 0.01) and conformal p_min
-CAL = {"temperature_per_prim": {"noul": 1.3, "score": 0.8, "choice": 1.1},
+# the calibration served: temperatures of 1 (fitted ones, so act's answers are "validated"; temper leaves the
+# probabilities as they are, the same bytes on every platform), certified thresholds at 0.05 (noul, score; none at
+# 0.01) and conformal p_min
+CAL = {"temperature_per_prim": {"noul": 1.0, "score": 1.0, "choice": 1.0},
        "thresholds": {"0.05": {"per_type": {"noul": {"confidence": 0.55}, "score": {"confidence": 0.35},
                                             "choice": {"confidence": 0.5}}}},
        "conformal": {"levels": {"0.9": {"per_type": {"score": {"p_min": 0.2}, "choice": {"p_min": 0.25}}}}}}

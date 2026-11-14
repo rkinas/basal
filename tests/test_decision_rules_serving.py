@@ -445,3 +445,16 @@ def test_the_decision_comes_after_every_decoration():
     think.review_rate, think.review_key = 1.0, decision_log.secret(None)
     a = post(think, one(dict(NOUL, decision_rule=BUILTIN), think="off")).json()["answers"]["q"]
     assert "meta" in a and a["review"] is True and list(a)[-1] == "decision"
+
+
+def test_the_identity_cases_use_no_platform_dependent_float_math(monkeypatch):
+    """The reference is the same bytes on every platform only while no answer of the cases goes through torch's float32
+    log, exp or softmax (server.temper), whose last digits differ between macOS arm64 and Linux x86: with them refused,
+    every case is still answered as recorded."""
+    def refused(*_, **__):
+        raise AssertionError("platform-dependent float math in the identity cases (a temperature other than 1?)")
+    for f in ("log", "exp", "softmax"):
+        monkeypatch.setattr(server_module.torch, f, refused)
+    for orders in ORDERS:
+        for n, content in zip(REQUESTS, post_all(server(orders), list(REQUESTS.values()))):
+            assert answers_bytes(content).decode() == REF[f"{orders}/{n}"]
