@@ -1462,7 +1462,8 @@ def serving_fields(srv):
     from . import __version__
     reread = getattr(srv, "reread", None)
     dual = getattr(srv, "dual", False)
-    out = {"engine_version": __version__, "model_content": content_of(srv), "quant": getattr(srv, "quant", None),
+    out = {"engine_version": __version__, "model_content": content_of(srv), "model_weights": weights_of(srv),
+           "quant": getattr(srv, "quant", None),
            "calibration_sha256": getattr(srv, "cal_sha256", None),
            "prefix_calibration_sha256": getattr(srv, "cal_prefix_sha256", None) if dual else None,
            "soam": getattr(srv, "soam", None), "dual_reading": getattr(srv, "dual_reading", None) if dual else None,
@@ -1485,6 +1486,15 @@ def content_of(srv):
         md = getattr(srv, "md", None)
         srv._model_content = model_content_id(md, getattr(srv, "kind", None)) if md is not None else None
     return srv._model_content
+
+
+def weights_of(srv):
+    """The served model folder's model_weights_id, read the first time it is asked for (its safetensors headers and
+    every tensor sampled), then kept; None for a server without a model folder."""
+    if not hasattr(srv, "_model_weights"):
+        md = getattr(srv, "md", None)
+        srv._model_weights = model_weights_id(md, getattr(srv, "kind", None)) if md is not None else None
+    return srv._model_weights
 
 
 def models_entry(srv, mode):
@@ -1851,6 +1861,90 @@ def model_content_id(md, kind=None):
     return None if files is None else files_digest(files)
 
 
+TENSOR_SAMPLE = 4096  # model_weights: bytes read at the start, the middle and the end of a tensor larger than 3 of them
+MAX_HEADER = 100 * 2**20  # a safetensors header larger than this is no header: the file is hashed whole
+_WHOLE = {}  # whole_sha256's: (real path, size, mtime_ns) -> sha256 hex, once per process
+
+
+def whole_sha256(f):
+    """The sha256 hex of a file's bytes, read whole once per process for the same file (its real path, size and
+    modification time)."""
+    st = os.stat(f)
+    key = (os.path.realpath(f), st.st_size, st.st_mtime_ns)
+    if key not in _WHOLE:
+        h = hashlib.sha256()
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 22), b""):
+                h.update(chunk)
+        _WHOLE[key] = h.hexdigest()
+    return _WHOLE[key]
+
+
+def tensors_sampled(f):
+    """The sha256 hex of a .safetensors file by its header (every tensor's name, dtype, shape and offsets, and its
+    metadata) and every tensor's data sampled: the whole tensor up to 3 x TENSOR_SAMPLE bytes, else its first, middle
+    and last TENSOR_SAMPLE bytes, in the order the file holds them. An edit of any tensor's start, middle or end
+    changes it, wherever the tensor lies in the file (model_content's three MiB of the file miss an edit of one deep
+    layer). None for a file that is no safetensors file (model_weights then reads it whole)."""
+    size = os.path.getsize(f)
+    with open(f, "rb") as fh:
+        raw = fh.read(8)
+        n = int.from_bytes(raw, "little") if len(raw) == 8 else 0
+        if not 0 < n <= min(MAX_HEADER, size - 8):
+            return None
+        head = fh.read(n)
+        try:
+            header = json.loads(head)
+        except ValueError:
+            return None
+        if not isinstance(header, dict):
+            return None
+        spans = []
+        for name, t in header.items():
+            if name == "__metadata__":
+                continue
+            offsets = t.get("data_offsets") if isinstance(t, dict) else None
+            if not (isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(x, int) for x in offsets)
+                    and 0 <= offsets[0] <= offsets[1] <= size - 8 - n):
+                return None
+            spans.append((offsets[0], offsets[1]))
+        h, base, k = hashlib.sha256(raw + head), 8 + n, TENSOR_SAMPLE
+        for begin, end in sorted(spans):
+            at = [begin] if end - begin <= 3 * k else [begin, begin + (end - begin) // 2 - k // 2, end - k]
+            for x in at:
+                fh.seek(base + x)
+                h.update(fh.read(min(end - x, 3 * k) if len(at) == 1 else k))
+        return h.hexdigest()
+
+
+def model_weights(md):
+    """{path: (size, sha256)} of the same files as model_content, each identified so that an edit of any one tensor
+    changes it: a .safetensors file by its header and every tensor's data sampled (tensors_sampled), any other file
+    (configuration, tokenizer, weights in another format such as .bin, .pt or .npz) by its whole bytes, read once per
+    process (whole_sha256: slow only for a large checkpoint that is not safetensors). None when md is no folder or holds
+    no weights."""
+    p = Path(md) if md is not None else None
+    if p is None or not p.is_dir():
+        return None
+    out = {}
+    for f in sorted(p.rglob("*")):
+        rel = f.relative_to(p).as_posix()
+        hidden = any(part.startswith(".") for part in rel.split("/"))
+        if not f.is_file() or hidden or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
+            continue
+        digest = tensors_sampled(f) if rel.endswith(".safetensors") else None
+        out[rel] = (f.stat().st_size, digest or whole_sha256(f))
+    return out if any(r.endswith(WEIGHTS) for r in out) else None
+
+
+def model_weights_id(md, kind=None):
+    """fitted_on.model_weights of a model folder and GET /v1/models' model_weights (16 hex digits over model_weights),
+    None when it has none or the engine serves weights the folder does not hold (WEIGHTS_ELSEWHERE). model_content stays
+    as it was (the files sampled by their first, middle and last MiB), for the calibration files that record it."""
+    files = model_weights(md) if kind not in WEIGHTS_ELSEWHERE else None
+    return None if files is None else files_digest(files)
+
+
 def model_files_id(md, kind=None):
     """fitted_on.model_files of a served model (files_digest), None when model_files has none or the engine serves
     weights the model directory does not hold (WEIGHTS_ELSEWHERE)."""
@@ -1896,13 +1990,15 @@ def calibration_mismatch(cal, name, md, adapter=None, kind=None):
     return identity_mismatch(cal, model, rev, adapter.identity if adapter else None, md, kind)
 
 
-def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=None, content=None):
+def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=None, content=None, weights=None):
     """calibration_mismatch on an identity already resolved: model (repo id or path), its revision (None: unknown),
     the adapter's identity (None: no adapter) and, for another revision (revision_mismatch), the served snapshot md and
     engine kind, or the served model_files digest `files` when there is no snapshot to read (a --save-rows file).
     A side without a revision (a local folder): the files decide when the file records them (fitted_on.model_content,
-    against `content` or model_content_id(md)), whatever the folders are called, so two copies of the same weights
-    match and another checkpoint in a folder of the same name does not; a file without them is matched by the name."""
+    against `content` or model_content_id(md), and fitted_on.model_weights, against `weights` or model_weights_id(md):
+    each that the file records must match), whatever the folders are called, so two copies of the same weights match
+    and another checkpoint in a folder of the same name does not, nor one that differs in a single tensor (which
+    model_content can miss); a file without them is matched by the name."""
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return None
@@ -1910,14 +2006,19 @@ def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=N
     # model files' content when the file records it, else the last part of the path, so a local copy matches its repo
     # id
     full = bool(fitted.get("revision") and rev)
-    served = None
+    served = served_weights = None
     if not full and fitted.get("model_content"):
         served = content if content is not None else model_content_id(md, kind) if md is not None else None
+    if not full and fitted.get("model_weights"):
+        served_weights = weights if weights is not None else model_weights_id(md, kind) if md is not None else None
     key = lambda s: (str(s) if full else Path(str(s)).name).lower()
-    if served is not None:
-        if fitted["model_content"] != served:
+    if served is not None or served_weights is not None:
+        if served is not None and fitted["model_content"] != served:
             return (f"it was fitted on {fitted['model']}, and the served model {model} holds other model files "
                     "(weights, tokenizer or configuration)")
+        if served_weights is not None and fitted["model_weights"] != served_weights:
+            return (f"it was fitted on {fitted['model']}, and the served model {model} holds other weights "
+                    "(model_weights: a tensor differs)")
     elif key(fitted["model"]) != key(model):
         return f"it was fitted on {fitted['model']}, the served model is {model}"
     if fitted.get("revision") and rev and fitted["revision"] != rev:
@@ -1935,7 +2036,8 @@ def matched_by_name(cal):
     basal-calibrate before 2.8), so it is matched to the served model by the folder's last name only (another
     checkpoint in a folder of that name would match too); None otherwise."""
     fitted = cal.get("fitted_on")
-    if not isinstance(fitted, dict) or not fitted.get("model") or fitted.get("revision") or fitted.get("model_content"):
+    if not isinstance(fitted, dict) or not fitted.get("model") or fitted.get("revision") or fitted.get("model_content") \
+            or fitted.get("model_weights"):
         return None
     return (f"it was fitted on the folder {fitted['model']} and records none of its model files, so it is matched by "
             "the folder's name alone: refit it with basal-calibrate to tie it to these weights")
@@ -4775,8 +4877,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
     chat_route = route(as_chat, decision_failed, cached=False)  # (each reply has its own id and time)
 
     async def models(_):
-        if not hasattr(srv, "_model_content"):  # (the model folder's content, read once: off the event loop)
-            await asyncio.get_running_loop().run_in_executor(None, content_of, srv)
+        if not (hasattr(srv, "_model_content") and hasattr(srv, "_model_weights")):  # (the model folder's files,
+            # read once: off the event loop)
+            await asyncio.get_running_loop().run_in_executor(None, lambda: (content_of(srv), weights_of(srv)))
         return JSONResponse({"models": [models_entry(srv, mode)]})
 
     async def capabilities(_):

@@ -115,8 +115,8 @@ from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
 from .server import (MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
                      calibration_file, calibration_name, certified, check_calibration, default_mode, identity_mismatch,
-                     load_calibration, model_content_id, model_files_id, model_identity, refuse_lean_flex, temper, temperature, to_items,
-                     validate_baseline)
+                     load_calibration, model_content_id, model_files_id, model_identity, model_weights_id,
+                     refuse_lean_flex, temper, temperature, to_items, validate_baseline)
 from .sets import label_set_id
 from .sets import select as select_set
 from .textio import read_text
@@ -1799,7 +1799,8 @@ def refit(a, targets, reference, reference_name):
     why = validate_baseline(baseline, base_file.name, head.get("orders"), head.get("layout"),
                             (head.get("model") if head.get("model") not in (None, "None") else None,
                              head.get("revision"), head.get("adapter"), None, head.get("kind"),
-                             head.get("model_files"), head.get("model_content"))) if baseline else None
+                             head.get("model_files"), head.get("model_content"), head.get("model_weights"))) \
+        if baseline else None
     if baseline and not why and not a.calibration and head.get("baseline_why"):
         why = head["baseline_why"]  # the run left out this file's thresholds (the base model's under --adapter)
     if why:  # basal-serve's rule, for the model, orders and layout the rows were read with
@@ -1818,8 +1819,8 @@ def refit(a, targets, reference, reference_name):
                             multi=sum(r["prim"] == "multi" for r in good), date=datetime.date.today().isoformat(),
                             model=head["model"], engine=head["engine"], orders=head["orders"],
                             split="FIT 70% / CERT 30% by group", tool=f"basal-calibrate {__version__} (--from-rows)")
-    cal["fitted_on"].update({k: head[k] for k in ("layout", "adapter", "revision", "model_files", "model_content")
-                             if head.get(k) is not None})
+    cal["fitted_on"].update({k: head[k] for k in ("layout", "adapter", "revision", "model_files", "model_content",
+                                                  "model_weights") if head.get(k) is not None})
     if report["kept"]:
         cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(base_file, baseline))
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
@@ -1992,6 +1993,7 @@ def http_context(a):
     c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
     c.files = model_files_id(md, c.kind) if md is not None else None  # (when the cache holds the weights too)
     c.content = model_content_id(md, c.kind) if md is not None else None  # (a local --model folder: its files)
+    c.weights = model_weights_id(md, c.kind) if md is not None else None  # (and its tensors)
     c.served = None
     if md is not None:  # the revision and model files the server serves (2.8)
         server_identity(c, entry, a)
@@ -2021,6 +2023,7 @@ def local_context(a):
     c.model, c.revision = model_identity(a.model, srv.md)
     c.files = model_files_id(srv.md, srv.kind)
     c.content = model_content_id(srv.md, srv.kind)
+    c.weights = model_weights_id(srv.md, srv.kind)
     c.adapter = srv.adapter.identity if srv.adapter else None
     c.baseline, c.base_file, c.base_why = compared(srv.md, srv.kind, a.calibration, c.quant, c.orders,
                                                    a.no_calibration, c.preset, a.layout, srv.adapter,
@@ -2095,7 +2098,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
                     model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=n_bodies - len(failed),
                     baseline=str(c.base_file) if c.baseline else None, orders=c.orders)
         head.update(layout=a.layout, adapter=c.adapter, revision=c.revision, model_files=c.files,
-                    model_content=c.content,
+                    model_content=c.content, model_weights=c.weights,
                     baseline_why=c.base_why if c.baseline else None)  # (its thresholds left out: the refit too)
         # whole or not at all; a readout without a probability (a NaN) is written as null, which --from-rows drops
         # with the same reason (it wrote the token NaN, which is not JSON)
@@ -2115,6 +2118,8 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["fitted_on"]["model_files"] = c.files
     if c.content:  # a local folder: matched by its files, not its name (server.identity_mismatch)
         cal["fitted_on"]["model_content"] = c.content
+    if c.weights:  # ... and by every tensor, which model_content's samples of each file can miss
+        cal["fitted_on"]["model_weights"] = c.weights
     if report and report["kept"]:  # their temperatures and thresholds are the compared file's, not fitted here
         cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(c.base_file, c.baseline))
     if c.adapter:  # basal-serve applies the file only with this adapter (calibration_mismatch)

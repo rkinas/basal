@@ -64,8 +64,9 @@ SCHEMA_VERSION = 1  # schema_hash's "v"
 # (resolved where the server resolves it); a file's identity is a digest of its content
 SIGNATURE_FIELDS = (
     "engine_version",                                   # basal's version
-    # the model: its files, adapter, GGUF file, Ollama model
-    "model_content", "revision", "model_files", "adapter", "gguf", "ollama_model",
+    # the model: its files (model_content, sampled per file; model_weights, every safetensors tensor sampled), adapter,
+    # GGUF file, Ollama model
+    "model_content", "model_weights", "revision", "model_files", "adapter", "gguf", "ollama_model",
     # the engine and its numerics
     "mode", "quant", "dtype", "device", "vllm_preset", "vllm_fast_prefill",
     "eager_forward", "eager_attn", "mlx_packed", "mlx_forward", "mlx_compute",

@@ -78,18 +78,18 @@ def pick(cal, q_type="choice", bucket=None):
     return float((cal.get("temperature_per_prim") or {}).get(q_type, 1.0))
 
 
-def rescaled(cal, T, out_dir=None, content=None):
+def rescaled(cal, T, out_dir=None, content=None, weights=None):
     """A calibration file for the folded model: every temperature divided by T (the folded part), the rest kept. A
     type without a temperature took 1, so it gets 1 / T, named in temperature_defaulted (a temperature nobody fitted,
     which server.fitted_temperatures does not count). A basal-calibrate file names the folded model in fitted_on: its
-    folder, and `content`, the folded folder's own model_content (server.model_content_id), so the file holds for the
-    folded files (--strict-calibration); the source's identity (revision, model_files, model_content) is kept apart as
-    folded_from_identity, its name as folded_from."""
+    folder, and `content` / `weights`, the folded folder's own model_content and model_weights (server.model_content_id,
+    model_weights_id), so the file holds for the folded files (--strict-calibration); the source's identity (revision,
+    model_files, model_content, model_weights) is kept apart as folded_from_identity, its name as folded_from."""
     out = json.loads(json.dumps(cal))
     fitted = cal.get("fitted_on")
     if isinstance(fitted, dict) and fitted.get("model") and out_dir is not None:
         origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "")
-        ids = ("revision", "model_files", "model_content")
+        ids = ("revision", "model_files", "model_content", "model_weights")
         fo = dict({k: v for k, v in fitted.items() if k not in ids}, model=Path(out_dir).resolve().name,
                   folded_from=f"{origin}/T={T:g}")
         source = {k: fitted[k] for k in ids if fitted.get(k)}
@@ -97,6 +97,8 @@ def rescaled(cal, T, out_dir=None, content=None):
             fo["folded_from_identity"] = source
         if content:
             fo["model_content"] = content
+        if weights:
+            fo["model_weights"] = weights
         out["fitted_on"] = fo
     prim = dict(cal.get("temperature_per_prim") or {})
     defaulted = sorted(set(cal.get("temperature_defaulted") or ()) | {t for t in TEMPERATURE_TYPES if t not in prim})
@@ -180,12 +182,13 @@ def main(argv=None):
         raise SystemExit(f"temperature {T}: give a positive number")
     check_space(md, out, f"--out {out}: the folded checkpoint has the size of the model's weights")
     name, cap, kind = fold_checkpoint(md, out, T)
-    from .server import model_content_id
+    from .server import model_content_id, model_weights_id
     content = model_content_id(out)  # (the folded folder's files; its CALIBRATION files are none of them)
+    weights = model_weights_id(out)
     for f in sorted(md.glob(CALIBRATIONS)):
         c = json.loads(f.read_text(encoding="utf-8"))
-        (out / f.name).write_text(json.dumps(rescaled(c, T, out, content), indent=1, ensure_ascii=False) + "\n",
-                                  encoding="utf-8")
+        folded = rescaled(c, T, out, content, weights)
+        (out / f.name).write_text(json.dumps(folded, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     form = f"{name} / T" if kind == "scale" else f"(1 + {name}) / T - 1"
     print(f"basal-fold-temperature: T = {T:g} folded into {out} ({form}"
           + (f", soft cap {cap:g} -> {cap / T:g}" if cap else ", no soft cap") + ")")
