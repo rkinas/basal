@@ -227,6 +227,22 @@ def test_load_refuses_builtin_ids_duplicates_constants_and_unreadable_files(tmp_
     assert e.value.code == "invalid_file"
 
 
+def test_numbers_out_of_range_anywhere_in_the_file_are_invalid(tmp_path):
+    text = json.dumps(rules_file())
+    cases = {"fit_inf": text.replace('"fit": {"n": 100}', '"fit": {"n": 1e999}'),
+             "fit_neg_inf": text.replace('"fit": {"n": 100}', '"fit": {"n": -1e999}'),
+             "threshold_int": json.dumps(mutate(("rules", "late-pay", "parameters"), {"threshold": 10**400})(
+                 rules_file())),
+             "provenance_int": json.dumps(rules_file(provenance={"rows": -10**400})),
+             "signature_inf": text.replace('"orders": 2', '"orders": 1e400')}
+    for name, raw in cases.items():
+        assert raw != text, name
+        with pytest.raises(DecisionRulesError) as e:
+            load(write(tmp_path, raw, f"{name}.json"))
+        assert e.value.code == "invalid_file" and "out of range" in str(e.value), (name, str(e.value))
+    load(write(tmp_path, json.dumps(rules_file(provenance={"big": 10**300, "small": 1e-320})), "fine.json"))
+
+
 def test_the_error_type_and_its_codes():
     e = DecisionRulesError("no_rules", "m")
     assert isinstance(e, ValueError) and e.code == "no_rules" and e.fields == ()

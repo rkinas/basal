@@ -36,6 +36,7 @@ and media; request_conditions) and only on a server whose inference signature (i
 import hashlib
 import json
 import math
+import sys
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -292,6 +293,20 @@ def _no_constant(name):
     raise ValueError(f"{name} is not JSON")
 
 
+def _finite_float(text):
+    v = float(text)
+    if not math.isfinite(v):
+        raise ValueError(f"the number {text} is out of range (beyond a float's)")
+    return v
+
+
+def _finite_int(text):
+    v = int(text)
+    if abs(v) > sys.float_info.max:
+        raise ValueError(f"the number {text[:20]}{'...' if len(text) > 20 else ''} is out of range (beyond a float's)")
+    return v
+
+
 def _id_ok(v):
     return isinstance(v, str) and 0 < len(v) <= MAX_ID and v == v.strip() and v.isprintable()
 
@@ -347,12 +362,24 @@ def _rule(where, rule_id, entry, rules_id, rules_sha256):
 
 
 def parse(raw, where="decision rules"):
-    """The bytes of a rules file -> DecisionRules, every field validated (invalid_file naming the first problem)."""
+    """The bytes of a rules file -> DecisionRules, every field validated (invalid_file naming the first problem). A
+    number anywhere in the file must be one a float holds (no NaN, infinity or integer beyond a float's range)."""
     digest = hashlib.sha256(raw).hexdigest()
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates, parse_constant=_no_constant,
+                          parse_float=_finite_float, parse_int=_finite_int)
     except (UnicodeDecodeError, ValueError, RecursionError) as e:
         raise _invalid(where, f"not a JSON file ({e})") from None
+    try:
+        return _validated(data, digest, where)
+    except (ValueError, OverflowError, TypeError) as e:  # (DecisionRulesError is a ValueError: kept as it is)
+        if isinstance(e, DecisionRulesError):
+            raise
+        raise _invalid(where, f"an invalid value ({e})") from None
+
+
+def _validated(data, digest, where):
+    """A parsed rules file -> DecisionRules (parse's checks of its fields)."""
     if not isinstance(data, dict):
         raise _invalid(where, "not a JSON object")
     if data.get("format") != FORMAT:
