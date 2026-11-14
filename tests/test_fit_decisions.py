@@ -403,7 +403,8 @@ def test_evaluate_from_rows_and_its_refusals(tmp_path, capsys):
         fd.main(["evaluate", str(out), "--from-rows",
                  write_rows(tmp_path / "s.jsonl", [dict(r, schema_hash="d" * 64) for r in new])])
     with pytest.raises(SystemExit, match="no training rows"):
-        fd.main(["fit", "--from-rows", str(tmp_path / "new.jsonl"), "--out", str(tmp_path / "x.json")])
+        fd.main(["fit", "--from-rows", str(tmp_path / "new.jsonl"), "--out", str(tmp_path / "x.json"),
+                 "--report", str(tmp_path / "x-report.json")])
 
 
 def test_bad_rows_files_are_refused(tmp_path):
@@ -425,7 +426,8 @@ def test_bad_rows_files_are_refused(tmp_path):
         p = tmp_path / f"r{i}.jsonl"
         p.write_text(text, encoding="utf-8")
         with pytest.raises(SystemExit, match=why):
-            fd.main(["fit", "--from-rows", str(p), "--out", str(tmp_path / "x.json")])
+            fd.main(["fit", "--from-rows", str(p), "--out", str(tmp_path / "x.json"),
+                     "--report", str(tmp_path / "x-report.json")])
 
 
 def test_argument_refusals(tmp_path):
@@ -500,7 +502,8 @@ def test_duplicate_json_keys_are_refused_in_labelled_input_and_rows(tmp_path):
         path = tmp_path / f"rows{i}.jsonl"
         path.write_text(text, encoding="utf-8")
         with pytest.raises(SystemExit, match="duplicate key"):
-            fd.main(["fit", "--from-rows", str(path), "--out", str(tmp_path / "x.json")])
+            fd.main(["fit", "--from-rows", str(path), "--out", str(tmp_path / "x.json"),
+                     "--report", str(tmp_path / "x-report.json")])
 
 
 def test_labelled_decisions_carry_the_servers_schema_and_send_no_labels(tmp_path):
@@ -632,7 +635,8 @@ def test_fit_through_a_server_with_a_test_file_and_evaluate(tmp_path, stub):
     assert ev["total"]["n"] == 120 and ev["total"]["rules"] == report["total"]["rules"]
     overlap = write_jsonl(tmp_path / "o.jsonl", [labelled_line(5, 0.3)])  # group cust-5 is in the training file
     with pytest.raises(SystemExit, match="share 1 id.*and 1 group"):
-        fd.main(["fit", train, "--test", overlap, "--url", s.url, "--out", str(tmp_path / "x.json")])
+        fd.main(["fit", train, "--test", overlap, "--url", s.url, "--out", str(tmp_path / "x.json"),
+                 "--report", str(tmp_path / "x-report.json")])
 
 
 def test_server_failures_stop_the_run(tmp_path, stub, capsys):
@@ -642,7 +646,8 @@ def test_server_failures_stop_the_run(tmp_path, stub, capsys):
                      r"signature changed during the collection \(temperature_per_prim\)")):
         s = stub(**kw)
         with pytest.raises(SystemExit, match=why):
-            fd.main(["fit", data, "--url", s.url, "--out", str(tmp_path / "x.json")])
+            fd.main(["fit", data, "--url", s.url, "--out", str(tmp_path / "x.json"),
+                     "--report", str(tmp_path / "x-report.json")])
         assert not (tmp_path / "x.json").exists()
     s = stub(entry={"name": "m", "mode": "eager"})
     fd.main(["fit", data, "--url", s.url, "--out", str(tmp_path / "y.json"), "--report", str(tmp_path / "y2.json"),
@@ -681,5 +686,6 @@ def test_a_server_that_thinks_by_default_is_refused(tmp_path, stub):
     on."""
     s = stub(entry={"name": "m", "mode": "eager", "deterministic": True, "think": {"mode": "auto", "tokens": 256}})
     with pytest.raises(SystemExit, match="--think"):
-        fd.main(["fit", labelled_file(tmp_path, 40), "--url", s.url, "--out", str(tmp_path / "x.json")])
+        fd.main(["fit", labelled_file(tmp_path, 40), "--url", s.url, "--out", str(tmp_path / "x.json"),
+                 "--report", str(tmp_path / "x-report.json")])
     assert s.bodies == [] and not (tmp_path / "x.json").exists()
