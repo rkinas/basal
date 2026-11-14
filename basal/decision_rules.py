@@ -7,7 +7,8 @@ read it.
 
   rules = load("RULES.json")                       # DecisionRulesError(code="invalid_file") on any problem
   rules.check_signature(inference_signature(entry))  # entry: the server's GET /v1/models entry
-  rule = resolve(rules, "refund-late", item)       # item: one server.to_items() item
+  cond = request_conditions(body, entry.get("early_exit_default"))  # the request's facts / early_exit / media
+  rule = resolve(rules, "refund-late", item, cond)  # item: one server.to_items() item
   decision = apply(rule, item, probs)              # probs: {key: probability} of the item's keys
 
 Methods (the rule's "method"):
@@ -24,10 +25,13 @@ The rules file (format basal.decision_rules/1, written by basal-fit-decisions):
   {"format": "basal.decision_rules/1", "id": "...", "experimental": true, "created": "...", "basal_version": "...",
    "inference_signature": {...}, "metric": "accuracy",
    "rules": {"<rule_id>": {"answer_space": "<rule_id>", "type": "noul" | "score", "schema_hash": "<sha256 hex>",
-                           "method": "...", "parameters": {"threshold": t} | {}, "fit": {...}}},
+                           "method": "...", "parameters": {"threshold": t} | {},
+                           "request": {"facts": "off" | "auto", "early_exit": "<policy>" | null, "media": false},
+                           "fit": {...}}},
    "provenance": {...}}
 A rule applies only to the exact question it was fitted on (schema_hash: type, language, instructions, keys, options
-and option_keys), and only on a server whose inference signature (inference_signature) is the file's.
+and option_keys), only to requests like those it was fitted on (request: their facts mode, effective early-exit policy
+and media; request_conditions) and only on a server whose inference signature (inference_signature) is the file's.
 """
 import hashlib
 import json
@@ -42,7 +46,8 @@ BUILTIN_PREFIX = "builtin:"  # rule ids a file may not define
 TYPES = ("noul", "score")  # the question types a rule applies to
 METHODS = {"noul": ("baseline", "threshold"), "score": ("baseline", "argmax", "round")}
 MAP_METHODS = ("baseline", "argmax")  # the decision answer_id gives, which the calibration's certificates cover
-CODES = ("no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "signature_mismatch", "invalid_file")
+CODES = ("no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "request_mismatch", "signature_mismatch",
+         "invalid_file")
 SCHEMA_VERSION = 1  # schema_hash's "v"
 
 # The fields of a GET /v1/models entry that change the probabilities a server serves (inference_signature). A field
@@ -63,14 +68,17 @@ SIGNATURE_FIELDS = (
 )
 FILE_KEYS = ("format", "id", "experimental", "created", "basal_version", "inference_signature", "metric", "rules",
              "provenance")
-RULE_KEYS = ("answer_space", "type", "schema_hash", "method", "parameters", "fit")
+RULE_KEYS = ("answer_space", "type", "schema_hash", "method", "parameters", "request", "fit")
+REQUEST_FIELDS = ("facts", "early_exit", "media")  # a rule's request conditions (request_conditions)
+FACTS = ("off", "auto")
 MAX_ID = 200  # characters of a file id or a rule id
 
 
 class DecisionRulesError(ValueError):
     """A decision rule that cannot be loaded or applied; .code names why (CODES): basal-serve answers a request's
-    no_rules / unknown_rule / schema_mismatch / unsupported_type with HTTP 422 and refuses a file with invalid_file or
-    signature_mismatch at start. .fields: the signature fields that differ (signature_mismatch), else ()."""
+    no_rules / unknown_rule / schema_mismatch / unsupported_type / request_mismatch with HTTP 422 and refuses a file
+    with invalid_file or signature_mismatch at start. .fields: the fields that differ (signature_mismatch: of the signature; request_mismatch: of the request
+    conditions), else ()."""
 
     def __init__(self, code, message, fields=()):
         if code not in CODES:
@@ -100,6 +108,22 @@ def inference_signature(model_entry):
     return {k: json.loads(_canonical(model_entry.get(k))) for k in SIGNATURE_FIELDS}
 
 
+def request_conditions(body, early_exit_default=None):
+    """What a decision request (its body) sets that changes its probabilities beyond the server's signature -> {"facts":
+    "off" | "auto", "early_exit": its effective early-exit policy (its "early_exit" as text, else the server's default
+    early_exit_default, the GET /v1/models entry's) or null, "media": whether it has media ("media" or "images")}. A
+    rule applies only to requests whose conditions are the ones it was fitted on (Rule.request)."""
+    ee = body.get("early_exit")
+    return {"facts": "auto" if body.get("facts") == "auto" else "off",
+            "early_exit": early_exit_default if ee is None else str(ee),
+            "media": body.get("media") is not None or body.get("images") is not None}
+
+
+def _conditions_ok(c):
+    return isinstance(c, dict) and set(c) == set(REQUEST_FIELDS) and c["facts"] in FACTS \
+        and (c["early_exit"] is None or isinstance(c["early_exit"], str)) and isinstance(c["media"], bool)
+
+
 def _short(v, n=80):
     s = json.dumps(v, ensure_ascii=False, sort_keys=True)
     return s if len(s) <= n else s[:n - 3] + "..."
@@ -123,6 +147,7 @@ class Rule:
     schema_hash: str | None = None
     rules_id: str | None = None
     rules_sha256: str | None = None
+    _request: str | None = field(default=None, repr=False)  # (canonical JSON, as _fit; None: any request)
     _fit: str = field(default="{}", repr=False)  # (the fit block as canonical JSON: the rule stays immutable)
 
     @property
@@ -137,6 +162,12 @@ class Rule:
     def fit(self):
         """The rule's fit block (a copy)."""
         return json.loads(self._fit)
+
+    @property
+    def request(self):
+        """The request conditions the rule was fitted under ({facts, early_exit, media}, a copy); None for the
+        builtin, which applies to any request."""
+        return None if self._request is None else json.loads(self._request)
 
     @property
     def certification(self):
@@ -169,11 +200,11 @@ class DecisionRules:
 
     def describe(self):
         """What GET /v1/models can show of the file: its id, sha256, format, created, basal_version, metric and per
-        rule the type, method and parameters."""
+        rule the type, method, parameters and request conditions."""
         d = self.data
         return {"id": self.id, "sha256": self.sha256, "format": FORMAT, "experimental": True, "created": d["created"],
                 "basal_version": d["basal_version"], "metric": d["metric"],
-                "rules": {k: {"type": r.type, "method": r.method, "parameters": r.parameters}
+                "rules": {k: {"type": r.type, "method": r.method, "parameters": r.parameters, "request": r.request}
                           for k, r in self.rules.items()}}
 
     def check_signature(self, sig):
@@ -247,9 +278,14 @@ def _rule(where, rule_id, entry, rules_id, rules_sha256):
         threshold = float(t_)
     elif params:
         raise _invalid(at, f"parameters must be {{}} for method {method!r}")
+    req = entry["request"]
+    if not _conditions_ok(req) or req["media"] is not False:
+        raise _invalid(at, 'request must be {"facts": "off" | "auto", "early_exit": a policy name or null, "media": '
+                           'false} (rules for requests with media are not supported)')
     if not isinstance(entry["fit"], dict):
         raise _invalid(at, "fit must be an object")
-    return Rule(rule_id, t, method, threshold, entry["schema_hash"], rules_id, rules_sha256, _canonical(entry["fit"]))
+    return Rule(rule_id, t, method, threshold, entry["schema_hash"], rules_id, rules_sha256, _canonical(req),
+                _canonical(entry["fit"]))
 
 
 def parse(raw, where="decision rules"):
@@ -304,10 +340,28 @@ def _where(item):
     return f"question {item['name']!r}: " if item.get("name") is not None else ""
 
 
-def resolve(rules, rule_id, item):
-    """The rule a question asks for ("decision_rule": rule_id) -> Rule. builtin:argmax-v1 needs no file. Refusals
+def check_request(rule, conditions, item=None):
+    """A request's conditions (request_conditions) against the ones a rule was fitted under: DecisionRulesError
+    request_mismatch naming the fields that differ (.fields). The builtin applies to any request."""
+    fitted = rule.request
+    if fitted is None:
+        return
+    if not _conditions_ok(conditions):
+        raise ValueError(f"request conditions must be request_conditions(body, ...), got {_short(conditions)}")
+    diff = [k for k in REQUEST_FIELDS if _canonical(fitted[k]) != _canonical(conditions[k])]
+    if diff:
+        what = ", ".join(f"{k} {_short(fitted[k])}" for k in diff)
+        has = ", ".join(f"{k} {_short(conditions[k])}" for k in diff)
+        raise DecisionRulesError("request_mismatch", f"{_where(item or {})}decision_rule {rule.rule_id!r} was fitted "
+                                                     f"on requests with {what}; this request has {has}", fields=diff)
+
+
+def resolve(rules, rule_id, item, request):
+    """The rule a question asks for ("decision_rule": rule_id) on a request with the conditions `request`
+    (request_conditions of its body) -> Rule. builtin:argmax-v1 needs no file and applies to any request. Refusals
     (DecisionRulesError): unsupported_type (not a noul or score question), no_rules (no file loaded), unknown_rule
-    (not in the file), schema_mismatch (the rule was fitted on another question schema)."""
+    (not in the file), schema_mismatch (the rule was fitted on another question schema), request_mismatch (on requests
+    with another facts mode, early-exit policy or media)."""
     at = _where(item)
     if item.get("type") not in TYPES:
         raise DecisionRulesError("unsupported_type", f"{at}decision rules apply to noul and score questions, not "
@@ -330,6 +384,7 @@ def resolve(rules, rule_id, item):
         raise DecisionRulesError("schema_mismatch", f"{at}decision_rule {rule_id!r} was fitted on another question: "
                                                     "its type, language, instructions, options or option_keys differ "
                                                     "(a rule applies only to the exact question it was fitted on)")
+    check_request(rule, request, item)
     return rule
 
 

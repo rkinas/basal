@@ -12,8 +12,8 @@ from pathlib import Path
 import pytest
 
 from basal import decision_rules as dr
-from basal.decision_rules import (BUILTIN_ARGMAX, FORMAT, DecisionRulesError, apply, inference_signature, load,
-                                  resolve, schema_hash)
+from basal.decision_rules import (BUILTIN_ARGMAX, FORMAT, DecisionRulesError, apply, check_request,
+                                  inference_signature, load, request_conditions, resolve, schema_hash)
 from basal.server import answer_id, to_items
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,15 +38,22 @@ def entry(**over):
     return e
 
 
+PLAIN = {"facts": "off", "early_exit": None, "media": False}  # the conditions of a request without facts, early exit
+# or media on a server without an early-exit default
+
+
 def rules_file(**over):
     d = {"format": FORMAT, "id": "rules-1", "experimental": True, "created": "2026-11-14T12:00:00Z",
          "basal_version": "3.0.0", "inference_signature": inference_signature(entry()), "metric": "accuracy",
          "rules": {"late-pay": {"answer_space": "late-pay", "type": "noul", "schema_hash": schema_hash(item()),
-                                "method": "threshold", "parameters": {"threshold": 0.7}, "fit": {"n": 100}},
+                                "method": "threshold", "parameters": {"threshold": 0.7}, "request": dict(PLAIN),
+                                "fit": {"n": 100}},
                    "urgency": {"answer_space": "urgency", "type": "score", "schema_hash": schema_hash(item("urg")),
-                               "method": "round", "parameters": {}, "fit": {}},
+                               "method": "round", "parameters": {},
+                               "request": {"facts": "auto", "early_exit": "off", "media": False}, "fit": {}},
                    "kept-map": {"answer_space": "kept-map", "type": "score", "schema_hash": schema_hash(item("urg")),
-                                "method": "baseline", "parameters": {}, "fit": {"reason": "refused on GATE"}}},
+                                "method": "baseline", "parameters": {}, "request": dict(PLAIN),
+                                "fit": {"reason": "refused on GATE"}}},
          "provenance": {"tool": "basal-fit-decisions"}}
     d.update(over)
     return d
@@ -128,7 +135,9 @@ def test_load_reads_a_valid_file_frozen(tmp_path):
     rules.signature["mode"] = "fast"  # copies
     r.fit["n"] = 0
     assert rules.signature["mode"] == "eager" and r.fit == {"n": 100}
-    assert rules.describe()["rules"]["urgency"] == {"type": "score", "method": "round", "parameters": {}}
+    assert rules.describe()["rules"]["urgency"] == {"type": "score", "method": "round", "parameters": {},
+                                                    "request": {"facts": "auto", "early_exit": "off", "media": False}}
+    assert r.request == PLAIN and dr.BUILTIN.request is None
     assert load(str(p)).sha256 == rules.sha256  # a str path too
 
 
@@ -177,6 +186,14 @@ INVALID = [
     (mutate(("rules", "late-pay", "weights"), {}), "unknown weights"),
     (mutate(("rules", "late-pay", "fit"), KeyError), "missing fit"),
     (mutate(("rules", "late-pay"), "threshold"), "not an object"),
+    (mutate(("rules", "late-pay", "request"), KeyError), "missing request"),
+    (mutate(("rules", "late-pay", "request"), None), "request must be"),
+    (mutate(("rules", "late-pay", "request", "media"), True), "request must be"),
+    (mutate(("rules", "late-pay", "request", "media"), 0), "request must be"),
+    (mutate(("rules", "late-pay", "request", "facts"), "on"), "request must be"),
+    (mutate(("rules", "late-pay", "request", "early_exit"), 3), "request must be"),
+    (mutate(("rules", "late-pay", "request", "detail"), "high"), "request must be"),
+    (mutate(("rules", "late-pay", "request", "facts"), KeyError), "request must be"),
 ]
 
 
@@ -212,8 +229,8 @@ def test_load_refuses_builtin_ids_duplicates_constants_and_unreadable_files(tmp_
 def test_the_error_type_and_its_codes():
     e = DecisionRulesError("no_rules", "m")
     assert isinstance(e, ValueError) and e.code == "no_rules" and e.fields == ()
-    assert set(dr.CODES) == {"no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "signature_mismatch",
-                             "invalid_file"}
+    assert set(dr.CODES) == {"no_rules", "unknown_rule", "schema_mismatch", "unsupported_type", "request_mismatch",
+                             "signature_mismatch", "invalid_file"}
     with pytest.raises(ValueError, match="unknown decision rules error code"):
         DecisionRulesError("other", "m")
 
@@ -240,11 +257,13 @@ def test_check_signature_names_every_differing_field(tmp_path):
 # -- resolve --------------------------------------------------------------------------------------------------------
 def test_resolve_the_builtin_needs_no_file(tmp_path):
     for it in (item(), item("urg")):
-        r = resolve(None, BUILTIN_ARGMAX, it)
+        r = resolve(None, BUILTIN_ARGMAX, it, PLAIN)
         assert (r.rule_id, r.method, r.rules_id, r.rules_sha256, r.certification) == (BUILTIN_ARGMAX, "argmax", None,
                                                                                     None, "map")
     rules = load(write(tmp_path, rules_file()))
-    assert resolve(rules, BUILTIN_ARGMAX, item()).rules_id is None
+    assert resolve(rules, BUILTIN_ARGMAX, item(), PLAIN).rules_id is None
+    media = {"facts": "auto", "early_exit": "fast", "media": True}  # the builtin applies to any request
+    assert resolve(rules, BUILTIN_ARGMAX, item(), media) is dr.BUILTIN
 
 
 def test_resolve_refusals(tmp_path):
@@ -264,19 +283,33 @@ def test_resolve_refusals(tmp_path):
                                                           "costs": {"wrong": 1}}})[0], "unsupported_type"),
              (rules, BUILTIN_ARGMAX, to_items("s", {"m": {"type": "multi", "criteria": ["x", "y"]}})[0],
               "unsupported_type")]
-    for rs, rid, it, code in cases:
+    cases += [(rules, "late-pay", item(), "request_mismatch", dict(PLAIN, facts="auto")),
+              (rules, "late-pay", item(), "request_mismatch", dict(PLAIN, media=True)),
+              (rules, "late-pay", item(), "request_mismatch", dict(PLAIN, early_exit="off")),
+              (rules, "urgency", item("urg"), "request_mismatch", PLAIN)]
+    for rs, rid, it, code, *cond in cases:
         with pytest.raises(DecisionRulesError) as e:
-            resolve(rs, rid, it)
+            resolve(rs, rid, it, cond[0] if cond else PLAIN)
         assert e.value.code == code, (rid, it["type"], e.value.code)
         assert f"question {it['name']!r}" in str(e.value)
     with pytest.raises(DecisionRulesError, match="'kept-map', 'late-pay', 'urgency'"):
-        resolve(rules, "missing", item())
+        resolve(rules, "missing", item(), PLAIN)
+    with pytest.raises(DecisionRulesError) as e:  # every differing condition is named
+        resolve(rules, "urgency", item("urg"), PLAIN)
+    assert e.value.fields == ("facts", "early_exit")
+    assert "fitted on requests with facts \"auto\", early_exit \"off\"; this request has facts \"off\", early_exit null" \
+        in str(e.value)
+    for bad in (None, {"facts": "off"}, dict(PLAIN, media="no"), dict(PLAIN, facts=None)):  # the server's fault
+        with pytest.raises(ValueError, match="request_conditions"):
+            resolve(rules, "late-pay", item(), bad)
 
 
 def test_resolve_keeps_a_rule_on_another_state_and_question_name(tmp_path):
     rules = load(write(tmp_path, rules_file()))
     it = to_items("A different state, same language.", {"q7": QUESTIONS["late"]})[0]
-    assert resolve(rules, "late-pay", it) is rules.rules["late-pay"]
+    assert resolve(rules, "late-pay", it, PLAIN) is rules.rules["late-pay"]
+    assert resolve(rules, "urgency", item("urg"), {"facts": "auto", "early_exit": "off", "media": False}) \
+        is rules.rules["urgency"]
 
 
 # -- apply ----------------------------------------------------------------------------------------------------------
@@ -295,7 +328,7 @@ def test_apply_returns_the_decision_block(tmp_path):
     assert (d["key"], d["index"], d["method"], d["probability"], d["certification"]) == ("1", 1, "round", 0.3, "none")
     d = apply(rules.rules["kept-map"], item("urg"), {"0": 0.2, "1": 0.3, "2": 0.5})
     assert (d["key"], d["method"], d["certification"]) == ("2", "baseline", "map")
-    d = apply(resolve(None, BUILTIN_ARGMAX, item()), item(), noul(0.4))
+    d = apply(resolve(None, BUILTIN_ARGMAX, item(), PLAIN), item(), noul(0.4))
     assert d == {"key": "false", "index": 1, "method": "argmax", "rule_id": BUILTIN_ARGMAX, "rules_id": None,
                  "rules_sha256": None, "probability": 0.6, "certification": "map", "experimental": True}
 
@@ -380,6 +413,22 @@ def test_rules_files_round_trip_through_copies(tmp_path):
     before = copy.deepcopy(d)
     rules = load(write(tmp_path, d))
     assert rules.data == before and d == before
+
+
+def test_request_conditions_of_a_request_body():
+    assert request_conditions({"state": "s", "questions": {}}) == PLAIN
+    assert request_conditions({"state": "s", "questions": {}}, "off") == dict(PLAIN, early_exit="off")
+    assert request_conditions({"facts": "auto", "early_exit": "fast"}, "off") == \
+        {"facts": "auto", "early_exit": "fast", "media": False}
+    assert request_conditions({"facts": "off", "early_exit": 2}) == dict(PLAIN, early_exit="2")  # (as the server: text)
+    assert request_conditions({"media": [{"type": "image", "data": "x"}]})["media"] is True
+    assert request_conditions({"images": ["data:image/png;base64,x"]})["media"] is True
+    rule = dr.Rule("s", "noul", "threshold", 0.5, "0" * 64, _request=json.dumps(PLAIN))
+    check_request(rule, request_conditions({"facts": "off"}))
+    with pytest.raises(DecisionRulesError) as e:
+        check_request(rule, request_conditions({"facts": "auto"}), item())
+    assert e.value.code == "request_mismatch" and e.value.fields == ("facts",) and "question 'late'" in str(e.value)
+    check_request(dr.BUILTIN, None)  # the builtin: any request, nothing read
 
 
 def test_the_module_does_not_import_torch():
