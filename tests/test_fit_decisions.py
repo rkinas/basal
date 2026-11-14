@@ -148,6 +148,21 @@ def test_no_label_leaks_across_fit_gate_and_final(tmp_path):
         assert base[s]["status"] == "kept" and gated[s]["status"] == "refused"
 
 
+def test_each_folds_threshold_is_fitted_without_its_own_labels():
+    """Cross-validation sweeps each fold's threshold on the other four folds: the held-out fold's labels never move
+    it (and the same flips do move thresholds of folds that train on them, so the check can see a leak)."""
+    rows = [r for r in noul_rows(600) if fd.split_of(r, False) == "fit"]
+    per_fold = {x["fold"]: x["candidate"] for x in fd.cross_validate("noul", rows)[2]}
+    assert len(per_fold) == fd.FOLDS and all("threshold" in c for c in per_fold.values())
+    moved = 0
+    for f in range(fd.FOLDS):
+        flipped = [dict(r, gold=1 - r["gold"]) if fd.fold_of(r) == f else r for r in rows]
+        again = {x["fold"]: x["candidate"] for x in fd.cross_validate("noul", flipped)[2]}
+        assert again[f] == per_fold[f], f
+        moved += sum(again[g] != per_fold[g] for g in per_fold if g != f)
+    assert moved >= fd.FOLDS
+
+
 # -- bootstrap and Holm ----------------------------------------------------------------------------------------------
 def test_identical_outputs_give_an_exact_zero_gain_and_no_retention():
     s = fd.summary_of([0] * 50, [f"g{i % 7}" for i in range(50)], 1000, 0, "x")

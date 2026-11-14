@@ -471,8 +471,8 @@ def cross_validate(space_type, fit_rows):
             continue
         train = [r for g, rs in folds.items() if g != f for r in rs]
         rule = candidate(space_type, train) if train else base
-        per_fold.append({"fold": f, "n": len(held), "baseline": sum(correct(base, r) for r in held),
-                         "changed": sum(correct(rule, r) for r in held)})
+        per_fold.append({"fold": f, "n": len(held), "candidate": rule.parameters,
+                         "baseline": sum(correct(base, r) for r in held), "changed": sum(correct(rule, r) for r in held)})
     return sum(x["baseline"] for x in per_fold), sum(x["changed"] for x in per_fold), per_fold
 
 
