@@ -121,6 +121,7 @@ NOT_IN_SIGNATURE = {
     "prepared": "the compiled kernels of an earlier start",
     "fp8_experimental": "allows --mode fp8 for a model shape; the computation is the mode's",
     "strict_calibration": "refuses a calibration at start; the temperatures served are in the signature",
+    "decision_rules": "the rules a question may select; every probability is served as without them",
     "ollama_url": _ADDRESS, "llamacpp_url": _ADDRESS, "think_url": _ADDRESS, "think_python": _ADDRESS,
     "think_memory": _ADDRESS, "think_log": _ADDRESS,
     "name": _NOT_COMPUTED, "log_decisions": _NOT_COMPUTED, "log_requests": _NOT_COMPUTED,
