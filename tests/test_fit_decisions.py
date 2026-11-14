@@ -466,6 +466,28 @@ def test_labelled_input_refusals(tmp_path):
     assert "line 3" in str(e.value)
 
 
+def test_duplicate_json_keys_are_refused_in_labelled_input_and_rows(tmp_path):
+    q = json.dumps({"type": "noul", "instructions": "?", "answer_space": "s", "gold": "yes"})
+    lines = ['{"state": "s", "questions": {"a": %s, "a": %s}}' % (q, q),  # a decision would be dropped
+             '{"state": "s", "state": "t", "questions": {"a": %s}}' % q,
+             '{"state": "s", "questions": {"a": {"type": "noul", "gold": "yes", "gold": "no", "answer_space": "s"}}}']
+    for i, line in enumerate(lines):
+        path = tmp_path / f"d{i}.jsonl"
+        path.write_text(line + "\n", encoding="utf-8")
+        with pytest.raises(fd.FitError, match="line 1: not JSON \\(duplicate key") as e:
+            fd.read_labelled(str(path), "train")
+        assert "1 problem" in str(e.value)
+    good = noul_rows(30)
+    row_text = json.dumps(good[0])
+    for i, bad in enumerate([row_text.replace('"gold": ', '"gold": 1, "gold": ', 1),
+                             json.dumps(HEADER).replace('"deterministic"', '"format": "x", "deterministic"', 1)]):
+        text = (json.dumps(HEADER) + "\n" + bad + "\n") if i == 0 else (bad + "\n" + row_text + "\n")
+        path = tmp_path / f"rows{i}.jsonl"
+        path.write_text(text, encoding="utf-8")
+        with pytest.raises(SystemExit, match="duplicate key"):
+            fd.main(["fit", "--from-rows", str(path), "--out", str(tmp_path / "x.json")])
+
+
 def test_labelled_decisions_carry_the_servers_schema_and_send_no_labels(tmp_path):
     recs = [labelled_line(0, 0.8), labelled_line(1, 0.2, lang="en"), {"state": "Termin minął.", "facts": "auto",
             "questions": {"late": {"type": "noul", "instructions": "Czy płatność jest spóźniona?",

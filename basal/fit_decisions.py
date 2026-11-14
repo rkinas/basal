@@ -84,6 +84,12 @@ def problems(errors, what):
 
 
 # -- input ---------------------------------------------------------------------------------------------------------
+def strict_json(line):
+    """One JSON line; a key given twice in an object is a ValueError (json keeps the last one: a labelled question
+    or a row's field would be dropped without a word)."""
+    return json.loads(line, object_pairs_hook=dr._no_duplicates)
+
+
 def space_ok(s):
     return dr._id_ok(s) and not s.startswith(dr.BUILTIN_PREFIX)
 
@@ -108,9 +114,9 @@ def read_labelled(path, part):
         if not line.strip():
             continue
         try:
-            rec = json.loads(line)
-        except json.JSONDecodeError as e:
-            errors.append(f"line {n}: not JSON ({e.msg})")
+            rec = strict_json(line)
+        except ValueError as e:
+            errors.append(f"line {n}: not JSON ({getattr(e, 'msg', e)})")
             continue
         if not isinstance(rec, dict) or "state" not in rec or not isinstance(rec.get("questions"), dict) \
                 or not rec["questions"]:
@@ -317,9 +323,9 @@ def load_rows(path):
     if not lines:
         raise FitError(f"{path}: empty")
     try:
-        header = json.loads(lines[0][1])
-    except json.JSONDecodeError as e:
-        raise FitError(f"{path}: line {lines[0][0]}: not JSON ({e.msg})") from None
+        header = strict_json(lines[0][1])
+    except ValueError as e:
+        raise FitError(f"{path}: line {lines[0][0]}: not JSON ({getattr(e, 'msg', e)})") from None
     if not isinstance(header, dict) or header.get("format") != ROWS_FORMAT \
             or not isinstance(header.get("inference_signature"), dict) \
             or any(k not in header["inference_signature"] for k in dr.SIGNATURE_FIELDS):
@@ -328,9 +334,9 @@ def load_rows(path):
     rows, errors = [], []
     for n, line in lines[1:]:
         try:
-            r = json.loads(line)
-        except json.JSONDecodeError as e:
-            errors.append(f"line {n}: not JSON ({e.msg})")
+            r = strict_json(line)
+        except ValueError as e:
+            errors.append(f"line {n}: not JSON ({getattr(e, 'msg', e)})")
             continue
         why = row_problem(r)
         if why:
