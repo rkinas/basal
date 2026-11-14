@@ -511,13 +511,33 @@ def holm(ps):
 
 # -- fit -----------------------------------------------------------------------------------------------------------
 def conditions_of(rs):
-    """The request conditions of a space's rows -> (the one value, None) or (None, why: they differ)."""
+    """The request conditions of a space's FIT and GATE rows -> (the one value, None) or (None, why: they differ, or
+    there are none). FINAL rows never take part: they are checked against it once the fit is done (check_final)."""
+    if not rs:
+        return None, "no FIT or GATE decisions"
     seen = {json.dumps(r["request"], sort_keys=True) for r in rs}
     if len(seen) == 1:
         return rs[0]["request"], None
-    return None, ("its requests differ in " + ", ".join(
+    return None, ("its FIT and GATE requests differ in " + ", ".join(
         k for k in dr.REQUEST_FIELDS if len({json.dumps(r["request"][k]) for r in rs}) > 1)
         + " (a rule applies to requests asked one way)")
+
+
+def check_final(records):
+    """FINAL rows asked otherwise than their space's FIT and GATE rows (another facts mode, early-exit policy or media):
+    its rule could never be served on them, so FINAL cannot report it -> FitError listing them."""
+    errors = []
+    for space, rec in sorted(records.items()):
+        for r in rec["parts"]["final"]:
+            diff = [k for k in dr.REQUEST_FIELDS if r["request"][k] != rec["request"][k]]
+            if diff:
+                errors.append(f"{r['part']} line {r['line']}, question {r['question']!r} (answer space {space!r}): "
+                              + ", ".join(f"{k} {json.dumps(r['request'][k])}" for k in diff)
+                              + ", its FIT and GATE requests: " + ", ".join(f"{k} {json.dumps(rec['request'][k])}"
+                                                                          for k in diff))
+    if errors:
+        raise problems(errors, "FINAL decisions asked otherwise than their rule was fitted on (it could never be "
+                               "served on them)")
 
 
 def fit_spaces(rows, a):
@@ -531,12 +551,12 @@ def fit_spaces(rows, a):
             raise FitError(f"answer space(s) {', '.join(map(repr, only[:10]))} are in the test data only")
     spaces, records, refused = spaces_of(rows), {}, {}
     for space, rs in sorted(spaces.items()):
-        cond, why = conditions_of(rs)
+        parts = {p: [r for r in rs if split_of(r, with_test) == p] for p in ("fit", "gate", "final")}
+        cond, why = conditions_of(parts["fit"] + parts["gate"])
         if why:
             refused[space] = why
             continue
         t = rs[0]["type"]
-        parts = {p: [r for r in rs if split_of(r, with_test) == p] for p in ("fit", "gate", "final")}
         fit_rows = parts["fit"]
         n_groups, golds = len({group_key(r) for r in fit_rows}), {r["gold"] for r in fit_rows}
         rec = {"type": t, "schema_hash": rs[0]["schema_hash"], "keys": rs[0]["keys"], "request": cond, "parts": parts,
@@ -766,6 +786,7 @@ def cmd_fit(a):
     if not any(r["part"] == "train" for r in rows):
         raise FitError("no training rows to fit on (rows of an evaluation hold test rows only)")
     records, tests, refused, with_test = fit_spaces(rows, a)
+    check_final(records)
     data = rules_data(records, header, a, sources, tests, refused, with_test)
     write_json(a.out, data, indent=1)
     frozen = dr.load(a.out)  # FINAL reads the file as served, once

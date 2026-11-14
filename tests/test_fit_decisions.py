@@ -197,12 +197,17 @@ def test_a_real_gain_is_kept_and_no_gain_keeps_the_baseline():
     assert {t["name"] for t in tests} <= {"bundle:noul", "bundle:score"} and refused == {}
 
 
-def test_bundles_are_per_type_and_all_or_nothing():
-    # two noul spaces whose change wins on FIT: "good" holds on GATE, "bad" loses there (its GATE golds flipped)
+def bundle_rows():
+    """Two noul spaces whose change wins on FIT: "good" holds on GATE, "bad" loses there (its GATE golds flipped); and
+    a score space."""
     good = noul_rows(800, space="good")
     bad = [dict(r, gold=1 - r["gold"]) if fd.split_of(r, False) == "gate" else r
            for r in noul_rows(1600, space="bad", seed=3)]
-    rows = good + bad + score_rows(600)
+    return good + bad + score_rows(600)
+
+
+def test_bundles_are_per_type_and_all_or_nothing():
+    rows = bundle_rows()
     records, tests, _, _ = fd.fit_spaces(rows, args())
     assert [t["name"] for t in tests] == ["bundle:noul", "bundle:score"]
     assert tests[0]["spaces"] == ["bad", "good"] and tests[1]["spaces"] == ["urg"]
@@ -214,6 +219,29 @@ def test_bundles_are_per_type_and_all_or_nothing():
     assert [t["name"] for t in tests] == ["bad", "good", "urg"] and all(t["spaces"] == [t["name"]] for t in tests)
     assert (records["good"]["status"], records["bad"]["status"]) == ("kept", "refused")
     assert "space" not in records["good"]["gate"]
+
+
+FITTED = ("status", "method", "reason", "fit", "cv", "gate", "candidate", "request")
+
+
+def test_final_rows_never_change_the_fit_and_a_final_row_asked_otherwise_fails(tmp_path):
+    rows = bundle_rows()
+    one = next(r for r in rows if r["answer_space"] == "good" and fd.split_of(r, False) == "final")
+    changed = [dict(r, request=dict(COND, facts="auto")) if r is one else r for r in rows]
+    base, tests, refused, _ = fd.fit_spaces(rows, args())
+    got, tests2, refused2, _ = fd.fit_spaces(changed, args())
+    assert refused2 == refused == {} and tests2 == tests
+    for s in base:  # the same FIT / GATE choices and retention: FINAL is never read before the file is frozen
+        assert {k: base[s].get(k) for k in FITTED} == {k: got[s].get(k) for k in FITTED}, s
+    fd.check_final(base)
+    with pytest.raises(fd.FitError, match="1 problem") as e:  # a FINAL row its rule could never be served on
+        fd.check_final(got)
+    assert f"line {one['line']}, question 'q'" in str(e.value) and "facts" in str(e.value)
+    out = tmp_path / "R.json"
+    with pytest.raises(SystemExit, match="could never be served"):
+        fd.main(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", changed), "--out", str(out), "--report",
+                 str(tmp_path / "P.json"), "--draws", "500"])
+    assert not out.exists()
 
 
 def test_holm_counts_every_tested_space():
