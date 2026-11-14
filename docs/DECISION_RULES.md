@@ -107,8 +107,10 @@ probable level, not the rounded expected level.
   requests it was fitted on; a request with others is refused (`request_mismatch`).
 - **Text only.** Requests with media are refused (`unsupported_media`).
 - **`noul` and `score` only.** Not `choice`, `multi`, `act`, `tool`, `rank` or the task types (`unsupported_type`).
-- **Not in think mode.** On a `--think auto` server, a request that selects a rule must send `"think": "off"`
-  (`unsupported_think`).
+- **Not in think mode.** A rules file needs a server without `--think`: think mode is in the inference signature, so
+  a `--think auto` server refuses a file fitted without it at start-up (and `basal-fit-decisions` does not collect
+  from a think server). On a `--think auto` server only `builtin:argmax-v1` applies, to a request that sends `"think":
+  "off"` (otherwise `unsupported_think`).
 - **Not on `/v1/decisions`** (400, `code` `unsupported_endpoint`): its answers have no `decision`.
 
 ## Refusals
@@ -125,7 +127,7 @@ On `/v1/systemone` and `/v1/basal` a refused rule answers HTTP 422 before any en
 | `unsupported_type` | not a `noul` or `score` question |
 | `invalid_selector` | `decision_rule` is not a non-empty string |
 | `unsupported_media` | the request has media |
-| `unsupported_think` | a think server, and the request does not send `"think": "off"` |
+| `unsupported_think` | `builtin:argmax-v1` on a `--think auto` server, and the request does not send `"think": "off"` |
 | `unsupported_routing` | through basal-router with `--blend`, `--escalate` or `--fallback` |
 | `rules_mismatch` | through basal-router, whose replicas do not all serve the same rules |
 

@@ -30,8 +30,9 @@ export interface SetAndAbstain {
 export interface DecisionRuleSelector {
   /** A rule of the server's --decision-rules file, or "builtin:argmax-v1" (the most probable answer; needs no file).
    *  Refused with 422 and a `decision_rules_code` for an unknown rule, a question or request conditions it was not
-   *  fitted on, media, think (unless the request sends think "off"), and a router's blend, cascade or fallback. On
-   *  /v1/decisions (OpenAI's shape) a selector is refused with 400 and code `unsupported_endpoint`. */
+   *  fitted on, media, and a router's blend, cascade or fallback; a --think auto server serves no rules file and
+   *  applies builtin:argmax-v1 only to a request that sends think "off". On /v1/decisions (OpenAI's shape) a
+   *  selector is refused with 400 and code `unsupported_endpoint`. */
   decision_rule?: string;
 }
 
