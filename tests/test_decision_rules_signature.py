@@ -263,3 +263,69 @@ def test_serving_numerics_are_reported_and_not_compared(tmp_path, start, monkeyp
     assert plain["serving_numerics"]["graph_memory_gb"] is None
     assert dr.inference_signature(plain) == dr.inference_signature(sized)
     assert start("--mode", "eager", "--model", str(md))["serving_numerics"]["graph_shapes"] is None
+
+
+# -- the start-up check on the whole signature -----------------------------------------------------------------------
+def fitted_on(path, entry):
+    """A rules file fitted on the serving whose GET /v1/models entry this is."""
+    rules_file(path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["inference_signature"] = dr.inference_signature(entry)
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def test_a_gguf_server_loads_rules_fitted_on_it(tmp_path, start):
+    """--mode gguf: the start-up check reads the whole signature (the GGUF file's content digest), so rules fitted on
+    the same serving load."""
+    md, gguf = model(tmp_path, "m"), tmp_path / "weights.gguf"
+    gguf.write_bytes(b"gguf weights")
+    argv = ["--mode", "gguf", "--gguf", str(gguf), "--model", str(md)]
+    entry = start(*argv)
+    assert entry["gguf"] == server_module.path_digest(gguf)
+    loaded = start(*argv, "--decision-rules", fitted_on(tmp_path / "RULES.json", entry))
+    assert loaded["decision_rules"]["id"] == "r"
+
+
+def test_a_think_server_refuses_rules_fitted_without_think(tmp_path, start):
+    """think is in the signature: rules fitted on a server without --think are refused by a --think auto server at
+    start-up, as its GET /v1/models entry says think."""
+    md = model(tmp_path, "m")
+    plain = start("--mode", "eager", "--model", str(md))
+    rules = fitted_on(tmp_path / "RULES.json", plain)
+    with pytest.raises(SystemExit, match="signature_mismatch") as e:
+        start("--mode", "eager", "--model", str(md), "--think", "auto", "--decision-rules", rules)
+    assert "think" in str(e.value)
+
+
+def test_the_device_is_the_one_the_backend_resolved(tmp_path, start, monkeypatch):
+    """--mode mps reads on MPS unless --device says otherwise (BASAL_DEVICE does not change it): the signature's device
+    is the backend's resolved device, so rules fitted on MPS are refused on the CPU."""
+    from types import SimpleNamespace
+
+    from basal import engine
+    md = model(tmp_path, "m")
+    monkeypatch.setenv("BASAL_DEVICE", "cpu")
+    monkeypatch.setattr(engine.torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(engine, "recurrent_layers", lambda *_: None)
+
+    def no_weights(self, model_dir, dtype, device, **_):  # (EagerBackend's own device, without its weights)
+        Kept.__init__(self)
+        self.model, self.g4, self.dev = SimpleNamespace(config=SimpleNamespace()), None, engine.torch.device(device)
+    monkeypatch.setattr(engine.EagerBackend, "__init__", no_weights)
+
+    class MPS(Kept):  # (MPSBackend's resolution of its device)
+        def __init__(self, *args, **kw):
+            engine.MPSBackend.__init__(self, *args, **kw)
+
+        def _init_packing(self, dev, shared):
+            self.dev = dev
+    monkeypatch.setattr(server_module, "MPSBackend", MPS)
+    on_mps = start("--mode", "mps", "--model", str(md), server=True)
+    on_cpu = start("--mode", "mps", "--model", str(md), "--device", "cpu", server=True)
+    assert (on_mps.backend.dev.type, on_cpu.backend.dev.type) == ("mps", "cpu")
+    a, b = models_entry(on_mps, "mps"), models_entry(on_cpu, "mps")
+    assert (a["device"], b["device"]) == ("mps", "cpu")
+    with pytest.raises(SystemExit, match="signature_mismatch"):
+        start("--mode", "mps", "--model", str(md), "--device", "cpu", "--decision-rules",
+              fitted_on(tmp_path / "RULES.json", a))

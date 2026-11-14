@@ -1405,7 +1405,7 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         "gguf": path_digest(g("gguf")) if kind == "gguf" else None,
         "ollama_model": g("ollama_model") if kind == "ollama" else None,
         "dtype": g("dtype", "bfloat16") if kind in DTYPE_KINDS else None,
-        "device": (g("device") or default_device()) if kind in ("eager", "mps") else None,
+        "device": device_of(backend, g("device")) if kind in ("eager", "mps") else None,
         "vllm_fast_prefill": g("vllm_fast_prefill", "auto") if kind == "vllm" else None,
         "eager_forward": g("eager_forward") if kind == "eager" else None,
         "eager_attn": g("eager_attn", "math") if kind == "eager" else None,
@@ -1432,6 +1432,15 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         "exit_heads": path_digest(g("exit_heads") or (Path(md) / "exit_heads" if md is not None else None))
         if kind == "exit" else None,
         "early_exit_default": g("early_exit", "off") if kind == "exit" else None}
+
+
+def device_of(backend, device=None):
+    """The device type an engine runs on: its backend's resolved device (.dev: --device, else the engine's own choice,
+    such as MPSBackend's MPS whatever BASAL_DEVICE says), else --device or default_device()."""
+    dev = getattr(backend, "dev", None)
+    if dev is not None:
+        return torch.device(dev).type
+    return torch.device(device or default_device()).type
 
 
 def long_lane_signature(a, long_tokens):
@@ -1526,9 +1535,8 @@ def check_rules_signature(rules, path, entry):
     serving: another model, adapter, mode, quantisation, layout, option orders, calibration, engine version, ..."""
     try:
         rules.check_signature(decision_rules.inference_signature(entry))
-    except decision_rules.DecisionRulesError as e:
-        hint = "; fit the rules on this serving with basal-fit-decisions" if e.code == "signature_mismatch" else ""
-        raise SystemExit(f"--decision-rules {path}: {e} ({e.code}){hint}") from None
+    except decision_rules.DecisionRulesError as e:  # (its message names the fields and says to fit again)
+        raise SystemExit(f"--decision-rules {path}: {e} ({e.code})") from None
 
 
 def refuse_backend(path, sig):
@@ -2258,8 +2266,8 @@ class Server:
         # --decision-rules (experimental): the file read and validated before any weights are; its inference signature
         # is checked against this server's GET /v1/models entry once the engine and calibration are known
         rules = load_decision_rules(a.decision_rules) if getattr(a, "decision_rules", None) else None
-        if rules is not None:  # (weights another server holds: refused before anything is started)
-            refuse_backend(a.decision_rules, {"mode": a.mode})
+        if rules is not None and a.mode in decision_rules.REMOTE_MODES:  # (weights another server holds: refused
+            refuse_backend(a.decision_rules, {"mode": a.mode})  # before anything is started; the rest at the end)
         # --adapter: read (and refused when it is not a plain LoRA) before any weights are downloaded
         self.adapter = adapter_module.read(a.adapter) if getattr(a, "adapter", None) else None
         if self.adapter and adapter_refused_kind(kind, a.quant or quant):

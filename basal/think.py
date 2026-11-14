@@ -193,9 +193,10 @@ class ThinkServer(Server):
         self.sidecar = Sidecar(weights, adapter, a.think_python, a.think_memory, a.think_max_len,
                                deterministic=a.deterministic, url=a.think_url, log=a.think_log)
         self.sidecar.wait_ready()
+        # (GET /v1/models: before Server.__init__, whose --decision-rules check reads the whole signature)
+        self.think_signature = think_signature(a, md, weights, adapter)
         super().__init__(a)
         self.think_cal, self.think_cal_name = think_calibration(md, a.think_calibration)
-        self.think_signature = think_signature(a, md, weights, adapter)  # (GET /v1/models)
         if self.think_cal:
             check_calibration(self.think_cal, self.fmt, self.think_cal_name)
         self.think_tokens = a.think_tokens
