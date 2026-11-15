@@ -159,8 +159,9 @@ benchmarking a GPU.
   such a model is served with SOAM off (`--soam` defaults to off for it; `--soam on` is refused) and without
   `--state-cache-gb` / `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward) or the CUDA graph
   engine (`fast`, `fast-nocompile`: every prompt a plain row of its own, the math kernel in the global layers; not
-  with `--batches compact`, `--lean`, `--template-prefix` or `--long-lane`). `--reread` is refused too: it reads the
-  state twice (the state_twice layout), which a two-way model was not trained on. `/v1/models` reports the limits.
+  with `--batches compact`, `--lean`, `--template-prefix`, `--long-lane` or `--global-attn triton`). `--reread` is
+  refused too: it reads the state twice (the state_twice layout), which a two-way model was not trained on.
+  `/v1/models` reports the limits.
 - **Isolated options** (basal.json `"option_isolation": true`, a Gemma 4 model trained so): each option is read in a
   block of its own, after the state and the question but not after the other options, and every block starts at the
   same position; the answer reads all the blocks. The options are then read as a set: apart from its code, an option's

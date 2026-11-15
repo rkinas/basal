@@ -231,6 +231,8 @@ def test_graph_two_way_refusals(tmp_path):
     assert graph_two_way_refused(tmp_path) is None
     assert "--state-cache-gb, --batches compact" in graph_two_way_refused(tmp_path, state_cache_gb=1,
                                                                             batches="compact")
+    assert "--global-attn triton" in graph_two_way_refused(tmp_path, global_attn="triton")
+    assert graph_two_way_refused(tmp_path, global_attn="flex") is None
 
 
 def padded_masks(m, valid):

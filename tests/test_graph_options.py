@@ -27,6 +27,8 @@ GEMMA = {"model_type": "gemma4"}
 
 @pytest.mark.parametrize("cfg, basal, kw, why", [
     (GEMMA, {"two_way": True}, dict(state_cache_gb=2), "--state-cache-gb"),
+    # a two-way model's global layers run the math kernel: --global-attn triton is refused before the weights load
+    (GEMMA, {"two_way": True}, dict(global_attn="triton"), "--global-attn triton: not with a two-way model"),
     (LLAMA, None, dict(quant="fp8", fp8_scaling="block"), "--fp8-scaling block: --mode fp8 with basal-omni"),
     (LLAMA, None, dict(quant="int8"), "--mode int8"),
     (GEMMA, None, dict(compile="layer"), "--compile-scope layer: the bf16 Llama forward only, not Gemma 4"),

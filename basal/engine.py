@@ -1193,12 +1193,17 @@ def graph_prefix_refused(model_dir, prefix=False, batches="default", readout_lay
 
 
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
-                          readout_layer="off", template="off"):
+                          readout_layer="off", template="off", global_attn="flex"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
-    Gemma 4 models only, and none of the features that share or cache what a prompt reads before its question."""
+    Gemma 4 models only, none of the features that share or cache what a prompt reads before its question, and not
+    --global-attn triton (its global layers run the math kernel, the one that takes a two-way mask; Gemma4Graph
+    refuses triton there too, but only after the weights load)."""
     from .gemma4_graph import is_gemma4_dir
     if not is_gemma4_dir(model_dir):
         return "two-way reading (basal.json \"two_way\") runs for Gemma 4 models only"
+    if global_attn == "triton":
+        return ("--global-attn triton: not with a two-way model (its global layers read each prompt both ways, with "
+                "the math kernel; the triton kernel is causal only)")
     opts = [name for name, on in (("--state-cache-gb", state_cache_gb), ("--prefix-cache on", prefix),
                                   ("--batches compact", batches == "compact"), ("--lean", lean),
                                   ("--tree flex", tree == "flex"), ("--readout-layer on", readout_layer == "on"),
@@ -1292,7 +1297,7 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         raise ValueError("--state-cache-dir: models read one way only (not two-way, dual or prefix-bidirectional)")
     if two_way:
         why = graph_two_way_refused(model_dir, 0 if pb else state_cache_gb, prefix, batches, lean, tree, readout_layer,
-                                    template)
+                                    template, global_attn)
         if why:
             raise ValueError(f"{model_dir}: {why}")
         batches = "default" if batches == "auto" else batches
