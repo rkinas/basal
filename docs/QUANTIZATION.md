@@ -369,9 +369,11 @@ basal-serve --model Remek/basal-omni-1.0-ultra --mode fp8 --quant-load cpu --gra
 
 ## Qwen3.5 in block FP8 with vLLM (experimental, 3.0)
 
-The CUDA graph engine has no FP8 for Qwen3.5 (Gated DeltaNet) models such as basal-omni-pico: it refuses `--mode fp8`
-and `--mode nvfp4` for them before loading. `--mode vllm` serves a Qwen3.5 checkpoint written in Qwen's own block-FP8
-format instead, the format of Qwen's FP8 releases (such as `Qwen/Qwen3.5-27B-FP8`). It is experimental and opt-in, and
+The CUDA graph engine's own FP8 for Qwen3.5 (Gated DeltaNet) models such as basal-omni-pico is experimental: see
+[Qwen3.5 in FP8 at load time](#qwen35-in-fp8-at-load-time-30). Plain `--mode fp8` serves only a shape that passed its
+gate, and none has yet; `--fp8-experimental on` serves the others. `--mode nvfp4` and `--mode int8` are refused for
+these models before loading. `--mode vllm` is the other path: it serves a Qwen3.5 checkpoint written in Qwen's own
+block-FP8 format, the format of Qwen's FP8 releases (such as `Qwen/Qwen3.5-27B-FP8`). It is experimental and opt-in, and
 no basal model ships in it: you write the port from a bf16 checkpoint with the script below. It saves memory, it is
 not faster at 4B, and it changes more decisions than bf16 does.
 
