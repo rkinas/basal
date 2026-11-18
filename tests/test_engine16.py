@@ -889,6 +889,7 @@ def test_fp8_quantisation_leaves_inductors_settings_alone(monkeypatch):
                       ("torchao.prototype", types.ModuleType("torchao.prototype")), ("torchao.prototype.mx_formats", mx)):
         monkeypatch.setitem(sys.modules, name, mod)
     model = types.SimpleNamespace(model="decoder")
+    monkeypatch.setattr(engine, "TORCHAO_VERSION", [])
     engine.quantize(model, "fp8")
     engine.quantize(model, "nvfp4")
     assert made == [("Float8DynamicActivationFloat8WeightConfig", {"granularity": "row", "set_inductor_config": False}),

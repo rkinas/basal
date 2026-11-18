@@ -422,3 +422,14 @@ def test_saved_rows_keep_the_serving_identity_of_the_fit(tmp_path, monkeypatch):
     assert fitted[0]["adapter"] == "stub-adapter@sha256:abc" and fitted[0]["revision"] == "a" * 40
     for field in ("layout", "adapter", "revision"):
         assert fitted[1][field] == fitted[0][field], field
+
+
+@pytest.mark.parametrize("adverse_cert", [False, True])
+def test_fallback_fit_requires_independent_non_worsening_cert(adverse_cert):
+    rows = set_rows(600)
+    positive = [row for row in rows if not is_cert(row["group"])]
+    if adverse_cert:
+        positive += [dict(row, gold=[]) for row in rows if is_cert(row["group"])]
+    decision = fit_fallback(positive, 1.0)["ls"]
+    assert decision["fit_candidate"] is not None
+    assert decision["cert_accepted"] is False and decision["fallback_threshold"] is None

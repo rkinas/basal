@@ -467,7 +467,8 @@ def test_fuse_adapter_writes_a_merged_checkpoint(tmp_path, monkeypatch, capsys):
     (md / "CALIBRATION.json").write_text("{}", encoding="utf-8")  # the base model's: not the merged model's
     ad = write_adapter(tmp_path / "edu", "peft", deltas())
     ident = adapter_module.identity(ad)
-    fitted = {"model": "Remek/basal", "revision": "0123456789abcdef", "model_files": "fedcba9876543210",
+    from basal.server import model_content_id
+    fitted = {"model_content": model_content_id(md), "model": "Remek/basal", "revision": "0123456789abcdef", "model_files": "fedcba9876543210",
               "adapter": ident, "data": "cal.jsonl"}
     (ad / "CALIBRATION.json").write_text(json.dumps(dict(SHIPPED, fitted_on=fitted)), encoding="utf-8")
     stale = dict(fitted, adapter="edu@000000000000")  # fitted with an older version of the adapter
@@ -476,14 +477,14 @@ def test_fuse_adapter_writes_a_merged_checkpoint(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["basal-fuse-adapter", "--model", str(md), "--adapter", str(ad), "--out", str(out)])
     adapter_module.main()
     printed = capsys.readouterr().out
-    assert f"fused 2 layers of edu into {out}" in printed and "CALIBRATION.mlx.json was fitted with another" in printed
+    assert f"fused 2 layers of edu into {out}" in printed and "CALIBRATION.mlx.json does not match" in printed
     adapter_module.merge_torch(m, adapter_module.read(ad))
     fused = AutoModelForCausalLM.from_pretrained(out, dtype=torch.bfloat16)
     for k, v in m.state_dict().items():
         assert torch.equal(fused.state_dict()[k], v), k
     assert (out / "tokenizer_config.json").exists() and not (out / "CALIBRATION.mlx.json").exists()
     cal = json.loads((out / "CALIBRATION.json").read_text(encoding="utf-8"))
-    assert cal["fitted_on"] == {"model": "fused", "data": "cal.jsonl", "fused_from": f"Remek/basal@0123456789ab+{ident}"}
+    assert cal["fitted_on"] == {"model_content": model_content_id(out), "model": "fused", "data": "cal.jsonl", "fused_from": f"Remek/basal@0123456789ab+{ident}"}
     assert cal["thresholds"] == SHIPPED["thresholds"]
     # served as its own model, the copied file belongs to it
     assert server_module.calibration_mismatch(cal, str(out), out) is None

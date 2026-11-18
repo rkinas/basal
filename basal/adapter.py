@@ -362,10 +362,14 @@ def fused_copy(md, ad):
     return out
 
 
-def fused_calibration(cal, ad, out):
+def fused_calibration(cal, ad, out, source=None):
     """An adapter's calibration file for the merged checkpoint `out`: fitted_on names the merged model (no revision, no
     model files, no adapter) and keeps the origin as fused_from; None for a file fitted with another adapter (or
     none)."""
+    from .server import UNVALIDATED_OUT, calibration_mismatch, model_content_id
+    if source is not None and any(cal.get(k) for k in UNVALIDATED_OUT):
+        if calibration_mismatch(cal, str(source), source, adapter=ad):
+            return None
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return cal  # not written by basal-calibrate: copied as it is
@@ -373,6 +377,8 @@ def fused_calibration(cal, ad, out):
         return None
     origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "")
     fitted = {k: v for k, v in fitted.items() if k not in ("revision", "model_files", "adapter")}
+    fitted["model_content"] = model_content_id(out)
+    fitted.pop("model_weights", None)
     return dict(cal, fitted_on=dict(fitted, model=Path(out).resolve().name, fused_from=f"{origin}+{ad.identity}"))
 
 
@@ -402,9 +408,9 @@ def main():
     check_space(md, out, f"--out {out}: the merged checkpoint has the size of the model's weights")
     n = fuse_checkpoint(md, ad, out)
     for f in sorted(ad.path.glob("CALIBRATION*.json")):  # fitted with this adapter
-        cal = fused_calibration(json.loads(read_text(f)), ad, out)
+        cal = fused_calibration(json.loads(read_text(f)), ad, out, source=md)
         if cal is None:
-            print(f"basal-fuse-adapter: {f.name} was fitted with another adapter than {ad.identity}: not copied")
+            print(f"basal-fuse-adapter: {f.name} does not match the source weights and adapter {ad.identity}: not copied")
         else:
             (out / f.name).write_text(json.dumps(cal, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"fused {n} layers of {ad.name} into {out}")

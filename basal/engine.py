@@ -1130,7 +1130,7 @@ def compile_llama(fn, deterministic=False, **kw):
     cast of the SiLU product) differed per process: on an RTX PRO 6000 every start of basal-2.0-mini landed in one of
     two answer sets (4 of 36 gate answers identical between them); this option keeps it off whatever turns it on."""
     if os.environ.get("BASAL_POINTWISE_AUTOTUNE") == "1":
-        return torch.compile(fn, options=compile_key(), **kw)
+        return torch.compile(fn, options=compile_key(), **kw) if TORCHAO_VERSION else torch.compile(fn, **kw)
     options = {"triton.autotune_pointwise": False}
     if deterministic:
         options["deterministic"] = True

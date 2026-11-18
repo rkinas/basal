@@ -272,15 +272,21 @@ def _trim(text, a, b):
     return a, b
 
 
-def span_candidates(text, a, b, cap=None):
+def span_candidates(text, a, b, cap=None, *, with_status=False):
     """Candidate values inside text[a:b] as (start, end): the parts between separators (, ; | tab, and after a colon),
     then runs of up to L words (L as large as the cap allows, at most 8), each trimmed of punctuation, deduplicated."""
     cap = cap or MAX_CODES
-    out, seen = [], set()
+    out, seen, capped = [], set(), False
 
     def add(s, e):
+        nonlocal capped
+        if capped:
+            return
         s, e = _trim(text, s, e)
-        if e > s and text[s:e] not in seen and len(out) < cap and any(ch.isalnum() for ch in text[s:e]):
+        if e > s and text[s:e] not in seen and any(ch.isalnum() for ch in text[s:e]):
+            if len(out) >= cap:
+                capped = True
+                return
             seen.add(text[s:e])
             out.append((s, e))
     for m in re.finditer(r"[^,;|\t\n]+", text[a:b]):
@@ -294,7 +300,7 @@ def span_candidates(text, a, b, cap=None):
     for i in range(len(words)):
         for j in range(i, min(len(words), i + L)):
             add(words[i][0], words[j][1])
-    return out
+    return (out, capped) if with_status else out
 
 
 def second_round(out, body, plans, max_options=255):
@@ -334,8 +340,8 @@ def span_question(p, path, spec, state, line, max_options=255):
     """A text field's line (its line decision's choice "L<i>") -> (the candidate spans of that line, the span decision
     over them; None when there is at most one candidate: nothing to choose)."""
     a, b = p["regions"][int(line[1:])]
-    cands = span_candidates(state, a, b, max_options - 1)
-    if len(cands) >= max_options - 1:
+    cands, capped = span_candidates(state, a, b, max_options - 1, with_status=True)
+    if capped:
         p.setdefault("capped_fields", set()).add(path)
     if not cands:
         return cands, None
