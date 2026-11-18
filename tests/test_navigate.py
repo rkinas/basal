@@ -295,3 +295,17 @@ def test_search_warns_when_its_order_shares_no_state_a_disk_tier_keeps(tmp_path,
 def test_pinned_page_keeps_all_its_passages_past_page_cap():
     nav = Navigator(Client(passport), Tree(NODES), final={"per_page": [[1, 1]]})
     assert nav.cap(["p3#1", "p3#2"], {"p3": 0}, keep=["p3"]) == ["p3#1", "p3#2"]
+
+
+def test_multiple_kinds_preserve_each_choice_order_when_screen_scores_disagree():
+    class Judged:
+        def request(self, body):
+            ranks = {"topic": [("t2", .1, .9), ("t1", .99, .1)], "page": [("p1", .7, .8)]}
+            assert set(body["questions"]) == set(ranks)
+            return {"answers": {kind: {"ranking": [{"key": key, "score": score, "choice": choice}
+                                                   for key, score, choice in rows]}
+                                for kind, rows in ranks.items()}, "usage": {"requests": 1}}
+
+    nav = Navigator(Judged(), Tree(NODES))
+    ranked, count = nav.ask("query", "en", "question", {"topic": ["t1", "t2"], "page": ["p1"]}, 8, top=2)
+    assert [key for key, _, _ in ranked] == ["p1", "t2", "t1"] and count == 1
