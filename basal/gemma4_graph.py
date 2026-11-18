@@ -32,6 +32,7 @@ Attention is causal for text; the bidirectional attention of image tokens (use_b
 not used here, since this path takes text only (media run in the eager backend).
 """
 from collections import namedtuple
+from functools import lru_cache
 
 import torch
 import torch.nn.functional as F
@@ -80,7 +81,6 @@ def is_gemma4_dir(model_dir, strict=False):
         return False
 
 
-from functools import lru_cache
 
 
 @lru_cache(maxsize=None)
