@@ -341,3 +341,15 @@ def test_sidecar_identity_includes_between_sample_regions(tmp_path):
         f.seek(2 << 20)
         f.write(b"1")
     assert server_module.path_digest(sidecar) != first
+
+
+def test_legacy_signature_distinguishes_a_new_whole_root_deployment(tmp_path):
+    path = rules_file(tmp_path / "old.json")
+    data = json.loads(path.read_text())
+    sig = data["inference_signature"]
+    sig.pop("state_cache_match")
+    path.write_text(json.dumps(data))
+    rules = dr.load(path)
+    assert rules.signature["state_cache_match"] is None
+    with pytest.raises(dr.DecisionRulesError, match="state_cache_match"):
+        rules.check_signature(dict(rules.signature, state_cache_match="whole"))

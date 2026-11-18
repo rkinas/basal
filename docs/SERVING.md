@@ -1165,3 +1165,5 @@ its cost.
 describe *your* workload, write a JSONL file with a few hundred items in the same simple format (`{"state": ...,
 "question": ..., "options": [...], "gold": <index>}`, `gold` optional) with realistic state lengths, and pass it with
 `--questions my_items.jsonl`.
+
+For uncalibrated native graph serving with a state cache, `--state-cache-match whole --no-calibration` reuses identical tokenized roots. It computes an edited root from its beginning and isolates its disk entries. Use this when partial-prefix reuse could make a probability depend on earlier traffic. Pin the captured graph record separately.
