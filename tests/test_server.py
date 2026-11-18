@@ -688,3 +688,11 @@ def test_explicit_batch_must_admit_work(invalid):
     from basal.server import parser
     with pytest.raises(SystemExit):
         parser().parse_args(["--max-batch", invalid])
+
+
+def test_independent_graph_backend_launch_locks():
+    from basal.engine import GraphBackend
+    a, b = GraphBackend.__new__(GraphBackend), GraphBackend.__new__(GraphBackend)
+    a._init_packing("cpu")
+    b._init_packing("cpu")
+    assert a._launch is not b._launch

@@ -10,7 +10,7 @@ is written); other decoders are refused (NORMS). One temperature is folded (a mo
 calibration has one), or --type / --bucket / --temperature. The folded model's CALIBRATION files keep every other
 temperature as its ratio to the folded one, so basal-serve serves the same probabilities from the folded model with one
 option order (with two orders the mean of the two orders' probabilities is taken after the folded temperature instead of
-before the type's). Thresholds and certificates are on served probabilities and are kept.
+before the type's). Thresholds carry forward for a known single order. Other policies need recertification.
 
     basal-fold-temperature --model Remek/basal-omni-1.0-mini --out mini-folded
     basal-fold-temperature --model ./model --out ./model-T --type noul
@@ -108,6 +108,14 @@ def rescaled(cal, T, out_dir=None, content=None, weights=None):
         out["temperature_defaulted"] = defaulted
     out["temperature_per_bucket"] = {t: {b: float(v) / T for b, v in bs.items()}
                                      for t, bs in (cal.get("temperature_per_bucket") or {}).items()}
+    from .server import UNVALIDATED_OUT, calibration_orders
+    if T != 1.0 and calibration_orders(cal) != 1:
+        removed = [key for key in UNVALIDATED_OUT if key in out]
+        for key in removed:
+            del out[key]
+        if removed:
+            out["recertification_required"] = {"reason": "temperature folded before averaging option orders",
+                                               "orders": calibration_orders(cal), "removed": removed}
     out["temperature_folded"] = float(T) * float(cal.get("temperature_folded", 1.0))
     return out
 

@@ -415,3 +415,11 @@ def test_an_engine_that_reads_fewer_options_builds_task_questions_within_them():
 ])
 def test_extract_one_unambiguous_number(text, lang, value):
     assert parse_number(text, lang=lang) == value
+
+
+def test_sole_header_span_offers_missing_as_second_decision():
+    from basal.tasks import span_question, MISSING
+    state = "Invoice"
+    spans, q = span_question({"regions": [(0,len(state))], "lang": "en", "pre": ""}, "due_date", {}, state, "L0")
+    assert spans == [(0, len(state))]
+    assert list(q["criteria"]) == ["S0", MISSING]

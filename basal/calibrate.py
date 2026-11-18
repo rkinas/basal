@@ -659,22 +659,24 @@ def levels(cs):
 
 def icc(cs, groups):
     """The intraclass correlation of the errors of decisions (confidence, correct) within their groups (one-way ANOVA
-    estimator, clipped to [0, 1]): 0 when no group holds two decisions or there is no error to share. When one claim
+    estimator, clipped to [0, 1]): 0 for singleton groups; maximal dependence when error variation cannot be estimated. When one claim
     or field of a document is wrong the others are likelier wrong too; the bound then counts fewer independent
     decisions (design_effect)."""
     by = defaultdict(list)
     for (_, ok), g in zip(cs, groups):
         by[g].append(0.0 if ok else 1.0)
     N, k = len(cs), len(by)
-    if N == k or k < 2:
+    if N == k:
         return 0.0
+    if k < 2:
+        return 1.0  # one group gives no information on between-group variance
     y = sum(sum(v) for v in by.values()) / N
     ssb = sum(len(v) * (sum(v) / len(v) - y) ** 2 for v in by.values())
     ssw = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) for v in by.values())
     msb, msw = ssb / (k - 1), ssw / (N - k)
     n0 = (N - sum(len(v) ** 2 for v in by.values()) / N) / (k - 1)
     den = msb + (n0 - 1) * msw
-    return min(1.0, max(0.0, (msb - msw) / den)) if den > 0 else 0.0
+    return min(1.0, max(0.0, (msb - msw) / den)) if den > 0 else 1.0
 
 
 def design_effect(cs, groups):
@@ -1044,7 +1046,9 @@ def fit_fallback(sets, T, min_per_set=30):
             continue
         best = max(FALLBACK_GRID, key=lambda t: set_metrics(fit_p, t)["iou"])
         fitted, default = set_metrics(cert_p, best), set_metrics(cert_p, None)
-        out[sid] = dict(e, fallback_threshold=best, method="mean IoU on FIT over a log grid (null: the default rule)",
+        accepted = bool(cert_p) and fitted["iou"] is not None and fitted["iou"] >= default["iou"]
+        out[sid] = dict(e, fallback_threshold=best if accepted else None, fit_candidate=best,
+                        cert_accepted=accepted, method="mean IoU on FIT over a log grid (null: the default rule)",
                         cert={**fitted, **{f"{k}_default": v for k, v in default.items()}})
     return out
 

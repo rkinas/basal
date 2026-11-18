@@ -681,6 +681,10 @@ class Router:
     async def forward(self, path, body, headers):
         """-> (status, content, content type): the request to the replica its pool and state give, then (--escalate)
         its low-confidence questions to the escalation replicas."""
+        if is_multipart(headers.get("content-type")) and (self.levels or self.blends or self.fallback
+                or getattr(self, "certificate", None) is not None or any(k.startswith("script:") for k in self.rings)):
+            why = "multipart cannot be evaluated under the configured router policy; send JSON with inline media"
+            return 422, json.dumps(error_object(path, 422, why, "INVALID_REQUEST")).encode(), "application/json"
         req = parse_body(body)  # read once (None: not a request the replicas take; the replica answers it)
         key = state_key(req)  # (every call of the request goes by its state: the sub-requests keep it)
         if path == "/v1/chat/completions":  # (its state: the last user message, as basal/chat.py reads it)
@@ -940,7 +944,12 @@ class Router:
             st, c2, _ = await self._send(pool, path, json.dumps(sub).encode(), headers, key)
             if st != 200:
                 break
-            r2 = json.loads(c2)
+            try:
+                r2 = json.loads(c2)
+            except (ValueError, UnicodeError):
+                break
+            if not isinstance(r2, dict) or not isinstance(r2.get("answers"), dict):
+                break
             traces, t2 = traces_of(resp), traces_of(r2) or {}
             for q, a in (r2.get("answers") or {}).items():
                 if q in low and isinstance(a, dict):

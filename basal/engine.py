@@ -1821,6 +1821,7 @@ class GraphBackend(EagerBackend):
             causal_sdpa(self.model)
             self._llama_init(merge, quant, lean, tree, compile)
         self.shared = shared and (not self.two_way or bool(self.pb))
+        self._launch = threading.Lock()
         self._wrows = {}
         if batches == "fine":
             self.BATCHES = self.FINE_BATCHES
@@ -1914,6 +1915,7 @@ class GraphBackend(EagerBackend):
         """The packing state of an engine that runs its own forwards over GraphBackend's packing (the prefix trie, SOAM,
         token-budget chunks, the code readout) without GraphBackend.__init__ (mps, gguf, strix, tpu), set explicitly:
         the device, whether prefixes are shared, and none of the CUDA graph engine's caches or readings."""
+        self._launch = threading.Lock()
         self.dev, self.shared, self._wrows = dev, shared, {}
         self.graphs, self.compact, self.prefix, self.state_cache, self.two_way = {}, False, False, None, None
 
@@ -2968,7 +2970,12 @@ class GraphBackend(EagerBackend):
         if not cut or not (all(len(t) > cut for t in toks) and (len(toks) == 1 or common(range(len(toks)), 0) >= cut)):
             cut = None  # (a cut of 0 is none, as before)
 
-        def build(members, start, par):
+        roots = {}
+        for m, tk in enumerate(toks):
+            roots.setdefault(tk[0], []).append(m)
+        pending = [(ms, 0, -1) for ms in reversed(roots.values())]
+        while pending:
+            members, start, par = pending.pop()
             end = start + common(members, start)
             if par == -1 and cut is not None:
                 end = min(end, cut)
@@ -2981,14 +2988,7 @@ class GraphBackend(EagerBackend):
                     last[m] = len(ids) - 1
                 else:
                     kids.setdefault(toks[m][end], []).append(m)
-            for ms in kids.values():
-                build(ms, end, blk)
-
-        roots = {}
-        for m, tk in enumerate(toks):
-            roots.setdefault(tk[0], []).append(m)
-        for ms in roots.values():
-            build(ms, 0, -1)
+            pending.extend((ms, end, blk) for ms in reversed(kids.values()))
         return ids, pos, seg, last, parent
 
     def _code_readout(self):
@@ -3183,12 +3183,14 @@ class GraphBackend(EagerBackend):
                 if len(rs) == 1:
                     for (kb, vb), (ke, ve) in zip(kv, e):
                         z = min(p, kb.shape[2])
+                        ke, ve = ke[:, -z:], ve[:, -z:]
                         kb[rs[0], :, z - ke.shape[1]: z].copy_(ke, non_blocking=True)
                         vb[rs[0], :, z - ke.shape[1]: z].copy_(ve, non_blocking=True)
                     continue
                 ix = self._to_dev(torch.tensor(rs))
                 for (kb, vb), (ke, ve) in zip(kv, e):
                     z = min(p, kb.shape[2])
+                    ke, ve = ke[:, -z:], ve[:, -z:]
                     kb[:, :, z - ke.shape[1]: z].index_copy_(0, ix, ke[None].expand(len(rs), *ke.shape))
                     vb[:, :, z - ke.shape[1]: z].index_copy_(0, ix, ve[None].expand(len(rs), *ve.shape))
         elif max(P) > self.PLAIN_LENS[-1]:
@@ -3498,6 +3500,9 @@ class GraphBackend(EagerBackend):
             for k in plain:
                 n = len(packs[k][0])
                 if n > self.PLAIN_LENS[-1] or n > self.COMPACT_LENS[-1]:  # _fit_grid can cut COMPACT_LENS below PLAIN_LENS
+                    if cur:
+                        out.append((cur, "compact"))
+                        cur, tot = [], 0
                     out.append(([k], "plain"))
                     continue
                 if cur and (len(cur) == self.COMPACT_SEQS or tot + n > self.COMPACT_LENS[-1]):

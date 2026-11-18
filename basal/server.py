@@ -1837,11 +1837,8 @@ SAMPLE = 2**20  # model_content: bytes read at the start, the middle and the end
 
 
 def model_content(md):
-    """{path: (size, sha256 of its content sampled)} of the files of a model folder that make its answers (all but
-    NOT_MODEL_FILES and hidden paths such as a download's .cache/), read through links, for any folder (a Hugging Face
-    snapshot too): a file up to 3 MiB whole, a larger one by its first, middle and last MiB, so a few MiB are read
-    per file, never the weights whole. Two copies of the same files give the same; two checkpoints differ in their
-    weights' bytes throughout. None when md is no folder or holds no weights."""
+    """Paths, sizes and full content digests of the model files used for inference."""
+    from .file_identity import verified_file
     p = Path(md) if md is not None else None
     if p is None or not p.is_dir():
         return None
@@ -1851,7 +1848,7 @@ def model_content(md):
         hidden = any(part.startswith(".") for part in rel.split("/"))
         if not f.is_file() or hidden or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
             continue
-        out[rel] = sampled(f)
+        out[rel] = verified_file(f)
     return out if any(r.endswith(WEIGHTS) for r in out) else None
 
 
@@ -1945,23 +1942,8 @@ def tensors_sampled(f):
 
 
 def model_weights(md):
-    """{path: (size, sha256)} of the same files as model_content, each identified so that an edit of any one tensor
-    changes it: a .safetensors file by its header and every tensor's data sampled (tensors_sampled), any other file
-    (configuration, tokenizer, weights in another format such as .bin, .pt or .npz) by its whole bytes, read once per
-    process (whole_sha256: slow only for a large checkpoint that is not safetensors). None when md is no folder or holds
-    no weights."""
-    p = Path(md) if md is not None else None
-    if p is None or not p.is_dir():
-        return None
-    out = {}
-    for f in sorted(p.rglob("*")):
-        rel = f.relative_to(p).as_posix()
-        hidden = any(part.startswith(".") for part in rel.split("/"))
-        if not f.is_file() or hidden or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
-            continue
-        digest = tensors_sampled(f) if rel.endswith(".safetensors") else None
-        out[rel] = (f.stat().st_size, digest or whole_sha256(f))
-    return out if any(r.endswith(WEIGHTS) for r in out) else None
+    """Verified model weights and configuration; shared with model_content."""
+    return model_content(md)
 
 
 def model_weights_id(md, kind=None):
@@ -2631,7 +2613,8 @@ class Server:
         self.states_cached = states_cached(a, self.backend)
         model = getattr(self.backend, "model", None)  # evidence head: needs the in-process HF model
         # the head was trained on the base model's final-layer states: not read under --adapter
-        self.evidence = Evidence(md, model, self.tok, self.fmt) if isinstance(model, torch.nn.Module) \
+        self.evidence = Evidence(md, model, self.tok, self.fmt,
+                                 getattr(self.backend, "_launch", None) or getattr(self.backend, "lock", None)) if isinstance(model, torch.nn.Module) \
             and not self.adapter else None
         self.md, self.kind = md, kind
         # GET /v1/models: the commit and model files served (basal-calibrate --url records them in fitted_on)
@@ -3176,8 +3159,7 @@ class Server:
                     self.on_stall(token, w, now - w[0])
 
     def on_stall(self, token, w, seconds):
-        """A stalled engine call (a hung GPU call, a deadlock): one line, every thread's stack and the GPU's free
-        memory on stderr; its requests and those waiting in its lane get 503 ENGINE_STALLED, and so do new ones of
+        """A stalled engine call (a hung GPU call, a deadlock): one line, every thread's stack on stderr; its requests and those waiting in its lane get 503 ENGINE_STALLED, and so do new ones of
         that lane while it runs (/health: 503 "stalled"); with --stall-exit on the server exits (STALL_EXIT), since a
         stuck engine thread cannot be stopped from Python, so that its supervisor starts it again."""
         t0, limit, futs, lane, tokens, _ = w
@@ -3188,12 +3170,6 @@ class Server:
               f"ENGINE_STALLED{'; the server exits (--stall-exit on)' if self.stall_exit else ''}. Every thread's stack:",
               file=sys.stderr, flush=True)
         faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
-        try:
-            if torch.cuda.is_available():
-                free, total = torch.cuda.mem_get_info()
-                print(f"basal: GPU memory free: {free >> 20} of {total >> 20} MiB", file=sys.stderr, flush=True)
-        except Exception:  # noqa: BLE001  (a GPU that does not answer: the stacks above are what counts)
-            pass
         err = EngineStalled(f"the engine call serving this request has run {seconds:.0f} s, past its limit of "
                             f"{limit:.0f} s (--stall-s); retry on another server")
         _fail(futs, err)
@@ -3639,6 +3615,8 @@ class Server:
             try:
                 out = await loop.run_in_executor(pool, functools.partial(self.backend.run_long, groups, batch[0][3],
                                                                          between=self.gate.between))
+                if len(out) != len(batch):
+                    raise RuntimeError(f"long backend returned {len(out)} groups for {len(batch)} entries")
                 for e, o in zip(batch, out):
                     _answer(e[2], o)
                 self.long_rate = 0.8 * self.long_rate + 0.2 * (time.perf_counter() - t0) / max(total, 1)
@@ -4070,8 +4048,9 @@ class Server:
         truncated, which rebuilds the questions and branches: prepare_text, in the preparation thread when big); then
         the queue -> (questions, branches, outs, prompt tokens, the longest prompt of each branch, truncation, state
         cut, lane)."""
-        qs, branches, n_tok, longest, truncation, cut, lane = await self.in_prep(big, self.prepare_text, body, qs,
+        qs, branches, n_tok, longest, truncation, cut = await self.in_prep(big, self.prepare_text, body, qs,
                                                                                  branches)
+        lane = self.lane_of(branches, longest, cut[0] if isinstance(cut, dict) else cut)
         outs = await self.ask(branches, pol, cut, lane)
         if lane == "long" and self.long_failed:  # (--long-lane auto: its failed call left this request to the main lane)
             lane = "main"
@@ -4105,8 +4084,7 @@ class Server:
             raise RequestError("evidence is not available for a state truncated to the context (shorten the state)")
         self.check_context(qs, branches, longest)
         cut = self.header_cuts(qs, branches)  # (header groups: {group: cut})
-        return qs, branches, n_tok, longest, truncation, cut, self.lane_of(branches, longest,
-                                                                          cut[0] if isinstance(cut, dict) else cut)
+        return qs, branches, n_tok, longest, truncation, cut
 
     async def assemble(self, body, qs, branches, outs, m, n_tok, n_media, longest, second, truncation, lane, t0,
                        reread=None, rules=None):
@@ -4162,7 +4140,8 @@ class Server:
             limit = len(_text(body["state"])) if body.get("facts") == "auto" else None
             for q in ev_q:
                 answers[q["name"]]["evidence"] = await loop.run_in_executor(
-                    None, self.evidence.spans, q["state"], q["question"], q["options"], q["lang"], limit)
+                    None, functools.partial(self.evidence.spans, q["state"], q["question"], q["options"], q["lang"],
+                                            limit, layout=q.get("layout", "canonical"), header=q.get("header")))
         for q in qs:
             prefix = q.get("mode") == "prefix" and getattr(self, "cal_prefix", None) is not None
             if getattr(self, "cal_prefix_unvalidated" if prefix else "cal_unvalidated", None):

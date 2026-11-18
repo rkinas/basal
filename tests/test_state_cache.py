@@ -525,3 +525,19 @@ def test_shortened_gemma_cache_checks_actual_retained_history():
     assert GraphBackend._usable(be, kv, 300, 720) == 0
     assert GraphBackend._usable(be, kv, 644, 720) == 644
     assert GraphBackend._usable(be, [(full, full)] * 2, 300, 720) == 300
+
+
+def test_deep_prefix_trie_readouts_and_parents():
+    from basal.engine import GraphBackend
+    import sys
+    size = 140
+    old = sys.getrecursionlimit()
+    rows = [[7] * n for n in range(1, size + 1)]
+    try:
+        sys.setrecursionlimit(125)
+        ids, pos, _, readouts, parents = GraphBackend._pack(rows)
+    finally:
+        sys.setrecursionlimit(old)
+    assert ids == rows[-1] and pos == list(range(size))
+    assert parents == list(range(-1, size - 1))
+    assert readouts == list(range(size))

@@ -87,7 +87,7 @@ def pair(tmp_path):
 def test_an_edit_of_one_deep_tensor_changes_model_weights_not_model_content(pair, tmp_path):
     a, b = pair
     assert (a / "model.safetensors").stat().st_size > 3 * SAMPLE  # (model_content samples it)
-    assert model_content_id(a) == model_content_id(b)  # (what the issue measured: the edit is outside its samples)
+    assert model_content_id(a) != model_content_id(b)  # full contents include the edited tensor
     assert model_weights_id(a) != model_weights_id(b)
     assert model_weights_id(a) == model_weights_id(shutil.copytree(a, tmp_path / "copy"))  # (a copy: the same)
     assert set(server_module.model_weights(a)) == {"config.json", "model.safetensors"}
@@ -120,7 +120,7 @@ def test_rules_fitted_on_the_original_are_refused_on_the_edited_checkpoint(pair,
     rules = fitted_on(tmp_path / "RULES.json", entry)
     with pytest.raises(SystemExit, match="signature_mismatch") as e:
         start("--mode", "eager", "--model", str(b), "--decision-rules", rules)
-    assert "model_weights" in str(e.value) and "model_content" not in str(e.value)
+    assert "model_weights" in str(e.value) and "model_content" in str(e.value)
     assert start("--mode", "eager", "--model", str(a), "--decision-rules", rules)["decision_rules"]["id"] == "r"
     assert entry["model_weights"] == model_weights_id(a) and "model_weights" in dr.SIGNATURE_FIELDS
 
@@ -130,10 +130,10 @@ def test_a_calibration_fitted_on_the_original_is_foreign_on_the_edited_checkpoin
     cal = {"temperature_per_prim": {"noul": 1.2},
            "fitted_on": {"model": str(a), "model_content": model_content_id(a), "model_weights": model_weights_id(a)}}
     assert foreign_calibration(cal, str(b), b) == calibration_mismatch(cal, str(b), b)
-    assert "holds other weights" in calibration_mismatch(cal, str(b), b)
+    assert "holds other model files" in calibration_mismatch(cal, str(b), b)
     assert foreign_calibration(cal, str(a), a) is None and calibration_mismatch(cal, str(a), a) is None
     old = {"temperature_per_prim": {"noul": 1.2}, "fitted_on": {"model": str(a), "model_content": model_content_id(a)}}
-    assert calibration_mismatch(old, str(b), b) is None  # (a file before model_weights: compared as before)
+    assert calibration_mismatch(old, str(b), b) is not None  # (a file before model_weights: compared as before)
 
 
 def test_basal_calibrate_records_model_weights(tmp_path, monkeypatch):

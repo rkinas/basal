@@ -290,3 +290,8 @@ def test_search_warns_when_its_order_shares_no_state_a_disk_tier_keeps(tmp_path,
     out = capsys.readouterr()
     assert (navigate.ORDER_WARNING in out.err) == warned and "--order candidates_first" in navigate.ORDER_WARNING
     assert '"passages"' in out.out
+
+
+def test_pinned_page_keeps_all_its_passages_past_page_cap():
+    nav = Navigator(Client(passport), Tree(NODES), final={"per_page": [[1, 1]]})
+    assert nav.cap(["p3#1", "p3#2"], {"p3": 0}, keep=["p3"]) == ["p3#1", "p3#2"]

@@ -263,3 +263,12 @@ def test_url_mode_refuses_a_server_that_applies_bucket_temperatures():
         uncalibrated(entry, "http://h")
     entry["temperature_per_bucket"] = {"choice": {"2-10": 1.0}}
     assert uncalibrated(entry, "http://h") is entry
+
+
+def test_zero_fit_errors_cannot_establish_field_independence():
+    from basal.calibrate import design_effect, effective, within
+    rows = [(1.0, True)] * 300
+    _, deff = design_effect(rows, [i // 15 for i in range(300)])
+    n, errors = effective(len(rows), 0, deff)
+    assert n == 20
+    assert not within(errors, n, 0.01)

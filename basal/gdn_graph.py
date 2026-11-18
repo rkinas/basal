@@ -1183,6 +1183,8 @@ class GDNGraphBackend(GraphBackend):
             self.fwd_c = self.net.forward_compact
         self.merged, self.lean, self.flex = len(self.net.args), None, False
         self.shared = shared
+        import threading
+        self._launch = threading.Lock()
         self._wrows = {}
         if batches == "fine":
             self.BATCHES = self.FINE_BATCHES

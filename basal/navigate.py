@@ -306,6 +306,7 @@ class Navigator:
     def cap(self, pool, rank_of, keep=()):
         """The passages of each judged page within its rank's allowance (final "per_page"); a page ranked beyond the
         last bound adds none; passages without a judged ancestor and pinned passages (keep) are kept."""
+        keep = {leaf for pinned in keep for leaf in self.tree.iter_leaves(pinned)}
         out, used = [], {}
         for x in pool:
             if x in keep:

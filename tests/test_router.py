@@ -1146,3 +1146,29 @@ def test_router_without_api_keys_sends_no_key():
     first, models, keyed = seen["r0"]
     assert first["content-type"] == "application/json"
     assert not {"authorization", "x-api-key"} & (set(first) | set(models)) and keyed["x-api-key"] == KEY
+
+
+def test_router_multipart_cannot_skip_configured_cascade():
+    def handler(req):
+        return httpx.Response(200, json={"answers": {}})
+    rt = R.Router(["http://small"], transport=httpx.MockTransport(handler), escalate=["http://big"], below=.8)
+    with TestClient(R.app(rt, poll_s=.05)) as client:
+        asyncio.run(rt.poll())
+        r = client.post("/v1/systemone", files={"request": (None, '{"questions": {}}', "application/json")})
+    assert r.status_code == 422 and "multipart" in r.text.lower()
+
+
+@pytest.mark.parametrize("content", [b"not-json", b"[]", b'{"answers":42}'])
+def test_invalid_escalation_keeps_first_answer(content):
+    def handler(req):
+        if req.url.path == "/health":
+            return httpx.Response(200)
+        if req.url.host == "big":
+            return httpx.Response(200, content=content)
+        return httpx.Response(200, json={"answers": {"q": {"type": "choice", "choice": "a",
+                                                           "probabilities": {"a": .6, "b": .4}}}})
+    rt = R.Router(["http://small"], transport=httpx.MockTransport(handler), escalate=["http://big"], below=.8)
+    with TestClient(R.app(rt, poll_s=.05)) as client:
+        asyncio.run(rt.poll())
+        r = client.post("/v1/systemone", json={"state": "doc", "questions": {"q": {"type": "choice"}}})
+    assert r.status_code == 200 and r.json()["answers"]["q"]["answered_by"] == "first"

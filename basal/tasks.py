@@ -319,21 +319,29 @@ def second_round(out, body, plans, max_options=255):
             c = out["answers"][f"{name}{SEP}f{SEP}{path}"]["choice"]
             if c == "__missing__":
                 continue
-            a, b = p["regions"][int(c[1:])]
-            cands = span_candidates(state, a, b, max_options - 1)
+            cands, question = span_question(p, path, spec, state, c, max_options)
             p["cands"][path] = cands
-            if len(cands) <= 1:  # nothing to choose: the one candidate is the value, none means "not stated"
-                continue
-            crit = {f"S{j}": state[s:e] for j, (s, e) in enumerate(cands)}
-            crit[MISSING] = w["missing"]
-            qs[f"{name}{SEP}s{SEP}{path}"] = {"type": "choice", "criteria": crit, "option_keys": "hide",
-                                              "instructions": p["pre"] + w["span"].format(
-                                                  line=_shown(state[a:b]), field=_field_text(path, spec))}
+            if question is not None:
+                qs[f"{name}{SEP}s{SEP}{path}"] = question
     if not qs:
         return None
     # (the request's think too: a think server reads the span decisions of a request that thinks, never of one that
     # does not, "think": "off"; and its early_exit: a fast-exit server reads them at the request's policy, as round 1)
     return {k: v for k, v in body.items() if k in ("state", "lang", "facts", "think", "early_exit")} | {"questions": qs}
+
+
+def span_question(p, path, spec, state, line, max_options=255):
+    """A text field's line (its line decision's choice "L<i>") -> (the candidate spans of that line, the span decision
+    over them; None when there is at most one candidate: nothing to choose)."""
+    a, b = p["regions"][int(line[1:])]
+    cands = span_candidates(state, a, b, max_options - 1)
+    if not cands:
+        return cands, None
+    w = W[p["lang"]]
+    crit = {f"S{j}": state[s:e] for j, (s, e) in enumerate(cands)}
+    crit[MISSING] = w["missing"]
+    return cands, {"type": "choice", "criteria": crit, "option_keys": "hide",
+                   "instructions": p["pre"] + w["span"].format(line=_shown(state[a:b]), field=_field_text(path, spec))}
 
 
 def _field_text(path, spec):
@@ -618,6 +626,8 @@ def expand(body, max_options=255):
                                             "instructions": pre + w["line"].format(field=f)}
             plans[name] = dict(type=t, fields=fields, lang=lang, pre=pre, regions=regions, risks=_risks(q),
                                keys=field_keys(q.get("schema") or {}))
+            if regions and any(len(" ".join(text[a:b].split())) > 400 for a, b in regions):
+                plans[name]["partial_candidates"] = True
             if lists:  # (the most decisions their items can take in the second round: counted before the run)
                 plans[name].update(lists=lists, later=sum(min(x["max"], len(x["lines"])) * len(x["props"])
                                                           for x in lists.values()))
@@ -790,8 +800,8 @@ def finish(out, body, plans, cal, second=None):
                         f["confidence"] = pl["__missing__"]
                     else:
                         b2 = (second or {}).get(f"{name}{SEP}s{SEP}{path}")
-                        if b2 is None:  # one candidate: the line itself
-                            j, p_span = 0, 1.0
+                        if b2 is None:
+                            j, p_span = None, None
                         elif b2["choice"] == "__missing__":
                             j, p_span = None, b2["probabilities"]["__missing__"]
                         else:
@@ -816,6 +826,9 @@ def finish(out, body, plans, cal, second=None):
                 else:
                     f["automated"] = _automated(cal, "extract", f["confidence"], p["risks"])
                 f["calibration"] = "validated" if f["source"] == "choice" else "per decision"
+                if p.get("partial_candidates") and f["source"] == "span":
+                    f["candidate_coverage"] = "partial"
+                    f["automated"] = {str(r): False for r in p["risks"]}
                 fields[path] = f
                 _set_path(data, p["keys"][path], f["value"])
             res = {"type": "extract", "data": data, "fields": fields}

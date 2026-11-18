@@ -72,13 +72,30 @@ def shown_to_state(state, shown):
     return back
 
 
+def state_prompt(tok, state, question, options, lang, fmt, layout, header):
+    """Locate the state field in the exact rendered chat template, including repeated text in other fields."""
+    from uuid import uuid4
+    from .prompt import lang_of
+    lang = lang or lang_of(state + question)
+    marker = uuid4().hex
+    template = render(tok, marker, question, options, lang, fmt, layout, header)
+    shown = defang(tok, state)
+    parts = template.split(marker)
+    prompt = render(tok, state, question, options, lang, fmt, layout, header)
+    if len(parts) < 2 or shown.join(parts) != prompt:
+        raise ValueError("the chat template does not expose a verbatim evidence state")
+    # state_twice reads the state a second time in context; select that occurrence.
+    start = len(prompt) - len(parts[-1]) - len(shown)
+    return prompt, shown, start
+
+
 class Evidence:
     """Loads `evidence_head.pt` from the model directory (absent: evidence requests are refused)."""
 
-    def __init__(self, model_dir, model, tok, fmt=1):
+    def __init__(self, model_dir, model, tok, fmt=1, lock=None):
         p = Path(model_dir) / "evidence_head.pt"
         self.available = p.exists()
-        self.model, self.tok, self.fmt, self.lock = model, tok, fmt, threading.Lock()
+        self.model, self.tok, self.fmt, self.lock = model, tok, fmt, lock or threading.Lock()
         if self.available:
             dev = next(model.parameters()).device
             ck = torch.load(p, map_location=dev)
@@ -86,12 +103,12 @@ class Evidence:
             self.head.load_state_dict(ck["state_dict"])
 
     @torch.no_grad()
-    def spans(self, state, question, options, lang, limit=None, top=3):
+    def spans(self, state, question, options, lang, limit=None, top=3, *, layout="canonical", header=None):
         """Top non-overlapping spans of `state` (character offsets); spans starting at or after `limit` (e.g. in the
         appended facts block) are dropped."""
-        prompt = render(self.tok, state, question, options, lang, self.fmt)
-        shown = defang(self.tok, state)  # the state as the prompt shows it (special tokens broken)
-        s0 = prompt.index("\n" + shown) + 1
+        if not state:
+            return []
+        prompt, shown, s0 = state_prompt(self.tok, state, question, options, lang, self.fmt, layout, header)
         s1 = s0 + len(shown)
         enc = self.tok(prompt, add_special_tokens=False, return_offsets_mapping=True)
         idx = [i for i, (a, b) in enumerate(enc["offset_mapping"]) if a >= s0 and b <= s1 and b > a]

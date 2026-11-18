@@ -43,7 +43,7 @@ def test_the_join_keeps_the_sample_one_configuration_and_one_line_per_request(tm
     labels = [{"id": "t-1", "gold": {"late": "yes", "dept": "tech"}, "reviewer": "ola"},  # by the body's id
               {"id": "r7", "gold": {"late": "no"}},  # by the request id
               {"id": "r2", "gold": {"late": "no"}}, {"id": "r3", "gold": {"late": "no"}},  # left out by the log
-              {"id": "r4", "gold": {"late": "no"}}, {"id": "nobody", "gold": {"late": "no"}}]
+              {"id": "r4", "gold": {"late": "yes"}}, {"id": "nobody", "gold": {"late": "no"}}]
     out, rep = F.join(*files(tmp_path, log, labels))
     assert [r["id"] for r in out] == ["t-1", "r7"]
     first = out[0]
@@ -51,7 +51,7 @@ def test_the_join_keeps_the_sample_one_configuration_and_one_line_per_request(tm
     assert first["questions"] == {"late": {**Q["late"], "gold": "yes"}, "dept": {**Q["dept"], "gold": "tech"}}
     assert out[1]["questions"] == {"late": {**Q["late"], "gold": "no"}} and "group" not in out[1]  # only the labelled
     assert rep["dropped"] == {"not_sampled": 1, "other_serving": 1, "cache_hit": 1, "repeat": 1, "no_request": 1}
-    assert set(rep["unmatched"]) == {"r2", "r3", "r4", "nobody"} and rep["labelled_decisions"] == 3
+    assert set(rep["unmatched"]) == {"r2", "r3", "nobody"} and rep["labelled_decisions"] == 3
     assert rep["serving"] == SERVING and len(rep["servings"]) == 2
 
 
@@ -162,3 +162,10 @@ def test_from_served_decisions_to_a_fitted_calibration(tmp_path, engine):  # noq
     calibrate([str(labelled), "--mode", "eager", "--model", "stub", "--out", str(cal)])
     fitted = json.loads(cal.read_text(encoding="utf-8"))["fitted_on"]
     assert fitted["decisions"] == len(rows) and fitted["requests"] == len(rows) and fitted["data"] == "labelled.jsonl"
+
+
+def test_review_on_eligible_duplicate_and_cache_ids_resolves_to_one_request(tmp_path):
+    log = [line("original", "a"), line("repeat", "a"), line("hit", "a", cache=True)]
+    out, rep = F.join(*files(tmp_path, log, [{"id": i, "gold": {"late": "yes"}} for i in ("repeat", "hit")]))
+    assert [r["id"] for r in out] == ["original"]
+    assert rep["unmatched"] == [] and rep["labelled_decisions"] == 1

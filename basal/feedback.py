@@ -134,9 +134,15 @@ def join(log_path, labels_path, serving="latest"):
     chosen = choose_serving(lines, serving)
     kept, dropped = kept_lines(lines, chosen)
     by_id = {}
-    for n, r in kept:
+    canonical = {r["request_sha256"]: r for _, r in kept}
+    for _, r in lines:
+        original = canonical.get(r["request_sha256"])
+        if original is None or serving_key(r) != serving_key(original):
+            continue
+        if not (r.get("review_sample") or {}).get("in") and r.get("cache") != "hit":
+            continue
         for ident in {str(r["request_id"]), *((str(r["id"]),) if r.get("id") is not None else ())}:
-            by_id.setdefault(ident, []).append(r)
+            by_id.setdefault(ident, []).append(original)
     # each label resolved to the kept request it names (kept lines are one per request_sha256), by either of its ids,
     # so that the labels of one request are merged, and checked against each other, whichever id they used
     named, unmatched, ambiguous = OrderedDict(), [], []

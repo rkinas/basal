@@ -166,3 +166,11 @@ def test_refuses_a_non_empty_output(tmp_path):
     (tmp_path / "x").write_text("1")
     with pytest.raises(SystemExit, match="not an empty directory"):
         main(["--model", str(tmp_path), "--out", str(tmp_path)])
+
+
+@pytest.mark.parametrize("orders", [2, "auto", None, 1])
+def test_fold_binds_certificates_to_single_order(orders):
+    data = {"thresholds": {"risk": .01}, "fitted_on": {"model": "base", "orders": orders}}
+    out = rescaled(data, 2.)
+    assert ("thresholds" in out) == (orders == 1)
+    assert "thresholds" in data

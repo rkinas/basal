@@ -99,3 +99,14 @@ def test_a_dual_models_prefix_file_is_checked_as_its_main_file(tmp_path, monkeyp
     if warns:
         with pytest.raises(SystemExit, match="CALIBRATION.header.json"):
             Server(parser().parse_args(["--mode", "eager", "--model", "merged", "--strict-calibration"]))
+
+
+def test_verified_local_content_detects_edit_between_samples(tmp_path):
+    from basal.server import model_content_id
+    weights = tmp_path / "model.safetensors"
+    weights.write_bytes(bytes(8 << 20))
+    first = model_content_id(tmp_path)
+    with weights.open("r+b") as f:
+        f.seek(2 << 20)
+        f.write(b"1")
+    assert model_content_id(tmp_path) != first
