@@ -115,3 +115,21 @@ def test_server_flag():
         Server(parser().parse_args(["--mode", "eager", "--graph-memory-gb", "12"]))
     with pytest.raises(SystemExit, match="above 0"):
         Server(parser().parse_args(["--mode", "fast", "--graph-memory-gb", "0"]))
+
+
+def test_qualified_graph_shapes_must_match_before_serving(tmp_path):
+    from basal import server
+
+    expected = {"hash": "123456789abc", "graphs": {"p": 1, "x": 2}, "one_forward": 128,
+                "token_budget": 512, "plain": 64, "lens": 32, "compact": None}
+    path = tmp_path / "shapes.json"
+    import json
+    path.write_text(json.dumps(expected))
+    configured = server.parser().parse_args(["--require-graph-shapes", str(path)])
+    server.check_graph_shapes(SimpleNamespace(shapes=lambda: expected), configured.require_graph_shapes)
+    for changed in (dict(expected, one_forward=64), dict(expected, hash="different")):
+        with pytest.raises(SystemExit, match="graph shapes differ"):
+            server.check_graph_shapes(SimpleNamespace(shapes=lambda: changed), path)
+    with pytest.raises(SystemExit, match="cannot report"):
+        server.check_graph_shapes(object(), path)
+    server.check_graph_shapes(object(), None)

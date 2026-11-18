@@ -1321,6 +1321,27 @@ def default_orders(orders, fmt):
     return orders if orders == "auto" or str(orders).startswith("2le") else int(orders)
 
 
+def check_graph_shapes(backend, reference):
+    """Before readiness, compare the captured graph keys and resolved limits with a qualified deployment."""
+    if reference is None:
+        return
+    shapes = getattr(backend, "shapes", None)
+    if not callable(shapes):
+        raise SystemExit("--require-graph-shapes: this backend cannot report captured graph shapes")
+    try:
+        expected = json.loads(Path(reference).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise SystemExit(f"--require-graph-shapes: unable to read the shape record: {err}") from err
+    actual = shapes()
+    if not isinstance(expected, dict) or not expected.get("hash"):
+        raise SystemExit("--require-graph-shapes: give the complete JSON object from a qualified graph-shapes log line")
+    if expected != actual:
+        fields = ", ".join(sorted(k for k in set(expected) | set(actual) if expected.get(k) != actual.get(k)
+                                  or (k in expected) != (k in actual)))
+        raise SystemExit(f"--require-graph-shapes: graph shapes differ from the qualified record ({fields}); "
+                         "restore the qualified configuration and stabilize GPU memory during startup")
+
+
 def response_cache(srv, a):
     """--response-cache-mb: the server's ResponseCache (basal/response_cache.py), its key under the served model, its
     revision and files, the adapter, the calibration and every option of this start; None without it."""
@@ -2618,6 +2639,7 @@ class Server:
             self.free_lanes = list(self.lanes)
             print(f"basal: --lanes {a.lanes}: {a.lanes - 1} more copies of the graphs in {time.time() - t:.0f} s",
                   flush=True)
+        check_graph_shapes(self.backend, getattr(a, "require_graph_shapes", None))
         if self.adapter:  # every backend has consumed the factors (merged, or written to its PEFT directory)
             self.adapter.deltas.clear()
         self.engine_fields = engine_signature(a, kind, quant, comp, md, self.backend)  # (GET /v1/models)
@@ -4514,6 +4536,9 @@ def add_engine_args(ap):
                          "memory, one decoder layer at a time to the GPU, quantised there (GPU memory about the "
                          "quantised size: ultra in FP8 or int8 on cards under 64 GB; the same weights). With "
                          "--graph-memory-gb N it answers as any GPU given the same N")
+    ap.add_argument("--require-graph-shapes", type=Path, metavar="FILE",
+                    help="before accepting requests, require the complete graph-shapes JSON object from a qualified "
+                         "start (the line logged with --graph-memory-gb)")
     ap.add_argument("--graph-memory-gb", dest="graph_memory_gb", type=float, default=None,
                     help="the CUDA graph engine: size the graph shapes (the grid, the pass-2 graphs, the longest state "
                          "run as one forward) for this much free GPU memory after the weights, in GiB, instead of the "
