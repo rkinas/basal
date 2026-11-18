@@ -1098,7 +1098,10 @@ class GDNGraphBackend(GraphBackend):
                  readout_layer="off", template="off", gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=2,
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  device=None, global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
-                 fp8_experimental=False):
+                 fp8_experimental=False,
+                 state_cache_match="prefix"):
+        if state_cache_match != "prefix":
+            raise ValueError("--state-cache-match whole requires the attention graph backend")
         # (fp8_scaling .. quant_load: GraphBackend's quantisation options, which basal-serve passes to every graph
         # engine; of them FP8 (--mode fp8) runs here, with fp8_bf16_layers, the others are refused. fp8_experimental:
         # --fp8-experimental on, FP8 at a shape that has not passed its gate.

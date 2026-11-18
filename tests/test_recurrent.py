@@ -1067,3 +1067,7 @@ def test_vllm_deterministic_preset_refused_for_qwen35_before_download(monkeypatc
                                     "deterministic"]))
     with pytest.raises(RuntimeError, match="loading the weights"):  # the default preset goes on to load
         Server(parser().parse_args(["--model", "Remek/basal-omni-pico", "--mode", "vllm"]))
+
+def test_recurrent_backend_refuses_whole_root_matching_before_loading():
+    with pytest.raises(ValueError, match="attention graph backend"):
+        GDNGraphBackend("no-weights-needed", state_cache_match="whole")
