@@ -393,6 +393,10 @@ def main():
     if out.exists() and any(out.iterdir()):
         raise SystemExit(f"--out {out}: exists and is not empty")
     from .engine import resolve
+    why = derive.modelopt_refused(resolve(a.model, a.revision, metadata_only=True), a.model, "basal-fuse-adapter",
+                                  "merge the adapter into")
+    if why:  # (before the weights download; --adapter's merged copy for vLLM / SGLang runs this too)
+        raise SystemExit(why)
     ad = read(a.adapter)
     md = resolve(a.model, a.revision)
     check_space(md, out, f"--out {out}: the merged checkpoint has the size of the model's weights")

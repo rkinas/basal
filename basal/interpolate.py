@@ -9,9 +9,10 @@ as safetensors.torch.save_file would write it, so memory holds one tensor at a t
 three times), whatever the shard size. The result is written to a temporary folder next to --out and renamed only once
 every shard is written, so a failed merge leaves no partial checkpoint.
 
-The checkpoints must have the same tensor names, shapes and dtypes, unquantized weights (no quantization_config: FP8 /
-NVFP4 exports store encoded weights and scales, which do not interpolate), the same architecture (config.json,
-compared without serialization-only keys) and the same vocabulary (tokenizer.json: vocab, BPE merges, added tokens).
+The checkpoints must have the same tensor names, shapes and dtypes, unquantized weights (no quantization_config nor
+ModelOpt's hf_quant_config.json: FP8 / NVFP4 exports store encoded weights and scales, which do not interpolate), the
+same architecture (config.json, compared without serialization-only keys) and the same vocabulary (tokenizer.json:
+vocab, BPE merges, added tokens).
 The tokenizers must also have the same settings that decide how text is split (normalizer, pre-tokenizer,
 post-processor, decoder, model options; merges compared in either serialization). A pair whose vocabulary matches but
 whose settings differ, such as the Bielik-*-v3.0-Instruct base models (an older tokenizers layout that adds a word
@@ -149,8 +150,11 @@ def check_pair(old, new, allow_tokenizer_difference=False):
             raise SystemExit(f"{name} missing in {missing[0]}: cannot check that the checkpoints share an "
                              "architecture / tokenizer")
     for d in (old, new):
-        if "quantization_config" in json.loads((Path(d) / "config.json").read_text(encoding="utf-8")):
-            raise SystemExit(f"{d} is quantized (quantization_config): interpolate the unquantized checkpoints and "
+        quantised = ("quantization_config" if "quantization_config" in json.loads(
+            (Path(d) / "config.json").read_text(encoding="utf-8")) else
+            "hf_quant_config.json" if (Path(d) / "hf_quant_config.json").exists() else None)  # (ModelOpt's own file)
+        if quantised:
+            raise SystemExit(f"{d} is quantized ({quantised}): interpolate the unquantized checkpoints and "
                              "quantize the result")
     po, pn = Path(old) / "config.json", Path(new) / "config.json"
     if po.read_bytes() != pn.read_bytes() and config_key(po) != config_key(pn):
@@ -307,9 +311,15 @@ def main(argv=None):
         ap.error(f"--alpha values give the same output directory: {sorted({n for n in names if names.count(n) > 1})}")
     from huggingface_hub import snapshot_download
 
+    from .engine import resolve
+
     def local(m):
         return Path(m) if Path(m).exists() else Path(snapshot_download(m))
 
+    for m in (a.old, a.new):  # (from their metadata, before any weights download)
+        why = derive.modelopt_refused(resolve(m, metadata_only=True), m, "basal-interpolate", "interpolate")
+        if why:
+            raise SystemExit(why)
     old, new = local(a.old), local(a.new)
     meta = {"old": old, "new": new, None: new}.get(a.meta_from) or local(a.meta_from)
     for alpha, out in zip(a.alpha, names):

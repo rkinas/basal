@@ -1084,6 +1084,30 @@ def _cascade_varlen(q, k, v, kp, vp, tree, scale):
     return (_merge_fused() if tree.fused else _merge_attention)(o_r, l_r, o_b, l_b).view(B, S, H, d)
 
 
+TORCHAO_VERSION = []
+
+
+def key_pass(uuid):
+    """A no-op Inductor pass whose uuid is `uuid`: as post_grad_custom_post_pass it changes no graph, and the compile
+    caches (FX graph and AOTAutograd, on disk) key their entries on it (CustomGraphPass, their own way to key on a
+    pass)."""
+    from torch._inductor.custom_graph_pass import CustomGraphPass
+
+    class BasalKey(CustomGraphPass):
+        def __call__(self, graph):
+            return None
+
+        def uuid(self):
+            return uuid
+
+    return BasalKey()
+
+
+def compile_key():
+    """The Inductor cache key for the torchao kernels active in this process."""
+    return {"post_grad_custom_post_pass": key_pass("torchao:" + TORCHAO_VERSION[0])} if TORCHAO_VERSION else {}
+
+
 def compile_llama(fn, deterministic=False, **kw):
     """torch.compile for the compiled functions of the graph engine's Llama forward (the forwards, the per-layer step,
     the lean layer, the early-exit segments, the cascade's merge), with Inductor's pointwise autotuning off: each
@@ -1106,12 +1130,12 @@ def compile_llama(fn, deterministic=False, **kw):
     cast of the SiLU product) differed per process: on an RTX PRO 6000 every start of basal-2.0-mini landed in one of
     two answer sets (4 of 36 gate answers identical between them); this option keeps it off whatever turns it on."""
     if os.environ.get("BASAL_POINTWISE_AUTOTUNE") == "1":
-        return torch.compile(fn, **kw)
+        return torch.compile(fn, options=compile_key(), **kw)
     options = {"triton.autotune_pointwise": False}
     if deterministic:
         options["deterministic"] = True
         options["coordinate_descent_tuning"] = False
-    return torch.compile(fn, options=options, **kw)
+    return torch.compile(fn, options={**options, **compile_key()}, **kw)
 
 
 def compile_untimed(fn, **kw):
@@ -1126,7 +1150,7 @@ def compile_untimed(fn, **kw):
     last bits (the rotary embeddings)."""
     options = {"triton.autotune_pointwise": False, "coordinate_descent_tuning": False,
                "deterministic": os.environ.get("TORCHINDUCTOR_DETERMINISTIC", "1") == "1"}
-    return torch.compile(fn, options=options, **kw)
+    return torch.compile(fn, options={**options, **compile_key()}, **kw)
 
 
 @functools.cache
@@ -1275,6 +1299,28 @@ class GraphOptions(NamedTuple):
     pb: dict = None         # basal.json "prefix_bidir" limits ({"max_prefix"}), or None
 
 
+GRAPH_FP8_REFUSED = {(3840, 48): ("basal-omni-1.0-max-FP8", "its text path in the CUDA graph engine is not gated yet")}
+
+
+def graph_fp8_refused(model_dir):
+    """Why the CUDA graph engine refuses a basal-omni (Gemma 4) -FP8 checkpoint for text and media alike
+    (GRAPH_FP8_REFUSED), from its config.json before any weights load; None for any other model. A refused checkpoint is
+    served by --mode vllm, its bf16 model by --mode fast."""
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict) or not str(cfg.get("model_type", "")).startswith("gemma4"):
+        return None
+    text = cfg.get("text_config") or cfg
+    shape = (text.get("hidden_size"), text.get("num_hidden_layers"))
+    if shape not in GRAPH_FP8_REFUSED:
+        return None
+    name, why = GRAPH_FP8_REFUSED[shape]
+    return (f"{name} (hidden size {shape[0]}, {shape[1]} layers): {why}; serve it with --mode vllm (its card's engine), "
+            "or serve the bf16 model with --mode fast")
+
+
 def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="auto", lean=False, tree="dense",
                   state_cache_gb=0, prefix=False, batches="default", readout_layer="off", template="off",
                   gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=None, nvfp4_amax=None, quant_load="gpu",
@@ -1312,6 +1358,9 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
             raise ValueError(int8_refused())
     gemma = gemma4_graph.is_gemma4_dir(model_dir)
     ckpt = modelopt_fp8(model_dir)
+    if ckpt and (why := graph_fp8_refused(model_dir)):
+        raise ValueError(why)
+
     if compile == "layer":  # measured on the bf16 Llama forward only
         what = "FP8 / NVFP4 weights" if quant or ckpt else "Gemma 4" if gemma else "--lean" if lean else None
         if what:
@@ -5201,22 +5250,43 @@ class LlamaCppBackend(_HTTPLetters):
 
 def modelopt_fp8(model_dir):
     """True for a ModelOpt FP8 checkpoint (the -FP8 repositories): FP8 linear weights with static per-tensor weight and
-    input scales."""
-    p = Path(model_dir) / "config.json"
-    q = (json.loads(p.read_text(encoding="utf-8")).get("quantization_config") or {}) if p.exists() else {}
-    return q.get("quant_method") == "modelopt" and q.get("quant_algo") == "FP8"
+    input scales (modelopt_quant)."""
+    return modelopt_algo(model_dir) == "FP8"
+
+
+def modelopt_quant(model_dir):
+    """A ModelOpt checkpoint's algorithm and where its folder says so -> ("FP8" / "NVFP4" / ..., "config.json
+    \"quantization_config\"" or "hf_quant_config.json"), or None for any other model. config.json's
+    quantization_config with quant_method "modelopt" (what ModelOpt writes for transformers and vLLM, the basal -FP8
+    and -NVFP4 repositories), else ModelOpt's own hf_quant_config.json ({"producer": {"name": "modelopt"},
+    "quantization": {"quant_algo": ...}}), which older ModelOpt exports write alone: transformers reads neither, so
+    either one marks weights that need their scales. A file that cannot be read counts as none (the model load reports
+    it)."""
+    def read(name):
+        try:
+            v = json.loads((Path(model_dir) / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return v if isinstance(v, dict) else None
+    cfg = read("config.json") or {}
+    q = cfg.get("quantization_config")
+    if isinstance(q, dict) and q.get("quant_method") == "modelopt":
+        return str(q.get("quant_algo") or "unknown"), 'config.json "quantization_config"'
+    h = read("hf_quant_config.json")
+    if h is not None:
+        q = h.get("quantization") if isinstance(h.get("quantization"), dict) else h
+        producer = (h.get("producer") or {}).get("name") if isinstance(h.get("producer"), dict) else None
+        if q.get("quant_algo") and producer in (None, "modelopt"):
+            return str(q["quant_algo"]), "hf_quant_config.json"
+    return None
 
 
 def modelopt_algo(model_dir):
-    """The algorithm of a ModelOpt checkpoint ("FP8" for the -FP8 repositories, "NVFP4" for -NVFP4), from config.json's
-    "quantization_config" as modelopt_fp8 reads it (quant_method "modelopt"); None for any other model, or when
-    config.json cannot be read (the model load then reports it)."""
-    try:
-        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    q = (cfg.get("quantization_config") or {}) if isinstance(cfg, dict) else {}
-    return str(q.get("quant_algo") or "unknown") if q.get("quant_method") == "modelopt" else None
+    """The algorithm of a ModelOpt checkpoint ("FP8" for the -FP8 repositories, "NVFP4" for -NVFP4; modelopt_quant:
+    config.json's "quantization_config", else hf_quant_config.json); None for any other model, or when neither file
+    can be read (the model load then reports it)."""
+    q = modelopt_quant(model_dir)
+    return q[0] if q else None
 
 
 # the engines that read a ModelOpt checkpoint's quantised layers, with the algorithms they read (None: every one): the
@@ -5231,14 +5301,14 @@ MODELOPT_READERS = {"graph": ("FP8",), "exit": ("FP8",), "vllm": None, "sglang":
                     "llamacpp": None}
 
 
-def modelopt_message(algo, kind, mode=None, gdn=False, default=False):
-    """Why the engine `kind` (--mode `mode`) refuses a ModelOpt checkpoint of `algo`; default: the mode basal-serve
-    picks without --mode (default_mode)."""
+def modelopt_message(algo, kind, mode=None, gdn=False, default=False, where='config.json "quantization_config"'):
+    """Why the engine `kind` (--mode `mode`) refuses a ModelOpt checkpoint of `algo` (where: the file that declares it,
+    modelopt_quant); default: the mode basal-serve picks without --mode (default_mode)."""
     fast = algo == "FP8" and not gdn
     serve = ("--mode fast (the CUDA graph engine reads its FP8 layers) or --mode vllm" if fast else "--mode vllm")
     what = (f"without --mode this machine serves it with --mode {mode or kind}, which cannot read a ModelOpt {algo} "
             "checkpoint" if default else f"--mode {mode or kind} cannot read a ModelOpt {algo} checkpoint")
-    return (f"{what} (config.json \"quantization_config\"{', a Qwen3.5 model' if gdn else ''}): it would load the "
+    return (f"{what} ({where}{', a Qwen3.5 model' if gdn else ''}): it would load the "
             f"{algo} weights without their scales, and every answer would be wrong. Serve it with {serve} on a CUDA "
             f"GPU, or serve its bf16 model{'' if default else ' with this mode'}")
 
@@ -5247,13 +5317,14 @@ def modelopt_refused(model_dir, kind, mode=None, gdn=False):
     """Why the engine `kind` (--mode `mode`; gdn: a Qwen3.5 model) cannot serve the model at model_dir as a ModelOpt
     checkpoint (MODELOPT_READERS), from its config.json before any weights load; None for any other model, or an
     engine that reads it."""
-    algo = modelopt_algo(model_dir)
-    if algo is None:
+    q = modelopt_quant(model_dir)
+    if q is None:
         return None
+    algo, where = q
     reads = MODELOPT_READERS.get(kind, ())
     if reads is None or (algo in reads and not gdn):
         return None
-    return modelopt_message(algo, kind, mode, gdn)
+    return modelopt_message(algo, kind, mode, gdn, where=where)
 
 
 def _fp8_cast_ops(x, scale):
@@ -5385,6 +5456,33 @@ def merge_projections(model):
     return n
 
 
+def _as_transformers_names(model, sd):
+    """A checkpoint's tensors under the names the model has, as transformers' from_pretrained renames them on load: the
+    plain renamings of its conversion mapping for the model (transformers.conversion_mapping). A ModelOpt checkpoint
+    keeps the names of the release it was made from: basal-omni-1.0-max-FP8 (Gemma 4 Unified) holds its image embedder
+    as model.vision_embedder.* and its projection as model.embed_vision.embedding_projection, which transformers 5.17
+    reads as model.embed_vision.* and model.embed_vision.multimodal_embedder.embedding_projection; this loader missed
+    them and the checkpoint did not start in the CUDA graph engine. Only a name the model does not have is renamed, and
+    only to one it has, so a checkpoint whose names match (the other -FP8 repositories) loads as before; conversions
+    other than renaming (merges of tensors) are not applied, and what they would need stays missing."""
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import WeightRenaming
+    except ImportError:  # (a transformers without conversion mappings: the names as stored)
+        return sd
+    renames = [t for t in get_model_conversion_mapping(model) if type(t) is WeightRenaming]
+    have = set(model.state_dict())
+    out = {}
+    for k, v in sd.items():
+        if renames and k not in have:
+            r = k
+            for t in renames:
+                r, _ = t.rename_source_key(r)
+            k = r if r in have else k
+        out[k] = v
+    return out
+
+
 def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
     """A ModelOpt FP8 checkpoint as a transformers model whose decoder linears are FP8Linear (embeddings, norms and
     the LM head stay in bf16, as in the checkpoint). The model is built with its parameters on the meta device (its
@@ -5406,6 +5504,7 @@ def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
     sd = {}
     for f in sorted(Path(model_dir).glob("*.safetensors")):
         sd.update(load_file(str(f), device=str(device)))
+    sd = _as_transformers_names(model, sd)
     fp8 = set()
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in sd:
@@ -5451,3 +5550,5 @@ def quantize(model, quant):
     else:
         raise ValueError(f"unknown quantisation {quant!r} (fp8 | nvfp4)")
     quantize_(model.model, cfg)
+    import torchao
+    TORCHAO_VERSION[:] = [str(getattr(torchao, "__version__", "unknown"))]

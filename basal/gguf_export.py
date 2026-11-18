@@ -426,6 +426,13 @@ def main(argv=None):
         if not a.llama_cpp or not converter.is_file():
             ap.error(f"{converter} not found; clone https://github.com/ggml-org/llama.cpp and pass it as --llama-cpp "
                      "(or fix an existing file with --gguf)")
+    if not a.gguf:  # converting the weights: a ModelOpt checkpoint is refused from its metadata, before they download
+        from . import derive
+        from .engine import resolve
+        why = derive.modelopt_refused(resolve(a.model, a.revision, metadata_only=True), a.model, "basal-export-gguf",
+                                      "convert")
+        if why:
+            sys.exit(why)
     try:
         import gguf  # noqa: F401
     except ImportError:

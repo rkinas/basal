@@ -199,3 +199,29 @@ def test_default_mode_never_picks_an_engine_that_cannot_read_it(monkeypatch, tmp
         default_mode(str(fp8))
     assert default_mode(str(plain)) in ("eager", "tpu")
 
+
+
+def test_separate_modelopt_metadata_is_honored(tmp_path):
+    from basal.engine import modelopt_refused, modelopt_fp8
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / "hf_quant_config.json").write_text(json.dumps({"quantization": {"quant_algo": "FP8"},
+                                                              "producer": {"name": "modelopt"}}))
+    assert modelopt_fp8(tmp_path)
+    assert "hf_quant_config.json" in modelopt_refused(tmp_path, "eager")
+
+
+def test_unqualified_max_fp8_graph_is_refused(tmp_path):
+    from basal.engine import graph_fp8_refused
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4_unified",
+                              "text_config": {"hidden_size": 3840, "num_hidden_layers": 48}}))
+    assert "not gated" in graph_fp8_refused(tmp_path)
+
+
+def test_quantized_compiler_key_tracks_torchao_version(monkeypatch):
+    from basal import engine
+    monkeypatch.setattr(engine, "TORCHAO_VERSION", [])
+    assert engine.compile_key() == {}
+    engine.TORCHAO_VERSION[:] = ["one"]
+    first = engine.compile_key()["post_grad_custom_post_pass"].uuid()
+    engine.TORCHAO_VERSION[:] = ["two"]
+    assert first != engine.compile_key()["post_grad_custom_post_pass"].uuid()

@@ -226,8 +226,12 @@ def test_cli_conversion_from_a_repo_downloads_the_whole_model(tmp_path, monkeypa
     monkeypatch.setattr("huggingface_hub.snapshot_download",
                         lambda r, **kw: calls.append((r, kw)) or str(tmp_path / "model"))
     main(["Remek/basal-tiny", str(tmp_path / "out.gguf"), "--llama-cpp", str(llama)])
-    # the converter needs the weights: no allow_patterns
-    assert calls == [("Remek/basal-tiny", {"revision": None, "allow_patterns": None})]
+    # its metadata first (a ModelOpt checkpoint is refused before its weights download), then the whole model: the
+    # converter needs the weights (no allow_patterns)
+    from basal.engine import METADATA_FILES
+    assert calls == [("Remek/basal-tiny", {"revision": None, "allow_patterns": METADATA_FILES,
+                                           "ignore_patterns": ["prepared/*"]}),
+                     ("Remek/basal-tiny", {"revision": None, "allow_patterns": None})]
 
 
 def mtp_converter(tmp_path, help_flags="--no-nextn, --no-mtp"):

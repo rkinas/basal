@@ -187,6 +187,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     out = Path(a.out).resolve()
+    meta = resolve(a.model, metadata_only=True)
+    why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on")
+    if why:
+        raise SystemExit(why)
     src = Path(resolve(a.model)).resolve()
     if out == src or out in src.parents or src in out.parents:
         raise SystemExit("--out and the input checkpoint must not overlap")
