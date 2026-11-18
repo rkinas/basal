@@ -55,7 +55,7 @@ from .blockquant import fuse
 from .fp8block import E4M3, FP8_MAX
 from .engine import (FP8_FAST_ACCUM, GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention,
                      compact_refused, compile_set, compile_untimed, compiled_calls_beside_compiles, fp8_refused,
-                     graph_memory_bytes, modelopt_refused, persist_compile_cache, set_attention,
+                     graph_memory_bytes, modelopt_refused, mps_host_tables, persist_compile_cache, set_attention,
                      torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
@@ -1161,6 +1161,8 @@ class GDNGraphBackend(GraphBackend):
         self.tok.pad_token = self.tok.pad_token or self.tok.eos_token
         self.model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=getattr(torch, dtype))
         self.adapter_modules = adapter_module.merge_torch(self.model, adapter) if adapter else 0  # --adapter
+        if not cuda:  # (no Qwen3.5 model has a table MPS reads in part as zeros: mps_host_tables refuses one)
+            mps_host_tables(self.model, device or "cpu", f"{model_dir}: --mode mps on MPS")
         self.model = self.model.to("cuda" if cuda else device or "cpu").eval()
         self.dev = next(self.model.parameters()).device
         self.prefill = PREFILL
