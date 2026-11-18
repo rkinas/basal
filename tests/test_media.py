@@ -201,3 +201,32 @@ def test_cancelling_waiting_media_skips_the_backend():
         assert not srv.calls
     finally:
         pool.shutdown()
+
+
+@pytest.mark.parametrize("modality", ["image", "audio"])
+@pytest.mark.parametrize("kind", ["noul", "act", "tool", "extract"])
+def test_text_certificate_never_authorizes_media_automation(kind, modality):
+    srv = MediaServer([.999, .001])
+    def read(messages, ids, images, audio, soft, max_tokens=None):
+        return [([.999] + [.001 / (len(labels) - 1)] * (len(labels) - 1), 12, 4) for labels in ids]
+    srv.backend.run_media = read
+    srv.cal = {"thresholds": {"0.01": {"confidence": .5}},
+               "task_thresholds": {"extract": {"0.01": .5}}}
+    definitions = {
+        "noul": {"instructions": "Is it approved?"},
+        "act": {"criteria": {"a": "approved", "b": "other"}, "costs": {"wrong": 1, "defer": .2}},
+        "tool": {"tools": [{"name": "approve", "description": "approve"}]},
+        "extract": {"schema": {"type": "object", "properties": {"approved": {"type": "boolean"}}}},
+    }
+    q = {"type": kind, "max_error": .01, **definitions[kind]}
+    entry = {"type": modality, "data": png() if modality == "image" else wav(.1)}
+    out = asyncio.run(srv._run({"state": "Approved", "questions": {"q": q}, "media": [entry]}))
+    a = out["answers"]["q"]
+    if kind == "noul":
+        assert a["abstain"]
+    elif kind == "act":
+        assert a["refused"] and a["action"] != a["refused"]
+    elif kind == "tool":
+        assert a["deferred"]
+    else:
+        assert a["fields"]["approved"]["automated"] == {"0.01": None}
