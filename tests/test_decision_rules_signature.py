@@ -329,3 +329,13 @@ def test_the_device_is_the_one_the_backend_resolved(tmp_path, start, monkeypatch
     with pytest.raises(SystemExit, match="signature_mismatch"):
         start("--mode", "mps", "--model", str(md), "--device", "cpu", "--decision-rules",
               fitted_on(tmp_path / "RULES.json", a))
+
+
+def test_sidecar_identity_includes_between_sample_regions(tmp_path):
+    sidecar = tmp_path / "head.bin"
+    sidecar.write_bytes(bytes(8 << 20))
+    first = server_module.path_digest(sidecar)
+    with sidecar.open("r+b") as f:
+        f.seek(2 << 20)
+        f.write(b"1")
+    assert server_module.path_digest(sidecar) != first

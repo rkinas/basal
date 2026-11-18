@@ -1876,30 +1876,15 @@ def model_content(md):
     return out if any(r.endswith(WEIGHTS) for r in out) else None
 
 
-def sampled(f):
-    """(size, sha256 of a file's content sampled): the file whole up to 3 MiB, a larger one by its first, middle and
-    last MiB (model_content)."""
-    size, h = Path(f).stat().st_size, hashlib.sha256()
-    with open(f, "rb") as fh:
-        if size <= 3 * SAMPLE:
-            h.update(fh.read())
-        else:
-            for at in (0, size // 2 - SAMPLE // 2, size - SAMPLE):
-                fh.seek(at)
-                h.update(fh.read(SAMPLE))
-    return size, h.hexdigest()
-
-
 def path_digest(path):
-    """16 hex digits naming a file or a folder by its content (files_digest of each file's sampled content, by its
-    path in the folder), wherever it is: GET /v1/models' --gguf file, --nvfp4-amax file and exit heads. None without
-    one."""
+    """Fingerprint the complete GGUF, calibration sidecar or exit-head directory."""
+    from .file_identity import verified_file
     p = Path(path) if path else None
     if p is None or not p.exists():
         return None
     if p.is_file():
-        return files_digest({"": sampled(p)})
-    return files_digest({f.relative_to(p).as_posix(): sampled(f) for f in sorted(p.rglob("*")) if f.is_file()})
+        return files_digest({"": verified_file(p)})
+    return files_digest({f.relative_to(p).as_posix(): verified_file(f) for f in sorted(p.rglob("*")) if f.is_file()})
 
 
 def model_content_id(md, kind=None):
@@ -1972,8 +1957,7 @@ def model_weights(md):
 
 def model_weights_id(md, kind=None):
     """fitted_on.model_weights of a model folder and GET /v1/models' model_weights (16 hex digits over model_weights),
-    None when it has none or the engine serves weights the folder does not hold (WEIGHTS_ELSEWHERE). model_content stays
-    as it was (the files sampled by their first, middle and last MiB), for the calibration files that record it."""
+    None when the directory has no weights or the engine loads weights elsewhere."""
     files = model_weights(md) if kind not in WEIGHTS_ELSEWHERE else None
     return None if files is None else files_digest(files)
 
