@@ -108,6 +108,7 @@ _CACHED = "load: whether a state was cached by an earlier request"
 _ADDRESS = "an address or a process setting of a server it talks to"
 _NOT_COMPUTED = "what the server admits, reports, logs or exposes, not what it computes"
 NOT_IN_SIGNATURE = {
+    "require_graph_shapes": "startup guard on the resolved graph set; an accepted execution is unchanged",
     "deterministic": _LOAD, "lanes": _LOAD, "max_batch": _LOAD, "wait_ms": _LOAD, "batch_window_ms": _LOAD,
     "http_parallel": _LOAD, "gpu_memory": _LOAD, "vllm_overlap": _LOAD, "scheduler": _LOAD, "long_share": _LOAD,
     "long_slice_ms": _LOAD,
