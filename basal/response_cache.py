@@ -63,7 +63,7 @@ class ResponseCache:
     def put(self, key, body, logged=()):
         """Keep a response (bytes) and the log lines its request wrote (dicts without their time); one larger than
         the whole cache is not kept."""
-        lines = tuple(json.dumps(x, ensure_ascii=False) for x in logged)
+        lines = tuple(json.dumps(x, ensure_ascii=False).encode("utf-8") for x in logged)
         size = len(body) + sum(map(len, lines)) + ENTRY_BYTES
         if size > self.max_bytes:
             return

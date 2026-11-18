@@ -368,7 +368,7 @@ def test_parse_number_reads_a_polish_thousands_dot_and_stops_at_a_list():
     assert parse_number("2.500 zł", lang="pl") == 2500 and parse_number("-1.234", True, "pl") == -1234
     assert parse_number("2.500", lang="en") == 2.5 and parse_number("3.141") == 3.141   # English: a decimal point
     assert parse_number("2,5 zł", lang="pl") == 2.5 and parse_number("1.234.567", lang="en") == 1234567
-    assert parse_number("1, 2, 3") == 1 and parse_number("Rok 2024, 10 osób") == 2024    # ", " ends the number
+    assert parse_number("1, 2, 3") is None and parse_number("Rok 2024, 10 osób") is None    # ", " ends the number
     assert parse_number("1 234,56 zł") == 1234.56 and parse_number("1,234.56") == 1234.56
     from basal.calibrate import task_units
     q = {"type": "extract", "schema": {"type": "object", "properties": {"kwota": {"type": "number"}}}}
@@ -406,3 +406,12 @@ def test_an_engine_that_reads_fewer_options_builds_task_questions_within_them():
     with pytest.raises(RequestError, match="top must be an integer from 0 to 5"):
         run(srv, {"state": "Which letter?", "questions": {"r": rank_q}})
     assert srv.entries == entries  # (refused before its requests ran)
+
+
+@pytest.mark.parametrize("text,lang,value", [
+    ("0.125 kg", "pl", 0.125), ("−0,125 kg", "pl", -0.125), ("2.500", "pl", 2500),
+    ("2.500", "en", 2.5), ("FV/2024/11", "pl", None), ("12 2024", "pl", None),
+    ("2 kg or 3 kg", "en", None), ("1 234 567,89 zł", "pl", 1234567.89),
+])
+def test_extract_one_unambiguous_number(text, lang, value):
+    assert parse_number(text, lang=lang) == value

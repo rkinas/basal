@@ -79,3 +79,12 @@ def test_concurrency_below_one_stops_at_start(monkeypatch, argv):
     monkeypatch.setattr(loadtest, "run", lambda a: pytest.fail("a run started"))
     with pytest.raises(SystemExit, match="--concurrency must be at least 1"):
         loadtest.main()
+
+
+def test_concurrent_latency_is_reported_with_concurrent_throughput(monkeypatch, questions, capsys):
+    monkeypatch.setattr(loadtest.httpx, "AsyncClient", client([]))
+    asyncio.run(loadtest.run(args()))
+    result = json.loads(capsys.readouterr().out)
+    assert 0 <= result["concurrent_p50_ms"] <= result["concurrent_p95_ms"] <= result["concurrent_p99_ms"]
+    assert result["sequential_p95_ms"] == result["p95_ms"]
+    assert result["requests_per_s"] == result["decisions_per_s"]

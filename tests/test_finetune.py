@@ -166,3 +166,19 @@ def test_merged_model_drops_the_base_models_calibration_and_nvfp4_scales(tmp_pat
         (src / name).write_text("x")
     finetune.copy_side_files(src, out)
     assert sorted(f.name for f in out.iterdir()) == ["chat_template.jinja", "tokenizer.json"]
+
+
+def test_force_cannot_write_into_input_checkpoint(tmp_path, monkeypatch):
+    import sys
+
+    # Only argument preflight runs. Keep optional training dependencies out of the fixture.
+    monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(LoraConfig=object, get_peft_model=object))
+    source = tmp_path / "weights"
+    source.mkdir()
+    (source / "basal.json").write_text("{}")
+    alias = tmp_path / "alias"
+    alias.symlink_to(source, target_is_directory=True)
+    for target in (source, alias, alias / "subdir", tmp_path):
+        with pytest.raises(SystemExit, match="overlap"):
+            finetune.main([str(DATA), "--model", str(source), "--out", str(target), "--force"])
+    assert list(source.iterdir()) == [source / "basal.json"]

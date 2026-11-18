@@ -450,27 +450,36 @@ def _set_path(obj, path, value):
 
 
 # digits with their separators: a space only before a digit, "." and "," only between digits ("1, 2" is two numbers)
-NUM = re.compile(r"[-+]?\d(?:[\d']|[\s ](?=\d)|[.,](?=\d))*")
-THOUSANDS_DOT = re.compile(r"[-+]?\d{1,3}\.\d{3}")  # 2.500: two thousand five hundred in Polish
+NUM = re.compile(r"[-+]?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*")
+GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
 
 
 def parse_number(text, integer=False, lang=None):
-    """The first number in text -> an int (no decimal part: exact) or a float; None when there is none, integer=True
-    and it has a fractional part, or it does not fit a float (the field then reports an error). A comma with at most
-    two digits after it is a decimal comma ("12,5"), dots and commas in groups of three are thousands ("1.234.567",
-    "1,234.56"); one dot before exactly three digits ("2.500") is a thousands dot in Polish (lang "pl", as in the
-    helper facts) and a decimal point otherwise."""
-    m = NUM.search((text or "").replace("\u2212", "-"))  # U+2212, the minus of typeset text, is a minus
-    if not m:
+    """One numeric value in a source span, allowing units and validated thousands groups."""
+    text = (text or "").replace("\u2212", "-")
+    matches = NUM.finditer(text)
+    match = next(matches, None)
+    if match is None or next(matches, None) is not None:
         return None
-    s = re.sub(r"[\s ']", "", m.group(0)).rstrip(".,")
-    if "," in s and "." in s:
-        dec = "," if s.rfind(",") > s.rfind(".") else "."
-        s = s.replace("." if dec == "," else ",", "").replace(",", ".")
-    elif "," in s:
-        s = s.replace(",", ".") if len(s.split(",")[-1]) <= 2 and s.count(",") == 1 else s.replace(",", "")
-    elif s.count(".") > 1 or lang == "pl" and THOUSANDS_DOT.fullmatch(s):
-        s = s.replace(".", "")
+    raw = match.group().replace("\u00a0", " ").replace("\u202f", " ")
+    sign = raw[:1] if raw.startswith(("+", "-")) else ""
+    raw = raw.lstrip("+-")
+    point, comma = raw.rfind("."), raw.rfind(",")
+    sep = "." if point > comma else ","
+    split = max(point, comma)
+    decimal = False
+    if split >= 0 and raw.count(sep) == 1:
+        left, right = raw[:split], raw[split + 1:]
+        decimal = (min(point, comma) >= 0 or not left or left.strip("0") == ""
+                   or len(right) != 3 or (sep == "." and lang != "pl") or (sep == "," and lang == "pl"))
+    whole, fraction = (raw[:split] or "0", raw[split + 1:]) if decimal else (raw, "")
+    if not whole.isdecimal():
+        if not GROUPED_INTEGER.fullmatch(whole):
+            return None
+        whole = re.sub(r"[^\d]", "", whole)
+    if decimal and not fraction.isdecimal():
+        return None
+    s = sign + whole + ("." + fraction if decimal else "")
     try:
         v = int(s) if "." not in s else Decimal(s)  # an int is exact: 9007199254740993 stays itself (not ...992)
         f = float(v)

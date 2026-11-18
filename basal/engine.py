@@ -2520,8 +2520,8 @@ class GraphBackend(EagerBackend):
         sliding layers of a long state hold its last tokens only, which must reach a window back from m."""
         if self.gemma is None:
             return m
-        for (k, _), t in zip(kv, self.gemma.kv_lens(n)):
-            if t < n and n - k.shape[1] > max(0, m - self.gemma.window):
+        for k, _ in kv:
+            if n - k.shape[1] > max(0, m - self.gemma.window):
                 return 0
         return m
 

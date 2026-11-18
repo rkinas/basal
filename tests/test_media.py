@@ -159,3 +159,45 @@ def test_text_request_unchanged_on_a_media_server():
 def test_model_list_names_the_media():
     assert models_payload("basal-omni", "eager", {}, media=("image", "audio"))["models"][0]["media"] == ["image", "audio"]
     assert "media" not in models_payload("basal-omni", "eager", {})["models"][0]
+
+
+def test_media_does_not_apply_text_risk_or_coverage():
+    srv = MediaServer([0.99, 0.01])
+    srv.cal = {"thresholds": {"0.01": {"confidence": 0.9}},
+               "conformal": {"levels": {"0.95": {"per_type": {"noul": {"p_min": 0.5}}}}}}
+    body = {"state": "receipt", "lang": "en", "questions": {"q": {
+        "type": "noul", "instructions": "Is this a receipt?", "max_error": 0.01, "coverage": 0.95}}}
+    ans = asyncio.run(srv._run(dict(body, media=[{"type": "image", "data": png()}])))["answers"]["q"]
+    assert ans["abstain"] and ans["coverage_note"] and len(ans["answer_set"]) == 2
+    assert ans["calibration"] == "text"
+
+
+def test_cancelling_waiting_media_skips_the_backend():
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+
+    srv = MediaServer([0.8, 0.2])
+    release = Event()
+    pool = srv._media_pool = ThreadPoolExecutor(1)
+    held = pool.submit(release.wait, 10)
+    body = {"state": "", "media": [{"type": "image", "data": png()}],
+            "questions": {"q": {"type": "noul", "instructions": "ok?"}}}
+    async def run():
+        task = asyncio.create_task(srv._run(body))
+        try:
+            async def wait_for_submission():
+                while not getattr(srv, "media_futs", None):
+                    await asyncio.sleep(0.001)
+            await asyncio.wait_for(wait_for_submission(), 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+        await asyncio.wrap_future(held)
+        await asyncio.wrap_future(pool.submit(lambda: None))
+    try:
+        asyncio.run(run())
+        assert not srv.calls
+    finally:
+        pool.shutdown()

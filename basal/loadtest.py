@@ -100,6 +100,11 @@ async def run(a):
     ok = sorted(x for x, s in res if s == 200)  # p95: the nearest rank, ceil(0.95 n)-th smallest (as basal-bench)
     out = dict(url=a.url, p50_ms=statistics.median(lat) * 1000, p95_ms=lat[math.ceil(0.95 * len(lat)) - 1] * 1000,
                concurrency=a.concurrency, decisions_per_s=len(ok) / wall, errors=len(res) - len(ok))
+    out.update(sequential_p50_ms=out["p50_ms"], sequential_p95_ms=out["p95_ms"],
+               concurrent_p50_ms=statistics.median(ok) * 1000 if ok else None,
+               concurrent_p95_ms=ok[math.ceil(.95 * len(ok)) - 1] * 1000 if ok else None,
+               concurrent_p99_ms=ok[math.ceil(.99 * len(ok)) - 1] * 1000 if ok else None,
+               requests_per_s=len(ok) / wall)
     if a.questions_per_request > 1:  # a request is several decisions; the rates above count requests
         out.update(questions_per_request=a.questions_per_request,
                    questions_per_s=len(ok) * a.questions_per_request / wall)

@@ -2654,7 +2654,7 @@ class Server:
             self.cal_prefix_file = alt
             if alt is not None:
                 check_calibration(self.cal_prefix, self.fmt, alt)
-                self.cal_unvalidated = self.cal_unvalidated or why  # (marks the answers, as the main file's does)
+                self.cal_prefix_unvalidated = why
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
@@ -2668,6 +2668,7 @@ class Server:
             self.cal = {k: v for k, v in self.cal.items() if k not in UNVALIDATED_OUT}
             if self.cal_prefix:  # (the prefix reading's file came with it: its certificates are not applied either)
                 self.cal_prefix = {k: v for k, v in self.cal_prefix.items() if k not in UNVALIDATED_OUT}
+                self.cal_prefix_unvalidated = self.cal_mismatch
             self.cal_unvalidated = unvalidated or f"{cal.name}: {self.cal_mismatch}"
             print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model, so "
                   "they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
@@ -2689,13 +2690,15 @@ class Server:
         # too: the same check
         self.cal_prefix_foreign = foreign_calibration(self.cal_prefix, a.model, md, kind) \
             if self.cal_prefix and not self.adapter else None
-        for f, why in ((cal, self.cal_foreign), (self.cal_prefix_file, self.cal_prefix_foreign)):
+        for attr, f, why in (("cal", cal, self.cal_foreign),
+                             ("cal_prefix", self.cal_prefix_file, self.cal_prefix_foreign)):
             if not why:
                 continue
             if getattr(a, "strict_calibration", False):
                 raise SystemExit(f"{f}: {why} (--strict-calibration)")
-            print(f"basal: warning: {f.name}: {why}; its temperatures and certified thresholds may not hold for this "
-                  "model: fit its own file with basal-calibrate (--strict-calibration refuses such a file)", flush=True)
+            setattr(self, attr, {k: v for k, v in getattr(self, attr).items() if k not in UNVALIDATED_OUT})
+            setattr(self, attr + "_unvalidated", why)
+            print(f"basal: warning: {f.name}: {why}; automatic thresholds disabled for this reading", flush=True)
         self.temps = self.cal.get("temperature_per_prim", {})
         # --log-decisions (basal/decision_log.py: 0600, the serving configuration of every line, --log-requests) and the
         # audit sample of --review-sample
@@ -3770,7 +3773,7 @@ class Server:
     def cal_of(self, q):
         """The calibration of a question's reading (its temperatures, certified thresholds, conformal levels, fitted
         fallback and task thresholds): a dual model's prefix reading has its own file."""
-        if q is not None and q.get("mode") == "prefix" and getattr(self, "cal_prefix", None):
+        if q is not None and q.get("mode") == "prefix" and getattr(self, "cal_prefix", None) is not None:
             return self.cal_prefix
         return self.cal
 
@@ -3898,9 +3901,9 @@ class Server:
         rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
         self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
         for q in qs:  # (the fitted fallback thresholds of that reading's calibration)
-            stored_fallback(self.cal_of(q), q)
+            stored_fallback(self.cal_of(q) if m is None else {}, q)
         if log:  # (not a task's second round, another request: the trace reads the client request's reading)
-            READING_CAL.set(self.cal_of(qs[0] if qs else None))
+            READING_CAL.set(self.cal_of(qs[0] if qs else None) if m is None else {})
         big = self.check_prompts(qs) > PREP_INLINE  # (counted before any prompt is rendered)
         truncation, cut, lane, n_media = None, None, "main", 0
         if m is not None:  # media: one forward per prompt (eager) or one vLLM call per request; no queue or truncation
@@ -3940,7 +3943,7 @@ class Server:
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
         decisions = {**out["answers"], **(a2 or {})}  # (the log's: before finish turns them into the task answers)
         if plans:  # the task answers from their decision answers
-            out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None), a2)
+            out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None) if m is None else {}, a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         if self.log and log:  # (a task's decisions take the review probability of its task answer)
             self.log_decision(body, {"answers": decisions}, review, orig, part, final=out["answers"])
@@ -4013,12 +4016,15 @@ class Server:
         started = threading.Event()
 
         def start():  # (on the event loop: the watch starts when the call does, not while it waits for the thread)
-            call["token"] = self.engine_started(len(msgs), [fut], "media")
+            if not fut.done():
+                call["token"] = self.engine_started(len(msgs), [fut], "media")
             started.set()
 
         def run():
             loop.call_soon_threadsafe(start)
             started.wait()
+            if "token" not in call:
+                return None
             return self.backend.run_media(msgs, ids, m["images"], m["audio"], m["max_soft_tokens"],
                                           limit[0] if limit else None)
 
@@ -4026,6 +4032,8 @@ class Server:
             if "token" in call:
                 self.engine_done(call["token"], len(msgs), "media")
             if fut.done():
+                if not f.cancelled():
+                    f.exception()  # consume a backend failure after the caller has left
                 return
             if f.cancelled():
                 fut.cancel()
@@ -4033,10 +4041,12 @@ class Server:
                 fut.set_exception(f.exception())
             else:
                 fut.set_result(f.result())
-        loop.run_in_executor(self.media_pool(), run).add_done_callback(ended)
+        job = self.media_pool().submit(run)
+        asyncio.wrap_future(job).add_done_callback(ended)
         try:
             res = await fut
         finally:
+            job.cancel()  # only queued calls can be cancelled; a running call keeps its watcher
             self.media_futs.discard(fut)
         outs, longest = [[] for _ in branches], [0] * len(branches)
         for j, (p, n, _) in zip(where, res):
@@ -4124,7 +4134,7 @@ class Server:
                 pl = self.canonical(q.get("base", q["type"]), perms, o, q)
             probs = {k: float(v) for k, v in zip(q["keys"], pl)}
             conf = float(max(pl))
-            cal = self.cal_of(q)  # (the certificates of the reading the question took, as its temperatures)
+            cal = self.cal_of(q) if m is None else {}  # current threshold files cover text
             if q["type"] == "act":
                 ans = act_answer(q, probs, conf, cal)
             elif q["type"] == "tool":
@@ -4153,13 +4163,13 @@ class Server:
             for q in ev_q:
                 answers[q["name"]]["evidence"] = await loop.run_in_executor(
                     None, self.evidence.spans, q["state"], q["question"], q["options"], q["lang"], limit)
-        if getattr(self, "cal_unvalidated", None):  # the calibration was fitted on other option orders
-            for ans in answers.values():
-                ans["calibration"] = "unvalidated"
-        elif m is not None:  # the temperatures and certified thresholds were fitted on text, not on media
-            for ans in answers.values():
-                ans["calibration"] = "text"
-        for name, d in decided.items():  # (last: the answer's other fields come first, as without the rule)
+        for q in qs:
+            prefix = q.get("mode") == "prefix" and getattr(self, "cal_prefix", None) is not None
+            if getattr(self, "cal_prefix_unvalidated" if prefix else "cal_unvalidated", None):
+                answers[q["name"]]["calibration"] = "unvalidated"
+            elif m is not None:
+                answers[q["name"]]["calibration"] = "text"
+        for name, d in decided.items():
             answers[name]["decision"] = d
         out = {"model": self.name, "answers": answers,
                "usage": {"input_tokens": n_tok, "output_tokens": 0, "questions": len(qs), "branches": len(branches),
@@ -4549,7 +4559,7 @@ def add_engine_args(ap):
                          "graphs on its own CUDA stream (GPU memory and start-up grow with N). Experimental, not for "
                          "production in this version (its lanes can return wrong answers under concurrency): needs "
                          "BASAL_EXPERIMENTAL_LANES=1")
-    ap.add_argument("--max-batch", dest="max_batch", type=int, default=64)
+    ap.add_argument("--max-batch", dest="max_batch", type=_positive(int), default=64)
     ap.add_argument("--wait-ms", dest="wait_ms", type=float, default=0.0,
                     help="extra time to wait for more requests before a forward (default 0: adaptive batching)")
     ap.add_argument("--batch-window-ms", dest="batch_window_ms", type=float, default=3.0,

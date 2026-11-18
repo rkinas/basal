@@ -644,8 +644,9 @@ class Basal(_Client):
         """The answers to a ready question set (basal_sdk.presets: triage, moderation, compliance, guard_input,
         guard_output, route_intent) about state; max_error adds the abstain flag to every answer. The wording is in
         `lang`, else the client's `lang`, else the language of the state."""
-        from .presets import questions
-        return self.decide(state, questions(name, lang or self.defaults.get("lang"), state, max_error),
+        from .presets import lang_of, questions
+        lang = lang or self.defaults.get("lang") or lang_of(state)
+        return self.decide(state, questions(name, lang, state, max_error), lang=lang,
                            timeout=timeout, fail_open=fail_open)
 
     def guard(self, state, kind="input", policy="strict", lang=None, max_error=None, *, timeout=None, fail_open=None):
@@ -753,8 +754,9 @@ class AsyncBasal(_Client):
         return self._decision((await self.decide(state, {"q": q}, timeout=timeout, fail_open=False, **fields))["q"])
 
     async def preset(self, state, name, lang=None, max_error=None, *, timeout=None, fail_open=None):
-        from .presets import questions
-        return await self.decide(state, questions(name, lang or self.defaults.get("lang"), state, max_error),
+        from .presets import lang_of, questions
+        lang = lang or self.defaults.get("lang") or lang_of(state)
+        return await self.decide(state, questions(name, lang, state, max_error), lang=lang,
                                  timeout=timeout, fail_open=fail_open)
 
     async def guard(self, state, kind="input", policy="strict", lang=None, max_error=None, *, timeout=None,

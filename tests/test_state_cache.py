@@ -511,3 +511,17 @@ def test_longest_takes_usable_and_use_together():
     found = c.longest(query, usable=lambda kv, m, n: True, use=lambda key: True)
     assert found[0] == c.key(long_) and found[2] == 700 and c.prefix_hits == 1
     assert c.longest(query)[0] == c.key(long_) and c.prefix_hits == 2
+
+
+def test_shortened_gemma_cache_checks_actual_retained_history():
+    from types import SimpleNamespace
+    from basal.engine import GraphBackend
+
+    gemma = SimpleNamespace(window=512, kv_lens=lambda n: [min(n, 768), n])
+    be = SimpleNamespace(gemma=gemma)
+    full = torch.zeros(1, 720, 2)
+    partial = full[:, 132:]
+    kv = [(partial, partial), (full, full)]
+    assert GraphBackend._usable(be, kv, 300, 720) == 0
+    assert GraphBackend._usable(be, kv, 644, 720) == 644
+    assert GraphBackend._usable(be, [(full, full)] * 2, 300, 720) == 300

@@ -241,3 +241,11 @@ def test_the_same_multipart_request_with_another_boundary_is_a_hit():
     assert [x.status_code for x in r] == [200] * 5, [x.text for x in r]
     assert [x.headers["x-basal-cache"] for x in r] == ["miss", "hit", "hit", "miss", "miss"]
     assert r[1].content == r[2].content == r[0].content and len(srv.calls) == 3
+
+
+def test_unicode_log_bytes_count_towards_response_cache_budget():
+    cache = ResponseCache(2000)
+    cache.put(b"long", b"{}", [{"text": "🚀" * 1000}])
+    assert cache.get(b"long") is None
+    cache.put(b"short", b"{}", [{"text": "łódź"}])
+    assert json.loads(cache.get(b"short")[1][0])["text"] == "łódź"

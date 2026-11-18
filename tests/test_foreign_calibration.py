@@ -33,7 +33,7 @@ def test_a_folder_calibration_of_another_model_warns(tmp_path, monkeypatch, caps
     srv = Server(parser().parse_args(["--mode", "eager", "--model", "merged"]))
     out = capsys.readouterr().out
     assert "warning: CALIBRATION.json" in out and said in out and srv.cal_foreign
-    assert srv.cal["thresholds"] == SHIPPED["thresholds"]  # (served as it is: a warning, not a refusal)
+    assert "thresholds" not in srv.cal and srv.cal_unvalidated
 
 
 def test_strict_calibration_refuses_it(tmp_path, monkeypatch):
@@ -94,6 +94,8 @@ def test_a_dual_models_prefix_file_is_checked_as_its_main_file(tmp_path, monkeyp
     assert ("warning: CALIBRATION.header.json" in out) == warns
     assert ("fitted on Remek/basal-2.0-mini" in out) == warns
     assert bool(getattr(srv, "cal_prefix_foreign", None)) == warns
+    assert ("thresholds" in srv.cal_prefix) is (not warns)
+    assert srv.cal["thresholds"] == SHIPPED["thresholds"]
     if warns:
         with pytest.raises(SystemExit, match="CALIBRATION.header.json"):
             Server(parser().parse_args(["--mode", "eager", "--model", "merged", "--strict-calibration"]))

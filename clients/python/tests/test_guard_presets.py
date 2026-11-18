@@ -157,3 +157,22 @@ def test_a_malformed_probability_is_a_review(bad):
     intent = {"choice": "billing", "confidence": bad}
     comp = {"probabilities": {"0": 0.2, "1": 0.8}}
     assert presets.route({"intent": intent, "complexity": comp})["route"] == "human"
+
+
+def test_preset_sends_effective_language_to_server():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from types import SimpleNamespace
+    from basal_sdk.client import Basal, AsyncBasal
+
+    for state, explicit, default, expected in [
+        ("nie dziala logowanie", None, None, "pl"), ("the account", None, None, "en"),
+        ("the account", "pl", "en", "pl"), ("the account", None, "pl", "pl"),
+    ]:
+        for cls, decide in ((Basal, Mock()), (AsyncBasal, AsyncMock())):
+            client = SimpleNamespace(defaults={"lang": default}, decide=decide)
+            call = cls.preset(client, state, "triage", explicit)
+            if cls is AsyncBasal:
+                asyncio.run(call)
+            assert decide.call_args.kwargs.get("lang") == expected
+            assert decide.call_args.args[1] == presets.questions("triage", expected)
