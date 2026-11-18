@@ -1163,6 +1163,28 @@ def states_cached(a, backend):
     return bool(getattr(a, "state_cache_gb", 0)) and not getattr(backend, "state_cache_off", False)
 
 
+def start_worker(srv, run, lane):
+    """Fail outstanding work and make worker loss visible to health probes and the process supervisor."""
+    async def supervise():
+        try:
+            await run()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            print(f"basal: {lane} worker failed: {type(err).__name__}: {err}", file=sys.stderr, flush=True)
+        if not isinstance(srv, Server):
+            return
+        srv.worker_failure = f"{lane} worker stopped; restart this server"
+        failure = EngineStalled(srv.worker_failure)
+        _fail(list(getattr(srv, "waiting", None) or ()), failure)
+        _fail(list(getattr(srv, "media_futs", None) or ()), failure)
+        for watch in (getattr(srv, "watched", None) or {}).values():
+            _fail(watch[2], failure)
+        if getattr(srv, "stall_exit", False):
+            os._exit(srv.STALL_EXIT)
+    return asyncio.create_task(supervise())
+
+
 class LaneGate:
     """The GPU between the two lanes of --long-lane, main lane first. The long lane runs one decoder layer at a time and
     calls between(i) before each layer: it keeps at most two layers queued on the GPU (so the main lane never waits
@@ -1368,7 +1390,7 @@ def order_average_arg(value):
 def models_payload(name, mode, policies, temperatures=None, prompt_format=None, orders=None, media=(),
                    calibration_warning=None, vllm_preset=None, layout=None, two_way=None, option_isolation=False,
                    certified=None, context=None, adapter=None, buckets=None, revision=None, model_files=None,
-                   serving=None):
+                   serving=None, model_content=None):
     """GET /v1/models in the official ModelMetadataList shape, plus the serving mode, early-exit levels, the
     temperatures in use ({} = uncalibrated probabilities, what basal-calibrate needs from a running server), the
     model's prompt format, the option orders served, why the --calibration file may not belong to the model, the
@@ -1405,6 +1427,8 @@ def models_payload(name, mode, policies, temperatures=None, prompt_format=None, 
         entry["context"] = context
     if adapter:  # the LoRA adapter merged at load (basal-calibrate --url records it)
         entry["adapter"] = adapter
+    if model_content is not None:
+        entry["model_content"] = model_content
     entry["revision"], entry["model_files"] = revision, model_files  # (basal-calibrate --url records them)
     entry.update(serving or {})
     return {"models": [entry]}
@@ -1537,7 +1561,7 @@ def models_entry(srv, mode):
                                    "truncate_head": srv.trunc_head},
                           adapter=srv.adapter.identity if getattr(srv, "adapter", None) else None,
                           buckets=srv.cal.get("temperature_per_bucket"), revision=getattr(srv, "revision", None),
-                          model_files=getattr(srv, "model_files", None),
+                          model_content=getattr(srv, "model_content", None), model_files=getattr(srv, "model_files", None),
                           serving=serving_fields(srv))["models"][0]
     for k in decision_rules.SIGNATURE_FIELDS:  # (every one, null where it does not apply: adapter, layout, media, ...)
         entry.setdefault(k, None)
@@ -1992,6 +2016,11 @@ def calibration_mismatch(cal, name, md, adapter=None, kind=None):
     """Why a file written by basal-calibrate for another model, or for a revision of this one with other model files
     (revision_mismatch; kind: the served engine), or with another --adapter (or none), does not belong to the served
     model; None when it does or the file does not say (files that ship with a model)."""
+    fitted = cal.get("fitted_on") or {}
+    if (md is not None and kind not in WEIGHTS_ELSEWHERE and any(cal.get(k) for k in UNVALIDATED_OUT)
+            and not (isinstance(fitted, dict) and fitted.get("model") and fitted.get("model_content"))
+            and model_files(md) is None and any(f.is_file() for f in Path(md).rglob("*") if f.name.endswith(WEIGHTS))):
+        return "the local checkpoint has no verified calibration content binding; refit on these weights"
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return None
@@ -2619,6 +2648,7 @@ class Server:
         self.md, self.kind = md, kind
         # GET /v1/models: the commit and model files served (basal-calibrate --url records them in fitted_on)
         self.revision, self.model_files = model_identity(a.model, md)[1], model_files_id(md, kind)
+        self.model_content = None if self.revision else model_content_id(md, kind)
         self.context = context_limit(md, self.backend)
         self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
                                                                 a.no_calibration, getattr(a, "vllm_preset", None),
@@ -2649,9 +2679,6 @@ class Server:
                 raise SystemExit(f"{cal}: {self.cal_mismatch} (--strict-calibration)")
             # its thresholds were certified on that model: kept for the temperatures only, as a file of other orders
             self.cal = {k: v for k, v in self.cal.items() if k not in UNVALIDATED_OUT}
-            if self.cal_prefix:  # (the prefix reading's file came with it: its certificates are not applied either)
-                self.cal_prefix = {k: v for k, v in self.cal_prefix.items() if k not in UNVALIDATED_OUT}
-                self.cal_prefix_unvalidated = self.cal_mismatch
             self.cal_unvalidated = unvalidated or f"{cal.name}: {self.cal_mismatch}"
             print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model, so "
                   "they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
@@ -2980,6 +3007,8 @@ class Server:
     def overloaded(self, reading=0):
         """--max-requests: Overloaded when the requests in flight and those whose body is being read (less `reading`,
         the caller's own) are at the cap."""
+        if getattr(self, "worker_failure", None):
+            raise EngineStalled(self.worker_failure)
         cap = getattr(self, "max_requests", MAX_REQUESTS)
         n = self.in_flight + self.reading - reading
         if n >= cap:
@@ -3073,6 +3102,8 @@ class Server:
                                    f"({self.backend.max_codes_reason})")
         ev_q = [q for q in qs if body["questions"][q["name"]].get("evidence")]
         if ev_q:  # evidence spans: a head of this model, one per decision question
+            if getattr(self, "two_way", False) or any(q.get("mode") == "prefix" for q in ev_q):
+                raise RequestError("evidence is available only for a causal decision prompt")
             ev = getattr(self, "evidence", None)
             if not (ev and ev.available):
                 raise RequestError("evidence is not available with --adapter (the evidence head was trained on the base "
@@ -3214,6 +3245,8 @@ class Server:
         S also while one has run longer than S seconds (a hung GPU call: a router stops sending this replica requests
         until it answers 200 again)."""
         body = {"status": "ok", **self.load()}
+        if getattr(self, "worker_failure", None):
+            return dict(body, status="worker_failed", reason=self.worker_failure), 503
         long = self.lane_load()
         if long is not None:
             body["long"] = long
@@ -3241,7 +3274,7 @@ class Server:
     def started(self, entries):
         """Queue entries that go into an engine call: their requests are no longer queued (GET /health)."""
         for e in entries:
-            wait = self.waiting.pop(e[2], None) if self.waiting else None
+            wait = self.waiting.get(e[2]) if self.waiting else None
             if wait and wait[0]:
                 wait[0] = False
                 self.queued -= 1
@@ -3254,6 +3287,8 @@ class Server:
         """Position probabilities of every prompt of every branch: [[probs per prompt] per branch]. cut: the number of
         tokens of the request's state prefix (the state cache's unit), passed to the engine with every entry. lane
         "long": the whole request is one entry of the long lane (--long-lane)."""
+        if getattr(self, "worker_failure", None):
+            raise EngineStalled(self.worker_failure)
         if self.stalled and self.stalled.get(lane) is not None:  # (--stall-s: its lane's engine call is stalled)
             raise EngineStalled(f"an engine call of this server's {lane} lane is stalled (--stall-s); retry on "
                                 "another server")
@@ -3306,9 +3341,9 @@ class Server:
                     fut.cancel()
             if wait[0]:
                 self.queued -= 1
-                if lane == "long":
+                if wait[2] == "long":
                     self.long_queued -= 1
-            elif lane == "long":
+            elif wait[2] == "long":
                 self.long_running -= 1
         return outs
 
@@ -3545,6 +3580,14 @@ class Server:
         ratio (waiting + expected service) / expected service: shorter long requests first, and one that has waited
         long enough before shorter ones), at most SCHED_CALL_TOKENS of them per call (at least one). A short request
         then waits behind at most one call's bounded long work instead of every long request queued before it."""
+        def alive(entry):
+            return entry[2] is None or not entry[2].done()
+        before = len(self.backlog) + len(entries)
+        self.backlog = [row for row in self.backlog if alive(row[0])]
+        entries = [entry for entry in entries if alive(entry)]
+        dropped = before - len(self.backlog) - len(entries)
+        if dropped and getattr(self, "gate", None) is not None:
+            self.gate.main_dropped(dropped)
         now = time.perf_counter()
         call = []
         for e in entries:
@@ -3659,6 +3702,15 @@ class Server:
         live = [e[:5] for e in batch if not e[2].done()]
         self.gate.main_add(len(live))  # (the main lane's engine calls count them done)
         for e in live:
+            wait = (self.waiting or {}).get(e[2])
+            if wait and wait[2] == "long":
+                if wait[0]:
+                    self.long_queued -= 1
+                else:
+                    self.long_running -= 1
+                    self.queued += 1
+                    wait[0], wait[1] = True, time.perf_counter()
+                wait[2] = "main"
             self.queue.put_nowait(e)
 
     def lane_of(self, branches, longest, cut):
@@ -3873,7 +3925,7 @@ class Server:
             body = dict(body, media=images_as_media(body["images"]))
         # (a request with media is decoded off the event loop; without, media_of is None at once)
         m = self.media_of(body, pol) if body.get("media") is None else \
-            await asyncio.get_running_loop().run_in_executor(None, self.media_of, body, pol)
+            await asyncio.get_running_loop().run_in_executor(self.prep_pool(), self.media_of, body, pol)
         qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
         gates = ask_gates(orig["questions"], qs)
         rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
@@ -4141,7 +4193,8 @@ class Server:
             for q in ev_q:
                 answers[q["name"]]["evidence"] = await loop.run_in_executor(
                     None, functools.partial(self.evidence.spans, q["state"], q["question"], q["options"], q["lang"],
-                                            limit, layout=q.get("layout", "canonical"), header=q.get("header")))
+                                            limit, layout=q.get("layout") or getattr(self, "layout", "canonical"),
+                                            header=q.get("header")))
         for q in qs:
             prefix = q.get("mode") == "prefix" and getattr(self, "cal_prefix", None) is not None
             if getattr(self, "cal_prefix_unvalidated" if prefix else "cal_unvalidated", None):
@@ -4996,9 +5049,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
     @asynccontextmanager
     async def lifespan(_app):
-        tasks = [asyncio.get_running_loop().create_task(srv.worker())]
+        tasks = [start_worker(srv, srv.worker, "main")]
         if srv.long_tokens is not None:
-            tasks.append(asyncio.get_running_loop().create_task(srv.long_worker()))
+            tasks.append(start_worker(srv, srv.long_worker, "long"))
         async with mcp_run() if mcp_run else nullcontext():
             yield
         for task in tasks:

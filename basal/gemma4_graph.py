@@ -80,12 +80,27 @@ def is_gemma4_dir(model_dir, strict=False):
         return False
 
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=None)
+def _smem(index):
+    return torch.cuda.get_device_properties(index).shared_memory_per_block_optin
+
+
 def supports(model):
     """None if this forward runs the model, else why not (the MoE layers of 26B-A4B are not ported)."""
     if not is_gemma4(model):
         return "not a Gemma 4 model"
     if getattr(text_model(model).config, "enable_moe_block", False):
         return "Gemma 4 MoE layers (26B-A4B) are not in the CUDA graph engine; use --mode eager or vllm"
+    cfg = text_model(model).config
+    if getattr(cfg, "hidden_activation", "gelu_pytorch_tanh") != "gelu_pytorch_tanh":
+        return "the Gemma graph requires the gelu_pytorch_tanh activation; use --mode eager"
+    if getattr(cfg, "attention_bias", False):
+        return "the Gemma graph requires bias-free attention projections; use --mode eager"
+    if set(cfg.layer_types) - {"full_attention", "sliding_attention"}:
+        return "unrecognized Gemma attention layer type; use --mode eager"
     return None
 
 
@@ -218,7 +233,7 @@ class Gemma4Graph:
     # parts: 33 GB in the pool, out of memory before warm-up ended, 2026-10-20)
     SCORES = 2 ** 26
     BLOCK = 128   # "flex": block size of the block masks
-    SMEM = None   # shared memory per block of the GPU (flex's tiles, _flex)
+
     global_attn = "flex"  # the kernel of the global layers' plain rows (--global-attn)
 
     def __init__(self, model, kernels="math", compile=False, merge=False, fp8=None, fp8_bf16_layers=0, nvfp4_amax=None,
@@ -232,7 +247,7 @@ class Gemma4Graph:
         self.softcap = getattr(cfg, "final_logit_softcapping", None)
         dev = lm.embed_tokens.weight.device
         if dev.type == "cuda":
-            Gemma4Graph.SMEM = torch.cuda.get_device_properties(dev).shared_memory_per_block_optin
+            _smem(dev.index if dev.index is not None else torch.cuda.current_device())
         self.own = [not layer.self_attn.is_kv_shared_layer for layer in self.layers]
         assert all(self.own[: sum(self.own)]), "layers with their own keys and values come first"
         self.n_kv = sum(self.own)
@@ -527,7 +542,7 @@ class Gemma4Graph:
         in both layer types (sm_120 probe, 2026-10-20: d512 bf16 32 x 32 x 1 stage 0.44 ms against math's 3.13;
         fp32 32 x 32 x 1 stage needed 131 KB)."""
         opts = {"FORCE_USE_FLEX_ATTENTION": True}
-        small = (Gemma4Graph.SMEM or 1 << 30) < 160 * 1024
+        small = q.device.type == "cuda" and _smem(q.device.index) < 160 * 1024
         fp32 = q.dtype == torch.float32
         if fp32 and small:
             opts.update(BLOCK_M=16, BLOCK_N=16, num_stages=1)

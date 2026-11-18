@@ -160,9 +160,10 @@ def test_a_state_that_names_decision_rule_is_no_selector(as_multipart):
     with TestClient(R.app(rt, poll_s=60)) as c:
         asyncio.run(rt.poll())
         r = c.post("/v1/systemone", content=body, headers={"content-type": ctype})
-    assert r.status_code == 200, r.text
     if as_multipart:
-        assert r.content == MULTIPART_REPLY(hashlib.sha256(body).hexdigest())
+        assert r.status_code == 422 and "decision_rules_code" not in r.json()
+    else:
+        assert r.status_code == 200, r.text
 
 
 @pytest.mark.parametrize("as_multipart", [False, True])

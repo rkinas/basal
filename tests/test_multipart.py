@@ -182,7 +182,7 @@ def test_the_router_passes_a_multipart_body_on_as_it_came():
             return httpx.Response(200, json={"status": "ok"})
         seen.append((req.headers["content-type"], req.content))
         return httpx.Response(200, json={"answers": {"q": {"type": "noul", "noul": 0.8}}})
-    rt = R.Router(["http://a"], transport=httpx.MockTransport(handler), escalate=["http://big"], below=0.9)
+    rt = R.Router(["http://a"], transport=httpx.MockTransport(handler))
     raw, ctype = encoded(parts({"state": "", "questions": Q}, (image(), "image/png")))
     with TestClient(R.app(rt, poll_s=60)) as c:
         asyncio.run(rt.poll())

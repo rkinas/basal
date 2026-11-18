@@ -332,3 +332,21 @@ def test_the_media_lane_keeps_its_own_rate_and_no_slow_prior():
     srv.calls_running[call] -= 2.0
     srv.engine_done(call, 1000)
     assert srv.call_measured and abs(srv.call_rate - 2e-3) < 1e-4 and srv.media_rate == rate
+
+
+def test_worker_exit_fails_admitted_and_changes_readiness():
+    from basal.server import EngineStalled, start_worker
+    import pytest
+    srv = AppServer(Engine())
+    async def go():
+        future = asyncio.get_running_loop().create_future()
+        srv.waiting = {future: [True, 0, "main"]}
+        async def broken():
+            raise RuntimeError("backend loop stopped")
+        await start_worker(srv, broken, "main")
+        with pytest.raises(EngineStalled):
+            await asyncio.wait_for(future, 1)
+        assert srv.health()[1] == 503
+        with pytest.raises(EngineStalled):
+            srv.overloaded()
+    asyncio.run(go())

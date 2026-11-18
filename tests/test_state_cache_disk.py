@@ -1030,3 +1030,52 @@ def test_a_clean_exit_writes_the_queued_states(model_dir, tmp_path):
     assert again.run_shared(g) == Stub(tiny()).run_shared(g)
     assert again.state_cache.stats()["disk_loads"] == 1
     again.state_cache.close()
+
+
+@pytest.mark.parametrize("bits,atol", [(16, 1e-6), (8, 1e-2), (4, 5e-2)])
+def test_gemma_edited_disk_state_across_sliding_grids(tmp_path, model_dir, monkeypatch, bits, atol):
+    from tests.test_gemma4_graph import Stub as GemmaStub, tiny as gemma_tiny, separate
+    from basal.gemma4_graph import Gemma4Graph
+    import torch
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    rnd = random.Random(21)
+    initial = [1] + [rnd.randrange(3, 50) for _ in range(43)]
+    grown = initial + [rnd.randrange(3, 50) for _ in range(15)]
+    edited = grown[:28] + [62, 60, 61]
+    model = gemma_tiny("e4b", torch.float32)
+    def boot(margin):
+        monkeypatch.setattr(Gemma4Graph, "MARGIN", margin)
+        be = GemmaStub(model)
+        be._state_disk(model_dir, tmp_path / "kv", .01, {"dtype": "float32"}, .01, bits)
+        return be
+    def read(be, state):
+        rows = [state + [48, 47, 46], state + [58, 57, 56]]
+        codes = [[7, 8], [7, 8]]
+        got = torch.tensor(be.run_shared([(rows, codes, len(state))])[0])
+        expected = torch.stack(separate(model, rows, codes))
+        assert torch.allclose(got, expected, atol=atol, rtol=0)
+        assert got.argmax(1).tolist() == expected.argmax(1).tolist()
+    be = boot(100)
+    try:
+        read(be, initial)
+        read(be, grown)
+    finally:
+        be.state_cache.close()
+    be = boot(8)
+    try:
+        read(be, grown)
+        assert be.state_cache.stats()["disk_loads"] >= 1
+        read(be, edited)
+        read(be, edited + [51, 52, 53])
+    finally:
+        be.state_cache.close()
+
+
+def test_unbound_local_weights_cannot_certify_by_folder_name(tmp_path):
+    from basal.server import calibration_mismatch, model_content_id
+    (tmp_path / "weights.safetensors").write_bytes(b"fixture model")
+    cal = {"thresholds": {"choice": .95}, "fitted_on": {"model": tmp_path.name}}
+    assert calibration_mismatch(cal, tmp_path.name, tmp_path) is not None
+    assert calibration_mismatch({"thresholds": cal["thresholds"]}, tmp_path.name, tmp_path) is not None
+    cal["fitted_on"]["model_content"] = model_content_id(tmp_path)
+    assert calibration_mismatch(cal, tmp_path.name, tmp_path) is None

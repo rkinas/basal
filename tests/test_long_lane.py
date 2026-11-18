@@ -478,3 +478,10 @@ def test_the_scheduler_takes_at_most_4096_long_tokens_per_call():
     call = srv.schedule([a, b, short])
     assert call == [short, a] and [x[0] for x in srv.backlog] == [b]
     assert srv.schedule([]) == [b] and not srv.backlog
+
+
+def test_short_backend_result_settles_long_request():
+    srv = LaneServer(probs)
+    srv.backend.run_long = lambda *args, **kwargs: []
+    with pytest.raises(RuntimeError, match="returned 0"):
+        asyncio.run(asyncio.wait_for(srv._run({"state": "Long state. " * 80, "questions": {"q": Q}}), 2))

@@ -72,3 +72,25 @@ def test_eager_reads_each_prompt_alone():
         z = capped(h[row] @ head.weight.index_select(0, torch.tensor(ids)).float().T, 30.0)
         assert got[row] == torch.softmax(z, -1).tolist()  # its own product and softmax, bit for bit
         assert eager._codes(h[row:row + 1], [ids])[0] == got[row]  # the same bits read alone
+
+
+def test_simultaneous_eviction_keeps_live_rows(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from basal import readout
+    class Row:
+        def __init__(self, k):
+            self.key = k
+        @property
+        def nbytes(self):
+            time.sleep(.0001)
+            return 4
+    monkeypatch.setattr(readout, "WROWS_BYTES", 16)
+    cache = {}
+    def fill(worker):
+        for i in range(12):
+            k = (worker + i) % 7
+            assert readout.code_rows(cache, k, lambda: Row(k)).key == k
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(fill, range(4)))
+    assert len(cache) <= 4

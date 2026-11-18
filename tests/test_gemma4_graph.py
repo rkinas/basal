@@ -491,3 +491,11 @@ def test_nvfp4_amax_file_is_read_wrapped_or_plain(tmp_path):
     (tmp_path / "p.json").write_text(json.dumps(vals))
     assert load_nvfp4_amax(str(tmp_path / "w.json")) == vals == load_nvfp4_amax(str(tmp_path / "p.json"))
     assert load_nvfp4_amax({"amax": vals}) == vals and load_nvfp4_amax(vals) == vals
+
+
+def test_preflight_rejects_nonmatching_activation():
+    from basal.gemma4_graph import supports, text_model
+    model = tiny("e4b", torch.float32)
+    assert supports(model) is None
+    text_model(model).config.hidden_activation = "silu"
+    assert "activation" in supports(model)

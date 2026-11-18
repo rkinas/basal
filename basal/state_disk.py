@@ -26,7 +26,7 @@ server will use. What the tier checks, and only that:
   or stricter.
 - The signature (state_signature): what the keys and values depend on. The model's files (config.json and basal.json
   whole; for each weight file the blob a Hugging Face snapshot's symlink names, its content hash (a snapshot's files
-  are trusted to be immutable), else the file's size, modification time and inode; and its sampled bytes), the adapter's identity, the dtype, quantisation and kernel
+  are trusted to be immutable), else the file's size, modification time and inode; and its full content digest), the adapter's identity, the dtype, quantisation and kernel
   options, the state cache's bit depth (a state continued from a quantised prefix holds its rounding), and the basal,
   torch, CUDA, transformers and GPU versions. A file must name it in its metadata, and it salts the keys.
 - Before use: the token ids are a list of integers, the key is their keyed hash (StateCache.key), the token ids are
@@ -183,10 +183,8 @@ def preflight(root):
 
 
 def weights_identity(model_dir):
-    """A digest of a model directory's files: config.json and basal.json whole; of every weight file its name, the blob
-    a Hugging Face snapshot's symlink names (its content hash: a model copied again keeps its signature) or else its
-    size, modification time (ns) and inode (a checkpoint rewritten in place gets another), and SAMPLES slices of
-    SAMPLE bytes spread over it (its safetensors header among them). Computed at every start-up in milliseconds."""
+    """Bind disk entries to complete local weight contents and the configuration."""
+    from .file_identity import verified_file
     md = Path(model_dir)
     h = hashlib.sha256()
     for name in ("config.json", "basal.json"):
@@ -198,10 +196,8 @@ def weights_identity(model_dir):
             h.update(f"{f.name}\0blob\0{os.path.basename(os.readlink(f))}\0{st.st_size}\0".encode())
         else:
             h.update(f"{f.name}\0file\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}\0".encode())
-        with open(f, "rb") as fh:
-            for i in range(SAMPLES):
-                fh.seek(st.st_size * i // SAMPLES)
-                h.update(fh.read(SAMPLE))
+        _, digest = verified_file(f)
+        h.update(digest.encode())
     return h.hexdigest()
 
 

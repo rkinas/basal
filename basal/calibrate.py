@@ -1996,7 +1996,8 @@ def http_context(a):
     md = resolve(a.model, a.revision, metadata_only=True) if a.model else None
     c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
     c.files = model_files_id(md, c.kind) if md is not None else None  # (when the cache holds the weights too)
-    c.content = model_content_id(md, c.kind) if md is not None else None  # (a local --model folder: its files)
+    # The serving process owns the weights. Its digest also binds a fit made with --url alone.
+    c.content = entry.get("model_content") or (model_content_id(md, c.kind) if md is not None else None)
     c.weights = model_weights_id(md, c.kind) if md is not None else None  # (and its tensors)
     c.served = None
     if md is not None:  # the revision and model files the server serves (2.8)

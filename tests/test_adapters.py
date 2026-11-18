@@ -85,7 +85,7 @@ def test_client_preset_is_worded_in_the_client_lang():
     asyncio.run(go())
     words = [b["questions"]["urgency"]["instructions"] for b in seen]
     assert words == ["Jak pilna jest sprawa?", "How urgent is this case?", "Jak pilna jest sprawa?"]
-    assert [b["lang"] for b in seen] == ["pl", "pl", "pl"]
+    assert [b["lang"] for b in seen] == ["pl", "en", "pl"]
 
 
 def test_client_preset():

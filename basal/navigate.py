@@ -256,9 +256,11 @@ class Navigator:
         parts = self.parts(qs, chunk, top) if self.split_at else [qs]
         if len(parts) == 1:  # one request per level (the default)
             out = self.client.request({"state": state, "questions": qs, "lang": lang})
-            ranking = sorted(((e["key"], e["score"], e.get("choice")) for a in out["answers"].values()
-                              for e in a["ranking"]), key=lambda x: -x[1]) if len(qs) > 1 else \
-                [(e["key"], e["score"], e.get("choice")) for a in out["answers"].values() for e in a["ranking"]]
+            ranks = [[(e["key"], e["score"], e.get("choice")) for e in a["ranking"]]
+                     for a in out["answers"].values()]
+            # Compare the current head of each group so the server's within-group choice order survives.
+            import heapq
+            ranking = list(heapq.merge(*ranks, key=lambda e: -e[1]))
             return ranking, out["usage"].get("requests", 1)
         rankings, n_req = {name: [] for name in qs}, 0
         for part in parts:

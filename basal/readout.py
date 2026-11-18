@@ -7,6 +7,8 @@ in fp32 from the normalised hidden state (bf16 logits of magnitude 16-32 step by
 probabilities), with the head's bias and the model's final logit soft cap applied once (Gemma). The fp32 rows of each
 set of codes are cached, the most recently used within WROWS_BYTES (MLX keeps its own arrays in the same cache).
 """
+import threading
+
 import torch
 
 WROWS_BYTES = 64 << 20  # the fp32 code rows an engine keeps (one entry per option-code set, least recently used out)
@@ -20,20 +22,28 @@ def _nbytes(x):
     return int(x.nbytes)  # (torch and MLX arrays)
 
 
+# Only host bookkeeping uses this lock. GPU row selection and conversion run outside it.
+_ROWS_LOCK = threading.Lock()
+
+
 def code_rows(cache, key, make):
     """cache[key], made by make() when missing: the output-head rows of one set of option codes. The cache keeps the most
     recently used sets within WROWS_BYTES (every option count and code set was kept for good: up to ~0.7 GB); an entry is
     the same rows whenever it is made again."""
-    w = cache.pop(key, None)
-    if w is None:
-        w = make()
-    cache[key] = w  # (most recently used last)
-    total = sum(_nbytes(x) for x in cache.values())
-    for old in list(cache):
-        if total <= WROWS_BYTES or old == key:
-            break
-        total -= _nbytes(cache.pop(old))
-    return w
+    with _ROWS_LOCK:
+        if key in cache:
+            value = cache.pop(key)
+            cache[key] = value
+            return value
+    value = make()
+    with _ROWS_LOCK:
+        cache[key] = cache.pop(key, value)
+        total = sum(_nbytes(x) for x in cache.values())
+        for old in list(cache):
+            if total <= WROWS_BYTES or old == key:
+                break
+            total -= _nbytes(cache.pop(old))
+        return cache[key]
 
 
 def capped(z, softcap):
@@ -54,6 +64,13 @@ class CodeReadout:
         self.cache = {} if cache is None else cache
         self.to_dev = to_dev or (lambda x: x.to(head.weight.device))
 
+    def cache_key(self, codes):
+        device = self.head.weight.device
+        if device.type == "cuda":
+            # Rows produced on another stream can still be in flight. The LRU budget spans all streams.
+            return (torch.cuda.current_stream(device).cuda_stream, codes)
+        return codes
+
     def rows(self, lids):
         key = tuple(sorted({i for ids in lids for i in ids}))
 
@@ -61,7 +78,7 @@ class CodeReadout:
             sel = self.to_dev(torch.tensor(key))
             b = self.head.bias.index_select(0, sel).float() if getattr(self.head, "bias", None) is not None else None
             return self.head.weight.index_select(0, sel).float(), b
-        rows = code_rows(self.cache, key, make)
+        rows = code_rows(self.cache, self.cache_key(key), make)
         col = {t: j for j, t in enumerate(key)}
         K = max(map(len, lids))
         idx = self.to_dev(torch.tensor([[col[i] for i in ids] + [0] * (K - len(ids)) for ids in lids]))
@@ -96,7 +113,7 @@ class CodeReadout:
                 sel = self.to_dev(torch.tensor(key))
                 bias = self.head.bias.index_select(0, sel).float() if getattr(self.head, "bias", None) is not None else None
                 return self.head.weight.index_select(0, sel).float(), bias
-            out.append(torch.softmax(self.logits(h[b], code_rows(self.cache, key, make)), -1))
+            out.append(torch.softmax(self.logits(h[b], code_rows(self.cache, self.cache_key(key), make)), -1))
         p, n, res = torch.cat(out).tolist(), 0, []  # one device sync
         for ids in lids:
             res.append(p[n: n + len(ids)])

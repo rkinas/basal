@@ -335,6 +335,8 @@ def span_question(p, path, spec, state, line, max_options=255):
     over them; None when there is at most one candidate: nothing to choose)."""
     a, b = p["regions"][int(line[1:])]
     cands = span_candidates(state, a, b, max_options - 1)
+    if len(cands) >= max_options - 1:
+        p.setdefault("capped_fields", set()).add(path)
     if not cands:
         return cands, None
     w = W[p["lang"]]
@@ -468,6 +470,8 @@ def parse_number(text, integer=False, lang=None):
     matches = NUM.finditer(text)
     match = next(matches, None)
     if match is None or next(matches, None) is not None:
+        return None
+    if match.start() > 0 and (text[match.start() - 1].isalnum() or text[match.start() - 1] == "_"):
         return None
     raw = match.group().replace("\u00a0", " ").replace("\u202f", " ")
     sign = raw[:1] if raw.startswith(("+", "-")) else ""
@@ -826,7 +830,7 @@ def finish(out, body, plans, cal, second=None):
                 else:
                     f["automated"] = _automated(cal, "extract", f["confidence"], p["risks"])
                 f["calibration"] = "validated" if f["source"] == "choice" else "per decision"
-                if p.get("partial_candidates") and f["source"] == "span":
+                if (p.get("partial_candidates") or path in p.get("capped_fields", ())) and f["source"] == "span":
                     f["candidate_coverage"] = "partial"
                     f["automated"] = {str(r): False for r in p["risks"]}
                 fields[path] = f
