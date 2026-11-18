@@ -541,3 +541,21 @@ def test_deep_prefix_trie_readouts_and_parents():
     assert ids == rows[-1] and pos == list(range(size))
     assert parents == list(range(-1, size - 1))
     assert readouts == list(range(size))
+
+
+def test_whole_state_matching_preserves_exact_hits_and_recomputes_edited_roots():
+    rnd = random.Random(821)
+    backend = Stub(tiny())
+    backend.state_cache = StateCache(1e9)
+    backend.state_cache.BLOCK = 4
+    backend.state_cache_match = "whole"
+    state = [1] + [rnd.randrange(3, 50) for _ in range(30)]
+    edited = state[:-2] + [42, 43]
+    first = requests(rnd, state, 1)
+    changed = requests(rnd, edited, 1)
+    backend.run_shared(first)
+    actual = backend.run_shared(changed)
+    assert backend.state_cache.stats()["prefix_hits"] == 0
+    assert backend.state_cache.stats()["entries"] == 2
+    assert backend.run_shared(changed) == actual
+    assert backend.state_cache.stats()["hits"] >= 1

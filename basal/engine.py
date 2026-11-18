@@ -1792,6 +1792,7 @@ class GraphBackend(EagerBackend):
     stream = None                 # a lane's own CUDA stream (lane(); None: every thread's current stream)
     frozen = False                # a serving lane: a graph missing at run time runs eagerly instead of being captured
     state_cache_off = False       # --state-cache-gb given but not used (state_cache_used): requests are not cut
+    state_cache_match = "prefix"   # whole: reuse identical roots only
     state_cache_lock = False      # --state-cache-lock on: cached states continued under _launch (_extend_states)
     _eager_lock = threading.Lock()  # every lane: the first run of such a forward (it may compile: Dynamo / Inductor)
     fuse_merge = False            # the cascade's merge compiled (_merge_fused): with torch.compile on, Llama, Triton
@@ -1810,7 +1811,8 @@ class GraphBackend(EagerBackend):
                  merge="auto", lean=False, tree="dense", state_cache_gb=0, prefix=False, batches="default",
                  readout_layer="off", template="off", gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS,
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
-                 global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0):
+                 global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
+                 state_cache_match="prefix"):
         if compile:
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
@@ -1896,6 +1898,9 @@ class GraphBackend(EagerBackend):
                 and type(last.self_attn).__name__ == "LlamaAttention" and type(last.mlp).__name__ == "LlamaMLP"
         self.prefix = bool(prefix) and shared
         used = state_cache_used(state_cache_gb, quant, fp8_scaling)
+        if state_cache_match not in ("prefix", "whole") or state_cache_match == "whole" and state_cache_bits != 16:
+            raise ValueError("whole-state matching requires uncompressed KV and a valid match mode")
+        self.state_cache_match = state_cache_match
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
         self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and shared else None
@@ -1910,6 +1915,8 @@ class GraphBackend(EagerBackend):
                            batches=batches, readout_layer=readout_layer, template=template, prefix=self.prefix,
                            gemma=None if self.gemma is None else dict(self.gemma.kernels), global_attn=global_attn,
                            adapter=None if adapter is None else [adapter.identity, adapter.scale])
+            if state_cache_match == "whole":
+                options["state_cache_match"] = "whole"  # isolate roots previously produced by partial continuation
             self._state_disk(model_dir, state_cache_dir, state_cache_disk_gb, options, gb, state_cache_bits)
         self._alloc_kv()
         self.template = []  # --template-prefix (with compact rows): [(start in template_kv, prefix token ids)]
@@ -2581,7 +2588,7 @@ class GraphBackend(EagerBackend):
         (a growing agent trace or chat history, or an edited one up to the edit) computes only tokens m.. over that
         state's keys / values (_continue); the result is cached, replacing the old entry when it extends it to its
         end, and used as a hit."""
-        if not keys or self.state_cache is None:
+        if not keys or self.state_cache is None or self.state_cache_match == "whole":
             return
         for k, key in enumerate(keys):
             if key is None or k in hits:

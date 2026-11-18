@@ -157,6 +157,8 @@ def cases(tmp_path):
         "readout_layer": pair(on("fast"), "--readout-layer", "on"),
         "template_prefix": pair(on("fast"), "--template-prefix", "off"),
         "prefix_cache": pair(on("fast"), "--prefix-cache", "on"),
+        "state_cache_match": pair(on("fast", "--state-cache-gb", "1", "--no-calibration"),
+                                 "--state-cache-match", "whole"),
         "state_cache_bits": pair(on("fast", "--state-cache-gb", "1"), "--state-cache-bits", "8"),
         "long_lane": pair(on("fast", "--long-lane", "on"), "--long-lane", "off"),
         "long_lane_gdn": pair(on("fast", "--long-lane", "on"), "--long-lane-gdn", "on"),

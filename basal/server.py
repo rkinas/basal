@@ -1496,6 +1496,7 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         "template_prefix": g("template_prefix", "auto") if kind == "graph" else None,
         "prefix_cache": g("prefix_cache", "off") if kind in ("graph", "mlx") else None,
         "state_cache_bits": g("state_cache_bits", 16) if kind == "graph" else None,
+        "state_cache_match": "whole" if g("state_cache_match") == "whole" else None,
         "fp8_scaling": g("fp8_scaling", "auto") if graph and fp8 else None,
         "fp8_bf16_layers": g("fp8_bf16_layers", FP8_BF16_LAYERS) if graph and fp8 else None,
         "fp8_accum": g("fp8_accum", "fast") if kind in TORCH_KINDS else None,
@@ -2276,6 +2277,11 @@ def serve_options(a):
         except (ValueError, OSError) as e:
             raise SystemExit(str(e) if isinstance(e, ValueError) else
                              f"--state-cache-dir: {a.state_cache_dir}: {e}") from None
+    if getattr(a, "state_cache_match", "prefix") == "whole":
+        if kind != "graph" or not getattr(a, "state_cache_gb", 0) or getattr(a, "state_cache_bits", 16) != 16:
+            raise SystemExit("--state-cache-match whole requires the native graph engine with an uncompressed state cache")
+        if not getattr(a, "no_calibration", False):
+            raise SystemExit("--state-cache-match whole requires --no-calibration on this maintenance line")
     if getattr(a, "state_cache_lock", "off") == "on" and (kind != "graph" or not getattr(a, "state_cache_gb", 0)):
         raise SystemExit("--state-cache-lock on needs --state-cache-gb in the CUDA graph engine (fast, "
                          "fast-nocompile, fp8, int8, nvfp4)")
@@ -2482,6 +2488,8 @@ class Server:
                              "passed its accuracy gate)")
         if kind in ("graph", "exit") and (a.quant or quant) == "fp8" and fp8_refused():
             raise SystemExit(fp8_refused())
+        if getattr(a, "state_cache_match", "prefix") == "whole" and gdn:
+            raise SystemExit("--state-cache-match whole requires the attention graph backend")
         if kind == "graph" and not (what and gdn):  # GraphBackend's own option checks (engine.graph_options), on the
             # model's metadata (config, basal.json, quantisation configs): refused before its weights are downloaded
             refuse_graph_options(a, quant, comp, attn, resolve(a.model, a.revision, metadata_only=True))
@@ -2627,6 +2635,8 @@ class Server:
                                         fp8_bf16_layers=getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS),
                                         quant_load=getattr(a, "quant_load", "gpu"),
                                         state_cache_bits=getattr(a, "state_cache_bits", 16),
+                                        **({"state_cache_match": "whole"} if
+                                           getattr(a, "state_cache_match", "prefix") == "whole" else {}),
                                         graph_memory_gb=getattr(a, "graph_memory_gb", None), **nvfp4_args(a, md, quant),
                                         adapter=self.adapter, **state_disk_args(a),
                                         **({"fp8_experimental": True} if self.fp8_experimental else {}))
@@ -4469,6 +4479,8 @@ def add_engine_args(ap):
                          "computes only its questions and options, one whose state begins with a cached one only its "
                          "new tokens (0: off). The cache is shared by all clients: a client can tell from the response "
                          "time whether a state it guesses is cached")
+    ap.add_argument("--state-cache-match", choices=("prefix", "whole"), default="prefix",
+                    help="whole reuses identical state roots only and prefills an edited state from its beginning")
     ap.add_argument("--state-cache-lock", dest="state_cache_lock", choices=["off", "on"], default="off",
                     help="--state-cache-gb in the CUDA graph engine: on continues cached states under the engine's "
                          "launch lock, at ~8%% lower throughput at 8 clients (basal-omni-1.0-max, H100: 8.19 vs "

@@ -71,7 +71,7 @@ SIGNATURE_FIELDS = (
     "mode", "quant", "dtype", "device", "vllm_preset", "vllm_fast_prefill",
     "eager_forward", "eager_attn", "mlx_packed", "mlx_forward", "mlx_compute",
     "attn", "gemma_attn", "global_attn", "merge", "lean", "compile_scope", "tree", "batches", "readout_layer",
-    "template_prefix", "prefix_cache", "state_cache_bits", "long_lane",
+    "template_prefix", "prefix_cache", "state_cache_bits", "state_cache_match", "long_lane",
     "fp8_scaling", "fp8_bf16_layers", "fp8_accum", "nvfp4_amax", "nvfp4_scope",
     # how a request is read
     "prompt_format", "layout", "option_isolation", "soam", "dual_reading", "media", "context",
@@ -92,7 +92,7 @@ SERVE_OPTIONS = {
     "mlx_compute": "mlx_compute", "attn": "attn", "gemma_attn": "gemma_attn", "global_attn": "global_attn",
     "merge": "merge", "lean": "lean", "compile_scope": "compile_scope", "tree": "tree", "batches": "batches",
     "readout_layer": "readout_layer", "template_prefix": "template_prefix", "prefix_cache": "prefix_cache",
-    "state_cache_bits": "state_cache_bits", "long_lane": "long_lane", "long_lane_gdn": "long_lane",
+    "state_cache_match": "state_cache_match", "state_cache_bits": "state_cache_bits", "long_lane": "long_lane", "long_lane_gdn": "long_lane",
     "long_tokens": "long_lane", "fp8_scaling": "fp8_scaling", "fp8_bf16_layers": "fp8_bf16_layers",
     "fp8_accum": "fp8_accum", "nvfp4_amax": "nvfp4_amax", "nvfp4_scope": "nvfp4_scope", "layout": "layout",
     "soam": "soam", "dual_reading": "dual_reading", "media": "media", "max_len": "context",
@@ -439,6 +439,7 @@ def _validated(data, digest, where):
     sig = data["inference_signature"]
     if not isinstance(sig, dict):
         raise _invalid(where, "inference_signature must be an object")
+    sig = {"state_cache_match": None, **sig}  # older files used incremental state matching
     missing = [k for k in SIGNATURE_FIELDS if k not in sig]
     if missing:
         raise _invalid(where, f"inference_signature lacks {', '.join(missing)}")
