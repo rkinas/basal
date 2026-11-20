@@ -50,6 +50,17 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
   `--stall-exit on` for a supervisor); concurrent long requests at 1.7x (H100) to 3.6x (RTX PRO 6000) the throughput
   at 8 clients (`--long-lane auto`; `eager` keeps 2.8's rule); a shorter start of the CUDA graph engine; `--mode fp8`
   answers the same at every start; and the rare HTTP 500 with `--mode fast` and the state cache is fixed.
+- **Bielik / Llama pure-Triton engine (3.0.1, opt-in `--llama-graph on`)**: a dedicated pure-Triton CUDA graph forward
+  (`basal/llama_graph.py`) with Single-Pass Flat SOAM, native NHD layout, fused RMSNorm/RoPE/SwiGLU, complete last-layer
+  readout slicing, lossless per-column merged ModelOpt FP8, and 128×128 Block-FP8 / Block-INT8 (`--fp8-scaling block`,
+  `--mode int8`, `--quant-load cpu`) for all three Bielik tiers (1.5B, 4.5B, 11B). Keeps default `--llama-graph off`
+  byte-identical to 3.0.0; `--llama-graph on` uses its own engine label (`llamagraph`, `llamagraph.fp8`, `llamagraph.int8`)
+  and `CALIBRATION.llamagraph*.json` (falling back to temperatures-only with `"calibration": "unvalidated"` until fitted).
+  Measured against 3.0.0 `--mode fast` on Bielik weights (`basal-2.0` 1.5B / 4.5B / 11B, 44 bundled decisions + 1.6k/4k SOAM):
+  **1.000 FP32 top-1 agreement** in BF16 across all three sizes on H100 and B200, **5×–17× faster cold start-up**
+  (4.5B-FP8: 9.6 min → 34 s on H100), **2.1×–3.1× higher throughput** on H100 (up to **799 dec/s** at 3.6 ms on 1.5B-FP8,
+  **393 dec/s** at 7.2 ms on 4.5B-FP8, **224 dec/s** at 8.8 ms on 11B-FP8), up to **4.2× faster multi-question SOAM**
+  on B200 (355 q/s on 4.5B-FP8 12q), and up to **3.4× higher throughput** on DGX Spark GB10 (Block-FP8 / `-FP8`).
 - **basal-router**: bounded (`--max-requests`), checks API keys itself (`--api-keys`, `--max-requests-per-key`), and
   sends a growing state to the replica that has its beginning cached (`--prefix-affinity`, `--state-holders`).
 - **Clients** (Python and TypeScript): a timeout per call, retries with jittered backoff, `fail_open`; the
