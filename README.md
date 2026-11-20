@@ -8,7 +8,7 @@
 
 Inference engine and models for **basal-2.0** and **basal-omni-1.0**: small, fast, calibrated *typed-decision* models
 for Polish and English. The basal-omni models also take **images and audio** in a request (experimental).
-The 3.x launch family includes the Gemma 4 basal-omni models and the smaller Qwen3.5-based basal-omni-pico.
+The 3.0 launch targets Gemma E2B and E4B and refreshed Bielik-based Llama text weights (mini/4.5 and max 12B). Gemma 12B is tentative.
 **basal-omni-2.0-mini (preview)** is now available ([Models](#models)).
 
 **What it is.** basal is inspired by *System 1* (fast, intuitive) decision models such as Jev: instead of a chatbot
