@@ -153,7 +153,14 @@ def revision(srv, a):
 def facts(srv, a, mode):
     """What the options resolved to at start-up: calibration, prepared start-up, compile, attention, prompt, packages."""
     from .server import MODES
-    kind, quant, comp = MODES.get(mode, (None, None, False))
+    m = str(mode or "")
+    if m.startswith("llamagraph"):
+        kind, quant, comp = "graph", (m.split(".", 1)[1] if "." in m else None), True
+    elif m.startswith("mlx.metal"):
+        parts = m.split(".")
+        kind, quant, comp = "mlx", (parts[2] if len(parts) >= 3 else None), False
+    else:
+        kind, quant, comp = MODES.get(mode, (None, None, False))
     b = srv.backend
     cal = getattr(srv, "cal_file", None)
     fitted = (getattr(srv, "cal", None) or {}).get("fitted_on") or {}

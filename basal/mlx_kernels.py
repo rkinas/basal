@@ -1,4 +1,4 @@
-"""Custom pure-Metal layer kernels for Apple Silicon MLX (basal 3.0.2, --mlx-forward metal).
+"""Custom pure-Metal layer kernels for Apple Silicon MLX (basal 3.0.1, --mlx-forward metal).
 
 Compiled on first use via `mx.fast.metal_kernel` (zero Xcode/C++ build step, cached per dtype/shape):
   - `add_rmsnorm(h, r, w, eps)` -> `(h_out, x_norm)`: fused residual add + RMSNorm in one pass.

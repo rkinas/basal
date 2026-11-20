@@ -1,4 +1,4 @@
-"""Unit & exactness tests for pure-Metal MLX kernels (`basal 3.0.2`, `--mlx-forward metal`).
+"""Unit & exactness tests for pure-Metal MLX kernels (`basal 3.0.1`, `--mlx-forward metal`).
 
 Tests run on tiny synthetic 2-layer Llama models (D=64/128, GQA=6/8/4, biased/unbiased) so they
 execute in < 2 seconds with minimal memory on any Apple Silicon Mac while exercising every Metal
@@ -135,7 +135,7 @@ def test_metal_forward_matches_torch_fp32(tmp_path, H, Hkv, D, bias):
     for r, g in zip(ref_soam, got_flat):
         assert max(abs(x - y) for x, y in zip(r, g)) < 1e-3
 
-    # 2. Multi-group packed flat batch (triggers tiled simdgroup_matrix flat_soam_attn)
+    # 2. Multi-group packed flat batch (T <= 1024 uses direct-BHD Steel block-diagonal mask)
     g2_toks = [list(range(20, 50)) + [1, 2], list(range(20, 50)) + [2, 1]]
     g2_lids = [[10, 11], [10, 11]]
     ref_g2 = _ref_probs(m, g2_toks, g2_lids)
@@ -178,18 +178,23 @@ def test_metal_forward_q8_and_state_cache(tmp_path):
 
 
 def test_mlx_metal_cli_and_calibration_routing(tmp_path):
+    import argparse
     import json
+    from basal import calibrate as cal
     from basal import server as srv
+    from basal import ui
 
     args = srv.parser().parse_args(["--mode", "mlx", "--mlx-forward", "metal"])
     assert args.mlx_forward == "metal"
     assert srv.calibration_name("mlx", None, mlx_metal=False) == "mlx"
     assert srv.calibration_name("mlx", None, mlx_metal=True) == "mlx.metal"
+    assert srv.calibration_name("mlx", "q8", mlx_metal=True) == "mlx.metal.q8"
 
     # Without CALIBRATION.mlx.metal.json, falls back to CALIBRATION.mlx.json temperatures-only & marks unvalidated
     cal_mlx = {
         "prompt": 2,
         "orders": 2,
+        "engine": "mlx",
         "temperatures": {"choice": 1.1, "noul": 1.0},
         "thresholds": {"choice": {"0.05": 0.9}},
     }
@@ -199,11 +204,92 @@ def test_mlx_metal_cli_and_calibration_routing(tmp_path):
     assert why is not None and "mlx.metal" in why
     assert "temperatures" in data and "thresholds" not in data
 
-    # When CALIBRATION.mlx.metal.json exists, it loads cleanly as validated
-    (tmp_path / "CALIBRATION.mlx.metal.json").write_text(json.dumps(cal_mlx))
+    # basal-calibrate: engine_name, engine_family, file_engine, and --keep-shipped refusal for mlx vs mlx.metal[.q8]
+    assert cal.engine_name("mlx", None, mlx_metal=True) == "mlx.metal"
+    assert cal.engine_name("mlx", "q8", mlx_metal=True) == "mlx.metal.q8"
+    assert cal.engine_family("mlx.metal") == "mlx.metal"
+    assert cal.engine_family("mlx.metal.q8") == "mlx.metal.q8"
+    assert cal.file_engine({}, tmp_path / "CALIBRATION.mlx.metal.json") == "mlx.metal"
+    assert cal.file_engine({}, tmp_path / "CALIBRATION.mlx.metal.q8.json") == "mlx.metal.q8"
+    with pytest.raises(SystemExit, match="--keep-shipped"):
+        cal.check_keep_engine(("choice",), cal_mlx, tmp_path / "CALIBRATION.mlx.json", "mlx", None, mlx_metal=True)
+    with pytest.raises(SystemExit, match="--keep-shipped"):
+        cal.check_keep_engine(("choice",), {"engine": "mlx.metal"}, tmp_path / "CALIBRATION.mlx.metal.json",
+                              "mlx", "q8", mlx_metal=True)
+
+    # When CALIBRATION.mlx.metal.json exists, it loads cleanly as validated and passes --keep-shipped
+    cal_metal = {**cal_mlx, "engine": "mlx.metal"}
+    (tmp_path / "CALIBRATION.mlx.metal.json").write_text(json.dumps(cal_metal))
     data2, cal_path2, why2 = srv.load_calibration(tmp_path, "mlx", None, None, 2, mlx_metal=True)
     assert cal_path2.name == "CALIBRATION.mlx.metal.json"
     assert why2 is None and "thresholds" in data2
+    cal.check_keep_engine(("choice",), cal_metal, cal_path2, "mlx", None, mlx_metal=True)
+
+    # ui.facts maps mlx.metal and mlx.metal.q8 cleanly
+    fake_srv = argparse.Namespace(backend=object(), cal_file=None, cal={}, prepared=None, context=None,
+                                  md=None, fmt=2, orders=2, soam=True, layout="canonical", dual=False,
+                                  two_way=None, prefix_bidir=None, states_cached=False, evidence=None)
+    fake_a = argparse.Namespace(no_calibration=True, quant=None, revision=None)
+    f_metal = dict(ui.facts(fake_srv, fake_a, "mlx.metal"))
+    assert "(mlx)" in f_metal["engine"] and f_metal.get("quantisation") is None
+    f_q8 = dict(ui.facts(fake_srv, fake_a, "mlx.metal.q8"))
+    assert "(mlx)" in f_q8["engine"] and f_q8.get("quantisation") == "q8"
+
+
+def test_mlx_metal_calibrate_http_context(monkeypatch):
+    """basal-calibrate --url recognizes mlx.metal and mlx.metal.q8 served modes."""
+    import argparse
+    import httpx
+    from basal import calibrate as cal
+
+    for served_mode, want_quant in (("mlx.metal", None), ("mlx.metal.q8", "q8")):
+        class _Resp:
+            status_code = 200
+
+            def json(self):
+                return {"models": [{"name": "m", "mode": served_mode, "mlx_forward": "metal",
+                                    "orders": 2, "prompt_format": 2, "calibration": "none"}]}
+
+        monkeypatch.setattr(httpx, "get", lambda *a, **kw: _Resp())
+        a = argparse.Namespace(url="http://127.0.0.1:8000", api_key=None, mode=None, model=None,
+                               revision=None, calibration=None, no_calibration=True, layout=None)
+        c = cal.http_context(a)
+        assert c.kind == "mlx" and c.mlx_metal is True and c.quant == want_quant
+        assert cal.engine_name(c.kind, c.quant, c.preset, c.llama_graph, c.mlx_metal) == served_mode
+
+
+def test_mlx_metal_direct_zero_mask_attention_kernels():
+    """Directly verify zero-mask Metal `flat_soam_attn` and `suffix_soam_attn` against exact FP32 reference."""
+    mx = pytest.importorskip("mlx.core")
+    from basal import mlx_attn_kernels as ma
+
+    H, Hkv, D = 12, 2, 64
+    P, slen, nq = 40, 12, 3
+    T = P + nq * slen
+    grp_l = [0] * T
+    seg_l = [0] * P + [s for s in range(1, nq + 1) for _ in range(slen)]
+    bstart_l = [P + (s - 1) * slen for s in range(1, nq + 1) for _ in range(slen)]
+    grp = mx.array(grp_l, dtype=mx.int32)
+    seg = mx.array(seg_l, dtype=mx.int32)
+    bstart = mx.array(bstart_l, dtype=mx.int32)
+    scale = D ** -0.5
+
+    q = mx.random.normal((T, H, D)).astype(mx.float32)
+    k = mx.random.normal((T, Hkv, D)).astype(mx.float32)
+    v = mx.random.normal((T, Hkv, D)).astype(mx.float32)
+
+    si, sj = seg[:, None], seg[None, :]
+    mask = (mx.tril(mx.ones((T, T), dtype=mx.bool_)) & ((sj == 0) | (sj == si)))[None, None]
+    ref = mx.fast.scaled_dot_product_attention(
+        q.transpose(1, 0, 2)[None], k.transpose(1, 0, 2)[None], v.transpose(1, 0, 2)[None],
+        scale=scale, mask=mask,
+    )[0].transpose(1, 0, 2)
+
+    bb = ma.compute_block_bounds(grp_l, seg_l, two_way=False)
+    o_flat = ma.flat_soam_attn(q, k, v, grp, seg, bb, scale, two_way=False)
+    o_sfx = ma.suffix_soam_attn(q[P:], k, v, bstart, P, scale)
+    assert mx.max(mx.abs(o_flat - ref)).item() < 1e-4
+    assert mx.max(mx.abs(o_sfx - ref[P:])).item() < 1e-4
 
 
 def _hf_two_way_probs(m, toks, lids, two_way=True):
@@ -247,20 +333,33 @@ def test_mlx_metal_two_way_matches_hf_bidir_reference(tmp_path, H, Hkv, D, bias)
     # Prove two-way actually differs from causal!
     assert any(max(abs(a - b) for a, b in zip(rt, rc)) > 1e-3 for rt, rc in zip(ref_tw, ref_causal))
 
-    # 2. Over-cap prompt (len 110 > max_prompt 90) must fall back to CAUSAL!
+    # 2. Over-cap by max_prompt (len 110 > max_prompt 90) must fall back to CAUSAL!
     over_tok = [list(range(1, 56)) * 2]  # len 110
     over_lids = [[10, 11, 12]]
     ref_over_causal = _hf_two_way_probs(m, over_tok, over_lids, two_way=False)
     got_over = be.run_shared([(over_tok, over_lids)])[0]
     assert max(abs(x - y) for x, y in zip(ref_over_causal[0], got_over[0])) < 1e-3
 
+    # 3. Over-cap by max_record (each prompt len 70 <= max_prompt 90, but 4 prompts with shared len 10
+    #    have record = 10 + 4 * 60 = 250 > max_record 200) must also fall back to CAUSAL!
+    pre = list(range(10, 20))
+    rec_toks = [pre + [(i + s) % 50 + 5 for i in range(60)] for s in range(4)]
+    rec_lids = [[10, 11]] * 4
+    ref_rec_causal = _hf_two_way_probs(m, rec_toks, rec_lids, two_way=False)
+    ref_rec_tw = _hf_two_way_probs(m, rec_toks, rec_lids, two_way=True)
+    got_rec = be.run_shared([(rec_toks, rec_lids)])[0]
+    for rc, g in zip(ref_rec_causal, got_rec):
+        assert max(abs(x - y) for x, y in zip(rc, g)) < 1e-3
+    assert any(max(abs(a - b) for a, b in zip(rc, rt)) > 1e-3 for rc, rt in zip(ref_rec_causal, ref_rec_tw))
 
-def test_mlx_metal_two_way_long_unmasked_and_q8(tmp_path):
-    """Long (> 512 tokens) two-way prompt takes the zero-mask unmasked Steel path and matches hf_bidir_reference."""
+
+def test_mlx_metal_two_way_long_unmasked_mixed_and_q8(tmp_path):
+    """Long (> 512 tokens) two-way prompt takes the zero-mask unmasked Steel path, mixed with a short
+    two-way prompt in one call, with a large (> 10x tolerance) causal-vs-two-way gap."""
     import json
 
     pytest.importorskip("mlx.core")
-    torch.manual_seed(1)
+    torch.manual_seed(7)
     cfg = LlamaConfig(
         vocab_size=64, hidden_size=256, intermediate_size=512, num_hidden_layers=2,
         num_attention_heads=4, num_key_value_heads=2, head_dim=64, max_position_embeddings=1024,
@@ -271,30 +370,46 @@ def test_mlx_metal_two_way_long_unmasked_and_q8(tmp_path):
     with torch.no_grad():
         for n, p in m.named_parameters():
             if n.endswith("bias"):
-                p.normal_(0, 0.1)
-            elif n.endswith(("q_proj.weight", "k_proj.weight")):
-                p.mul_(4.0)
+                p.normal_(0, 0.2)
+            elif n.endswith(("q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight")):
+                p.mul_(5.0)
+            elif n.endswith("lm_head.weight"):
+                p.mul_(3.0)
     m.save_pretrained(tmp_path)
     (tmp_path / "basal.json").write_text(json.dumps({"two_way": True}))
 
-    tok_long = [[(i % 50) + 5 for i in range(540)]]
-    lids = [[10, 11, 12]]
-    ref_tw = _hf_two_way_probs(m, tok_long, lids, two_way=True)
+    # Put distinct tokens at the very end so bidirectional attention changes earlier token representations strongly!
+    tok_long = [(i % 30) + 5 for i in range(520)] + [55, 56, 57, 58, 59, 60] * 4  # len 544 > 512
+    tok_short = [(i % 20) + 5 for i in range(60)] + [55, 56, 57, 58]             # len 64 <= 512
+    lids_long = [10, 11, 12]
+    lids_short = [10, 11, 12]
 
+    ref_tw = _hf_two_way_probs(m, [tok_long, tok_short], [lids_long, lids_short], two_way=True)
+    ref_ca = _hf_two_way_probs(m, [tok_long, tok_short], [lids_long, lids_short], two_way=False)
+    gap_long = max(abs(a - b) for a, b in zip(ref_tw[0], ref_ca[0]))
+    gap_short = max(abs(a - b) for a, b in zip(ref_tw[1], ref_ca[1]))
+    tol = 2e-3
+    assert gap_long > 10 * tol, f"expected two-way/causal gap > {10 * tol}, got {gap_long}"
+    assert gap_short > 10 * tol, f"expected two-way/causal gap > {10 * tol}, got {gap_short}"
+
+    # Mix short (<= 512) and long (> 512) two-way prompts in ONE run_shared request!
     be = _stub(tmp_path, forward="metal")
-    got = be.run_shared([(tok_long, lids)])[0]
-    assert max(abs(x - y) for x, y in zip(ref_tw[0], got[0])) < 2e-3
+    got = be.run_shared([([tok_long, tok_short], [lids_long, lids_short])])[0]
+    assert max(abs(x - y) for x, y in zip(ref_tw[0], got[0])) < tol
+    assert max(abs(x - y) for x, y in zip(ref_tw[1], got[1])) < tol
 
     be_q8 = _stub(tmp_path, quant="q8", forward="metal")
-    got_q8 = be_q8.run_shared([(tok_long, lids)])[0]
+    got_q8 = be_q8.run_shared([([tok_long], [lids_long])])[0]
     assert max(abs(x - y) for x, y in zip(ref_tw[0], got_q8[0])) < 0.05
 
 
 def test_mlx_two_way_server_and_backend_guards(tmp_path):
-    """server.two_way_refused allows --mode mlx only with --mlx-forward metal (and still refuses SOAM / caches)."""
+    """server.two_way_refused allows --mode mlx only with --mlx-forward metal (and still refuses SOAM / caches);
+    MLXBackend raises clean SystemExit for unsupported two-way configs under metal while keeping mlx-lm/basal
+    backward-compatible for basal-bench --modes mlx."""
+    import argparse
     import json
     from basal.server import add_engine_args, two_way_refused
-    import argparse
 
     ap = add_engine_args(argparse.ArgumentParser())
     assert "metal" in two_way_refused("mlx", ap.parse_args(["--mlx-forward", "mlx-lm"]))
@@ -303,11 +418,20 @@ def test_mlx_two_way_server_and_backend_guards(tmp_path):
     assert "--soam on" in two_way_refused("mlx", ap.parse_args(["--mlx-forward", "metal", "--soam", "on"]))
     assert "state" in two_way_refused("mlx", ap.parse_args(["--mlx-forward", "metal", "--state-cache-gb", "1"]))
 
-    # MLXBackend itself refuses two_way when forward != metal or when state_cache is enabled
     pytest.importorskip("mlx.core")
-    _tiny_llama(tmp_path, H=4, Hkv=2, D=64, bias=True)
+    # Unsupported head_dim (D=16, like non-Bielik / Gemma 4 fallback) under --mlx-forward metal -> clean SystemExit
+    _tiny_llama(tmp_path, H=4, Hkv=2, D=16, bias=True)
     (tmp_path / "basal.json").write_text(json.dumps({"two_way": True}))
-    with pytest.raises(ValueError, match="--mlx-forward metal"):
-        _stub(tmp_path, forward="basal")
-    with pytest.raises(ValueError, match="--state-cache-gb"):
-        _stub(tmp_path, forward="metal", state_cache_gb=0.25)
+    with pytest.raises(SystemExit, match="--mlx-forward metal"):
+        _stub(tmp_path, forward="metal")
+    # Non-metal MLXBackend stays backward-compatible (e.g. basal-bench --modes mlx)
+    be_old = _stub(tmp_path, forward="mlx-lm")
+    assert be_old.two_way is None
+
+    # Supported model with state_cache under --mlx-forward metal -> clean SystemExit
+    d64 = tmp_path / "d64"
+    d64.mkdir()
+    _tiny_llama(d64, H=4, Hkv=2, D=64, bias=True)
+    (d64 / "basal.json").write_text(json.dumps({"two_way": True}))
+    with pytest.raises(SystemExit, match="--state-cache-gb"):
+        _stub(d64, forward="metal", state_cache_gb=0.25)

@@ -1,4 +1,4 @@
-"""Custom pure-Metal FlashAttention & Split-KV Readout kernels for Apple Silicon MLX (basal 3.0.2).
+"""Custom pure-Metal FlashAttention & Split-KV Readout kernels for Apple Silicon MLX (basal 3.0.1).
 
 Designed for native NHD layout `[T, H, D]` (zero `[B, H, L, D]` transposes) and Single-Pass Flat SOAM
 (zero `[T, T]` dense boolean masks):

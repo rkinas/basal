@@ -1004,7 +1004,7 @@ def calibration_name(kind, quant, preset=None, llama_graph=False, mlx_metal=Fals
     if kind == "graph" and llama_graph:
         return f"llamagraph.{quant}" if quant in ("fp8", "nvfp4", "int8") else "llamagraph"
     if kind == "mlx" and mlx_metal:
-        return "mlx.metal"
+        return "mlx.metal.q8" if quant == "q8" else "mlx.metal"
     if kind in ("graph", "exit") and quant in ("fp8", "nvfp4", "int8"):
         return quant
     if kind == "vllm" and preset not in (None, "default"):
@@ -4370,9 +4370,9 @@ def add_engine_args(ap):
                          "(fitted on the default path) before relying on the calibrated thresholds")
     ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal", "metal"], default="mlx-lm",
                     help="--mode mlx: mlx-lm (default) = mlx-lm's forward; basal (opt-in, 2.5) = basal's own forward "
-                         "over mlx-lm's layers for Llama and Gemma 4; metal (opt-in, 3.0.2) = pure-Metal kernels "
+                         "over mlx-lm's layers for Llama and Gemma 4; metal (opt-in, 3.0.1) = pure-Metal kernels "
                          "(basal/mlx_metal.py: merged QKV/GateUp, bias-fused Metal ops, zero-copy shared-prefix KV "
-                         "attention, and flat SOAM without dense masks, CALIBRATION.mlx.metal.json). Other "
+                         "attention, and two-way reading, CALIBRATION.mlx.metal.json). Other "
                          "architectures fall back to mlx-lm's")
     ap.add_argument("--mlx-compute", dest="mlx_compute", choices=["auto", "bf16"], default="auto",
                     help="--mode mlx, Qwen3.5 (Gated DeltaNet) models such as basal-omni-pico: auto (default) = "

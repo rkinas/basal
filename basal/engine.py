@@ -4666,16 +4666,16 @@ class MLXBackend(Capable):
         self.forward = (f"metal ({self.fwd.describe()})" if self._metal else
                         f"basal ({self.fwd.describe()})" if self.fwd else "mlx-lm")
         self.packed = (bool(packed) or self._metal) and (self._metal or self._position_rope())
-        self.two_way = model_two_way(md)
-        if model_prefix_bidir(md):
-            raise ValueError(f"{md}: prefix-bidirectional reading (basal.json \"prefix_bidir\") is not supported on "
-                             "--mode mlx in this version")
+        self.two_way = model_two_way(md) if forward == "metal" else None
         if self.two_way:
+            if model_prefix_bidir(md):
+                raise SystemExit(f"{md}: prefix-bidirectional / dual reading (basal.json \"prefix_bidir\") is not "
+                                 "supported on --mode mlx in this version")
             if self.state_cache is not None:
-                raise ValueError(f"{md}: --state-cache-gb and --prefix-cache are not supported with two-way reading")
+                raise SystemExit(f"{md}: --state-cache-gb and --prefix-cache are not supported with two-way reading")
             if not self._metal:
-                raise ValueError(f"{md}: two-way reading (basal.json \"two_way\") on --mode mlx requires "
-                                 "--mlx-forward metal on a supported Llama / Bielik decoder")
+                raise SystemExit(f"{md}: two-way reading (basal.json \"two_way\") on --mode mlx requires "
+                                 "--mlx-forward metal on a supported Llama / Bielik decoder (head_dim 64 or 128)")
         # Qwen3.5: unrelated prompts run one per forward. Its forward is compute-bound from a few hundred tokens, so a
         # right-padded batch costs its longest prompt for every row (0.8B pico, M4 Pro, 200 held-out prompts of 722
         # tokens on average: 175 ms per prompt in batches of 16, 146 ms one at a time). The suffixes of a group go by

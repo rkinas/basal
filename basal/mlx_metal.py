@@ -1,4 +1,4 @@
-"""Opt-in pure-Metal MLX decoder forward (`basal 3.0.2`, `--mlx-forward metal`).
+"""Opt-in pure-Metal MLX decoder forward (`basal 3.0.1`, `--mlx-forward metal`).
 
 Targets Apple Silicon (M1–M5) for Llama / Bielik 3.0 text decoders (1.5B GQA-6 biased, 4.5B GQA-8 biased,
 11B GQA-4 unbiased). Keeps `--mlx-forward mlx-lm` and `--mlx-forward basal` 100% untouched.
@@ -395,10 +395,11 @@ class MLXMetalForward:
     ) -> mx.array:
         """Flat 1D token sequence `[T]` -> final-norm hidden states `[R, D]` at `ro_idx`.
 
-        - Short/medium packed rows (`T <= 1024`, `not two_way`): writes BHD directly from `qkv_rope`
-          into Apple's Steel `simdgroup_matrix` FlashAttention with a compact `[1, 1, T, T]` block mask.
-        - Long SOAM (`T > 1024`) or `two_way`: uses zero-mask Metal `flat_soam_attn` / hybrid
-          Steel-prefix + Metal `suffix_soam_attn`.
+        - Short/medium packed rows (`T <= 1024`): writes BHD directly from `qkv_rope` into Apple's
+          Steel `simdgroup_matrix` FlashAttention with a compact `[1, 1, T, T]` block mask.
+        - Long flat rows (`T > 1024`): uses zero-mask Metal `flat_soam_attn` / hybrid Steel-prefix +
+          Metal `suffix_soam_attn` (available for direct callers; `MLXBackend` routes `> 1024` SOAM
+          groups through the 2-pass KV path and `> 512` two-way prompts through `hidden_two_way_single`).
         - Layer `N-1` always uses Split-KV FP32 `readout_attn` strictly on the `R` readout tokens.
         """
         T = int(ids.shape[0])
