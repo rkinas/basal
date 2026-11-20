@@ -6,7 +6,7 @@ name: Container image
 # basal-serve it installs; serving a model is checked on a GPU machine (docs/INSTALL.md, "NVIDIA GPU in a container").
 on:
   pull_request:
-    paths: ["Dockerfile", ".dockerignore", ".github/workflows/image.yml"]
+    paths: ["Dockerfile", ".dockerignore", ".github/workflows/image.yml", ".github/scripts/build-release-image.sh"]
   workflow_dispatch:
 
 permissions:
@@ -29,14 +29,7 @@ jobs:
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
       - run: df -h /
       - name: Build the image from the candidate checkout
-        run: |
-          mkdir .candidate-source
-          git archive --format=tar.gz --prefix=basal/ -o .candidate-source/basal-engine.tar.gz HEAD -- \
-            basal clients/python pyproject.toml README.md LICENSE NOTICE
-          git archive --format=tar.gz --prefix=basal-sdk/ -o .candidate-source/basal-sdk.tar.gz HEAD:clients/python
-          docker build -t basal-serve:ci \
-            --build-arg 'BASAL=basal-engine[fp8,media] @ file:///run/basal-input/.candidate-source/basal-engine.tar.gz' \
-            --build-arg 'BASAL_SDK=basal-sdk @ file:///run/basal-input/.candidate-source/basal-sdk.tar.gz' .
+        run: sh .github/scripts/build-release-image.sh -t basal-serve:ci
       - name: Verify the installed engine and SDK versions
         run: |
           version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')

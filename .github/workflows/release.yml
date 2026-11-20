@@ -9,6 +9,9 @@ name: Release
 on:
   push:
     tags: ["v3.*"]
+  pull_request:
+    branches: ["release/**"]
+    paths: [".github/workflows/release.yml", ".github/scripts/build-release-image.sh"]
   workflow_dispatch:
     inputs:
       dry_run:
@@ -211,7 +214,7 @@ jobs:
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost
           /opt/hostedtoolcache
       - run: df -h /
-      - run: docker build -t "$IMAGE:$VERSION" -t "$IMAGE:${VERSION%%.*}" .
+      - run: sh .github/scripts/build-release-image.sh -t "$IMAGE:$VERSION" -t "$IMAGE:${VERSION%%.*}"
       # basal-serve as installed in the image takes every argument the image gives it: its ENTRYPOINT and CMD, parsed by
       # its own parser (basal-serve --help would not tell: argparse prints the help before it rejects an unknown flag)
       - name: the image's basal-serve takes the image's arguments
