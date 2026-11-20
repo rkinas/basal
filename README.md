@@ -8,7 +8,7 @@
 
 Inference engine and models for **basal-2.0** and **basal-omni-1.0**: small, fast, calibrated *typed-decision* models
 for Polish and English. The basal-omni models also take **images and audio** in a request (experimental).
-[PLACEHOLDER #255 part 2: the 3.0 launch models in this paragraph, first.]
+The 3.x launch family includes the Gemma 4 basal-omni models and the smaller Qwen3.5-based basal-omni-pico.
 **basal-omni-2.0-mini (preview)** is now available ([Models](#models)).
 
 **What it is.** basal is inspired by *System 1* (fast, intuitive) decision models such as Jev: instead of a chatbot
@@ -32,9 +32,7 @@ answers, and triage with a confidence threshold that sends uncertain cases to a 
 
 ## What is new in basal 3.0
 
-Released [PLACEHOLDER: the release date]. [PLACEHOLDER #255 part 2: the launch models in one or two sentences: what
-they are, where they run, the card link.] Answers to valid requests are byte-identical to 2.8.0, except the changes
-listed in [UPGRADING](docs/UPGRADING.md#answers-that-change), which also says what to check when you upgrade from 2.x.
+For this candidate, see the [basal 3.0.0 release notes](docs/RELEASE_NOTES_3_0_0.md). The [2.x upgrade guide](docs/UPGRADING.md) describes changes in returned answers and the new package names.
 All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 
 - **Two packages**: `basal-engine`, the server (**uninstall 2.x's `basal` first**: [why](docs/UPGRADING.md#install-two-packages)),
@@ -68,15 +66,6 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 
 ## Models
 
-[PLACEHOLDER #255 part 2: the launch models first, with their parameters, use and repositories; the
-tables below are the models 3.0 also serves.]
-
-| model | params | use | Hugging Face |
-|---|---|---|---|
-| **basal-2.0-mini** | 1.5B | fastest; high-volume routing, laptops and small GPUs; context 8,192 tokens | [`Remek/basal-2.0-mini`](https://huggingface.co/Remek/basal-2.0-mini) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-mini-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-mini-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-mini-MLX-8bit) |
-| **basal-2.0** | 4.5B | main model: best balance of accuracy and speed; experimental thinking mode | [`Remek/basal-2.0-4.5B`](https://huggingface.co/Remek/basal-2.0-4.5B) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-4.5B-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-4.5B-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-4.5B-MLX-8bit) |
-| **basal-2.0-max** | 11B | most accurate; long documents, judging, hard English decisions | [`Remek/basal-2.0-max`](https://huggingface.co/Remek/basal-2.0-max) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-max-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-max-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-max-MLX-8bit) |
-
 **basal-omni** (experimental; text, images and audio; built on Google Gemma 4, pico on Qwen3.5):
 
 | model | params | use | Hugging Face |
@@ -88,6 +77,14 @@ tables below are the models 3.0 also serves.]
 | **basal-omni-1.1-max** | 12B | *experimental task model*: better on `classify`, `verify`, `compress` and `extract`, slightly behind 1.0-max on general decisions (Werdykt 0.821) | [`Remek/basal-omni-1.1-max`](https://huggingface.co/Remek/basal-omni-1.1-max) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.1-max-MLX) |
 | **basal-omni-1.0-ultra** | 31B (Gemma 4 31B) | highest Werdykt score of the basal models (0.879); text and images (no audio); 59 GB of bf16 weights | [`Remek/basal-omni-1.0-ultra`](https://huggingface.co/Remek/basal-omni-1.0-ultra) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-ultra-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-ultra-GGUF) |
 
+**Bielik-based text models**
+
+| model | params | use | Hugging Face |
+|---|---|---|---|
+| **basal-2.0-mini** | 1.5B | fastest; high-volume routing, laptops and small GPUs; context 8,192 tokens | [`Remek/basal-2.0-mini`](https://huggingface.co/Remek/basal-2.0-mini) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-mini-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-mini-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-mini-MLX-8bit) |
+| **basal-2.0** | 4.5B | main model: best balance of accuracy and speed; experimental thinking mode | [`Remek/basal-2.0-4.5B`](https://huggingface.co/Remek/basal-2.0-4.5B) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-4.5B-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-4.5B-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-4.5B-MLX-8bit) |
+| **basal-2.0-max** | 11B | most accurate; long documents, judging, hard English decisions | [`Remek/basal-2.0-max`](https://huggingface.co/Remek/basal-2.0-max) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-max-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-max-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-max-MLX-8bit) |
+
 Each repository ships its prompt format (`basal.json`) and calibration files, and every port is checked against its
 bf16 model ([files in detail](docs/INSTALL.md#what-the-model-repositories-contain)): `-FP8` for the basal engine
 (sm89+; basal-omni: `--mode vllm`, text only), `-GGUF` for Ollama and llama.cpp, `-MLX` for Apple Silicon. All models
@@ -97,7 +94,7 @@ than latency, **mini** for high volumes, laptops and small GPUs, **basal-omni** 
 
 ## Results
 
-[PLACEHOLDER #255 part 2: the launch models' Werdykt numbers, before basal-2.0's.]
+The published Werdykt macro accuracy is 0.823 for basal-omni-1.0-max, 0.821 for the 1.1-max task specialist and 0.879 for basal-omni-1.0-ultra. The model table links each checkpoint and its evaluation.
 
 [Werdykt](https://basal.si5.pl/benchmark/): 10 categories in Polish and English, 5,000 decisions whose items are
 not published, one protocol for every model. Each basal-2.0 model against the basal-1.5 model of the same size:
@@ -115,7 +112,7 @@ basal-1.5 (4.5B) and basal-1.5-max are measured on SGLang, their fastest configu
 
 ## Quick start
 
-[PLACEHOLDER #255 part 2: the quick start on the recommended launch model.]
+The example runs the BF16 basal-omni-1.0-mini on an NVIDIA GPU.
 
 NVIDIA GPU, with [uv](https://docs.astral.sh/uv/) in a fresh environment:
 
@@ -123,7 +120,7 @@ NVIDIA GPU, with [uv](https://docs.astral.sh/uv/) in a fresh environment:
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.0.tar.gz"
-basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --port 8000
+basal-serve --model Remek/basal-omni-1.0-mini --mode fast --port 8000
 ```
 
 - **`--template-prefix off` for the 4.5B model** (bf16 and `-FP8`); mini and max run with the default.

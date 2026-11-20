@@ -1,9 +1,7 @@
 # Upgrading from basal 2.x to 3.0
 
-For an **operator** (you run `basal-serve` or `basal-router`) and an **integrator** (your code calls one). 3.0 answers
-valid requests as 2.8.0 does, byte for byte, except the [answers that change](#answers-that-change) below. No flag is
-removed and every 2.8 endpoint and command is still served. [PLACEHOLDER #255 part 2: the release's check list (GPUs,
-models, modes) once the final tree is checked.] Every change in detail: [WHATS_NEW](WHATS_NEW.md).
+For an **operator** (you run `basal-serve` or `basal-router`) and an **integrator** (your code calls one). The [answers that change](#answers-that-change) section describes known differences in 3.0. No flag is
+removed and every 2.8 endpoint and command is still served. Every change in detail: [WHATS_NEW](WHATS_NEW.md).
 
 - [Install: two packages](#install-two-packages) · [Limits and checks](#limits-and-checks) · [The long lane](#the-long-lane)
 - [Answers that change](#answers-that-change) · [Dual models](#dual-models) · [New flags, commands and endpoints](#new-flags-commands-and-endpoints)
@@ -51,7 +49,7 @@ from the repository's `Dockerfile`: [INSTALL](INSTALL.md#nvidia-gpu-in-a-contain
 
 **Prepared start-up:** a prepared directory belongs to the release whose compiled code it holds, so the directories
 `basal-prepare` wrote with 2.x are not loaded by 3.0, and the first start compiles as without them. Run
-`basal-prepare` again. [PLACEHOLDER #255 part 2: the model repositories' `prepared/` directories for 3.0.0.]
+`basal-prepare` again. A prepared directory must match the model, hardware, compiled-code key and numerical configuration of the deployed engine.
 
 ## Limits and checks
 
