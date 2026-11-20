@@ -8,4 +8,4 @@ The Gemma maintenance fixes protect cached text history, media certification, lo
 
 ## Launch models
 
-The release targets Gemma E2B and E4B, plus the refreshed Bielik-based Llama text line (mini/4.5 and max 12B). Gemma 12B is tentative. The model bundle tracker records the final checkpoint repositories, immutable revisions and per-model qualification. Earlier measurements for pico and 31B cover the existing model catalog.
+The release targets Gemma E2B and E4B, plus a Llama refresh of the basal text line previously built on Bielik (mini/4.5 and basal-max 12B). Gemma 12B is tentative. The exact training base and checkpoint revisions are pending. The model bundle tracker records the final checkpoint repositories, immutable revisions and per-model qualification. Earlier measurements for pico and 31B cover the existing model catalog.
