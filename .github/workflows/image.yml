@@ -28,7 +28,19 @@ jobs:
       # (none used here) take ~25 GB of its disk
       - run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
       - run: df -h /
-      - run: docker build -t basal-serve:ci .
+      - name: Build the image from the candidate checkout
+        run: |
+          git archive --format=tar.gz --prefix=basal/ -o "$RUNNER_TEMP/basal-source.tar.gz" HEAD -- \
+            basal clients/python packages pyproject.toml README.md LICENSE NOTICE
+          docker build -t basal-serve:ci \
+            --secret "id=basal_source,src=$RUNNER_TEMP/basal-source.tar.gz" \
+            --build-arg 'BASAL=basal-engine[fp8,media] @ file:///run/secrets/basal-source.tar.gz' \
+            --build-arg 'BASAL_SDK=basal-sdk @ file:///run/secrets/basal-source.tar.gz#subdirectory=clients/python' .
+      - name: Verify the installed engine and SDK versions
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          docker run --rm --entrypoint python basal-serve:ci -c \
+            'import sys; from importlib.metadata import version; assert version("basal-engine") == version("basal-sdk") == sys.argv[1]' "$version"
       - run: docker image ls basal-serve:ci
       # FlashAttention 3 links the driver's libcuda, which a container gets from the host's GPU driver: without a GPU,
       # the CUDA compatibility library of the base image stands in for the import
