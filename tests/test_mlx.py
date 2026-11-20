@@ -46,7 +46,7 @@ def mlx_stub(path, quant=None, packed=False, forward="mlx-lm", compute="auto"):
     be = MLXBackend.__new__(MLXBackend)  # no tokenizer files in the tiny model directory
     be.pool, be.tok, be.max_rows = ThreadPoolExecutor(max_workers=1), _Tok(), 3
     be.pool.submit(be._load, path, quant, packed, forward, compute).result()
-    assert be.forward.split()[0] == ("mlx-lm" if be.fwd is None else "basal")
+    assert be.forward.split()[0] == ("mlx-lm" if be.fwd is None else ("metal" if getattr(be, "_metal", False) else "basal"))
     return be
 
 

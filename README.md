@@ -61,6 +61,13 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
   (4.5B-FP8: 9.6 min → 34 s on H100), **2.1×–3.1× higher throughput** on H100 (up to **799 dec/s** at 3.6 ms on 1.5B-FP8,
   **393 dec/s** at 7.2 ms on 4.5B-FP8, **224 dec/s** at 8.8 ms on 11B-FP8), up to **4.2× faster multi-question SOAM**
   on B200 (355 q/s on 4.5B-FP8 12q), and up to **3.4× higher throughput** on DGX Spark GB10 (Block-FP8 / `-FP8`).
+- **Apple Silicon MLX pure-Metal kernels & two-way reading (3.0.1, opt-in `--mlx-forward metal`)**: pure-Metal
+  kernels (`basal/mlx_kernels.py`, `basal/mlx_attn_kernels.py`, `basal/mlx_metal.py`) via `mx.fast.metal_kernel`
+  adding unconditional merged QKV/GateUp projections, bias-fused `add_rmsnorm` / `swiglu` / `qkv_rope`, zero-copy
+  shared-prefix KV attention, Split-KV FP32 readout attention, and full **two-way reading (`basal.json` `"two_way"`)**
+  for Bielik/Llama models on Apple Silicon (`CALIBRATION.mlx.metal.json`; default `mlx-lm` and `basal` stay untouched).
+  Measured on a 48 GB Apple M4 Pro: **+14%–33% higher batched throughput** (`12.0 dec/s` on 1.5B BF16, `3.7 dec/s` on
+  4.5B-MLX-8bit) and up to **1.68× faster 1.6k StateCache hits** (`48.5 ms` on 1.5B BF16 vs `81.7 ms` on `mlx-lm` 8-bit).
 - **basal-router**: bounded (`--max-requests`), checks API keys itself (`--api-keys`, `--max-requests-per-key`), and
   sends a growing state to the replica that has its beginning cached (`--prefix-affinity`, `--state-holders`).
 - **Clients** (Python and TypeScript): a timeout per call, retries with jittered backoff, `fail_open`; the

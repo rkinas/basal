@@ -996,12 +996,15 @@ def check_calibration(cal, fmt, path):
         raise SystemExit(f"{path} was fitted for prompt format {cal['prompt']}, the model uses format {fmt}")
 
 
-def calibration_name(kind, quant, preset=None, llama_graph=False):
+def calibration_name(kind, quant, preset=None, llama_graph=False, mlx_metal=False):
     """Engine name of the per-engine calibration file CALIBRATION.<engine>.json: the opt-in LlamaGraph engine
-    (llamagraph, or llamagraph.<quant>), the quantised CUDA modes (fp8, nvfp4, int8), the engines other than the basal
-    bf16 path and a --vllm-preset other than the default (vllm.<preset>); None = CALIBRATION.json."""
+    (llamagraph, or llamagraph.<quant>), the opt-in MLX pure-Metal engine (mlx.metal), the quantised CUDA modes
+    (fp8, nvfp4, int8), the engines other than the basal bf16 path and a --vllm-preset other than the default
+    (vllm.<preset>); None = CALIBRATION.json."""
     if kind == "graph" and llama_graph:
         return f"llamagraph.{quant}" if quant in ("fp8", "nvfp4", "int8") else "llamagraph"
+    if kind == "mlx" and mlx_metal:
+        return "mlx.metal"
     if kind in ("graph", "exit") and quant in ("fp8", "nvfp4", "int8"):
         return quant
     if kind == "vllm" and preset not in (None, "default"):
@@ -1751,16 +1754,20 @@ def reread_refused(threshold, fmt, image=None, media=False):
 def two_way_refused(kind, a):
     """Why a two-way model (basal.json "two_way") cannot be served with these options, or None. It reads the state
     with each question: nothing is shared between questions (SOAM) or cached before the question (the state and prefix
-    caches); the engine's own eager Gemma 4 forward and the CUDA graph engine (fast, fast-nocompile; a Llama model with
-    --llama-graph on, engine.graph_two_way_refused) read two-way."""
+    caches); the engine's own eager Gemma 4 forward, the CUDA graph engine (fast, fast-nocompile; a Llama model with
+    --llama-graph on, engine.graph_two_way_refused) and the MLX pure-Metal forward (--mode mlx --mlx-forward metal)
+    read two-way."""
     if a.soam == "on":
         return "--soam on: a two-way model reads the state with each question, so the questions cannot share it"
     if getattr(a, "state_cache_gb", 0) or getattr(a, "prefix_cache", "off") == "on":
         return ("--state-cache-gb and --prefix-cache keep a state read before its question; a two-way model reads it "
                 "with the question")
-    if kind not in ("eager", "graph"):
-        return ("a two-way model (basal.json \"two_way\") is served with --mode eager, fast or fast-nocompile in this "
-                "version")
+    if kind == "mlx":
+        if getattr(a, "mlx_forward", "mlx-lm") != "metal":
+            return "a two-way model (basal.json \"two_way\") on --mode mlx needs --mlx-forward metal"
+    elif kind not in ("eager", "graph"):
+        return ("a two-way model (basal.json \"two_way\") is served with --mode eager, fast, fast-nocompile or "
+                "mlx (--mlx-forward metal) in this version")
     if kind == "graph" and getattr(a, "long_lane", "off") == "on":
         return "--long-lane: not with a two-way model (its long prompts are read one way, like the others)"
     if getattr(a, "eager_forward", None) == "hf":
@@ -2144,7 +2151,7 @@ def validate_baseline(data, name, orders, layout="canonical", identity=None):
 
 
 def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layout="canonical", adapter=None,
-                     llama_graph=False):
+                     llama_graph=False, mlx_metal=False):
     """The calibration basal-serve applies -> (calibration dict, its file, None or why it is unvalidated). A file
     fitted on other option orders than the served ones gives wrong temperatures and thresholds: the file for the
     served orders, CALIBRATION[.<engine>].o<orders>.json, is used when the model ships one; otherwise the file is kept
@@ -2155,20 +2162,20 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     --calibration file is applied as it is under an adapter too (it may be fitted with one); calibration_mismatch checks
     its fitted_on.adapter."""
     layout = layout or "canonical"
-    cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None, llama_graph)
+    cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None, llama_graph, mlx_metal)
     data = {} if off or not cal.exists() else json.loads(read_text(cal))
     if data and adapter and not path and cal.parent != adapter.path:
         why = f"{cal.name} belongs to the base model, served with --adapter {adapter.name}"
         return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
-    if data and llama_graph and not path:
-        want = calibration_name(kind, quant, llama_graph=True)
+    if data and (llama_graph or mlx_metal) and not path:
+        want = calibration_name(kind, quant, llama_graph=llama_graph, mlx_metal=mlx_metal)
         if want and not cal.name.startswith(f"CALIBRATION.{want}."):
             why = f"{cal.name} was fitted on another engine (not {want}); fit CALIBRATION.{want}.json with basal-calibrate"
             return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
     fitted = calibration_orders(data)
     alt = cal.with_name(f"{cal.stem}.o{orders}{cal.suffix}")
     if calibration_layout(data) == layout and fitted is not None and fitted != orders and not path and alt.exists():
-        return load_calibration(md, kind, alt, quant, orders, off, preset, layout, adapter, llama_graph)
+        return load_calibration(md, kind, alt, quant, orders, off, preset, layout, adapter, llama_graph, mlx_metal)
     why = validate_baseline(data, cal.name, orders, layout)
     if why is None:
         return data, cal, None
@@ -2184,19 +2191,19 @@ def gguf_calibration_note(kind, a, cal, data):
             "fit a GGUF one with basal-calibrate for exact thresholds")
 
 
-def prefix_calibration(md, kind, quant, orders, preset, layout, adapter, llama_graph=False):
+def prefix_calibration(md, kind, quant, orders, preset, layout, adapter, llama_graph=False, mlx_metal=False):
     """A dual model's calibration of its prefix reading (requests of several questions): the model's file for that
     layout (CALIBRATION[.<engine>].<layout>.json; the adapter's own first) when it ships one, by load_calibration's
     rules (the served orders' file; the base model's under --adapter for its temperatures only) -> (calibration, file,
     None or why it is unvalidated); (None, None, None) when it ships none (the main file serves both readings)."""
-    f = calibration_file(md, kind, None, quant, preset, layout, adapter.path if adapter else None, llama_graph)
+    f = calibration_file(md, kind, None, quant, preset, layout, adapter.path if adapter else None, llama_graph, mlx_metal)
     if f"{layout}." not in f.name or not f.exists():
         return None, None, None
-    return load_calibration(md, kind, None, quant, orders, False, preset, layout, adapter, llama_graph)
+    return load_calibration(md, kind, None, quant, orders, False, preset, layout, adapter, llama_graph, mlx_metal)
 
 
 def calibration_file(md, kind, path=None, quant=None, preset=None, layout="canonical", adapter_dir=None,
-                     llama_graph=False):
+                     llama_graph=False, mlx_metal=False):
     """The calibration file basal-serve loads: `path` (--calibration), else CALIBRATION.<engine>.json when the model
     ships one for the engine (calibration_name; a --vllm-preset without a file of its own: CALIBRATION.vllm.json),
     else CALIBRATION.json. Another --layout than canonical: CALIBRATION[.<engine>].<layout>.json first (2.4.1; without
@@ -2205,8 +2212,8 @@ def calibration_file(md, kind, path=None, quant=None, preset=None, layout="canon
     if path:
         return Path(path)
     layout = layout or "canonical"
-    # 1.5: each engine has its own calibration file when shipped (fp8 too); 2.2.1: each vLLM preset; 3.0.1: llamagraph
-    engines = dict.fromkeys((calibration_name(kind, quant, preset, llama_graph), calibration_name(kind, quant)))
+    # 1.5: each engine has its own calibration file when shipped (fp8 too); 2.2.1: each vLLM preset; 3.0.1/3.0.2: llamagraph / mlx.metal
+    engines = dict.fromkeys((calibration_name(kind, quant, preset, llama_graph, mlx_metal), calibration_name(kind, quant)))
     for d in ([Path(adapter_dir)] if adapter_dir else []) + [md]:
         for sfx in ([f".{layout}"] if layout != "canonical" else []) + [""]:
             for eng in engines:
@@ -2667,8 +2674,11 @@ class Server:
         if self.adapter:  # every backend has consumed the factors (merged, or written to its PEFT directory)
             self.adapter.deltas.clear()
         self.llama_graph = getattr(self.backend, "llama", None) is not None
+        self.mlx_metal = bool(getattr(self.backend, "_metal", False))
         if self.llama_graph and self.mode_label is None:
             self.mode_label = calibration_name(kind, quant, llama_graph=True)
+        elif self.mlx_metal and self.mode_label is None:
+            self.mode_label = calibration_name(kind, quant, mlx_metal=True)
         self.engine_fields = engine_signature(a, kind, quant, comp, md, self.backend)  # (GET /v1/models)
         self.tok = self.backend.tok
         self.once = once_ids(self.tok)  # the shared part of a request's prompts tokenized once (prompt.tokens_once)
@@ -2685,7 +2695,8 @@ class Server:
         self.context = context_limit(md, self.backend)
         self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
                                                                 a.no_calibration, getattr(a, "vllm_preset", None),
-                                                                self.layout, self.adapter, self.llama_graph)
+                                                                self.layout, self.adapter, self.llama_graph,
+                                                                self.mlx_metal)
         check_calibration(self.cal, self.fmt, cal)
         note = gguf_calibration_note(kind, a, cal, self.cal)
         if note:
@@ -2696,7 +2707,8 @@ class Server:
         self.cal_prefix = self.cal_prefix_file = None
         if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
             self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders, getattr(a, "vllm_preset", None),
-                                                           self.prefix_layout, self.adapter, self.llama_graph)
+                                                           self.prefix_layout, self.adapter, self.llama_graph,
+                                                           self.mlx_metal)
             self.cal_prefix_file = alt
             if alt is not None:
                 check_calibration(self.cal_prefix, self.fmt, alt)
@@ -4356,11 +4368,12 @@ def add_engine_args(ap):
                          "instead of a KV cache plus a continuation; faster on short prompts, exact in fp32, but in "
                          "bf16 / 8-bit the probabilities move slightly, so check it against CALIBRATION.mlx.json "
                          "(fitted on the default path) before relying on the calibrated thresholds")
-    ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal"], default="mlx-lm",
+    ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal", "metal"], default="mlx-lm",
                     help="--mode mlx: mlx-lm (default) = mlx-lm's forward; basal (opt-in, 2.5) = basal's own forward "
-                         "over mlx-lm's layers for Llama and Gemma 4: the last layers at the readout rows only, merged "
-                         "projections checked bit for bit at load; the probabilities equal mlx-lm's up to float "
-                         "rounding, not bit for bit. Other architectures always use mlx-lm's")
+                         "over mlx-lm's layers for Llama and Gemma 4; metal (opt-in, 3.0.2) = pure-Metal kernels "
+                         "(basal/mlx_metal.py: merged QKV/GateUp, bias-fused Metal ops, zero-copy shared-prefix KV "
+                         "attention, and flat SOAM without dense masks, CALIBRATION.mlx.metal.json). Other "
+                         "architectures fall back to mlx-lm's")
     ap.add_argument("--mlx-compute", dest="mlx_compute", choices=["auto", "bf16"], default="auto",
                     help="--mode mlx, Qwen3.5 (Gated DeltaNet) models such as basal-omni-pico: auto (default) = "
                          "float32 compute from the bf16 weights; bf16 (opt-in) = compute in bf16: faster, but further "

@@ -142,7 +142,7 @@ KIND_CAPS = {
                           two_way=True),
     "exit": Capabilities(state_cache=True, batches=True, attn=True),
     "mps": Capabilities(),
-    "mlx": Capabilities(state_cache=True, prefix_cache=True),
+    "mlx": Capabilities(state_cache=True, prefix_cache=True, two_way=True),
     "gguf": Capabilities(),
     "strix": Capabilities(),
     "tpu": Capabilities(streams=True),
@@ -4558,7 +4558,7 @@ class MLXBackend(Capable):
     state_cache = None  # StateCache: keys / values of request states (or template prefixes), reused across requests
     prefix = False
 
-    FORWARDS = ("mlx-lm", "basal")
+    FORWARDS = ("mlx-lm", "basal", "metal")
     COMPUTES = ("auto", "bf16")
 
     def __init__(self, model_dir, max_rows=None, quant=None, packed=False, forward="mlx-lm", state_cache_gb=0,
@@ -4651,12 +4651,31 @@ class MLXBackend(Capable):
             cached = self.state_cache.budget if self.state_cache is not None else 0
             mx.set_wired_limit(min(rec, weights + self.CACHE_BYTES + cached))
         mx.set_cache_limit(self.CACHE_BYTES)
-        self.fwd = None  # basal/mlx_forward.py, before the packed rows wrap the RoPE layers
+        self.fwd = None  # basal/mlx_forward.py or basal/mlx_metal.py, before the packed rows wrap the RoPE layers
+        self._metal = False
         if forward == "basal":
             from .mlx_forward import MLXForward
             self.fwd = MLXForward.build(self.lm)
-        self.forward = f"basal ({self.fwd.describe()})" if self.fwd else "mlx-lm"
-        self.packed = bool(packed) and self._position_rope()
+        elif forward == "metal":
+            from .mlx_metal import MLXMetalForward
+            self.fwd = MLXMetalForward.build(self.lm)
+            self._metal = self.fwd is not None
+            if self.fwd is None:
+                from .mlx_forward import MLXForward
+                self.fwd = MLXForward.build(self.lm)
+        self.forward = (f"metal ({self.fwd.describe()})" if self._metal else
+                        f"basal ({self.fwd.describe()})" if self.fwd else "mlx-lm")
+        self.packed = (bool(packed) or self._metal) and (self._metal or self._position_rope())
+        self.two_way = model_two_way(md)
+        if model_prefix_bidir(md):
+            raise ValueError(f"{md}: prefix-bidirectional reading (basal.json \"prefix_bidir\") is not supported on "
+                             "--mode mlx in this version")
+        if self.two_way:
+            if self.state_cache is not None:
+                raise ValueError(f"{md}: --state-cache-gb and --prefix-cache are not supported with two-way reading")
+            if not self._metal:
+                raise ValueError(f"{md}: two-way reading (basal.json \"two_way\") on --mode mlx requires "
+                                 "--mlx-forward metal on a supported Llama / Bielik decoder")
         # Qwen3.5: unrelated prompts run one per forward. Its forward is compute-bound from a few hundred tokens, so a
         # right-padded batch costs its longest prompt for every row (0.8B pico, M4 Pro, 200 held-out prompts of 722
         # tokens on average: 175 ms per prompt in batches of 16, 146 ms one at a time). The suffixes of a group go by
@@ -5007,8 +5026,42 @@ class MLXBackend(Capable):
     def _packed(self, groups):
         """Groups -> hidden states at every prompt's last token, one forward: each group is one row (its shared prefix
         once, then every suffix; each suffix's positions continue from the end of the prefix, and the mask lets it see
-        the prefix and its own earlier tokens only), the rows right-padded into one batch."""
+        the prefix and its own earlier tokens only), the rows right-padded into one batch (or packed 1D flat with
+        zero padding and zero dense mask under --mlx-forward metal)."""
         mx = self.mx
+        if self._metal:
+            from . import mlx_attn_kernels as ma
+            ids_l, pos_l, grp_l, seg_l, ro_l, sfx_bstart_l = [], [], [], [], [], []
+            single_p = None
+            for g_idx, toks in enumerate(groups):
+                P = self._shared_len(toks)
+                if len(groups) == 1:
+                    single_p = P
+                ids_l.extend(toks[0][:P])
+                pos_l.extend(range(P))
+                grp_l.extend([g_idx] * P)
+                seg_l.extend([0] * P)
+                for s, t in enumerate(toks, 1):
+                    bstart = len(ids_l)
+                    slen = len(t) - P
+                    ids_l.extend(t[P:])
+                    pos_l.extend(range(P, len(t)))
+                    grp_l.extend([g_idx] * slen)
+                    seg_l.extend([s] * slen)
+                    sfx_bstart_l.extend([bstart] * slen)
+                    ro_l.append(len(ids_l) - 1)
+            ids = mx.array(ids_l, dtype=mx.int32)
+            pos = mx.array(pos_l, dtype=mx.int32)
+            grp = mx.array(grp_l, dtype=mx.int32)
+            seg = mx.array(seg_l, dtype=mx.int32)
+            ro = mx.array(ro_l, dtype=mx.int32)
+            if len(groups) == 1 and single_p and single_p < len(ids_l):
+                sfx_bstart = mx.array(sfx_bstart_l, dtype=mx.int32)
+                blk_bounds = ma.compute_block_bounds(grp_l, seg_l, two_way=False)
+                return self.fwd.hidden_flat(ids, pos, grp, seg, ro, blk_bounds,
+                                            single_group_p=single_p, sfx_bstart=sfx_bstart)
+            blk_bounds = ma.compute_block_bounds(grp_l, seg_l, two_way=False)
+            return self.fwd.hidden_flat(ids, pos, grp, seg, ro, blk_bounds)
         rows = []
         for toks in groups:
             P = self._shared_len(toks)
@@ -5102,7 +5155,75 @@ class MLXBackend(Capable):
                 res[j] = p
         return res
 
+    def _two_way_singles(self, toks, lids):
+        """Read each prompt whole with full bidirectional attention (`allow(i,j) = True` across all layers).
+
+        Prompts <= 512 tokens are packed 1D flat into chunks up to 1024 tokens (zero padding waste, Steel
+        FlashAttention with block-diagonal mask); longer prompts (> 512 up to max_prompt=4096) run via
+        `hidden_two_way_single` with 100% unmasked Steel FlashAttention + Split-KV FP32 readout.
+        """
+        mx = self.mx
+        from . import mlx_attn_kernels as ma
+
+        res = [None] * len(toks)
+        short_idx = [i for i, t in enumerate(toks) if len(t) <= 512]
+        long_idx = [i for i, t in enumerate(toks) if len(t) > 512]
+
+        # Pack short two-way prompts into 1D flat chunks <= 1024 tokens (zero right-padding waste).
+        chunks, cur, cur_tok = [], [], 0
+        for i in sorted(short_idx, key=lambda k: len(toks[k])):
+            if cur and cur_tok + len(toks[i]) > 1024:
+                chunks.append(cur)
+                cur, cur_tok = [], 0
+            cur.append(i)
+            cur_tok += len(toks[i])
+        if cur:
+            chunks.append(cur)
+
+        for chunk in chunks:
+            ids_l, pos_l, grp_l, seg_l, ro_l = [], [], [], [], []
+            for g_i, k in enumerate(chunk):
+                t = toks[k]
+                L = len(t)
+                ids_l.extend(t)
+                pos_l.extend(range(L))
+                grp_l.extend([g_i] * L)
+                seg_l.extend([0] * L)
+                ro_l.append(len(ids_l) - 1)
+            ids = mx.array(ids_l, dtype=mx.int32)
+            pos = mx.array(pos_l, dtype=mx.int32)
+            grp = mx.array(grp_l, dtype=mx.int32)
+            seg = mx.array(seg_l, dtype=mx.int32)
+            ro = mx.array(ro_l, dtype=mx.int32)
+            bb = ma.compute_block_bounds(grp_l, seg_l, two_way=True)
+            h = self.fwd.hidden_flat(ids, pos, grp, seg, ro, bb, two_way=True)
+            for k, p in zip(chunk, self._letters(h, [lids[k] for k in chunk])):
+                res[k] = p
+
+        for k in long_idx:
+            h = self.fwd.hidden_two_way_single(mx.array(toks[k], dtype=mx.int32))
+            res[k] = self._letters(h, [lids[k]])[0]
+        return res
+
     def _run_shared(self, groups):
+        # Two-way model (basal.json "two_way"): each prompt is read whole without sharing prefix KV;
+        # prompts within two_way_rows caps run bidirectionally, over-cap prompts fall back to causal.
+        if getattr(self, "two_way", None):
+            enc = [(self.encode(g[0]), g[1]) for g in groups]
+            out = [[None] * len(t) for t, _ in enc]
+            tw_items, causal_items = [], []
+            for gi, (toks, lids) in enumerate(enc):
+                for pi, (t, x, is_tw) in enumerate(zip(toks, lids, two_way_rows(toks, self.two_way))):
+                    (tw_items if is_tw else causal_items).append((gi, pi, t, x))
+            if tw_items:
+                probs = self._two_way_singles([x[2] for x in tw_items], [x[3] for x in tw_items])
+                for (gi, pi, _, _), p in zip(tw_items, probs):
+                    out[gi][pi] = p
+            if causal_items:
+                probs = self._singles([x[2] for x in causal_items], [x[3] for x in causal_items])
+                for (gi, pi, _, _), p in zip(causal_items, probs):
+                    out[gi][pi] = p
+            return out
         # a group the server cut for the state cache (its third element) runs through _group, single prompts too
         cut = self.state_cache is not None
         enc = [(self.encode(g[0]), g[1], g[2] if cut and len(g) > 2 else None) for g in groups]
@@ -5114,7 +5235,8 @@ class MLXBackend(Capable):
         if self.packed:  # packed row length: the prefix once, then every suffix
             n = {k: sum(map(len, t)) - (len(t) - 1) * self._shared_len(t)
                  for k, (t, _, c) in enumerate(enc) if out[k] is None and not c}
-            fit = [k for k in n if n[k] <= self.PACK_TOKENS]
+            max_pack = self.fwd.FLAT_PACK_TOKENS if self._metal else self.PACK_TOKENS
+            fit = [k for k in n if n[k] <= max_pack]
             for c in self._chunks([n[k] for k in fit], self.PACK_BUDGET) if fit else []:
                 ks = [fit[j] for j in c]
                 probs = self._letters(self._packed([enc[k][0] for k in ks]), [x for k in ks for x in enc[k][1]])

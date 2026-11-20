@@ -306,8 +306,8 @@ def main():
     ap.add_argument("--out", default=None, help="write results as JSON")
     ap.add_argument("--mlx-packed", dest="mlx_packed", action="store_true",
                     help="mlx modes: the packed forward of short Llama groups (basal-serve --mlx-packed)")
-    ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal"], default="mlx-lm",
-                    help="mlx modes: mlx-lm's forward (default) or basal's own (basal-serve --mlx-forward basal)")
+    ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal", "metal"], default="mlx-lm",
+                    help="mlx modes: mlx-lm's forward (default), basal's own, or pure-Metal kernels (3.0.2)")
     a = ap.parse_args()
     a.modes = a.modes or default_modes(a.model)
     adapter = adapter_module.read(a.adapter) if a.adapter else None

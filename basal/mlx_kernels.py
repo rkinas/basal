@@ -1,0 +1,543 @@
+"""Custom pure-Metal layer kernels for Apple Silicon MLX (basal 3.0.2, --mlx-forward metal).
+
+Compiled on first use via `mx.fast.metal_kernel` (zero Xcode/C++ build step, cached per dtype/shape):
+  - `add_rmsnorm(h, r, w, eps)` -> `(h_out, x_norm)`: fused residual add + RMSNorm in one pass.
+  - `swiglu(gu)` / `geglu(gu)` -> `out`: fused split + activation * up on merged `[..., 2*I]` output.
+  - `qkv_rope(qkv, pos, inv_freq, H, Hkv, D)` -> `(q, k, v)` in native NHD `[T, H, D]` layout.
+  - `kv_rope(kv, pos, inv_freq, Hkv, D)` -> `(k, v)` in native NHD `[T, Hkv, D]` layout (last layer).
+  - `q_rope(q_in, pos, inv_freq, H, D)` -> `q` in native NHD `[R, H, D]` layout (last-layer readouts).
+
+All kernels preserve IEEE/fp32 intermediate precision (`compile_options={"math_mode": "safe"}`).
+"""
+from functools import lru_cache
+
+import mlx.core as mx
+import mlx.nn as nn
+
+# ---------------------------------------------------------------------------
+# 1. Fused residual add + RMSNorm: (h, r, w) -> (h + r, rmsnorm(h + r, w, eps))
+# ---------------------------------------------------------------------------
+
+_ADD_RMSNORM_SRC = r"""
+    constexpr uint TG = 256;
+    uint row = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint simd_lane = thread_index_in_simdgroup;
+    uint simd_id = simdgroup_index_in_threadgroup;
+    uint D = h_shape[h_ndim - 1];
+    float eps = eps_arr[0];
+
+    uint base = row * D;
+    float ss = 0.0f;
+
+    // Cache up to 16 elements per thread in registers (covers D <= 4096 in a single DRAM read).
+    float reg[16];
+    uint n_reg = 0;
+    for (uint col = tid; col < D; col += TG) {
+        T hv = T(float(h[base + col]) + float(r[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f));
+        h_out[base + col] = hv;
+        float v = float(hv);
+        ss += v * v;
+        if (n_reg < 16) {
+            reg[n_reg++] = v;
+        }
+    }
+
+    // Two-level reduction: simd_sum (32 lanes) -> threadgroup shared (8 simdgroups).
+    ss = simd_sum(ss);
+    threadgroup float tg_buf[8];
+    if (simd_lane == 0) {
+        tg_buf[simd_id] = ss;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float total = 0.0f;
+    if (simd_id == 0) {
+        float val = (simd_lane < (TG / 32)) ? tg_buf[simd_lane] : 0.0f;
+        total = simd_sum(val);
+        if (simd_lane == 0) {
+            tg_buf[0] = metal::rsqrt(total / float(D) + eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_rms = tg_buf[0];
+
+    uint idx = 0;
+    for (uint col = tid; col < D; col += TG) {
+        float v = (idx < 16) ? reg[idx] : float(h_out[base + col]);
+        idx++;
+        x_norm[base + col] = T(v * inv_rms * float(w[col]));
+    }
+"""
+
+
+@lru_cache(maxsize=8)
+def _add_rmsnorm_kernel():
+    return mx.fast.metal_kernel(
+        name="basal_add_rmsnorm",
+        input_names=["h", "r", "bias", "w", "eps_arr"],
+        output_names=["h_out", "x_norm"],
+        source=_ADD_RMSNORM_SRC,
+        ensure_row_contiguous=True,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@lru_cache(maxsize=16)
+def _eps_scalar(eps: float):
+    return mx.array([eps], dtype=mx.float32)
+
+
+@lru_cache(maxsize=8)
+def _dummy_bias(dt):
+    return mx.zeros((1,), dtype=dt)
+
+
+def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.array | None = None):
+    """Fused residual add (+ optional linear bias) + RMSNorm -> (h_out, x_norm)."""
+    shape = h.shape
+    D = shape[-1]
+    rows = h.size // D
+    h2 = h.reshape(rows, D)
+    r2 = r.reshape(rows, D)
+    has_bias = bias is not None
+    b = bias if has_bias else _dummy_bias(h.dtype)
+    h_out, x_norm = _add_rmsnorm_kernel()(
+        inputs=[h2, r2, b, w, _eps_scalar(float(eps))],
+        template=[("T", h.dtype), ("HAS_BIAS", int(has_bias))],
+        grid=(rows * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, D), (rows, D)],
+        output_dtypes=[h.dtype, h.dtype],
+    )
+    return h_out.reshape(shape), x_norm.reshape(shape)
+
+
+# ---------------------------------------------------------------------------
+# 2. Fused SwiGLU & GeGLU (+ optional linear bias) on merged [..., 2*I] gate_up output
+# ---------------------------------------------------------------------------
+
+_SWIGLU_SRC = r"""
+    uint idx = thread_position_in_grid.x;
+    uint I = gu_shape[gu_ndim - 1] / 2;
+    uint total = gu_shape[0] * I;
+    if (idx >= total) return;
+    uint row = idx / I;
+    uint col = idx - row * I;
+    uint base = row * (2 * I);
+    float g = float(gu[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
+    float u = float(gu[base + I + col]) + (HAS_BIAS ? float(bias[I + col]) : 0.0f);
+    float s = g / (1.0f + metal::exp(-g));
+    out[idx] = T(s * u);
+"""
+
+_GEGLU_SRC = r"""
+    uint idx = thread_position_in_grid.x;
+    uint I = gu_shape[gu_ndim - 1] / 2;
+    uint total = gu_shape[0] * I;
+    if (idx >= total) return;
+    uint row = idx / I;
+    uint col = idx - row * I;
+    uint base = row * (2 * I);
+    float g = float(gu[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
+    float u = float(gu[base + I + col]) + (HAS_BIAS ? float(bias[I + col]) : 0.0f);
+    constexpr float k = 0.7978845608028654f; // sqrt(2 / pi)
+    float s = 0.5f * g * (1.0f + metal::tanh(k * (g + 0.044715f * g * g * g)));
+    out[idx] = T(s * u);
+"""
+
+
+@lru_cache(maxsize=4)
+def _swiglu_kernel():
+    return mx.fast.metal_kernel(
+        name="basal_swiglu",
+        input_names=["gu", "bias"],
+        output_names=["out"],
+        source=_SWIGLU_SRC,
+        ensure_row_contiguous=True,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@lru_cache(maxsize=4)
+def _geglu_kernel():
+    return mx.fast.metal_kernel(
+        name="basal_geglu",
+        input_names=["gu", "bias"],
+        output_names=["out"],
+        source=_GEGLU_SRC,
+        ensure_row_contiguous=True,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
+    """Fused split (+ optional bias) + SiLU(gate) * up on merged [..., 2*I] -> [..., I]."""
+    shape = gu.shape
+    I = shape[-1] // 2
+    rows = gu.size // (2 * I)
+    total = rows * I
+    tg = 256
+    grid = ((total + tg - 1) // tg) * tg
+    has_bias = bias is not None
+    b = bias if has_bias else _dummy_bias(gu.dtype)
+    (out,) = _swiglu_kernel()(
+        inputs=[gu.reshape(rows, 2 * I), b],
+        template=[("T", gu.dtype), ("HAS_BIAS", int(has_bias))],
+        grid=(grid, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(rows, I)],
+        output_dtypes=[gu.dtype],
+    )
+    return out.reshape(*shape[:-1], I)
+
+
+def geglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
+    """Fused split (+ optional bias) + GELU_approx(gate) * up on merged [..., 2*I] -> [..., I]."""
+    shape = gu.shape
+    I = shape[-1] // 2
+    rows = gu.size // (2 * I)
+    total = rows * I
+    tg = 256
+    grid = ((total + tg - 1) // tg) * tg
+    has_bias = bias is not None
+    b = bias if has_bias else _dummy_bias(gu.dtype)
+    (out,) = _geglu_kernel()(
+        inputs=[gu.reshape(rows, 2 * I), b],
+        template=[("T", gu.dtype), ("HAS_BIAS", int(has_bias))],
+        grid=(grid, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(rows, I)],
+        output_dtypes=[gu.dtype],
+    )
+    return out.reshape(*shape[:-1], I)
+
+
+_SWIGLU_SEP_SRC = r"""
+    uint idx = thread_position_in_grid.x;
+    uint I = g_in_shape[g_in_ndim - 1];
+    uint total = g_in_shape[0] * I;
+    if (idx >= total) return;
+    uint col = idx - (idx / I) * I;
+    float g = float(g_in[idx]) + (HAS_BIAS ? float(g_bias[col]) : 0.0f);
+    float u = float(u_in[idx]) + (HAS_BIAS ? float(u_bias[col]) : 0.0f);
+    float s = g / (1.0f + metal::exp(-g));
+    out[idx] = T(s * u);
+"""
+
+
+@lru_cache(maxsize=4)
+def _swiglu_sep_kernel():
+    return mx.fast.metal_kernel(
+        name="basal_swiglu_sep",
+        input_names=["g_in", "u_in", "g_bias", "u_bias"],
+        output_names=["out"],
+        source=_SWIGLU_SEP_SRC,
+        ensure_row_contiguous=True,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+def swiglu_sep(g: mx.array, u: mx.array, g_bias: mx.array | None = None, u_bias: mx.array | None = None) -> mx.array:
+    """Fused (+ optional biases) SiLU(g) * u for separate `[..., I]` gate/up outputs -> `[..., I]`."""
+    shape = g.shape
+    I = shape[-1]
+    rows = g.size // I
+    total = rows * I
+    tg = 256
+    grid = ((total + tg - 1) // tg) * tg
+    has_bias = g_bias is not None and u_bias is not None
+    gb = g_bias if has_bias else _dummy_bias(g.dtype)
+    ub = u_bias if has_bias else _dummy_bias(u.dtype)
+    (out,) = _swiglu_sep_kernel()(
+        inputs=[g.reshape(rows, I), u.reshape(rows, I), gb, ub],
+        template=[("T", g.dtype), ("HAS_BIAS", int(has_bias))],
+        grid=(grid, 1, 1),
+        threadgroup=(tg, 1, 1),
+        output_shapes=[(rows, I)],
+        output_dtypes=[g.dtype],
+    )
+    return out.reshape(shape)
+
+
+# ---------------------------------------------------------------------------
+# 3. Fused QKV / KV / Q split + per-token RoPE -> native NHD [T, H, D] or BHD [1, H, T, D]
+#    Computes metal::sincos ONCE per (t, d) and reuses (cos, sin) across all H + Hkv heads!
+# ---------------------------------------------------------------------------
+
+_QKV_ROPE_SRC = r"""
+    uint d = thread_position_in_grid.x;
+    uint t = thread_position_in_grid.y;
+    uint half_d = D / 2;
+    uint T_len = uint(qkv_shape[0]);
+    if (d >= half_d || t >= T_len) return;
+
+    uint stride_in = (H + 2 * HKV) * D;
+    uint d0 = TRAD ? (2 * d) : d;
+    uint d1 = TRAD ? (2 * d + 1) : (d + half_d);
+
+    float angle = float(pos[t]) * inv_freq[d];
+    float s, c;
+    s = metal::sincos(angle, c);
+
+    uint row_base = t * stride_in;
+    for (uint h = 0; h < H; ++h) {
+        uint col0 = h * D + d0;
+        uint col1 = h * D + d1;
+        float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
+        float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+        uint o_base = BHD ? ((h * T_len + t) * D) : ((t * H + h) * D);
+        q_out[o_base + d0] = T(x0 * c - x1 * s);
+        q_out[o_base + d1] = T(x0 * s + x1 * c);
+    }
+    for (uint hk = 0; hk < HKV; ++hk) {
+        uint col0 = (H + hk) * D + d0;
+        uint col1 = (H + hk) * D + d1;
+        float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
+        float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+        uint o_base = BHD ? ((hk * T_len + t) * D) : ((t * HKV + hk) * D);
+        k_out[o_base + d0] = T(x0 * c - x1 * s);
+        k_out[o_base + d1] = T(x0 * s + x1 * c);
+    }
+    for (uint hv = 0; hv < HKV; ++hv) {
+        uint col0 = (H + HKV + hv) * D + d0;
+        uint col1 = (H + HKV + hv) * D + d1;
+        float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
+        float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+        uint o_base = BHD ? ((hv * T_len + t) * D) : ((t * HKV + hv) * D);
+        v_out[o_base + d0] = T(x0);
+        v_out[o_base + d1] = T(x1);
+    }
+"""
+
+_KV_ROPE_SRC = r"""
+    uint d = thread_position_in_grid.x;
+    uint h = thread_position_in_grid.y;
+    uint t = thread_position_in_grid.z;
+    uint half_d = D / 2;
+    uint T_len = uint(kv_shape[0]);
+    if (d >= half_d || t >= T_len) return;
+
+    uint stride_in = (2 * HKV) * D;
+    uint col0 = h * D + (TRAD ? (2 * d) : d);
+    uint col1 = h * D + (TRAD ? (2 * d + 1) : (d + half_d));
+    uint d0 = TRAD ? (2 * d) : d;
+    uint d1 = TRAD ? (2 * d + 1) : (d + half_d);
+
+    float x0 = float(kv[t * stride_in + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
+    float x1 = float(kv[t * stride_in + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+
+    if (h < HKV) {
+        float angle = float(pos[t]) * inv_freq[d];
+        float s, c;
+        s = metal::sincos(angle, c);
+        uint o_base = BHD ? ((h * T_len + t) * D) : ((t * HKV + h) * D);
+        k_out[o_base + d0] = T(x0 * c - x1 * s);
+        k_out[o_base + d1] = T(x0 * s + x1 * c);
+    } else {
+        uint hv = h - HKV;
+        uint o_base = BHD ? ((hv * T_len + t) * D) : ((t * HKV + hv) * D);
+        v_out[o_base + d0] = T(x0);
+        v_out[o_base + d1] = T(x1);
+    }
+"""
+
+_Q_ROPE_SRC = r"""
+    uint d = thread_position_in_grid.x;
+    uint h = thread_position_in_grid.y;
+    uint t = thread_position_in_grid.z;
+    uint half_d = D / 2;
+    uint R_len = uint(q_in_shape[0]);
+    if (d >= half_d || t >= R_len) return;
+
+    uint col0 = h * D + (TRAD ? (2 * d) : d);
+    uint col1 = h * D + (TRAD ? (2 * d + 1) : (d + half_d));
+    uint d0 = TRAD ? (2 * d) : d;
+    uint d1 = TRAD ? (2 * d + 1) : (d + half_d);
+
+    float x0 = float(q_in[t * (H * D) + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
+    float x1 = float(q_in[t * (H * D) + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+    float angle = float(pos[t]) * inv_freq[d];
+    float s, c;
+    s = metal::sincos(angle, c);
+    uint o_base = BHD ? ((h * R_len + t) * D) : ((t * H + h) * D);
+    q_out[o_base + d0] = T(x0 * c - x1 * s);
+    q_out[o_base + d1] = T(x0 * s + x1 * c);
+"""
+
+
+@lru_cache(maxsize=4)
+def _qkv_rope_kernel():
+    return mx.fast.metal_kernel(
+        name="basal_qkv_rope",
+        input_names=["qkv", "bias", "pos", "inv_freq"],
+        output_names=["q_out", "k_out", "v_out"],
+        source=_QKV_ROPE_SRC,
+        ensure_row_contiguous=True,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@lru_cache(maxsize=4)
+def _kv_rope_kernel():
+    return mx.fast.metal_kernel(
+        name="basal_kv_rope",
+        input_names=["kv", "bias", "pos", "inv_freq"],
+        output_names=["k_out", "v_out"],
+        source=_KV_ROPE_SRC,
+        ensure_row_contiguous=True,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+@lru_cache(maxsize=4)
+def _q_rope_kernel():
+    return mx.fast.metal_kernel(
+        name="basal_q_rope",
+        input_names=["q_in", "bias", "pos", "inv_freq"],
+        output_names=["q_out"],
+        source=_Q_ROPE_SRC,
+        ensure_row_contiguous=True,
+        compile_options={"math_mode": "safe"},
+    )
+
+
+def rope_inv_freq(rope) -> tuple[mx.array, bool]:
+    """Extract float32 `inv_freq` [D/2] and `traditional` bool from an mlx-lm RoPE module.
+
+    Supports `nn.RoPE` (default/linear) and `Llama3RoPE` (which stores `_freqs` = periods).
+    Returns `(inv_freq, traditional)` where `angle = pos * inv_freq[d]`.
+    """
+    from mlx_lm.models.rope_utils import Llama3RoPE
+
+    if hasattr(rope, "rope"):  # unwrap PositionRoPE if wrapped
+        rope = rope.rope
+    trad = bool(getattr(rope, "traditional", False))
+    if isinstance(rope, Llama3RoPE):
+        # Llama3RoPE passes `freqs=self._freqs` to mx.fast.rope, where theta = pos / freqs[d].
+        inv = (1.0 / rope._freqs.astype(mx.float32))
+        mx.eval(inv)
+        return inv, trad
+    if isinstance(rope, nn.RoPE):
+        dims = int(rope.dims)
+        base = float(rope.base)
+        scale = float(rope.scale)
+        idx = mx.arange(0, dims, 2, dtype=mx.float32)
+        inv = scale * (base ** (-idx / float(dims)))
+        mx.eval(inv)
+        return inv, trad
+    raise TypeError(f"unsupported RoPE for Metal kernels: {type(rope).__name__}")
+
+
+def qkv_rope(
+    qkv: mx.array,
+    pos: mx.array,
+    inv_freq: mx.array,
+    H: int,
+    Hkv: int,
+    D: int,
+    traditional: bool = False,
+    bias: mx.array | None = None,
+    bhd: bool = False,
+):
+    """Split merged qkv `[T, (H + 2*Hkv)*D]` (+ optional bias) and apply RoPE (1 sincos per (t, d)).
+
+    Returns NHD `(q[T,H,D], k[T,Hkv,D], v[T,Hkv,D])` or BHD `(q[1,H,T,D], k[1,Hkv,T,D], v[1,Hkv,T,D])`.
+    """
+    T = qkv.shape[0]
+    half_d = D // 2
+    tg_x = min(half_d, 64)
+    tg_y = max(1, min(T, 256 // tg_x))
+    has_bias = bias is not None
+    b = bias if has_bias else _dummy_bias(qkv.dtype)
+    shapes = [(1, H, T, D), (1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, H, D), (T, Hkv, D), (T, Hkv, D)]
+    q, k, v = _qkv_rope_kernel()(
+        inputs=[qkv, b, pos.astype(mx.int32), inv_freq],
+        template=[
+            ("T", qkv.dtype),
+            ("H", H),
+            ("HKV", Hkv),
+            ("D", D),
+            ("TRAD", int(traditional)),
+            ("HAS_BIAS", int(has_bias)),
+            ("BHD", int(bhd)),
+        ],
+        grid=(half_d, T, 1),
+        threadgroup=(tg_x, tg_y, 1),
+        output_shapes=shapes,
+        output_dtypes=[qkv.dtype, qkv.dtype, qkv.dtype],
+    )
+    return q, k, v
+
+
+def kv_rope(
+    kv: mx.array,
+    pos: mx.array,
+    inv_freq: mx.array,
+    Hkv: int,
+    D: int,
+    traditional: bool = False,
+    bias: mx.array | None = None,
+    bhd: bool = False,
+):
+    """Split merged kv `[T, 2*Hkv*D]` (+ optional bias) and apply RoPE to K -> NHD or BHD `(k, v)`."""
+    T = kv.shape[0]
+    half_d = D // 2
+    tot_h = 2 * Hkv
+    tg_x = min(half_d, 64)
+    tg_y = max(1, min(tot_h, 256 // tg_x))
+    has_bias = bias is not None
+    b = bias if has_bias else _dummy_bias(kv.dtype)
+    shapes = [(1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, Hkv, D), (T, Hkv, D)]
+    k, v = _kv_rope_kernel()(
+        inputs=[kv, b, pos.astype(mx.int32), inv_freq],
+        template=[
+            ("T", kv.dtype),
+            ("HKV", Hkv),
+            ("D", D),
+            ("TRAD", int(traditional)),
+            ("HAS_BIAS", int(has_bias)),
+            ("BHD", int(bhd)),
+        ],
+        grid=(half_d, tot_h, T),
+        threadgroup=(tg_x, tg_y, 1),
+        output_shapes=shapes,
+        output_dtypes=[kv.dtype, kv.dtype],
+    )
+    return k, v
+
+
+def q_rope(
+    q_in: mx.array,
+    pos: mx.array,
+    inv_freq: mx.array,
+    H: int,
+    D: int,
+    traditional: bool = False,
+    bias: mx.array | None = None,
+    bhd: bool = False,
+):
+    """Reshape & apply RoPE (+ optional bias) to q_in `[R, H*D]` -> NHD `[R,H,D]` or BHD `[1,H,R,D]`."""
+    R = q_in.shape[0]
+    half_d = D // 2
+    tg_x = min(half_d, 64)
+    tg_y = max(1, min(H, 256 // tg_x))
+    has_bias = bias is not None
+    b = bias if has_bias else _dummy_bias(q_in.dtype)
+    shape = (1, H, R, D) if bhd else (R, H, D)
+    (q,) = _q_rope_kernel()(
+        inputs=[q_in.reshape(R, H * D), b, pos.astype(mx.int32), inv_freq],
+        template=[
+            ("T", q_in.dtype),
+            ("H", H),
+            ("D", D),
+            ("TRAD", int(traditional)),
+            ("HAS_BIAS", int(has_bias)),
+            ("BHD", int(bhd)),
+        ],
+        grid=(half_d, H, R),
+        threadgroup=(tg_x, tg_y, 1),
+        output_shapes=[shape],
+        output_dtypes=[q_in.dtype],
+    )
+    return q
