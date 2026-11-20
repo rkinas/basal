@@ -170,38 +170,62 @@ def _build():
         tl.store(SO_ptr + row * NB + blk, s)
         tl.store(QO_ptr + row * I + offs, q)
 
+    @triton_op("basal::llama_rmsnorm", mutates_args=())
+    def op_rms(h: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+        shape = h.shape
+        D = shape[-1]
+        h2 = h.reshape(-1, D).contiguous()
+        M = h2.shape[0]
+        xo = torch.empty_like(h2)
+        if M:
+            bd = triton.next_power_of_2(D)
+            wrap_triton(_add_rms_k)[(M,)](h2, h2, w.contiguous(), h2, xo, M, D, eps,
+                                          HAS_RES=False, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
+        return xo.reshape(shape)
+
     @triton_op("basal::llama_add_rmsnorm", mutates_args=())
-    def op_add_rms(h: torch.Tensor, res: torch.Tensor | None, w: torch.Tensor,
+    def op_add_rms(h: torch.Tensor, res: torch.Tensor, w: torch.Tensor,
                    eps: float) -> tuple[torch.Tensor, torch.Tensor]:
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
         M = h2.shape[0]
-        has_res = res is not None
-        r2 = res.reshape(-1, D).contiguous() if has_res else h2
-        ho = torch.empty_like(h2) if has_res else h2
+        r2 = res.reshape(-1, D).contiguous()
+        ho = torch.empty_like(h2)
         xo = torch.empty_like(h2)
         if M:
             bd = triton.next_power_of_2(D)
             wrap_triton(_add_rms_k)[(M,)](h2, r2, w.contiguous(), ho, xo, M, D, eps,
-                                          HAS_RES=has_res, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
+                                          HAS_RES=True, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
         return ho.reshape(shape), xo.reshape(shape)
 
+    @triton_op("basal::llama_rmsnorm_fp8", mutates_args=())
+    def op_rms_fp8(h: torch.Tensor, w: torch.Tensor, eps: float, xs: torch.Tensor) -> torch.Tensor:
+        shape = h.shape
+        D = shape[-1]
+        h2 = h.reshape(-1, D).contiguous()
+        M = h2.shape[0]
+        qo = torch.empty((M, D), dtype=E4M3, device=h.device)
+        if M:
+            bd = triton.next_power_of_2(D)
+            wrap_triton(_add_rms_fp8_k)[(M,)](h2, h2, w.contiguous(), h2, qo, xs, M, D, eps,
+                                              HAS_RES=False, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
+        return qo.reshape(shape)
+
     @triton_op("basal::llama_add_rmsnorm_fp8", mutates_args=())
-    def op_add_rms_fp8(h: torch.Tensor, res: torch.Tensor | None, w: torch.Tensor,
+    def op_add_rms_fp8(h: torch.Tensor, res: torch.Tensor, w: torch.Tensor,
                        eps: float, xs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
         M = h2.shape[0]
-        has_res = res is not None
-        r2 = res.reshape(-1, D).contiguous() if has_res else h2
-        ho = torch.empty_like(h2) if has_res else h2
+        r2 = res.reshape(-1, D).contiguous()
+        ho = torch.empty_like(h2)
         qo = torch.empty((M, D), dtype=E4M3, device=h.device)
         if M:
             bd = triton.next_power_of_2(D)
             wrap_triton(_add_rms_fp8_k)[(M,)](h2, r2, w.contiguous(), ho, qo, xs, M, D, eps,
-                                              HAS_RES=has_res, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
+                                              HAS_RES=True, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
         return ho.reshape(shape), qo.reshape(shape)
 
     @triton_op("basal::llama_qkv_rope", mutates_args=())
@@ -280,7 +304,7 @@ def _build():
             wrap_triton(_swiglu_fp8_blk_k)[(M, nb)](g2, qo, so, M, I, nb, num_warps=4)
         return qo.reshape(*shape[:-1], I), so
 
-    return (op_add_rms, op_add_rms_fp8, op_qkv_rope, op_kv_rope, op_q_rope,
+    return (op_rms, op_add_rms, op_rms_fp8, op_add_rms_fp8, op_qkv_rope, op_kv_rope, op_q_rope,
             op_swiglu, op_swiglu_fp8, op_swiglu_fp8_blk)
 
 
@@ -293,6 +317,8 @@ def add_rmsnorm(h, res, w, eps):
     """Fused residual add + RMSNorm -> (h_out, x_norm)."""
     if h.is_cuda:
         prepare()
+        if res is None:
+            return h, torch.ops.basal.llama_rmsnorm(h, w, float(eps))
         return torch.ops.basal.llama_add_rmsnorm(h, res, w, float(eps))
     ho = h if res is None else (h + res)
     return ho, _rms_ref(ho, w, eps)
@@ -302,6 +328,8 @@ def add_rmsnorm_fp8(h, res, w, eps, xs):
     """Fused residual add + RMSNorm + static FP8 quantization -> (h_out, q_fp8)."""
     if h.is_cuda:
         prepare()
+        if res is None:
+            return h, torch.ops.basal.llama_rmsnorm_fp8(h, w, float(eps), xs)
         return torch.ops.basal.llama_add_rmsnorm_fp8(h, res, w, float(eps), xs)
     ho = h if res is None else (h + res)
     x = _rms_ref(ho, w, eps)
