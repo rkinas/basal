@@ -1099,7 +1099,7 @@ class GDNGraphBackend(GraphBackend):
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  device=None, global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
                  fp8_experimental=False,
-                 state_cache_match="prefix"):
+                 state_cache_match="prefix", llama_graph="off"):
         if state_cache_match != "prefix":
             raise ValueError("--state-cache-match whole requires the attention graph backend")
         # (fp8_scaling .. quant_load: GraphBackend's quantisation options, which basal-serve passes to every graph

@@ -70,7 +70,7 @@ SIGNATURE_FIELDS = (
     # the engine and its numerics
     "mode", "quant", "dtype", "device", "vllm_preset", "vllm_fast_prefill",
     "eager_forward", "eager_attn", "mlx_packed", "mlx_forward", "mlx_compute",
-    "attn", "gemma_attn", "global_attn", "merge", "lean", "compile_scope", "tree", "batches", "readout_layer",
+    "attn", "gemma_attn", "global_attn", "merge", "lean", "llama_graph", "compile_scope", "tree", "batches", "readout_layer",
     "template_prefix", "prefix_cache", "state_cache_bits", "state_cache_match", "long_lane",
     "fp8_scaling", "fp8_bf16_layers", "fp8_accum", "nvfp4_amax", "nvfp4_scope",
     # how a request is read
@@ -90,7 +90,7 @@ SERVE_OPTIONS = {
     "vllm_preset": "vllm_preset", "vllm_fast_prefill": "vllm_fast_prefill", "eager_forward": "eager_forward",
     "eager_attn": "eager_attn", "mlx_packed": "mlx_packed", "mlx_forward": "mlx_forward",
     "mlx_compute": "mlx_compute", "attn": "attn", "gemma_attn": "gemma_attn", "global_attn": "global_attn",
-    "merge": "merge", "lean": "lean", "compile_scope": "compile_scope", "tree": "tree", "batches": "batches",
+    "merge": "merge", "lean": "lean", "llama_graph": "llama_graph", "compile_scope": "compile_scope", "tree": "tree", "batches": "batches",
     "readout_layer": "readout_layer", "template_prefix": "template_prefix", "prefix_cache": "prefix_cache",
     "state_cache_match": "state_cache_match", "state_cache_bits": "state_cache_bits", "long_lane": "long_lane", "long_lane_gdn": "long_lane",
     "long_tokens": "long_lane", "fp8_scaling": "fp8_scaling", "fp8_bf16_layers": "fp8_bf16_layers",

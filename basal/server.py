@@ -996,10 +996,12 @@ def check_calibration(cal, fmt, path):
         raise SystemExit(f"{path} was fitted for prompt format {cal['prompt']}, the model uses format {fmt}")
 
 
-def calibration_name(kind, quant, preset=None):
-    """Engine name of the per-engine calibration file CALIBRATION.<engine>.json: the quantised CUDA modes (fp8, nvfp4,
-    int8), the engines other than the basal bf16 path and a --vllm-preset other than the default (vllm.<preset>); None =
-    CALIBRATION.json."""
+def calibration_name(kind, quant, preset=None, llama_graph=False):
+    """Engine name of the per-engine calibration file CALIBRATION.<engine>.json: the opt-in LlamaGraph engine
+    (llamagraph, or llamagraph.<quant>), the quantised CUDA modes (fp8, nvfp4, int8), the engines other than the basal
+    bf16 path and a --vllm-preset other than the default (vllm.<preset>); None = CALIBRATION.json."""
+    if kind == "graph" and llama_graph:
+        return f"llamagraph.{quant}" if quant in ("fp8", "nvfp4", "int8") else "llamagraph"
     if kind in ("graph", "exit") and quant in ("fp8", "nvfp4", "int8"):
         return quant
     if kind == "vllm" and preset not in (None, "default"):
@@ -1489,6 +1491,7 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         "global_attn": g("global_attn", "flex") if kind == "graph" else None,
         "merge": g("merge", "auto") if graph else None,
         "lean": g("lean", "off") if kind == "graph" else None,
+        "llama_graph": g("llama_graph", "off") if kind == "graph" else None,
         "compile_scope": g("compile_scope", "model") if kind == "graph" and comp else None,
         "tree": g("tree", "dense") if kind == "graph" else None,
         "batches": g("batches", "auto") if kind == "graph" else None,
@@ -2139,7 +2142,8 @@ def validate_baseline(data, name, orders, layout="canonical", identity=None):
     return why
 
 
-def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layout="canonical", adapter=None):
+def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layout="canonical", adapter=None,
+                     llama_graph=False):
     """The calibration basal-serve applies -> (calibration dict, its file, None or why it is unvalidated). A file
     fitted on other option orders than the served ones gives wrong temperatures and thresholds: the file for the
     served orders, CALIBRATION[.<engine>].o<orders>.json, is used when the model ships one; otherwise the file is kept
@@ -2150,15 +2154,20 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     --calibration file is applied as it is under an adapter too (it may be fitted with one); calibration_mismatch checks
     its fitted_on.adapter."""
     layout = layout or "canonical"
-    cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None)
+    cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None, llama_graph)
     data = {} if off or not cal.exists() else json.loads(read_text(cal))
     if data and adapter and not path and cal.parent != adapter.path:
         why = f"{cal.name} belongs to the base model, served with --adapter {adapter.name}"
         return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
+    if data and llama_graph and not path:
+        want = calibration_name(kind, quant, llama_graph=True)
+        if want and not cal.name.startswith(f"CALIBRATION.{want}."):
+            why = f"{cal.name} was fitted on another engine (not {want}); fit CALIBRATION.{want}.json with basal-calibrate"
+            return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
     fitted = calibration_orders(data)
     alt = cal.with_name(f"{cal.stem}.o{orders}{cal.suffix}")
     if calibration_layout(data) == layout and fitted is not None and fitted != orders and not path and alt.exists():
-        return load_calibration(md, kind, alt, quant, orders, off, preset, layout, adapter)
+        return load_calibration(md, kind, alt, quant, orders, off, preset, layout, adapter, llama_graph)
     why = validate_baseline(data, cal.name, orders, layout)
     if why is None:
         return data, cal, None
@@ -2174,18 +2183,19 @@ def gguf_calibration_note(kind, a, cal, data):
             "fit a GGUF one with basal-calibrate for exact thresholds")
 
 
-def prefix_calibration(md, kind, quant, orders, preset, layout, adapter):
+def prefix_calibration(md, kind, quant, orders, preset, layout, adapter, llama_graph=False):
     """A dual model's calibration of its prefix reading (requests of several questions): the model's file for that
     layout (CALIBRATION[.<engine>].<layout>.json; the adapter's own first) when it ships one, by load_calibration's
     rules (the served orders' file; the base model's under --adapter for its temperatures only) -> (calibration, file,
     None or why it is unvalidated); (None, None, None) when it ships none (the main file serves both readings)."""
-    f = calibration_file(md, kind, None, quant, preset, layout, adapter.path if adapter else None)
+    f = calibration_file(md, kind, None, quant, preset, layout, adapter.path if adapter else None, llama_graph)
     if f"{layout}." not in f.name or not f.exists():
         return None, None, None
-    return load_calibration(md, kind, None, quant, orders, False, preset, layout, adapter)
+    return load_calibration(md, kind, None, quant, orders, False, preset, layout, adapter, llama_graph)
 
 
-def calibration_file(md, kind, path=None, quant=None, preset=None, layout="canonical", adapter_dir=None):
+def calibration_file(md, kind, path=None, quant=None, preset=None, layout="canonical", adapter_dir=None,
+                     llama_graph=False):
     """The calibration file basal-serve loads: `path` (--calibration), else CALIBRATION.<engine>.json when the model
     ships one for the engine (calibration_name; a --vllm-preset without a file of its own: CALIBRATION.vllm.json),
     else CALIBRATION.json. Another --layout than canonical: CALIBRATION[.<engine>].<layout>.json first (2.4.1; without
@@ -2194,8 +2204,8 @@ def calibration_file(md, kind, path=None, quant=None, preset=None, layout="canon
     if path:
         return Path(path)
     layout = layout or "canonical"
-    # 1.5: each engine has its own calibration file when shipped (fp8 too); 2.2.1: each vLLM preset
-    engines = dict.fromkeys((calibration_name(kind, quant, preset), calibration_name(kind, quant)))
+    # 1.5: each engine has its own calibration file when shipped (fp8 too); 2.2.1: each vLLM preset; 3.0.1: llamagraph
+    engines = dict.fromkeys((calibration_name(kind, quant, preset, llama_graph), calibration_name(kind, quant)))
     for d in ([Path(adapter_dir)] if adapter_dir else []) + [md]:
         for sfx in ([f".{layout}"] if layout != "canonical" else []) + [""]:
             for eng in engines:
@@ -2371,7 +2381,7 @@ def refuse_graph_options(a, quant, comp, attn, md):
                       getattr(a, "gemma_attn", "auto"), getattr(a, "fp8_scaling", "auto"),
                       getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS), nvfp4_args(a, md, quant).get("nvfp4_amax"),
                       getattr(a, "quant_load", "gpu"), getattr(a, "global_attn", "flex"),
-                      getattr(a, "state_cache_dir", None))
+                      getattr(a, "state_cache_dir", None), getattr(a, "llama_graph", "off"))
     except ValueError as e:
         raise SystemExit(f"{a.model}: {e}") from None
 
@@ -2639,7 +2649,9 @@ class Server:
                                            getattr(a, "state_cache_match", "prefix") == "whole" else {}),
                                         graph_memory_gb=getattr(a, "graph_memory_gb", None), **nvfp4_args(a, md, quant),
                                         adapter=self.adapter, **state_disk_args(a),
-                                        **({"fp8_experimental": True} if self.fp8_experimental else {}))
+                                        **({"fp8_experimental": True} if self.fp8_experimental else {}),
+                                        **({"llama_graph": getattr(a, "llama_graph", "off")}
+                                           if getattr(a, "llama_graph", "off") != "off" else {}))
             if getattr(a, "state_cache_lock", "off") == "on":  # before lane() copies the backend
                 self.backend.state_cache_lock = True
         self.lanes = None  # --lanes N: the backend and N - 1 copies (GraphBackend.lane), each serving one request
@@ -2652,6 +2664,9 @@ class Server:
         check_graph_shapes(self.backend, getattr(a, "require_graph_shapes", None))
         if self.adapter:  # every backend has consumed the factors (merged, or written to its PEFT directory)
             self.adapter.deltas.clear()
+        self.llama_graph = getattr(self.backend, "llama", None) is not None
+        if self.llama_graph and self.mode_label is None:
+            self.mode_label = calibration_name(kind, quant, llama_graph=True)
         self.engine_fields = engine_signature(a, kind, quant, comp, md, self.backend)  # (GET /v1/models)
         self.tok = self.backend.tok
         self.once = once_ids(self.tok)  # the shared part of a request's prompts tokenized once (prompt.tokens_once)
@@ -2668,7 +2683,7 @@ class Server:
         self.context = context_limit(md, self.backend)
         self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
                                                                 a.no_calibration, getattr(a, "vllm_preset", None),
-                                                                self.layout, self.adapter)
+                                                                self.layout, self.adapter, self.llama_graph)
         check_calibration(self.cal, self.fmt, cal)
         note = gguf_calibration_note(kind, a, cal, self.cal)
         if note:
@@ -2679,7 +2694,7 @@ class Server:
         self.cal_prefix = self.cal_prefix_file = None
         if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
             self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders, getattr(a, "vllm_preset", None),
-                                                           self.prefix_layout, self.adapter)
+                                                           self.prefix_layout, self.adapter, self.llama_graph)
             self.cal_prefix_file = alt
             if alt is not None:
                 check_calibration(self.cal_prefix, self.fmt, alt)
@@ -2690,6 +2705,8 @@ class Server:
         self.cal_mismatch = calibration_mismatch(self.cal, a.model, md, self.adapter, kind) \
             if own and not a.no_calibration else None
         unvalidated = self.cal_unvalidated
+        if self.llama_graph and unvalidated and not a.calibration and getattr(a, "strict_calibration", False):
+            raise SystemExit(f"{cal}: {unvalidated} (--strict-calibration)")
         if self.cal_mismatch:
             if getattr(a, "strict_calibration", False):
                 raise SystemExit(f"{cal}: {self.cal_mismatch} (--strict-calibration)")
@@ -2737,8 +2754,8 @@ class Server:
         applied = None if a.no_calibration or not Path(self.cal_file).exists() else self.cal_file
         dual = (self.dual_reading, self.cal_prefix_file) if getattr(self, "dual", False) else None  # (its prefix file)
         self.log_serving = decision_log.serving(
-            self.name, self.revision, self.adapter.identity if self.adapter else None, a.mode, self.layout,
-            self.orders, applied, dual) if self.log else None
+            self.name, self.revision, self.adapter.identity if self.adapter else None, self.mode_label or a.mode,
+            self.layout, self.orders, applied, dual) if self.log else None
         # GET /v1/models' serving_fields: what else makes this server's probabilities (decision rules' signature)
         self.cal_sha256, self.quant = decision_log.calibration_sha256(applied), quant
         # GET /v1/models' serving_numerics (provenance): the GPU and --graph-memory-gb
@@ -4458,6 +4475,10 @@ def add_engine_args(ap):
                     help="CUDA graph engine, Llama models: one compiled layer function for every layer and shape "
                          "(basal/lean.py) instead of transformers' module tree, in both passes or in pass 2 only. "
                          "auto: pass2 on the CUDA graph engine (with --tree auto / flex), else off")
+    ap.add_argument("--llama-graph", dest="llama_graph", choices=["on", "off"], default="off",
+                    help="CUDA graph engine, Llama / Bielik 3.0 models (opt-in, 3.0.1): pure-Triton LlamaGraph with "
+                         "Single-Pass Flat SOAM, fused Triton layer ops, last-layer readout slicing, native "
+                         "two_way / prefix_bidir / dual reading, lossless FP8 merging, and block-FP8/INT8 (off: 3.0.0)")
     ap.add_argument("--compile-scope", dest="compile_scope", choices=["model", "layer"], default="model",
                     help="CUDA graph engine, Llama models, compiled modes: torch.compile the transformers model as a "
                          "whole (model) or each decoder layer, one compiled layer function for all of them (layer: "

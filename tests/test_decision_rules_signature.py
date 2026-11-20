@@ -153,6 +153,7 @@ def cases(tmp_path):
         "lean": pair(on("fast"), "--lean", "on"),
         "compile_scope": pair(on("fast"), "--compile-scope", "layer"),
         "tree": pair(on("fast"), "--tree", "flex"),
+        "llama_graph": pair(on("fast"), "--llama-graph", "on"),
         "batches": pair(on("fast"), "--batches", "fine"),
         "readout_layer": pair(on("fast"), "--readout-layer", "on"),
         "template_prefix": pair(on("fast"), "--template-prefix", "off"),

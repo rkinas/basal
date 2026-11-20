@@ -701,17 +701,18 @@ def fp8_refused():
 FP8_BF16_LAYERS = 2
 
 
-def quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma4, fp8_checkpoint):
+def quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma4, fp8_checkpoint, llama_graph="off"):
     """Why --quant-load cannot be used as given (None when it can): cpu keeps the bf16 weights in host memory and
     quantises one decoder layer at a time on the GPU, so it needs a quantisation made at load time (--mode fp8 with
-    block scaling, --mode nvfp4 with --nvfp4-amax) of a basal-omni (Gemma 4) model."""
+    block scaling, --mode nvfp4 with --nvfp4-amax, or --mode int8) of basal-omni (Gemma 4) or LlamaGraph."""
     if quant_load not in ("gpu", "cpu"):
         return f"--quant-load {quant_load!r}: gpu or cpu"
-    if quant_load == "cpu" and (fp8_checkpoint or not gemma4 or not (
+    ok_arch = gemma4 or llama_graph == "on"
+    if quant_load == "cpu" and (fp8_checkpoint or not ok_arch or not (
             quant == "fp8" and fp8_scaling == "block" or quant == "nvfp4" and nvfp4_amax is not None
             or quant == "int8")):
-        return ("--quant-load cpu: basal-omni (Gemma 4) in --mode fp8 (block scaling), int8, or nvfp4 with "
-                "--nvfp4-amax, from its bf16 weights")
+        return ("--quant-load cpu: basal-omni (Gemma 4) or --llama-graph on in --mode fp8 (block scaling), int8, or "
+                "nvfp4 with --nvfp4-amax, from its bf16 weights")
     return None
 
 
@@ -810,10 +811,10 @@ class _ColdCaptureFailed(Exception):
 
 def _graph_tokens(key):
     """A graph's size for the capture order: (tokens it runs, pass 2: query-key pairs). key: ("p", rows, length),
-    ("c", tokens) or ("x", rows, branch length, root length)."""
+    ("c", tokens), ("lf", tokens, reads) or ("x", rows, branch length, root length)."""
     if key[0] == "p":
         return key[1] * key[2], 0
-    if key[0] == "c":
+    if key[0] in ("c", "lf"):
         return key[1], 0
     return key[1] * key[2], key[1] * key[2] * (key[3] + key[2])
 
@@ -1103,12 +1104,13 @@ def key_pass(uuid):
     return BasalKey()
 
 
-def compile_key():
+def compile_key(extra=None):
     """The Inductor cache key for the torchao kernels active in this process."""
-    return {"post_grad_custom_post_pass": key_pass("torchao:" + TORCHAO_VERSION[0])} if TORCHAO_VERSION else {}
+    parts = (["torchao:" + TORCHAO_VERSION[0]] if TORCHAO_VERSION else []) + ([extra] if extra else [])
+    return {"post_grad_custom_post_pass": key_pass("|".join(parts))} if parts else {}
 
 
-def compile_llama(fn, deterministic=False, **kw):
+def compile_llama(fn, deterministic=False, extra_key=None, **kw):
     """torch.compile for the compiled functions of the graph engine's Llama forward (the forwards, the per-layer step,
     the lean layer, the early-exit segments, the cascade's merge), with Inductor's pointwise autotuning off: each
     pointwise kernel takes its first candidate config, untimed. Timed, a kernel's block shapes are within noise of each
@@ -1130,12 +1132,13 @@ def compile_llama(fn, deterministic=False, **kw):
     cast of the SiLU product) differed per process: on an RTX PRO 6000 every start of basal-2.0-mini landed in one of
     two answer sets (4 of 36 gate answers identical between them); this option keeps it off whatever turns it on."""
     if os.environ.get("BASAL_POINTWISE_AUTOTUNE") == "1":
-        return torch.compile(fn, options=compile_key(), **kw) if TORCHAO_VERSION else torch.compile(fn, **kw)
+        k = compile_key(extra_key)
+        return torch.compile(fn, options=k, **kw) if k else torch.compile(fn, **kw)
     options = {"triton.autotune_pointwise": False}
     if deterministic:
         options["deterministic"] = True
         options["coordinate_descent_tuning"] = False
-    return torch.compile(fn, options={**options, **compile_key()}, **kw)
+    return torch.compile(fn, options={**options, **compile_key(extra_key)}, **kw)
 
 
 def compile_untimed(fn, **kw):
@@ -1205,8 +1208,8 @@ def two_way_rows(toks, limits):
 def graph_prefix_refused(model_dir, prefix=False, batches="default", readout_layer="off", template="off",
                          global_attn="flex"):
     """Why the CUDA graph engine cannot serve a prefix-bidirectional model (basal.json "prefix_bidir") with these
-    settings, or None: Gemma 4 models only; nothing cached or packed before the state prefix is complete (its tokens
-    read each other both ways), and the global layers' kernel takes a block mask (math or flex)."""
+    settings, or None: Gemma 4 models only (the others have no bidirectional forward here), and none of the options
+    whose prefixes are not the whole state prefix."""
     from .gemma4_graph import is_gemma4_dir
     if not is_gemma4_dir(model_dir):
         return "prefix-bidirectional reading (basal.json \"prefix_bidir\") runs for Gemma 4 models only"
@@ -1222,9 +1225,8 @@ def graph_prefix_refused(model_dir, prefix=False, batches="default", readout_lay
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
                           readout_layer="off", template="off", global_attn="flex"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
-    Gemma 4 models only, none of the features that share or cache what a prompt reads before its question, and not
-    --global-attn triton (its global layers run the math kernel, the one that takes a two-way mask; Gemma4Graph
-    refuses triton there too, but only after the weights load)."""
+    Gemma 4 models only (the others have no two-way forward here), and none of the options that share or cache a state
+    prefix or pack prompts back to back."""
     from .gemma4_graph import is_gemma4_dir
     if not is_gemma4_dir(model_dir):
         return "two-way reading (basal.json \"two_way\") runs for Gemma 4 models only"
@@ -1324,13 +1326,15 @@ def graph_fp8_refused(model_dir):
 def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="auto", lean=False, tree="dense",
                   state_cache_gb=0, prefix=False, batches="default", readout_layer="off", template="off",
                   gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=None, nvfp4_amax=None, quant_load="gpu",
-                  global_attn="flex", state_cache_dir=None):
+                  global_attn="flex", state_cache_dir=None, llama_graph="off"):
     """Every check of GraphBackend's options that needs no weights, in one pure function (ValueError with the reason;
     only the model's config / basal.json and what this machine runs are read): recurrent models, two-way and
     prefix-bidirectional reading (with --global-attn, --state-cache-dir), the quantisations, --compile-scope layer, --fp8-scaling /
     --fp8-bf16-layers, --quant-load, --attn, --batches compact and --gemma-attn. -> GraphOptions, the values the engine
     then applies."""
     from . import gemma4_graph
+    if llama_graph not in ("on", "off"):
+        raise ValueError(f"--llama-graph {llama_graph!r}: on or off")
     what = recurrent_layers(model_dir)
     if what:
         from .gdn_graph import is_gdn
@@ -1366,7 +1370,7 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         if what:
             raise ValueError(f"--compile-scope layer: the bf16 Llama forward only, not {what}")
     fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma, ckpt)
-    if fp8_scaling == "block" and (quant != "fp8" or not gemma):
+    if fp8_scaling == "block" and (quant != "fp8" or (not gemma and llama_graph != "on")):
         raise ValueError("--fp8-scaling block: --mode fp8 with basal-omni (Gemma 4) only")
     if fp8_bf16_layers is not None and fp8_bf16_layers < 0:
         raise ValueError(f"--fp8-bf16-layers {fp8_bf16_layers}: give 0 or more layers")
@@ -1374,14 +1378,14 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         why = omni_quant_refused(model_dir, quant, nvfp4_amax)
         if why:
             raise ValueError(why)
-    if quant == "int8" and not gemma:
+    if quant == "int8" and not gemma and llama_graph != "on":
         raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4)")
-    why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma, ckpt)
+    why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma, ckpt, llama_graph)
     if why:
         raise ValueError(why)
     # the kernel of the causal forwards (--attn; auto keeps FlashAttention 2 for FP8 GEMMs; Gemma 4 picks its own)
     impl = resolve_attention(attn, fp8=ckpt or quant == "fp8" and fp8_scaling != "block")
-    if batches == "compact" and impl != "fa3":
+    if batches == "compact" and impl != "fa3" and llama_graph != "on":
         flex = gemma_attn == "flex" or gemma_attn == "auto" and compile and gemma_fast_kernels() == "flex"
         why = (None if flex else GEMMA_COMPACT) if gemma else torch_varlen_available(getattr(torch, dtype))
         if why:
@@ -1778,6 +1782,10 @@ class GraphBackend(EagerBackend):
     lean, flex = None, False      # the lean layer (basal/lean.py) and its FlexAttention pass 2, when enabled
     state_cache = None            # StateCache: keys / values of request states, reused across requests
     gemma = None                  # basal/gemma4_graph.py: the forward of a Gemma 4 model (basal-omni)
+    llama = None                  # basal/llama_graph.py: pure-Triton Llama / Bielik 3.0 forward (--llama-graph on)
+    llama_flat = False            # Single-Pass Flat SOAM via LlamaGraph.forward_flat
+    LLAMA_FLAT_READS = [8, 32, 128]
+    _staging = None               # persistent pinned host staging ring (llama_kernels.HostStaging)
     shared = True                 # prompts sharing a prefix packed together (the prefix trie, SOAM)
     pb = None                     # basal.json "prefix_bidir": {"max_prefix"} of a prefix-bidirectional model
     two_way = None                # basal.json "two_way": {"max_prompt", "max_record"} of a two-way model
@@ -1812,13 +1820,13 @@ class GraphBackend(EagerBackend):
                  readout_layer="off", template="off", gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS,
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
-                 state_cache_match="prefix"):
+                 state_cache_match="prefix", llama_graph="off"):
         if compile:
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
         opt = graph_options(model_dir, dtype, quant, compile, attn, lean, tree, state_cache_gb, prefix, batches,
                             readout_layer, template, gemma_attn, fp8_scaling, fp8_bf16_layers, nvfp4_amax, quant_load,
-                            global_attn, state_cache_dir)
+                            global_attn, state_cache_dir, llama_graph)
         # basal.json "two_way" (a model trained with two-way reading): every prompt is a plain row of its own, read
         # two-way in the global layers where it fits the limits (Gemma4Graph._plain_masks), nothing shared or cached
         # basal.json "prefix_bidir" (prefix-bidirectional reading): a request's state prefix (the server's cut) read
@@ -1868,6 +1876,8 @@ class GraphBackend(EagerBackend):
                              global_attn)
         elif global_attn != "flex":
             raise ValueError(f"--global-attn {global_attn}: basal-omni (Gemma 4) only")
+        elif llama_graph == "on":
+            self._llama_graph_init(model_dir, merge, quant, compile, fp8_scaling, fp8_bf16_layers)
         else:
             causal_sdpa(self.model)
             self._llama_init(merge, quant, lean, tree, compile)
@@ -1876,26 +1886,32 @@ class GraphBackend(EagerBackend):
         self._wrows = {}
         if batches == "fine":
             self.BATCHES = self.FINE_BATCHES
-        # compact rows need a varlen kernel: FlashAttention 3's (Hopper; auto: compact where it runs; Gemma 4 with its
-        # fa3 kernels: FA3 varlen in the sliding layers, a flex block mask per prompt in the 512-wide global ones), or,
-        # with --batches compact on other GPUs, torch's FlashAttention 2 varlen op (sm80+; Llama) or, for
-        # Gemma 4 with the flex kernels (Blackwell workstation GPUs), flex block masks per prompt in every layer
-        fa3 = self.attn == "fa3" and (self.gemma is None or self.gemma.kernels.get("sliding_attention") == "fa3"
-                                      and self.gemma.kernels.get("full_attention") != "math")
-        why = torch_varlen_available(getattr(torch, dtype)) if self.gemma is None else None
-        self.compact_kernel, why = compact_rows(batches, fa3, None if self.gemma is None else self.gemma.kernels, why,
-                                                self.dev.type == "cuda")  # per backend
-        self.compact = self.compact_kernel is not None
-        if batches == "compact" and not self.compact:
-            raise ValueError(compact_refused(why))
-        if self.compact and self.gemma is not None:  # its forward reads out at one row per prompt
-            self.fwd_c, self.readout_layer = self.gemma.forward_compact, True
-        elif self.compact:
-            self.fwd_c = (compile_llama(self._forward_compact, dynamic=True, deterministic=quant == "fp8") if compile
-                          else self._forward_compact)
-            last = self.model.model.layers[-1]
-            self.readout_layer = readout_layer in ("on", "auto") and type(last).__name__ == "LlamaDecoderLayer" \
-                and type(last.self_attn).__name__ == "LlamaAttention" and type(last.mlp).__name__ == "LlamaMLP"
+        if self.llama is not None:
+            self.compact = False
+            self.compact_kernel = "llama_triton"
+            self.readout_layer = True
+            self.llama_flat = True
+        else:
+            # compact rows need a varlen kernel: FlashAttention 3's (Hopper; auto: compact where it runs; Gemma 4 with its
+            # fa3 kernels: FA3 varlen in the sliding layers, a flex block mask per prompt in the 512-wide global ones), or,
+            # with --batches compact on other GPUs, torch's FlashAttention 2 varlen op (sm80+; Llama) or, for
+            # Gemma 4 with the flex kernels (Blackwell workstation GPUs), flex block masks per prompt in every layer
+            fa3 = self.attn == "fa3" and (self.gemma is None or self.gemma.kernels.get("sliding_attention") == "fa3"
+                                          and self.gemma.kernels.get("full_attention") != "math")
+            why = torch_varlen_available(getattr(torch, dtype)) if self.gemma is None else None
+            self.compact_kernel, why = compact_rows(batches, fa3, None if self.gemma is None else self.gemma.kernels, why,
+                                                    self.dev.type == "cuda")  # per backend
+            self.compact = self.compact_kernel is not None
+            if batches == "compact" and not self.compact:
+                raise ValueError(compact_refused(why))
+            if self.compact and self.gemma is not None:  # its forward reads out at one row per prompt
+                self.fwd_c, self.readout_layer = self.gemma.forward_compact, True
+            elif self.compact:
+                self.fwd_c = (compile_llama(self._forward_compact, dynamic=True, deterministic=quant == "fp8") if compile
+                              else self._forward_compact)
+                last = self.model.model.layers[-1]
+                self.readout_layer = readout_layer in ("on", "auto") and type(last).__name__ == "LlamaDecoderLayer" \
+                    and type(last.self_attn).__name__ == "LlamaAttention" and type(last.mlp).__name__ == "LlamaMLP"
         self.prefix = bool(prefix) and shared
         used = state_cache_used(state_cache_gb, quant, fp8_scaling)
         if state_cache_match not in ("prefix", "whole") or state_cache_match == "whole" and state_cache_bits != 16:
@@ -2031,6 +2047,38 @@ class GraphBackend(EagerBackend):
         self.softcap, self.merged, self.lean = self.gemma.softcap, self.gemma.merged, None
         self.fwd, self.fwd_sfx = self.gemma.forward, self.gemma.forward_suffix
         self.flex = all(k != "math" for k in self.gemma.kernels.values())
+
+    def _llama_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS):
+        """Pure-Triton LlamaGraph (--llama-graph on, 3.0.1): Single-Pass Flat SOAM, fused Triton layer ops,
+        last-layer readout slicing, native two_way / prefix_bidir / dual, lossless FP8 merging, and block-FP8/INT8."""
+        from . import gemma4_graph, llama_graph as lg, llama_kernels
+        stream = None
+        if self.quant_load == "cpu":
+            stream = self.dev
+            gemma4_graph.move_except(self.model, stream, self.model.model.layers)
+        block = quant == "fp8" and fp8_scaling == "block"
+        int8 = quant == "int8"
+        if quant and not (block or int8):
+            quantize(self.model, quant)
+            if quant == "fp8" and self.dev.type == "cuda":
+                props = torch.cuda.get_device_properties(self.dev)
+                shapes = [(m.in_features, m.out_features) for m in self.model.model.modules()
+                          if isinstance(m, torch.nn.Linear)]
+                msg = llama_kernels.install_fp8_row_chunks(torch.cuda.get_device_capability(self.dev),
+                                                           getattr(props, "L2_cache_size", 0), shapes)
+                if msg:
+                    print(f"basal: {msg}", flush=True)
+        do_merge = (merge is True) or (merge == "auto" and not (quant and not (block or int8)))
+        bidir_layers = lg.bidir_layers_of(model_dir)
+        self.llama = lg.LlamaGraph(self.model, compile=bool(compile), merge=do_merge,
+                                   fp8="block" if block else "int8" if int8 else None,
+                                   fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
+                                   stream=stream, deterministic=quant == "fp8")
+        self.merged = self.llama.merged
+        self.lean = None
+        self.flex = True  # Pass 2 uses TreeMask (zero dense 4D masks)
+        self.fwd, self.fwd_sfx, self.fwd_c = self.llama.forward, self.llama.forward_suffix, self.llama.forward_compact
+        self._staging = llama_kernels.HostStaging(self.dev)
 
     def _llama_init(self, merge, quant, lean, tree, compile):
         # one q / k / v and one gate / up GEMM per layer (before torchao, which quantises the merged linears as such).
@@ -2252,24 +2300,39 @@ class GraphBackend(EagerBackend):
         and the reserve free."""
         self._deferred = {}  # key -> (function, static inputs), in warm-up order
         self._warmed, self._cold, self.cold_retries = {}, set(), 0
-        if self.compact:  # plain graphs only for pass 1 of branched units (at most TREE_ROWS[-1] roots)
-            for T in self.COMPACT_LENS:
-                self._graph_c(T)
-        for b, L in self.grid(self.PLAIN_LENS):
-            if not self.compact or self.shared and b <= self.TREE_ROWS[-1]:
-                self._graph(b, L)
-        if self.shared:
-            for b in self.TREE_ROWS:
-                for L in self.LENS:
-                    for S in self.SUFFIX_LENS:
-                        if b * S <= self.TOKEN_BUDGET and self._pass2_ok(b, L):
-                            self._graph_sfx(b, S, L)
-            if self.prefix:  # pass 2 of short requests over a cached template prefix
-                for b, S, L in self._prefix_graph_shapes():
-                    self._graph_sfx(b, S, L)
-            if self.gemma is not None:
-                self._capture_deferred()
-                self._warm_long_sfx()
+        if self.llama_flat:
+            for R in self.LLAMA_FLAT_READS:
+                for T in self.COMPACT_LENS:
+                    if T >= R:
+                        self._graph_llama_flat(T, R)
+            if self.state_cache is not None and self.shared:
+                for b, L in self.grid(self.PLAIN_LENS):
+                    if b <= self.TREE_ROWS[-1]:
+                        self._graph(b, L)
+                for b in self.TREE_ROWS:
+                    for L in self.LENS:
+                        for S in self.SUFFIX_LENS:
+                            if b * S <= self.TOKEN_BUDGET and self._pass2_ok(b, L):
+                                self._graph_sfx(b, S, L)
+        else:
+            if self.compact:  # plain graphs only for pass 1 of branched units (at most TREE_ROWS[-1] roots)
+                for T in self.COMPACT_LENS:
+                    self._graph_c(T)
+            for b, L in self.grid(self.PLAIN_LENS):
+                if not self.compact or self.shared and b <= self.TREE_ROWS[-1]:
+                    self._graph(b, L)
+            if self.shared:
+                for b in self.TREE_ROWS:
+                    for L in self.LENS:
+                        for S in self.SUFFIX_LENS:
+                            if b * S <= self.TOKEN_BUDGET and self._pass2_ok(b, L):
+                                self._graph_sfx(b, S, L)
+                if self.prefix:  # pass 2 of short requests over a cached template prefix
+                    for b, S, L in self._prefix_graph_shapes():
+                        self._graph_sfx(b, S, L)
+                if self.gemma is not None:
+                    self._capture_deferred()
+                    self._warm_long_sfx()
         if self._deferred is not None:
             self._capture_deferred()
         self._cold_line()
@@ -2335,6 +2398,9 @@ class GraphBackend(EagerBackend):
         new.graphs, new.pool, new._wrows = {}, None, {}
         new._out, new._side, new._deferred = None, None, None
         new._launch, new.frozen, new.stream = threading.Lock(), False, None
+        if self._staging is not None:
+            from .llama_kernels import HostStaging
+            new._staging = HostStaging(self.dev)
         return new
 
     def _warm_long_sfx(self):
@@ -2398,11 +2464,13 @@ class GraphBackend(EagerBackend):
         return x.pin_memory().to(self.dev, non_blocking=True) if self.dev.type == "cuda" else x.to(self.dev)
 
     @torch.no_grad()
-    def _forward(self, ids, kv=None, ro=None, twl=None):
+    def _forward(self, ids, kv=None, ro=None, twl=None, kv_only=False):
         """Plain causal forward; kv: per-layer (K, V) buffers [rows, kv heads, length, head dim] it fills (pass 1).
-        Gemma 4: uncompiled; ro [rows, R]: the readout positions -> [rows, R, D]; twl: two-way rows (forward)."""
+        Gemma 4 / LlamaGraph: uncompiled; ro [rows, R]: the readout positions -> [rows, R, D]; twl: two-way rows."""
         if self.gemma is not None:
             return self.gemma.forward(ids, kv, ro, compiled=False, twl=twl)
+        if self.llama is not None:
+            return self.llama.forward(ids, kv, ro, compiled=False, twl=twl, kv_only=kv_only)
         return self.model.model(input_ids=ids, use_cache=False, basal_kv=kv).last_hidden_state
 
     @torch.no_grad()
@@ -2446,10 +2514,11 @@ class GraphBackend(EagerBackend):
     @torch.no_grad()
     def _forward_suffix(self, ids, mask, pos, prefix, ro=None, kv=None):
         """Pass 2: rows that continue computed prefixes (per-layer (K, V) [rows, kv heads, prefix length, head dim]);
-        mask [rows, 1, length, prefix length + length] (Gemma 4 with flex: a TreeMask). Gemma 4: uncompiled; ro as in
-        _forward; kv: buffers that receive the rows' own keys / values (_continue)."""
+        mask [rows, 1, length, prefix length + length] (Gemma 4 / LlamaGraph: a TreeMask)."""
         if self.gemma is not None:
             return self.gemma.forward_suffix(ids, mask, pos, prefix, ro, compiled=False, kv=kv)
+        if self.llama is not None:
+            return self.llama.forward_suffix(ids, mask, pos, prefix, ro, compiled=False, kv=kv)
         return self.model.model(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=False,
                                 basal_prefix=prefix, basal_kv=kv).last_hidden_state
 
@@ -2633,6 +2702,8 @@ class GraphBackend(EagerBackend):
         own forward, uncompiled; twl: the rows' last tokens read both ways (Gemma4Graph.forward)."""
         if self.gemma is not None:
             return self.gemma.forward(ids, kv, between=between, compiled=False, twl=twl)
+        if self.llama is not None:
+            return self.llama.forward(ids, kv, between=between, compiled=False, twl=twl)
         from transformers.masking_utils import create_causal_mask
         m = self.model.model
         h = m.embed_tokens(ids)
@@ -2705,6 +2776,8 @@ class GraphBackend(EagerBackend):
             self._warmed = {}
         if key[0] == "x":
             fam, shape, keep = ("x", key[1], key[2]), key[3], 1
+        elif key[0] == "lf":
+            fam, shape, keep = ("lf", key[2]), key[1], 2
         else:
             fam, shape, keep = key[0], key[-1], 2
         seen = self._warmed.setdefault(fam, [])
@@ -2873,12 +2946,12 @@ class GraphBackend(EagerBackend):
         if key in self.graphs:
             return self.graphs[key]
         ids = torch.full((b, L), self.tok.pad_token_id, dtype=torch.long, device=self.dev)
-        if self.gemma is not None:
+        if self.gemma is not None or self.llama is not None:
             ro = torch.zeros((b, 1), dtype=torch.long, device=self.dev)
+            eng = self.gemma if self.gemma is not None else self.llama
             if self.two_way or self.pb:  # and each row's last token read both ways (_Rows.twl), else -1
                 twl = torch.full((b,), -1, dtype=torch.long, device=self.dev)
-                gemma = self.gemma
-                return self._capture(key, lambda i, kv, r, w: gemma.forward(i, kv, r, twl=w), ids,
+                return self._capture(key, lambda i, kv, r, w: eng.forward(i, kv, r, twl=w), ids,
                                      self._kv_views(b, L), ro, twl)
             return self._capture(key, self.fwd, ids, self._kv_views(b, L), ro)
         out = self._shared_out("plain", max(b * L for b, L in self.grid(self.PLAIN_LENS)) * self._hidden_size,
@@ -3102,7 +3175,7 @@ class GraphBackend(EagerBackend):
                 torch.cuda.empty_cache()
                 return h
             try:
-                if self.gemma is not None:  # a single prompt (or duplicates) reads out at its last token
+                if self.gemma is not None or self.llama is not None:  # a single prompt reads out at its last token
                     tw = self._to_dev(torch.tensor([packs[idx[0]].twl])) if both else None
                     return self._forward(self._to_dev(torch.tensor([t])), ro=self._to_dev(torch.tensor([[last[0]]])),
                                          twl=tw)[0, [0] * len(last)]
@@ -3134,6 +3207,56 @@ class GraphBackend(EagerBackend):
             cols = [0] * len(rows)
         g.replay()
         return out[self._to_dev(torch.tensor(rows)), self._to_dev(torch.tensor(cols))]
+
+    def _llama_flat_key(self, n, r):
+        """Smallest flat CUDA graph key ("lf", T, R) that fits n tokens and r readout slots, or None."""
+        if self.dev.type != "cuda":
+            return None
+        T = next((x for x in self.COMPACT_LENS if x >= n), None)
+        R = next((x for x in self.LLAMA_FLAT_READS if x >= r), None)
+        return ("lf", T, R) if T is not None and R is not None and T >= R else None
+
+    def _graph_llama_flat(self, T, R):
+        """Flat Single-Pass SOAM CUDA graph for LlamaGraph: [1, T] row with R readout positions -> [R, D]."""
+        from .llama_graph import flat_plan
+        key = ("lf", T, R)
+        if key in self.graphs:
+            return self.graphs[key]
+        has_tw = bool(self.two_way or self.pb)
+        host, _ = flat_plan([([self.tok.pad_token_id] * T, list(range(T)), [0] * T, [T - 1], [-1])],
+                            [0], self.tok.pad_token_id, T=T, R=R, has_tw=has_tw)
+        static = [self._to_dev(torch.from_numpy(x)) for x in host]
+        fwd = self.llama.forward_flat
+        if has_tw:
+            return self._capture(key, lambda i, p, st, pr, se, ro, tw: fwd(i, p, st, pr, se, ro, tw=tw), *static)
+        return self._capture(key, fwd, *static)
+
+    def _llama_flat_hidden(self, packs, idx):
+        """Single-Pass Flat SOAM for LlamaGraph: runs mixed single prompts, multi-question prefix tries, two_way,
+        and prefix_bidir units in ONE flat forward pass (weights read once, last-layer readout slicing)."""
+        from .llama_graph import flat_plan
+        n = sum(len(packs[k][0]) for k in idx)
+        r = len({(k, i) for k in idx for i in packs[k][3]})
+        has_tw = bool(self.two_way or self.pb)
+        key = self._llama_flat_key(n, r)
+        graph = self.graphs.get(key) if key is not None else None
+        T, R = (key[1], key[2]) if graph is not None else (None, None)
+        host, slots = flat_plan(packs, idx, self.tok.pad_token_id, T=T, R=R, has_tw=has_tw)
+        if graph is not None:
+            g, *static, h = graph
+            for j, (dst, arr) in enumerate(zip(static, host)):
+                if self._staging is not None:
+                    self._staging.copy_to(f"lf_{j}", dst, arr)
+                else:
+                    dst.copy_(self._to_dev(arr), non_blocking=True)
+            g.replay()
+        else:
+            dev_t = [self._to_dev(x) for x in host]
+            if has_tw:
+                h = self.llama.forward_flat(*dev_t[:6], tw=dev_t[6], compiled=False)
+            else:
+                h = self.llama.forward_flat(*dev_t[:6], compiled=False)
+        return h[self._to_dev(torch.tensor(slots, dtype=torch.long))]
 
     def _compact_hidden(self, packs, idx):
         """Single-prompt units packed into one compact row (the graph of the next COMPACT_LENS total; the padding after
@@ -3217,7 +3340,7 @@ class GraphBackend(EagerBackend):
         # the branched units of SOAM / option orders
         short = self.prefix and max(P) <= self.PREFIX_ROOT and n2 <= self.PREFIX_SFX[-1]
         rows, sfx = (self.PREFIX_ROWS, self.PREFIX_SFX) if short else (self.TREE_ROWS, self.SUFFIX_LENS)
-        h1 = None
+        h1, computed = None, False
         if root is not None and "kv" in root:  # computed by an earlier part of the split group: no pass 1
             assert b == 1 and P[0] > self.PLAIN_LENS[-1]
             L, B, kv = P[0], 1, root["kv"]
@@ -3262,9 +3385,13 @@ class GraphBackend(EagerBackend):
             else:
                 try:
                     kv = self._kv_new(L)
-                    ro = self._to_dev(torch.tensor([[L - 1]])) if self.gemma is not None else None
+                    need_h1 = any(i < P[0] for i in packs[idx[0]][3])
+                    ro = self._to_dev(torch.tensor([[L - 1]])) if (self.gemma is not None or (self.llama is not None and need_h1)) else None
                     tw = self._to_dev(torch.tensor([bidir - 1])) if bidir else None
-                    h1 = self._forward(self._to_dev(torch.tensor([packs[idx[0]][0][:L]])), kv, ro, tw)
+                    if self.llama is not None and not need_h1:
+                        h1 = self._forward(self._to_dev(torch.tensor([packs[idx[0]][0][:L]])), kv, None, tw, kv_only=True)
+                    else:
+                        h1 = self._forward(self._to_dev(torch.tensor([packs[idx[0]][0][:L]])), kv, ro, tw)
                 except torch.OutOfMemoryError as e:  # beyond what the estimate allowed for: in chunks after all
                     if bidir:
                         raise
@@ -3275,6 +3402,7 @@ class GraphBackend(EagerBackend):
                     return self._tree_hidden(packs, idx, keys, hits, root)
             if root is not None:  # for the split group's other parts
                 root["kv"] = kv
+            computed = True
         else:
             L, B = self._bucket(max(P), self.PLAIN_LENS), self._bucket(b, self.BATCHES)
             g, ids, kv, *ro, h1 = self._graph(B, L)
@@ -3289,7 +3417,8 @@ class GraphBackend(EagerBackend):
                     tw = [getattr(packs[k], "bidir", 0) - 1 for k in idx] + [-1] * (B - b)
                     ro[1].copy_(self._to_dev(np.array(tw, dtype=np.int64)), non_blocking=True)
             g.replay()
-        if h1 is not None and self.state_cache is not None:  # store the roots computed here
+            computed = True
+        if computed and self.state_cache is not None:  # store the roots computed here
             for r, key in enumerate(keys):
                 if key is not None and hits[r] is None:
                     self.state_cache.put(key, [(kb[r, :, : P[r]].clone(), vb[r, :, : P[r]].clone()) for kb, vb in kv],
@@ -3322,7 +3451,7 @@ class GraphBackend(EagerBackend):
         # branches) runs the dense pass 2 uncompiled, as without flex. The compiled flex layer specialises on shape
         # classes, and a request of a new class compiled for 1-4 s (SPEED.md sections 6 and 11). Gemma 4: its flex
         # kernel takes the TreeMask in uncaptured shapes too (one compiled flex_attention of dynamic shapes)
-        if self.flex and (graph is not None or self.gemma is not None):  # root tokens, blocks, ancestors
+        if self.flex and (graph is not None or self.gemma is not None or self.llama is not None):  # root tokens, blocks, ancestors
             tm = self._tree_mask(seg2, par2, P + [0] * (B - b), S)
             if graph is None:
                 h2, sel = self._gemma_suffix(ids2, tm, pos2, kv, sel, B)
@@ -3546,8 +3675,44 @@ class GraphBackend(EagerBackend):
     def _forwards(self, units, cached=()):
         """Units -> [(unit indices, kind)] in launch order: single prompts in plain graphs (short first), then branched
         units in two passes, batched by the length of their roots; units whose root is in the state cache (`cached`)
-        are batched separately ("cached": pass 2 only)."""
+        are batched separately ("cached": pass 2 only). With LlamaGraph flat SOAM, uncached units pack back-to-back
+        into single-pass flat rows."""
         packs = [u[0] for u in units]
+        out = []
+        if self.llama_flat:
+            # Single prompts always run in flat rows; branched units run in flat rows when state_cache is off
+            # (when state_cache is on, branched units use 2-pass so roots are stored/reused in StateCache).
+            flat_u = [k for k, pk in enumerate(packs)
+                      if k not in cached and (len(pk[4]) == 1 or self.state_cache is None)]
+            flat_set = set(flat_u)
+            flat_u.sort(key=lambda k: len(packs[k][0]))
+            cur, tot, reads = [], 0, 0
+            max_r = self.LLAMA_FLAT_READS[-1]
+            for k in flat_u:
+                m = len(packs[k][0])
+                rk = len(set(packs[k][3]))
+                if m > self.TOKEN_BUDGET or rk > max_r:
+                    if cur:
+                        out.append((cur, "llama_flat"))
+                        cur, tot, reads = [], 0, 0
+                    out.append(([k], "llama_flat"))
+                    continue
+                if cur and (tot + m > self.TOKEN_BUDGET or reads + rk > max_r):
+                    out.append((cur, "llama_flat"))
+                    cur, tot, reads = [], 0, 0
+                cur.append(k); tot += m; reads += rk
+            if cur:
+                out.append((cur, "llama_flat"))
+            for kind in ("tree", "cached"):
+                tree = [k for k, pk in enumerate(packs)
+                        if k not in flat_set and len(pk[4]) > 1 and (k in cached) == (kind == "cached")]
+                if not tree:
+                    continue
+                roots = [packs[k][2].index(1) for k in tree]
+                rest = [len(packs[k][0]) - r for k, r in zip(tree, roots)]
+                out += [([tree[j] for j in idx], kind) for idx in self._chunks(roots, self.PLAIN_LENS, rest,
+                                                                               self.TREE_ROWS[-1])]
+            return out
         plain = [k for k, pk in enumerate(packs) if len(pk[4]) == 1]  # one block: a single prompt (or duplicates)
         out = []
         if self.compact:  # short first, up to COMPACT_SEQS prompts and the largest compact graph per forward
@@ -3651,7 +3816,9 @@ class GraphBackend(EagerBackend):
         try:
             for idx, kind in self._forwards(units, hits):
                 with self._launch:  # the static buffers of a graph are shared by concurrent calls
-                    if kind == "compact":
+                    if kind == "llama_flat":
+                        h = self._llama_flat_hidden(packs, idx)
+                    elif kind == "compact":
                         h = self._compact_hidden(packs, idx)
                     elif kind == "plain":
                         h = self._plain_hidden(packs, idx)

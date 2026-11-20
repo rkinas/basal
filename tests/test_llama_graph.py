@@ -1,0 +1,429 @@
+"""Comprehensive CPU/FP32 exactness & option-contract tests for basal-engine 3.0.1 pure-Triton LlamaGraph
+(basal/llama_graph.py, basal/llama_attn.py, basal/llama_kernels.py).
+
+Covers all three Bielik 3.0 geometries (1.5B nano biased GQA=6, 4.5B mini biased GQA=8, 11B max unbiased GQA=4),
+Plain causal, Last-layer readout slicing, Pass-1 kv_only early stop, Pass-2 TreeMask SOAM, Single-Pass Flat SOAM,
+Compact varlen, two_way / prefix_bidir / dual (all-layers AND bidir_layers subset), LosslessMergedFP8Linear,
+pure-Triton 128x128 Block-FP8 & Block-INT8, GQA=6 tile resolution, and GraphBackend option isolation (off = 3.0.0).
+"""
+import json
+import numpy as np
+import torch
+from transformers import LlamaConfig, LlamaForCausalLM
+
+from types import SimpleNamespace
+
+from basal import calibrate, engine, fp8block, int8block, llama_attn, server
+from basal.engine import FP8Linear, GraphBackend, StateCache, _Rows, causal_sdpa, graph_options
+from basal.llama_graph import LlamaGraph, bidir_layers_of, flat_plan, is_llama
+from basal.llama_kernels import HostStaging, LosslessMergedFP8Linear
+
+
+def make_bielik(tier="mini", layers=3, dtype=torch.float32):
+    """Scaled miniature models with the exact GQA ratios and bias flags of Bielik 3.0 nano / mini / max."""
+    torch.manual_seed(0)
+    if tier == "nano":  # Bielik-1.5B: GQA=6 (non-pow2!), attention_bias & mlp_bias True
+        cfg = LlamaConfig(vocab_size=64, hidden_size=48, intermediate_size=64, num_hidden_layers=layers,
+                          num_attention_heads=12, num_key_value_heads=2, head_dim=4,
+                          attention_bias=True, mlp_bias=True, max_position_embeddings=256, rope_theta=1e6)
+    elif tier == "mini":  # Bielik-4.5B: GQA=8, attention_bias & mlp_bias True
+        cfg = LlamaConfig(vocab_size=64, hidden_size=64, intermediate_size=96, num_hidden_layers=layers,
+                          num_attention_heads=16, num_key_value_heads=2, head_dim=4,
+                          attention_bias=True, mlp_bias=True, max_position_embeddings=256, rope_theta=1e6)
+    elif tier == "max":  # Bielik-11B: GQA=4, biases False
+        cfg = LlamaConfig(vocab_size=64, hidden_size=64, intermediate_size=96, num_hidden_layers=layers,
+                          num_attention_heads=8, num_key_value_heads=2, head_dim=8,
+                          attention_bias=False, mlp_bias=False, max_position_embeddings=256, rope_theta=1e6)
+    elif tier == "block128":  # Full 128-aligned dims (head_dim=128) for Block-FP8 / Block-INT8 tests
+        cfg = LlamaConfig(vocab_size=64, hidden_size=256, intermediate_size=384, num_hidden_layers=4,
+                          num_attention_heads=2, num_key_value_heads=1, head_dim=128,
+                          attention_bias=True, mlp_bias=True, max_position_embeddings=128, rope_theta=1e6)
+    else:
+        raise ValueError(tier)
+    m = causal_sdpa(LlamaForCausalLM(cfg).eval())
+    return m.to(dtype)
+
+
+def hf_bidir_reference(m, ids, twl=None, bidir_layers=None):
+    """Exact HuggingFace forward with explicit 4D additive mask for two_way / prefix_bidir (optional bidir_layers)."""
+    B, L = ids.shape
+    i = torch.arange(L)
+    causal = i[:, None] >= i[None, :]
+    if twl is None:
+        return m.model(input_ids=ids, use_cache=False).last_hidden_state
+    bset = set(range(m.config.num_hidden_layers)) if bidir_layers is None else set(bidir_layers)
+    h = m.model.embed_tokens(ids)
+    pos = torch.arange(L)[None].expand(B, L)
+    pe = m.model.rotary_emb(h, position_ids=pos)
+    dt = h.dtype
+    neg = torch.finfo(dt).min
+    m_causal = torch.where(causal, 0.0, neg).to(dt)[None, None].expand(B, 1, L, L)
+    m_bidir = torch.empty((B, 1, L, L), dtype=dt)
+    for b in range(B):
+        t = int(twl[b])
+        allow = causal | ((i[:, None] <= t) & (i[None, :] <= t)) if t >= 0 else causal
+        m_bidir[b, 0] = torch.where(allow, 0.0, neg).to(dt)
+    with torch.no_grad():
+        for li, layer in enumerate(m.model.layers):
+            mask = m_bidir if li in bset else m_causal
+            h = layer(h, attention_mask=mask, position_embeddings=pe, position_ids=pos, use_cache=False)
+        return m.model.norm(h)
+
+
+def test_bielik_tile_configs_and_gqa6_hp():
+    """Verify D=64/128 tile selection across H100, Blackwell sm_100/sm_120, GB10, A100, Ada, and GQA=6 safety."""
+    for group, want_hp in ((8, 8), (4, 4), (6, 2), (1, 1)):
+        for smem, major, cls_want in ((227 * 1024, 9, "big"), (227 * 1024, 10, "big"),
+                                      (99 * 1024, 12, "small"), (163 * 1024, 8, "mid"), (99 * 1024, 8, "small8")):
+            assert llama_attn.gpu_class(smem, major) == cls_want
+            cf = llama_attn.config("readout", 128, group, smem, fp32=False, major=major)
+            assert cf["HP"] == want_hp
+            assert cf["BLOCK_M"] % cf["HP"] == 0
+            assert group % cf["HP"] == 0
+            cf_r = llama_attn.config("rows", 128, group, smem, fp32=False, major=major)
+            assert cf_r["BLOCK_M"] in (64, 128) and cf_r["BLOCK_N"] == 64
+
+
+def test_plain_readout_and_kv_only_all_tiers():
+    """Plain forward, last-layer readout slicing, and Pass-1 kv_only early stop match HF fp32 on nano/mini/max."""
+    for tier in ("nano", "mini", "max"):
+        m = make_bielik(tier)
+        assert is_llama(m)
+        ids = torch.randint(0, 64, (2, 13))
+        with torch.no_grad():
+            ref = m.model(input_ids=ids, use_cache=False).last_hidden_state
+        g = LlamaGraph(m, compile=False, merge=True)
+        assert g.merged == len(m.model.layers)
+        # Last layer keeps q_proj separate and merges kv_proj!
+        assert g.kv_last is not None and g.last_idx not in g.qkv
+        kv = [(torch.zeros(2, g.Hkv, 13, g.d), torch.zeros(2, g.Hkv, 13, g.d)) for _ in g.layers]
+        out = g.forward(ids, kv=kv)
+        assert torch.allclose(out, ref, atol=1e-5), (tier, (out - ref).abs().max())
+        # Readout-only slicing at arbitrary positions
+        ro = torch.tensor([[12, 7], [9, 11]])
+        out_ro = g.forward(ids, ro=ro)
+        ref_ro = ref.gather(1, ro[:, :, None].expand(-1, -1, ref.shape[-1]))
+        assert torch.allclose(out_ro, ref_ro, atol=1e-5), (tier, (out_ro - ref_ro).abs().max())
+        # Pass-1 kv_only=True produces identical KV buffers and returns None
+        kv2 = [(torch.zeros(2, g.Hkv, 13, g.d), torch.zeros(2, g.Hkv, 13, g.d)) for _ in g.layers]
+        assert g.forward(ids, kv=kv2, kv_only=True) is None
+        assert all(torch.allclose(a[0], b[0], atol=1e-5) and torch.allclose(a[1], b[1], atol=1e-5)
+                   for a, b in zip(kv, kv2))
+
+
+def test_pass2_treemask_and_flat_soam_match_separate_prompts():
+    """Both Pass-2 TreeMask SOAM and Single-Pass Flat SOAM equal separate HF forwards to fp32 precision."""
+    for tier in ("nano", "mini", "max"):
+        m = make_bielik(tier)
+        g = LlamaGraph(m, compile=False, merge=True)
+        # Build two heterogeneous groups: a 3-branch trie + a single prompt
+        root1 = [1, 5, 9, 12, 3, 7]
+        grp1 = [root1 + [10, 11, 20], root1 + [10, 11, 21, 22], root1 + [30, 31]]
+        grp2 = [[2, 4, 6, 8, 14, 15, 16]]
+        pk1 = GraphBackend._pack(grp1)
+        pk2 = GraphBackend._pack(grp2)
+        with torch.no_grad():
+            refs = [m.model(input_ids=torch.tensor([p]), use_cache=False).last_hidden_state[0, -1]
+                    for p in grp1 + grp2]
+        # 1. Single-Pass Flat SOAM with both units packed in ONE flat row!
+        host, slots = flat_plan([pk1, pk2], [0, 1], pad_id=0)
+        dev_t = [torch.from_numpy(x) for x in host]
+        flat_out = g.forward_flat(*dev_t[:6], compiled=False)
+        got_flat = flat_out[slots]
+        for j, ref in enumerate(refs):
+            assert torch.allclose(got_flat[j], ref, atol=1e-5), (tier, "flat", j, (got_flat[j] - ref).abs().max())
+        # 2. Compact varlen forward on single prompts
+        cu = torch.tensor([0, len(grp1[0]), len(grp1[0]) + len(grp2[0])], dtype=torch.int32)
+        c_ids = torch.tensor([grp1[0] + grp2[0]])
+        c_pos = torch.tensor([list(range(len(grp1[0]))) + list(range(len(grp2[0])))])
+        c_ro = torch.tensor([len(grp1[0]) - 1, len(grp1[0]) + len(grp2[0]) - 1])
+        got_c = g.forward_compact(c_ids, c_pos, cu, c_ro, compiled=False)
+        assert torch.allclose(got_c[0], refs[0], atol=1e-5)
+        assert torch.allclose(got_c[1], refs[3], atol=1e-5)
+        # 3. Pass-1 kv_only + Pass-2 TreeMask over cached root KV
+        P = pk1[2].index(1)
+        S = len(pk1[0]) - P
+        kv = [(torch.zeros(1, g.Hkv, P, g.d), torch.zeros(1, g.Hkv, P, g.d)) for _ in g.layers]
+        g.forward(torch.tensor([pk1[0][:P]]), kv=kv, kv_only=True)
+        seg2 = np.array([[x - 1 for x in pk1[2][P:]]], dtype=np.int64)
+        par2 = [[-1 if q <= 0 else q - 1 for q in pk1[4][1:]]]
+        stub = type("S", (), {"_to_dev": staticmethod(torch.as_tensor),
+                              "_ancestors": staticmethod(GraphBackend._ancestors)})()
+        tm = GraphBackend._tree_mask(stub, seg2, par2, [P], S)
+        ro2 = torch.tensor([[i - P for i in pk1[3]]])
+        got_p2 = g.forward_suffix(torch.tensor([pk1[0][P:]]), tm, torch.tensor([pk1[1][P:]]), kv, ro=ro2)[0]
+        for j in range(3):
+            assert torch.allclose(got_p2[j], refs[j], atol=1e-5), (tier, "pass2", j, (got_p2[j] - refs[j]).abs().max())
+
+
+def test_two_way_prefix_bidir_and_dual_mixed_flat():
+    """two_way, prefix_bidir, and dual (both all-layers and bidir_layers subset) match explicit HF 4D masks."""
+    for bidir_layers in (None, [1, 2]):
+        m = make_bielik("mini", layers=3)
+        g = LlamaGraph(m, compile=False, merge=True, bidir_layers=bidir_layers)
+        # Unit 0: two_way single prompt (len 9)
+        p_tw = [1, 3, 5, 7, 9, 11, 13, 15, 17]
+        pk_tw = _Rows(GraphBackend._pack([p_tw]))
+        pk_tw.two_way = True
+        # Unit 1: prefix_bidir SOAM unit (prefix len 6 read bidir, 2 causal branches)
+        pre = [2, 4, 6, 8, 10, 12]
+        p_pb1, p_pb2 = pre + [20, 21, 22], pre + [30, 31]
+        pk_pb = _Rows(GraphBackend._pack([p_pb1, p_pb2], cut=6))
+        pk_pb.bidir = 6
+        # Unit 2: pure causal prompt (len 8)
+        p_c = [5, 6, 7, 8, 9, 10, 11, 12]
+        pk_c = _Rows(GraphBackend._pack([p_c]))
+
+        ref_tw = hf_bidir_reference(m, torch.tensor([p_tw]), torch.tensor([len(p_tw) - 1]), bidir_layers)[0, -1]
+        ref_pb1 = hf_bidir_reference(m, torch.tensor([p_pb1]), torch.tensor([5]), bidir_layers)[0, -1]
+        ref_pb2 = hf_bidir_reference(m, torch.tensor([p_pb2]), torch.tensor([5]), bidir_layers)[0, -1]
+        ref_c = hf_bidir_reference(m, torch.tensor([p_c]), torch.tensor([-1]), bidir_layers)[0, -1]
+
+        # Plain forward with twl
+        got_plain_tw = g.forward(torch.tensor([p_tw]), ro=torch.tensor([[len(p_tw) - 1]]),
+                                 twl=torch.tensor([len(p_tw) - 1]))[0, 0]
+        assert torch.allclose(got_plain_tw, ref_tw, atol=1e-5)
+
+        # ALL THREE (two_way + prefix_bidir SOAM + causal) packed together in ONE Single-Pass Flat row!
+        host, slots = flat_plan([pk_tw, pk_pb, pk_c], [0, 1, 2], pad_id=0, has_tw=True)
+        dev_t = [torch.from_numpy(x) for x in host]
+        got_flat = g.forward_flat(*dev_t[:6], tw=dev_t[6], compiled=False)[slots]
+        for name, got, ref in (("tw", got_flat[0], ref_tw), ("pb1", got_flat[1], ref_pb1),
+                               ("pb2", got_flat[2], ref_pb2), ("causal", got_flat[3], ref_c)):
+            assert torch.allclose(got, ref, atol=1e-5), (bidir_layers, name, (got - ref).abs().max())
+        # Verify bidir actually differs from causal!
+        ref_tw_causal = hf_bidir_reference(m, torch.tensor([p_tw]), None)[0, -1]
+        assert (ref_tw - ref_tw_causal).abs().max() > 1e-3
+
+
+def test_lossless_merged_fp8_matches_unmerged_exact():
+    """LosslessMergedFP8Linear preserves exact weights, per-projection scales, and biases (zero re-quant error)."""
+    torch.manual_seed(7)
+    xs = torch.tensor(0.05)
+    mods = []
+    for out_f, scale_mult in ((64, 0.2), (16, 3.0), (16, 0.05)):  # wildly different dynamic ranges!
+        w = torch.randn(out_f, 48) * scale_mult
+        ws = (w.abs().amax() / 448.0).clamp_min(1e-12)
+        q = (w / ws).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        mods.append(FP8Linear(q, ws, xs, torch.randn(out_f)))
+    merged = LosslessMergedFP8Linear.from_fp8_linears(mods)
+    assert merged is not None
+    x = torch.randn(2, 5, 48)
+    ref = torch.cat([m(x) for m in mods], dim=-1)
+    got = merged(x)
+    assert torch.allclose(got, ref, atol=1e-5), (got - ref).abs().max()
+
+
+def test_block_fp8_and_int8_on_biased_llama_128():
+    """Pure-Triton 128x128 Block-FP8 and Block-INT8 quantize biased Bielik-shaped Llama models cleanly."""
+    for mode in ("block", "int8"):
+        m = make_bielik("block128", dtype=torch.float64)
+        ids = torch.randint(0, 64, (2, 9))
+        with torch.no_grad():
+            ref = m.model(input_ids=ids, use_cache=False).last_hidden_state
+        g = LlamaGraph(m, compile=False, merge=True, fp8=mode, fp8_bf16_layers=1)
+        assert g.fp8 > 0
+        # Edge layers 0 and 3 remain plain Linear; middle layers 1 and 2 are block-quantized
+        cls = int8block.Int8BlockLinear if mode == "int8" else fp8block.BlockFP8Linear
+        assert type(m.model.layers[0].mlp.down_proj) is torch.nn.Linear
+        assert isinstance(m.model.layers[1].mlp.down_proj, cls)
+        assert isinstance(m.model.layers[2].mlp.down_proj, cls)
+        assert type(m.model.layers[3].mlp.down_proj) is torch.nn.Linear
+        with torch.no_grad():
+            hf = m.model(input_ids=ids, use_cache=False).last_hidden_state
+        got = g.forward(ids)
+        assert torch.allclose(got, hf, atol=1e-4, rtol=1e-4), (mode, (got - hf).abs().max())
+        assert torch.nn.functional.cosine_similarity(got.flatten(), ref.flatten(), 0) > 0.90
+
+
+def test_graph_options_off_preserves_300_and_on_unlocks_llama(tmp_path):
+    """--llama-graph off preserves 100% of 3.0.0 refusals; --llama-graph on unlocks Llama block-FP8/INT8/quant_load cpu
+    while keeping two_way/prefix_bidir refused on Llama until basal-models delivers the pilot spec."""
+    orig_res, orig_fp8, orig_i8 = engine.resolve_attention, engine.fp8_refused, int8block.int8_refused
+    engine.resolve_attention = lambda choice="auto", fp8=False: "fa2"
+    engine.fp8_refused = lambda: None
+    int8block.int8_refused = lambda: None
+    try:
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama", "hidden_size": 2048}))
+        # Two-way / prefix_bidir remain refused on Llama in 3.0.1 (both off and on) until pilot spec lands
+        (tmp_path / "basal.json").write_text(json.dumps({"two_way": True, "prefix_bidir": True, "bidir_layers": [0, 1]}))
+        assert bidir_layers_of(tmp_path) == [0, 1]
+        for lg in ("off", "on"):
+            try:
+                graph_options(str(tmp_path), llama_graph=lg)
+                raise AssertionError(f"expected ValueError for two_way/prefix_bidir with llama_graph={lg}")
+            except ValueError:
+                pass
+        # One-way Llama: default off refuses block-FP8 and INT8 (3.0.0 behavior)
+        (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2}))
+        for kw in (dict(quant="fp8", fp8_scaling="block"), dict(quant="int8")):
+            try:
+                graph_options(str(tmp_path), **kw)
+                raise AssertionError(f"expected ValueError for {kw}")
+            except ValueError:
+                pass
+        # Opt-in on: allows block-FP8 + int8 + quant_load cpu on Llama!
+        opt = graph_options(str(tmp_path), state_cache_gb=2, quant="fp8", fp8_scaling="block",
+                            quant_load="cpu", llama_graph="on")
+        assert opt.fp8_scaling == "block" and opt.two_way is None and opt.pb is None
+        opt_i8 = graph_options(str(tmp_path), state_cache_gb=2, quant="int8", quant_load="cpu", llama_graph="on")
+        assert opt_i8.two_way is None and opt_i8.pb is None
+    finally:
+        engine.resolve_attention, engine.fp8_refused, int8block.int8_refused = orig_res, orig_fp8, orig_i8
+
+
+def test_host_staging_cpu_passthrough():
+    st = HostStaging(torch.device("cpu"))
+    dst = torch.zeros((2, 4), dtype=torch.long)
+    arr = np.arange(8, dtype=np.int64).reshape(2, 4)
+    st.copy_to("ids", dst, arr)
+    assert torch.equal(dst, torch.from_numpy(arr))
+
+
+def test_graph_backend_cpu_flat_and_state_cache_and_cli_parser():
+    """End-to-end GraphBackend CPU integration: _llama_flat_hidden (causal + dual), _tree_hidden with StateCache
+    (miss with Pass-1 kv_only=True -> put -> hit skipping Pass 1), exact probability parity vs HF fp32, and CLI flag."""
+    # CLI parser contract: default off, accepts on|off
+    args_def = server.parser().parse_args(["--model", "dummy"])
+    assert args_def.llama_graph == "off"
+    args_on = server.parser().parse_args(["--model", "dummy", "--llama-graph", "on"])
+    assert args_on.llama_graph == "on"
+
+    m = make_bielik("mini")
+    lg = LlamaGraph(m, compile=False, merge=True)
+    be = GraphBackend.__new__(GraphBackend)
+    be.model = m
+    be.tok = SimpleNamespace(pad_token_id=0)
+    be.dev = torch.device("cpu")
+    be.llama = lg
+    be.gemma = None
+    be.gdn = None
+    be.lean = None
+    be.flex = True
+    be.graphs = {}
+    be._staging = None
+    be.two_way = {"max_prompt": 64, "max_record": 128}
+    be.pb = {"max_prefix": 64}
+    be.prefix = None
+    be.state_cache = StateCache(1024 * 1024)
+    be.PLAIN_LENS = (4,)
+    be.LENS = (4,)
+    be.SUFFIX_LENS = (4,)
+    be.TREE_ROWS = (1,)
+    be.BATCHES = (1,)
+    be.SUFFIX = 4
+    be.one_forward = 1 << 30
+    be.kv_shapes = [(lg.Hkv, lg.d)] * len(lg.layers)
+    be.fwd = lg.forward
+    be.fwd_sfx = lg.forward_suffix
+
+    # 1. _llama_flat_hidden with mixed units (causal trie + prefix_bidir trie + two_way single)
+    root_a = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    u0 = [root_a + [13, 14], root_a + [15, 16, 17]]
+    u1 = [[20, 21, 22, 23, 24, 25]]
+    p0 = _Rows(GraphBackend._pack(u0, cut=len(root_a)))
+    p0.bidir = len(root_a)
+    p1 = _Rows(GraphBackend._pack(u1))
+    p1.two_way = True
+    h_flat = be._llama_flat_hidden([p0, p1], [0, 1])
+    refs = []
+    for p in u0:
+        refs.append(hf_bidir_reference(m, torch.tensor([p]), twl=torch.tensor([len(root_a) - 1]))[0, -1])
+    refs.append(hf_bidir_reference(m, torch.tensor([u1[0]]), twl=torch.tensor([len(u1[0]) - 1]))[0, -1])
+    ref_flat = torch.stack(refs)
+    assert torch.allclose(h_flat, ref_flat, atol=1e-5), (h_flat - ref_flat).abs().max()
+    # Softmax probability parity on a 4-option decision head
+    opts = torch.tensor([1, 2, 3, 4])
+    p_got = torch.softmax(m.lm_head(h_flat)[:, opts], dim=-1)
+    p_ref = torch.softmax(m.lm_head(ref_flat)[:, opts], dim=-1)
+    assert (p_got - p_ref).abs().max() < 1e-5
+    assert torch.equal(p_got.argmax(-1), p_ref.argmax(-1))
+
+    # 2. _tree_hidden with StateCache: miss (Pass-1 kv_only=True + put) then hit (Pass-1 skipped)
+    be.two_way = None
+    be.pb = None
+    pack_causal = GraphBackend._pack(u0, cut=len(root_a))
+    key = tuple(root_a)
+    h_miss = be._tree_hidden([pack_causal], [0], keys=[key], hits=[None])
+    cached = be.state_cache.get(key)
+    assert cached is not None and len(cached) == len(m.model.layers)
+    h_hit = be._tree_hidden([pack_causal], [0], keys=[key], hits=[cached])
+    ref_causal = torch.stack([m.model(input_ids=torch.tensor([p]), use_cache=False).last_hidden_state[0, -1]
+                              for p in u0])
+    assert torch.allclose(h_miss, ref_causal, atol=1e-5), (h_miss - ref_causal).abs().max()
+    assert torch.allclose(h_hit, ref_causal, atol=1e-5), (h_hit - ref_causal).abs().max()
+    assert torch.allclose(h_miss, h_hit, atol=1e-6)
+
+
+def test_llamagraph_engine_label_and_calibration_file_routing(tmp_path):
+    """--llama-graph on gets its own engine label & CALIBRATION.<engine>.json (llamagraph, llamagraph.fp8,
+    llamagraph.int8), leaving default --llama-graph off 100% identical to 3.0.0."""
+    # Engine labels
+    assert server.calibration_name("graph", None, llama_graph=False) is None
+    assert server.calibration_name("graph", "fp8", llama_graph=False) == "fp8"
+    assert server.calibration_name("graph", None, llama_graph=True) == "llamagraph"
+    assert server.calibration_name("graph", "fp8", llama_graph=True) == "llamagraph.fp8"
+    assert server.calibration_name("graph", "int8", llama_graph=True) == "llamagraph.int8"
+    assert calibrate.engine_name("graph", None, llama_graph=True) == "llamagraph"
+    assert calibrate.engine_name("graph", "fp8", llama_graph=True) == "llamagraph.fp8"
+    # Family isolation for basal-calibrate --keep-shipped
+    assert calibrate.engine_family("llamagraph") == "llamagraph"
+    assert calibrate.engine_family("llamagraph.fp8") == "llamagraph.fp8"
+    assert calibrate.file_engine({}, tmp_path / "CALIBRATION.llamagraph.json") == "llamagraph"
+    assert calibrate.file_engine({}, tmp_path / "CALIBRATION.llamagraph.o2.json") == "llamagraph"
+    assert calibrate.file_engine({}, tmp_path / "CALIBRATION.llamagraph.fp8.json") == "llamagraph.fp8"
+    assert calibrate.file_engine({}, tmp_path / "CALIBRATION.llamagraph.fp8.header.json") == "llamagraph.fp8"
+    assert calibrate.file_engine({}, tmp_path / "CALIBRATION.json") == "bf16"
+    # Calibration file lookup order & unvalidated fallback (temperatures only, thresholds stripped!)
+    sample = json.dumps({"temperature_per_prim": {"choice": 1.15}, "thresholds": {"0.05": {"choice": 0.9}},
+                         "fitted_on": {"orders": 1}})
+    (tmp_path / "CALIBRATION.json").write_text(sample)
+    (tmp_path / "CALIBRATION.fp8.json").write_text(sample)
+    # Without llamagraph files yet: falls back to CALIBRATION.json / CALIBRATION.fp8.json as UNVALIDATED (temps only)
+    assert server.calibration_file(tmp_path, "graph", quant=None, llama_graph=True).name == "CALIBRATION.json"
+    assert server.calibration_file(tmp_path, "graph", quant="fp8", llama_graph=True).name == "CALIBRATION.fp8.json"
+    cal_fb, f_fb, why_fb = server.load_calibration(tmp_path, "graph", None, None, 1, llama_graph=True)
+    assert f_fb.name == "CALIBRATION.json" and "not llamagraph" in why_fb
+    assert cal_fb.get("temperature_per_prim") == {"choice": 1.15} and "thresholds" not in cal_fb
+    cal_fp8_fb, f_fp8_fb, why_fp8_fb = server.load_calibration(tmp_path, "graph", None, "fp8", 1, llama_graph=True)
+    assert f_fp8_fb.name == "CALIBRATION.fp8.json" and "not llamagraph.fp8" in why_fp8_fb
+    assert cal_fp8_fb.get("temperature_per_prim") == {"choice": 1.15} and "thresholds" not in cal_fp8_fb
+    # Default off still loads CALIBRATION[.fp8].json as certified (why is None, thresholds intact)
+    cal_off, _, why_off = server.load_calibration(tmp_path, "graph", None, None, 1, llama_graph=False)
+    assert why_off is None and "thresholds" in cal_off
+    # Once shipped: picks CALIBRATION.llamagraph*.json with certified thresholds intact!
+    (tmp_path / "CALIBRATION.llamagraph.json").write_text(sample)
+    (tmp_path / "CALIBRATION.llamagraph.header.json").write_text(sample)
+    (tmp_path / "CALIBRATION.llamagraph.fp8.json").write_text(sample)
+    assert server.calibration_file(tmp_path, "graph", quant=None, llama_graph=True).name == "CALIBRATION.llamagraph.json"
+    assert server.calibration_file(tmp_path, "graph", quant=None, layout="header",
+                                   llama_graph=True).name == "CALIBRATION.llamagraph.header.json"
+    assert server.calibration_file(tmp_path, "graph", quant="fp8", llama_graph=True).name == "CALIBRATION.llamagraph.fp8.json"
+    cal_ok, f_ok, why_ok = server.load_calibration(tmp_path, "graph", None, None, 1, llama_graph=True)
+    assert f_ok.name == "CALIBRATION.llamagraph.json" and why_ok is None and "thresholds" in cal_ok
+    cal_fp8_ok, f_fp8_ok, why_fp8_ok = server.load_calibration(tmp_path, "graph", None, "fp8", 1, llama_graph=True)
+    assert f_fp8_ok.name == "CALIBRATION.llamagraph.fp8.json" and why_fp8_ok is None and "thresholds" in cal_fp8_ok
+    assert server.calibration_file(tmp_path, "graph", quant=None, llama_graph=False).name == "CALIBRATION.json"
+    assert server.calibration_file(tmp_path, "graph", quant="fp8", llama_graph=False).name == "CALIBRATION.fp8.json"
+
+
+if __name__ == "__main__":
+    import tempfile
+    from pathlib import Path
+    tests = [
+        test_bielik_tile_configs_and_gqa6_hp,
+        test_plain_readout_and_kv_only_all_tiers,
+        test_pass2_treemask_and_flat_soam_match_separate_prompts,
+        test_two_way_prefix_bidir_and_dual_mixed_flat,
+        test_lossless_merged_fp8_matches_unmerged_exact,
+        test_block_fp8_and_int8_on_biased_llama_128,
+        test_host_staging_cpu_passthrough,
+        test_graph_backend_cpu_flat_and_state_cache_and_cli_parser,
+    ]
+    for fn in tests:
+        fn()
+        print("PASS:", fn.__name__)
+    with tempfile.TemporaryDirectory() as td:
+        test_graph_options_off_preserves_300_and_on_unlocks_llama(Path(td))
+        print("PASS: test_graph_options_off_preserves_300_and_on_unlocks_llama")
+    print("ALL TESTS PASSED")

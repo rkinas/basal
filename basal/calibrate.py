@@ -1265,16 +1265,19 @@ def check_keep(keep, baseline):
 
 # the engines with a calibration file of their own, CALIBRATION.<engine>.json (server.calibration_name); the others
 # (fast, eager, mps, strix: the bf16 path) share CALIBRATION.json
-ENGINE_FILES = ("fp8", "nvfp4", "int8", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
+ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
 
 
 def engine_family(engine):
     """The calibration file an engine name (calibration_name, or a file's "engine" field) stands for: its
-    CALIBRATION.<engine>.json engine (a vLLM preset: vllm), "bf16" for the engines of CALIBRATION.json, None when
-    unknown."""
+    CALIBRATION.<engine>.json engine (a vLLM preset: vllm; llamagraph.<quant>: kept per quant), "bf16" for the engines
+    of CALIBRATION.json, None when unknown."""
     if not engine or engine == "unknown":
         return None
-    head = str(engine).split(".")[0]
+    s = str(engine)
+    head = s.split(".")[0]
+    if head == "llamagraph" and "." in s:
+        return s
     return head if head in ENGINE_FILES else "bf16"
 
 
@@ -1288,17 +1291,19 @@ def file_engine(data, path):
     if not m:
         return None
     parts = m.group(1).split(".")[1:]
+    if len(parts) >= 2 and parts[0] == "llamagraph" and parts[1] in ("fp8", "int8", "nvfp4"):
+        return f"{parts[0]}.{parts[1]}"
     return parts[0] if parts and parts[0] in ENGINE_FILES else "bf16"
 
 
-def check_keep_engine(keep, baseline, path, kind, quant, preset=None):
+def check_keep_engine(keep, baseline, path, kind, quant, preset=None, llama_graph=False):
     """--keep-shipped: SystemExit when the compared file holds for another engine than this run's (its thresholds were
     certified on that engine's probabilities, which a bf16 file's are not for GGUF or MLX); a warning when it does not
     say which engine."""
     if not keep or not baseline:
         return
     name = Path(path).name if path else "the compared calibration"
-    have, want = file_engine(baseline, path), engine_family(calibration_name(kind, quant, preset) or "fast")
+    have, want = file_engine(baseline, path), engine_family(calibration_name(kind, quant, preset, llama_graph) or "fast")
     if have is None:
         print(f"warning: --keep-shipped: {name} does not say which engine it was fitted on (no \"engine\" field); its "
               "kept thresholds hold only on that engine's probabilities", file=sys.stderr)
@@ -1430,7 +1435,7 @@ def as_served(data, path, fmt=None):
 
 
 def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None, identity=None,
-             fmt=None, served=None):
+             fmt=None, served=None, llama_graph=False):
     """The calibration to compare with and keep, as basal-serve would apply it with these option orders
     (server.load_calibration: the model's file for those orders when it ships one; a file fitted on other orders
     without its thresholds; with --adapter the adapter's file, else the model's without its thresholds) and, with
@@ -1443,10 +1448,11 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     if off or (md is None and not path):
         return {}, None, None
     if orders is None:  # a server that does not report its orders: the file as it is
-        f = calibration_file(md, kind, path, quant, preset, layout)
+        f = calibration_file(md, kind, path, quant, preset, layout, llama_graph=llama_graph)
         data, why = (json.loads(read_text(f)) if f.exists() else {}), None
     else:
-        data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter)
+        data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter,
+                                        llama_graph=llama_graph)
     if why is None and identity is not None and data:
         imd, files = served if served is not None else (md, None)
         mismatch = identity_mismatch(data, *identity, md=imd, kind=kind, files=files)
@@ -1752,10 +1758,10 @@ def strict_check(report, min_family):
         sys.exit(1)
 
 
-def engine_name(kind, quant, preset=None):
+def engine_name(kind, quant, preset=None, llama_graph=False):
     """The engine a calibration file is for (its "engine" field): the name of its CALIBRATION.<engine>.json, else
     fast for the basal CUDA engine and the backend's own name (eager, mps, gguf)."""
-    return calibration_name(kind, quant, preset) or {"graph": "fast", "exit": "fast"}.get(kind, kind or "unknown")
+    return calibration_name(kind, quant, preset, llama_graph) or {"graph": "fast", "exit": "fast"}.get(kind, kind or "unknown")
 
 
 def write_out(path, cal):
@@ -1811,12 +1817,13 @@ def refit(a, targets, reference, reference_name):
         print(f"warning: {why} (the rows): its thresholds are not compared or kept (as in basal-serve)",
               file=sys.stderr)
         baseline = {k: v for k, v in baseline.items() if k not in UNVALIDATED_OUT}
+    lg = bool(head.get("llama_graph", False))
     check_keep_engine(check_keep(a.keep_shipped, baseline), baseline, base_file, head["kind"], head["quant"],
-                      head.get("vllm_preset"))
+                      head.get("vllm_preset"), lg)
     cal, report = fit(rows, baseline, targets, a.min_per_type, head["fmt"], a.min_family, reference, a.min_per_set,
                       a.min_blend, a.conformal, a.keep_shipped)
     cal["gates"]["ece_reference"] = reference_name
-    cal["engine"] = engine_name(head["kind"], head["quant"], head.get("vllm_preset"))
+    cal["engine"] = engine_name(head["kind"], head["quant"], head.get("vllm_preset"), lg)
     cal["fitted_on"] = dict(data=head["data"], decisions=sum(r["prim"] != "multi" for r in good),
                             requests=head["requests"], fit=report["n_fit"], cert=report["n_cert"],
                             per_type={t: r["n"] for t, r in report["types"].items()},
@@ -1991,7 +1998,12 @@ def http_context(a):
     c.adapter = entry.get("adapter")  # the server's --adapter identity (name@sha256)
     c.engine = f"{c.mode} at {base}" + (f" --adapter {c.adapter.split('@')[0]}" if c.adapter else "")
     c.orders = entry.get("orders")  # the server's option orders (servers before this field: unknown)
-    c.kind, c.quant = MODES.get(c.mode, ("", None, False))[:2]
+    c.llama_graph = entry.get("llama_graph") == "on" or str(c.mode or "").startswith("llamagraph")
+    if str(c.mode or "").startswith("llamagraph"):
+        c.kind = "graph"
+        c.quant = c.mode.split(".", 1)[1] if "." in c.mode else entry.get("quant")
+    else:
+        c.kind, c.quant = MODES.get(c.mode, ("", None, False))[:2]
     c.preset = entry.get("vllm_preset")  # --mode vllm: the server's preset (servers before 2.2.1: none)
     md = resolve(a.model, a.revision, metadata_only=True) if a.model else None
     c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
@@ -2010,7 +2022,8 @@ def http_context(a):
     # identity to check the compared file against
     identity = (c.model, c.revision, c.adapter) if md is not None else None
     c.baseline, c.base_file, c.base_why = compared(md, c.kind, a.calibration, c.quant, c.orders, a.no_calibration,
-                                                   c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served)
+                                                   c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served,
+                                                   llama_graph=c.llama_graph)
     return c
 
 
@@ -2023,7 +2036,7 @@ def local_context(a):
     srv = Server(argparse.Namespace(**{**vars(a), "mode": mode, "name": None, "calibration": None,
                                        "no_calibration": True, "log_decisions": None}))
     c = argparse.Namespace(mode=mode, kind=srv.kind, quant=a.quant or MODES[mode][1], fmt=srv.fmt, orders=srv.orders,
-                           preset=getattr(srv.backend, "preset", None))
+                           preset=getattr(srv.backend, "preset", None), llama_graph=getattr(srv, "llama_graph", False))
     a.layout = srv.layout  # --layout, else the model's basal.json "layout"
     c.model, c.revision = model_identity(a.model, srv.md)
     c.files = model_files_id(srv.md, srv.kind)
@@ -2032,9 +2045,11 @@ def local_context(a):
     c.adapter = srv.adapter.identity if srv.adapter else None
     c.baseline, c.base_file, c.base_why = compared(srv.md, srv.kind, a.calibration, c.quant, c.orders,
                                                    a.no_calibration, c.preset, a.layout, srv.adapter,
-                                                   identity=(c.model, c.revision, c.adapter), fmt=c.fmt)
+                                                   identity=(c.model, c.revision, c.adapter), fmt=c.fmt,
+                                                   llama_graph=c.llama_graph)
     c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
         + (f" --vllm-preset {c.preset}" if c.preset not in (None, "default") else "") \
+        + (" --llama-graph on" if c.llama_graph else "") \
         + (f" --adapter {srv.adapter.name}" if srv.adapter else "")
     return srv, c
 
@@ -2059,7 +2074,7 @@ def main(argv=None):
             raise SystemExit("no decisions to fit")
         if rows:
             check_keep_engine(check_keep(a.keep_shipped, c.baseline), c.baseline, c.base_file, c.kind, c.quant,
-                              c.preset)
+                              c.preset, getattr(c, "llama_graph", False))
             cal, report = fit(rows, c.baseline, targets, a.min_per_type, c.fmt, a.min_family, reference, a.min_per_set,
                               a.min_blend, a.conformal, a.keep_shipped)
             cal["gates"]["ece_reference"] = reference_name
@@ -2100,6 +2115,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["task_gates"] = task_report
     if a.save_rows and rows:
         head = dict(basal_calibrate_rows=1, fmt=c.fmt, kind=c.kind, quant=c.quant, vllm_preset=c.preset,
+                    llama_graph=getattr(c, "llama_graph", False),
                     model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=n_bodies - len(failed),
                     baseline=str(c.base_file) if c.baseline else None, orders=c.orders)
         head.update(layout=a.layout, adapter=c.adapter, revision=c.revision, model_files=c.files,
@@ -2108,7 +2124,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         # whole or not at all; a readout without a probability (a NaN) is written as null, which --from-rows drops
         # with the same reason (it wrote the token NaN, which is not JSON)
         write(a.save_rows, (finite(x) for x in [head] + rows))
-    cal["engine"] = engine_name(c.kind, c.quant, c.preset)
+    cal["engine"] = engine_name(c.kind, c.quant, c.preset, getattr(c, "llama_graph", False))
     good = clean_rows(rows)[0]
     cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in good),
                             requests=n_bodies - len(failed),
