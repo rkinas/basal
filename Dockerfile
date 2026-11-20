@@ -48,9 +48,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # 3.0.0 (tests/test_versions.py)
 ARG BASAL="basal-engine[fp8,media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.0.tar.gz"
 ARG BASAL_SDK="basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.0.tar.gz#subdirectory=clients/python"
-# Candidate CI supplies the checkout as an ephemeral archive for the two install arguments.
-RUN --mount=type=secret,id=basal_source,target=/run/secrets/basal-source.tar.gz \
-    --mount=type=secret,id=basal_sdk_source,target=/run/secrets/basal-sdk.tar.gz \
+# Candidate CI passes two source archives through the read-only build context.
+RUN --mount=type=bind,target=/run/basal-input \
     --mount=type=cache,target=/root/.cache/uv \
     uv pip install flash-linear-attention==0.5.2 ${BASAL_SDK:+"$BASAL_SDK"} "$BASAL" \
  && python -c "import torch, torchvision; v = torch.__version__, torchvision.__version__; \

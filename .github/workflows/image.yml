@@ -30,14 +30,13 @@ jobs:
       - run: df -h /
       - name: Build the image from the candidate checkout
         run: |
-          git archive --format=tar.gz --prefix=basal/ -o "$RUNNER_TEMP/basal-source.tar.gz" HEAD -- \
+          mkdir .candidate-source
+          git archive --format=tar.gz --prefix=basal/ -o .candidate-source/basal-engine.tar.gz HEAD -- \
             basal clients/python pyproject.toml README.md LICENSE NOTICE
-          git archive --format=tar.gz --prefix=basal-sdk/ -o "$RUNNER_TEMP/basal-sdk.tar.gz" HEAD:clients/python
+          git archive --format=tar.gz --prefix=basal-sdk/ -o .candidate-source/basal-sdk.tar.gz HEAD:clients/python
           docker build -t basal-serve:ci \
-            --secret "id=basal_sdk_source,src=$RUNNER_TEMP/basal-sdk.tar.gz" \
-            --secret "id=basal_source,src=$RUNNER_TEMP/basal-source.tar.gz" \
-            --build-arg 'BASAL=basal-engine[fp8,media] @ file:///run/secrets/basal-source.tar.gz' \
-            --build-arg 'BASAL_SDK=basal-sdk @ file:///run/secrets/basal-sdk.tar.gz' .
+            --build-arg 'BASAL=basal-engine[fp8,media] @ file:///run/basal-input/.candidate-source/basal-engine.tar.gz' \
+            --build-arg 'BASAL_SDK=basal-sdk @ file:///run/basal-input/.candidate-source/basal-sdk.tar.gz' .
       - name: Verify the installed engine and SDK versions
         run: |
           version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
