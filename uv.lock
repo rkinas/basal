@@ -331,7 +331,7 @@ wheels = [
 
 [[package]]
 name = "basal-engine"
-version = "3.0.0"
+version = "3.0.1"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
@@ -452,7 +452,7 @@ provides-extras = ["fp8", "nvfp4", "vllm", "mlx", "media", "gguf", "gguf-export"
 
 [[package]]
 name = "basal-sdk"
-version = "3.0.0"
+version = "3.0.1"
 source = { editable = "clients/python" }
 dependencies = [
     { name = "httpx" },

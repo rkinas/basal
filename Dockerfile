@@ -46,8 +46,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # it from the same archive (clients/python), so the image never waits for basal-sdk on PyPI (empty up to 2.x, which
 # has no basal-sdk). The release script moves the tag with the install lines of the docs, and the names with it at
 # 3.0.0 (tests/test_versions.py)
-ARG BASAL="basal-engine[fp8,media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.0.tar.gz"
-ARG BASAL_SDK="basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.0.tar.gz#subdirectory=clients/python"
+ARG BASAL="basal-engine[fp8,media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.1.tar.gz"
+ARG BASAL_SDK="basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.1.tar.gz#subdirectory=clients/python"
 # Candidate CI passes two source archives through the read-only build context.
 RUN --mount=type=bind,target=/run/basal-input \
     --mount=type=cache,target=/root/.cache/uv \
