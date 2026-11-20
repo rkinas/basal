@@ -2777,7 +2777,7 @@ class GraphBackend(EagerBackend):
         if key[0] == "x":
             fam, shape, keep = ("x", key[1], key[2]), key[3], 1
         elif key[0] == "lf":
-            fam, shape, keep = ("lf", key[2]), key[1], 2
+            fam, shape, keep = ("lf", key[2], key[1] >= 1024), key[1], 2
         else:
             fam, shape, keep = key[0], key[-1], 2
         seen = self._warmed.setdefault(fam, [])
@@ -3223,7 +3223,9 @@ class GraphBackend(EagerBackend):
         if key in self.graphs:
             return self.graphs[key]
         has_tw = bool(self.two_way or self.pb)
-        host, _ = flat_plan([([self.tok.pad_token_id] * T, list(range(T)), [0] * T, [T - 1], [-1])],
+        max_p = min(T, int(getattr(self.model.config, "max_position_embeddings", T)))
+        pos_w = [i % max_p for i in range(T)]
+        host, _ = flat_plan([([self.tok.pad_token_id] * T, pos_w, [0] * T, [T - 1], [-1])],
                             [0], self.tok.pad_token_id, T=T, R=R, has_tw=has_tw)
         static = [self._to_dev(torch.from_numpy(x)) for x in host]
         fwd = self.llama.forward_flat
