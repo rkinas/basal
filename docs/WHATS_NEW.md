@@ -1,3 +1,7 @@
+# What is new in basal 3.0.0
+
+[Release notes](RELEASE_NOTES_3_0_0.md).
+
 # What is new in basal 2.8.1
 
 Released 15 November 2026. One fix, for the `-FP8` checkpoints: if you serve an `-FP8` model with basal 2.8.0, please

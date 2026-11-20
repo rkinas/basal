@@ -208,10 +208,14 @@ def test_key_of_a_shipped_directory(tmp_path, monkeypatch):
         prepared.key_fields(g, "fast", env=dict(ENV, fla="0.5.3")))
 
 
-def test_patch_release_keeps_the_key():
-    """The basal version in the key is the compiled-code version: 2.5.1 changes no compiled code, so it keys as 2.5.0
-    and loads the directories shipped for 2.5.0."""
-    assert prepared.environment()["basal"] == prepared.PREPARED_ENGINE == "2.8.0"
+def test_patch_release_keeps_the_key(monkeypatch):
+    """Changing only the package patch version preserves the compiled-artifact key."""
+    import basal
+
+    before = prepared.environment()["basal"]
+    major, minor, patch = map(int, basal.__version__.split("."))
+    monkeypatch.setattr(basal, "__version__", f"{major}.{minor}.{patch + 1}")
+    assert prepared.environment()["basal"] == before == prepared.PREPARED_ENGINE
 
 
 def test_compiled_code_version_follows_the_release():
