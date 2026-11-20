@@ -31,11 +31,13 @@ jobs:
       - name: Build the image from the candidate checkout
         run: |
           git archive --format=tar.gz --prefix=basal/ -o "$RUNNER_TEMP/basal-source.tar.gz" HEAD -- \
-            basal clients/python packages pyproject.toml README.md LICENSE NOTICE
+            basal clients/python pyproject.toml README.md LICENSE NOTICE
+          git archive --format=tar.gz --prefix=basal-sdk/ -o "$RUNNER_TEMP/basal-sdk.tar.gz" HEAD:clients/python
           docker build -t basal-serve:ci \
+            --secret "id=basal_sdk_source,src=$RUNNER_TEMP/basal-sdk.tar.gz" \
             --secret "id=basal_source,src=$RUNNER_TEMP/basal-source.tar.gz" \
             --build-arg 'BASAL=basal-engine[fp8,media] @ file:///run/secrets/basal-source.tar.gz' \
-            --build-arg 'BASAL_SDK=basal-sdk @ file:///run/secrets/basal-source.tar.gz#subdirectory=clients/python' .
+            --build-arg 'BASAL_SDK=basal-sdk @ file:///run/secrets/basal-sdk.tar.gz' .
       - name: Verify the installed engine and SDK versions
         run: |
           version=$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
