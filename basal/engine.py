@@ -186,7 +186,7 @@ class EagerBackend(Capable):
         why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
         if why:
             raise ValueError(f"{model_dir}: {why}")
-        two_way = model_two_way(model_dir)  # basal.json "two_way": read as the model was trained (Gemma 4 only)
+        two_way = model_two_way(model_dir)  # basal.json "two_way": read as the model was trained (here: Gemma 4 only)
         iso = model_option_isolation(model_dir)  # basal.json "option_isolation": isolated option blocks (Gemma 4 only)
         prefix = model_prefix_bidir(model_dir)  # basal.json "prefix_bidir": the state prefix read both ways
         self.tok = AutoTokenizer.from_pretrained(model_dir)
@@ -252,7 +252,8 @@ class EagerBackend(Capable):
                              "engine's own Gemma 4 forward only (a Gemma 4 model, --eager-forward basal)")
         if two_way and self.g4 is None:
             raise SystemExit(f"{model_dir}: two-way reading (basal.json \"two_way\") runs in the engine's own Gemma 4 "
-                             "forward only (a Gemma 4 model, --eager-forward basal)")
+                             "forward only (a Gemma 4 model, --eager-forward basal); a Llama model's in the CUDA graph "
+                             "engine with --llama-graph on")
         if iso:
             if self.g4 is None or media:
                 raise SystemExit(f"{model_dir}: isolated options (basal.json \"option_isolation\") run in the engine's "
@@ -1222,14 +1223,29 @@ def graph_prefix_refused(model_dir, prefix=False, batches="default", readout_lay
     return None
 
 
+def is_llama_dir(model_dir):
+    """True for a Llama decoder by its config.json (model_type "llama", no sliding window): the models LlamaGraph
+    serves (llama_graph.is_llama checks the loaded modules)."""
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(cfg, dict) and cfg.get("model_type") == "llama" and not cfg.get("sliding_window")
+
+
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
-                          readout_layer="off", template="off", global_attn="flex"):
+                          readout_layer="off", template="off", global_attn="flex", llama_graph="off"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
-    Gemma 4 models only (the others have no two-way forward here), and none of the options that share or cache a state
-    prefix or pack prompts back to back."""
+    Gemma 4 models, and Llama models in the pure-Triton LlamaGraph forward (--llama-graph on, 3.0.1; the others have
+    no two-way forward here), and none of the options that share or cache a state prefix or pack prompts back to
+    back."""
     from .gemma4_graph import is_gemma4_dir
     if not is_gemma4_dir(model_dir):
-        return "two-way reading (basal.json \"two_way\") runs for Gemma 4 models only"
+        if not is_llama_dir(model_dir):
+            return "two-way reading (basal.json \"two_way\") runs for Gemma 4 and Llama models only"
+        if llama_graph != "on":
+            return ("two-way reading (basal.json \"two_way\") of a Llama model runs in the pure-Triton LlamaGraph "
+                    "forward only: serve it with --llama-graph on")
     if global_attn == "triton":
         return ("--global-attn triton: not with a two-way model (its global layers read each prompt both ways, with "
                 "the math kernel; the triton kernel is causal only)")
@@ -1350,7 +1366,7 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         raise ValueError("--state-cache-dir: models read one way only (not two-way, dual or prefix-bidirectional)")
     if two_way:
         why = graph_two_way_refused(model_dir, 0 if pb else state_cache_gb, prefix, batches, lean, tree, readout_layer,
-                                    template, global_attn)
+                                    template, global_attn, llama_graph)
         if why:
             raise ValueError(f"{model_dir}: {why}")
         batches = "default" if batches == "auto" else batches
@@ -2050,7 +2066,8 @@ class GraphBackend(EagerBackend):
 
     def _llama_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS):
         """Pure-Triton LlamaGraph (--llama-graph on, 3.0.1): Single-Pass Flat SOAM, fused Triton layer ops,
-        last-layer readout slicing, native two_way / prefix_bidir / dual, lossless FP8 merging, and block-FP8/INT8."""
+        last-layer readout slicing, two-way reading (basal.json "two_way"; its prefix_bidir / dual rows are not
+        served: graph_prefix_refused), lossless FP8 merging, and block-FP8/INT8."""
         from . import gemma4_graph, llama_graph as lg, llama_kernels
         stream = None
         if self.quant_load == "cpu":

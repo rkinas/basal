@@ -225,8 +225,16 @@ def test_graph_two_way_needs_math_or_flex_in_global_layers():
 
 def test_graph_two_way_refusals(tmp_path):
     from basal.engine import graph_two_way_refused
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
+    assert "Gemma 4 and Llama models only" in graph_two_way_refused(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "mistral", "sliding_window": 4096}))
+    assert "Gemma 4 and Llama models only" in graph_two_way_refused(tmp_path, llama_graph="on")
+    # a Llama model (basal-3.0, Bielik): in the LlamaGraph forward only (--llama-graph on, 3.0.1)
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
-    assert "Gemma 4" in graph_two_way_refused(tmp_path)
+    assert "--llama-graph on" in graph_two_way_refused(tmp_path)
+    assert graph_two_way_refused(tmp_path, llama_graph="on") is None
+    assert "--state-cache-gb, --prefix-cache on" in graph_two_way_refused(tmp_path, state_cache_gb=1, prefix=True,
+                                                                          llama_graph="on")
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4_text"}))
     assert graph_two_way_refused(tmp_path) is None
     assert "--state-cache-gb, --batches compact" in graph_two_way_refused(tmp_path, state_cache_gb=1,

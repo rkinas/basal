@@ -6,7 +6,8 @@ Mirrors basal/gemma4_graph.py for LlamaForCausalLM models (Bielik-1.5B nano: 32L
 - Native NHD layout [B, L, H, D] throughout (zero transpose copies).
 - Fused Triton layer ops (basal/llama_kernels.py): add_rmsnorm (+FP8), qkv_rope, kv_rope, q_rope, swiglu (+FP8).
 - Unified pure-Triton metadata attention (basal/attn_meta.py): D=64/128 tiles for sm_90, sm_100, sm_120/sm_121 (GB10),
-  safe non-pow2 GQA (GQA=6 -> HP=2), native two_way / prefix_bidir / dual reading (HAS_TW + optional bidir_layers),
+  safe non-pow2 GQA (GQA=6 -> HP=2), two_way / prefix_bidir / dual rows (HAS_TW + optional bidir_layers; served:
+  basal.json "two_way" with --llama-graph on, 3.0.1 - prefix_bidir / dual are refused by engine.graph_prefix_refused),
   Single-Pass Flat SOAM (forward_flat), Pass-2 Tree (forward_suffix without KV concat/repeat/dense mask), and
   Split-KV readout attention on long states.
 - Complete last-layer readout slicing: layer N-1 keeps q_proj separate from merged kv_proj (preserving biases on

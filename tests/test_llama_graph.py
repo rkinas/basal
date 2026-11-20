@@ -8,6 +8,7 @@ pure-Triton 128x128 Block-FP8 & Block-INT8, GQA=6 tile resolution, and GraphBack
 """
 import json
 import numpy as np
+import pytest
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -17,6 +18,7 @@ from basal import calibrate, engine, fp8block, int8block, llama_attn, server
 from basal.engine import FP8Linear, GraphBackend, StateCache, _Rows, causal_sdpa, graph_options
 from basal.llama_graph import LlamaGraph, bidir_layers_of, flat_plan, is_llama
 from basal.llama_kernels import HostStaging, LosslessMergedFP8Linear
+from basal.prompt import TWO_WAY
 
 
 def make_bielik(tier="mini", layers=3, dtype=torch.float32):
@@ -238,22 +240,32 @@ def test_block_fp8_and_int8_on_biased_llama_128():
 
 def test_graph_options_off_preserves_300_and_on_unlocks_llama(tmp_path):
     """--llama-graph off preserves 100% of 3.0.0 refusals; --llama-graph on unlocks Llama block-FP8/INT8/quant_load cpu
-    while keeping two_way/prefix_bidir refused on Llama until basal-models delivers the pilot spec."""
+    and two-way reading (basal.json "two_way"), while prefix_bidir / dual stay refused on Llama."""
     orig_res, orig_fp8, orig_i8 = engine.resolve_attention, engine.fp8_refused, int8block.int8_refused
     engine.resolve_attention = lambda choice="auto", fp8=False: "fa2"
     engine.fp8_refused = lambda: None
     int8block.int8_refused = lambda: None
     try:
         (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama", "hidden_size": 2048}))
-        # Two-way / prefix_bidir remain refused on Llama in 3.0.1 (both off and on) until pilot spec lands
+        # prefix_bidir / dual remain refused on Llama in 3.0.1 (both off and on)
         (tmp_path / "basal.json").write_text(json.dumps({"two_way": True, "prefix_bidir": True, "bidir_layers": [0, 1]}))
         assert bidir_layers_of(tmp_path) == [0, 1]
         for lg in ("off", "on"):
-            try:
+            with pytest.raises(ValueError, match="Gemma 4 models only"):
                 graph_options(str(tmp_path), llama_graph=lg)
-                raise AssertionError(f"expected ValueError for two_way/prefix_bidir with llama_graph={lg}")
-            except ValueError:
-                pass
+        # two_way: refused with --llama-graph off (3.0.0 behaviour, now naming --llama-graph on), served with it on
+        (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "two_way": True}))
+        with pytest.raises(ValueError, match="--llama-graph on"):
+            graph_options(str(tmp_path))
+        for kw in ({}, dict(quant="fp8"), dict(quant="fp8", fp8_scaling="block"), dict(quant="int8")):
+            opt = graph_options(str(tmp_path), llama_graph="on", **kw)
+            assert opt.two_way == TWO_WAY and opt.pb is None and opt.batches == "default", kw
+        (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "two_way": {"max_prompt": 1024}}))
+        assert graph_options(str(tmp_path), llama_graph="on").two_way == {**TWO_WAY, "max_prompt": 1024}
+        for kw, what in ((dict(state_cache_gb=2), "--state-cache-gb"), (dict(prefix=True), "--prefix-cache on"),
+                         (dict(state_cache_dir="/tmp/x"), "--state-cache-dir")):
+            with pytest.raises(ValueError, match=what):
+                graph_options(str(tmp_path), llama_graph="on", **kw)
         # One-way Llama: default off refuses block-FP8 and INT8 (3.0.0 behavior)
         (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2}))
         for kw in (dict(quant="fp8", fp8_scaling="block"), dict(quant="int8")):

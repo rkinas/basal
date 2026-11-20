@@ -1751,7 +1751,8 @@ def reread_refused(threshold, fmt, image=None, media=False):
 def two_way_refused(kind, a):
     """Why a two-way model (basal.json "two_way") cannot be served with these options, or None. It reads the state
     with each question: nothing is shared between questions (SOAM) or cached before the question (the state and prefix
-    caches); the engine's own eager Gemma 4 forward and the CUDA graph engine (fast, fast-nocompile) read two-way."""
+    caches); the engine's own eager Gemma 4 forward and the CUDA graph engine (fast, fast-nocompile; a Llama model with
+    --llama-graph on, engine.graph_two_way_refused) read two-way."""
     if a.soam == "on":
         return "--soam on: a two-way model reads the state with each question, so the questions cannot share it"
     if getattr(a, "state_cache_gb", 0) or getattr(a, "prefix_cache", "off") == "on":
@@ -2468,7 +2469,8 @@ class Server:
                     from .derive import reading_refused
                     how = reading_refused(resolve(a.model, a.revision, metadata_only=True))
                     why = how and (f"{how}: Qwen3.5 (Gated DeltaNet) models are read one way only in this version "
-                                   "(two-way, prefix-bidirectional and isolated-options readings run on Gemma 4 models)")
+                                   "(two-way, prefix-bidirectional and isolated-options readings run on Gemma 4 models; two-way also "
+                                   "on Llama models with --llama-graph on)")
                 if not why and (a.quant or quant) == "fp8":  # FP8: the gated shapes, with its own calibration
                     meta = resolve(a.model, a.revision, metadata_only=True)
                     why = gdn_fp8_shape_refused(meta, getattr(a, "fp8_scaling", "auto"), experimental)
@@ -4477,8 +4479,8 @@ def add_engine_args(ap):
                          "auto: pass2 on the CUDA graph engine (with --tree auto / flex), else off")
     ap.add_argument("--llama-graph", dest="llama_graph", choices=["on", "off"], default="off",
                     help="CUDA graph engine, Llama / Bielik 3.0 models (opt-in, 3.0.1): pure-Triton LlamaGraph with "
-                         "Single-Pass Flat SOAM, fused Triton layer ops, last-layer readout slicing, native "
-                         "two_way / prefix_bidir / dual reading, lossless FP8 merging, and block-FP8/INT8 (off: 3.0.0)")
+                         "Single-Pass Flat SOAM, fused Triton layer ops, last-layer readout slicing, two-way reading "
+                         "(basal.json \"two_way\"), lossless FP8 merging, and block-FP8/INT8 (off: 3.0.0)")
     ap.add_argument("--compile-scope", dest="compile_scope", choices=["model", "layer"], default="model",
                     help="CUDA graph engine, Llama models, compiled modes: torch.compile the transformers model as a "
                          "whole (model) or each decoder layer, one compiled layer function for all of them (layer: "
