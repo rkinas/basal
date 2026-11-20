@@ -17,6 +17,10 @@ the same weights (a ModelOpt -FP8 checkpoint) against DIR's reference. Checks, e
   batch       every request in one call vs each alone
   one-way     the same weights without "two_way": as the causal reference
 
+"As the reference": within --tol, or no further from fp32 than transformers in bf16 is (x1.5 + 0.01): a reading the
+weights were not trained on (a one-way base read two-way) amplifies bf16 rounding through the layers in any bf16
+forward; a model trained two-way should pass within --tol.
+
 Exit status 0 when every check passes; the table and a JSON report (--out) either way.
 """
 import argparse
@@ -75,10 +79,10 @@ def free():
 
 
 @torch.no_grad()
-def reference(model_dir, toks, lids):
-    """fp32 transformers forward of every prompt alone: (two-way probabilities, causal probabilities) per prompt."""
+def reference(model_dir, toks, lids, dtype=torch.float32):
+    """transformers forward of every prompt alone in dtype: (two-way probabilities, causal probabilities) per prompt."""
     from transformers import AutoModelForCausalLM
-    m = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.float32).cuda().eval()
+    m = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dtype).cuda().eval()
     out = []
     for t, ids in zip(toks, lids):
         x = torch.tensor([t], device="cuda")
@@ -88,14 +92,14 @@ def reference(model_dir, toks, lids):
         pos = i[None]
         pair = []
         for allow in (torch.ones_like(causal), causal):  # two-way (t = L - 1: every token sees the prompt), causal
-            mask = torch.where(allow, 0.0, torch.finfo(torch.float32).min)[None, None]
+            mask = torch.where(allow, 0.0, torch.finfo(dtype).min).to(dtype)[None, None]
             h = m.model.embed_tokens(x)
             pe = m.model.rotary_emb(h, position_ids=pos)
             for layer in m.model.layers:
                 h = layer(h, attention_mask=mask, position_embeddings=pe, position_ids=pos, use_cache=False)
                 h = h[0] if isinstance(h, tuple) else h
             h = m.model.norm(h)[0, -1]
-            z = h @ m.lm_head.weight[ids].float().T
+            z = h.float() @ m.lm_head.weight[ids].float().T
             pair.append(torch.softmax(z, -1).tolist())
         out.append(tuple(pair))
     del m
@@ -178,20 +182,27 @@ def main():
 
     flat_toks = [t for n in names for t in toks[n]]
     ref = reference(args.model, flat_toks, [lids] * len(flat_toks))
+    ref16 = reference(args.model, flat_toks, [lids] * len(flat_toks), torch.bfloat16)
     rows, ok, k = [], True, 0
     for n in names:
         for a, (t, tw) in enumerate(zip(toks[n], flags[n])):
-            r_tw, r_c = ref[k]
+            (r_tw, r_c), (h_tw, h_c) = ref[k], ref16[k]
             k += 1
-            want, other = (r_tw, r_c) if tw else (r_c, r_tw)
+            want, other, want16 = (r_tw, r_c, h_tw) if tw else (r_c, r_tw, h_c)
             got = alone[n][a]
             row = {"request": n, "prompt": a, "tokens": len(t), "two_way": tw, "ref_gap": diff(r_tw, r_c),
-                   "err": diff(got, want), "err_other": diff(got, other), "replay": diff(got, again[n][a]),
-                   "batch": diff(got, together[n][a]), "one_way_err": diff(one_way[n][a], r_c),
-                   "p": got, "p_ref": want}
-            row["pass"] = (row["err"] <= tol and row["replay"] == 0 and row["batch"] <= tol
-                           and row["one_way_err"] <= tol
-                           and (row["ref_gap"] <= 2 * tol or row["err"] < row["err_other"]))
+                   "err": diff(got, want), "err_other": diff(got, other), "err_hf16": diff(want16, want),
+                   "replay": diff(got, again[n][a]), "batch": diff(got, together[n][a]),
+                   "one_way_err": diff(one_way[n][a], r_c), "one_way_err_hf16": diff(h_c, r_c),
+                   "p": got, "p_ref": want, "p_hf16": want16}
+            # bf16 noise: a reading the weights were not trained on (a one-way model read two-way) amplifies rounding
+            # through the layers; transformers in bf16 shows how much. The engine passes within tol, or no further
+            # from fp32 than 1.5 x transformers-bf16 (+0.01)
+            lim = max(tol, 1.5 * row["err_hf16"] + 0.01)
+            row["limit"] = lim
+            row["pass"] = (row["err"] <= lim and row["replay"] == 0 and row["batch"] <= lim
+                           and row["one_way_err"] <= max(tol, 1.5 * row["one_way_err_hf16"] + 0.01)
+                           and (row["ref_gap"] <= 2 * lim or row["err"] < row["err_other"]))
             ok &= row["pass"]
             rows.append(row)
     expect = {n: not n.startswith("over-") for n in names}
@@ -199,12 +210,12 @@ def main():
         if any(f != expect[n] for f in flags[n]):
             print(f"FAIL {n}: two_way_rows flags {flags[n]}, expected all {expect[n]}")
             ok = False
-    print(f"\n{'request':18} {'q':>2} {'tok':>5} {'2way':>5} {'gap':>7} {'err':>7} {'other':>7} {'replay':>7} "
-          f"{'batch':>7} {'1way':>7}  pass")
+    print(f"\n{'request':18} {'q':>2} {'tok':>5} {'2way':>5} {'gap':>7} {'err':>7} {'hf16':>7} {'limit':>7} "
+          f"{'other':>7} {'replay':>7} {'batch':>7} {'1way':>7}  pass")
     for r in rows:
         print(f"{r['request']:18} {r['prompt']:>2} {r['tokens']:>5} {str(r['two_way']):>5} {r['ref_gap']:7.4f} "
-              f"{r['err']:7.4f} {r['err_other']:7.4f} {r['replay']:7.4f} {r['batch']:7.4f} {r['one_way_err']:7.4f}  "
-              f"{'ok' if r['pass'] else 'FAIL'}")
+              f"{r['err']:7.4f} {r['err_hf16']:7.4f} {r['limit']:7.4f} {r['err_other']:7.4f} {r['replay']:7.4f} "
+              f"{r['batch']:7.4f} {r['one_way_err']:7.4f}  {'ok' if r['pass'] else 'FAIL'}")
     import basal
     report = {"basal": basal.__version__, "torch": torch.__version__, "gpu": torch.cuda.get_device_name(),
               "model": args.model, "engine_model": src, "quant": args.quant, "compile": args.compile,
@@ -212,8 +223,9 @@ def main():
               "pass": ok, "rows": rows}
     if args.out:
         Path(args.out).write_text(json.dumps(report, indent=1), encoding="utf-8")
-    print(f"\n{'PASS' if ok else 'FAIL'} ({len(rows)} prompts; gap = |two-way ref - causal ref|, err = served vs the "
-          "expected reference, other = vs the other one)")
+    print(f"\n{'PASS' if ok else 'FAIL'} ({len(rows)} prompts; option probabilities, max |difference|: gap = fp32 "
+          "two-way vs causal reference, err = served vs the expected fp32 reference, hf16 = transformers bf16 vs it, "
+          "other = served vs the other reference)")
     return 0 if ok else 1
 
 
