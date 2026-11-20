@@ -8,4 +8,12 @@ The Gemma maintenance fixes protect cached text history, media certification, lo
 
 ## Launch models
 
-The release targets Gemma E2B and E4B, plus a Llama refresh of the basal text line previously built on Bielik (mini/4.5 and basal-max 12B). Gemma 12B is tentative. The exact training base and checkpoint revisions are pending. The model bundle tracker records the final checkpoint repositories, immutable revisions and per-model qualification. Earlier measurements for pico and 31B cover the existing model catalog.
+The 3.0 release plans six models. The final basal-omni-2.0 family follows the preview. All three Gemma tiers are included.
+
+| Tier | Final basal-omni-2.0 family | Bielik 3.0 text family |
+|---|---|---|
+| Nano | `basal-omni-2.0-nano` · Gemma E2B | `basal-nano` · 1.5B |
+| Mini | `basal-omni-2.0-mini` · Gemma E4B | `basal-mini` · 4.5B |
+| Max | `basal-omni-2.0-max` · Gemma 12B | `basal-max` · 11B |
+
+The model bundle tracker records checkpoint availability, immutable distribution revisions and per-model qualification.
