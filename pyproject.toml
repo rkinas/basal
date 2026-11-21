@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "basal-engine"
-version = "3.0.1"
+version = "3.0.2"
 description = "Inference engine for basal: fast, calibrated typed decisions (choice / yes-no / score) for Polish and English"
 readme = "README.md"
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 dependencies = [
   # the Python client (basal_sdk; basal.client, basal.presets and basal.adapters are its modules), released with the
   # engine at one version. In this tree it is clients/python, a uv workspace member (below)
-  "basal-sdk==3.0.1",
+  "basal-sdk==3.0.2",
   # below 2.15 until it is checked: on torch 2.15.0 (CPU) two tests fail by small margins
   # (test_state_cache_disk: a state reloaded from disk 3e-8 off a fresh compute; test_gdn_fp8, block FP8 long lane:
   # 3.9e-4 against 1e-5), and 2.15 brings Triton 3.9 (its FP8 rounding and bf16 promotion change); 3.0 was

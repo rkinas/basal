@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "basal-sdk"
-version = "3.0.1"  # basal-engine's: the two are released together, and basal-engine requires this exact version
+version = "3.0.2"  # basal-engine's: the two are released together, and basal-engine requires this exact version
 description = "Python client for basal-serve: typed decisions (choice / yes-no / score) with calibrated probabilities"
 readme = "README.md"
 license = "Apache-2.0"
