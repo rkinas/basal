@@ -1576,12 +1576,24 @@ def weights_of(srv):
     return srv._model_weights
 
 
+def calibration_warning_of(srv):
+    """GET /v1/models "calibration_warning": a calibration fitted on another model (calibration_mismatch), or, in the
+    opt-in LlamaGraph and MLX Metal engines (3.0.1), why their file is applied unvalidated (fitted on another engine,
+    or on other orders / layout: thresholds dropped), which the start-up log warns of too; else None."""
+    mismatch = getattr(srv, "cal_mismatch", None)
+    if mismatch:
+        return mismatch
+    if getattr(srv, "llama_graph", False) or getattr(srv, "mlx_metal", False):
+        return getattr(srv, "cal_unvalidated", None) or None
+    return None
+
+
 def models_entry(srv, mode):
     """A server's GET /v1/models entry (mode: the mode it names, served_mode), with serving_fields, every field of
     decision_rules.SIGNATURE_FIELDS (null where it does not apply; a field the entry had before keeps its form, such
     as "layout" null for the canonical layout) and its "decision_rules" (rules_block)."""
     entry = models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps, srv.fmt, srv.orders,
-                          getattr(srv.backend, "media_kinds", ()), getattr(srv, "cal_mismatch", None),
+                          getattr(srv.backend, "media_kinds", ()), calibration_warning_of(srv),
                           getattr(srv.backend, "preset", None), getattr(srv, "layout", None),
                           getattr(srv, "two_way", None), getattr(srv, "iso", False),
                           certified=None if getattr(srv, "cal_mismatch", None) else certified_table(srv.cal),

@@ -459,7 +459,13 @@ class LosslessMergedFP8Linear(torch.nn.Module):
 class HostStaging:
     """Persistent pinned host staging buffers for GraphBackend static inputs: writes numpy arrays into reusable
     pinned host memory and copies directly to the destination GPU tensor (non_blocking=True), avoiding per-forward
-    cudaHostAlloc / temporary GPU tensor / extra D2D copy overhead."""
+    cudaHostAlloc / temporary GPU tensor / extra D2D copy overhead.
+
+    A buffer is written again only after the copy that last read it has run (its CUDA event): the copy is queued
+    behind the forwards before it, so when the host runs more than `slots` forwards ahead of the GPU, rewriting the
+    buffer at once would hand an earlier queued forward the inputs of a later one (3.0.1 / 3.0.2: two-way
+    multi-question requests under load read another forward's readout positions, a device-side assert in the readout
+    gather; with equal shapes, another forward's inputs, silently)."""
 
     def __init__(self, device, slots=3):
         self.dev = device
@@ -467,6 +473,7 @@ class HostStaging:
         self.slots = slots
         self._bufs = {}  # (name, dtype) -> list of pinned 1D tensors
         self._pos = {}
+        self._read = {}  # (name, dtype, slot) -> CUDA event after the copy that last read that slot's buffer
 
     def copy_to(self, name, dst, arr):
         """Copy host numpy array or tensor `arr` into static GPU tensor `dst` asynchronously via pinned staging."""
@@ -478,13 +485,20 @@ class HostStaging:
         ring = self._bufs.setdefault(key, [None] * self.slots)
         idx = self._pos.get(key, 0) % self.slots
         self._pos[key] = idx + 1
+        read = self._read.get((key, idx))
+        if read is not None:
+            read.synchronize()  # the queued copy that reads this buffer has run: it can be written again
         n = t.numel()
         buf = ring[idx]
         if buf is None or buf.numel() < n:
             buf = ring[idx] = torch.empty(max(n, 4096), dtype=dst.dtype, pin_memory=True)
         view = buf[:n].view(t.shape)
         view.copy_(t)
-        return dst.copy_(view, non_blocking=True)
+        out = dst.copy_(view, non_blocking=True)
+        ev = torch.cuda.Event()
+        ev.record(torch.cuda.current_stream(dst.device))
+        self._read[(key, idx)] = ev
+        return out
 
 
 # -- Self-contained sm_12x L2-chunked per-row FP8 GEMM (defers to basal.fp8rows when present on 3.1+) ---------------

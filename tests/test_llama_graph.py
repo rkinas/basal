@@ -292,6 +292,35 @@ def test_host_staging_cpu_passthrough():
     assert torch.equal(dst, torch.from_numpy(arr))
 
 
+def test_the_models_entry_warns_of_an_unvalidated_calibration_in_the_opt_in_engines():
+    """--llama-graph on / --mlx-forward metal with a file fitted on another engine (or other orders / layout): GET
+    /v1/models says why, as the start-up log does; the other engines report a model mismatch only, as in 3.0.0."""
+    from types import SimpleNamespace as Srv
+    why = "CALIBRATION.json was fitted on another engine (not llamagraph.fp8); fit CALIBRATION.llamagraph.fp8.json"
+    warn = server.calibration_warning_of
+    assert warn(Srv(cal_mismatch=None, llama_graph=True, mlx_metal=False, cal_unvalidated=why)) == why
+    assert warn(Srv(cal_mismatch=None, llama_graph=False, mlx_metal=True, cal_unvalidated=why)) == why
+    assert warn(Srv(cal_mismatch=None, llama_graph=True, mlx_metal=False, cal_unvalidated=None)) is None
+    assert warn(Srv(cal_mismatch=None, llama_graph=False, mlx_metal=False, cal_unvalidated=why)) is None
+    assert warn(Srv(cal_mismatch="fitted on m2", llama_graph=True, mlx_metal=False, cal_unvalidated=why)) == "fitted on m2"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_host_staging_waits_for_a_queued_copy_before_rewriting_its_buffer():
+    """More copies than staging slots queued behind a busy stream: each destination gets its own array. Before
+    3.0.2's fix a slot was rewritten at once, so an earlier queued copy read a later array (two-way multi-question
+    requests under load: another flat forward's readout positions, a device-side assert)."""
+    dev = torch.device("cuda")
+    st = HostStaging(dev, slots=3)
+    dsts = [torch.full((4096,), -1, dtype=torch.long, device=dev) for _ in range(8)]
+    torch.cuda.synchronize()
+    torch.cuda._sleep(1_000_000_000)  # hold the stream: the copies queue behind it
+    for k, d in enumerate(dsts):
+        st.copy_to("ro", d, np.full(4096, k, dtype=np.int64))
+    torch.cuda.synchronize()
+    assert [sorted(set(d.tolist())) for d in dsts] == [[k] for k in range(8)]
+
+
 def test_graph_backend_cpu_flat_and_state_cache_and_cli_parser():
     """End-to-end GraphBackend CPU integration: _llama_flat_hidden (causal + dual), _tree_hidden with StateCache
     (miss with Pass-1 kv_only=True -> put -> hit skipping Pass 1), exact probability parity vs HF fp32, and CLI flag."""
