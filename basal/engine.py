@@ -1402,7 +1402,7 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         what = "FP8 / NVFP4 weights" if quant or ckpt else "Gemma 4" if gemma else "--lean" if lean else None
         if what:
             raise ValueError(f"--compile-scope layer: the bf16 Llama forward only, not {what}")
-    fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma or varloop_m, ckpt)
+    fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma, ckpt)
     if fp8_scaling == "block" and (quant != "fp8" or (not gemma and llama_graph != "on" and not varloop_m)):
         raise ValueError("--fp8-scaling block: --mode fp8 with basal-omni (Gemma 4) only")
     if fp8_bf16_layers is not None and fp8_bf16_layers < 0:
@@ -2097,8 +2097,10 @@ class GraphBackend(EagerBackend):
         with fused Triton cross-loop gates, independent per-pass KV cache, two-way reading, Coda-Lens early exit,
         and body quantization keeping Coda & varloop_gates in BF16."""
         from . import gemma4_graph, llama_graph as lg, llama_kernels, varloop_graph as vg
+        row_fp8 = quant == "fp8" and fp8_scaling == "row"
         block = quant == "fp8" and fp8_scaling == "block"
         int8 = quant == "int8"
+        vl_fp8 = "row" if row_fp8 else "block" if block else "int8" if int8 else None
         bidir_layers = lg.bidir_layers_of(model_dir)
         if gemma4_graph.is_gemma4(self.model):
             for name in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
@@ -2110,7 +2112,7 @@ class GraphBackend(EagerBackend):
             do_merge = merge is not False
             self.varloop_graph = vg.VarLoopGemma4Graph(
                 self.model, model_dir, num_passes=varloop_passes, exit_tau=varloop_exit_tau,
-                merge=do_merge, fp8="block" if block else "int8" if int8 else None,
+                merge=do_merge, fp8=vl_fp8,
                 fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers)
             self.softcap = self.varloop_graph.softcap
             self.merged = self.varloop_graph.merged
@@ -2123,11 +2125,11 @@ class GraphBackend(EagerBackend):
             if self.quant_load == "cpu":
                 stream = self.dev
                 gemma4_graph.move_except(self.model, stream, self.model.model.layers)
-            do_merge = (merge is True) or (merge == "auto" and not (quant and not (block or int8)))
+            do_merge = merge is not False
             self.varloop_graph = vg.VarLoopLlamaGraph(
                 self.model, model_dir, num_passes=varloop_passes, exit_tau=varloop_exit_tau,
                 compile=bool(compile), merge=do_merge,
-                fp8="block" if block else "int8" if int8 else None,
+                fp8=vl_fp8,
                 fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
                 stream=stream, deterministic=quant == "fp8")
             self.llama = self.varloop_graph
@@ -2401,7 +2403,7 @@ class GraphBackend(EagerBackend):
         and the reserve free."""
         self._deferred = {}  # key -> (function, static inputs), in warm-up order
         self._warmed, self._cold, self.cold_retries = {}, set(), 0
-        if self.llama_flat and not (self.varloop_graph is not None and self.varloop_graph.exit_tau is not None):
+        if self.llama_flat:
             for R in self.LLAMA_FLAT_READS:
                 for T in self.COMPACT_LENS:
                     if T >= R:
@@ -3803,7 +3805,7 @@ class GraphBackend(EagerBackend):
         into single-pass flat rows."""
         packs = [u[0] for u in units]
         out = []
-        if self.llama_flat and not (self.varloop_graph is not None and self.varloop_graph.exit_tau is not None):
+        if self.llama_flat:
             # Single prompts always run in flat rows; branched units run in flat rows when state_cache is off
             # (when state_cache is on, branched units use 2-pass so roots are stored/reused in StateCache).
             flat_u = [k for k, pk in enumerate(packs)
@@ -3977,9 +3979,15 @@ class GraphBackend(EagerBackend):
         try:
             for idx, kind in self._forwards(units, hits):
                 with self._launch:  # the static buffers of a graph are shared by concurrent calls
-                    if (kind == "plain" and self.varloop_graph is not None
+                    if (kind in ("plain", "llama_flat") and self.varloop_graph is not None
                             and self.varloop_graph.exit_tau is not None):
-                        p = self._varloop_exit_probs(packs, idx, [x for k in idx for x in units[k][1]])
+                        if kind == "llama_flat" and self.llama is not None:
+                            has_tw = bool(self.two_way or self.pb)
+                            _, p, _ = self.varloop_graph.forward_flat_with_exit(
+                                packs, idx, self.tok.pad_token_id, self._code_readout(),
+                                [x for k in idx for x in units[k][1]], has_tw=has_tw)
+                        else:
+                            p = self._varloop_exit_probs(packs, idx, [x for k in idx for x in units[k][1]])
                     else:
                         if kind == "llama_flat":
                             h = self._llama_flat_hidden(packs, idx)

@@ -581,6 +581,38 @@ def test_llama_varloop_coda_lens_early_exit(tmp_path):
         assert int(passes_used[b].item()) == (1 if c >= tau_mid else 3)
         assert torch.allclose(p_g[b], torch.tensor(expected), atol=1e-5)
 
+    # 4. VarLoopLlamaGraph.forward_flat_with_exit (Single-Pass Flat SOAM trie compaction + Coda-Lens!)
+    from basal.engine import GraphBackend
+
+    class _Pack(tuple):
+        pass
+
+    pk_soam = _Pack(GraphBackend._pack(seqs))
+    pk_soam.two_way = False
+    _, p_fl, passes_fl = vg.forward_flat_with_exit([pk_soam], [0], pad_id=0, readout=readout, lids=lids,
+                                                   tau=tau_mid, has_tw=False, compiled=False)
+    for b, c in enumerate(confs):
+        expected = p_t1[b] if c >= tau_mid else p_t3[b]
+        assert int(passes_fl[b].item()) == (1 if c >= tau_mid else 3)
+        assert torch.allclose(p_fl[b], torch.tensor(expected), atol=1e-5)
+
+    # 5. Also verify forward_flat_with_exit on unpadded two-way multi-unit batch!
+    _, p_tw1 = vf.forward_batch(seqs, lids, two_way=True, num_passes=1, exit_tau=None)
+    _, p_tw3 = vf.forward_batch(seqs, lids, two_way=True, num_passes=3, exit_tau=None)
+    confs_tw = [max(p) for p in p_tw1]
+    tau_tw = 0.5 * (min(confs_tw) + max(confs_tw))
+    tw_packs = []
+    for s in seqs:
+        pk = _Pack((s, list(range(len(s))), [0] * len(s), [len(s) - 1], [-1]))
+        pk.two_way = True
+        tw_packs.append(pk)
+    _, p_ftw, passes_ftw = vg.forward_flat_with_exit(tw_packs, list(range(len(seqs))), pad_id=0, readout=readout,
+                                                     lids=lids, tau=tau_tw, has_tw=True, compiled=False)
+    for b, c in enumerate(confs_tw):
+        expected = p_tw1[b] if c >= tau_tw else p_tw3[b]
+        assert int(passes_ftw[b].item()) == (1 if c >= tau_tw else 3)
+        assert torch.allclose(p_ftw[b], torch.tensor(expected), atol=1e-5)
+
 
 # ---------------------------------------------------------------------------
 # 3. Gemma 4 26B-A4B MoE VarLoop Parity Tests
@@ -650,7 +682,9 @@ def test_gemma4_moe_varloop_soam_and_coda_lens_exit(tmp_path):
 # 4. Quantization Safeguard: Coda & varloop_gates stay unquantized!
 # ---------------------------------------------------------------------------
 def test_varloop_quantization_preserves_coda_and_gates(tmp_path):
-    """When body weights are block-quantized (int8/fp8), ALL Coda layers and varloop_gates stay unquantized."""
+    """When body weights are quantized:
+    - INT8: ALL Coda layers and varloop_gates stay unquantized (BF16/FP32).
+    - RowFP8: boundary Prelude/Coda readout layers and ALL varloop_gates stay BF16/FP32 while body uses RowFP8."""
     md, model, _, _ = _save_varloop_llama(tmp_path, n_layers=4, hidden=128, inter=256, heads=4, kv_heads=2,
                                           rank=16, awaken=True, bias=False, seed=29)
     vg = VarLoopLlamaGraph(model, md, num_passes=2, compile=False, merge=True, fp8="int8", fp8_bf16_layers=0)
@@ -662,6 +696,26 @@ def test_varloop_quantization_preserves_coda_and_gates(tmp_path):
     # Gates remain floating-point (FP32 / BF16)
     assert vg.gates.U_all.dtype == torch.float32
     assert vg.gates.layers[0]["w_px_qkv"].is_floating_point()
+
+    # RowFP8 on Llama & Gemma 4: boundary layers (fp8_bf16_layers=1) & varloop_gates stay unquantized!
+    md_r, model_r, _, _ = _save_varloop_llama(tmp_path, n_layers=4, hidden=128, inter=256, heads=4, kv_heads=2,
+                                              rank=16, awaken=True, bias=True, seed=31)
+    vg_r = VarLoopLlamaGraph(model_r, md_r, num_passes=2, compile=False, merge=True, fp8="row", fp8_bf16_layers=1)
+    assert type(vg_r.layers[0].self_attn.o_proj) is nn.Linear
+    assert type(vg_r.layers[1].self_attn.o_proj).__name__ == "RowFP8Linear"
+    assert type(vg_r.layers[3].self_attn.o_proj) is nn.Linear
+    assert vg_r.gates.U_all.dtype == torch.float32
+    out_r = vg_r.forward(torch.tensor([[2, 3, 4, 5]]), ro=torch.tensor([[3]]), compiled=False)
+    assert out_r.shape == (1, 1, 128) and torch.isfinite(out_r).all()
+
+    md_g, model_g, _, _ = _save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, rank=16, awaken=True, seed=32)
+    vg_g = VarLoopGemma4Graph(model_g, md_g, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+    assert type(vg_g.layers[0].self_attn.o_proj) is nn.Linear
+    assert type(vg_g.layers[2].self_attn.o_proj).__name__ == "RowFP8Linear"
+    assert type(vg_g.layers[7].self_attn.o_proj) is nn.Linear
+    assert vg_g.gates.U_all.dtype == torch.float32
+    out_g = vg_g.forward(torch.tensor([[2, 3, 4, 5]]), ro=torch.tensor([[3]]))
+    assert out_g.shape == (1, 1, 64) and torch.isfinite(out_g).all()
 
 
 # ---------------------------------------------------------------------------
@@ -750,6 +804,34 @@ def test_cuda_varloop_triton_kernels_exact_parity(dtype):
     # 4. gemma_gelu_mul
     gu = torch.randn(M, 2 * D, device=dev, dtype=dtype)
     assert torch.allclose(vk.gemma_gelu_mul(gu).cpu(), vk.gemma_gelu_mul(gu.cpu()), atol=tol, rtol=tol)
+
+    # 5. Fused RowFP8 quantization kernels (when BF16; E4M3 has 3-bit mantissa -> 1 ULP = 12.5%)
+    if dtype == torch.bfloat16:
+        q_g, s_g = vk.quant_rowfp8(x)
+        q_c, s_c = vk.quant_rowfp8(x.cpu())
+        assert q_g.shape[0] % 16 == 0 and q_g.shape == q_c.shape
+        assert torch.allclose(s_g[:M].cpu(), s_c[:M], atol=1e-4, rtol=1e-3)
+        assert torch.allclose((q_g[:M].float() * s_g[:M]).cpu(), (q_c[:M].float() * s_c[:M]), atol=1e-1, rtol=1.5e-1)
+        ho_g, ar_q, ar_s = vk.add_rmsnorm_rowfp8(x, anchor, w1, 1e-6)
+        ho_c, ar_qc, ar_sc = vk.add_rmsnorm_rowfp8(x.cpu(), anchor.cpu(), w1.cpu(), 1e-6)
+        assert torch.allclose(ho_g.cpu(), ho_c, atol=2e-2, rtol=2e-2)
+        assert torch.allclose(ar_s[:M].cpu(), ar_sc[:M], atol=2e-2, rtol=2e-2)
+        assert torch.allclose((ar_q[:M].float() * ar_s[:M]).cpu(), (ar_qc[:M].float() * ar_sc[:M]), atol=1e-1, rtol=1.5e-1)
+        sq_g, ss_g = vk.swiglu_rowfp8(gu)
+        sq_c, ss_c = vk.swiglu_rowfp8(gu.cpu())
+        assert torch.allclose(ss_g[:M].cpu(), ss_c[:M], atol=2e-2, rtol=2e-2)
+        assert torch.allclose((sq_g[:M].float() * ss_g[:M]).cpu(), (sq_c[:M].float() * ss_c[:M]), atol=1e-1, rtol=1.5e-1)
+        qq_g, qs_g = vk.varloop_mix_rmsnorm_qkv_rowfp8(x, v2, v3, beta_qkv, fg_qkv, w1, 1e-6, False)
+        qq_c, qs_c = vk.varloop_mix_rmsnorm_qkv_rowfp8(x.cpu(), v2.cpu(), v3.cpu(), beta_qkv.cpu(), fg_qkv.cpu(),
+                                                       w1.cpu(), 1e-6, False)
+        assert torch.allclose(qs_g[:, :M].cpu(), qs_c[:, :M], atol=2e-2, rtol=2e-2)
+        assert torch.allclose((qq_g[:, :M].float() * qs_g[:, :M]).cpu(), (qq_c[:, :M].float() * qs_c[:, :M]),
+                              atol=1e-1, rtol=1.5e-1)
+        mq_g, ms_g = vk.varloop_mix_rmsnorm_mlp_rowfp8(x, v2, v3, beta_m, fg_m, w1, 1e-6, False)
+        mq_c, ms_c = vk.varloop_mix_rmsnorm_mlp_rowfp8(x.cpu(), v2.cpu(), v3.cpu(), beta_m.cpu(), fg_m.cpu(),
+                                                       w1.cpu(), 1e-6, False)
+        assert torch.allclose(ms_g[:M].cpu(), ms_c[:M], atol=2e-2, rtol=2e-2)
+        assert torch.allclose((mq_g[:M].float() * ms_g[:M]).cpu(), (mq_c[:M].float() * ms_c[:M]), atol=1e-1, rtol=1.5e-1)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

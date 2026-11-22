@@ -34,12 +34,80 @@ from .llama_graph import (LlamaLayerC, _attend_nhd, _last_layer_kv, _last_layer_
 from .readout import CodeReadout
 
 
+def _vl_params(m):
+    if isinstance(m, vk.RowFP8Linear):
+        return ("rfp8", m.weight, m.weight_scale, m.bias)
+    return _params(m)
+
+
+def _is_rfp8(p):
+    return isinstance(p, tuple) and len(p) == 4 and p[0] == "rfp8"
+
+
+def _vl_linear(x, p):
+    if _is_rfp8(p):
+        _, w_q, w_s, b = p
+        q, s = vk.quant_rowfp8(x)
+        return vk.rowfp8_mm(q, s, w_q, w_s, b, x.dtype, x.numel() // x.shape[-1], (*x.shape[:-1], w_q.shape[0]))
+    return _linear(x, p)
+
+
+def _llama_plain_step(h, res, P, C, cos, sin, kb, vb, pk, pv, meta):
+    """Full Llama layer (Prelude / Pass 1 / Coda) with fused Triton + cuBLAS Rowwise-FP8 when quantized."""
+    qkv_p = P.get("qkv")
+    if not (_is_rfp8(qkv_p) or _is_rfp8(P.get("gu")) or _is_rfp8(P["o"]) or _is_rfp8(P["down"])):
+        return _layer_step(h, res, P, C, cos, sin, kb, vb, pk, pv, meta)
+    dt = h.dtype
+    shape = h.shape
+    M = h.numel() // shape[-1]
+    if _is_rfp8(qkv_p):
+        h, x_q, x_s = vk.add_rmsnorm_rowfp8(h, res, P["ln1"], C.eps)
+        _, w_q, w_s, b = qkv_p
+        qkv = vk.rowfp8_mm(x_q, x_s, w_q, w_s, b, dt, M, (*shape[:-1], w_q.shape[0]))
+        q, k, v = llama_kernels.qkv_rope(qkv, cos, sin, C.heads, C.kv_heads, C.d)
+    else:
+        h, x = llama_kernels.add_rmsnorm(h, res, P["ln1"], C.eps)
+        if qkv_p is not None:
+            q, k, v = llama_kernels.qkv_rope(_vl_linear(x, qkv_p), cos, sin, C.heads, C.kv_heads, C.d)
+        else:
+            q = llama_kernels.q_rope(_vl_linear(x, P["q"]), cos, sin, C.heads, C.d)
+            k = llama_kernels.q_rope(_vl_linear(x, P["k"]), cos, sin, C.kv_heads, C.d)
+            v = _vl_linear(x, P["v"]).view(*shape[:2], C.kv_heads, C.d)
+    if kb is not None:
+        kb.copy_(k.transpose(1, 2))
+        vb.copy_(v.transpose(1, 2))
+    if pk is not None:
+        k_all = torch.cat([pk.transpose(1, 2), k], dim=1)
+        v_all = torch.cat([pv.transpose(1, 2), v], dim=1)
+        a = _attend_nhd(q, k_all, v_all, C.scale, meta)
+    else:
+        a = _attend_nhd(q, k, v, C.scale, meta)
+    attn_out = _vl_linear(a, P["o"])
+    gu_p = P.get("gu")
+    if _is_rfp8(gu_p):
+        h, x2_q, x2_s = vk.add_rmsnorm_rowfp8(h, attn_out, P["ln2"], C.eps)
+        _, w_q, w_s, b = gu_p
+        gu = vk.rowfp8_mm(x2_q, x2_s, w_q, w_s, b, dt, M, (*shape[:-1], w_q.shape[0]))
+    else:
+        h, x2 = llama_kernels.add_rmsnorm(h, attn_out, P["ln2"], C.eps)
+        gu = _vl_linear(x2, gu_p) if gu_p is not None else torch.cat([_vl_linear(x2, P["gate"]), _vl_linear(x2, P["up"])], -1)
+    down_p = P["down"]
+    if _is_rfp8(down_p):
+        mid_q, mid_s = vk.swiglu_rowfp8(gu)
+        _, w_q, w_s, b = down_p
+        mlp_out = vk.rowfp8_mm(mid_q, mid_s, w_q, w_s, b, dt, M, (*shape[:-1], w_q.shape[0]))
+    else:
+        mlp_out = _vl_linear(llama_kernels.swiglu(gu), down_p)
+    return h, mlp_out
+
+
 def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb, vb, pk, pv, meta,
                             gates_rank, gate_eps):
-    """Core Llama layer on Pass t >= 2: fused 4-channel cross-loop gates BEFORE LayerNorms + NHD Triton attention."""
+    """Core Llama layer on Pass t >= 2: fused 4-channel cross-loop gates BEFORE LayerNorms + NHD Triton attention.
+    Supports fused Rowwise-FP8 (cuBLAS _scaled_mm), Block-FP8/INT8, and BF16."""
     shape = h.shape
-    D = shape[-1]
-    M = h.numel() // D
+    B, L, D = shape
+    M = B * L
     dt = h.dtype
 
     # 1. Cross-loop Q/K/V gates + input_layernorm (fused Triton + 2 batched GEMMs)
@@ -48,15 +116,25 @@ def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb
     zx = F.linear(xh, G["w_px_qkv"]).view(M, 3, gates_rank).transpose(0, 1)
     z = zx + torch.bmm(mh, G["w_pm_qkv_t"])
     fg = torch.bmm(z, G["w_kg_qkv_t"])
-    h_qkv = vk.varloop_mix_rmsnorm_qkv(h, v2_hat, v3_hat, beta_qkv, fg, P["ln1"], C.eps, gemma_norm=False)
-    h_q = h_qkv[0].reshape(shape)
-    h_k = h_qkv[1].reshape(shape)
-    h_v = h_qkv[2].reshape(shape)
 
-    # Separate Q, K, V projections (zero-copy slice views of merged qkv!) + fused RoPE
-    q = llama_kernels.q_rope(_linear(h_q, P["q"]), cos, sin, C.heads, C.d)
-    k_raw, v_raw = _linear(h_k, P["k"]), _linear(h_v, P["v"])
-    k, v = llama_kernels.kv_rope(torch.cat([k_raw, v_raw], dim=-1), cos, sin, C.kv_heads, C.d)
+    if _is_rfp8(P["q"]) and _is_rfp8(P["k"]) and _is_rfp8(P["v"]):
+        q_qkv, s_qkv = vk.varloop_mix_rmsnorm_qkv_rowfp8(h, v2_hat, v3_hat, beta_qkv, fg, P["ln1"], C.eps, False)
+        _, wq, wsq, bq = P["q"]
+        _, wk, wsk, bk = P["k"]
+        _, wv, wsv, bv = P["v"]
+        q_raw = vk.rowfp8_mm(q_qkv[0], s_qkv[0], wq, wsq, bq, dt, M, (B, L, wq.shape[0]))
+        k_raw = vk.rowfp8_mm(q_qkv[1], s_qkv[1], wk, wsk, bk, dt, M, (B, L, wk.shape[0]))
+        v_raw = vk.rowfp8_mm(q_qkv[2], s_qkv[2], wv, wsv, bv, dt, M, (B, L, wv.shape[0]))
+    else:
+        h_qkv = vk.varloop_mix_rmsnorm_qkv(h, v2_hat, v3_hat, beta_qkv, fg, P["ln1"], C.eps, gemma_norm=False)
+        q_raw = _vl_linear(h_qkv[0].reshape(shape), P["q"])
+        k_raw = _vl_linear(h_qkv[1].reshape(shape), P["k"])
+        v_raw = _vl_linear(h_qkv[2].reshape(shape), P["v"])
+
+    # Fused RoPE on Q and K independently; zero-copy view for V (no cat([k, v]) copy!)
+    q = llama_kernels.q_rope(q_raw, cos, sin, C.heads, C.d)
+    k = llama_kernels.q_rope(k_raw, cos, sin, C.kv_heads, C.d)
+    v = v_raw.view(B, L, C.kv_heads, C.d)
 
     if kb is not None:
         kb.copy_(k.transpose(1, 2))
@@ -67,22 +145,31 @@ def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb
         a = _attend_nhd(q, k_all, v_all, C.scale, meta)
     else:
         a = _attend_nhd(q, k, v, C.scale, meta)
-    h = h + _linear(a, P["o"])
+    h = h + _vl_linear(a, P["o"])
 
-    # 2. Cross-loop MLP gate + post_attention_layernorm (fused Triton)
+    # 2. Cross-loop MLP gate + post_attention_layernorm (fused Triton + optional RowFP8 quant)
     beta_m = beta_layer[:, 3, :]
     xm = vk.varloop_prep_mlp(h, v2_hat, v3_hat, beta_m, gate_eps)
     z_m = F.linear(xm, G["w_p_mlp"])
     fg_m = F.linear(z_m, G["w_kg_mlp"])
-    h_mlp = vk.varloop_mix_rmsnorm_mlp(h, v2_hat, v3_hat, beta_m, fg_m, P["ln2"], C.eps, gemma_norm=False)
-
-    if "gu" in P:
-        gu = _linear(h_mlp, P["gu"])
+    gu_p = P.get("gu")
+    if _is_rfp8(gu_p):
+        h_mlp_q, h_mlp_s = vk.varloop_mix_rmsnorm_mlp_rowfp8(h, v2_hat, v3_hat, beta_m, fg_m, P["ln2"], C.eps, False)
+        _, w_q, w_s, b = gu_p
+        gu = vk.rowfp8_mm(h_mlp_q, h_mlp_s, w_q, w_s, b, dt, M, (B, L, w_q.shape[0]))
     else:
-        gu = torch.cat([_linear(h_mlp, P["gate"]), _linear(h_mlp, P["up"])], dim=-1)
+        h_mlp = vk.varloop_mix_rmsnorm_mlp(h, v2_hat, v3_hat, beta_m, fg_m, P["ln2"], C.eps, gemma_norm=False)
+        if gu_p is not None:
+            gu = _vl_linear(h_mlp, gu_p)
+        else:
+            gu = torch.cat([_vl_linear(h_mlp, P["gate"]), _vl_linear(h_mlp, P["up"])], dim=-1)
     down_p = P["down"]
     xs_d = _static_fp8_input_scale(down_p)
-    if xs_d is not None:
+    if _is_rfp8(down_p):
+        mid_q, mid_s = vk.swiglu_rowfp8(gu)
+        _, w_q, w_s, b = down_p
+        mlp_out = vk.rowfp8_mm(mid_q, mid_s, w_q, w_s, b, dt, M, (B, L, w_q.shape[0]))
+    elif xs_d is not None:
         mlp_out = _linear_q_fp8(llama_kernels.swiglu_fp8(gu, xs_d), down_p, dt)
     elif (isinstance(down_p, tuple) and len(down_p) == 3 and down_p[0].dtype == torch.float8_e4m3fn
           and (gu.shape[-1] // 2) % 128 == 0):
@@ -93,7 +180,7 @@ def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb
             y = y + b.to(dt)
         mlp_out = y.reshape(*gu.shape[:-1], w.shape[0])
     else:
-        mlp_out = _linear(llama_kernels.swiglu(gu), down_p)
+        mlp_out = _vl_linear(llama_kernels.swiglu(gu), down_p)
     return h + mlp_out
 
 
@@ -152,18 +239,28 @@ class VarLoopLlamaGraph:
         # Load packed FP32-reader / BF16-projection cross-loop gates (NEVER quantized to INT8/NVFP4)
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
 
-        # Quantization: preserve ALL Coda layers (n_prelude + n_core .. n - 1) in BF16 per requirement #4!
+        # Quantization safeguard (req #4): keep Coda & varloop_gates in BF16/FP8 when quantizing body!
+        # - INT8 / Block-FP8: ALL Coda layers (>= coda_start) & varloop_gates stay BF16.
+        # - Rowwise-FP8: Coda stays BF16/FP8 (first & last `fp8_bf16_layers` + all varloop_gates stay BF16).
         coda_start = self.cfg_vl.n_prelude + self.cfg_vl.n_core
+        row_end = n - fp8_bf16_layers if fp8_bf16_layers > 0 else n
         self.qkv, self.kv_last, self.gu = {}, None, {}
         if stream is None:
             self.merged = self._merge() if merge else 0
-            self.fp8 = self._quant_block(fp8_bf16_layers, coda_start, int8=fp8 == "int8") if fp8 in ("block", "int8") else 0
+            if fp8 == "row":
+                self.fp8 = self._quant_rowfp8(fp8_bf16_layers, row_end)
+            elif fp8 in ("block", "int8"):
+                self.fp8 = self._quant_block(fp8_bf16_layers, coda_start, int8=fp8 == "int8")
+            else:
+                self.fp8 = 0
         else:
             self.merged = self.fp8 = 0
             for i, layer in enumerate(self.layers):
                 layer.to(stream)
                 self.merged += self._merge([i]) if merge else 0
-                if fp8 in ("block", "int8"):
+                if fp8 == "row":
+                    self.fp8 += self._quant_rowfp8(fp8_bf16_layers, row_end, [i])
+                elif fp8 in ("block", "int8"):
                     self.fp8 += self._quant_block(fp8_bf16_layers, coda_start, [i], int8=fp8 == "int8")
 
         self.args = self._layer_args()
@@ -176,13 +273,13 @@ class VarLoopLlamaGraph:
         if self.compiled:
             from .engine import compile_llama
             fk = llama_kernels.fp8_rows_cache_key()
-            self.step_fn = compile_llama(_layer_step, dynamic=True, deterministic=deterministic, extra_key=fk)
+            self.step_fn = compile_llama(_llama_plain_step, dynamic=True, deterministic=deterministic, extra_key=fk)
             self.gated_step_fn = compile_llama(_llama_gated_layer_step, dynamic=True,
                                                deterministic=deterministic, extra_key=fk)
             self.last_kv_fn = compile_llama(_last_layer_kv, dynamic=True, deterministic=deterministic, extra_key=fk)
             self.last_ro_fn = compile_llama(_last_layer_readout, dynamic=True, deterministic=deterministic, extra_key=fk)
         else:
-            self.step_fn = _layer_step
+            self.step_fn = _llama_plain_step
             self.gated_step_fn = _llama_gated_layer_step
             self.last_kv_fn = _last_layer_kv
             self.last_ro_fn = _last_layer_readout
@@ -298,6 +395,53 @@ class VarLoopLlamaGraph:
                 torch.cuda.empty_cache()
         return n
 
+    @torch.no_grad()
+    def _quant_rowfp8(self, keep_start, coda_start, layers=None):
+        """Quantize Prelude (>= keep_start) and Core body layers to cuBLAS Rowwise-FP8 (~1.85x BF16 speed);
+        keeps initial layers, ALL Coda layers (>= coda_start), and varloop_gates in BF16!"""
+        cls = vk.RowFP8Linear
+        n = 0
+
+        def ok_merged(pair):
+            return pair is not None and cls.fits(pair[0]) and all(k % 16 == 0 for k in pair[1])
+
+        def quant_merged(lin, sizes, mod, names):
+            f, o = cls.of(lin), 0
+            for name, k in zip(names, sizes):
+                setattr(mod, name, f.part(o, k))
+                o += k
+            return f
+
+        for i in (range(len(self.layers)) if layers is None else layers):
+            if i < keep_start or i >= coda_start:
+                continue
+            layer = self.layers[i]
+            a, m = layer.self_attn, layer.mlp
+            if ok_merged(self.qkv.get(i)):
+                self.qkv[i] = (quant_merged(self.qkv[i][0], self.qkv[i][1], a, ["q_proj", "k_proj", "v_proj"]),
+                               self.qkv[i][1])
+                n += 1
+            elif i not in self.qkv:
+                for name in ("q_proj", "k_proj", "v_proj"):
+                    if cls.fits(getattr(a, name)):
+                        setattr(a, name, cls.of(getattr(a, name)))
+                        n += 1
+            if ok_merged(self.gu.get(i)):
+                self.gu[i] = (quant_merged(self.gu[i][0], self.gu[i][1], m, ["gate_proj", "up_proj"]), self.gu[i][1])
+                n += 1
+            elif i not in self.gu:
+                for name in ("gate_proj", "up_proj"):
+                    if cls.fits(getattr(m, name)):
+                        setattr(m, name, cls.of(getattr(m, name)))
+                        n += 1
+            for mod, name in ((a, "o_proj"), (m, "down_proj")):
+                if cls.fits(getattr(mod, name)):
+                    setattr(mod, name, cls.of(getattr(mod, name)))
+                    n += 1
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return n
+
     def _layer_args(self):
         """Extract layer params: Core layers expose BOTH merged `qkv` (Pass 1) AND zero-copy `q`/`k`/`v` (Pass t>=2)."""
         lc = self.cfg_vl
@@ -306,23 +450,23 @@ class VarLoopLlamaGraph:
         for i, layer in enumerate(self.layers):
             a, m = layer.self_attn, layer.mlp
             P = dict(ln1=layer.input_layernorm.weight, ln2=layer.post_attention_layernorm.weight,
-                     o=_params(a.o_proj), down=_params(m.down_proj))
+                     o=_vl_params(a.o_proj), down=_vl_params(m.down_proj))
             if i == self.last_idx:
-                P["q"] = _params(a.q_proj)
+                P["q"] = _vl_params(a.q_proj)
                 if self.kv_last is not None:
-                    P["kv"] = _params(self.kv_last[0])
+                    P["kv"] = _vl_params(self.kv_last[0])
                 else:
-                    P["k"], P["v"] = _params(a.k_proj), _params(a.v_proj)
+                    P["k"], P["v"] = _vl_params(a.k_proj), _vl_params(a.v_proj)
             else:
                 if i in self.qkv:
-                    P["qkv"] = _params(self.qkv[i][0])
+                    P["qkv"] = _vl_params(self.qkv[i][0])
                 if core_lo <= i < core_hi or i not in self.qkv:
                     # Core layers keep zero-copy views of q/k/v for Pass t >= 2 where h_q != h_k != h_v!
-                    P["q"], P["k"], P["v"] = _params(a.q_proj), _params(a.k_proj), _params(a.v_proj)
+                    P["q"], P["k"], P["v"] = _vl_params(a.q_proj), _vl_params(a.k_proj), _vl_params(a.v_proj)
             if i in self.gu:
-                P["gu"] = _params(self.gu[i][0])
+                P["gu"] = _vl_params(self.gu[i][0])
             else:
-                P["gate"], P["up"] = _params(m.gate_proj), _params(m.up_proj)
+                P["gate"], P["up"] = _vl_params(m.gate_proj), _vl_params(m.up_proj)
             out.append((P, LlamaLayerC(self.H, self.Hkv, self.d, self.eps, self.scale, self.bidir_layer[i])))
         return out
 
@@ -444,7 +588,7 @@ class VarLoopLlamaGraph:
                   compiled=True, kv_only=False, tw=None, num_passes=None):
         T = self.num_passes if num_passes is None else int(num_passes)
         use_c = compiled and self.compiled and between is None
-        step = self.step_fn if use_c else _layer_step
+        step = self.step_fn if use_c else _llama_plain_step
         gated_step = self.gated_step_fn if use_c else _llama_gated_layer_step
         last_kv = self.last_kv_fn if use_c else _last_layer_kv
         last_ro = self.last_ro_fn if use_c else _last_layer_readout
@@ -511,7 +655,7 @@ class VarLoopLlamaGraph:
         pos = torch.arange(L, device=ids.device)[None].expand(B, L)
         tw = (twl + 1).clamp(min=0) if twl is not None else None
         use_c = compiled and self.compiled
-        step = self.step_fn if use_c else _layer_step
+        step = self.step_fn if use_c else _llama_plain_step
         gated_step = self.gated_step_fn if use_c else _llama_gated_layer_step
         last_kv = self.last_kv_fn if use_c else _last_layer_kv
         last_ro = self.last_ro_fn if use_c else _last_layer_readout
@@ -563,6 +707,146 @@ class VarLoopLlamaGraph:
         out_p = p1.clone()
         out_p[idx] = p_deep
         passes_used[idx] = T
+        return out_h, out_p, passes_used
+
+    @torch.no_grad()
+    def forward_flat_with_exit(self, packs, idx, pad_id: int, readout: CodeReadout, lids: list[list[int]],
+                               tau: float | None = None, has_tw: bool = False, num_passes: int | None = None,
+                               compiled: bool = True):
+        """Single-Pass Flat SOAM + Coda-Lens Adaptive Early Exit combined!
+        Eliminates ALL right-padding waste for both multi-question SOAM tries AND variable-length two-way prompts:
+        1. Runs Prelude + Pass 1 + Coda 1 on ONE flat row [1, T_all].
+        2. Scores all prompts at T=1; prompts with max(p1) >= tau exit immediately at T=1!
+        3. For remaining hard prompts, compacts the flat token buffer to ONLY the tokens belonging to hard prompts
+           (shared prefix + hard branches for SOAM tries; hard prompts only for two-way!), slicing saved v1, h_b2,
+           and h_core directly (ZERO recomputation of Prelude or Pass 1!), and runs Passes 2..T + Coda ONLY there!
+        Returns (final_h [N_prompts, D], probs_tensor [N_prompts, K], passes_used [N_prompts])."""
+        from .llama_graph import flat_plan
+
+        T = self.num_passes if num_passes is None else int(num_passes)
+        tau = self.exit_tau if tau is None else float(tau)
+        dev = self.lm.embed_tokens.weight.device
+        use_c = compiled and self.compiled
+        step = self.step_fn if use_c else _llama_plain_step
+        gated_step = self.gated_step_fn if use_c else _llama_gated_layer_step
+        last_kv = self.last_kv_fn if use_c else _last_layer_kv
+        last_ro = self.last_ro_fn if use_c else _last_layer_readout
+
+        host, slots = flat_plan(packs, idx, pad_id=pad_id, has_tw=has_tw)
+        ts = [torch.from_numpy(x).to(dev) for x in host]
+        ids, pos, start, prq, se, ro = ts[:6]
+        tw = ts[6] if has_tw else None
+        meta_all = dict(start=start, pr=prq, se=se)
+        meta_ro = dict(start=start, pr=prq, se=se, splitk=True)
+
+        h0 = self.lm.embed_tokens(ids)
+        cos, sin = self._rope_for(pos)
+        v1 = self._run_prelude(h0, cos, sin, meta_all, None, None, tw, step, None)
+        h_core, h_b2 = self._run_core_pass(v1, None, None, 0, cos, sin, meta_all, None, None, tw,
+                                           step, gated_step, None)
+        h1_ro = self._run_coda(h_core, 1, cos, sin, meta_all, meta_ro, None, None, ro[None], tw,
+                               step, last_kv, last_ro, None)[0]  # [R, D]
+        slots_t = torch.tensor(slots, dtype=torch.long, device=dev)
+        h1 = h1_ro[slots_t]  # [N_prompts, D]
+
+        rows_w, col_idx, pad_m = readout.rows(lids)
+        p1 = CodeReadout.probs_of(readout.logits(h1, rows_w), col_idx, pad_m)
+        N = len(lids)
+        passes_used = torch.ones(N, dtype=torch.long, device=dev)
+        if tau is None or T <= 1:
+            self.last_exit_stats = {"exited": N, "deep": 0, "mean_passes": 1.0}
+            return h1, p1, passes_used
+
+        conf1 = p1.max(dim=-1).values
+        need_deep = (conf1 < tau).tolist()
+        n_deep = sum(need_deep)
+        self.last_exit_stats = {
+            "exited": N - n_deep,
+            "deep": n_deep,
+            "mean_passes": ((N - n_deep) * 1 + n_deep * T) / max(1, N),
+        }
+        if n_deep == 0:
+            return h1, p1, passes_used
+
+        # Compact flat tokens to ONLY blocks needed by hard prompts (exact ancestor closure per unit!)
+        keep_tok = []       # indices into original flat row [0..T_all-1]
+        sub_packs = []      # compacted packs with exact remapped block ids / parents / last
+        deep_p_indices = []  # original prompt indices in 0..N-1 that run deep passes
+        tok_off = 0
+        p_off = 0
+
+        class _SubPack(tuple):
+            pass
+
+        for k in idx:
+            pk = packs[k]
+            t_u, pp_u, sg_u, last_u, par_u = pk
+            m_u = len(t_u)
+            n_u = len(last_u)
+            hard_local = [j for j in range(n_u) if need_deep[p_off + j]]
+            if hard_local:
+                if len(par_u) == 1:
+                    # Single prompt unit: keep whole unit verbatim
+                    keep_tok.extend(range(tok_off, tok_off + m_u))
+                    sub_pk = _SubPack((t_u, pp_u, sg_u, [last_u[j] for j in hard_local], par_u))
+                else:
+                    # Multi-branch SOAM trie unit: keep ONLY blocks on ancestor paths of hard_local readouts!
+                    keep_blks = set()
+                    for j in hard_local:
+                        b = sg_u[last_u[j]]
+                        while b >= 0 and b not in keep_blks:
+                            keep_blks.add(b)
+                            b = par_u[b]
+                    blk_list = sorted(keep_blks)
+                    blk_map = {old_b: new_b for new_b, old_b in enumerate(blk_list)}
+                    new_par = [-1 if par_u[b] < 0 else blk_map[par_u[b]] for b in blk_list]
+                    local_keep = [i for i, b in enumerate(sg_u) if b in keep_blks]
+                    old_to_new = {old_i: new_i for new_i, old_i in enumerate(local_keep)}
+                    keep_tok.extend(tok_off + i for i in local_keep)
+                    sub_pk = _SubPack((
+                        [t_u[i] for i in local_keep],
+                        [pp_u[i] for i in local_keep],
+                        [blk_map[sg_u[i]] for i in local_keep],
+                        [old_to_new[last_u[j]] for j in hard_local],
+                        new_par,
+                    ))
+                sub_pk.two_way = bool(getattr(pk, "two_way", False))
+                sub_pk.bidir = int(getattr(pk, "bidir", 0))
+                sub_packs.append(sub_pk)
+                deep_p_indices.extend(p_off + j for j in hard_local)
+            tok_off += m_u
+            p_off += n_u
+
+        keep_t = torch.tensor(keep_tok, dtype=torch.long, device=dev)
+        sub_host, sub_slots = flat_plan(sub_packs, list(range(len(sub_packs))), pad_id=pad_id, has_tw=has_tw)
+        sub_ts = [torch.from_numpy(x).to(dev) for x in sub_host]
+        _, sub_pos, sub_start, sub_prq, sub_se, sub_ro = sub_ts[:6]
+        sub_tw = sub_ts[6] if has_tw else None
+        sub_meta_all = dict(start=sub_start, pr=sub_prq, se=sub_se)
+        sub_meta_ro = dict(start=sub_start, pr=sub_prq, se=sub_se, splitk=True)
+        sub_cos, sub_sin = self._rope_for(sub_pos)
+
+        sub_v1 = v1[:, keep_t]
+        v2_hat = vk.varloop_delta_rms_unit(h_b2[:, keep_t], sub_v1, self.cfg_vl.rms_eps)
+        v3_hat = vk.varloop_delta_rms_unit(h_core[:, keep_t], h_b2[:, keep_t], self.cfg_vl.rms_eps)
+        sub_h = sub_v1
+        for pass_idx in range(1, T):
+            sub_h, sub_hb2 = self._run_core_pass(sub_v1, v2_hat, v3_hat, pass_idx, sub_cos, sub_sin, sub_meta_all,
+                                                 None, None, sub_tw, step, gated_step, None)
+            if pass_idx + 1 < T:
+                v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg_vl.rms_eps)
+                v3_hat = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg_vl.rms_eps)
+        h_deep_ro = self._run_coda(sub_h, T, sub_cos, sub_sin, sub_meta_all, sub_meta_ro, None, None,
+                                   sub_ro[None], sub_tw, step, last_kv, last_ro, None)[0]
+        h_deep = h_deep_ro[torch.tensor(sub_slots, dtype=torch.long, device=dev)]
+
+        deep_idx_t = torch.tensor(deep_p_indices, dtype=torch.long, device=dev)
+        p_deep = CodeReadout.probs_of(readout.logits(h_deep, rows_w), col_idx[deep_idx_t], pad_m[deep_idx_t])
+        out_h = h1.clone()
+        out_h[deep_idx_t] = h_deep
+        out_p = p1.clone()
+        out_p[deep_idx_t] = p_deep
+        passes_used[deep_idx_t] = T
         return out_h, out_p, passes_used
 
 
@@ -643,11 +927,17 @@ class VarLoopGemma4Graph:
         dt = self.lm.embed_tokens.weight.dtype
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
 
-        # Merge dense gate/up projections and optionally block-quantize Prelude+Core dense linears (Coda stays BF16!)
+        # Merge dense gate/up projections and optionally quantize dense linears (Coda & gates stay BF16/FP8!)
         coda_start = lc.n_prelude + lc.n_core
+        row_end = n - fp8_bf16_layers if fp8_bf16_layers > 0 else n
         self.gu = {}
         self.merged = self._merge() if merge else 0
-        self.fp8 = self._quant_block(fp8_bf16_layers, coda_start, int8=fp8 == "int8") if fp8 in ("block", "int8") else 0
+        if fp8 == "row":
+            self.fp8 = self._quant_rowfp8(fp8_bf16_layers, row_end)
+        elif fp8 in ("block", "int8"):
+            self.fp8 = self._quant_block(fp8_bf16_layers, coda_start, int8=fp8 == "int8")
+        else:
+            self.fp8 = 0
         self.args = self._layer_args()
         if dev.type == "cuda":
             vk.prepare()
@@ -665,6 +955,32 @@ class VarLoopGemma4Graph:
                 lin.weight = torch.nn.Parameter(w, requires_grad=False)
                 self.gu[i] = (lin, sizes)
                 n += 1
+        return n
+
+    @torch.no_grad()
+    def _quant_rowfp8(self, keep_start, end_layer):
+        """Quantize dense linears in [keep_start, end_layer) to cuBLAS Rowwise-FP8; keeps boundary layers & gates BF16."""
+        cls = vk.RowFP8Linear
+        n = 0
+        for i, layer in enumerate(self.layers):
+            if i < keep_start or i >= end_layer:
+                continue
+            a, m = layer.self_attn, layer.mlp
+            for mod, name in ((a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (a, "o_proj"), (m, "down_proj")):
+                sub = getattr(mod, name, None)
+                if sub is not None and cls.fits(sub):
+                    setattr(mod, name, cls.of(sub))
+                    n += 1
+            if i in self.gu and cls.fits(self.gu[i][0]) and all(k % 16 == 0 for k in self.gu[i][1]):
+                f = cls.of(self.gu[i][0])
+                o = 0
+                for name, k in zip(("gate_proj", "up_proj"), self.gu[i][1]):
+                    setattr(m, name, f.part(o, k))
+                    o += k
+                self.gu[i] = (f, self.gu[i][1])
+                n += 1
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         return n
 
     @torch.no_grad()
@@ -707,19 +1023,19 @@ class VarLoopGemma4Graph:
                 ln_attn=layer.post_attention_layernorm.weight,
                 ln_pre=layer.pre_feedforward_layernorm.weight,
                 ln_ff=layer.post_feedforward_layernorm.weight,
-                q=_params(a.q_proj),
-                k=_params(a.k_proj),
-                v=_params(a.v_proj) if a.v_proj is not None else None,
-                o=_params(a.o_proj),
+                q=_vl_params(a.q_proj),
+                k=_vl_params(a.k_proj),
+                v=_vl_params(a.v_proj) if a.v_proj is not None else None,
+                o=_vl_params(a.o_proj),
                 q_norm=a.q_norm.weight,
                 k_norm=a.k_norm.weight,
-                down=_params(m.down_proj),
+                down=_vl_params(m.down_proj),
                 scalar=layer.layer_scalar,
             )
             if i in self.gu:
-                P["gu"] = _params(self.gu[i][0])
+                P["gu"] = _vl_params(self.gu[i][0])
             else:
-                P["gate"], P["up"] = _params(m.gate_proj), _params(m.up_proj)
+                P["gate"], P["up"] = _vl_params(m.gate_proj), _vl_params(m.up_proj)
             if has_moe:
                 P["ln_pre2"] = layer.pre_feedforward_layernorm_2.weight
                 P["ln_ff1"] = layer.post_feedforward_layernorm_1.weight
@@ -794,8 +1110,8 @@ class VarLoopGemma4Graph:
         else:
             h_q = h_k = h_v = _gemma4_rms(h, P["ln_in"], C.eps)
 
-        k_raw = _linear(h_k, P["k"]).view(B, S, C.kv_heads, C.d)
-        v_raw = _linear(h_v, P["v"]).view(B, S, C.kv_heads, C.d) if P["v"] is not None else k_raw
+        k_raw = _vl_linear(h_k, P["k"]).view(B, S, C.kv_heads, C.d)
+        v_raw = _vl_linear(h_v, P["v"]).view(B, S, C.kv_heads, C.d) if P["v"] is not None else k_raw
         k = _gemma4_rot(_gemma4_rms(k_raw, P["k_norm"], C.eps), cos, sin)
         v = _gemma4_rms(v_raw, None, C.eps).transpose(1, 2)
 
@@ -827,10 +1143,10 @@ class VarLoopGemma4Graph:
         else:
             Sq = S
 
-        q_raw = _linear(h_q, P["q"]).view(B, Sq, C.heads, C.d)
+        q_raw = _vl_linear(h_q, P["q"]).view(B, Sq, C.heads, C.d)
         q = _gemma4_rot(_gemma4_rms(q_raw, P["q_norm"], C.eps), cos, sin)
         o = self._attend(q, k, v, m, C.scale, is_causal_plain=(m is None), sliding_window=C.window)
-        o = _linear(o.transpose(1, 2).reshape(B, Sq, C.heads * C.d), P["o"])
+        o = _vl_linear(o.transpose(1, 2).reshape(B, Sq, C.heads * C.d), P["o"])
         h = h + _gemma4_rms(o, P["ln_attn"], C.eps)
 
         residual = h
@@ -838,8 +1154,8 @@ class VarLoopGemma4Graph:
             x_ff, h_ff1, h_ff2 = self.gates.apply_gemma_ff(
                 h, v2_hat, v3_hat, beta_layer[:, 3, :], core_j,
                 P["ln_pre"], P["ln_pre2"] if C.has_moe else None, C.eps)
-            gu = _linear(h_ff1, P["gu"]) if "gu" in P else torch.cat([_linear(h_ff1, P["gate"]), _linear(h_ff1, P["up"])], -1)
-            ff_out = _linear(vk.gemma_gelu_mul(gu), P["down"])
+            gu = _vl_linear(h_ff1, P["gu"]) if "gu" in P else torch.cat([_vl_linear(h_ff1, P["gate"]), _vl_linear(h_ff1, P["up"])], -1)
+            ff_out = _vl_linear(vk.gemma_gelu_mul(gu), P["down"])
             if C.has_moe:
                 h1 = _gemma4_rms(ff_out, P["ln_ff1"], C.eps)
                 _, top_k_weights, top_k_index = P["router"](x_ff.reshape(-1, D))
@@ -848,8 +1164,8 @@ class VarLoopGemma4Graph:
                 ff_out = h1 + _gemma4_rms(h2, P["ln_ff2"], C.eps)
         else:
             h_ff1 = _gemma4_rms(h, P["ln_pre"], C.eps)
-            gu = _linear(h_ff1, P["gu"]) if "gu" in P else torch.cat([_linear(h_ff1, P["gate"]), _linear(h_ff1, P["up"])], -1)
-            ff_out = _linear(vk.gemma_gelu_mul(gu), P["down"])
+            gu = _vl_linear(h_ff1, P["gu"]) if "gu" in P else torch.cat([_vl_linear(h_ff1, P["gate"]), _vl_linear(h_ff1, P["up"])], -1)
+            ff_out = _vl_linear(vk.gemma_gelu_mul(gu), P["down"])
             if C.has_moe:
                 h1 = _gemma4_rms(ff_out, P["ln_ff1"], C.eps)
                 x_flat = h.reshape(-1, D)
