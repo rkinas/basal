@@ -172,6 +172,8 @@ def _default_mode(model=None, revision=None):
     if torch.cuda.is_available():
         if model is not None and _recurrent(model, revision):
             return "fast" if _gdn(model, revision) and gdn_default_fast() else "eager"
+        if model is not None and _varloop(model, revision):
+            return "fast"
         if model is not None and gemma_fast_kernels() is None and _gemma4(model, revision):
             return "eager"
         return "fast"
@@ -234,6 +236,16 @@ def _gemma4(model, revision=None):
         return is_gemma4_dir(resolve(model, revision, metadata_only=True), strict=True)
     except Exception as e:  # offline without the model cached, a wrong name: the model load reports it
         _config_unreadable("_gemma4", model, e)
+        return False
+
+
+def _varloop(model, revision=None):
+    """A VarLoop looped model (varloop.json), from its metadata files; False when absent or unreadable."""
+    from .varloop import is_varloop_dir
+    try:
+        return is_varloop_dir(resolve(model, revision, metadata_only=True), strict=True)
+    except Exception as e:
+        _config_unreadable("_varloop", model, e)
         return False
 
 
@@ -1510,7 +1522,9 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         "nvfp4_scope": g("nvfp4_scope", "all") if kind == "graph" and nvfp4 and amax else None,
         "exit_heads": path_digest(g("exit_heads") or (Path(md) / "exit_heads" if md is not None else None))
         if kind == "exit" else None,
-        "early_exit_default": g("early_exit", "off") if kind == "exit" else None}
+        "early_exit_default": g("early_exit", "off") if kind == "exit" else None,
+        "varloop_passes": g("varloop_passes") if kind in ("eager", "graph") else None,
+        "varloop_exit_tau": g("varloop_exit_tau") if kind in ("eager", "graph") else None}
 
 
 def device_of(backend, device=None):
@@ -2611,11 +2625,16 @@ class Server:
             self.prepared = prepared.startup(md, fields, getattr(a, "prepared", "auto"), a.model, a.revision)
             print(f"basal: prepared start-up: {self.prepared or 'none for this GPU and version (basal-prepare writes it)'}",
                   flush=True)
+        vl_kw = {}
+        if getattr(a, "varloop_passes", None) is not None:
+            vl_kw["varloop_passes"] = a.varloop_passes
+        if getattr(a, "varloop_exit_tau", None) is not None:
+            vl_kw["varloop_exit_tau"] = a.varloop_exit_tau
         if kind == "eager":
             self.backend = EagerBackend(md, a.dtype, device=a.device, media=getattr(a, "media", "off") == "on",
                                         forward=getattr(a, "eager_forward", None),
                                         ple_offload=getattr(a, "ple_offload", "off") == "on",
-                                        attn=getattr(a, "eager_attn", "math"), adapter=self.adapter)
+                                        attn=getattr(a, "eager_attn", "math"), adapter=self.adapter, **vl_kw)
         elif kind == "exit":
             self.backend = ExitGraphBackend(md, a.dtype, quant, compile=comp, heads_dir=a.exit_heads,
                                             default_policy=a.early_exit, attn=attn, merge=merge_arg(a.merge))
@@ -2672,7 +2691,8 @@ class Server:
                                         adapter=self.adapter, **state_disk_args(a),
                                         **({"fp8_experimental": True} if self.fp8_experimental else {}),
                                         **({"llama_graph": getattr(a, "llama_graph", "off")}
-                                           if getattr(a, "llama_graph", "off") != "off" else {}))
+                                           if getattr(a, "llama_graph", "off") != "off" else {}),
+                                        **vl_kw)
             if getattr(a, "state_cache_lock", "off") == "on":  # before lane() copies the backend
                 self.backend.state_cache_lock = True
         self.lanes = None  # --lanes N: the backend and N - 1 copies (GraphBackend.lane), each serving one request
@@ -4506,6 +4526,12 @@ def add_engine_args(ap):
                     help="CUDA graph engine, Llama / Bielik 3.0 models (opt-in, 3.0.1): pure-Triton LlamaGraph with "
                          "Single-Pass Flat SOAM, fused Triton layer ops, last-layer readout slicing, two-way reading "
                          "(basal.json \"two_way\"), lossless FP8 merging, and block-FP8/INT8 (off: 3.0.0)")
+    ap.add_argument("--varloop-passes", dest="varloop_passes", type=int, default=None,
+                    help="VarLoop looped models (varloop.json, 3.0.3): number of core passes T (default: model's "
+                         "varloop.json default_passes, 1..max_passes)")
+    ap.add_argument("--varloop-exit-tau", dest="varloop_exit_tau", type=float, default=None,
+                    help="VarLoop Coda-Lens early exit threshold tau in [0, 1] (3.0.3): exit after Pass 1 when "
+                         "max(softmax(logits_codes)) >= tau, skipping Passes 2..T (default: off)")
     ap.add_argument("--compile-scope", dest="compile_scope", choices=["model", "layer"], default="model",
                     help="CUDA graph engine, Llama models, compiled modes: torch.compile the transformers model as a "
                          "whole (model) or each decoder layer, one compiled layer function for all of them (layer: "

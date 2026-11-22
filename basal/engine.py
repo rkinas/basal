@@ -178,11 +178,12 @@ class EagerBackend(Capable):
     lock = threading.Lock()
     media_lock = threading.Lock()
     g4 = None  # basal/gemma4.py: the own Gemma 4 forward (shared prefixes, answer rows), None = the transformers forward
+    varloop = None  # basal/varloop.py: VarLoop looped transformer forward (Llama or Gemma 4 MoE)
     sdpa_kernels = None  # eager_sdpa_kernels: the SDPA kernels of the transformers forward (None: every enabled one)
     fla_configs = None  # Qwen3.5 on CUDA: fla's kernel configs "pinned" or "timed" (gdn_graph.eager_fla_configs)
 
     def __init__(self, model_dir, dtype="bfloat16", device=None, media=False, forward=None, ple_offload=False,
-                 attn="math", adapter=None):
+                 attn="math", adapter=None, varloop_passes=None, varloop_exit_tau=None):
         why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
         if why:
             raise ValueError(f"{model_dir}: {why}")
@@ -231,7 +232,17 @@ class EagerBackend(Capable):
             from .gdn_graph import torch_kernels_off_cuda
             torch_kernels_off_cuda(self.model)
         from .gemma4 import is_gemma4
-        if is_gemma4(self.model):
+        from .varloop import VarLoopForward, is_varloop_dir
+        if is_varloop_dir(model_dir):
+            if is_gemma4(self.model):
+                torch.backends.cuda.enable_flash_sdp(False)
+                torch.backends.cuda.enable_mem_efficient_sdp(False)
+                torch.backends.cuda.enable_cudnn_sdp(False)
+            from .llama_graph import bidir_layers_of
+            self.varloop = VarLoopForward(self.model, model_dir, num_passes=varloop_passes,
+                                          exit_tau=varloop_exit_tau, two_way=two_way, prefix=prefix,
+                                          bidir_layers=bidir_layers_of(model_dir))
+        elif is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni
             # kernel check 2026-10-07: expanded keys / values at query lengths = 1 mod 32, pytorch/pytorch#191937, as
             # the transformers forward passes max's one global KV head); the math kernel equals eager attention there
@@ -247,10 +258,10 @@ class EagerBackend(Capable):
                 from .gemma4 import Gemma4Forward, attention_plan
                 self.g4 = Gemma4Forward(self.model, attn=attention_plan(attn), two_way=two_way, option_isolation=iso,
                                         prefix=prefix)
-        if prefix and self.g4 is None:
+        if prefix and self.g4 is None and self.varloop is None:
             raise SystemExit(f"{model_dir}: prefix-bidirectional reading (basal.json \"prefix_bidir\") runs in the "
                              "engine's own Gemma 4 forward only (a Gemma 4 model, --eager-forward basal)")
-        if two_way and self.g4 is None:
+        if two_way and self.g4 is None and self.varloop is None:
             raise SystemExit(f"{model_dir}: two-way reading (basal.json \"two_way\") runs in the engine's own Gemma 4 "
                              "forward only (a Gemma 4 model, --eager-forward basal); a Llama model's in the CUDA graph "
                              "engine with --llama-graph on")
@@ -299,7 +310,7 @@ class EagerBackend(Capable):
     MAX_BATCH_TOKENS = 16384
 
     def run(self, prompts, ids_list):
-        if self.g4 is not None:
+        if self.g4 is not None or self.varloop is not None:
             return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
         with self.lock:
             return self._run(prompts, ids_list)
@@ -400,6 +411,9 @@ class EagerBackend(Capable):
         return self._code_readout().probs_each(h, ids_list)
 
     def run_shared(self, groups, policy=None):
+        if self.varloop is not None:
+            with self.lock, torch.no_grad():
+                return self.varloop.run_groups([(self.encode(g[0]), g[1]) for g in groups])
         if self.g4 is not None:  # Gemma 4: the shared prefix of each group once (SOAM)
             with self.lock, torch.no_grad():
                 kw = dict(cuts=[g[2] if len(g) > 2 else None for g in groups]) if self.g4.prefix else {}
@@ -1240,7 +1254,8 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
     no two-way forward here), and none of the options that share or cache a state prefix or pack prompts back to
     back."""
     from .gemma4_graph import is_gemma4_dir
-    if not is_gemma4_dir(model_dir):
+    from .varloop import is_varloop_dir
+    if not is_gemma4_dir(model_dir) and not is_varloop_dir(model_dir):
         if not is_llama_dir(model_dir):
             return "two-way reading (basal.json \"two_way\") runs for Gemma 4 and Llama models only"
         if llama_graph != "on":
@@ -1349,6 +1364,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
     --fp8-bf16-layers, --quant-load, --attn, --batches compact and --gemma-attn. -> GraphOptions, the values the engine
     then applies."""
     from . import gemma4_graph
+    from .varloop import is_varloop_dir
+    varloop_m = is_varloop_dir(model_dir)
     if llama_graph not in ("on", "off"):
         raise ValueError(f"--llama-graph {llama_graph!r}: on or off")
     what = recurrent_layers(model_dir)
@@ -1385,18 +1402,18 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         what = "FP8 / NVFP4 weights" if quant or ckpt else "Gemma 4" if gemma else "--lean" if lean else None
         if what:
             raise ValueError(f"--compile-scope layer: the bf16 Llama forward only, not {what}")
-    fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma, ckpt)
-    if fp8_scaling == "block" and (quant != "fp8" or (not gemma and llama_graph != "on")):
+    fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma or varloop_m, ckpt)
+    if fp8_scaling == "block" and (quant != "fp8" or (not gemma and llama_graph != "on" and not varloop_m)):
         raise ValueError("--fp8-scaling block: --mode fp8 with basal-omni (Gemma 4) only")
     if fp8_bf16_layers is not None and fp8_bf16_layers < 0:
         raise ValueError(f"--fp8-bf16-layers {fp8_bf16_layers}: give 0 or more layers")
-    if gemma and (fp8_scaling == "block" or quant in ("nvfp4", "int8")):
+    if gemma and not varloop_m and (fp8_scaling == "block" or quant in ("nvfp4", "int8")):
         why = omni_quant_refused(model_dir, quant, nvfp4_amax)
         if why:
             raise ValueError(why)
-    if quant == "int8" and not gemma and llama_graph != "on":
+    if quant == "int8" and not gemma and llama_graph != "on" and not varloop_m:
         raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4)")
-    why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma, ckpt, llama_graph)
+    why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma or varloop_m, ckpt, llama_graph)
     if why:
         raise ValueError(why)
     # the kernel of the causal forwards (--attn; auto keeps FlashAttention 2 for FP8 GEMMs; Gemma 4 picks its own)
@@ -1799,6 +1816,7 @@ class GraphBackend(EagerBackend):
     state_cache = None            # StateCache: keys / values of request states, reused across requests
     gemma = None                  # basal/gemma4_graph.py: the forward of a Gemma 4 model (basal-omni)
     llama = None                  # basal/llama_graph.py: pure-Triton Llama / Bielik 3.0 forward (--llama-graph on)
+    varloop_graph = None          # basal/varloop_graph.py: VarLoop looped transformer GPU graph engine (3.0.3)
     llama_flat = False            # Single-Pass Flat SOAM via LlamaGraph.forward_flat
     LLAMA_FLAT_READS = [8, 32, 128]
     _staging = None               # persistent pinned host staging ring (llama_kernels.HostStaging)
@@ -1836,7 +1854,7 @@ class GraphBackend(EagerBackend):
                  readout_layer="off", template="off", gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS,
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
-                 state_cache_match="prefix", llama_graph="off"):
+                 state_cache_match="prefix", llama_graph="off", varloop_passes=None, varloop_exit_tau=None):
         if compile:
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
@@ -1887,7 +1905,11 @@ class GraphBackend(EagerBackend):
         self.dev = (torch.device("cuda", torch.cuda.current_device()) if quant_load == "cpu"
                     else next(self.model.parameters()).device)
         self.prefill = PREFILL
-        if gemma4_graph.is_gemma4(self.model):
+        from .varloop import is_varloop_dir
+        if is_varloop_dir(model_dir):
+            self._varloop_graph_init(model_dir, merge, quant, compile, fp8_scaling, fp8_bf16_layers,
+                                     varloop_passes, varloop_exit_tau)
+        elif gemma4_graph.is_gemma4(self.model):
             self._gemma_init(gemma_attn, quant, compile, merge, fp8_scaling, fp8_bf16_layers, nvfp4_amax, nvfp4_scope,
                              global_attn)
         elif global_attn != "flex":
@@ -1907,6 +1929,11 @@ class GraphBackend(EagerBackend):
             self.compact_kernel = "llama_triton"
             self.readout_layer = True
             self.llama_flat = True
+        elif self.varloop_graph is not None:
+            self.compact = False
+            self.compact_kernel = "varloop_gemma4"
+            self.readout_layer = True
+            self.llama_flat = False
         else:
             # compact rows need a varlen kernel: FlashAttention 3's (Hopper; auto: compact where it runs; Gemma 4 with its
             # fa3 kernels: FA3 varlen in the sliding layers, a flex block mask per prompt in the 512-wide global ones), or,
@@ -1956,8 +1983,8 @@ class GraphBackend(EagerBackend):
             self._template_prefixes(model_dir)
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs = {}
-        if warm:
-            self.warm()  # (sets one_forward before its long-shape warm-up)
+        if warm and not (self.varloop_graph is not None and self.llama is None):
+            self.warm()  # (sets one_forward before its long-shape warm-up; Gemma 4 MoE _grouped_mm skips graph capture)
         if not (warm and self.__dict__.get("one_forward")):
             self.one_forward = self._one_forward_tokens()
         self._shape_line()
@@ -2064,6 +2091,54 @@ class GraphBackend(EagerBackend):
         self.fwd, self.fwd_sfx = self.gemma.forward, self.gemma.forward_suffix
         self.flex = all(k != "math" for k in self.gemma.kernels.values())
 
+    def _varloop_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto",
+                            fp8_bf16_layers=FP8_BF16_LAYERS, varloop_passes=None, varloop_exit_tau=None):
+        """VarLoop (basal-cortex) GPU Graph Engine (3.0.3): supports both Llama (Bielik-4.5B) and Gemma 4 26B-A4B MoE
+        with fused Triton cross-loop gates, independent per-pass KV cache, two-way reading, Coda-Lens early exit,
+        and body quantization keeping Coda & varloop_gates in BF16."""
+        from . import gemma4_graph, llama_graph as lg, llama_kernels, varloop_graph as vg
+        block = quant == "fp8" and fp8_scaling == "block"
+        int8 = quant == "int8"
+        bidir_layers = lg.bidir_layers_of(model_dir)
+        if gemma4_graph.is_gemma4(self.model):
+            for name in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
+                if getattr(self.model.model, name, None) is not None:
+                    setattr(self.model.model, name, None)
+            if self.quant_load == "cpu":
+                self.model = self.model.to(self.dev)
+            torch.cuda.empty_cache()
+            do_merge = merge is not False
+            self.varloop_graph = vg.VarLoopGemma4Graph(
+                self.model, model_dir, num_passes=varloop_passes, exit_tau=varloop_exit_tau,
+                merge=do_merge, fp8="block" if block else "int8" if int8 else None,
+                fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers)
+            self.softcap = self.varloop_graph.softcap
+            self.merged = self.varloop_graph.merged
+            self.lean = None
+            self.flex = False
+            self.fwd = self.varloop_graph.forward
+            self.fwd_sfx = self.varloop_graph.forward_suffix
+        else:
+            stream = None
+            if self.quant_load == "cpu":
+                stream = self.dev
+                gemma4_graph.move_except(self.model, stream, self.model.model.layers)
+            do_merge = (merge is True) or (merge == "auto" and not (quant and not (block or int8)))
+            self.varloop_graph = vg.VarLoopLlamaGraph(
+                self.model, model_dir, num_passes=varloop_passes, exit_tau=varloop_exit_tau,
+                compile=bool(compile), merge=do_merge,
+                fp8="block" if block else "int8" if int8 else None,
+                fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
+                stream=stream, deterministic=quant == "fp8")
+            self.llama = self.varloop_graph
+            self.merged = self.varloop_graph.merged
+            self.lean = None
+            self.flex = True
+            self.fwd = self.varloop_graph.forward
+            self.fwd_sfx = self.varloop_graph.forward_suffix
+            self.fwd_c = self.varloop_graph.forward_compact
+            self._staging = llama_kernels.HostStaging(self.dev)
+
     def _llama_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS):
         """Pure-Triton LlamaGraph (--llama-graph on, 3.0.1): Single-Pass Flat SOAM, fused Triton layer ops,
         last-layer readout slicing, two-way reading (basal.json "two_way"; its prefix_bidir / dual rows are not
@@ -2137,16 +2212,25 @@ class GraphBackend(EagerBackend):
     @property
     def _dtype(self):
         """The dtype of the model body (its token embeddings)."""
-        m = self.gemma.lm if self.gemma is not None else self.model.model
+        if self.gemma is not None:
+            m = self.gemma.lm
+        elif self.varloop_graph is not None:
+            m = self.varloop_graph.lm
+        else:
+            m = self.model.model
         return m.embed_tokens.weight.dtype
 
     def _alloc_kv(self):
         """The keys / values buffer that pass 1 writes and pass 2 reads: per layer, room for the largest plain graph
         and for the largest pass-2 graph's rows over the longest root. kv_shapes: (kv heads, head size) per layer
-        with its own keys and values (Gemma 4: per layer type; its KV-shared layers read those of an earlier layer)."""
+        with its own keys and values (Gemma 4: per layer type; its KV-shared layers read those of an earlier layer;
+        VarLoop: independent per-pass logical KV slots L_pre + T * L_core + L_coda)."""
         self._pin_memory()
         if self.gemma is not None:
             self.kv_shapes = list(self.gemma.kv_shapes)
+            self._fit_grid()
+        elif self.varloop_graph is not None:
+            self.kv_shapes = list(self.varloop_graph.kv_shapes)
             self._fit_grid()
         else:
             cfg = self.model.config
@@ -2317,7 +2401,7 @@ class GraphBackend(EagerBackend):
         and the reserve free."""
         self._deferred = {}  # key -> (function, static inputs), in warm-up order
         self._warmed, self._cold, self.cold_retries = {}, set(), 0
-        if self.llama_flat:
+        if self.llama_flat and not (self.varloop_graph is not None and self.varloop_graph.exit_tau is not None):
             for R in self.LLAMA_FLAT_READS:
                 for T in self.COMPACT_LENS:
                     if T >= R:
@@ -2591,7 +2675,8 @@ class GraphBackend(EagerBackend):
         layers keep their window). Ultra: 32k tokens on an 80 GB H100."""
         if self.dev.type != "cuda":
             return 1 << 30
-        cfg = self.gemma.cfg if self.gemma is not None else self.model.config
+        cfg = (self.gemma.cfg if self.gemma is not None
+               else self.varloop_graph.cfg if self.varloop_graph is not None else self.model.config)
         b = self._dtype.itemsize
         kept = self.gemma.kv_lens(1 << 30) if self.gemma is not None else [1 << 30] * len(self.kv_shapes)
         kv = sum(2 * H * D * b for (H, D), t in zip(self.kv_shapes, kept) if t >= 1 << 30)
@@ -2963,9 +3048,9 @@ class GraphBackend(EagerBackend):
         if key in self.graphs:
             return self.graphs[key]
         ids = torch.full((b, L), self.tok.pad_token_id, dtype=torch.long, device=self.dev)
-        if self.gemma is not None or self.llama is not None:
+        if self.gemma is not None or self.llama is not None or self.varloop_graph is not None:
             ro = torch.zeros((b, 1), dtype=torch.long, device=self.dev)
-            eng = self.gemma if self.gemma is not None else self.llama
+            eng = self.gemma if self.gemma is not None else (self.llama if self.llama is not None else self.varloop_graph)
             if self.two_way or self.pb:  # and each row's last token read both ways (_Rows.twl), else -1
                 twl = torch.full((b,), -1, dtype=torch.long, device=self.dev)
                 return self._capture(key, lambda i, kv, r, w: eng.forward(i, kv, r, twl=w), ids,
@@ -3042,6 +3127,8 @@ class GraphBackend(EagerBackend):
 
     @property
     def _hidden_size(self):
+        if self.varloop_graph is not None:
+            return self.varloop_graph.cfg.hidden_size
         return self.model.config.hidden_size
 
     def _pass2_max(self, size):
@@ -3181,7 +3268,25 @@ class GraphBackend(EagerBackend):
         """Single-prompt units -> hidden states at their readout positions (a plain graph, or an eager forward without
         a mask when longer than the largest plain graph)."""
         n = max(len(packs[k][0]) for k in idx)
-        if n > self.PLAIN_LENS[-1]:
+        if n > self.PLAIN_LENS[-1] or (self.varloop_graph is not None and self.llama is None):
+            if self.varloop_graph is not None and self.llama is None and len(idx) >= 1:
+                b = len(idx)
+                h_ids, _, _, rows, cols, _ = self._host_rows(packs, idx, b, n)
+                h_ro = np.zeros((b, 1), dtype=np.int64)
+                for r, c in zip(rows, cols):
+                    h_ro[r, 0] = c
+                has_tw = any(getattr(packs[k], "two_way", False) or getattr(packs[k], "bidir", 0) for k in idx)
+                twl = None
+                if has_tw:
+                    h_tw = np.full(b, -1, dtype=np.int64)
+                    for r, c in zip(rows, cols):
+                        if getattr(packs[idx[r]], "two_way", False):
+                            h_tw[r] = c
+                        elif getattr(packs[idx[r]], "bidir", 0):
+                            h_tw[r] = packs[idx[r]].bidir - 1
+                    twl = self._to_dev(torch.from_numpy(h_tw))
+                out = self.varloop_graph.forward(self._to_dev(h_ids), ro=self._to_dev(torch.from_numpy(h_ro)), twl=twl)
+                return out[self._to_dev(torch.tensor(rows)), 0]
             assert len(idx) == 1
             t, _, _, last, _ = packs[idx[0]]
             both = getattr(packs[idx[0]], "twl", -1) >= 0  # read two-way, or a prefix read both ways
@@ -3192,7 +3297,7 @@ class GraphBackend(EagerBackend):
                 torch.cuda.empty_cache()
                 return h
             try:
-                if self.gemma is not None or self.llama is not None:  # a single prompt reads out at its last token
+                if self.gemma is not None or self.llama is not None or self.varloop_graph is not None:  # a single prompt reads out at its last token
                     tw = self._to_dev(torch.tensor([packs[idx[0]].twl])) if both else None
                     return self._forward(self._to_dev(torch.tensor([t])), ro=self._to_dev(torch.tensor([[last[0]]])),
                                          twl=tw)[0, [0] * len(last)]
@@ -3698,7 +3803,7 @@ class GraphBackend(EagerBackend):
         into single-pass flat rows."""
         packs = [u[0] for u in units]
         out = []
-        if self.llama_flat:
+        if self.llama_flat and not (self.varloop_graph is not None and self.varloop_graph.exit_tau is not None):
             # Single prompts always run in flat rows; branched units run in flat rows when state_cache is off
             # (when state_cache is on, branched units use 2-pass so roots are stored/reused in StateCache).
             flat_u = [k for k, pk in enumerate(packs)
@@ -3820,6 +3925,43 @@ class GraphBackend(EagerBackend):
         with torch.cuda.stream(self.stream) if self.stream is not None else nullcontext():
             return self._run_shared(groups, done)
 
+    def _varloop_exit_probs(self, packs, idx, lids):
+        """Batched Coda-Lens adaptive early exit for plain / two-way VarLoop units -> probs tensor [len(lids), K]."""
+        b = len(idx)
+        L = max(len(packs[k][0]) for k in idx)
+        h_ids, _, _, rows, cols, _ = self._host_rows(packs, idx, b, L)
+        ids = self._to_dev(h_ids)
+        h_ro = np.zeros((b, 1), dtype=np.int64)
+        for r, c in zip(rows, cols):
+            h_ro[r, 0] = c
+        ro = self._to_dev(torch.from_numpy(h_ro))
+        has_tw = any(getattr(packs[k], "two_way", False) or getattr(packs[k], "bidir", 0) for k in idx)
+        twl = None
+        if has_tw:
+            h_tw = np.full(b, -1, dtype=np.int64)
+            for r, c in zip(rows, cols):
+                if getattr(packs[idx[r]], "two_way", False):
+                    h_tw[r] = c
+                elif getattr(packs[idx[r]], "bidir", 0):
+                    h_tw[r] = packs[idx[r]].bidir - 1
+            twl = self._to_dev(torch.from_numpy(h_tw))
+        # Each unit may have duplicate prompts sharing the same readout position; take first lids per row for exit check
+        row_lids = []
+        off = 0
+        counts = []
+        for k in idx:
+            n_u = len(packs[k][3])
+            counts.append(n_u)
+            row_lids.append(lids[off])
+            off += n_u
+        h_out, _, _ = self.varloop_graph.forward_with_exit(
+            ids, ro, self._code_readout(), row_lids, twl=twl)
+        if any(c != 1 for c in counts):
+            row_idx = self._to_dev(torch.tensor(rows, dtype=torch.long))
+            h_out = h_out[row_idx]
+        W, col_idx, pad_m = self._rows(lids)
+        return CodeReadout.probs_of(self._code_logits(h_out, W), col_idx, pad_m)
+
     def _run_shared(self, groups, done):
         units = self._units(groups)
         packs = [u[0] for u in units]
@@ -3835,27 +3977,31 @@ class GraphBackend(EagerBackend):
         try:
             for idx, kind in self._forwards(units, hits):
                 with self._launch:  # the static buffers of a graph are shared by concurrent calls
-                    if kind == "llama_flat":
-                        h = self._llama_flat_hidden(packs, idx)
-                    elif kind == "compact":
-                        h = self._compact_hidden(packs, idx)
-                    elif kind == "plain":
-                        h = self._plain_hidden(packs, idx)
+                    if (kind == "plain" and self.varloop_graph is not None
+                            and self.varloop_graph.exit_tau is not None):
+                        p = self._varloop_exit_probs(packs, idx, [x for k in idx for x in units[k][1]])
                     else:
-                        sid, reads = share.get(idx[0], (None, False)) if len(idx) == 1 else (None, False)
-                        root = None
-                        if sid is not None:
-                            left[sid] -= reads
-                            root = kept[sid] if reads and sid in kept else {} if left[sid] else None
-                        cache = () if keys is None else ([keys[k] for k in idx], [hits.get(k) for k in idx])
-                        if root is None:
-                            h = self._tree_hidden(packs, idx, *cache)
+                        if kind == "llama_flat":
+                            h = self._llama_flat_hidden(packs, idx)
+                        elif kind == "compact":
+                            h = self._compact_hidden(packs, idx)
+                        elif kind == "plain":
+                            h = self._plain_hidden(packs, idx)
                         else:
-                            h = self._tree_hidden(packs, idx, *(cache or (None, None)), root)
-                        if sid is not None:
-                            self._keep_root(sid, root, kept, held, left[sid], packs[idx[0]][2].index(1))
-                    W, cols, pad = self._rows([x for k in idx for x in units[k][1]])
-                    p = CodeReadout.probs_of(self._code_logits(h, W), cols, pad)
+                            sid, reads = share.get(idx[0], (None, False)) if len(idx) == 1 else (None, False)
+                            root = None
+                            if sid is not None:
+                                left[sid] -= reads
+                                root = kept[sid] if reads and sid in kept else {} if left[sid] else None
+                            cache = () if keys is None else ([keys[k] for k in idx], [hits.get(k) for k in idx])
+                            if root is None:
+                                h = self._tree_hidden(packs, idx, *cache)
+                            else:
+                                h = self._tree_hidden(packs, idx, *(cache or (None, None)), root)
+                            if sid is not None:
+                                self._keep_root(sid, root, kept, held, left[sid], packs[idx[0]][2].index(1))
+                        W, cols, pad = self._rows([x for k in idx for x in units[k][1]])
+                        p = CodeReadout.probs_of(self._code_logits(h, W), cols, pad)
                     if cuda:
                         host = torch.empty(p.shape, dtype=p.dtype, pin_memory=True)
                         host.copy_(p, non_blocking=True)

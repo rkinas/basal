@@ -196,6 +196,8 @@ def cases(tmp_path):
         "think_max_len": pair(think, "--think-max-len", "4096"),
         "calibration": pair(on("eager"), "--calibration", str(cal_b)),
         "no_calibration": pair(on("eager"), "--no-calibration"),
+        "varloop_passes": pair(on("eager"), "--varloop-passes", "2"),
+        "varloop_exit_tau": pair(on("eager"), "--varloop-exit-tau", "0.9"),
     }
 
 
