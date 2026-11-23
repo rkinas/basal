@@ -43,10 +43,8 @@ def _build():
     import triton.language as tl
     from torch.library import triton_op, wrap_triton
 
-    @triton.jit
-    def _tanh(x):
-        # Exact fp32 tanh without external libdevice symbols; bounded in [-1, 1] for all finite x.
-        return 2.0 * tl.sigmoid(2.0 * x) - 1.0
+    # Note: tanh is inlined as (2.0 * tl.sigmoid(2.0 * x) - 1.0) inside each kernel because
+    # TorchInductor's compile-worker subprocess serializes kernel ASTs without closure helpers.
 
     @triton.jit
     def _rms_unit_k(X_ptr, A_ptr, Y_ptr, M, D, eps, HAS_ANCHOR: tl.constexpr, BLOCK_D: tl.constexpr):
@@ -111,8 +109,8 @@ def _build():
         fg_base = (c * M + row) * (2 * D) + offs
         f = tl.load(FG_ptr + fg_base, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(FG_ptr + fg_base + D, mask=mask, other=0.0).to(tl.float32)
-        fz = _tanh(f).to(dt).to(tl.float32)
-        gz = _tanh(g).to(dt).to(tl.float32)
+        fz = (2.0 * tl.sigmoid(2.0 * f) - 1.0).to(dt).to(tl.float32)
+        gz = (2.0 * tl.sigmoid(2.0 * g) - 1.0).to(dt).to(tl.float32)
         mixed = ((1.0 - fz) * x + gz * m).to(dt).to(tl.float32)
 
         var = tl.sum(mixed * mixed, axis=0) / D
@@ -171,8 +169,8 @@ def _build():
         fg_base = row * (2 * D) + offs
         f = tl.load(FG_ptr + fg_base, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(FG_ptr + fg_base + D, mask=mask, other=0.0).to(tl.float32)
-        fz = _tanh(f).to(dt).to(tl.float32)
-        gz = _tanh(g).to(dt).to(tl.float32)
+        fz = (2.0 * tl.sigmoid(2.0 * f) - 1.0).to(dt).to(tl.float32)
+        gz = (2.0 * tl.sigmoid(2.0 * g) - 1.0).to(dt).to(tl.float32)
         mixed_dt = ((1.0 - fz) * x + gz * m).to(dt)
         if WRITE_RAW:
             tl.store(RAW_ptr + base, mixed_dt, mask=mask)
@@ -202,7 +200,7 @@ def _build():
         u = tl.load(GU_ptr + row * (2 * I) + I + offs, mask=mask, other=0.0).to(tl.float32)
         # gelu_pytorch_tanh: 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))
         c = 0.7978845608028654 * (g + 0.044715 * g * g * g)
-        act = (0.5 * g * (1.0 + _tanh(c))).to(Y_ptr.dtype.element_ty).to(tl.float32)
+        act = (0.5 * g * (1.0 + (2.0 * tl.sigmoid(2.0 * c) - 1.0))).to(Y_ptr.dtype.element_ty).to(tl.float32)
         y = (act * u).to(Y_ptr.dtype.element_ty)
         tl.store(Y_ptr + row * I + offs, y, mask=mask)
 
@@ -305,8 +303,8 @@ def _build():
         fg_base = (c * M + row) * (2 * D) + offs
         f = tl.load(FG_ptr + fg_base, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(FG_ptr + fg_base + D, mask=mask, other=0.0).to(tl.float32)
-        fz = _tanh(f).to(dt).to(tl.float32)
-        gz = _tanh(g).to(dt).to(tl.float32)
+        fz = (2.0 * tl.sigmoid(2.0 * f) - 1.0).to(dt).to(tl.float32)
+        gz = (2.0 * tl.sigmoid(2.0 * g) - 1.0).to(dt).to(tl.float32)
         mixed = ((1.0 - fz) * x + gz * m).to(dt).to(tl.float32)
 
         var = tl.sum(mixed * mixed, axis=0) / D
@@ -345,8 +343,8 @@ def _build():
         fg_base = row * (2 * D) + offs
         f = tl.load(FG_ptr + fg_base, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(FG_ptr + fg_base + D, mask=mask, other=0.0).to(tl.float32)
-        fz = _tanh(f).to(dt).to(tl.float32)
-        gz = _tanh(g).to(dt).to(tl.float32)
+        fz = (2.0 * tl.sigmoid(2.0 * f) - 1.0).to(dt).to(tl.float32)
+        gz = (2.0 * tl.sigmoid(2.0 * g) - 1.0).to(dt).to(tl.float32)
         mixed = ((1.0 - fz) * x + gz * m).to(dt).to(tl.float32)
 
         var = tl.sum(mixed * mixed, axis=0) / D
