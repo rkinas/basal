@@ -43,7 +43,7 @@ application that installs `basal-sdk` alone imports `basal_sdk` (`from basal_sdk
 `uv pip install -e .` installs both; with pip, name both: `pip install -e ./clients/python -e .`
 ([INSTALL](INSTALL.md#python-client)).
 
-From 3.0.0 each release is published from its tag: `basal-engine` and `basal-sdk` on PyPI, the TypeScript client
+From 3.0.3 each release is published from its tag: `basal-engine` and `basal-sdk` on PyPI, the TypeScript client
 `basal-client` on npm, and the `basal-serve` container image as `ghcr.io/rkinas/basal-serve:<version>` (also built
 from the repository's `Dockerfile`: [INSTALL](INSTALL.md#nvidia-gpu-in-a-container)).
 
