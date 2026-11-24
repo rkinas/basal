@@ -18,7 +18,7 @@ empty package). (`basal` on PyPI is an unrelated project.)
 ```bash
 uv pip uninstall basal                     # or: pip uninstall basal
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.2.tar.gz"
+uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
 ```
 
 **`--mode fast` needs a C compiler on the host**, as in 2.x: Triton builds the launcher of its kernels with it. 3.0

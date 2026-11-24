@@ -137,7 +137,7 @@ NVIDIA GPU, with [uv](https://docs.astral.sh/uv/) in a fresh environment:
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.2.tar.gz"
+uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
 basal-serve --model Remek/basal-omni-1.0-mini --mode fast --port 8000
 ```
 
@@ -153,7 +153,7 @@ Apple Silicon, with the native arm64 Python (`--python 3.12` can take an x86_64 
 ```bash
 uv python install cpython-3.12-macos-aarch64-none
 uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-env && source ~/basal-env/bin/activate
-uv pip install "basal-engine[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.2.tar.gz"
+uv pip install "basal-engine[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
 basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
 ```
 
@@ -219,7 +219,7 @@ The basal-omni models answer the same questions; with `--media on` a request may
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal-engine[media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.2.tar.gz"
+uv pip install "basal-engine[media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
 basal-serve --model Remek/basal-omni-1.0-mini --mode eager --media on --port 8000   # or Remek/basal-omni-1.0-max
 ```
 
@@ -235,7 +235,7 @@ a stdio bridge for hosts that start local processes. Protect HTTP and MCP reques
 `127.0.0.1` ([SERVING](docs/SERVING.md#api-access), [MCP](docs/MCP.md)).
 
 ```bash
-uv pip install "basal-engine[fp8,mcp] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.2.tar.gz"
+uv pip install "basal-engine[fp8,mcp] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
 basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --host 127.0.0.1 --port 8000 --mcp on
 claude mcp add --transport http basal http://127.0.0.1:8000/mcp     # Claude Code; other hosts take the same URL
 ```
