@@ -18,12 +18,18 @@ The Gemma maintenance fixes protect cached text history, media certification, lo
 
 ## Launch models
 
-[PLACEHOLDER: the launch line-up, from the model cards: basal-3.0 (Bielik) and basal-omni-2.0 (Gemma) repos, sizes, and the -FP8 / -GGUF / -MLX ports. The earlier six-model plan table is kept below until then.]
+Two model families are served by basal 3.0.3. Each port is built from the model in its row.
 
-The 3.0 release plans six models. The final basal-omni-2.0 family follows the preview. All three Gemma tiers are included.
+**basal-3.0**, built on Bielik, reads two-way:
 
-| Tier | Final basal-omni-2.0 family | Bielik 3.0 text family |
+| Model | Size | Base | Ports |
+|---|---|---|---|
+| [basal-3.0-mini](https://huggingface.co/Remek/basal-3.0-mini) | 4.5B | speakleash/Bielik-4.5B-v3.0-Instruct | [-FP8](https://huggingface.co/Remek/basal-3.0-mini-FP8), [-GGUF](https://huggingface.co/Remek/basal-3.0-mini-GGUF), [-one-way-GGUF](https://huggingface.co/Remek/basal-3.0-mini-one-way-GGUF), [-MLX-8bit](https://huggingface.co/Remek/basal-3.0-mini-MLX-8bit) |
+| [basal-3.0-max](https://huggingface.co/Remek/basal-3.0-max) | 11B | speakleash/Bielik-PL-11B-v3.0-Instruct | [-FP8](https://huggingface.co/Remek/basal-3.0-max-FP8), [-GGUF](https://huggingface.co/Remek/basal-3.0-max-GGUF), [-one-way-GGUF](https://huggingface.co/Remek/basal-3.0-max-one-way-GGUF), [-MLX-8bit](https://huggingface.co/Remek/basal-3.0-max-MLX-8bit) |
+
+**basal-omni-2.0**, built on Gemma 4:
+
+| Model | Base | Ports |
 |---|---|---|
-| Nano | `basal-omni-2.0-nano` · Gemma E2B | `basal-nano` · 1.5B |
-| Mini | `basal-omni-2.0-mini` · Gemma E4B | `basal-mini` · 4.5B |
-| Max | `basal-omni-2.0-max` · Gemma 12B | `basal-max` · 11B |
+| [basal-omni-2.0-mini](https://huggingface.co/Remek/basal-omni-2.0-mini) | Gemma 4 E4B (google/gemma-4-E4B-it) | [-GGUF](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF), [-MLX](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) |
+| [basal-omni-2.0-nano](https://huggingface.co/Remek/basal-omni-2.0-nano) | Gemma 4 E2B (google/gemma-4-E2B-it) | [-GGUF](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF), [-MLX](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) |
