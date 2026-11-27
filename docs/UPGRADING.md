@@ -101,9 +101,13 @@ request may wait behind one main-lane call of such a request (0.74 s median on t
 
 ## Answers that change
 
-Every other answer to a valid request is 2.8.0's, byte for byte. 2.8.0 answered as 2.6.0; from 2.5, 2.6.0 changed
-some answers, each to fix a bug (images, amounts written with special spaces, a typeset minus, a truncated Polish
-state: [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-260)).
+**What was compared.** On 8 November 2026, the 3.0 development tree at 7afc3bf was compared with 2.8.0 on an RTX PRO
+6000 Blackwell. basal-omni-1.0-mini in `--mode fast` (also with `--media on` and with the state cache on disk) and
+basal-2.0-4.5B in `--mode fast` answered byte for byte as 2.8.0, apart from the changes below. 2.8.1 answers as 2.8.0,
+apart from its `-FP8` refusals (an `-FP8` checkpoint is refused in `--mode eager`, `mps`, `mlx`, `strix` and `tpu`).
+2.8.0 answered as 2.6.0; from 2.5, 2.6.0 changed some answers, each to fix a bug (images, amounts written with special
+spaces, a typeset minus, a truncated Polish state: [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-260)). The answer
+changes known from 2.8.1, including those made after 7afc3bf:
 
 - **`--mode fp8`** (torchao FP8 on the Llama-based basal-2.0 models): its compiled kernels no longer time their block
   shapes at a start, so every cold start answers the same, on an H100 and on an RTX PRO 6000 Blackwell, and starts
@@ -123,6 +127,10 @@ state: [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-260)).
 - **basal-omni on a Mac's GPU** (`--mode eager` and `mps` on Apple Silicon): requests in flight together are no longer
   batched into one engine call, so each is answered as it is alone, byte for byte; batching moved some of them by up
   to 0.013. A request alone is unchanged, and the MLX engine (the default on Apple Silicon) batches as before.
+- **`--mode ollama` answers `extract` text and list fields over documents of more than 19 lines**, which were refused
+  with HTTP 422. A value can change where a line's candidate spans are now capped at 19. Other engines are unchanged.
+- **An `extract` request's `early_exit` holds for its second round too** (`--mode fast-exit`): only `extract`
+  requests with `early_exit` and a text or list field change.
 
 ## Dual models
 

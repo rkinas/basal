@@ -138,6 +138,9 @@ This engine still serves the 2.x models; the answers that change from 2.x are in
 
 ## Results
 
+The Werdykt 2.0 scores of the basal-3.0 and basal-omni-2.0 launch models are in the [Models](#models) tables, and
+each model card gives its full results. The results below are those of the 2.x models.
+
 The published Werdykt macro accuracy is 0.823 for basal-omni-1.0-max, 0.821 for the 1.1-max task specialist and 0.879 for basal-omni-1.0-ultra. The model table links each checkpoint and its evaluation.
 
 [Werdykt](https://basal.si5.pl/benchmark/): 10 categories in Polish and English, 5,000 decisions whose items are
