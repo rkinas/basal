@@ -1,7 +1,7 @@
 # basal 3.0
 
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--2.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-20-6acd1712a8e443c86cd576fc)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--omni--1.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-omni-10-6acea28e8b5baed2db475c1f)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--3.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-30-6b043088e52f449b99649734)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--omni--2.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-omni-20-6b04308b8a39b1d979c2cee0)
 [![Website](https://img.shields.io/badge/web-basal.si5.pl-0a7d5a)](https://basal.si5.pl/)
 [![basal-1.0 technical report](https://img.shields.io/badge/basal--1.0%20technical%20report-PDF-b31b1b.svg)](docs/basal-1.pdf)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23022986.svg)](https://doi.org/10.5281/zenodo.23022986)
@@ -64,8 +64,8 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
   adding unconditional merged QKV/GateUp projections, bias-fused `add_rmsnorm` / `swiglu` / `qkv_rope`, zero-copy
   shared-prefix KV attention, Split-KV FP32 readout attention, and full **two-way reading (`basal.json` `"two_way"`)**
   for Bielik/Llama models on Apple Silicon (`CALIBRATION.mlx.metal.json`; default `mlx-lm` and `basal` stay untouched).
-  Measured on a 48 GB Apple M4 Pro: **+14%–33% higher batched throughput** (`12.0 dec/s` on 1.5B BF16, `3.7 dec/s` on
-  4.5B-MLX-8bit) and up to **1.68× faster 1.6k StateCache hits** (`48.5 ms` on 1.5B BF16 vs `81.7 ms` on `mlx-lm` 8-bit).
+  Measured on a 48 GB Apple M4 Pro: **14% to 33% higher batched throughput** and state-cache hits up to **1.68×
+  faster**.
 - **Looped models (VarLoop, preview, 3.0.3)**: checkpoints with a `varloop.json` run their middle layers more than once
   per read, with learned gates between the passes, in `--mode fast`, `fp8`, `int8` and `eager`. `--varloop-passes T`
   sets the number of passes, and `--varloop-exit-tau τ` stops after the first pass when it is already confident.
@@ -86,6 +86,34 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 
 ## Models
 
+**basal-3.0** (text; built on Bielik v3.0; read two-way up to 4,096 prompt tokens, longer prompts causally; served with
+`--llama-graph on`):
+
+| model | params | use | Hugging Face |
+|---|---|---|---|
+| **basal-3.0-mini** | 4.5B (Bielik-4.5B-v3.0-Instruct) | text decisions (Werdykt 2.0 0.771); `--mode fast --llama-graph on --template-prefix off` | [`Remek/basal-3.0-mini`](https://huggingface.co/Remek/basal-3.0-mini) · [`-FP8`](https://huggingface.co/Remek/basal-3.0-mini-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-3.0-mini-GGUF) · [`-one-way-GGUF`](https://huggingface.co/Remek/basal-3.0-mini-one-way-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-3.0-mini-MLX-8bit) |
+| **basal-3.0-max** | 11B (Bielik-PL-11B-v3.0-Instruct) | text decisions (Werdykt 2.0 0.816); `--mode fast --llama-graph on` | [`Remek/basal-3.0-max`](https://huggingface.co/Remek/basal-3.0-max) · [`-FP8`](https://huggingface.co/Remek/basal-3.0-max-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-3.0-max-GGUF) · [`-one-way-GGUF`](https://huggingface.co/Remek/basal-3.0-max-one-way-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-3.0-max-MLX-8bit) |
+
+**basal-omni-2.0** (text; built on Google Gemma 4; read two-way up to 4,096 prompt tokens; Gemma 4's image and audio
+encoders are included, but these models were trained and evaluated on text only):
+
+| model | params | use | Hugging Face |
+|---|---|---|---|
+| **basal-omni-2.0-nano** | 2B (Gemma 4 E2B) | text decisions (Werdykt 2.0 0.756); about 14 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-nano`](https://huggingface.co/Remek/basal-omni-2.0-nano) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) |
+| **basal-omni-2.0-mini** | 4B (Gemma 4 E4B) | text decisions (Werdykt 2.0 0.822); about 20 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-mini`](https://huggingface.co/Remek/basal-omni-2.0-mini) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) |
+| **basal-omni-2.0-max** | 12B (Gemma 4 12B) | text decisions (Werdykt 2.0 0.843); about 32 GiB of GPU memory (`--mode fast`, H100); bf16 only | [`Remek/basal-omni-2.0-max`](https://huggingface.co/Remek/basal-omni-2.0-max) |
+
+Each repository ships its prompt format (`basal.json`) and calibration files, and every port is checked against its
+bf16 model ([files in detail](docs/INSTALL.md#what-the-model-repositories-contain)): `-FP8` for the basal engine, `-GGUF`
+for Ollama and llama.cpp, `-MLX` for Apple Silicon. llama.cpp and Ollama read one way: a basal-3.0 `-GGUF` file reads
+its two-way model causally, at a cost its card measures, and `-one-way-GGUF` is a separately trained one-way model of
+the same size with its own scores. All models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and
+basal-2.0, Gemma 4 for basal-omni; see [NOTICE](NOTICE)) and released under Apache-2.0. Choose a size from the
+basal-3.0 and basal-omni-2.0 tables above; each model card gives its results, calibration and speed. For requests with
+images or audio, use basal-omni-1.0 (below).
+
+### Previous models
+
 **basal-omni** (experimental; text, images and audio; built on Google Gemma 4, pico on Qwen3.5):
 
 | model | params | use | Hugging Face |
@@ -97,7 +125,7 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 | **basal-omni-1.1-max** | 12B | *experimental task model*: better on `classify`, `verify`, `compress` and `extract`, slightly behind 1.0-max on general decisions (Werdykt 0.821) | [`Remek/basal-omni-1.1-max`](https://huggingface.co/Remek/basal-omni-1.1-max) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.1-max-MLX) |
 | **basal-omni-1.0-ultra** | 31B (Gemma 4 31B) | highest Werdykt score of the basal models (0.879); text and images (no audio); 59 GB of bf16 weights | [`Remek/basal-omni-1.0-ultra`](https://huggingface.co/Remek/basal-omni-1.0-ultra) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-ultra-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-ultra-GGUF) |
 
-**Bielik-based text models**
+**basal-2.0** (Bielik-based text models)
 
 | model | params | use | Hugging Face |
 |---|---|---|---|
@@ -105,12 +133,8 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 | **basal-2.0** | 4.5B | main model: best balance of accuracy and speed; experimental thinking mode | [`Remek/basal-2.0-4.5B`](https://huggingface.co/Remek/basal-2.0-4.5B) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-4.5B-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-4.5B-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-4.5B-MLX-8bit) |
 | **basal-2.0-max** | 11B | most accurate; long documents, judging, hard English decisions | [`Remek/basal-2.0-max`](https://huggingface.co/Remek/basal-2.0-max) · [`-FP8`](https://huggingface.co/Remek/basal-2.0-max-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-2.0-max-GGUF) · [`-MLX-8bit`](https://huggingface.co/Remek/basal-2.0-max-MLX-8bit) |
 
-Each repository ships its prompt format (`basal.json`) and calibration files, and every port is checked against its
-bf16 model ([files in detail](docs/INSTALL.md#what-the-model-repositories-contain)): `-FP8` for the basal engine
-(sm89+; basal-omni: `--mode vllm`, text only), `-GGUF` for Ollama and llama.cpp, `-MLX` for Apple Silicon. All models
-are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-2.0, Gemma 4 for basal-omni; see [NOTICE](NOTICE)) and
-released under Apache-2.0. Start with **basal-2.0 (4.5B)**: **max** when accuracy on long or hard inputs matters more
-than latency, **mini** for high volumes, laptops and small GPUs, **basal-omni** when a request carries images or audio.
+This engine still serves the 2.x models; the answers that change from 2.x are in
+[UPGRADING](docs/UPGRADING.md#answers-that-change). Their `-FP8` ports need sm89+ (basal-omni-1.0: `--mode vllm`, text only).
 
 ## Results
 
