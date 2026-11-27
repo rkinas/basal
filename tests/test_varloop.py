@@ -1,8 +1,8 @@
-"""Unit & exact numerical parity tests for VarLoop (basal-cortex) looped transformers (basal-engine 3.0.3).
+"""Unit & exact numerical parity tests for VarLoop looped transformers (basal-engine 3.0.3).
 
 Covers both target architectures:
-  1. Llama (Bielik-4.5B style: biased GQA, 4L = 1 + (1 + 1) * T + 1 and 8L = 2 + (2 + 2) * T + 2)
-  2. Gemma 4 MoE (26B-A4B-it style: 128-expert-style MoE, sliding_attention + full_attention,
+  1. Llama (biased GQA, 4L = 1 + (1 + 1) * T + 1 and 8L = 2 + (2 + 2) * T + 2)
+  2. Gemma 4 MoE (128-expert-style MoE, sliding_attention + full_attention,
      sliding_window, attention_k_eq_v, layer_scalar, final_logit_softcapping=30.0)
 
 Verifies:
@@ -189,7 +189,7 @@ def _save_varloop_llama(tmp_path: Path, n_layers=4, hidden=64, inter=128, heads=
 
 
 # ---------------------------------------------------------------------------
-# Synthetic Gemma 4 MoE (26B-A4B-it style) test model
+# Synthetic Gemma 4 MoE test model
 # ---------------------------------------------------------------------------
 class _Gemma4RMSNorm(nn.Module):
     def __init__(self, dim, eps=1e-6, with_scale=True):
@@ -440,7 +440,7 @@ def test_varloop_config_detection_and_logical_layers(tmp_path):
     assert loaded.logical_layers(1) == 4
     assert loaded.logical_layers(2) == 6
     assert loaded.logical_layers(3) == 8
-    # Real 4.5B / 26B logical KV slot counts
+    # Logical KV slot counts of the real 60- and 30-layer layouts
     c45 = VarLoopConfig(15, 15, 15, 15)
     assert [c45.logical_layers(t) for t in (1, 2, 3)] == [60, 90, 120]
     c26 = VarLoopConfig(6, 9, 9, 6, arch="gemma4")
@@ -615,7 +615,7 @@ def test_llama_varloop_coda_lens_early_exit(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 3. Gemma 4 26B-A4B MoE VarLoop Parity Tests
+# 3. Gemma 4 MoE VarLoop Parity Tests
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("two_way", [False, True])
 @pytest.mark.parametrize("T", [1, 2, 3])

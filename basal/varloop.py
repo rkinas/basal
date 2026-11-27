@@ -1,4 +1,4 @@
-"""Variable-Depth Looped Transformer (VarLoop / basal-cortex) core support (basal-engine 3.0.3).
+"""Variable-Depth Looped Transformer (VarLoop) core support (basal-engine 3.0.3).
 
 Supports both target VarLoop architectures using the exact on-disk checkpoint format:
   - Standard HF weights (config.json, model*.safetensors, tokenizer)
@@ -6,15 +6,15 @@ Supports both target VarLoop architectures using the exact on-disk checkpoint fo
   - varloop_gates.safetensors: FP32 cross-loop gate weights ({0..n_core-1}.{q,k,v,mlp}.{reader,proj,keep,gain})
 
 Supported architectures:
-  1. Bielik-4.5B (arch="llama", 60L = 15 + (15 + 15) * T + 15, biased GQA-8)
-  2. Gemma 4 26B-A4B-it (arch="gemma4", 30L = 6 + (9 + 9) * T + 6, 128-expert MoE, 5:1 sliding/full, softcap=30.0)
+  1. Llama (arch="llama", 60L = 15 + (15 + 15) * T + 15, biased GQA-8)
+  2. Gemma 4 MoE (arch="gemma4", 30L = 6 + (9 + 9) * T + 6, 128-expert MoE, 5:1 sliding/full, softcap=30.0)
 
 Key semantics (exact parity with the reference VarLoopModel):
   - Prelude anchor (v1) & block deltas: Pass t >= 2 re-enters Core at v1 (NOT h(B3)), feeding unit-RMS-normalized
     v2_hat = _rms_unit(h(B2) - v1) and v3_hat = _rms_unit(h(B3) - h(B2)) into 4 channels (q, k, v, mlp) BEFORE
     each sublayer's LayerNorm.
   - Independent per-pass KV cache (SOAM-compatible): logical layer index L_pre + pass_idx * L_core + j
-    (60/90/120 KV slots on 4.5B; 30/48/66 on 26B).
+    (60/90/120 KV slots with 60 layers; 30/48/66 with 30).
   - Two-way bidirectional attention on full_attention layers (all layers on Llama; layers 5, 11, 17, 23, 29 on Gemma 4;
     causal sliding_window=1024 on Gemma 4 sliding layers) + final_logit_softcapping=30.0 on Gemma 4.
   - Coda-Lens adaptive early exit (exit_tau): optional Pass-1 Coda check (max(softmax(logits_codes)) >= tau exits at
@@ -247,7 +247,7 @@ def _apply_rotary_gemma(x, cos, sin):
 class VarLoopForward:
     """Reference + SOAM + Two-Way + Coda-Lens VarLoop execution engine for EagerBackend (CPU / MPS / CUDA).
 
-    Handles both Llama (Bielik-4.5B) and Gemma 4 26B-A4B MoE with:
+    Handles both Llama and Gemma 4 MoE models with:
     - Exact Prelude anchor (v1) & block deltas (v2_hat, v3_hat)
     - Independent per-pass KV cache (logical index L_pre + pass_idx * L_core + j)
     - SOAM shared-prefix execution (with lazy Passes 2..T prefix KV under Coda-Lens early exit!)

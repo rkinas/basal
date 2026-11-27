@@ -1,4 +1,4 @@
-"""Pure-Triton fused kernels for VarLoop (basal-cortex) looped transformers (basal-engine 3.0.3):
+"""Pure-Triton fused kernels for VarLoop looped transformers (basal-engine 3.0.3):
 
 - varloop_rms_unit(x, eps)                        unit RMS normalization in fp32: x / sqrt(mean(x^2) + eps)
 - varloop_delta_rms_unit(h, anchor, eps)          fused block delta + unit RMS: _rms_unit(h - anchor, eps)

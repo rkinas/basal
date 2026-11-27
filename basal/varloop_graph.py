@@ -1,6 +1,6 @@
-"""High-performance GPU Graph Engines for VarLoop (basal-cortex) looped transformers (basal-engine 3.0.3):
+"""High-performance GPU Graph Engines for VarLoop looped transformers (basal-engine 3.0.3):
 
-1. VarLoopLlamaGraph (Bielik-4.5B: 60L = 15 + (15 + 15) * T + 15, biased GQA-8):
+1. VarLoopLlamaGraph (Llama, e.g. 60L = 15 + (15 + 15) * T + 15, biased GQA-8):
    - Reuses basal/llama_attn.py (pure-Triton metadata attention: plain causal, two_way, Single-Pass Flat SOAM
      forward_flat, Pass-2 Tree forward_suffix, Split-KV readout) and basal/llama_kernels.py (fused add_rmsnorm,
      qkv_rope, kv_rope, q_rope, swiglu, lossless merged FP8, 128x128 Block-FP8 / Block-INT8).
@@ -12,7 +12,7 @@
    - Complete last-layer Coda readout slicing + independent per-pass logical KV cache (L_pre + T * L_core + L_coda)
      + Coda-Lens adaptive early exit (exit_tau) with batch compaction!
 
-2. VarLoopGemma4Graph (Gemma 4 26B-A4B-it: 30L = 6 + (9 + 9) * T + 6, 128-expert MoE):
+2. VarLoopGemma4Graph (Gemma 4 MoE, e.g. 30L = 6 + (9 + 9) * T + 6, 128-expert MoE):
    - Zero-sync 128-expert grouped GEMM (torch._grouped_mm via varloop_kernels.grouped_moe_forward) replacing
      transformers' 128-iteration Python loop!
    - Fast sliding_attention (window=1024 causal) + full_attention (two_way / causal) + final_logit_softcapping=30.0.
@@ -185,7 +185,7 @@ def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb
 
 
 class VarLoopLlamaGraph:
-    """Pure-Triton VarLoop Llama / Bielik-4.5B GPU Graph Engine (basal-engine 3.0.3).
+    """Pure-Triton VarLoop Llama GPU Graph Engine (basal-engine 3.0.3).
 
     Drop-in compatible with GraphBackend's LlamaGraph interface (`forward`, `forward_flat`, `forward_compact`,
     `forward_suffix`) plus Coda-Lens early exit (`forward_with_exit`, `forward_flat_with_exit`).
@@ -217,7 +217,7 @@ class VarLoopLlamaGraph:
         self.scale = self.d ** -0.5
         self.softcap = None
         self.last_idx = n - 1
-        # Independent per-pass logical KV slots: L_pre + T * L_core + L_coda (60/90/120 on 4.5B)
+        # Independent per-pass logical KV slots: L_pre + T * L_core + L_coda (60/90/120 with 60 layers)
         self.kv_shapes = [(self.Hkv, self.d)] * self.cfg_vl.logical_layers(self.num_passes)
 
         if bidir_layers is None:
@@ -866,7 +866,7 @@ def _gemma4_rot(x, cos, sin):
 
 
 class VarLoopGemma4Graph:
-    """High-performance GPU Engine for VarLoop Gemma 4 26B-A4B-it (30L = 6 + (9 + 9) * T + 6, 128-expert MoE).
+    """High-performance GPU Engine for VarLoop Gemma 4 MoE (e.g. 30L = 6 + (9 + 9) * T + 6, 128-expert MoE).
 
     Features:
     - Zero-sync 128-expert grouped GEMM (`torch._grouped_mm` via `varloop_kernels.grouped_moe_forward`)!
@@ -911,7 +911,7 @@ class VarLoopGemma4Graph:
         else:
             self.bidir_layer = [t != "sliding_attention" for t in self.types]
 
-        # Logical KV shapes across Prelude + T * Core + Coda (30/48/66 slots on 26B-A4B; handles heterogeneous KV heads!)
+        # Logical KV shapes across Prelude + T * Core + Coda (30/48/66 slots, 30 layers; heterogeneous KV heads)
         lc = self.cfg_vl
         self._phys_heads = [layer.self_attn.q_proj.out_features // layer.self_attn.head_dim for layer in self.layers]
         self._phys_kv_heads = [layer.self_attn.k_proj.out_features // layer.self_attn.head_dim for layer in self.layers]
@@ -1283,7 +1283,7 @@ class VarLoopGemma4Graph:
     @torch.no_grad()
     def forward_with_exit(self, ids, ro, readout: CodeReadout, lids: list[list[int]],
                           tau: float | None = None, twl=None, num_passes=None):
-        """Coda-Lens adaptive early exit for Gemma 4 26B-A4B MoE batched rows [B, L]."""
+        """Coda-Lens adaptive early exit for Gemma 4 MoE batched rows [B, L]."""
         T = self.num_passes if num_passes is None else int(num_passes)
         tau = self.exit_tau if tau is None else float(tau)
         lc = self.cfg_vl
