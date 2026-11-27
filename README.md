@@ -69,10 +69,9 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
   Measured on a 48 GB Apple M4 Pro: **+14%–33% higher batched throughput** (`12.0 dec/s` on 1.5B BF16, `3.7 dec/s` on
   4.5B-MLX-8bit) and up to **1.68× faster 1.6k StateCache hits** (`48.5 ms` on 1.5B BF16 vs `81.7 ms` on `mlx-lm` 8-bit).
 - **Looped models (VarLoop, preview, 3.0.3)**: checkpoints with a `varloop.json` run their middle layers more than once
-  per read, with learned gates between the passes: Llama (Bielik) and the Gemma 4 26B-A4B mixture of experts, in
-  `--mode fast`, `fp8`, `int8` and `eager`. `--varloop-passes T` sets the number of passes, and `--varloop-exit-tau τ`
-  stops after the first pass when it is already confident. Looped Gemma 4 is served text-only for now; other models
-  are served as before.
+  per read, with learned gates between the passes, in `--mode fast`, `fp8`, `int8` and `eager`. `--varloop-passes T`
+  sets the number of passes, and `--varloop-exit-tau τ` stops after the first pass when it is already confident.
+  Other models are served as before.
 - **basal-router**: bounded (`--max-requests`), checks API keys itself (`--api-keys`, `--max-requests-per-key`), and
   sends a growing state to the replica that has its beginning cached (`--prefix-affinity`, `--state-holders`).
 - **Clients** (Python and TypeScript): a timeout per call, retries with jittered backoff, `fail_open`; the

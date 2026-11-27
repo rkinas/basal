@@ -6,7 +6,7 @@ basal 3.0.3 is the first 3.x release. It follows 2.8.1, and it brings the 3.0 en
 
 - **Bielik / Llama** (`--llama-graph on`, opt-in): a pure-Triton CUDA graph engine with FP8 and INT8 weights and two-way reading. The default engine answers as before.
 - **Apple Silicon** (`--mode mlx --mlx-forward metal`, opt-in): Metal kernels for Bielik / Llama models, with two-way reading.
-- **Looped models** (VarLoop, preview): checkpoints with a `varloop.json` run their middle layers more than once per read, with a confident first pass able to stop early (`--varloop-passes`, `--varloop-exit-tau`). Llama and the Gemma 4 26B-A4B mixture of experts are supported; looped Gemma 4 is served text-only for now.
+- **Looped models** (VarLoop, preview): checkpoints with a `varloop.json` run their middle layers more than once per read, with a confident first pass able to stop early (`--varloop-passes`, `--varloop-exit-tau`). Models without a `varloop.json` are served as before.
 
 ## Engine
 
