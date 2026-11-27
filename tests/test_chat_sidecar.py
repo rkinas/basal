@@ -243,7 +243,7 @@ def test_the_chat_servers_command():
 
 FAKE_VLLM = '''#!/usr/bin/env python3
 """A stand-in for "python -m vllm.entrypoints.openai.api_server ...": /health, and a chat completion naming its model."""
-import json, sys
+import json, os, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 argv = sys.argv[1:]
 port, name = int(argv[argv.index("--port") + 1]), argv[argv.index("--served-model-name") + 1]
@@ -256,7 +256,8 @@ class H(BaseHTTPRequestHandler):
         self.reply(200, {}) if self.path == "/health" else self.reply(404, {})
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
-        self.reply(200, {"model": body["model"], "served": name, "argv": argv})
+        self.reply(200, {"model": body["model"], "served": name, "argv": argv,
+                         "path0": os.environ["PATH"].split(os.pathsep)[0]})
     def log_message(self, *a):
         pass
 HTTPServer(("127.0.0.1", port), H).serve_forever()
@@ -280,6 +281,7 @@ def test_the_chat_server_is_started_used_and_stopped(tmp_path):
         status, out = run(server(chat), go)
         assert status == 200 and out["model"] == out["served"] == "speakleash/" + NAME
         assert out["argv"][-2:] == ["--reasoning-parser", "bielik"]
+        assert out["path0"] == str(tmp_path)  # (the chat Python's directory first: tools beside it, such as ninja)
     finally:
         chat.close()
     assert chat.proc.poll() is not None and not chat.alive()

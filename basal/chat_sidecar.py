@@ -141,9 +141,14 @@ class ChatSidecar:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
-        # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports);
-        # same process group as the server: stopping the server's group stops vLLM too
+        # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports),
+        # and that Python's directory first on PATH, as in its activated environment (vLLM's kernel builds run the
+        # tools installed next to it: flashinfer's JIT runs ninja, H100 job 67507671); same process group as the
+        # server: stopping the server's group stops vLLM too
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        bin_dir = os.path.dirname(python or sys.executable)
+        if bin_dir:
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
         self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
         self.proc = subprocess.Popen(command(model, name, port, python, mem, max_len, extra), stdout=self.log_file,
                                      stderr=subprocess.STDOUT, env=env)

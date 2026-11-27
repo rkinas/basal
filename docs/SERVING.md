@@ -888,7 +888,9 @@ basal-serve --model Remek/basal-3.0-max --mode fast --graph-memory-gb <GiB> \
   not served with `--chat sidecar` in this version.
 - **Tool calls and reasoning** are vLLM's: give the chat model's parsers in `--chat-vllm-args` (vLLM's own, or plugin
   files, for example Bielik's from speakleash/bielik-tools). Any other `vllm serve` option goes there too.
-- **vLLM** must import in `--chat-python`'s environment (default: basal-serve's own Python), as for `--think`.
+- **vLLM** must import in `--chat-python`'s environment (default: basal-serve's own Python), as for `--think`; that
+  Python's directory comes first on the chat server's PATH, as in its activated environment (vLLM's kernel builds
+  run tools installed beside it, such as ninja).
   `--chat-url URL --chat-name NAME` uses a chat server that is already running instead (nothing is started), for
   example one on another GPU.
 - **Limits**: `--chat-max-requests` (default 64) chat requests in flight at most; more are answered 503 with
