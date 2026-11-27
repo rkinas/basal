@@ -308,6 +308,9 @@ benchmarking a GPU.
 - `--chat-classify on` (3.0; off by default) also serves `POST /v1/chat/completions` for an LLM gateway's
   classification prompt ("pick 1..n, or 0 if none fits"): one `choice` decision over the numbered list, answered as
   a chat completion whose message is the chosen number ([API.md](API.md#a-gateways-classification-prompt-post-v1chatcompletions-30)).
+- `--chat sidecar` (3.0.4, experimental; off by default) also serves chat on this port, `POST /v1/chat/completions`
+  with tool calls and reasoning, from a chat model of your choice in a second process:
+  [Chat beside the decisions](#chat-beside-the-decisions-304-experimental).
 - `--log-decisions file.jsonl` appends one line per request with the served probabilities (a propensity log, for later
   use of production feedback): `ts`, `model`, `request_sha256`, `reviewed` (null, for your feedback) and per question
   its `type`, answer, `probabilities` and `confidence`. Each line is strict JSON: a NaN or infinite number is written
@@ -858,6 +861,45 @@ Like the router's `/metrics`, its page and its own numbers are open to whoever r
 127.0.0.1 unless `--host` says otherwise), unless the router runs with `--api-keys`: then the page asks for a key
 before it shows anything. With replicas started with `--api-keys`, the page asks for a key for their parts: it stays
 in that browser tab and goes to the router, which passes it on to the replicas.
+
+## Chat beside the decisions (3.0.4, experimental)
+
+`--chat sidecar` serves chat and decisions on one port: `POST /v1/chat/completions` (OpenAI's chat completions, with
+tool calls, reasoning and streaming) next to `/v1/systemone` and the other decision routes. The chat comes from vLLM's
+OpenAI server, which basal-serve starts in its own process on the chat model you name, before the decision engine
+loads, and stops when it stops. A chat request goes to it as it was sent, with `"model"` set to the chat model's
+served name, and its response comes back as vLLM gave it. The decisions are served exactly as without `--chat`.
+
+```bash
+basal-serve --model Remek/basal-3.0-max --mode fast --graph-memory-gb <GiB> \
+    --chat sidecar --chat-model speakleash/Bielik-PL-11B-v3.0-Instruct --chat-gpu-memory 0.35 \
+    --chat-python /path/to/python-with-vllm \
+    --chat-vllm-args "--enable-auto-tool-choice --tool-call-parser <parser> --reasoning-parser <parser>"
+```
+
+- **The chat model is yours to name**: `--chat-model` (a directory or a Hugging Face id), typically the instruct model
+  the decision model was built from, or the `"chat_model"` the model's `basal.json` names. There is no default: without
+  either, `--chat sidecar` refuses to start.
+- **Two copies of weights on the GPU**: the decision engine's and the chat server's. `--chat-gpu-memory` (default 0.3)
+  is the chat server's share of the GPU's memory (vLLM's `--gpu-memory-utilization`); the decision engine has the rest.
+- **The CUDA graph engine needs `--graph-memory-gb`.** It sizes its graph shapes from the GPU memory free at start-up,
+  and the chat server takes part of it; with `--graph-memory-gb` the shapes, and so the answers, are those of the same
+  start without `--chat`. Give the free memory after the weights less the chat server's share. `--mode fast-exit` is
+  not served with `--chat sidecar` in this version.
+- **Tool calls and reasoning** are vLLM's: give the chat model's parsers in `--chat-vllm-args` (vLLM's own, or plugin
+  files, for example Bielik's from speakleash/bielik-tools). Any other `vllm serve` option goes there too.
+- **vLLM** must import in `--chat-python`'s environment (default: basal-serve's own Python), as for `--think`.
+  `--chat-url URL --chat-name NAME` uses a chat server that is already running instead (nothing is started), for
+  example one on another GPU.
+- **Limits**: `--chat-max-requests` (default 64) chat requests in flight at most; more are answered 503 with
+  `Retry-After`. They do not count against `--max-requests`, so long generations never hold back the decisions.
+  `--chat-max-len` (default 8192) is the chat server's context.
+- **Status**: `GET /health` and `GET /v1/models` report `"chat": {"model", "ready", "requests", "max_requests"}`; the
+  engine's status is the decisions' alone. A chat server that has stopped is answered 503, a chat server that does not
+  answer 502; its own errors come back as it gave them. `GET /v1/capabilities` lists the route. Its log is
+  `--chat-log` (default `basal-chat-vllm.log`).
+- **Not with** `--chat-classify on` (the same route) or `--think` (each starts its own vLLM server).
+- API keys, the allowed hosts and CORS apply to the chat route as to the others.
 
 ## API access
 

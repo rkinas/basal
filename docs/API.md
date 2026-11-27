@@ -249,7 +249,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   ```
 - `GET /health` returns `{"status": "ok", "running": R, "queued": Q}` (2.3.1). The counts cover the decision requests
   in flight (`/v1/systemone`, `/v1/basal`, `/v1/decisions`, the chat endpoint of `--chat-classify on` and MCP tool
-  calls), from the moment the server has read a request until its answer or error. `queued` counts those waiting for
+  calls; not the chat requests of `--chat sidecar`, which it reports as `"chat"`), from the moment the server has read a
+  request until its answer or error. `queued` counts those waiting for
   the engine: all their queue entries are still in the server's queue (the main queue, the `--scheduler` backlog or
   the `--long-lane` queue). `running` counts the others: in an
   engine call, or in the server's own work before or after one (a request with a second pass, such as `--orders auto`,

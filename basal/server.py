@@ -1688,7 +1688,8 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
     timeout = getattr(srv, "request_timeout", None)
     cache = getattr(srv, "response_cache", None)  # --response-cache-mb (None: off)
     endpoints = ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health", "/metrics"]
-    endpoints += ["/v1/chat/completions"] if getattr(srv, "chat_classify", False) else []
+    endpoints += ["/v1/chat/completions"] if getattr(srv, "chat_classify", False) \
+        or getattr(srv, "chat_sidecar", None) is not None else []
     return {
         "version": __version__, "model": srv.name, "mode": mode,
         "endpoints": endpoints + (["/mcp"] if mcp else []) + (["/ui"] if ui else []),
@@ -4864,6 +4865,8 @@ def parser():
                          "port")
     from .think import add_think_args  # --think off|auto (experimental; off = this server unchanged)
     add_think_args(ap)
+    from .chat_sidecar import add_chat_args  # --chat off|sidecar (experimental; off = this server unchanged)
+    add_chat_args(ap)
     return ap
 
 
@@ -5071,14 +5074,16 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         if not (hasattr(srv, "_model_content") and hasattr(srv, "_model_weights")):  # (the model folder's files,
             # read once: off the event loop)
             await asyncio.get_running_loop().run_in_executor(None, lambda: (content_of(srv), weights_of(srv)))
-        return JSONResponse({"models": [models_entry(srv, mode)]})
+        chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar)
+        return JSONResponse({"models": [models_entry(srv, mode)], **({"chat": chat.status()} if chat else {})})
 
     async def capabilities(_):
         return JSONResponse(capabilities_payload(srv, mode, mcp=bool(mcp), ui=ui is not None))
 
     async def health(_):
         body, status = srv.health() if hasattr(srv, "health") else ({"status": "ok", **srv.load()}, 200)
-        return JSONResponse(body, status_code=status)
+        chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar: reported beside the engine, its status unchanged)
+        return JSONResponse(dict(body, chat=chat.status()) if chat else body, status_code=status)
 
     def lanes(load, long):
         """--long-lane: the requests waiting / running by lane (2.8), in families of their own so that a sum over
@@ -5180,6 +5185,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
               Route("/health", health), Route("/health/", health), Route("/metrics", metrics), *mcp_routes]
     if getattr(srv, "chat_classify", False):  # (--chat-classify on)
         routes.append(Route("/v1/chat/completions", chat_route, methods=["POST"]))
+    elif getattr(srv, "chat_sidecar", None) is not None:  # (--chat sidecar: the chat server's, basal/chat_sidecar.py)
+        routes.append(Route("/v1/chat/completions", srv.chat_sidecar.proxy, methods=["POST"]))
     limit = [Middleware(limit_body, getattr(srv, "max_body", MAX_BODY_BYTES))]  # (413 before a body is read whole)
     return Starlette(routes=ui.routes(routes, counts) if ui is not None else routes, lifespan=lifespan,
                      middleware=limit)
@@ -5237,16 +5244,28 @@ def main():
     if why:
         raise SystemExit(why)
     a.mcp_navigation = mcp_navigation(a)  # (before the model loads: the tree and its settings are checked first)
+    chat_on = getattr(a, "chat", "off") != "off"
+    if chat_on or getattr(a, "chat_model", None) or getattr(a, "chat_url", None) or getattr(a, "chat_name", None):
+        from .chat_sidecar import refused as chat_refused
+        why = chat_refused(a, MODES[a.mode][0])
+        if why:
+            raise SystemExit(why)
     import uvicorn
 
     t0 = time.time()
     starting = Starting(a.host, a.port)  # 503 on the port until the model is ready
+    chat = None
     try:
+        if chat_on:  # --chat sidecar: its server started and ready before the engine loads (basal/chat_sidecar.py)
+            from .chat_sidecar import ChatSidecar
+            chat = ChatSidecar.start(a, None if a.chat_model else resolve(a.model, a.revision, metadata_only=True))
         if a.think == "off":
             srv = Server(a)
         else:
             from .think import ThinkServer
             srv = ThinkServer(a)
+        if chat is not None:
+            srv.chat_sidecar = chat
     except BaseException as e:  # a failed start-up exits (exit 1), the port closes: never a half-started server
         starting.stop()
         if isinstance(e, SystemExit):

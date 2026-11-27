@@ -110,6 +110,8 @@ _LOAD = "load: which requests share a forward or when they run (the noise --dete
 _CACHED = "load: whether a state was cached by an earlier request"
 _ADDRESS = "an address or a process setting of a server it talks to"
 _NOT_COMPUTED = "what the server admits, reports, logs or exposes, not what it computes"
+_CHAT = ("--chat sidecar: POST /v1/chat/completions, answered by another process; the decision routes are "
+         "served as without it (with the CUDA graph engine it needs --graph-memory-gb)")
 NOT_IN_SIGNATURE = {
     "require_graph_shapes": "startup guard on the resolved graph set; an accepted execution is unchanged",
     "deterministic": _LOAD, "lanes": _LOAD, "max_batch": _LOAD, "wait_ms": _LOAD, "batch_window_ms": _LOAD,
@@ -139,6 +141,9 @@ NOT_IN_SIGNATURE = {
     "api_keys": _NOT_COMPUTED, "cors_origins": _NOT_COMPUTED, "allowed_hosts": _NOT_COMPUTED, "host": _NOT_COMPUTED,
     "port": _NOT_COMPUTED, "error_format": _NOT_COMPUTED, "mcp": _NOT_COMPUTED, "mcp_tree": _NOT_COMPUTED,
     "mcp_navigate": _NOT_COMPUTED, "ui": _NOT_COMPUTED,
+    "chat": _CHAT, "chat_model": _CHAT, "chat_name": _CHAT, "chat_python": _CHAT, "chat_url": _CHAT,
+    "chat_gpu_memory": _CHAT, "chat_max_len": _CHAT, "chat_vllm_args": _CHAT, "chat_max_requests": _CHAT,
+    "chat_log": _CHAT,
 }
 FILE_KEYS = ("format", "id", "experimental", "created", "basal_version", "inference_signature", "metric", "rules",
              "provenance")
