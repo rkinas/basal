@@ -6,10 +6,11 @@
 [![basal-1.0 technical report](https://img.shields.io/badge/basal--1.0%20technical%20report-PDF-b31b1b.svg)](docs/basal-1.pdf)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23022986.svg)](https://doi.org/10.5281/zenodo.23022986)
 
-Inference engine and models for **basal-2.0** and **basal-omni-1.0**: small, fast, calibrated *typed-decision* models
-for Polish and English. The basal-omni models also take **images and audio** in a request (experimental).
-The final basal-omni-2.0 models are nano (Gemma E2B), mini (Gemma E4B) and max (Gemma 12B). The Bielik 3.0 text models are basal-nano (1.5B), basal-mini (4.5B) and basal-max (11B).
-**basal-omni-2.0-mini (preview)** is now available ([Models](#models)).
+Inference engine and models for **basal-3.0** and **basal-omni-2.0**: small, fast, calibrated *typed-decision* models
+for Polish and English. The basal-omni-1.0 models also take **images and audio** in a request (experimental).
+The basal-omni-2.0 models are nano (Gemma 4 E2B), mini (Gemma 4 E4B) and max (Gemma 4 12B). The basal-3.0 text models,
+built on Bielik v3.0, are basal-3.0-mini (4.5B) and basal-3.0-max (11B). The launch models and their ports:
+[release notes](docs/RELEASE_NOTES_3_0_3.md#launch-models).
 
 **What it is.** basal is inspired by *System 1* (fast, intuitive) decision models such as Jev: instead of a chatbot
 that writes an answer, the model reads a **state** (a message, a document, a case file, retrieved passages, an agent
@@ -53,14 +54,11 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 - **Bielik / Llama pure-Triton engine (opt-in `--llama-graph on`)**: a dedicated pure-Triton CUDA graph forward
   (`basal/llama_graph.py`) with Single-Pass Flat SOAM, native NHD layout, fused RMSNorm/RoPE/SwiGLU, complete last-layer
   readout slicing, lossless per-column merged ModelOpt FP8, and 128×128 Block-FP8 / Block-INT8 (`--fp8-scaling block`,
-  `--mode int8`, `--quant-load cpu`) for all three Bielik tiers (1.5B, 4.5B, 11B). The default, `--llama-graph off`,
+  `--mode int8`, `--quant-load cpu`) for Bielik / Llama models. The default, `--llama-graph off`,
   answers as before; `--llama-graph on` uses its own engine label (`llamagraph`, `llamagraph.fp8`, `llamagraph.int8`)
   and `CALIBRATION.llamagraph*.json` (falling back to temperatures-only with `"calibration": "unvalidated"` until fitted).
-  Measured against `--llama-graph off` (`--mode fast`) on Bielik weights (`basal-2.0` 1.5B / 4.5B / 11B, 44 bundled decisions + 1.6k/4k SOAM):
-  **1.000 FP32 top-1 agreement** in BF16 across all three sizes on H100 and B200, **5×–17× faster cold start-up**
-  (4.5B-FP8: 9.6 min → 34 s on H100), **2.1×–3.1× higher throughput** on H100 (up to **799 dec/s** at 3.6 ms on 1.5B-FP8,
-  **393 dec/s** at 7.2 ms on 4.5B-FP8, **224 dec/s** at 8.8 ms on 11B-FP8), up to **4.2× faster multi-question SOAM**
-  on B200 (355 q/s on 4.5B-FP8 12q), and up to **3.4× higher throughput** on DGX Spark GB10 (Block-FP8 / `-FP8`).
+  On an H100, against `--llama-graph off` on the same Bielik weights: **top-1 agreement of 1.000** in bf16 on the
+  bundled decisions, a **5× to 17× faster cold start** and **2.1× to 3.1× the throughput**.
 - **Apple Silicon MLX pure-Metal kernels & two-way reading (opt-in `--mlx-forward metal`)**: pure-Metal
   kernels (`basal/mlx_kernels.py`, `basal/mlx_attn_kernels.py`, `basal/mlx_metal.py`) via `mx.fast.metal_kernel`
   adding unconditional merged QKV/GateUp projections, bias-fused `add_rmsnorm` / `swiglu` / `qkv_rope`, zero-copy
