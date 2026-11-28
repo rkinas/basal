@@ -887,11 +887,12 @@ basal-serve --model Remek/basal-3.0-max --mode fast --graph-memory-gb <GiB> \
   start without `--chat`. Give the free memory after the weights less the chat server's share. `--mode fast-exit` is
   not served with `--chat sidecar` in this version.
 - **Tool calls and reasoning** are vLLM's: give the chat model's parsers in `--chat-vllm-args` (vLLM's own, or plugin
-  files, for example Bielik's from speakleash/bielik-tools). Any other `vllm serve` option goes there too. Bielik
-  v3.0 Instruct calls tools with bielik-tools' `bielik_advanced_chat_template.jinja` (`--chat-template`); its
-  tokenizer has no thinking tokens, so its reasoning comes back in the message content. Gemma 4 instruct models
-  call tools with vLLM's `gemma4` parsers, which also return the reasoning separately when the model thinks
-  (`"chat_template_kwargs": {"enable_thinking": true}`).
+  files, for example Bielik's from speakleash/bielik-tools). Any other `vllm serve` option goes there too, as one
+  quoted string; the next argument is always its value, so a single option needs no quotes or `=` (`--chat-vllm-args
+  --enable-prefix-caching`). Bielik v3.0 Instruct calls tools with bielik-tools' `bielik_advanced_chat_template.jinja`
+  (`--chat-template`); its tokenizer has no thinking tokens, so its reasoning comes back in the message content. Gemma
+  4 instruct models call tools with vLLM's `gemma4` parsers, which also return the reasoning separately when the model
+  thinks (`"chat_template_kwargs": {"enable_thinking": true}`).
 - **vLLM** must import in `--chat-python`'s environment (default: basal-serve's own Python), as for `--think`; that
   Python's directory comes first on the chat server's PATH, as in its activated environment (vLLM's kernel builds
   run tools installed beside it, such as ninja).

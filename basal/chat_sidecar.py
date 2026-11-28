@@ -52,11 +52,31 @@ def add_chat_args(ap):
                    help="the chat server's share of the GPU's memory (vLLM --gpu-memory-utilization)")
     g.add_argument("--chat-max-len", dest="chat_max_len", type=int, default=8192, help="the chat server's context")
     g.add_argument("--chat-vllm-args", dest="chat_vllm_args", default="",
-                   help="more arguments for vllm serve, e.g. \"--enable-auto-tool-choice --tool-call-parser NAME "
-                        "--reasoning-parser NAME\"")
+                   help="more arguments for vllm serve, as one string, e.g. \"--enable-auto-tool-choice "
+                        "--tool-call-parser NAME --reasoning-parser NAME\"; the next argument is always its value, "
+                        "also a single option (--chat-vllm-args --enable-prefix-caching)")
     g.add_argument("--chat-max-requests", dest="chat_max_requests", type=int, default=64,
                    help="chat requests in flight at most; more are answered 503 (the decision routes keep theirs)")
     g.add_argument("--chat-log", dest="chat_log", default="basal-chat-vllm.log", help="the chat server's log")
+
+
+VALUE_FLAGS = ("--chat-vllm-args",)  # options whose value is other options: always the next argument
+
+
+def join_values(argv):
+    """argv with `--chat-vllm-args X` rewritten as `--chat-vllm-args=X`, for basal-serve's parse. argparse takes a value
+    that starts with "-" and has no space for an option of its own ("--chat-vllm-args --enable-auto-tool-choice":
+    "expected one argument"), and every value of this flag starts with "--". The `=` form, and the flag as the last
+    argument (argparse's own error), are left as they are."""
+    out, i = [], 0
+    while i < len(argv):
+        if argv[i] in VALUE_FLAGS and i + 1 < len(argv):
+            out.append(f"{argv[i]}={argv[i + 1]}")
+            i += 2
+        else:
+            out.append(argv[i])
+            i += 1
+    return out
 
 
 def refused(a, kind):

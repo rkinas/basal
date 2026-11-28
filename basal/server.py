@@ -5230,11 +5230,18 @@ def served_app(srv, a, mcp=None, ui=None):
     return app
 
 
+def parse_cli(argv=None):
+    """basal-serve's arguments (default: sys.argv's), with --chat-vllm-args always taking the next argument as its value
+    (chat_sidecar.join_values)."""
+    from .chat_sidecar import join_values
+    return parser().parse_args(join_values(sys.argv[1:] if argv is None else list(argv)))
+
+
 def main():
     from . import cli
     cli.warn_mixed_install()  # basal 2.x next to basal-engine: one line
     exit_on_sigterm()  # SIGTERM (kill, docker stop) runs the exit handlers: the merged adapter copy, the vLLM sidecar
-    a = parser().parse_args()
+    a = parse_cli()
     if a.api_keys and not Path(a.api_keys).is_file():  # the file is re-read while running, so only a warning
         print(f"warning: --api-keys {a.api_keys}: no such file; every request gets 401 until it exists", file=sys.stderr)
     refuse_lean_flex(a.lean, a.tree)  # before default_mode, which resolves the model on CUDA GPUs without FA3

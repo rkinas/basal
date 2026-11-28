@@ -188,6 +188,30 @@ def args(*extra):
     return parser().parse_args(["--model", "m", *extra])
 
 
+@pytest.mark.parametrize("value", ["--enable-auto-tool-choice", "--max-num-seqs=8", "-q",
+                                   "--enable-auto-tool-choice --tool-call-parser hermes", ""])
+def test_chat_vllm_args_takes_the_next_argument_also_a_single_option(value):
+    from basal.server import parse_cli
+    assert parse_cli(["--model", "m", "--chat-vllm-args", value]).chat_vllm_args == value
+    assert parse_cli(["--model", "m", f"--chat-vllm-args={value}"]).chat_vllm_args == value
+
+
+@pytest.mark.parametrize("value", ["--enable-auto-tool-choice", "--max-num-seqs=8"])
+def test_argparse_alone_refuses_a_single_option_as_the_value(value):
+    with pytest.raises(SystemExit):  # (why basal-serve parses through parse_cli: "expected one argument")
+        parser().parse_args(["--model", "m", "--chat-vllm-args", value])
+
+
+def test_join_values_rewrites_only_the_spaced_form():
+    assert cs.join_values(["--model", "m", "--chat-vllm-args", "--x", "--port", "1"]) == \
+        ["--model", "m", "--chat-vllm-args=--x", "--port", "1"]
+    assert cs.join_values(["--chat-vllm-args=--x", "--port", "1"]) == ["--chat-vllm-args=--x", "--port", "1"]
+    assert cs.join_values(["--model", "m", "--chat-vllm-args"]) == ["--model", "m", "--chat-vllm-args"]
+    from basal.server import parse_cli
+    with pytest.raises(SystemExit):  # the flag last, without a value: argparse's own error, as before
+        parse_cli(["--model", "m", "--chat-vllm-args"])
+
+
 @pytest.mark.parametrize("extra, kind, why", [
     (["--chat-model", "x"], "graph", "--chat-model needs --chat sidecar"),
     (["--chat-url", "http://h"], "eager", "--chat-url needs --chat sidecar"),
