@@ -99,18 +99,20 @@ encoders are included, but these models were trained and evaluated on text only)
 
 | model | params | use | Hugging Face |
 |---|---|---|---|
-| **basal-omni-2.0-nano** | 2B (Gemma 4 E2B) | text decisions (Werdykt 2.0 0.756); about 14 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-nano`](https://huggingface.co/Remek/basal-omni-2.0-nano) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) |
-| **basal-omni-2.0-mini** | 4B (Gemma 4 E4B) | text decisions (Werdykt 2.0 0.822); about 20 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-mini`](https://huggingface.co/Remek/basal-omni-2.0-mini) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) |
+| **basal-omni-2.0-nano** | 2B (Gemma 4 E2B) | text decisions (Werdykt 2.0 0.756); about 14 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-nano`](https://huggingface.co/Remek/basal-omni-2.0-nano) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) (both experimental, one-way) |
+| **basal-omni-2.0-mini** | 4B (Gemma 4 E4B) | text decisions (Werdykt 2.0 0.822); about 20 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-mini`](https://huggingface.co/Remek/basal-omni-2.0-mini) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) (both experimental, one-way) |
 | **basal-omni-2.0-max** | 12B (Gemma 4 12B) | text decisions (Werdykt 2.0 0.843); about 32 GiB of GPU memory (`--mode fast`, H100); bf16 only | [`Remek/basal-omni-2.0-max`](https://huggingface.co/Remek/basal-omni-2.0-max) |
 
 Each repository ships its prompt format (`basal.json`) and calibration files, and every port is checked against its
-bf16 model ([files in detail](docs/INSTALL.md#what-the-model-repositories-contain)): `-FP8` for the basal engine, `-GGUF`
-for Ollama and llama.cpp, `-MLX` for Apple Silicon. llama.cpp and Ollama read one way: a basal-3.0 `-GGUF` file reads
-its two-way model causally, at a cost its card measures, and `-one-way-GGUF` is a separately trained one-way model of
-the same size with its own scores. All models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and
-basal-2.0, Gemma 4 for basal-omni; see [NOTICE](NOTICE)) and released under Apache-2.0. Choose a size from the
-basal-3.0 and basal-omni-2.0 tables above; each model card gives its results, calibration and speed. For requests with
-images or audio, use basal-omni-1.0 (below).
+bf16 model ([files in detail](docs/INSTALL.md#what-the-model-repositories-contain)): `-FP8` for the basal engine,
+`-GGUF` for Ollama and llama.cpp, `-MLX` for Apple Silicon. llama.cpp and Ollama read one way: a basal-3.0 `-GGUF`
+file reads its two-way model causally, at a cost its card measures, and `-one-way-GGUF` is a separately trained
+one-way model of the same size with its own scores. The basal-omni-2.0 models also read two-way, and their `-GGUF` and
+`-MLX` ports read them one way: their cards mark them experimental and not recommended, and measure the cost. All
+models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and basal-2.0, Gemma 4 for basal-omni; see
+[NOTICE](NOTICE)) and released under Apache-2.0. Choose a size from the basal-3.0 and basal-omni-2.0 tables above;
+each model card gives its results, calibration and speed. For requests with images or audio, use basal-omni-1.0
+(below).
 
 ### Previous models
 

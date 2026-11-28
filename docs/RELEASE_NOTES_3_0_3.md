@@ -31,6 +31,6 @@ Two model families are served by basal 3.0.3. Each port is built from the model 
 
 | Model | Base | Ports |
 |---|---|---|
-| [basal-omni-2.0-mini](https://huggingface.co/Remek/basal-omni-2.0-mini) | Gemma 4 E4B (google/gemma-4-E4B-it) | [-GGUF](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF), [-MLX](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) |
-| [basal-omni-2.0-nano](https://huggingface.co/Remek/basal-omni-2.0-nano) | Gemma 4 E2B (google/gemma-4-E2B-it) | [-GGUF](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF), [-MLX](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) |
+| [basal-omni-2.0-mini](https://huggingface.co/Remek/basal-omni-2.0-mini) | Gemma 4 E4B (google/gemma-4-E4B-it) | [-GGUF](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF), [-MLX](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) (both experimental: they read the two-way model one way) |
+| [basal-omni-2.0-nano](https://huggingface.co/Remek/basal-omni-2.0-nano) | Gemma 4 E2B (google/gemma-4-E2B-it) | [-GGUF](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF), [-MLX](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) (both experimental: they read the two-way model one way) |
 | [basal-omni-2.0-max](https://huggingface.co/Remek/basal-omni-2.0-max) | Gemma 4 12B (google/gemma-4-12B-it) | no ports |
