@@ -1,6 +1,6 @@
 # basal 3.0.3 release notes
 
-basal 3.0.3 is the first 3.x release. It follows 2.8.1, and it brings the 3.0 engine together with two new engines for Bielik / Llama models and the first support for looped models. [PLACEHOLDER: release date] [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-303) lists every change; the [upgrade guide](UPGRADING.md) covers the new package names and the answers that change from 2.x.
+basal 3.0.3 is the first 3.x release. It follows 2.8.1, and it brings the 3.0 engine together with two new engines for Bielik / Llama models and the first support for looped models. Released 2 December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-303) lists every change; the [upgrade guide](UPGRADING.md) covers the new package names and the answers that change from 2.x.
 
 ## New engines
 

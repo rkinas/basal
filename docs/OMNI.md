@@ -7,7 +7,7 @@ question. They are trained on text; with `--media on` the server also takes imag
 ## Serve
 
 ```bash
-uv pip install "basal-engine[media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install "basal-engine[media]"
 basal-serve --model Remek/basal-omni-1.0-max --mode eager --media on --port 8000    # or Remek/basal-omni-1.0-mini
 ```
 

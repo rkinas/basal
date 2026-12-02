@@ -69,12 +69,20 @@ missing):
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install "basal-engine[fp8]"
 basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --port 8000
 ```
 
 - **`--template-prefix off` for the 4.5B model** (bf16 and `-FP8`): the prompt-template cache failed this model's
   check, and its numbers were measured without it. mini and max run with the default (`auto`, on).
+- **A specific release, or no PyPI** (a tag's archive on GitHub): install the client from the same archive, in
+  the same command. basal-engine requires basal-sdk at its own version, and an archive install of basal-engine
+  alone looks for basal-sdk on PyPI:
+
+  ```bash
+  uv pip install "basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz#subdirectory=clients/python" \
+      "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+  ```
 - **Install torch first, from the CUDA 12.8 index.** A plain `pip install basal-engine` takes the newest torch from
   PyPI, which may be built for a newer CUDA than your GPU driver ("The NVIDIA driver on your system is too old"). The
   cu128 build needs a driver that supports CUDA 12.8 or newer (`nvidia-smi` shows it top right). DGX Spark and B300: use
@@ -346,13 +354,13 @@ yourself (no clone needed; the default branch's `Dockerfile` installs the latest
 ```bash
 # vLLM brings its own torch: a separate environment. vLLM 0.31 brings torch built for CUDA 13.0: NVIDIA driver >= 580
 uv venv --python 3.12 --allow-existing ~/basal-vllm && source ~/basal-vllm/bin/activate
-uv pip install "basal-engine[vllm] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install "basal-engine[vllm]"
 basal-serve --model Remek/basal-2.0-4.5B --mode vllm --port 8000          # --max-len 32768 for long documents
 
 # SGLang (own environment; its kernels need a CUDA 12.9+ toolkit; it also brings torch for CUDA 13.0: driver >= 580)
 uv venv --python 3.12 --allow-existing ~/basal-sglang && source ~/basal-sglang/bin/activate
 uv pip install --prerelease=allow "sglang[srt]==0.5.21"
-uv pip install --no-deps "basal-engine @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install --no-deps "basal-engine"
 uv pip install "basal-sdk==3.0.3"   # the Python client (basal.client, presets, adapters) at the engine's version
 uv pip install starlette uvicorn httpx accelerate safetensors   # if missing
 basal-serve --model Remek/basal-2.0-4.5B --mode sglang --port 8000
@@ -369,7 +377,7 @@ basal-1.5 ([QUANTIZATION.md](QUANTIZATION.md)).
 ```bash
 uv python install cpython-3.12-macos-aarch64-none
 uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-mlx && source ~/basal-mlx/bin/activate
-uv pip install "basal-engine[mlx] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install "basal-engine[mlx]"
 basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
 ```
 
@@ -414,7 +422,7 @@ log-probabilities of the option codes of one generated token. Ollama 0.12.11 or 
 #   uv python install cpython-3.12-macos-aarch64-none
 #   uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
-uv pip install "basal-engine @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"   # also installs the hf CLI
+uv pip install "basal-engine"   # also installs the hf CLI
 hf download Remek/basal-2.0-4.5B-GGUF --local-dir basal-2.0-4.5B-GGUF
 cd basal-2.0-4.5B-GGUF && ollama create basal-2.0-4.5b:q8_0 -f Modelfile.Q8_0 && cd ..
 basal-serve --model ./basal-2.0-4.5B-GGUF --mode ollama --ollama-model basal-2.0-4.5b:q8_0 --port 8000
@@ -433,7 +441,7 @@ Without a separate server, `--mode gguf` loads the file in process through llama
 CUDA build it first, see [GGUF.md](GGUF.md)):
 
 ```bash
-uv pip install "basal-engine[gguf] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install "basal-engine[gguf]"
 basal-serve --model ./basal-2.0-4.5B-GGUF --mode gguf --gguf basal-2.0-4.5B-GGUF/basal-2.0-4.5B-Q8_0.gguf --port 8000
 ```
 
@@ -466,7 +474,7 @@ with no `basal-serve` in front. Requirements:
   runs it with Metal), or use the `-MLX-8bit` ports with `basal-serve --mode mlx`.
 
 ```bash
-uv pip install "basal-engine[gguf-export] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install "basal-engine[gguf-export]"
 hf download Remek/basal-2.0-4.5B-GGUF --local-dir basal-2.0-4.5B-GGUF
 basal-export-gguf ./basal-2.0-4.5B-GGUF lmstudio/basal-2.0-4.5B-Q8_0.gguf \
     --gguf basal-2.0-4.5B-GGUF/basal-2.0-4.5B-Q8_0.gguf --systemone
@@ -517,7 +525,7 @@ use transformers), then the `tpu` extra (JAX and libtpu from PyPI; Python 3.12 o
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-tpu && source ~/basal-tpu/bin/activate
 uv pip install "torch>=2.11,<2.15" --index-url https://download.pytorch.org/whl/cpu
-uv pip install "basal-engine[tpu] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"   # 2.2.0: the first release with --mode tpu
+uv pip install "basal-engine[tpu]"   # 2.2.0: the first release with --mode tpu
 basal-serve --model Remek/basal-2.0-4.5B --port 8000   # --mode tpu is the default on a TPU VM
 ```
 
@@ -549,7 +557,7 @@ another build fails at load ("operator torchvision::nms does not exist").
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
-uv pip install "basal-engine[media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.3.tar.gz"
+uv pip install "basal-engine[media]"
 basal-serve --model Remek/basal-omni-1.0-mini --mode eager --media on --port 8000   # or Remek/basal-omni-1.0-max
 ```
 
