@@ -199,7 +199,11 @@ def cases(tmp_path):
         "varloop_passes": pair(on("eager"), "--varloop-passes", "2"),
         "varloop_exit_tau": pair(on("eager"), "--varloop-exit-tau", "0.9"),
         "varloop_contrast_omega": pair(on("eager"), "--varloop-contrast-omega", "0.15"),
-        "varloop_auto": pair(on("fast"), "--varloop-auto", "off"),
+        "varloop_auto": pair(
+            on("fast", m=(lambda d: ((d / "varloop.json").write_text("{}"),
+                                     (d / "v6_controller.safetensors").write_bytes(b"")) and d)(model(tmp_path, "vl_v6"))),
+            "--varloop-auto", "off",
+        ),
     }
 
 
@@ -398,59 +402,116 @@ def test_legacy_303_signature_lacking_varloop_304_fields_parses_and_mismatches(t
 
 
 def test_varloop_resolved_signature_tracks_auto_defaults_w4a16_and_env(tmp_path, start, monkeypatch):
-    """GET /v1/models reflects resolved VarLoop passes, auto exit_tau, W4A16 quant, and VARLOOP_* options (#970/#971)."""
+    """#970 / #979 / #1006: real VarLoopGemma4Graph + GraphBackend.varloop_resolved + engine_signature."""
+    import copy
+    from basal import engine as eng_mod
     from basal import varloop_graph as vg
+    from tests import test_varloop as tv
+    from tests import test_varloop_cortex as tvc
 
-    md = model(tmp_path, "v6")
-
-    class VarLoopStub(Kept):
-        def __init__(self, *args, **kw):
-            super().__init__(*args, **kw)
-            auto_mode = kw.get("varloop_auto", "auto")
-            rt = vg.parse_varloop_runtime_config(default_v6=True, auto_mode=auto_mode)
-            raw_tau = kw.get("varloop_exit_tau")
-            tau_off = isinstance(raw_tau, str) and raw_tau == "off"
-            self._passes = kw.get("varloop_passes") or 2
-            self._tau = None if tau_off else (0.88 if (raw_tau is None and auto_mode != "off") else raw_tau)
-            self._omega = kw.get("varloop_contrast_omega") or 0.0
-            self.resolved_quant = "u1a16:outer17" if (auto_mode != "off" and rt.u1_a16_layers != "off") else None
-            self._opts = {
-                "auto": rt.auto_mode, "workset": rt.workset,
-                "postcoda_clean_cd": rt.postcoda_clean_cd, "p1_conf_guard": rt.p1_conf_guard,
-                "u1_a16_layers": "outer17" if self.resolved_quant else None,
-            }
-
-        def varloop_resolved(self):
-            return {
-                "varloop_passes": self._passes,
-                "varloop_exit_tau": self._tau,
-                "varloop_contrast_omega": self._omega or None,
-                "varloop_options": self._opts,
-            }
-
-    monkeypatch.setattr(server_module, "GraphBackend", VarLoopStub)
-    for k in ("VARLOOP_WORKSET", "VARLOOP_POSTCODA_CLEAN_CD", "VARLOOP_P1_CONF_GUARD", "VARLOOP_U1_A16_LAYERS"):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
+    for k in ("VARLOOP_WORKSET", "VARLOOP_WORKSET_SUFFIX", "VARLOOP_WORKSET_TOPK",
+              "VARLOOP_POSTCODA_CLEAN_CD", "VARLOOP_P1_CONF_GUARD", "VARLOOP_U1_A16_LAYERS",
+              "VARLOOP_FP8_EXPERTS", "VARLOOP_FAST_KERNELS", "VARLOOP_SKIP_PAD", "VARLOOP_SHARED_KV"):
         monkeypatch.delenv(k, raising=False)
 
-    sig_zero = dr.inference_signature(start("--mode", "fast", "--model", str(md)))
-    sig_expl = dr.inference_signature(start("--mode", "fast", "--model", str(md),
+    # 1. Real Gemma 4 V6 + CoreGate + W4A16 checkpoint
+    md_v6, model_v6, _, _ = tv._save_varloop_gemma4_files(tmp_path / "v6_real", n_layers=8, D=64, awaken=True, seed=71)
+    (md_v6 / "config.json").write_text(json.dumps({"model_type": "gemma4"}))
+    tvc._write_tiny_v6_controller(md_v6, D=64)
+    tvc._write_tiny_core_gate(md_v6, D=64, bias_logit=0.0)
+    (md_v6 / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+
+    # 2. Real Gemma 4 non-V6, non-W4A16 VarLoop checkpoint
+    md_plain_vl, model_plain_vl, _, _ = tv._save_varloop_gemma4_files(
+        tmp_path / "plain_vl", n_layers=8, D=64, awaken=True, seed=72
+    )
+    (md_plain_vl / "config.json").write_text(json.dumps({"model_type": "gemma4"}))
+
+    # 3. Non-VarLoop plain checkpoint
+    md_nonvl = model(tmp_path, "nonvl")
+
+    models_by_dir = {str(md_v6): model_v6, str(md_plain_vl): model_plain_vl}
+
+    class RealVarLoopGraphBackend(Kept):
+        varloop_resolved = eng_mod.GraphBackend.varloop_resolved
+
+        def __init__(self, model_dir, *args, **kw):
+            super().__init__(model_dir, *args, **kw)
+            base_m = models_by_dir.get(str(model_dir))
+            if base_m is not None:
+                self.varloop_graph = vg.VarLoopGemma4Graph(
+                    copy.deepcopy(base_m), model_dir,
+                    num_passes=kw.get("varloop_passes"),
+                    exit_tau=kw.get("varloop_exit_tau"),
+                    contrast_omega=kw.get("varloop_contrast_omega"),
+                    auto_mode=kw.get("varloop_auto", "auto"),
+                    merge=True,
+                )
+                self.resolved_quant = self.varloop_graph.resolved_quant
+            else:
+                self.varloop_graph = None
+                self.resolved_quant = None
+
+    monkeypatch.setattr(server_module, "GraphBackend", RealVarLoopGraphBackend)
+
+    # Zero-env V6+W4A16 matches explicit passes + exit_tau AND matches --varloop-auto off with explicit equivalent env!
+    sig_zero = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6)))
+    sig_expl = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6),
                                             "--varloop-passes", "2", "--varloop-exit-tau", "0.88"))
     assert sig_zero == sig_expl
     assert sig_zero["varloop_passes"] == 2
     assert sig_zero["varloop_exit_tau"] == 0.88
-    assert sig_zero["quant"] == "u1a16:outer17"
+    assert sig_zero["quant"] == "u1a16:1"
+    assert "auto" not in sig_zero["varloop_options"]
 
-    sig_tau_off = dr.inference_signature(start("--mode", "fast", "--model", str(md), "--varloop-exit-tau", "off"))
+    # Equivalent explicit env with --varloop-auto off produces identical signature (#1006)
+    for k, v in (("VARLOOP_WORKSET", "1"), ("VARLOOP_WORKSET_SUFFIX", "256"), ("VARLOOP_WORKSET_TOPK", "256"),
+                 ("VARLOOP_POSTCODA_CLEAN_CD", "0.10"), ("VARLOOP_P1_CONF_GUARD", "0.95"),
+                 ("VARLOOP_U1_A16_LAYERS", "1"), ("VARLOOP_FP8_EXPERTS", "1"),
+                 ("VARLOOP_FAST_KERNELS", "1"), ("VARLOOP_SKIP_PAD", "1")):
+        monkeypatch.setenv(k, v)
+    sig_equiv_off = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6),
+                                                 "--varloop-auto", "off", "--varloop-exit-tau", "0.88"))
+    assert sig_equiv_off == sig_zero
+    for k in ("VARLOOP_WORKSET", "VARLOOP_WORKSET_SUFFIX", "VARLOOP_WORKSET_TOPK",
+              "VARLOOP_POSTCODA_CLEAN_CD", "VARLOOP_P1_CONF_GUARD", "VARLOOP_U1_A16_LAYERS",
+              "VARLOOP_FP8_EXPERTS", "VARLOOP_FAST_KERNELS", "VARLOOP_SKIP_PAD"):
+        monkeypatch.delenv(k, raising=False)
+
+    # --varloop-exit-tau off disables auto exit
+    sig_tau_off = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6), "--varloop-exit-tau", "off"))
     assert sig_tau_off["varloop_exit_tau"] is None
     assert dr.signature_diff(sig_zero, sig_tau_off) == ["varloop_exit_tau"]
 
-    sig_auto_off = dr.inference_signature(start("--mode", "fast", "--model", str(md), "--varloop-auto", "off"))
+    # --varloop-auto off on V6+W4A16 changes varloop_options, varloop_exit_tau, and quant
+    sig_auto_off = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6), "--varloop-auto", "off"))
     assert sig_auto_off["varloop_exit_tau"] is None
     assert sig_auto_off["quant"] is None
     assert "varloop_options" in dr.signature_diff(sig_zero, sig_auto_off)
     assert "quant" in dr.signature_diff(sig_zero, sig_auto_off)
 
+    # VARLOOP_WORKSET=0 changes varloop_options
     monkeypatch.setenv("VARLOOP_WORKSET", "0")
-    sig_ws0 = dr.inference_signature(start("--mode", "fast", "--model", str(md)))
+    sig_ws0 = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6)))
     assert dr.signature_diff(sig_zero, sig_ws0) == ["varloop_options"]
     assert sig_ws0["varloop_options"]["workset"] is False
+    monkeypatch.delenv("VARLOOP_WORKSET")
+
+    # #1006 no-op invariants:
+    # (a) --varloop-auto off on non-VarLoop model leaves signature unchanged
+    sig_nonvl_a = dr.inference_signature(start("--mode", "fast", "--model", str(md_nonvl)))
+    sig_nonvl_b = dr.inference_signature(start("--mode", "fast", "--model", str(md_nonvl), "--varloop-auto", "off"))
+    assert sig_nonvl_a == sig_nonvl_b and sig_nonvl_a["varloop_options"] is None
+
+    # (b) --varloop-auto off on non-V6, non-W4A16 VarLoop model leaves signature unchanged
+    sig_pvl_a = dr.inference_signature(start("--mode", "fast", "--model", str(md_plain_vl)))
+    sig_pvl_b = dr.inference_signature(start("--mode", "fast", "--model", str(md_plain_vl), "--varloop-auto", "off"))
+    assert sig_pvl_a == sig_pvl_b and sig_pvl_a["varloop_options"] is None
+
+    # (c) Dead VARLOOP_SHARED_KV=1 leaves signature unchanged on both non-V6 and V6 models
+    monkeypatch.setenv("VARLOOP_SHARED_KV", "1")
+    sig_pvl_skv = dr.inference_signature(start("--mode", "fast", "--model", str(md_plain_vl)))
+    sig_v6_skv = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6)))
+    assert sig_pvl_skv == sig_pvl_a and sig_pvl_skv["varloop_options"] is None
+    assert sig_v6_skv == sig_zero

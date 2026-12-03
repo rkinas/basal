@@ -199,8 +199,9 @@ def _write_tiny_core_gate(md, D: int, bias_logit: float = -3.0, non_constant: bo
 
 
 def test_u1_a16_never_writes_into_model_dir_and_preserves_calibration(tmp_path, monkeypatch):
-    """#964 / #969: auto W4A16 packing writes only into BASAL_CACHE_DIR, never mutating an HF snapshot."""
+    """#964 / #969 / #1008: auto W4A16 packing writes only into XDG_CACHE_HOME/basal/u1_a16, never mutating HF snapshot."""
     import os
+    from safetensors import safe_open
     from tests import test_varloop as tv
     from basal.server import calibration_mismatch, model_content_id, model_files
 
@@ -223,8 +224,8 @@ def test_u1_a16_never_writes_into_model_dir_and_preserves_calibration(tmp_path, 
         b.write_bytes(data)
         os.symlink(os.path.relpath(b, snap), snap / name)
 
-    cache_dir = tmp_path / "basal_cache"
-    monkeypatch.setenv("BASAL_CACHE_DIR", str(cache_dir))
+    xdg_cache = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
     mf_before = model_files(snap)
     assert mf_before is not None
     cid_before = model_content_id(snap, "graph")
@@ -236,8 +237,15 @@ def test_u1_a16_never_writes_into_model_dir_and_preserves_calibration(tmp_path, 
     assert model_files(snap) == mf_before
     assert model_content_id(snap, "graph") == cid_before
     assert calibration_mismatch(cal, "Remek/toy", snap, kind="graph") is None
-    cache_files = list((cache_dir / "u1_a16").glob("u1_a16_1_emb0_*.safetensors"))
+    cache_files = list((xdg_cache / "basal" / "u1_a16").glob("u1_a16_1_emb0_*.safetensors"))
     assert len(cache_files) == 1
+    assert (cache_files[0].stat().st_mode & 0o777) == 0o644
+    with safe_open(str(cache_files[0]), framework="pt", device="cpu") as sf:
+        meta = sf.metadata() or {}
+        assert meta["weight_fingerprint"] == g.u1_a16_stats["weight_fingerprint"]
+        assert meta["packer_version"] == u1a.U1A16_PACKER_VERSION
+        assert meta["spec"] == "1"
+        assert meta["pack_emb"] == "0"
     assert not any(snap.glob("u1_a16_cache_*.safetensors"))
 
 
@@ -248,16 +256,20 @@ def test_u1_a16_ignores_shipped_cache_when_adapter_merged(tmp_path, monkeypatch)
 
     md, model_base, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=41)
     (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
-    cache_dir = tmp_path / "basal_cache"
-    monkeypatch.setenv("BASAL_CACHE_DIR", str(cache_dir))
+    xdg_cache = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
 
-    # Build a shipped cache from the unmodified base model
+    # Build a verified shipped cache from the unmodified base model
     model_ship = copy.deepcopy(model_base)
     g_ship = vg.VarLoopGemma4Graph(model_ship, md, num_passes=2, merge=True)
-    built = list((cache_dir / "u1_a16").glob("u1_a16_1_emb0_*.safetensors"))
+    built = list((xdg_cache / "basal" / "u1_a16").glob("u1_a16_1_emb0_*.safetensors"))
     assert len(built) == 1
     shipped_p = md / "u1_a16_cache_1_emb0.safetensors"
     shipped_p.write_bytes(built[0].read_bytes())
+
+    # Reload unmodified model: verified shipped cache loads directly
+    g_ship2 = vg.VarLoopGemma4Graph(copy.deepcopy(model_base), md, num_passes=2, merge=True)
+    assert g_ship2.u1_a16_stats["cache_file"] == str(shipped_p)
 
     # Simulate an adapter merged into layer 1 weights
     model_adapted = copy.deepcopy(model_base)
@@ -275,6 +287,79 @@ def test_u1_a16_ignores_shipped_cache_when_adapter_merged(tmp_path, monkeypatch)
     out_adapted = g_adapted.forward(ids, ro=ro)
     assert g_adapted.u1_a16_stats["cache_file"] != str(shipped_p)
     assert float((out_adapted - out_base).abs().max().item()) > 1e-2
+
+
+def test_u1_a16_cache_rejects_unverified_corrupt_and_handles_readonly_dir(tmp_path, monkeypatch, capsys):
+    """#1003 / #1005: unverified/mismatched shipped cache, corrupt user cache, and read-only cache dir never crash."""
+    import copy
+    import os
+    from safetensors.torch import load_file, save_file
+    from tests import test_varloop as tv
+
+    md, model_base, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m_err", n_layers=8, D=64, awaken=True, seed=43)
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+    xdg_cache = tmp_path / "xdg_cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg_cache))
+
+    ids = torch.tensor([[5, 12, 23, 7, 9]])
+    ro = torch.tensor([[4]])
+
+    # 1. Produce reference outputs & verified cache
+    g_ref = vg.VarLoopGemma4Graph(copy.deepcopy(model_base), md, num_passes=2, merge=True)
+    out_ref = g_ref.forward(ids, ro=ro)
+    u1_dir = xdg_cache / "basal" / "u1_a16"
+    user_cache_p = list(u1_dir.glob("u1_a16_1_emb0_*.safetensors"))[0]
+
+    # 2. Shipped cache WITHOUT metadata (legacy pre-#1005 or stray file) -> warned, ignored, falls back cleanly
+    shipped_p = md / "u1_a16_cache_1_emb0.safetensors"
+    tensors = load_file(str(user_cache_p), device="cpu")
+    # Perturb tensor to prove it is NOT used when metadata is missing!
+    bad_tensors = {k: torch.zeros_like(v) for k, v in tensors.items()}
+    save_file(bad_tensors, str(shipped_p))  # no metadata!
+    user_cache_p.unlink()
+    capsys.readouterr()
+    g_unver = vg.VarLoopGemma4Graph(copy.deepcopy(model_base), md, num_passes=2, merge=True)
+    err = capsys.readouterr().err
+    assert "ignoring stale or unverified W4A16 cache" in err
+    assert g_unver.u1_a16_stats["cache_file"] == str(user_cache_p)
+    assert torch.equal(g_unver.forward(ids, ro=ro), out_ref)
+
+    # 3. Shipped cache WITH mismatched weight_fingerprint -> warned, ignored!
+    save_file(bad_tensors, str(shipped_p), metadata={
+        "weight_fingerprint": "0" * 24,
+        "packer_version": u1a.U1A16_PACKER_VERSION,
+        "spec": "1",
+        "pack_emb": "0",
+    })
+    user_cache_p.unlink()
+    capsys.readouterr()
+    g_mismatch = vg.VarLoopGemma4Graph(copy.deepcopy(model_base), md, num_passes=2, merge=True)
+    assert "ignoring stale or unverified W4A16 cache" in capsys.readouterr().err
+    assert torch.equal(g_mismatch.forward(ids, ro=ro), out_ref)
+    shipped_p.unlink()
+
+    # 4. Corrupt / truncated user cache -> warned, repacked & overwritten cleanly
+    user_cache_p.write_bytes(b"corrupt_not_safetensors")
+    capsys.readouterr()
+    g_corrupt = vg.VarLoopGemma4Graph(copy.deepcopy(model_base), md, num_passes=2, merge=True)
+    assert "could not read W4A16 cache" in capsys.readouterr().err
+    assert g_corrupt.u1_a16_stats["cache_file"] == str(user_cache_p)
+    assert torch.equal(g_corrupt.forward(ids, ro=ro), out_ref)
+
+    # 5. Read-only cache directory (0o555) -> warned, no leftover .tmp, still serves cleanly!
+    user_cache_p.unlink()
+    os.chmod(u1_dir, 0o555)
+    try:
+        capsys.readouterr()
+        g_ro = vg.VarLoopGemma4Graph(copy.deepcopy(model_base), md, num_passes=2, merge=True)
+        err = capsys.readouterr().err
+        if os.geteuid() != 0:
+            assert "could not write W4A16 cache" in err
+            assert g_ro.u1_a16_stats["cache_file"] is None
+            assert not list(u1_dir.glob("*.tmp"))
+        assert torch.equal(g_ro.forward(ids, ro=ro), out_ref)
+    finally:
+        os.chmod(u1_dir, 0o755)
 
 
 def test_moe_v6_never_drops_experts_in_workset_path(tmp_path, monkeypatch):
@@ -418,9 +503,30 @@ def test_v6_serving_path_invariant_single_vs_multi_vs_state_cache(tmp_path):
     g = vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True)
     assert g.uses_v6v7_operating_point is True
 
-    # Construct a minimal CPU GraphBackend exercising _units + _run_shared + _varloop_exit_probs
+    # Exercise real v6v7_serving_policy helper (#968 / #1004) — NOT manually bypassing it!
+    from basal.engine import v6v7_serving_policy
+
+    eff_shared, eff_prefix, used_gb, notices = v6v7_serving_policy(
+        v6v7_op=g.uses_v6v7_operating_point, shared=True, two_way=False, has_pb=False,
+        prefix=True, state_cache_gb=8, quant=None, fp8_scaling="row", state_cache_dir="/tmp/sc",
+    )
+    assert eff_shared is False and eff_prefix is False and used_gb == 0
+    assert len(notices) == 1
+    assert "prefix sharing" in notices[0] and "--prefix-cache" in notices[0]
+    assert "--state-cache-gb" in notices[0] and "--state-cache-dir" in notices[0]
+    assert "block scaling" not in notices[0]
+
+    # Non-V6 block-FP8 still keeps its existing 3.0.3 state_cache_used / state_disk_unused behavior
+    non_shared, non_prefix, non_used, non_notices = v6v7_serving_policy(
+        v6v7_op=False, shared=True, two_way=False, has_pb=False,
+        prefix=False, state_cache_gb=8, quant="fp8", fp8_scaling="block", state_cache_dir="/tmp/sc",
+    )
+    assert non_shared is True and non_prefix is False and non_used == 0
+    assert any("block scaling" in n for n in non_notices)
+
+    # Construct a minimal CPU GraphBackend wired from v6v7_serving_policy exercising _units + _run_shared
     be = object.__new__(GraphBackend)
-    be._init_packing(torch.device("cpu"), shared=True)
+    be._init_packing(torch.device("cpu"), shared=eff_shared)
     be.model = model
     be.varloop_graph = g
     be.llama = None
@@ -431,9 +537,9 @@ def test_v6_serving_path_invariant_single_vs_multi_vs_state_cache(tmp_path):
     be.softcap = g.softcap
     be.head = model.get_output_embeddings().weight.detach()
     be._v6v7_op = g.uses_v6v7_operating_point
-    be.shared = True and not be._v6v7_op
-    be.state_cache = None if be._v6v7_op else StateCache(1 << 20)
-    be.prefix = False
+    be.shared = eff_shared
+    be.prefix = eff_prefix
+    be.state_cache = StateCache(used_gb * 2**30) if used_gb else None
     be.PLAIN_LENS = (32, 64)
     be.BATCHES = (1, 2, 4)
     be.TOKEN_BUDGET = 1024
@@ -493,7 +599,7 @@ def test_varloop_cli_and_env_validation_and_startup_freeze(tmp_path, monkeypatch
     _write_tiny_v6_controller(md, D=64)
     _write_tiny_core_gate(md, D=64, bias_logit=2.0)  # high prob -> would exit under auto 0.88
     (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
-    monkeypatch.setenv("BASAL_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
 
     g_tau_off = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, exit_tau="off", merge=True)
     assert g_tau_off.exit_tau is None
@@ -556,6 +662,20 @@ def test_loopcd_shared_prefix_and_duplicate_readouts_batch_invariant(tmp_path):
     _, prob_dup, _ = vlg.forward_flat_with_exit([pk_dup], [0], 0, readout, [lids1, lids2])
     assert torch.allclose(prob_alone[0], prob_shared[0], atol=1e-5, rtol=1e-5)
     assert torch.allclose(prob_alone[0], prob_dup[0], atol=1e-5, rtol=1e-5)
+
+    # 3. #1009: 1-block multi-readout pack (len(par_u)==1 with distinct readout positions) gets per-readout p_gate!
+    p_short = p1[:4]
+    pk_short = GraphBackend._pack([p_short])
+    _, prob_short_alone, _ = vlg.forward_flat_with_exit([pk_short], [0], 0, readout, [lids2])
+
+    class _OneBlockMulti(tuple):
+        two_way = False
+        bidir = 0
+
+    pk_oneblk_multi = _OneBlockMulti((p1, list(range(len(p1))), [0] * len(p1), [len(p_short) - 1, len(p1) - 1], [-1]))
+    _, prob_multi, _ = vlg.forward_flat_with_exit([pk_oneblk_multi], [0], 0, readout, [lids2, lids1])
+    assert torch.allclose(prob_multi[0], prob_short_alone[0], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(prob_multi[1], prob_alone[0], atol=1e-5, rtol=1e-5)
 
 
 def test_llama_graph_mixed_qkv_mlp_gate_ranks(tmp_path):

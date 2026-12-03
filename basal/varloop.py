@@ -1252,8 +1252,6 @@ class VarLoopForward:
     def signature_options(self) -> dict | None:
         """Canonical dict of active non-default VarLoop runtime options for decision_rules signature, else None."""
         opts = {}
-        if self.auto_mode == "off":
-            opts["auto"] = "off"
         if self._cd_kw["cd_ref"] != "first":
             opts["cd_ref"] = self._cd_kw["cd_ref"]
         if self._cd_kw["outlier_thresh"] > 0.0:

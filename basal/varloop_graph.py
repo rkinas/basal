@@ -23,13 +23,15 @@ import hashlib as _hashlib
 import json as _json
 import math as _math
 import os as _os
+import sys as _sys
 from collections import namedtuple
 from dataclasses import dataclass as _dataclass
 from pathlib import Path as _Path
 
-from safetensors.torch import load_file as _st_load, save_file as _st_save
+from safetensors import safe_open as _st_open
+from safetensors.torch import save_file as _st_save
 
-from . import u1_a16_triton as u1a
+from . import agree, u1_a16_triton as u1a
 from . import v6v7_ext as v67
 
 import torch
@@ -677,8 +679,6 @@ class VarLoopLlamaGraph:
 
     def signature_options(self) -> dict | None:
         opts = {}
-        if self.auto_mode == "off":
-            opts["auto"] = "off"
         if self._cd_kw["cd_ref"] != "first":
             opts["cd_ref"] = self._cd_kw["cd_ref"]
         if self._cd_kw["outlier_thresh"] > 0.0:
@@ -911,7 +911,7 @@ class VarLoopLlamaGraph:
                 h_out = h_ro[slots_t]
                 p_out = CodeReadout.probs_of(readout.logits(h_out, rows_w), col_idx, pad_m)
                 return h_out, p_out, passes_used
-            all_disjoint = all(len(packs[k][4]) == 1 for k in idx)
+            all_disjoint = all(len(packs[k][4]) == 1 and len(set(packs[k][3])) == 1 for k in idx)
             if n_deep == N and (self.contrast_omega <= 0.0 or all_disjoint):
                 for pass_idx in range(1, T):
                     v2_hat = vk.varloop_delta_rms_unit(h_b2, v1, self.cfg_vl.rms_eps)
@@ -949,7 +949,7 @@ class VarLoopLlamaGraph:
                 m_u, n_u = len(t_u), len(last_u)
                 hard_local = [j for j in range(n_u) if need_deep[p_off + j]]
                 if hard_local:
-                    if len(par_u) == 1:
+                    if len(par_u) == 1 and not (split_for_cd and len({last_u[j] for j in hard_local}) > 1):
                         keep_tok.extend(range(tok_off, tok_off + m_u))
                         sub_pk = _SubPackCG((t_u, pp_u, sg_u, [last_u[j] for j in hard_local], par_u))
                         sub_pk.two_way = bool(getattr(pk, "two_way", False))
@@ -1519,8 +1519,6 @@ class VarLoopGemma4Graph:
         active = (
             self.uses_v6v7_operating_point
             or self.u1_a16_stats is not None
-            or c.auto_mode == "off"
-            or c.shared_kv
             or c.taps
             or c.riccati_rho > 0.0
             or c.max_passes_override is not None
@@ -1534,7 +1532,6 @@ class VarLoopGemma4Graph:
         if not active:
             return None
         opts = {
-            "auto": c.auto_mode,
             "workset": c.workset,
             "postcoda_clean_cd": c.postcoda_clean_cd,
             "p1_conf_guard": c.p1_conf_guard,
@@ -1593,7 +1590,7 @@ class VarLoopGemma4Graph:
                 step = max(1, (n_el - 1) // max(1, k - 1)) if k > 1 else 1
                 idx = (torch.arange(k, device=flat.device, dtype=torch.long) * step).clamp_(0, n_el - 1)
                 samp = flat.index_select(0, idx).float().cpu().numpy().tobytes()
-                s_val = float(flat.float().sum().item())
+                s_val = float(flat.sum(dtype=torch.float32).item())
             else:
                 samp, s_val = b"", 0.0
             h.update(f"|{tag}:{tuple(t.shape)}:{t.dtype}:{s_val:.8e}:".encode())
@@ -1653,23 +1650,51 @@ class VarLoopGemma4Graph:
         dev = self.lm.norm.weight.device
         r_mat = u1a.get_had16_3_matrix(dev, torch.float32)
 
-        # 1. Shipped read-only cache inside model_dir: ONLY valid when no adapter was merged (#964).
-        # 2. Otherwise use basal's user cache directory keyed by live weights digest + spec + packer version;
+        # 1. Shipped read-only cache inside model_dir: ONLY valid when no adapter was merged AND its safetensors
+        #    metadata matches live weights_fingerprint + packer_version + spec + pack_emb (#964/#1005).
+        # 2. Otherwise use basal's XDG cache directory keyed by live weights digest + spec + packer version;
         #    NEVER write into model_dir / HF snapshot (preserves model_content_id & --strict-calibration, #964/#969).
         shipped_p = mdir / f"u1_a16_cache_{spec}_emb{int(pack_emb)}.safetensors"
         fp = self._u1_a16_weight_fingerprint(u1_set, pack_emb, weights_digest)
+        expected_meta = {
+            "weight_fingerprint": fp,
+            "packer_version": str(u1a.U1A16_PACKER_VERSION),
+            "spec": str(spec),
+            "pack_emb": str(int(pack_emb)),
+        }
         safe_spec = spec.replace(",", "-")
-        cache_root = _Path(_os.environ.get("BASAL_CACHE_DIR") or (_Path.home() / ".cache" / "basal")) / "u1_a16"
+        cache_root = agree.cache_home() / "basal" / "u1_a16"
         user_cache_p = cache_root / f"u1_a16_{safe_spec}_emb{int(pack_emb)}_{u1a.U1A16_PACKER_VERSION}_{fp}.safetensors"
+
+        def _load_verified_cache(path: _Path):
+            try:
+                with _st_open(str(path), framework="pt", device="cpu") as sf:
+                    meta = sf.metadata() or {}
+                    if any(meta.get(k) != v for k, v in expected_meta.items()):
+                        print(
+                            f"basal: warning: ignoring stale or unverified W4A16 cache {path} "
+                            "(repacking from live weights)",
+                            file=_sys.stderr, flush=True,
+                        )
+                        return None
+                    return {k: sf.get_tensor(k) for k in sf.keys()}
+            except Exception as exc:
+                print(
+                    f"basal: warning: could not read W4A16 cache {path}: {exc} (repacking from live weights)",
+                    file=_sys.stderr, flush=True,
+                )
+                return None
 
         cached = None
         cache_source = None
         if not has_adapter and shipped_p.exists():
-            cached = _st_load(str(shipped_p), device="cpu")
-            cache_source = str(shipped_p)
-        elif user_cache_p.exists():
-            cached = _st_load(str(user_cache_p), device="cpu")
-            cache_source = str(user_cache_p)
+            cached = _load_verified_cache(shipped_p)
+            if cached is not None:
+                cache_source = str(shipped_p)
+        if cached is None and user_cache_p.exists():
+            cached = _load_verified_cache(user_cache_p)
+            if cached is not None:
+                cache_source = str(user_cache_p)
 
         to_save = {} if cached is None else None
         n_mod = 0
@@ -1721,14 +1746,24 @@ class VarLoopGemma4Graph:
         if n_mod == 0 and not pack_emb:
             return None
         if to_save is not None and len(to_save) > 0:
+            tmp_p = None
             try:
                 cache_root.mkdir(parents=True, exist_ok=True)
                 tmp_p = user_cache_p.with_name(f".{user_cache_p.name}.{_os.getpid()}.tmp")
-                _st_save(to_save, str(tmp_p))
+                _st_save(to_save, str(tmp_p), metadata=expected_meta)
+                _os.chmod(tmp_p, 0o644)
                 _os.replace(tmp_p, user_cache_p)
                 cache_source = str(user_cache_p)
-            except OSError:
-                pass
+            except Exception as exc:
+                if tmp_p is not None:
+                    try:
+                        tmp_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                print(
+                    f"basal: warning: could not write W4A16 cache {user_cache_p}: {exc} (serving without cache)",
+                    file=_sys.stderr, flush=True,
+                )
             del to_save
         _gc.collect()
         if torch.cuda.is_available():
@@ -1738,7 +1773,7 @@ class VarLoopGemma4Graph:
             "n_u1_layers": len(u1_set),
             "n_u1_modules": n_mod,
             "pack_emb": pack_emb,
-            "cache_file": cache_source or str(user_cache_p),
+            "cache_file": cache_source,
             "weight_fingerprint": fp,
         }
 

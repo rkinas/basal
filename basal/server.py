@@ -1476,6 +1476,17 @@ TORCH_KINDS = ("eager", "exit", "graph", "mps", "strix")  # the engines that run
 DTYPE_KINDS = TORCH_KINDS + ("vllm", "sglang", "tpu")  # the engines that load the weights in --dtype
 
 
+def _varloop_has_auto_defaults(md):
+    """True when model_dir is a VarLoop checkpoint with automatic V6/V7 or W4A16 defaults."""
+    if md is None:
+        return False
+    p = Path(md)
+    if not (p / "varloop.json").exists():
+        return False
+    from . import v6v7_ext as v67
+    return v67.has_v6v7_controller(p) or (p / "u1a16_gauge_meta.json").exists()
+
+
 def engine_signature(a, kind, quant, comp, md, backend=None):
     """The engine's part of the inference signature (decision_rules.SIGNATURE_FIELDS): each option as the server runs
     with it, resolved by the backend where it resolves it (the attention kernel, MLX's forward and compute, the readout
@@ -1501,7 +1512,8 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         raw_tau = g("varloop_exit_tau")
         vl_tau = None if (raw_tau is None or raw_tau == "off") else raw_tau
         vl_omega = g("varloop_contrast_omega")
-        vl_opts = {"auto": "off"} if g("varloop_auto", "auto") == "off" else None
+        vl_opts = {"auto": "off"} if (kind == "graph" and g("varloop_auto", "auto") == "off"
+                                      and _varloop_has_auto_defaults(md)) else None
     else:
         vl_passes = vl_tau = vl_omega = vl_opts = None
     return {
@@ -4580,7 +4592,7 @@ def add_engine_args(ap):
     ap.add_argument("--varloop-auto", dest="varloop_auto", choices=["auto", "off"], default="auto",
                     help="VarLoop V6/V7 and W4A16 automatic checkpoint defaults (3.0.4): 'auto' (default) enables "
                          "checkpoint-calibrated defaults (CoreGateHead exit tau=0.88, WorkSet v2, PostCoda Clean CD, "
-                         "Pass-1 confidence guard, and W4A16 outer17 from u1a16_gauge_meta.json); 'off' disables all "
+                         "Pass-1 confidence guard, and the W4A16 layers named in u1a16_gauge_meta.json); 'off' disables all "
                          "automatic VarLoop defaults so only explicit flags / VARLOOP_* overrides apply")
     ap.add_argument("--compile-scope", dest="compile_scope", choices=["model", "layer"], default="model",
                     help="CUDA graph engine, Llama models, compiled modes: torch.compile the transformers model as a "

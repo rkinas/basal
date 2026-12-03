@@ -830,6 +830,39 @@ def state_disk_unused(used, shared):
             "no state is kept on disk")
 
 
+def v6v7_serving_policy(v6v7_op, shared, two_way, has_pb, prefix, state_cache_gb, quant, fp8_scaling,
+                        state_cache_dir=None):
+    """Resolve prefix-sharing and state-cache flags for GraphBackend.
+
+    V6/V7 operating points (CoreGateHead exit, WorkSet v2, PostCoda Clean CD, Pass-1 confidence guard) must serve
+    every question through the same plain path whether alone, grouped on one state, or repeated, so prefix sharing,
+    --prefix-cache, --state-cache-gb, and --state-cache-dir are disabled with one start-up notice.
+    Returns (eff_shared, eff_prefix, used_gb, notices)."""
+    eff_shared = bool(shared) and (not two_way or bool(has_pb))
+    if not v6v7_op:
+        eff_prefix = bool(prefix) and bool(shared)
+        used = state_cache_used(state_cache_gb, quant, fp8_scaling)
+        unused = state_disk_unused(used, shared) if state_cache_dir else None
+        return eff_shared, eff_prefix, used, ([unused] if unused else [])
+    disabled = []
+    if eff_shared:
+        disabled.append("prefix sharing")
+    if prefix and shared:
+        disabled.append("--prefix-cache")
+    if state_cache_gb:
+        disabled.append("--state-cache-gb")
+    if state_cache_dir:
+        disabled.append("--state-cache-dir")
+    notices = []
+    if disabled:
+        notices.append(
+            "basal: note: VarLoop V6/V7 operating point disables "
+            + ", ".join(disabled)
+            + " so every question runs through the same plain path"
+        )
+    return False, False, 0, notices
+
+
 # basal-omni quantised at load time (--mode fp8 with block scaling, --mode nvfp4 --nvfp4-amax, --mode int8) serves only
 # the text shapes (hidden size, decoder layers) that kept the paired accuracy rule against bf16 with their own
 # calibration: ultra (31B) in all three (NVFP4 by a narrow margin, 2.4% of top answers change; int8 0.6%); max (12B)
@@ -1983,9 +2016,10 @@ class GraphBackend(EagerBackend):
             self._llama_init(merge, quant, lean, tree, compile)
         self.resolved_quant = getattr(self.varloop_graph, "resolved_quant", None)
         self._v6v7_op = bool(self.varloop_graph is not None and getattr(self.varloop_graph, "uses_v6v7_operating_point", False))
-        # V6/V7 operating points (CoreGateHead exit, WorkSet v2, PostCoda Clean CD, Pass-1 conf guard) must serve
-        # every question through the same plain path whether alone, grouped on one state, or repeated (#968).
-        self.shared = shared and (not self.two_way or bool(self.pb)) and not self._v6v7_op
+        self.shared, self.prefix, used, policy_notices = v6v7_serving_policy(
+            self._v6v7_op, shared, self.two_way, bool(self.pb), prefix,
+            state_cache_gb, quant, fp8_scaling, state_cache_dir=state_cache_dir,
+        )
         self._launch = threading.Lock()
         self._wrows = {}
         if batches == "fine":
@@ -2021,17 +2055,14 @@ class GraphBackend(EagerBackend):
                 last = self.model.model.layers[-1]
                 self.readout_layer = readout_layer in ("on", "auto") and type(last).__name__ == "LlamaDecoderLayer" \
                     and type(last.self_attn).__name__ == "LlamaAttention" and type(last.mlp).__name__ == "LlamaMLP"
-        self.prefix = bool(prefix) and shared and not self._v6v7_op
-        used = 0 if self._v6v7_op else state_cache_used(state_cache_gb, quant, fp8_scaling)
         if state_cache_match not in ("prefix", "whole") or state_cache_match == "whole" and state_cache_bits != 16:
             raise ValueError("whole-state matching requires uncompressed KV and a valid match mode")
         self.state_cache_match = state_cache_match
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
         self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if (gb and shared and not self._v6v7_op) else None
-        unused = state_disk_unused(used, shared) if state_cache_dir else None
-        if unused:
-            print(unused, flush=True)
+        for notice in policy_notices:
+            print(notice, flush=True)
         if state_cache_dir and used and self.state_cache is not None:  # --state-cache-dir: the disk tier (two-way,
             # dual and prefix-bidirectional models are refused by graph_options)
             options = dict(dtype=dtype, quant=quant, fp8_checkpoint=self.fp8_checkpoint, fp8_scaling=fp8_scaling,
