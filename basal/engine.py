@@ -183,7 +183,7 @@ class EagerBackend(Capable):
     fla_configs = None  # Qwen3.5 on CUDA: fla's kernel configs "pinned" or "timed" (gdn_graph.eager_fla_configs)
 
     def __init__(self, model_dir, dtype="bfloat16", device=None, media=False, forward=None, ple_offload=False,
-                 attn="math", adapter=None, varloop_passes=None, varloop_exit_tau=None):
+                 attn="math", adapter=None, varloop_passes=None, varloop_exit_tau=None, varloop_contrast_omega=None):
         why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
         if why:
             raise ValueError(f"{model_dir}: {why}")
@@ -241,7 +241,8 @@ class EagerBackend(Capable):
             from .llama_graph import bidir_layers_of
             self.varloop = VarLoopForward(self.model, model_dir, num_passes=varloop_passes,
                                           exit_tau=varloop_exit_tau, two_way=two_way, prefix=prefix,
-                                          bidir_layers=bidir_layers_of(model_dir))
+                                          bidir_layers=bidir_layers_of(model_dir),
+                                          contrast_omega=varloop_contrast_omega)
         elif is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni
             # kernel check 2026-10-07: expanded keys / values at query lengths = 1 mod 32, pytorch/pytorch#191937, as
@@ -1854,7 +1855,8 @@ class GraphBackend(EagerBackend):
                  readout_layer="off", template="off", gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS,
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
-                 state_cache_match="prefix", llama_graph="off", varloop_passes=None, varloop_exit_tau=None):
+                 state_cache_match="prefix", llama_graph="off", varloop_passes=None, varloop_exit_tau=None,
+                 varloop_contrast_omega=None):
         if compile:
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
@@ -1908,7 +1910,7 @@ class GraphBackend(EagerBackend):
         from .varloop import is_varloop_dir
         if is_varloop_dir(model_dir):
             self._varloop_graph_init(model_dir, merge, quant, compile, fp8_scaling, fp8_bf16_layers,
-                                     varloop_passes, varloop_exit_tau)
+                                     varloop_passes, varloop_exit_tau, varloop_contrast_omega)
         elif gemma4_graph.is_gemma4(self.model):
             self._gemma_init(gemma_attn, quant, compile, merge, fp8_scaling, fp8_bf16_layers, nvfp4_amax, nvfp4_scope,
                              global_attn)
@@ -2092,10 +2094,11 @@ class GraphBackend(EagerBackend):
         self.flex = all(k != "math" for k in self.gemma.kernels.values())
 
     def _varloop_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto",
-                            fp8_bf16_layers=FP8_BF16_LAYERS, varloop_passes=None, varloop_exit_tau=None):
-        """VarLoop GPU Graph Engine (3.0.3): supports both Llama and Gemma 4 MoE models
-        with fused Triton cross-loop gates, independent per-pass KV cache, two-way reading, Coda-Lens early exit,
-        and body quantization keeping Coda & varloop_gates in BF16."""
+                            fp8_bf16_layers=FP8_BF16_LAYERS, varloop_passes=None, varloop_exit_tau=None,
+                            varloop_contrast_omega=None):
+        """VarLoop GPU Graph Engine (3.0.4): supports both Llama and Gemma 4 (dense and MoE) models
+        with fused Triton cross-loop gates, independent per-pass KV cache, two-way reading, adaptive early exit,
+        WorkSet v2 active-token attention, and Rowwise-FP8 / Had.16.3+A16 W4A16 quantization."""
         from . import gemma4_graph, llama_graph as lg, llama_kernels, varloop_graph as vg
         row_fp8 = quant == "fp8" and fp8_scaling == "row"
         block = quant == "fp8" and fp8_scaling == "block"
@@ -2113,7 +2116,8 @@ class GraphBackend(EagerBackend):
             self.varloop_graph = vg.VarLoopGemma4Graph(
                 self.model, model_dir, num_passes=varloop_passes, exit_tau=varloop_exit_tau,
                 merge=do_merge, fp8=vl_fp8,
-                fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers)
+                fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
+                contrast_omega=varloop_contrast_omega)
             self.softcap = self.varloop_graph.softcap
             self.merged = self.varloop_graph.merged
             self.lean = None
@@ -2131,7 +2135,8 @@ class GraphBackend(EagerBackend):
                 compile=bool(compile), merge=do_merge,
                 fp8=vl_fp8,
                 fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
-                stream=stream, deterministic=quant == "fp8")
+                stream=stream, deterministic=quant == "fp8",
+                contrast_omega=varloop_contrast_omega)
             self.llama = self.varloop_graph
             self.merged = self.varloop_graph.merged
             self.lean = None

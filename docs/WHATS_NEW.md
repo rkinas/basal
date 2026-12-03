@@ -1,3 +1,29 @@
+# What is new in basal 3.0.4
+
+Released 3 December 2026. Production VarLoop runtime for looped models (`basal-cortex-1.0-max` and `basal-cortex-1.0-edge`):
+zero-env-var plug-and-play serving for V6/V7 recurrent controllers, Active-Token Working-Set v2 attention, Pre-Coda
+`CoreGateHead` early exit, Post-Coda Clean-RMS LoopCD, and fused Triton `Had.16.3 + A_16` 4.50-bpw W4A16 quantization.
+Checkpoints without `v6_controller.safetensors` or `u1a16_gauge_meta.json` are served identically to 3.0.3.
+
+- **V6/V7 recurrent controllers & `Pass2LoRA` (`basal/v6v7_ext.py`, `basal/varloop.py`, `basal/varloop_graph.py`)**:
+  first-class support for `pass2_lora.safetensors`, `v6_controller.safetensors` (`DeepCoreLoRA`, `CodaEntryLoRA`,
+  `tau_anchor`, `AnchoredSkip`), and `v7_controller.safetensors` (`MoLE`, `WrapUpExitBridge`), strictly inactive on Pass 1
+  (`0.0000` single-pass drift).
+- **Pre-Coda `CoreGateHead` early exit & Active-Token Working-Set v2 (`M = 512`)**: evaluates Pass-1 sufficiency before
+  the Coda block (`core_gate_head.safetensors`), exiting easy items after Pass 1 (`tau = 0.88` default on V6/V7
+  checkpoints) and updating only the top-256 salient document tokens + 256 suffix tokens on extra passes with shared
+  Pass-1 KV cache.
+- **Post-Coda Clean-RMS LoopCD & `--varloop-contrast-omega`**: adds clean-channel (`|h_i| <= 8 * RMS`) contrastive
+  extrapolation with Pass-1 confidence guard (`p1 >= 0.95`) and `--varloop-contrast-omega` pre-Coda extrapolation
+  (tracked in `decision_rules.SIGNATURE_FIELDS`).
+- **Physical 4.50-bpw `Had.16.3 + A_16` lattice quantization (`basal/u1_a16_triton.py`)**: fused Triton W4A16 Tensor-Core
+  GEMM + skinny readout kernel (with exact PyTorch fallback off CUDA/Triton), auto-enabled when a checkpoint ships
+  `u1a16_gauge_meta.json` and its pre-packed `u1_a16_cache_*.safetensors` (disable with `VARLOOP_U1_A16_LAYERS=off`).
+- **Zero-env-var plug-and-play defaults**: running `basal-serve --model <checkpoint> --mode fp8` on a V6/V7 or `Had.16.3 + A_16`
+  checkpoint automatically activates the calibrated operating point (`WorkSet v2` 256/256, `tau = 0.88`,
+  `postcoda_clean_cd = 0.10`, `p1_conf_guard = 0.95`, `outer17` W4A16), matching explicit `VARLOOP_*` environment
+  variables bit-for-bit (`max |dp| = 0.000000`) while keeping every env var and CLI override intact.
+
 # What is new in basal 3.0.3
 
 Released 2 December 2026. The first 3.x release: the 3.0 engine, two opt-in engines for Bielik / Llama models

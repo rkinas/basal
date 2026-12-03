@@ -1,4 +1,4 @@
-"""Pure-Triton fused kernels for VarLoop looped transformers (basal-engine 3.0.3):
+"""Pure-Triton fused kernels for VarLoop looped transformers (basal-engine 3.0.4):
 
 - varloop_rms_unit(x, eps)                        unit RMS normalization in fp32: x / sqrt(mean(x^2) + eps)
 - varloop_delta_rms_unit(h, anchor, eps)          fused block delta + unit RMS: _rms_unit(h - anchor, eps)
@@ -595,10 +595,345 @@ def _build():
                 GEMMA_NORM=gemma_norm, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
         return qo, so
 
+    # --- Gemma 4 Fast Kernels: fused RMSNorm, FP8 MoE (gelu_mul_rowfp8 + grouped_fp8_mm), and 512D Two-Way FlashAttn ---
+    @triton.jit
+    def _gemma4_rms_k(X_ptr, W_ptr, Y_ptr, M, D, eps, HAS_W: tl.constexpr, BLOCK_D: tl.constexpr):
+        row = tl.program_id(0).to(tl.int64)
+        offs = tl.arange(0, BLOCK_D)
+        mask = offs < D
+        x = tl.load(X_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
+        inv = tl.math.rsqrt(tl.sum(x * x, axis=0) / D + eps)
+        y = x * inv
+        if HAS_W:
+            w = tl.load(W_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            y = y * w
+        tl.store(Y_ptr + row * D + offs, y.to(Y_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _gemma_gelu_mul_rowfp8_k(GU_ptr, Q_ptr, S_ptr, M, I, BLOCK: tl.constexpr):
+        """Fused gelu_pytorch_tanh(gate) * up + per-row FP8 E4M3 quantization (no HBM round-trip!)."""
+        row = tl.program_id(0).to(tl.int64)
+        base = row * (2 * I)
+        amax = 0.0
+        for off in range(0, I, BLOCK):
+            idx = off + tl.arange(0, BLOCK)
+            mask = idx < I
+            g = tl.load(GU_ptr + base + idx, mask=mask, other=0.0).to(tl.float32)
+            u = tl.load(GU_ptr + base + I + idx, mask=mask, other=0.0).to(tl.float32)
+            inner = 0.7978845608028654 * (g + 0.044715 * g * g * g)
+            th = 2.0 * tl.sigmoid(2.0 * inner) - 1.0
+            y = 0.5 * g * (1.0 + th) * u
+            amax = tl.maximum(amax, tl.max(tl.abs(y), axis=0))
+        scale = tl.maximum(amax, 1e-12) / 448.0
+        inv_s = 1.0 / scale
+        tl.store(S_ptr + row, scale)
+        for off in range(0, I, BLOCK):
+            idx = off + tl.arange(0, BLOCK)
+            mask = idx < I
+            g = tl.load(GU_ptr + base + idx, mask=mask, other=0.0).to(tl.float32)
+            u = tl.load(GU_ptr + base + I + idx, mask=mask, other=0.0).to(tl.float32)
+            inner = 0.7978845608028654 * (g + 0.044715 * g * g * g)
+            th = 2.0 * tl.sigmoid(2.0 * inner) - 1.0
+            y = 0.5 * g * (1.0 + th) * u
+            q = tl.minimum(tl.maximum(y * inv_s, -448.0), 448.0).to(tl.float8e4nv)
+            tl.store(Q_ptr + row * I + idx, q, mask=mask)
+
+    @triton.jit
+    def _grouped_fp8_mm_k(XQ_ptr, XS_ptr, WQ_ptr, WS_ptr, OFFS_ptr, TILE_OFFS_ptr, OUT_ptr,
+                          E, N, nk, LOG2_E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+        """Zero-sync FP8 E4M3 Tensor Core Grouped GEMM across E experts (Blackwell sm_120 / Hopper sm_90 / Ada sm_89).
+        Uses K-major 16-byte aligned vectorized loads (no in-register transpose, no per-expert M%16 padding waste)."""
+        pid_t = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        total_tiles = tl.load(TILE_OFFS_ptr + (E - 1))
+        if pid_t >= total_tiles:
+            return
+
+        # Fixed-iteration binary search for expert e with tile_offs[e] > pid_t (handles empty experts cleanly!)
+        lo = 0
+        hi = E - 1
+        for _ in tl.static_range(LOG2_E):
+            mid = (lo + hi) >> 1
+            t_mid = tl.load(TILE_OFFS_ptr + mid)
+            go_left = pid_t < t_mid
+            hi = tl.where(go_left, mid, hi)
+            lo = tl.where(go_left, lo, mid + 1)
+        e = lo
+
+        prev_e = tl.maximum(e - 1, 0)
+        tile_start = tl.where(e > 0, tl.load(TILE_OFFS_ptr + prev_e), 0)
+        tok_start = tl.where(e > 0, tl.load(OFFS_ptr + prev_e), 0)
+        tok_end = tl.load(OFFS_ptr + e)
+
+        m_offs = tok_start + (pid_t - tile_start) * BM + tl.arange(0, BM)
+        m_mask = m_offs < tok_end
+        m_safe = tl.minimum(m_offs, tok_end - 1).to(tl.int64)
+        n_offs = pid_n * BN + tl.arange(0, BN)
+        n_mask = n_offs < N
+        n_safe = tl.minimum(n_offs, N - 1).to(tl.int64)
+
+        # Row stride as multiple of BK so Triton emits 16-byte vectorized LDG.128 instructions
+        sk = (nk * BK).to(tl.int64)
+        e64 = e.to(tl.int64)
+        w_base = WQ_ptr + e64 * N * sk
+        k_offs = tl.arange(0, BK)
+        ap = XQ_ptr + m_safe[:, None] * sk + k_offs[None, :]
+        # Load weight tile directly as [BK, BN] (K-major, native FP8 Tensor Core layout, zero transpose!)
+        bp = w_base + n_safe[None, :] * sk + k_offs[:, None]
+
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        for _ in range(nk):
+            a = tl.load(ap)
+            b = tl.load(bp)
+            acc = tl.dot(a, b, acc=acc)
+            ap += BK
+            bp += BK
+
+        xs = tl.load(XS_ptr + m_safe)
+        ws = tl.load(WS_ptr + e64 * N + n_safe)
+        y = (acc * (xs[:, None] * ws[None, :])).to(OUT_ptr.dtype.element_ty)
+        tl.store(OUT_ptr + m_offs[:, None].to(tl.int64) * N + n_offs[None, :], y,
+                 mask=m_mask[:, None] & n_mask[None, :])
+
+    @triton.jit
+    def _attn512_twoway_k(Q, K, V, TWL, O, sq_b, sq_h, sq_l, sk_b, sk_h, sk_l, sv_b, sv_h, sv_l,
+                          so_b, so_h, so_l, L, qk_scale, HAS_TW: tl.constexpr, HQ: tl.constexpr,
+                          GROUP: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                          D: tl.constexpr, DV: tl.constexpr):
+        """Online-softmax FlashAttention for 512D (and 256D) Gemma 4 global heads supporting BOTH causal and
+        exact Two-Way bidirectional masks via per-row `twl[b]` — fits sm_120 Blackwell (<64 KB smem, 0 O(L^2) HBM!)."""
+        qk_scale = qk_scale.to(tl.float32)
+        pid_m = tl.program_id(0)
+        bh = tl.program_id(1)
+        part = tl.program_id(2)
+        b = bh // HQ
+        h = bh % HQ
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, D)
+        offs_v = part * DV + tl.arange(0, DV)
+        rows = offs_m.to(tl.int64)
+
+        q = tl.load(Q + b.to(tl.int64) * sq_b + h * sq_h + rows[:, None] * sq_l + offs_d[None, :],
+                    mask=offs_m[:, None] < L, other=0.0)
+        k_base = K + b.to(tl.int64) * sk_b + (h // GROUP) * sk_h
+        v_base = V + b.to(tl.int64) * sv_b + (h // GROUP) * sv_h
+
+        if HAS_TW:
+            tw_b = tl.load(TWL + b).to(tl.int32)
+            hi_causal = tl.minimum(m0 + BLOCK_M, L)
+            hi_tw = tl.where(m0 <= tw_b, tl.minimum(tw_b + 1, L), 0)
+            hi = tl.maximum(hi_causal, hi_tw)
+        else:
+            tw_b = -1
+            hi = tl.minimum(m0 + BLOCK_M, L)
+
+        m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+        l_i = tl.zeros([BLOCK_M], tl.float32)
+        acc = tl.zeros([BLOCK_M, DV], tl.float32)
+
+        for start in tl.range(0, hi, BLOCK_N):
+            offs_k = start + offs_n
+            keys = offs_k.to(tl.int64)
+            k = tl.load(k_base + keys[None, :] * sk_l + offs_d[:, None], mask=offs_k[None, :] < L, other=0.0)
+            s = tl.dot(q, k) * qk_scale
+            if HAS_TW:
+                in_tw = (offs_m[:, None] <= tw_b) & (offs_k[None, :] <= tw_b)
+                valid = (offs_k[None, :] < L) & ((offs_m[:, None] >= offs_k[None, :]) | in_tw)
+            else:
+                valid = (offs_k[None, :] < L) & (offs_m[:, None] >= offs_k[None, :])
+            s = tl.where(valid, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            p = tl.math.exp2(s - m_new[:, None])
+            alpha = tl.math.exp2(m_i - m_new)
+            l_i = l_i * alpha + tl.sum(p, 1)
+            v = tl.load(v_base + keys[:, None] * sv_l + offs_v[None, :], mask=offs_k[:, None] < L, other=0.0)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+
+        acc = acc / l_i[:, None]
+        tl.store(O + b.to(tl.int64) * so_b + h * so_h + rows[:, None] * so_l + offs_v[None, :],
+                 acc.to(O.dtype.element_ty), mask=offs_m[:, None] < L)
+
+
+    @triton.jit
+    def _workset_attn_k(Q, K, V, QPOS, TWL, O, sq_b, sq_h, sq_m, sk_b, sk_h, sk_l, sv_b, sv_h, sv_l,
+                        so_b, so_h, so_m, M_q, Lk, qk_scale, WINDOW: tl.constexpr, HAS_TW: tl.constexpr,
+                        HQ: tl.constexpr, GROUP: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+                        D: tl.constexpr, DV: tl.constexpr):
+        """Working-Set Sparse-Query FlashAttention over Shared Full-Document KV (sm_120 Blackwell <64 KB smem).
+        Skips out-of-window document keys in O(1) on sliding layers (20/24 Core layers) and preserves exact
+        true-position causal + Two-Way (`twl`) masks on global layers (4/24 Core layers)!"""
+        qk_scale = qk_scale.to(tl.float32)
+        pid_m = tl.program_id(0)
+        bh = tl.program_id(1)
+        part = tl.program_id(2)
+        b = bh // HQ
+        h = bh % HQ
+        m0 = pid_m * BLOCK_M
+        offs_m = m0 + tl.arange(0, BLOCK_M)
+        offs_n = tl.arange(0, BLOCK_N)
+        offs_d = tl.arange(0, D)
+        offs_v = part * DV + tl.arange(0, DV)
+        valid_m = offs_m < M_q
+
+        qpos = tl.load(QPOS + b.to(tl.int64) * M_q + offs_m, mask=valid_m, other=-1).to(tl.int32)
+        q_max = tl.max(qpos, 0)
+        q_min = tl.min(tl.where(valid_m, qpos, Lk), 0)
+
+        rows = offs_m.to(tl.int64)
+        q = tl.load(Q + b.to(tl.int64) * sq_b + h * sq_h + rows[:, None] * sq_m + offs_d[None, :],
+                    mask=valid_m[:, None], other=0.0)
+        k_base = K + b.to(tl.int64) * sk_b + (h // GROUP) * sk_h
+        v_base = V + b.to(tl.int64) * sv_b + (h // GROUP) * sv_h
+
+        if WINDOW > 0:
+            tw_b = -1
+            raw_lo = tl.maximum(0, q_min - WINDOW + 1)
+            lo = (raw_lo // BLOCK_N) * BLOCK_N
+            hi = tl.minimum(Lk, q_max + 1)
+        elif HAS_TW:
+            tw_b = tl.load(TWL + b).to(tl.int32)
+            lo = 0
+            hi_c = tl.minimum(Lk, q_max + 1)
+            hi_tw = tl.where(q_min <= tw_b, tl.minimum(tw_b + 1, Lk), 0)
+            hi = tl.maximum(hi_c, hi_tw)
+        else:
+            tw_b = -1
+            lo = 0
+            hi = tl.minimum(Lk, q_max + 1)
+
+        m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+        l_i = tl.zeros([BLOCK_M], tl.float32)
+        acc = tl.zeros([BLOCK_M, DV], tl.float32)
+
+        for start in tl.range(lo, hi, BLOCK_N):
+            offs_k = start + offs_n
+            keys = offs_k.to(tl.int64)
+            k = tl.load(k_base + keys[None, :] * sk_l + offs_d[:, None], mask=offs_k[None, :] < Lk, other=0.0)
+            s = tl.dot(q, k) * qk_scale
+            if WINDOW > 0:
+                diff = qpos[:, None] - offs_k[None, :]
+                valid = valid_m[:, None] & (offs_k[None, :] < Lk) & (diff >= 0) & (diff < WINDOW)
+            elif HAS_TW:
+                in_tw = (qpos[:, None] <= tw_b) & (offs_k[None, :] <= tw_b)
+                valid = valid_m[:, None] & (offs_k[None, :] < Lk) & ((qpos[:, None] >= offs_k[None, :]) | in_tw)
+            else:
+                valid = valid_m[:, None] & (offs_k[None, :] < Lk) & (qpos[:, None] >= offs_k[None, :])
+            s = tl.where(valid, s, float("-inf"))
+            m_new = tl.maximum(m_i, tl.max(s, 1))
+            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+            p = tl.math.exp2(s - m_safe[:, None])
+            alpha = tl.where(m_i == float("-inf"), 0.0, tl.math.exp2(m_i - m_safe))
+            l_i = l_i * alpha + tl.sum(p, 1)
+            v = tl.load(v_base + keys[:, None] * sv_l + offs_v[None, :], mask=offs_k[:, None] < Lk, other=0.0)
+            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+            m_i = m_new
+
+        acc = acc / tl.maximum(l_i[:, None], 1e-12)
+        tl.store(O + b.to(tl.int64) * so_b + h * so_h + rows[:, None] * so_m + offs_v[None, :],
+                 acc.to(O.dtype.element_ty), mask=valid_m[:, None])
+
+    @triton_op("basal::varloop_gemma4_rms", mutates_args=())
+    def op_gemma4_rms(x: torch.Tensor, w: torch.Tensor, eps: float, has_w: bool) -> torch.Tensor:
+        shape = x.shape
+        D = shape[-1]
+        x2 = x.reshape(-1, D).contiguous()
+        M = x2.shape[0]
+        y = torch.empty_like(x2)
+        if M:
+            bd = triton.next_power_of_2(D)
+            wrap_triton(_gemma4_rms_k)[(M,)](
+                x2, w.contiguous(), y, M, D, eps, HAS_W=has_w, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
+        return y.reshape(shape)
+
+    @triton_op("basal::varloop_gemma_gelu_mul_rowfp8", mutates_args=())
+    def op_gemma_gelu_mul_rowfp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        I = gu.shape[-1] // 2
+        g2 = gu.reshape(-1, 2 * I).contiguous()
+        M = g2.shape[0]
+        qo = torch.empty((M, I), dtype=torch.float8_e4m3fn, device=gu.device)
+        so = torch.empty((M,), dtype=torch.float32, device=gu.device)
+        if M:
+            blk = min(1024, triton.next_power_of_2(I))
+            wrap_triton(_gemma_gelu_mul_rowfp8_k)[(M,)](g2, qo, so, M, I, BLOCK=blk, num_warps=4 if blk <= 512 else 8)
+        return qo, so
+
+    @triton_op("basal::varloop_grouped_fp8_mm", mutates_args=())
+    def op_grouped_fp8_mm(xq: torch.Tensor, xs: torch.Tensor, wq: torch.Tensor, ws: torch.Tensor,
+                          offs: torch.Tensor, tile_offs: torch.Tensor, bm: int,
+                          out_bf16: bool) -> torch.Tensor:
+        T, K = xq.shape
+        E, N, _ = wq.shape
+        out_dt = torch.bfloat16 if out_bf16 else torch.float16
+        out = torch.empty((T, N), dtype=out_dt, device=xq.device)
+        if T == 0:
+            return out
+        bn = 128 if N >= 128 else 64
+        bk = 64 if (K >= 64 and K % 64 == 0) else 32
+        nk = K // bk
+        log2_e = max(1, (E - 1).bit_length())
+        max_tiles = (T + bm - 1) // bm + E
+        grid = (max_tiles, triton.cdiv(N, bn))
+        wrap_triton(_grouped_fp8_mm_k)[grid](
+            xq, xs, wq, ws, offs, tile_offs, out, E, N, nk,
+            LOG2_E=log2_e, BM=bm, BN=bn, BK=bk,
+            num_warps=4, num_stages=2 if bk >= 64 else 1)
+        return out
+
+    @triton_op("basal::varloop_attn512_twoway", mutates_args=())
+    def op_attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, twl: torch.Tensor,
+                          scale: float, has_tw: bool) -> torch.Tensor:
+        B, Hq, L, D = q.shape
+        o = torch.empty_like(q)
+        if L == 0:
+            return o
+        # 32x32x2 tiles (~64 KB smem) fit Blackwell sm_120, Ada sm_89, Hopper sm_90, and Ampere sm_80!
+        bm, bn = 32, 32
+        dsplit = 2 if D >= 256 else 1
+        n_m = (L + bm - 1) // bm
+        wrap_triton(_attn512_twoway_k)[(n_m, B * Hq, dsplit)](
+            q, k, v, twl, o,
+            q.stride(0), q.stride(1), q.stride(2),
+            k.stride(0), k.stride(1), k.stride(2),
+            v.stride(0), v.stride(1), v.stride(2),
+            o.stride(0), o.stride(1), o.stride(2),
+            L, scale * 1.4426950408889634,
+            HAS_TW=has_tw, HQ=Hq, GROUP=Hq // k.shape[1],
+            BLOCK_M=bm, BLOCK_N=bn, D=D, DV=D // dsplit,
+            num_warps=4, num_stages=1)
+        return o
+
+
+    @triton_op("basal::varloop_workset_attn", mutates_args=())
+    def op_workset_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, qpos: torch.Tensor,
+                        twl: torch.Tensor, scale: float, window: int, has_tw: bool) -> torch.Tensor:
+        B, Hq, M_q, D = q.shape
+        Lk = k.shape[2]
+        o = torch.empty_like(q)
+        if M_q == 0:
+            return o
+        bm, bn = 32, 32
+        dsplit = 2 if D >= 256 else 1
+        n_m = (M_q + bm - 1) // bm
+        wrap_triton(_workset_attn_k)[(n_m, B * Hq, dsplit)](
+            q, k, v, qpos, twl, o,
+            q.stride(0), q.stride(1), q.stride(2),
+            k.stride(0), k.stride(1), k.stride(2),
+            v.stride(0), v.stride(1), v.stride(2),
+            o.stride(0), o.stride(1), o.stride(2),
+            M_q, Lk, scale * 1.4426950408889634,
+            WINDOW=int(window), HAS_TW=has_tw, HQ=Hq, GROUP=Hq // k.shape[1],
+            BLOCK_M=bm, BLOCK_N=bn, D=D, DV=D // dsplit,
+            num_warps=4, num_stages=1)
+        return o
+
     return (op_rms_unit, op_delta_rms_unit, op_prep_qkv, op_mix_rmsnorm_qkv,
             op_prep_mlp, op_mix_rmsnorm_mlp, op_mix_gemma_ff, op_gemma_gelu_mul,
             op_quant_rowfp8, op_rms_rowfp8, op_add_rms_rowfp8, op_swiglu_rowfp8,
-            op_mix_rmsnorm_qkv_rowfp8, op_mix_rmsnorm_mlp_rowfp8)
+            op_mix_rmsnorm_qkv_rowfp8, op_mix_rmsnorm_mlp_rowfp8,
+            op_gemma4_rms, op_gemma_gelu_mul_rowfp8, op_grouped_fp8_mm, op_attn512_twoway, op_workset_attn)
 
 
 def prepare():
@@ -905,3 +1240,188 @@ def grouped_moe_forward(x, top_k_index, top_k_weights, gate_up_proj, down_proj):
         ye = F.linear(mid, down_proj[ei]) * w_sel[:, None]
         out.index_add_(0, t_idx, ye.to(out.dtype))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Fast Gemma 4 VarLoop Kernels: Fused RMSNorm, Rowwise-FP8 MoE Experts, & 512D Two-Way FlashAttn
+# ---------------------------------------------------------------------------
+def gemma4_rms(x: torch.Tensor, w: torch.Tensor | None, eps: float) -> torch.Tensor:
+    """Fused Gemma 4 RMSNorm (fp32 variance + optional fp32 weight) — replaces 6 eager ops per call."""
+    if x.is_cuda:
+        prepare()
+        w_arg = w if w is not None else x.new_empty(1)
+        return torch.ops.basal.varloop_gemma4_rms(x, w_arg, float(eps), w is not None)
+    return _rmsnorm_ref(x, w, eps, gemma_norm=True)
+
+
+def gemma_gelu_mul_rowfp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused gelu_pytorch_tanh(gate) * up + per-row FP8 E4M3 quantization -> (q [M, I], s [M])."""
+    if gu.is_cuda:
+        prepare()
+        return torch.ops.basal.varloop_gemma_gelu_mul_rowfp8(gu)
+    g, u = gu.chunk(2, dim=-1)
+    y = (F.gelu(g.float(), approximate="tanh") * u.float()).reshape(-1, g.shape[-1])
+    s = y.abs().amax(dim=1).clamp(min=1e-12) / 448.0
+    q = (y / s[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q, s
+
+
+class FP8Experts(torch.nn.Module):
+    """Per-channel FP8 E4M3 quantized MoE experts (`gate_up_proj`, `down_proj`): cuts MoE HBM reads & VRAM by 2x!"""
+
+    def __init__(self, gu_q: torch.Tensor, gu_s: torch.Tensor, down_q: torch.Tensor, down_s: torch.Tensor):
+        super().__init__()
+        self.register_buffer("gate_up_q", gu_q)      # [E, 2*I, D] float8_e4m3fn
+        self.register_buffer("gate_up_s", gu_s)      # [E, 2*I]    float32
+        self.register_buffer("down_q", down_q)       # [E, D, I]   float8_e4m3fn
+        self.register_buffer("down_s", down_s)       # [E, D]      float32
+        self.num_experts = int(gu_q.shape[0])
+
+    @classmethod
+    def fits(cls, experts) -> bool:
+        gu = getattr(experts, "gate_up_proj", None)
+        dn = getattr(experts, "down_proj", None)
+        return (gu is not None and dn is not None
+                and gu.ndim == 3 and dn.ndim == 3
+                and gu.shape[2] % 32 == 0 and dn.shape[2] % 32 == 0
+                and gu.shape[1] % 16 == 0 and dn.shape[1] % 16 == 0)
+
+    @classmethod
+    @torch.no_grad()
+    def of(cls, experts) -> "FP8Experts":
+        gu = experts.gate_up_proj.detach()
+        dn = experts.down_proj.detach()
+        gu_s = (gu.float().abs().amax(dim=-1).clamp(min=1e-12) / 448.0).contiguous()  # [E, 2*I]
+        gu_q = (gu.float() / gu_s[:, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+        dn_s = (dn.float().abs().amax(dim=-1).clamp(min=1e-12) / 448.0).contiguous()  # [E, D]
+        dn_q = (dn.float() / dn_s[:, :, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
+        return cls(gu_q, gu_s, dn_q, dn_s)
+
+
+def _can_grouped_fp8_mm(x: torch.Tensor, fp8_experts: FP8Experts) -> bool:
+    return (x.is_cuda
+            and x.dtype in (torch.bfloat16, torch.float16)
+            and fp8_experts.gate_up_q.shape[2] % 32 == 0
+            and fp8_experts.down_q.shape[2] % 32 == 0
+            and torch.cuda.get_device_capability(x.device) >= (8, 9))
+
+
+def grouped_moe_forward_fp8(x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor,
+                            fp8_experts: FP8Experts) -> torch.Tensor:
+    """Zero-sync FP8 Tensor Core 128-expert MoE forward (quantizes x ONCE before 8x gather -> 2x less HBM!)."""
+    M, D = x.shape
+    if M == 0:
+        return torch.zeros_like(x)
+    E = fp8_experts.num_experts
+    K = top_k_index.shape[1]
+    if _can_grouped_fp8_mm(x, fp8_experts):
+        prepare()
+        # Quantize [M, D] ONCE before K=8 gather (8x fewer quant ops & 2x smaller gather bytes!)
+        xq_m, xs_m = quant_rowfp8(x)
+        xq_m = xq_m[:M]
+        xs_m = xs_m[:M, 0].contiguous()
+
+        flat_e = top_k_index.reshape(-1)
+        flat_w = top_k_weights.reshape(-1)
+        order = torch.argsort(flat_e, stable=True)
+        sorted_e = flat_e.index_select(0, order)
+        tok_idx = torch.div(order, K, rounding_mode="floor")
+        sorted_xq = xq_m.index_select(0, tok_idx).contiguous()
+        sorted_xs = xs_m.index_select(0, tok_idx).contiguous()
+        sorted_w = flat_w.index_select(0, order).to(x.dtype)
+
+        counts = torch.zeros(E, dtype=torch.int32, device=x.device)
+        counts.scatter_add_(0, sorted_e, torch.ones(sorted_e.shape, dtype=torch.int32, device=x.device))
+        offs = counts.cumsum(0, dtype=torch.int32)
+        bm = 32 if M * K < 8192 else 64
+        tile_offs = ((counts + bm - 1) // bm).cumsum(0, dtype=torch.int32)
+        out_bf16 = x.dtype == torch.bfloat16
+
+        gu = torch.ops.basal.varloop_grouped_fp8_mm(
+            sorted_xq, sorted_xs, fp8_experts.gate_up_q, fp8_experts.gate_up_s, offs, tile_offs, bm, out_bf16)
+        mid_q, mid_s = gemma_gelu_mul_rowfp8(gu)
+        y = torch.ops.basal.varloop_grouped_fp8_mm(
+            mid_q, mid_s, fp8_experts.down_q, fp8_experts.down_s, offs, tile_offs, bm, out_bf16)
+        y = (y * sorted_w[:, None]).to(x.dtype)
+        out = torch.zeros_like(x)
+        out.index_add_(0, tok_idx, y)
+        return out
+
+    # Exact dequantized FP8 reference fallback (CPU / fp32 / pre-Ada CUDA)
+    xq_m, xs_m = quant_rowfp8(x)
+    x_deq = (xq_m[:M].float() * xs_m[:M]).to(torch.float32)
+    out = torch.zeros((M, D), dtype=torch.float32, device=x.device)
+    flat_e = top_k_index.reshape(-1)
+    flat_w = top_k_weights.reshape(-1).float()
+    tok_ids = torch.arange(M, device=x.device).repeat_interleave(K)
+    for e in torch.unique(flat_e):
+        ei = int(e.item())
+        sel = flat_e == e
+        t_idx = tok_ids[sel]
+        w_sel = flat_w[sel]
+        w_gu = fp8_experts.gate_up_q[ei].float() * fp8_experts.gate_up_s[ei][:, None]
+        gu = F.linear(x_deq.index_select(0, t_idx), w_gu)
+        mid_q, mid_s = gemma_gelu_mul_rowfp8(gu)
+        mid_deq = mid_q.float() * mid_s[:, None]
+        w_dn = fp8_experts.down_q[ei].float() * fp8_experts.down_s[ei][:, None]
+        ye = F.linear(mid_deq, w_dn) * w_sel[:, None]
+        out.index_add_(0, t_idx, ye)
+    return out.to(x.dtype)
+
+
+def attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float,
+                   twl: torch.Tensor | None = None) -> torch.Tensor:
+    """Fused Triton FlashAttention for 512D (and 256D) global Gemma 4 heads with native GQA & exact Two-Way `twl`.
+    Eliminates O(L^2) HBM SDPBackend.MATH materialization on Blackwell sm_120, Hopper sm_90, Ada sm_89, Ampere sm_80!"""
+    B, Hq, L, D = q.shape
+    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512) and k.shape[2] == L:
+        prepare()
+        same = v is k
+        q_c = q if q.stride(-1) == 1 else q.contiguous()
+        k_c = k if k.stride(-1) == 1 else k.contiguous()
+        v_c = k_c if same else (v if v.stride(-1) == 1 else v.contiguous())
+        has_tw = twl is not None
+        tw_arg = twl.to(dtype=torch.int64, device=q.device).contiguous() if has_tw else q.new_empty(1, dtype=torch.int64)
+        return torch.ops.basal.varloop_attn512_twoway(q_c, k_c, v_c, tw_arg, float(scale), has_tw)
+    # Exact PyTorch reference fallback (CPU / fp32)
+    g = Hq // k.shape[1]
+    k_e = k.repeat_interleave(g, dim=1) if g > 1 else k
+    v_e = v.repeat_interleave(g, dim=1) if g > 1 else v
+    i = torch.arange(L, device=q.device)
+    causal = (i[:, None] >= i[None, :])[None]
+    if twl is not None:
+        in_tw = (i[:, None] <= twl[:, None, None]) & (i[None, :] <= twl[:, None, None])
+        mask = (causal | in_tw)[:, None]
+    else:
+        mask = causal[:, None].expand(B, 1, L, L)
+    return F.scaled_dot_product_attention(q, k_e, v_e, attn_mask=mask, scale=scale)
+
+
+def workset_gqa_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, qpos: torch.Tensor,
+                     scale: float, window: int = 0, twl: torch.Tensor | None = None) -> torch.Tensor:
+    """Sparse Working-Set Query [B, Hq, M, D] attending to Full Shared KV [B, Hkv, L, D] at true positions `qpos`."""
+    B, Hq, M_q, D = q.shape
+    Lk = k.shape[2]
+    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512):
+        prepare()
+        q_c = q if q.stride(-1) == 1 else q.contiguous()
+        k_c = k if k.stride(-1) == 1 else k.contiguous()
+        v_c = v if v.stride(-1) == 1 else v.contiguous()
+        qp_c = qpos.to(dtype=torch.int64, device=q.device).contiguous()
+        has_tw = (twl is not None) and (window <= 0)
+        tw_arg = twl.to(dtype=torch.int64, device=q.device).contiguous() if has_tw else q.new_empty(1, dtype=torch.int64)
+        return torch.ops.basal.varloop_workset_attn(q_c, k_c, v_c, qp_c, tw_arg, float(scale), int(window), has_tw)
+    # Exact PyTorch reference fallback
+    g = Hq // k.shape[1]
+    k_e = k.repeat_interleave(g, dim=1) if g > 1 else k
+    v_e = v.repeat_interleave(g, dim=1) if g > 1 else v
+    k_idx = torch.arange(Lk, device=q.device)[None, None, :]
+    qp = qpos[:, :, None]
+    if window > 0:
+        mask = (qp >= k_idx) & ((qp - k_idx) < window)
+    elif twl is not None:
+        in_tw = (qp <= twl[:, None, None]) & (k_idx <= twl[:, None, None])
+        mask = (qp >= k_idx) | in_tw
+    else:
+        mask = qp >= k_idx
+    return F.scaled_dot_product_attention(q, k_e, v_e, attn_mask=mask[:, None], scale=scale)

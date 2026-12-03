@@ -198,6 +198,7 @@ def cases(tmp_path):
         "no_calibration": pair(on("eager"), "--no-calibration"),
         "varloop_passes": pair(on("eager"), "--varloop-passes", "2"),
         "varloop_exit_tau": pair(on("eager"), "--varloop-exit-tau", "0.9"),
+        "varloop_contrast_omega": pair(on("eager"), "--varloop-contrast-omega", "0.15"),
     }
 
 

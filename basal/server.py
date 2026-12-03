@@ -79,7 +79,7 @@ from .tools import answer as tool_answer
 from .tools import parse as parse_tools
 from .tools import set_answer as tool_set_answer
 
-RELEASE_DATE = "2026-12-02"  # the engine's release date (GET /v1/models), not the served model's
+RELEASE_DATE = "2026-12-03"  # the engine's release date (GET /v1/models), not the served model's
 
 MODES = {
     # mode: (backend, quantisation, compile)
@@ -1524,7 +1524,8 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         if kind == "exit" else None,
         "early_exit_default": g("early_exit", "off") if kind == "exit" else None,
         "varloop_passes": g("varloop_passes") if kind in ("eager", "graph") else None,
-        "varloop_exit_tau": g("varloop_exit_tau") if kind in ("eager", "graph") else None}
+        "varloop_exit_tau": g("varloop_exit_tau") if kind in ("eager", "graph") else None,
+        "varloop_contrast_omega": g("varloop_contrast_omega") if kind in ("eager", "graph") else None}
 
 
 def device_of(backend, device=None):
@@ -2630,6 +2631,8 @@ class Server:
             vl_kw["varloop_passes"] = a.varloop_passes
         if getattr(a, "varloop_exit_tau", None) is not None:
             vl_kw["varloop_exit_tau"] = a.varloop_exit_tau
+        if getattr(a, "varloop_contrast_omega", None) is not None:
+            vl_kw["varloop_contrast_omega"] = a.varloop_contrast_omega
         if kind == "eager":
             self.backend = EagerBackend(md, a.dtype, device=a.device, media=getattr(a, "media", "off") == "on",
                                         forward=getattr(a, "eager_forward", None),
@@ -4530,8 +4533,14 @@ def add_engine_args(ap):
                     help="VarLoop looped models (varloop.json, 3.0.3): number of core passes T (default: model's "
                          "varloop.json default_passes, 1..max_passes)")
     ap.add_argument("--varloop-exit-tau", dest="varloop_exit_tau", type=float, default=None,
-                    help="VarLoop Coda-Lens early exit threshold tau in [0, 1] (3.0.3): exit after Pass 1 when "
-                         "max(softmax(logits_codes)) >= tau, skipping Passes 2..T (default: off)")
+                    help="VarLoop adaptive early exit threshold tau in [0, 1]: exit after Pass 1 when "
+                         "CoreGateHead or Coda-Lens confidence >= tau, skipping Passes 2..T "
+                         "(default: 0.88 on V6/V7 checkpoints with CoreGateHead, off otherwise)")
+    ap.add_argument("--varloop-contrast-omega", dest="varloop_contrast_omega", type=float, default=None,
+                    help="VarLoop LoopCD-Hidden pre-Coda extrapolation strength omega >= 0 (3.0.4): "
+                         "extrapolates h' = h_T + omega*(h_T - h_1) before Coda at zero extra Coda cost; with "
+                         "CoreGateHead early exit, scales adaptively per item by (1 - p_gate) on looped items "
+                         "(default: off / 0.0)")
     ap.add_argument("--compile-scope", dest="compile_scope", choices=["model", "layer"], default="model",
                     help="CUDA graph engine, Llama models, compiled modes: torch.compile the transformers model as a "
                          "whole (model) or each decoder layer, one compiled layer function for all of them (layer: "

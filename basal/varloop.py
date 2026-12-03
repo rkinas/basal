@@ -1,13 +1,15 @@
-"""Variable-Depth Looped Transformer (VarLoop) core support (basal-engine 3.0.3).
+"""Variable-Depth Looped Transformer (VarLoop) core support (basal-engine 3.0.4).
 
 Supports both target VarLoop architectures using the exact on-disk checkpoint format:
   - Standard HF weights (config.json, model*.safetensors, tokenizer)
   - varloop.json: {n_prelude, n_block2, n_block3, n_coda, gate_rank, default_passes, max_passes, rms_eps, arch}
   - varloop_gates.safetensors: FP32 cross-loop gate weights ({0..n_core-1}.{q,k,v,mlp}.{reader,proj,keep,gain})
+  - Optional recurrent adapters: pass2_lora.safetensors, core_gate_head.safetensors, v6_controller.safetensors
 
 Supported architectures:
-  1. Llama (arch="llama", 60L = 15 + (15 + 15) * T + 15, biased GQA-8)
-  2. Gemma 4 MoE (arch="gemma4", 30L = 6 + (9 + 9) * T + 6, 128-expert MoE, 5:1 sliding/full, softcap=30.0)
+  1. Llama (arch="llama", e.g. 60L = 15 + (15 + 15) * T + 15, biased GQA-8)
+  2. Gemma 4 dense & MoE (arch="gemma4", e.g. 48L = 12 + (12 + 12) * T + 12 or 30L = 6 + (9 + 9) * T + 6,
+     5:1 sliding/full, softcap=30.0)
 
 Key semantics (exact parity with the reference VarLoopModel):
   - Prelude anchor (v1) & block deltas: Pass t >= 2 re-enters Core at v1 (NOT h(B3)), feeding unit-RMS-normalized
@@ -15,10 +17,10 @@ Key semantics (exact parity with the reference VarLoopModel):
     each sublayer's LayerNorm.
   - Independent per-pass KV cache (SOAM-compatible): logical layer index L_pre + pass_idx * L_core + j
     (60/90/120 KV slots with 60 layers; 30/48/66 with 30).
-  - Two-way bidirectional attention on full_attention layers (all layers on Llama; layers 5, 11, 17, 23, 29 on Gemma 4;
+  - Two-way bidirectional attention on full_attention layers (all layers on Llama; global layers on Gemma 4;
     causal sliding_window=1024 on Gemma 4 sliding layers) + final_logit_softcapping=30.0 on Gemma 4.
-  - Coda-Lens adaptive early exit (exit_tau): optional Pass-1 Coda check (max(softmax(logits_codes)) >= tau exits at
-    T=1, skipping Passes 2..T with per-item batch compaction for remaining hard items).
+  - Pre-Coda CoreGateHead and Coda-Lens adaptive early exit (exit_tau): optional Pass-1 exit check skipping Passes 2..T
+    with per-item batch compaction for remaining hard items.
 """
 from dataclasses import dataclass
 import json
@@ -35,6 +37,134 @@ from .readout import CodeReadout
 
 VARLOOP_CONFIG_FILE = "varloop.json"
 VARLOOP_GATES_FILE = "varloop_gates.safetensors"
+CORE_GATE_HEAD_FILE = "core_gate_head.safetensors"
+CORE_GATE_HEAD_CONFIG = "core_gate_head.json"
+PASS2_LORA_FILE = "pass2_lora.safetensors"
+PASS2_LORA_CONFIG = "pass2_lora.json"
+
+
+class PackedPass2LoRA:
+    """Pass-2+ Core rsLoRA (`pass2_lora.safetensors` + `pass2_lora.json`).
+    Strictly OFF on Pass 1 (T=1 bit-exact zero drift); active in BF16 on Passes 2..T even under RowFP8!"""
+
+    _MAP = (
+        ("self_attn", "q_proj", "q"),
+        ("self_attn", "k_proj", "k"),
+        ("self_attn", "v_proj", "v"),
+        ("self_attn", "o_proj", "o"),
+        ("mlp", "gate_proj", "gate"),
+        ("mlp", "up_proj", "up"),
+        ("mlp", "down_proj", "down"),
+    )
+
+    def __init__(self, meta: dict, sd: dict, device, dtype: torch.dtype):
+        self.meta = dict(meta)
+        self.rank = int(meta["rank"])
+        self.alpha = float(meta["alpha"])
+        self.rslora = bool(meta.get("rslora", True))
+        self.scale = self.alpha / math.sqrt(float(self.rank)) if self.rslora else (self.alpha / float(self.rank))
+        dev = torch.device(device)
+        c_start = int(meta["core_start"])
+        c_end = int(meta["core_end"])
+        self.layers: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+        for phys_idx in range(c_start, c_end):
+            d_layer: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+            for sub_name, proj_name, short in self._MAP:
+                ka = f"core.{phys_idx}.{sub_name}.{proj_name}.lora_A"
+                kb = f"core.{phys_idx}.{sub_name}.{proj_name}.lora_B"
+                if ka in sd and kb in sd:
+                    d_layer[short] = (
+                        sd[ka].to(device=dev, dtype=dtype).contiguous(),
+                        sd[kb].to(device=dev, dtype=dtype).contiguous(),
+                    )
+            if d_layer:
+                self.layers[phys_idx] = d_layer
+
+    @classmethod
+    def from_dir(cls, model_dir, device, dtype: torch.dtype) -> "PackedPass2LoRA | None":
+        if model_dir is None:
+            return None
+        p_st = Path(model_dir) / PASS2_LORA_FILE
+        p_cf = Path(model_dir) / PASS2_LORA_CONFIG
+        if not (p_st.exists() and p_cf.exists()):
+            return None
+        from safetensors.torch import load_file
+        meta = json.loads(p_cf.read_text(encoding="utf-8"))
+        sd = load_file(str(p_st), device="cpu")
+        return cls(meta, sd, device, dtype)
+
+    def has_layer(self, phys_idx: int) -> bool:
+        return phys_idx in self.layers
+
+    def apply(self, phys_idx: int, short: str, x: torch.Tensor, base_out: torch.Tensor) -> torch.Tensor:
+        d_layer = self.layers.get(phys_idx)
+        if not d_layer or short not in d_layer:
+            return base_out
+        a, b = d_layer[short]
+        xd = x if x.dtype == a.dtype else x.to(a.dtype)
+        delta = F.linear(F.linear(xd, a), b) * self.scale
+        return base_out + (delta if delta.dtype == base_out.dtype else delta.to(base_out.dtype))
+
+    def apply_gu(self, phys_idx: int, x: torch.Tensor, gu_out: torch.Tensor) -> torch.Tensor:
+        d_layer = self.layers.get(phys_idx)
+        if not d_layer or "gate" not in d_layer or "up" not in d_layer:
+            return gu_out
+        ga, gb = d_layer["gate"]
+        ua, ub = d_layer["up"]
+        xd = x if x.dtype == ga.dtype else x.to(ga.dtype)
+        dg = F.linear(F.linear(xd, ga), gb) * self.scale
+        du = F.linear(F.linear(xd, ua), ub) * self.scale
+        dgu = torch.cat([dg, du], dim=-1)
+        return gu_out + (dgu if dgu.dtype == gu_out.dtype else dgu.to(gu_out.dtype))
+
+
+class CoreGateProbe:
+    """Zero-waste pre-Coda early-exit probe (`core_gate_head.safetensors` + `core_gate_head.json`).
+
+    Reads the post-Core-Pass-1 decision-token hidden state `h_core [..., D]` BEFORE the Coda layers run
+    and predicts `P(Pass 1 correct)` in FP32 (~0.05 ms), allowing hard items to skip Coda Pass 1
+    completely (0% Coda Tax; every item executes Coda strictly once).
+    """
+
+    def __init__(self, norm_w: torch.Tensor, fc1_w: torch.Tensor, fc2_w: torch.Tensor,
+                 fc2_b: torch.Tensor, eps: float = 1e-6, meta: dict | None = None):
+        self.norm_w = norm_w.float().contiguous()
+        self.fc1_w = fc1_w.float().contiguous()
+        self.fc2_w = fc2_w.float().contiguous()
+        self.fc2_b = fc2_b.float().contiguous()
+        self.eps = float(eps)
+        self.meta = dict(meta or {})
+
+    @classmethod
+    def from_dir(cls, model_dir, device) -> "CoreGateProbe | None":
+        if model_dir is None:
+            return None
+        p = Path(model_dir) / CORE_GATE_HEAD_FILE
+        if not p.exists():
+            return None
+        from safetensors.torch import load_file
+        meta = {}
+        cfg_p = Path(model_dir) / CORE_GATE_HEAD_CONFIG
+        if cfg_p.exists():
+            meta = json.loads(cfg_p.read_text(encoding="utf-8"))
+        sd = load_file(str(p), device="cpu")
+        dev = torch.device(device)
+        return cls(
+            norm_w=sd["norm.weight"].to(dev),
+            fc1_w=sd["fc1.weight"].to(dev),
+            fc2_w=sd["fc2.weight"].to(dev),
+            fc2_b=sd["fc2.bias"].to(dev),
+            eps=float(meta.get("eps", 1e-6)),
+            meta=meta,
+        )
+
+    def prob(self, h_dec: torch.Tensor) -> torch.Tensor:
+        """Return P(Pass 1 correct) in [0, 1] (FP32) for decision-token hidden states [..., D]."""
+        xf = h_dec.float()
+        xn = xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps) * self.norm_w
+        z = F.silu(F.linear(xn, self.fc1_w))
+        logits = F.linear(z, self.fc2_w, self.fc2_b).squeeze(-1)
+        return torch.sigmoid(logits)
 
 
 @dataclass
@@ -134,34 +264,54 @@ class PackedCoreGates:
         readers = []
         self.layers = []
         for j in range(cfg.n_core):
+            r_qkv_max = max(int(state_dict[f"{j}.{ch}.proj.weight"].shape[0]) for ch in ("q", "k", "v"))
             w_px_qkv, w_pm_qkv_t, w_kg_qkv_t = [], [], []
             for ch in ("q", "k", "v"):
                 pref = f"{j}.{ch}"
                 readers.append(state_dict[f"{pref}.reader"].to(device=self.device, dtype=torch.float32))
-                wp = state_dict[f"{pref}.proj.weight"].to(device=self.device, dtype=dtype)  # [R, 2*D]
-                wk = state_dict[f"{pref}.keep.weight"].to(device=self.device, dtype=dtype)  # [D, R]
-                wg = state_dict[f"{pref}.gain.weight"].to(device=self.device, dtype=dtype)  # [D, R]
+                wp = state_dict[f"{pref}.proj.weight"].to(device=self.device, dtype=dtype)  # [R_c, 2*D]
+                wk = state_dict[f"{pref}.keep.weight"].to(device=self.device, dtype=dtype)  # [D, R_c]
+                wg = state_dict[f"{pref}.gain.weight"].to(device=self.device, dtype=dtype)  # [D, R_c]
+                rc = int(wp.shape[0])
+                if rc < r_qkv_max:
+                    pad_r = r_qkv_max - rc
+                    wp = F.pad(wp, (0, 0, 0, pad_r))
+                    wk = F.pad(wk, (0, pad_r, 0, 0))
+                    wg = F.pad(wg, (0, pad_r, 0, 0))
                 w_px_qkv.append(wp[:, :hidden_size])
-                w_pm_qkv_t.append(wp[:, hidden_size:].t().contiguous())                     # [D, R]
-                w_kg_qkv_t.append(torch.cat([wk, wg], dim=0).t().contiguous())              # [R, 2*D]
+                w_pm_qkv_t.append(wp[:, hidden_size:].t().contiguous())                     # [D, r_qkv_max]
+                w_kg_qkv_t.append(torch.cat([wk, wg], dim=0).t().contiguous())              # [r_qkv_max, 2*D]
 
             pref = f"{j}.mlp"
             readers.append(state_dict[f"{pref}.reader"].to(device=self.device, dtype=torch.float32))
             wp_m = state_dict[f"{pref}.proj.weight"].to(device=self.device, dtype=dtype).contiguous()
             wk_m = state_dict[f"{pref}.keep.weight"].to(device=self.device, dtype=dtype)
             wg_m = state_dict[f"{pref}.gain.weight"].to(device=self.device, dtype=dtype)
-            w_kg_m = torch.cat([wk_m, wg_m], dim=0).contiguous()                            # [2*D, R]
+            w_kg_m = torch.cat([wk_m, wg_m], dim=0).contiguous()                            # [2*D, R_m]
 
             self.layers.append({
-                "w_px_qkv": torch.cat(w_px_qkv, dim=0).contiguous(),                        # [3*R, D]
-                "w_pm_qkv_t": torch.stack(w_pm_qkv_t, dim=0).contiguous(),                  # [3, D, R]
-                "w_kg_qkv_t": torch.stack(w_kg_qkv_t, dim=0).contiguous(),                  # [3, R, 2*D]
-                "w_p_mlp": wp_m,                                                            # [R, 2*D]
-                "w_kg_mlp": w_kg_m,                                                         # [2*D, R]
+                "r_qkv": r_qkv_max,
+                "w_px_qkv": torch.cat(w_px_qkv, dim=0).contiguous(),                        # [3*r_qkv_max, D]
+                "w_pm_qkv_t": torch.stack(w_pm_qkv_t, dim=0).contiguous(),                  # [3, D, r_qkv_max]
+                "w_kg_qkv_t": torch.stack(w_kg_qkv_t, dim=0).contiguous(),                  # [3, r_qkv_max, 2*D]
+                "w_p_mlp": wp_m,                                                            # [R_m, 2*D]
+                "w_kg_mlp": w_kg_m,                                                         # [2*D, R_m]
             })
 
         # [n_core * 4, D] in fp32 for 1-GEMM-per-pass reader scoring
         self.U_all = torch.stack(readers, dim=0).contiguous()
+        # Optional zero-init per-pass embedding e_pass[t] (passes t >= 2; pass 0 is strictly v1)
+        pe = state_dict.get("pass_embed")
+        self.pass_embed = (
+            pe.to(device=self.device, dtype=dtype).contiguous() if pe is not None else None
+        )
+
+    def pass_anchor(self, v1: torch.Tensor, pass_idx: int) -> torch.Tensor:
+        """Return pass-conditioned anchor state for Core pass `pass_idx` (bit-exact `v1` on pass 0 or when absent)."""
+        if pass_idx > 0 and self.pass_embed is not None:
+            idx = min(int(pass_idx), self.pass_embed.shape[0] - 1)
+            return v1 + self.pass_embed[idx].to(dtype=v1.dtype)
+        return v1
 
     @classmethod
     def from_dir(cls, model_dir, cfg: VarLoopConfig, hidden_size: int, device, dtype: torch.dtype) -> "PackedCoreGates":
@@ -194,7 +344,7 @@ class PackedCoreGates:
         M = x.numel() // D
         G = self.layers[core_j]
         xh, mh = vk.varloop_prep_qkv(x, v2_hat, v3_hat, beta_qkv, self.eps)  # [M, D], [3, M, D]
-        zx = F.linear(xh, G["w_px_qkv"]).view(M, 3, self.rank).transpose(0, 1)  # [3, M, R]
+        zx = F.linear(xh, G["w_px_qkv"]).view(M, 3, G["r_qkv"]).transpose(0, 1)  # [3, M, R]
         z = zx + torch.bmm(mh, G["w_pm_qkv_t"])  # [3, M, R]
         fg = torch.bmm(z, G["w_kg_qkv_t"])  # [3, M, 2*D]
         h_qkv = vk.varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg, ln_w, ln_eps, gemma_norm=gemma_norm)
@@ -244,10 +394,53 @@ def _apply_rotary_gemma(x, cos, sin):
     return (x * c + x_rot * s).transpose(1, 2)
 
 
+def apply_loopcd_hidden(h_deep: torch.Tensor, h_pass1: torch.Tensor, omega: float,
+                        p_gate: torch.Tensor | None = None,
+                        h_prev: torch.Tensor | None = None) -> torch.Tensor:
+    """Zero-Coda-Tax LoopCD-Hidden pre-Coda extrapolation (Liu et al., arXiv:2610.02185 Eq. 2).
+    Supports VARLOOP_CD_REF=prev (uses h_prev = h_{T-1} when T>=3) and VARLOOP_CD_RMS_MATCH=1 (FP32 RMS match)."""
+    if not omega or omega <= 0.0:
+        return h_deep
+    ref = h_prev if (h_prev is not None and os.environ.get("VARLOOP_CD_REF", "first") == "prev") else h_pass1
+    if p_gate is not None:
+        w = (float(omega) * (1.0 - p_gate.float())).to(h_deep.dtype)
+        while w.ndim < h_deep.ndim:
+            w = w.unsqueeze(-1)
+        out = h_deep + w * (h_deep - ref)
+    else:
+        out = h_deep + float(omega) * (h_deep - ref)
+    out_th = float(os.environ.get("VARLOOP_CD_OUTLIER_THRESH", "0.0"))
+    if out_th > 0.0:
+        hd_f = h_deep.float()
+        rf_f = ref.float()
+        rms_h = hd_f.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+        keep = hd_f.abs() <= (out_th * rms_h)
+        delta_m = torch.where(keep, hd_f - rf_f, torch.zeros_like(hd_f))
+        if p_gate is not None:
+            wf = float(omega) * (1.0 - p_gate.float())
+            while wf.ndim < hd_f.ndim:
+                wf = wf.unsqueeze(-1)
+            cand = hd_f + wf * delta_m
+        else:
+            cand = hd_f + float(omega) * delta_m
+        if os.environ.get("VARLOOP_CD_RMS_MATCH", "0") == "1":
+            km = keep.float()
+            cnt = km.sum(dim=-1, keepdim=True).clamp_min(1.0)
+            r_src = ((cand * km).pow(2).sum(dim=-1, keepdim=True) / cnt).add(1e-6).sqrt()
+            r_ref = ((hd_f * km).pow(2).sum(dim=-1, keepdim=True) / cnt).add(1e-6).sqrt()
+            cand = torch.where(keep, cand * (r_ref / r_src), hd_f)
+        return cand.to(h_deep.dtype)
+    if os.environ.get("VARLOOP_CD_RMS_MATCH", "0") == "1":
+        rt = h_deep.float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+        ro = out.float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
+        out = (out.float() * (rt / ro)).to(h_deep.dtype)
+    return out
+
+
 class VarLoopForward:
     """Reference + SOAM + Two-Way + Coda-Lens VarLoop execution engine for EagerBackend (CPU / MPS / CUDA).
 
-    Handles both Llama and Gemma 4 MoE models with:
+    Handles both Llama and Gemma 4 (dense and MoE) models with:
     - Exact Prelude anchor (v1) & block deltas (v2_hat, v3_hat)
     - Independent per-pass KV cache (logical index L_pre + pass_idx * L_core + j)
     - SOAM shared-prefix execution (with lazy Passes 2..T prefix KV under Coda-Lens early exit!)
@@ -260,7 +453,8 @@ class VarLoopForward:
     MAX_BATCH_TOKENS = 16384
 
     def __init__(self, model, model_dir, num_passes: int | None = None, exit_tau: float | None = None,
-                 two_way: dict | None = None, prefix: dict | None = None, bidir_layers: list[int] | None = None):
+                 two_way: dict | None = None, prefix: dict | None = None, bidir_layers: list[int] | None = None,
+                 contrast_omega: float | None = None):
         self.model = model
         self.cfg = load_varloop_config(model_dir)
         self.lm = text_model(model)
@@ -281,6 +475,9 @@ class VarLoopForward:
         self.exit_tau = None if exit_tau is None else float(exit_tau)
         if self.exit_tau is not None and not (0.0 <= self.exit_tau <= 1.0):
             raise ValueError(f"varloop_exit_tau must be in [0, 1], got {self.exit_tau}")
+        self.contrast_omega = 0.0 if contrast_omega is None else float(contrast_omega)
+        if self.contrast_omega < 0.0:
+            raise ValueError(f"varloop_contrast_omega must be >= 0, got {self.contrast_omega}")
         self.two_way = dict(two_way) if two_way else None
         self.prefix = dict(prefix) if prefix else None
         self.types = (list(self.tcfg.layer_types[: len(self.layers)]) if self.is_gemma4
@@ -301,9 +498,15 @@ class VarLoopForward:
         emb = self.lm.embed_tokens.weight
         self.dev, self.dtype = emb.device, emb.dtype
         self.gates = PackedCoreGates.from_dir(model_dir, self.cfg, self.tcfg.hidden_size, self.dev, self.dtype)
+        self.core_gate = CoreGateProbe.from_dir(model_dir, self.dev)
+        self.pass2_lora = PackedPass2LoRA.from_dir(model_dir, self.dev, self.dtype)
         self.head = model.get_output_embeddings()
         self._wrows = {}
-        self.last_exit_stats = None  # updated on each exit-enabled call: {"exited": int, "deep": int, "mean_passes": float}
+        self.last_exit_stats = None  # updated on each exit-enabled call
+        self.exit_totals = {
+            "exited": 0, "deep": 0, "calls": 0,
+            "mode": "core_gate" if self.core_gate is not None else "coda_lens",
+        }
 
     def _code_readout(self):
         return CodeReadout(self.head, self.softcap, self._wrows)
@@ -360,8 +563,18 @@ class VarLoopForward:
             else:
                 h_q = h_k = h_v = layer.input_layernorm(h)
 
-            raw_k = attn.k_proj(h_k).view(B, S, -1, attn.head_dim)
-            raw_v = attn.v_proj(h_v).view(B, S, -1, attn.head_dim) if attn.v_proj is not None else raw_k
+            p2 = self.pass2_lora if (gated and self.pass2_lora is not None and self.pass2_lora.has_layer(phys_idx)) else None
+            k_lin = attn.k_proj(h_k)
+            if p2 is not None:
+                k_lin = p2.apply(phys_idx, "k", h_k, k_lin)
+            raw_k = k_lin.view(B, S, -1, attn.head_dim)
+            if attn.v_proj is not None:
+                v_lin = attn.v_proj(h_v)
+                if p2 is not None:
+                    v_lin = p2.apply(phys_idx, "v", h_v, v_lin)
+                raw_v = v_lin.view(B, S, -1, attn.head_dim)
+            else:
+                raw_v = raw_k
             k = _apply_rotary_gemma(attn.k_norm(raw_k), cos, sin)
             v = attn.v_norm(raw_v).transpose(1, 2)
             if kv_out is not None:
@@ -385,9 +598,15 @@ class VarLoopForward:
             else:
                 Sq = S
 
-            q = _apply_rotary_gemma(attn.q_norm(attn.q_proj(h_q).view(B, Sq, -1, attn.head_dim)), cos, sin)
+            q_lin = attn.q_proj(h_q)
+            if p2 is not None:
+                q_lin = p2.apply(phys_idx, "q", h_q, q_lin)
+            q = _apply_rotary_gemma(attn.q_norm(q_lin.view(B, Sq, -1, attn.head_dim)), cos, sin)
             o = self._sdpa(q, k, v, m, attn.scaling)
-            o = attn.o_proj(o.transpose(1, 2).reshape(B, Sq, -1))
+            o_in = o.transpose(1, 2).reshape(B, Sq, -1)
+            o = attn.o_proj(o_in)
+            if p2 is not None:
+                o = p2.apply(phys_idx, "o", o_in, o)
             h = h + layer.post_attention_layernorm(o)
 
             residual = h
@@ -398,7 +617,13 @@ class VarLoopForward:
                     layer.pre_feedforward_layernorm.weight,
                     layer.pre_feedforward_layernorm_2.weight if has_moe else None,
                     layer.pre_feedforward_layernorm.eps)
-                ff_out = layer.mlp(h_ff1)
+                if p2 is not None:
+                    g_lin = p2.apply(phys_idx, "gate", h_ff1, layer.mlp.gate_proj(h_ff1))
+                    u_lin = p2.apply(phys_idx, "up", h_ff1, layer.mlp.up_proj(h_ff1))
+                    act = layer.mlp.act_fn(g_lin) * u_lin
+                    ff_out = p2.apply(phys_idx, "down", act, layer.mlp.down_proj(act))
+                else:
+                    ff_out = layer.mlp(h_ff1)
                 if has_moe:
                     h1 = layer.post_feedforward_layernorm_1(ff_out)
                     _, top_k_weights, top_k_index = layer.router(x_ff.reshape(-1, D))
@@ -503,7 +728,7 @@ class VarLoopForward:
 
     def _run_core_pass(self, v1, prev_v2_hat, prev_v3_hat, pass_idx, rope_ctx, masks, kv_in, grp, kv_out):
         lc = self.cfg
-        h = v1
+        h = self.gates.pass_anchor(v1, pass_idx)
         use_gates = prev_v2_hat is not None and prev_v3_hat is not None
         betas = self.gates.compute_betas(prev_v2_hat, prev_v3_hat) if use_gates else None
 
@@ -551,12 +776,14 @@ class VarLoopForward:
     @torch.no_grad()
     def forward_batch(self, seqs: list[list[int]], ids_list: list[list[int]] | None = None,
                       two_way: bool = False, num_passes: int | None = None,
-                      exit_tau: float | None = None) -> tuple[torch.Tensor, list[list[float]] | None]:
+                      exit_tau: float | None = None,
+                      contrast_omega: float | None = None) -> tuple[torch.Tensor, list[list[float]] | None]:
         """Run a batch of right-padded whole sequences -> (final_hidden [B, D], probs or None).
         When exit_tau is set (and ids_list given, num_passes > 1), executes Coda-Lens Pass-1 check with batch
         compaction for hard items only!"""
         T = self.num_passes if num_passes is None else int(num_passes)
         tau = self.exit_tau if exit_tau is None else exit_tau
+        omega = self.contrast_omega if contrast_omega is None else float(contrast_omega)
         B = len(seqs)
         S = max(map(len, seqs))
         ids = torch.tensor([list(s) + [self.pad] * (S - len(s)) for s in seqs], device=self.dev)
@@ -572,6 +799,54 @@ class VarLoopForward:
 
         # Pass 1 (always runs)
         h_core, h_b2 = self._run_core_pass(v1, None, None, 0, rope_ctx, masks, None, None, None)
+        h_core_1 = h_core
+
+        if tau is not None and T > 1 and self.core_gate is not None:
+            # Zero-Waste Pre-Coda CoreGateHead early exit: decide BEFORE Coda, run Coda strictly ONCE!
+            h_dec = h_core[torch.arange(B, device=self.dev), read]
+            p_gate = self.core_gate.prob(h_dec)
+            need_deep = [b for b, pg in enumerate(p_gate.tolist()) if pg < tau]
+            n_deep = len(need_deep)
+            n_exit = B - n_deep
+            self.last_exit_stats = {
+                "exited": n_exit,
+                "deep": n_deep,
+                "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
+                "mode": "core_gate",
+            }
+            self.exit_totals["exited"] += n_exit
+            self.exit_totals["deep"] += n_deep
+            self.exit_totals["calls"] += 1
+            if n_deep == 0:
+                h_final_core, coda_passes = h_core, 1
+            elif n_deep == B:
+                for pass_idx in range(1, T):
+                    prev_v2_hat = vk.varloop_delta_rms_unit(h_b2, v1, self.cfg.rms_eps)
+                    prev_v3_hat = vk.varloop_delta_rms_unit(h_core, h_b2, self.cfg.rms_eps)
+                    h_core, h_b2 = self._run_core_pass(
+                        v1, prev_v2_hat, prev_v3_hat, pass_idx, rope_ctx, masks, None, None, None)
+                h_final_core = apply_loopcd_hidden(h_core, h_core_1, omega, p_gate=p_gate)
+                coda_passes = T
+            else:
+                idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
+                sub_v1 = v1[idx]
+                prev_v2_hat = vk.varloop_delta_rms_unit(h_b2[idx], sub_v1, self.cfg.rms_eps)
+                prev_v3_hat = vk.varloop_delta_rms_unit(h_core[idx], h_b2[idx], self.cfg.rms_eps)
+                sub_rope, sub_masks = self._slice_rope_masks(rope_ctx, masks, idx)
+                sub_h = sub_v1
+                for pass_idx in range(1, T):
+                    sub_h, sub_hb2 = self._run_core_pass(
+                        sub_v1, prev_v2_hat, prev_v3_hat, pass_idx, sub_rope, sub_masks, None, None, None)
+                    if pass_idx + 1 < T:
+                        prev_v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
+                        prev_v3_hat = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
+                sub_h = apply_loopcd_hidden(sub_h, h_core_1[idx], omega, p_gate=p_gate[idx])
+                h_final_core = h_core.clone()
+                h_final_core[idx] = sub_h
+                coda_passes = T
+            final_h = self._run_coda(h_final_core, coda_passes, rope_ctx, masks, None, None, None, read=read)
+            probs = self._code_readout().probs_each(final_h.float(), ids_list) if ids_list is not None else None
+            return final_h, probs
 
         if tau is not None and T > 1 and ids_list is not None:
             # Coda-Lens adaptive early exit after Pass 1
@@ -584,7 +859,11 @@ class VarLoopForward:
                 "exited": n_exit,
                 "deep": n_deep,
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
+                "mode": "coda_lens",
             }
+            self.exit_totals["exited"] += n_exit
+            self.exit_totals["deep"] += n_deep
+            self.exit_totals["calls"] += 1
             if not need_deep:
                 return h1, probs1
             idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
@@ -600,6 +879,7 @@ class VarLoopForward:
                 if pass_idx + 1 < T:
                     prev_v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
                     prev_v3_hat = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
+            sub_h = apply_loopcd_hidden(sub_h, h_core_1[idx], omega)
             h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, None, None, None, read=sub_read)
             probs_deep = self._code_readout().probs_each(h_deep.float(), [ids_list[b] for b in need_deep])
             out_h = h1.clone()
@@ -609,12 +889,14 @@ class VarLoopForward:
                 out_p[b] = p
             return out_h, out_p
 
-        # Fixed-depth Pure Inkling: Prelude -> Core x T -> Coda (once)
+        # Fixed-depth Pure Inkling: Prelude -> Core x T -> [LoopCD-Hidden] -> Coda (once)
         prev_v2_hat = prev_v3_hat = None
         for pass_idx in range(1, T):
             prev_v2_hat = vk.varloop_delta_rms_unit(h_b2, v1, self.cfg.rms_eps)
             prev_v3_hat = vk.varloop_delta_rms_unit(h_core, h_b2, self.cfg.rms_eps)
             h_core, h_b2 = self._run_core_pass(v1, prev_v2_hat, prev_v3_hat, pass_idx, rope_ctx, masks, None, None, None)
+        if T > 1:
+            h_core = apply_loopcd_hidden(h_core, h_core_1, omega)
         final_h = self._run_coda(h_core, T, rope_ctx, masks, None, None, None, read=read)
         probs = self._code_readout().probs_each(final_h.float(), ids_list) if ids_list is not None else None
         return final_h, probs
@@ -650,15 +932,18 @@ class VarLoopForward:
 
     @torch.no_grad()
     def _run_soam_group(self, toks: list[list[int]], ids_list: list[list[int]],
-                        num_passes: int | None = None, exit_tau: float | None = None) -> list[list[float]]:
+                        num_passes: int | None = None, exit_tau: float | None = None,
+                        contrast_omega: float | None = None) -> list[list[float]]:
         """Exact SOAM execution for a group of prompts sharing a prefix P > 0 with independent per-pass KV cache!
         Under Coda-Lens early exit (`tau`), Passes 2..T of BOTH the shared prefix AND suffixes are computed lazily
         ONLY when at least one prompt in the group has conf1 < tau!"""
         T = self.num_passes if num_passes is None else int(num_passes)
         tau = self.exit_tau if exit_tau is None else exit_tau
+        omega = self.contrast_omega if contrast_omega is None else float(contrast_omega)
         P = min(len(os.path.commonprefix(toks)), min(map(len, toks)) - 1)
         if P <= 0:
-            _, probs = self.forward_batch(toks, ids_list, two_way=False, num_passes=T, exit_tau=tau)
+            _, probs = self.forward_batch(toks, ids_list, two_way=False, num_passes=T, exit_tau=tau,
+                                          contrast_omega=omega)
             return probs
 
         lc = self.cfg
@@ -688,6 +973,7 @@ class VarLoopForward:
         kv_pre = {}
         p_v1 = self._run_prelude(p_h0, p_rope, p_masks, None, None, kv_pre)
         p_hcore, p_hb2 = self._run_core_pass(p_v1, None, None, 0, p_rope, p_masks, None, None, kv_pre)
+        p_hcore_1 = p_hcore
 
         kpos_full = {t: p_pos for t in (set(self.types) if self.is_gemma4 else {"full_attention"})}
 
@@ -705,6 +991,74 @@ class VarLoopForward:
 
         s_h0 = self.lm.embed_tokens(s_ids)
 
+        if tau is not None and T > 1 and self.core_gate is not None:
+            # Zero-Waste Pre-Coda CoreGateHead SOAM: run suffixes through Prelude + Core Pass 1 FIRST (NO Coda 1!),
+            # gate on s_hcore[b, s_read[b]], and execute Coda strictly ONCE per suffix!
+            kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
+            s_rope, s_masks = self._build_rope_masks(s_h0, s_pos, s_valid, kpos=kpos_use, grp=grp, two_way=False)
+            s_v1 = self._run_prelude(s_h0, s_rope, s_masks, kv_use, grp, None)
+            s_hcore, s_hb2 = self._run_core_pass(s_v1, None, None, 0, s_rope, s_masks, kv_use, grp, None)
+            p_gate = self.core_gate.prob(s_hcore[torch.arange(B, device=self.dev), s_read])
+            need_deep = [b for b, pg in enumerate(p_gate.tolist()) if pg < tau]
+            easy_list = [b for b in range(B) if b not in set(need_deep)]
+            n_deep = len(need_deep)
+            n_exit = B - n_deep
+            self.last_exit_stats = {
+                "exited": n_exit,
+                "deep": n_deep,
+                "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
+                "mode": "core_gate",
+            }
+            self.exit_totals["exited"] += n_exit
+            self.exit_totals["deep"] += n_deep
+            self.exit_totals["calls"] += 1
+            if n_deep == 0:
+                self._run_coda(p_hcore, 1, p_rope, p_masks, None, None, kv_pre, kv_only=True)
+                kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
+                h1 = self._run_coda(s_hcore, 1, s_rope, s_masks, kv_use, grp, None, read=s_read)
+                return self._code_readout().probs_each(h1.float(), ids_list)
+            out_p: list[list[float] | None] = [None] * B
+            if easy_list:
+                self._run_coda(p_hcore, 1, p_rope, p_masks, None, None, kv_pre, kv_only=True)
+                kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
+                e_idx = torch.tensor(easy_list, dtype=torch.long, device=self.dev)
+                e_rope, e_masks = self._slice_rope_masks(s_rope, s_masks, e_idx)
+                h_easy = self._run_coda(s_hcore[e_idx], 1, e_rope, e_masks, kv_use, grp[e_idx], None, read=s_read[e_idx])
+                probs_easy = self._code_readout().probs_each(h_easy.float(), [ids_list[b] for b in easy_list])
+                for b, p in zip(easy_list, probs_easy):
+                    out_p[b] = p
+            # Lazily compute Passes 2..T + Coda T prefix KV (Coda 1 prefix KV skipped completely when n_deep == B!)
+            p_v2h = vk.varloop_delta_rms_unit(p_hb2, p_v1, self.cfg.rms_eps)
+            p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
+            for pass_idx in range(1, T):
+                p_hcore, p_hb2 = self._run_core_pass(p_v1, p_v2h, p_v3h, pass_idx, p_rope, p_masks, None, None, kv_pre)
+                if pass_idx + 1 < T:
+                    p_v2h = vk.varloop_delta_rms_unit(p_hb2, p_v1, self.cfg.rms_eps)
+                    p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
+            idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
+            p_hcore_c = apply_loopcd_hidden(p_hcore, p_hcore_1, omega, p_gate=p_gate[idx].mean().unsqueeze(0))
+            self._run_coda(p_hcore_c, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
+            kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
+            sub_v1 = s_v1[idx]
+            sub_v2h = vk.varloop_delta_rms_unit(s_hb2[idx], sub_v1, self.cfg.rms_eps)
+            sub_v3h = vk.varloop_delta_rms_unit(s_hcore[idx], s_hb2[idx], self.cfg.rms_eps)
+            sub_rope, sub_masks = self._slice_rope_masks(s_rope, s_masks, idx)
+            sub_grp = grp[idx]
+            sub_read = s_read[idx]
+            sub_h = sub_v1
+            for pass_idx in range(1, T):
+                sub_h, sub_hb2 = self._run_core_pass(
+                    sub_v1, sub_v2h, sub_v3h, pass_idx, sub_rope, sub_masks, kv_use, sub_grp, None)
+                if pass_idx + 1 < T:
+                    sub_v2h = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
+                    sub_v3h = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
+            sub_h = apply_loopcd_hidden(sub_h, s_hcore[idx], omega, p_gate=p_gate[idx])
+            h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, kv_use, sub_grp, None, read=sub_read)
+            probs_deep = self._code_readout().probs_each(h_deep.float(), [ids_list[b] for b in need_deep])
+            for b, p in zip(need_deep, probs_deep):
+                out_p[b] = p
+            return out_p
+
         if tau is not None and T > 1:
             # Lazy Coda-Lens SOAM: finish Pass-1 Coda prefix KV first, test all suffixes at T=1!
             self._run_coda(p_hcore, 1, p_rope, p_masks, None, None, kv_pre, kv_only=True)
@@ -721,7 +1075,11 @@ class VarLoopForward:
                 "exited": n_exit,
                 "deep": n_deep,
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
+                "mode": "coda_lens",
             }
+            self.exit_totals["exited"] += n_exit
+            self.exit_totals["deep"] += n_deep
+            self.exit_totals["calls"] += 1
             if not need_deep:
                 return probs1
             # Lazily compute Passes 2..T + Coda T prefix KV (starting directly from saved p_v1, p_hb2, p_hcore!)
@@ -732,6 +1090,7 @@ class VarLoopForward:
                 if pass_idx + 1 < T:
                     p_v2h = vk.varloop_delta_rms_unit(p_hb2, p_v1, self.cfg.rms_eps)
                     p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
+            p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega)
             self._run_coda(p_hcore, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
             kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
 
@@ -750,6 +1109,7 @@ class VarLoopForward:
                 if pass_idx + 1 < T:
                     sub_v2h = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
                     sub_v3h = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
+            sub_h = apply_loopcd_hidden(sub_h, s_hcore[idx], omega)
             h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, kv_use, sub_grp, None, read=sub_read)
             probs_deep = self._code_readout().probs_each(h_deep.float(), [ids_list[b] for b in need_deep])
             out_p = list(probs1)
@@ -762,16 +1122,21 @@ class VarLoopForward:
             p_v2h = vk.varloop_delta_rms_unit(p_hb2, p_v1, self.cfg.rms_eps)
             p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
             p_hcore, p_hb2 = self._run_core_pass(p_v1, p_v2h, p_v3h, pass_idx, p_rope, p_masks, None, None, kv_pre)
+        if T > 1:
+            p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega)
         self._run_coda(p_hcore, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
         kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
 
         s_rope, s_masks = self._build_rope_masks(s_h0, s_pos, s_valid, kpos=kpos_use, grp=grp, two_way=False)
         s_v1 = self._run_prelude(s_h0, s_rope, s_masks, kv_use, grp, None)
         s_hcore, s_hb2 = self._run_core_pass(s_v1, None, None, 0, s_rope, s_masks, kv_use, grp, None)
+        s_hcore_1 = s_hcore
         for pass_idx in range(1, T):
             s_v2h = vk.varloop_delta_rms_unit(s_hb2, s_v1, self.cfg.rms_eps)
             s_v3h = vk.varloop_delta_rms_unit(s_hcore, s_hb2, self.cfg.rms_eps)
             s_hcore, s_hb2 = self._run_core_pass(s_v1, s_v2h, s_v3h, pass_idx, s_rope, s_masks, kv_use, grp, None)
+        if T > 1:
+            s_hcore = apply_loopcd_hidden(s_hcore, s_hcore_1, omega)
         final_h = self._run_coda(s_hcore, T, s_rope, s_masks, kv_use, grp, None, read=s_read)
         return self._code_readout().probs_each(final_h.float(), ids_list)
 
