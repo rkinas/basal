@@ -204,6 +204,48 @@ def test_graph_engine_reads_two_way():
             assert torch.allclose(torch.tensor(p), want, atol=1e-5), (len(t), two)
 
 
+def test_graph_engine_shares_the_state_of_prompts_read_one_way():
+    """A two-way model's prompts read one way (here: requests over max_record) share their state: one trie per request
+    (pass 1 over the state once, pass 2 over every question), each readout still transformers' one-way forward of its
+    prompt. Without a key / value buffer (a served two-way model) every root runs alone into fresh buffers, a root
+    within the graphs' lengths too."""
+    from test_gemma4_graph import tiny as gtiny
+    m = gtiny("e4b", torch.float32)
+    be = graph_stub(m, {"max_prompt": 12, "max_record": 30})
+    g = torch.Generator().manual_seed(3)
+    r = lambda n: torch.randint(1, 40, (n,), generator=g).tolist()  # noqa: E731
+    groups = [([state + [40 + q, 41] for q in range(12)], [[7, 8]] * 12) for state in (r(8), r(8))]  # 8 + 24 > 30
+
+    def check(got):
+        for (toks, lids), res in zip(groups, got, strict=True):  # (every group and readout back)
+            for t, ids, p in zip(toks, lids, res, strict=True):
+                with torch.no_grad():
+                    lp = torch.log_softmax(m(input_ids=torch.tensor([t])).logits[0, -1].float(), -1)
+                assert torch.allclose(torch.tensor(p), torch.softmax(lp[ids], -1), atol=1e-5), t
+    units = be._units(groups)
+    assert [(u[2], len(u[1]), len(u[0][4])) for u in units] == [(0, 12, 13), (1, 12, 13)]  # a root and 12 branches
+    check(be.run_shared(groups))
+    be._kv, be.PLAIN_LENS = None, [64]
+    be.LENS = be.PLAIN_LENS
+    assert be._forwards(be._units(groups)) == [([0], "tree"), ([1], "tree")]
+    check(be.run_shared(groups))
+
+
+def test_warm_up_reads_its_branched_request_one_way(monkeypatch):
+    """warm() of a two-way model: its branched request has a root over max_prompt whatever the grid (here the longest
+    graph + 64 would be within the limits), so it is read one way and sets up the trie path at start-up."""
+    from test_gemma4_graph import tiny as gtiny
+    be = graph_stub(gtiny("e4b", torch.float32), {"max_prompt": 100, "max_record": 300})
+    be._kv, be.PLAIN_LENS, be.LENS = None, [8, 16], [8]
+    calls = []
+    for name in ("_graph", "_capture_deferred", "_cold_line"):  # (no CUDA graphs here)
+        monkeypatch.setattr(be, name, lambda *a: None)
+    monkeypatch.setattr(be, "run_shared", lambda groups, *a, **k: calls.append(groups))
+    be.warm()
+    branched = [g for g in calls[0] if len(g[0]) == 2]
+    assert [(len(u[1]), len(u[0][4])) for u in be._units(branched)] == [(2, 3)]  # one trie: a root, two branches
+
+
 def ref_masks_g(m, n):
     i = torch.arange(n)
     causal = i[None] <= i[:, None]

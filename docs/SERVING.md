@@ -155,10 +155,12 @@ benchmarking a GPU.
   read each prompt whole, both ways, so the state is read knowing the question; the sliding-window layers stay
   causal. `"two_way": true` takes the limits 4,096 / 8,192 tokens, or set `{"max_prompt": ..., "max_record": ...}`.
   A prompt over `max_prompt` tokens, or every prompt of a request over `max_record` tokens (its shared prefix once,
-  then every prompt's own tokens), is read one way, as the model was trained. Nothing is shared between questions, so
-  such a model is served with SOAM off (`--soam` defaults to off for it; `--soam on` is refused) and without
-  `--state-cache-gb` / `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward) or the CUDA graph
-  engine (`fast`, `fast-nocompile`: every prompt a plain row of its own, the math kernel in the global layers; not
+  then every prompt's own tokens), is read one way, as the model was trained. A question read two-way shares nothing
+  with the others, so such a model is served with SOAM off (`--soam` defaults to off for it; `--soam on` is refused)
+  and without `--state-cache-gb` / `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward) or the CUDA
+  graph engine (`fast`, `fast-nocompile`: every prompt read two-way a plain row of its own, the math kernel in the
+  global layers; the prompts of a request read one way share their state as SOAM's packed row does, once per row: a
+  request with more than 8,192 tokens of questions below its state is split into rows; not
   with `--batches compact`, `--lean`, `--template-prefix`, `--long-lane` or `--global-attn triton`). `--reread` is
   refused too: it reads the state twice (the state_twice layout), which a two-way model was not trained on.
   `/v1/models` reports the limits.
