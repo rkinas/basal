@@ -152,7 +152,9 @@ def test_server_refusals():
     assert a.soam is None  # resolved by the server: on, off for a two-way model
     assert two_way_refused("eager", a) is None
     assert "--soam on" in two_way_refused("eager", ap.parse_args(["--soam", "on"]))
-    assert "state" in two_way_refused("graph", ap.parse_args(["--state-cache-gb", "4"]))
+    assert "state" in two_way_refused("eager", ap.parse_args(["--state-cache-gb", "4"]))
+    assert two_way_refused("graph", ap.parse_args(["--state-cache-gb", "4"])) is None  # the states read one way
+    assert "--prefix-cache" in two_way_refused("graph", ap.parse_args(["--prefix-cache", "on"]))
     assert two_way_refused("graph", a) is None  # the graph engine reads two-way since 2.5
     assert "--mode eager, fast" in two_way_refused("exit", a)
     assert "--mode eager, fast" in two_way_refused("vllm", a)
@@ -246,6 +248,36 @@ def test_warm_up_reads_its_branched_request_one_way(monkeypatch):
     assert [(len(u[1]), len(u[0][4])) for u in be._units(branched)] == [(2, 3)]  # one trie: a root, two branches
 
 
+def test_graph_engine_caches_the_states_of_prompts_read_one_way():
+    """--state-cache-gb with a two-way model (no key / value buffer: fresh buffers, roots within the graphs' lengths
+    too): the state of a request read one way is computed once and kept, another request over it runs pass 2 only, one
+    over a longer state continues it (chunks over the cached keys and values, the sliding layers' window only); a
+    request read two-way gets no cache key. Every readout equals transformers' one-way forward of its prompt."""
+    from basal.engine import StateCache
+    from test_gemma4_graph import tiny as gtiny
+    m = gtiny("e4b", torch.float32)
+    be = graph_stub(m, {"max_prompt": 12, "max_record": 30})
+    be._kv, be.PLAIN_LENS, be.CHUNK, be.gemma.MARGIN = None, [64], 5, 0
+    be.LENS = be.PLAIN_LENS
+    be.state_cache = StateCache(1 << 30)
+    be.state_cache.BLOCK = 4
+    g = torch.Generator().manual_seed(4)
+    r = lambda n: torch.randint(1, 40, (n,), generator=g).tolist()  # noqa: E731
+    state, more = r(14), r(7)
+    for toks, cut in (([state + [40 + q, 41] for q in range(2)], 14),  # over max_prompt: computed and kept
+                      ([state + [50 + q, 51, 52] for q in range(3)], 14),  # the same state: from the cache
+                      ([state + more + [40 + q, 41] for q in range(2)], 21)):  # a longer one: continued
+        lids = [[7, 8]] * len(toks)
+        for t, ids, p in zip(toks, lids, be.run_shared([(toks, lids, cut)])[0]):
+            with torch.no_grad():
+                lp = torch.log_softmax(m(input_ids=torch.tensor([t])).logits[0, -1].float(), -1)
+            assert torch.allclose(torch.tensor(p), torch.softmax(lp[ids], -1), atol=1e-5), (cut, t)
+    s = be.state_cache.stats()
+    assert s["entries"] == 1 and s["hits"] == 1 and s["prefix_hits"] == 1  # (the longer state replaced it)
+    two = ([state[:4] + [40 + q] for q in range(2)], [[7, 8]] * 2, 4)  # read two-way
+    assert be._cache_keys([two], be._units([two]))[0] == [None, None]
+
+
 def ref_masks_g(m, n):
     i = torch.arange(n)
     causal = i[None] <= i[:, None]
@@ -275,12 +307,15 @@ def test_graph_two_way_refusals(tmp_path):
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
     assert "--llama-graph on" in graph_two_way_refused(tmp_path)
     assert graph_two_way_refused(tmp_path, llama_graph="on") is None
-    assert "--state-cache-gb, --prefix-cache on" in graph_two_way_refused(tmp_path, state_cache_gb=1, prefix=True,
-                                                                          llama_graph="on")
+    why = graph_two_way_refused(tmp_path, state_cache_gb=1, prefix=True, llama_graph="on")
+    assert why.startswith("--prefix-cache on:")  # (--state-cache-gb: the states of the prompts read one way)
+    assert graph_two_way_refused(tmp_path, state_cache_gb=1, llama_graph="on") is None
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4_text"}))
     assert graph_two_way_refused(tmp_path) is None
-    assert "--state-cache-gb, --batches compact" in graph_two_way_refused(tmp_path, state_cache_gb=1,
-                                                                            batches="compact")
+    assert graph_two_way_refused(tmp_path, state_cache_gb=1, batches="compact").startswith("--batches compact:")
+    (tmp_path / "varloop.json").write_text("{}")  # a VarLoop model keeps no state cache
+    assert "VarLoop" in graph_two_way_refused(tmp_path, state_cache_gb=1)
+    (tmp_path / "varloop.json").unlink()
     assert "--global-attn triton" in graph_two_way_refused(tmp_path, global_attn="triton")
     assert graph_two_way_refused(tmp_path, global_attn="flex") is None
 

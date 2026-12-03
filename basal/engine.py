@@ -1251,8 +1251,8 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
                           readout_layer="off", template="off", global_attn="flex", llama_graph="off"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
     Gemma 4 models, and Llama models in the pure-Triton LlamaGraph forward (--llama-graph on, 3.0.1; the others have
-    no two-way forward here), and none of the options that share or cache a state prefix or pack prompts back to
-    back."""
+    no two-way forward here), and none of the options that share or cache a template prefix or pack prompts back to
+    back. --state-cache-gb keeps the states of the prompts read one way (not of a VarLoop model)."""
     from .gemma4_graph import is_gemma4_dir
     from .varloop import is_varloop_dir
     if not is_gemma4_dir(model_dir) and not is_varloop_dir(model_dir):
@@ -1264,13 +1264,15 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
     if global_attn == "triton":
         return ("--global-attn triton: not with a two-way model (its global layers read each prompt both ways, with "
                 "the math kernel; the triton kernel is causal only)")
-    opts = [name for name, on in (("--state-cache-gb", state_cache_gb), ("--prefix-cache on", prefix),
+    if state_cache_gb and is_varloop_dir(model_dir):
+        return "--state-cache-gb: not with a two-way VarLoop model"
+    opts = [name for name, on in (("--prefix-cache on", prefix),
                                   ("--batches compact", batches == "compact"), ("--lean", lean),
                                   ("--tree flex", tree == "flex"), ("--readout-layer on", readout_layer == "on"),
                                   ("--template-prefix on", template == "on")) if on]
     if opts:
-        return (f"{', '.join(opts)}: not with a two-way model (each prompt is read whole, nothing shared or cached "
-                "before its question)")
+        return (f"{', '.join(opts)}: not with a two-way model (a prompt read two-way is read whole, nothing of it "
+                "shared or cached before its question)")
     return None
 
 
@@ -1863,7 +1865,7 @@ class GraphBackend(EagerBackend):
                             global_attn, state_cache_dir, llama_graph)
         # basal.json "two_way" (a model trained with two-way reading): every prompt read two-way (within the limits) is
         # a plain row of its own, two-way in the global layers (Gemma4Graph._plain_masks); the prompts of a request
-        # read one way share their state as a trie (_units, _shares_one_way); nothing cached
+        # read one way share their state as a trie (_units, _shares_one_way), kept by the state cache (--state-cache-gb)
         # basal.json "prefix_bidir" (prefix-bidirectional reading): a request's state prefix (the server's cut) read
         # both ways in the global layers, in pass 1 (the root) or in a plain row of a single prompt; every question
         # causally over its keys in pass 2 (SOAM), and the prefix cacheable as a whole (the state cache). A dual model
@@ -1963,7 +1965,9 @@ class GraphBackend(EagerBackend):
         self.state_cache_match = state_cache_match
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
-        self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and shared else None
+        # (a two-way model: the states of the prompts it reads one way, _shares_one_way)
+        self.state_cache = (StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and (shared or self._shares_one_way())
+                            else None)
         unused = state_disk_unused(used, shared) if state_cache_dir else None
         if unused:
             print(unused, flush=True)
@@ -2727,13 +2731,13 @@ class GraphBackend(EagerBackend):
             e = min(L, s + self.CHUNK)
             n = e - s
             ids = self._to_dev(torch.tensor([tokens[s:e]]))
-            ro = self._to_dev(torch.tensor([[n - 1]])) if self.gemma is not None else None
+            ro = self._to_dev(torch.tensor([[n - 1]])) if self.gemma is not None or self.llama is not None else None
             out_kv = [(kb[:, :, c: c + n], vb[:, :, c: c + n]) for (kb, vb), c in zip(bufs, cur)]
             if s == 0:  # from position 0: a plain causal forward
                 out = self._forward(ids, out_kv, ro)
             else:  # the chunk as one block of a trie over the keys / values before it: positions continue from s
                 pos = self._to_dev(torch.arange(s, e)[None])
-                if self.flex and self.gemma is not None:
+                if self.flex and (self.gemma is not None or self.llama is not None):  # (LlamaGraph: a TreeMask only)
                     mask = self._tree_mask(np.zeros((1, n), dtype=np.int64), [[-1]], [s], n)
                 else:
                     m2 = self._mask_from_seg(self._to_dev(torch.zeros((1, n), dtype=torch.long)), [[-1]])
@@ -3479,7 +3483,7 @@ class GraphBackend(EagerBackend):
             assert b == 1 and P[0] > self.PLAIN_LENS[-1]
             L, B, kv = P[0], 1, root["kv"]
         elif all(e is not None for e in hits):  # every root from the state cache: no pass 1
-            if max(P) > self.PLAIN_LENS[-1]:
+            if max(P) > self.PLAIN_LENS[-1] or getattr(self, "_kv", None) is None:  # (None: a two-way model's)
                 assert b == 1
                 L = P[0]
                 kv = self._kv_new(L)
@@ -3776,8 +3780,9 @@ class GraphBackend(EagerBackend):
                     b = a + 1
                     while b < len(toks) and not flags[b]:
                         b += 1
-                    # (runs, not any subset: the readouts go back by index ranges, _run_shared)
-                    units += self._trie_units(toks, lids, None, k, a, b)
+                    # (runs, not any subset: the readouts go back by index ranges, _run_shared); with the state cache
+                    # cut at the state (one prompt too: the state is its root, cached)
+                    units += self._trie_units(toks, lids, cut, k, a, b)
                     a = b
                 continue
             if not self.shared:

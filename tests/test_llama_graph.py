@@ -453,6 +453,62 @@ def test_two_way_prompts_read_one_way_share_their_state():
     assert j == len(h)
 
 
+def test_continue_in_chunks_and_over_a_cached_state():
+    """_continue in LlamaGraph: a state in chunks of CHUNK tokens, each over the keys / values before it, and a state
+    continued from its cached first tokens run pass 2 with a TreeMask (LlamaGraph.forward_suffix takes no dense mask:
+    a growing state with --state-cache-gb was an HTTP 500); the last hidden state equals one forward of the state."""
+    m = make_bielik("mini")
+    be = two_way_cpu_backend(m)
+    be.CHUNK = 4
+    tokens = torch.randint(3, 61, (14,), generator=torch.Generator().manual_seed(9)).tolist()
+    with torch.no_grad():
+        ref = m.model(input_ids=torch.tensor([tokens])).last_hidden_state[0, -1]
+    _, h = be._continue(tokens)
+    assert torch.allclose(h, ref, atol=1e-5), (h - ref).abs().max()
+    kv6, _ = be._continue(tokens[:6])
+    _, h2 = be._continue(tokens, prefix=kv6, m=6)
+    assert torch.allclose(h2, ref, atol=1e-5), (h2 - ref).abs().max()
+
+
+def test_two_way_state_cache_holds_states_read_one_way():
+    """--state-cache-gb with a two-way model: a run of prompts read one way is cut at its state, which pass 1 computes
+    into fresh buffers (no key / value buffer: roots within the graphs' lengths too) and stores; a request over that
+    state reads it from the cache instead, one over a longer state continues it (_extend_states: its new tokens in
+    chunks over it). Prompts read two-way get no cache key. Every readout equals the causal forward of its prompt."""
+    m = make_bielik("mini")
+    be = two_way_cpu_backend(m)
+    be.state_cache, be.CHUNK, be.state_cache_lock = StateCache(1 << 24), 4, False
+    be.state_cache.BLOCK = 4
+    be.PLAIN_LENS = be.LENS = (64,)
+    g = torch.Generator().manual_seed(7)
+    r = lambda n: torch.randint(3, 30, (n,), generator=g).tolist()  # noqa: E731
+    state, more, s6 = r(14), r(6), r(6)
+
+    def hidden(toks, cut, hit):
+        grp = (toks, [[1, 2]] * len(toks), cut)
+        units = be._units([grp])
+        assert len(units) == 1 and units[0][0][2].index(1) == cut  # one trie, its root the state
+        keys, hits = be._cache_keys([grp], units)
+        be._extend_states(units, keys, hits)
+        assert keys[0] is not None and (0 in hits) == hit
+        return be._tree_hidden([units[0][0]], [0], keys, [hits.get(0)])
+
+    def ref(toks):
+        with torch.no_grad():
+            return torch.stack([m.model(input_ids=torch.tensor([t])).last_hidden_state[0, -1] for t in toks])
+    first = [state + [40, 41], state + [42, 43, 44], state + [45, 46]]  # over max_prompt: read one way
+    h1 = hidden(first, 14, False)
+    assert torch.allclose(h1, ref(first), atol=1e-5), (h1 - ref(first)).abs().max()
+    assert torch.allclose(hidden(first, 14, True), h1, atol=1e-6)  # pass 1 skipped
+    longer = [state + more + [40, 41], state + more + [42, 43]]
+    h3 = hidden(longer, 20, True)  # the cached state continued: its 6 new tokens only
+    assert torch.allclose(h3, ref(longer), atol=1e-5), (h3 - ref(longer)).abs().max()
+    s = be.state_cache.stats()
+    assert s["entries"] == 1 and s["hits"] == 1 and s["prefix_hits"] == 1  # (the longer state replaced it)
+    two = ([s6 + [40, 41], s6 + [42, 43]], [[1, 2]] * 2, 6)  # read two-way
+    assert be._cache_keys([two], be._units([two]))[0] == [None, None]
+
+
 def test_llamagraph_engine_label_and_calibration_file_routing(tmp_path):
     """--llama-graph on gets its own engine label & CALIBRATION.<engine>.json (llamagraph, llamagraph.fp8,
     llamagraph.int8), leaving default --llama-graph off 100% identical to 3.0.0."""
