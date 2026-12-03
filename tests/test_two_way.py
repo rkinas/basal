@@ -268,7 +268,7 @@ def test_graph_engine_caches_the_states_of_prompts_read_one_way():
                       ([state + [50 + q, 51, 52] for q in range(3)], 14),  # the same state: from the cache
                       ([state + more + [40 + q, 41] for q in range(2)], 21)):  # a longer one: continued
         lids = [[7, 8]] * len(toks)
-        for t, ids, p in zip(toks, lids, be.run_shared([(toks, lids, cut)])[0]):
+        for t, ids, p in zip(toks, lids, be.run_shared([(toks, lids, cut)])[0], strict=True):  # (every readout back)
             with torch.no_grad():
                 lp = torch.log_softmax(m(input_ids=torch.tensor([t])).logits[0, -1].float(), -1)
             assert torch.allclose(torch.tensor(p), torch.softmax(lp[ids], -1), atol=1e-5), (cut, t)
