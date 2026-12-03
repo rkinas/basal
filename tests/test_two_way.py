@@ -217,8 +217,8 @@ def test_graph_engine_shares_the_state_of_prompts_read_one_way():
     groups = [([state + [40 + q, 41] for q in range(12)], [[7, 8]] * 12) for state in (r(8), r(8))]  # 8 + 24 > 30
 
     def check(got):
-        for (toks, lids), res in zip(groups, got):
-            for t, ids, p in zip(toks, lids, res):
+        for (toks, lids), res in zip(groups, got, strict=True):  # (every group and readout back)
+            for t, ids, p in zip(toks, lids, res, strict=True):
                 with torch.no_grad():
                     lp = torch.log_softmax(m(input_ids=torch.tensor([t])).logits[0, -1].float(), -1)
                 assert torch.allclose(torch.tensor(p), torch.softmax(lp[ids], -1), atol=1e-5), t
