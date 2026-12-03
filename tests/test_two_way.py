@@ -254,7 +254,7 @@ def test_compact_rows_read_two_way_prompts(monkeypatch):
     pos = torch.tensor([sum((list(range(n)) for n in (9, 11, 6, 5)), [])])
     cu = torch.tensor([0, 9, 20, 26, 31], dtype=torch.int32)
     got = g.forward_compact(ids, pos, cu, torch.tensor([8, 19, 25]), compiled=False, tw=torch.tensor(two + [False]))
-    for t, tw, h in zip(prompts, two, got):
+    for t, tw, h in zip(prompts, two, got, strict=True):
         with torch.no_grad():
             kw = {"attention_mask": ref_masks_g(m, len(t))} if tw else {}
             ref = m.model(input_ids=torch.tensor([t]), **kw).last_hidden_state[0, -1]
@@ -292,8 +292,8 @@ def test_graph_engine_compact_rows_read_two_way(monkeypatch):
               ([r(4) + [40], r(5)], [[7, 8], [7, 9]])]  # two-way
     got = be.run_shared(groups)
     assert {k[0] for k in be.graphs} == {"c"}
-    for (toks, lids), res in zip(groups, got):
-        for t, ids, p in zip(toks, lids, res):
+    for (toks, lids), res in zip(groups, got, strict=True):  # (every group and readout back)
+        for t, ids, p in zip(toks, lids, res, strict=True):
             with torch.no_grad():
                 kw = {"attention_mask": ref_masks_g(m, len(t))} if len(t) <= 12 else {}
                 lp = torch.log_softmax(m(input_ids=torch.tensor([t]), **kw).logits[0, -1].float(), -1)
