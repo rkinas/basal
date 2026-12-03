@@ -24,6 +24,9 @@ new files listed below, is served as in 3.0.3. The [release notes](RELEASE_NOTES
   two-way, that means one full read per question, with `--prefix-cache` and the state cache off; the server says so
   at start-up.
   The basal-cortex 1.0 models read two-way and batch the questions on a state as before.
+  Under concurrent load, a question near the 0.88 threshold can take one pass in one batch and two in another, so
+  its answer can move further with the batch than with a model that has no early exit. `--deterministic` makes every
+  answer independent of the batch, at 39–48% lower throughput with 8 concurrent clients on an RTX PRO 6000.
 - **4.5-bit layers for basal-cortex-1.0-edge** (W4A16, when a checkpoint ships `u1a16_gauge_meta.json`): the layers
   it names are stored at 4.5 bits per weight and run in a Triton kernel on NVIDIA GPUs. basal-cortex-1.0-edge starts
   in 13.46 GiB of GPU memory with `--mode fp8`, against 16.90 GiB for basal-cortex-1.0-max (the models' cards).
