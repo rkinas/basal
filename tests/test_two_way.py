@@ -223,6 +223,83 @@ def test_graph_two_way_needs_math_or_flex_in_global_layers():
         gg.forward(ids, ro=torch.tensor([[3]]), compiled=False, twl=torch.tensor([3]))
 
 
+def flex_through_dense(monkeypatch):
+    """FlexAttention through the dense mask its block mask gives (compiled flex does not run on the CPU): full blocks
+    visible, the visited ones through mask_mod (test_gemma4_graph.visible), so the block lists are tested too."""
+    from test_gemma4_graph import visible
+    from basal.gemma4_graph import Gemma4Graph
+    orig = Gemma4Graph._attend
+
+    def attend(q, k, v, m):
+        if isinstance(m, (torch.Tensor, tuple)):
+            return orig(q, k, v, m)
+        msk = visible(m, q.shape[2], k.shape[2])[None, None]
+        o = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask=msk, scale=1.0, enable_gqa=True)
+        return o.transpose(1, 2).reshape(q.shape[0], q.shape[2], -1)
+    monkeypatch.setattr(Gemma4Graph, "_attend", staticmethod(attend))
+
+
+def test_compact_rows_read_two_way_prompts(monkeypatch):
+    """Compact rows of a two-way model (flex): prompts read two-way and one way packed back to back in one row, then
+    padding; each readout equals transformers' forward of its prompt alone, with the two-way masks or causal."""
+    from test_gemma4_graph import tiny as gtiny
+    from basal.gemma4_graph import Gemma4Graph
+    flex_through_dense(monkeypatch)
+    m = gtiny("e4b", torch.float32)
+    g = Gemma4Graph(m, "flex")
+    gen = torch.Generator().manual_seed(6)
+    prompts = [torch.randint(1, 60, (n,), generator=gen).tolist() for n in (9, 11, 6)]
+    two = [True, False, True]
+    ids = torch.tensor([sum(prompts, []) + [0] * 5])
+    pos = torch.tensor([sum((list(range(n)) for n in (9, 11, 6, 5)), [])])
+    cu = torch.tensor([0, 9, 20, 26, 31], dtype=torch.int32)
+    got = g.forward_compact(ids, pos, cu, torch.tensor([8, 19, 25]), compiled=False, tw=torch.tensor(two + [False]))
+    for t, tw, h in zip(prompts, two, got):
+        with torch.no_grad():
+            kw = {"attention_mask": ref_masks_g(m, len(t))} if tw else {}
+            ref = m.model(input_ids=torch.tensor([t]), **kw).last_hidden_state[0, -1]
+        assert close(h, ref), (len(t), tw, (h - ref).abs().max())
+
+
+def test_graph_engine_compact_rows_read_two_way(monkeypatch):
+    """--batches compact with a two-way model: its single prompts packed back to back in compact rows (a graph per
+    total length, its replay a plain call here), each read two-way or one way as two_way_rows says; every readout as
+    transformers' forward of its prompt with those masks."""
+    from test_gemma4_graph import tiny as gtiny
+    flex_through_dense(monkeypatch)
+
+    class Replay:  # a captured graph's stand-in: replay() recomputes its output from the static inputs, in place
+        def __init__(self, fn, static):
+            self.fn, self.static, self.out = fn, static, fn(*static)
+
+        def replay(self):
+            self.out.copy_(self.fn(*self.static))
+
+    def record(key, fn, static):
+        r = Replay(fn, static)
+        be.graphs[key] = (r, *static, r.out)
+        return be.graphs[key]
+    m = gtiny("e4b", torch.float32)
+    be = graph_stub(m, {"max_prompt": 12, "max_record": 30})
+    be.compact, be.readout_layer, be.fwd_c = True, True, be.gemma.forward_compact
+    be.COMPACT_LENS, be.COMPACT_SEQS, be.PLAIN_LENS = [16, 32, 64], 4, [64]
+    be._warm_up, be._record = lambda fn, static: None, record
+    g = torch.Generator().manual_seed(8)
+    r = lambda n: torch.randint(1, 60, (n,), generator=g).tolist()  # noqa: E731
+    state = r(6)
+    groups = [([state + [40, 41], state + [42, 43], state + [44, 45]], [[7, 8]] * 3),  # record 12: two-way
+              ([r(14)], [[7, 8]]),  # over max_prompt: one way
+              ([r(4) + [40], r(5)], [[7, 8], [7, 9]])]  # two-way
+    got = be.run_shared(groups)
+    assert {k[0] for k in be.graphs} == {"c"}
+    for (toks, lids), res in zip(groups, got):
+        for t, ids, p in zip(toks, lids, res):
+            with torch.no_grad():
+                kw = {"attention_mask": ref_masks_g(m, len(t))} if len(t) <= 12 else {}
+                lp = torch.log_softmax(m(input_ids=torch.tensor([t]), **kw).logits[0, -1].float(), -1)
+            assert torch.allclose(torch.tensor(p), torch.softmax(lp[ids], -1), atol=1e-5), (len(t), kw != {})
+
+
 def test_graph_two_way_refusals(tmp_path):
     from basal.engine import graph_two_way_refused
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "qwen3"}))
@@ -235,10 +312,14 @@ def test_graph_two_way_refusals(tmp_path):
     assert graph_two_way_refused(tmp_path, llama_graph="on") is None
     assert "--state-cache-gb, --prefix-cache on" in graph_two_way_refused(tmp_path, state_cache_gb=1, prefix=True,
                                                                           llama_graph="on")
+    assert "--batches compact" in graph_two_way_refused(tmp_path, batches="compact", llama_graph="on")
     (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4_text"}))
     assert graph_two_way_refused(tmp_path) is None
-    assert "--state-cache-gb, --batches compact" in graph_two_way_refused(tmp_path, state_cache_gb=1,
-                                                                            batches="compact")
+    assert graph_two_way_refused(tmp_path, batches="compact") is None  # compact rows read each prompt two-way or not
+    assert graph_two_way_refused(tmp_path, state_cache_gb=1, batches="compact").startswith("--state-cache-gb:")
+    (tmp_path / "varloop.json").write_text("{}")  # a VarLoop model: no compact rows
+    assert "--batches compact" in graph_two_way_refused(tmp_path, batches="compact")
+    (tmp_path / "varloop.json").unlink()
     assert "--global-attn triton" in graph_two_way_refused(tmp_path, global_attn="triton")
     assert graph_two_way_refused(tmp_path, global_attn="flex") is None
 

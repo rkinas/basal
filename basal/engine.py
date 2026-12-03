@@ -1252,7 +1252,7 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
     Gemma 4 models, and Llama models in the pure-Triton LlamaGraph forward (--llama-graph on, 3.0.1; the others have
     no two-way forward here), and none of the options that share or cache a state prefix or pack prompts back to
-    back."""
+    back (but --batches compact for a Gemma 4 model: its compact rows read each prompt two-way or not)."""
     from .gemma4_graph import is_gemma4_dir
     from .varloop import is_varloop_dir
     if not is_gemma4_dir(model_dir) and not is_varloop_dir(model_dir):
@@ -1264,8 +1264,9 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
     if global_attn == "triton":
         return ("--global-attn triton: not with a two-way model (its global layers read each prompt both ways, with "
                 "the math kernel; the triton kernel is causal only)")
+    compact = batches == "compact" and not (is_gemma4_dir(model_dir) and not is_varloop_dir(model_dir))
     opts = [name for name, on in (("--state-cache-gb", state_cache_gb), ("--prefix-cache on", prefix),
-                                  ("--batches compact", batches == "compact"), ("--lean", lean),
+                                  ("--batches compact", compact), ("--lean", lean),
                                   ("--tree flex", tree == "flex"), ("--readout-layer on", readout_layer == "on"),
                                   ("--template-prefix on", template == "on")) if on]
     if opts:
@@ -1939,11 +1940,14 @@ class GraphBackend(EagerBackend):
             # fa3 kernels: FA3 varlen in the sliding layers, a flex block mask per prompt in the 512-wide global ones), or,
             # with --batches compact on other GPUs, torch's FlashAttention 2 varlen op (sm80+; Llama) or, for
             # Gemma 4 with the flex kernels (Blackwell workstation GPUs), flex block masks per prompt in every layer
-            fa3 = self.attn == "fa3" and (self.gemma is None or self.gemma.kernels.get("sliding_attention") == "fa3"
-                                          and self.gemma.kernels.get("full_attention") != "math")
+            ck = None if self.gemma is None else self.gemma.kernels
+            if ck is not None and self.two_way and not self.pb and ck.get("full_attention") == "math":
+                ck = {**ck, "full_attention": "flex"}  # a two-way model: math in its plain rows' global layers (their
+                # two-way mask), a flex block mask per prompt in its compact rows' (Gemma4Graph._compact_masks)
+            fa3 = self.attn == "fa3" and (ck is None or ck.get("sliding_attention") == "fa3"
+                                          and ck.get("full_attention") != "math")
             why = torch_varlen_available(getattr(torch, dtype)) if self.gemma is None else None
-            self.compact_kernel, why = compact_rows(batches, fa3, None if self.gemma is None else self.gemma.kernels, why,
-                                                    self.dev.type == "cuda")  # per backend
+            self.compact_kernel, why = compact_rows(batches, fa3, ck, why, self.dev.type == "cuda")  # per backend
             self.compact = self.compact_kernel is not None
             if batches == "compact" and not self.compact:
                 raise ValueError(compact_refused(why))
@@ -2070,7 +2074,8 @@ class GraphBackend(EagerBackend):
         if kernels == "auto":
             kernels = (gemma_fast_kernels() if compile else None) or "math"
         if self.two_way and not self.pb:  # two-way rows: the math kernel in the global layers (their mask is not
-            # causal); a prefix-bidirectional or dual model keeps flex there (Gemma4Graph._twoway_block)
+            # causal; compact rows: a flex block mask per prompt, __init__); a prefix-bidirectional or dual model keeps
+            # flex there (Gemma4Graph._twoway_block)
             kernels = {"fa3": "fa3+math", "flex": {"sliding_attention": "flex", "full_attention": "math"}}.get(
                 kernels, kernels)
         if merge == "auto":
@@ -3067,7 +3072,9 @@ class GraphBackend(EagerBackend):
         return self._capture(key, plain, ids, self._kv_views(b, L))
 
     def _graph_c(self, T):
-        """Compact graph of T tokens: (graph, ids, positions, cumulative counts, hidden states)."""
+        """Compact graph of T tokens: (graph, ids, positions, cumulative counts, readout positions (with
+        readout_layer), the template's key counts and gather or a two-way model's readings of its prompts, hidden
+        states)."""
         key = ("c", T)
         if key in self.graphs:
             return self.graphs[key]
@@ -3077,6 +3084,10 @@ class GraphBackend(EagerBackend):
         cu[0] = 0
         # readout positions: one per prompt (duplicates share it), the rest point at 0
         ro = torch.zeros(self.COMPACT_SEQS, dtype=torch.long, device=self.dev) if self.readout_layer else None
+        if self.gemma is not None and self.two_way and not self.pb:  # which prompts are read two-way (_compact_hidden;
+            tw = torch.zeros(self.COMPACT_SEQS + 1, dtype=torch.bool, device=self.dev)  # the last entry never)
+            fwd = self.fwd_c
+            return self._capture(key, lambda i, p, c, r, w: fwd(i, p, c, r, tw=w), ids, pos, cu, ro, tw)
         if self.template:  # key counts and the gather of prefix + own keys / values (no prompt continues a prefix)
             cu_k = cu.clone()
             gather = torch.zeros(T + self.COMPACT_SEQS * self.template_max, dtype=torch.long, device=self.dev)
@@ -3441,6 +3452,10 @@ class GraphBackend(EagerBackend):
             h_cuk[len(idx) + 1:] = ok + T - o
             extra[-2].copy_(self._to_dev(h_cuk), non_blocking=True)
             extra[-1].copy_(self._to_dev(h_g), non_blocking=True)
+        if self.gemma is not None and self.two_way and not self.pb:  # each prompt read two-way or one way (_graph_c)
+            h_tw = np.zeros(self.COMPACT_SEQS + 1, dtype=bool)
+            h_tw[: len(idx)] = [bool(getattr(packs[k], "two_way", False)) for k in idx]
+            extra[1].copy_(self._to_dev(h_tw), non_blocking=True)
         g.replay()
         if ro is not None:
             return out[self._to_dev(torch.tensor(rows))]
