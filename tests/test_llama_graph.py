@@ -396,6 +396,63 @@ def test_graph_backend_cpu_flat_and_state_cache_and_cli_parser():
     assert torch.allclose(h_miss, h_hit, atol=1e-6)
 
 
+def two_way_cpu_backend(m):
+    """test_graph_backend_cpu_flat_and_state_cache_and_cli_parser's CPU GraphBackend, as it serves a two-way model
+    (max_prompt 12, max_record 30): no prefix sharing (SOAM off), no key / value buffer, flat rows, no state cache."""
+    lg = LlamaGraph(m, compile=False, merge=True)
+    be = GraphBackend.__new__(GraphBackend)
+    be.model, be.tok, be.dev = m, SimpleNamespace(pad_token_id=0), torch.device("cpu")
+    be.llama, be.gemma, be.gdn, be.lean, be.varloop_graph = lg, None, None, None, None
+    be.flex, be.graphs, be._staging, be.prefix = True, {}, None, None
+    be.two_way, be.pb, be.state_cache = {"max_prompt": 12, "max_record": 30}, None, None
+    be.shared, be._kv, be.llama_flat, be.compact = False, None, True, False
+    be.PLAIN_LENS = be.LENS = be.SUFFIX_LENS = (4,)
+    be.TREE_ROWS = be.BATCHES = (1,)
+    be.SUFFIX, be.one_forward = 4, 1 << 30
+    be.kv_shapes = [(lg.Hkv, lg.d)] * len(lg.layers)
+    be.fwd, be.fwd_sfx = lg.forward, lg.forward_suffix
+    be.encode = lambda ps: [list(p) for p in ps]
+    return be
+
+
+def test_two_way_prompts_read_one_way_share_their_state():
+    """A two-way model's prompts read one way (over max_prompt, or a request over max_record) are packed as one trie
+    per run of them (the state once), its prompts read two-way stay single prompts; in one flat row every readout
+    equals the separate forward of its prompt, two-way or causal."""
+    m = make_bielik("mini")
+    be = two_way_cpu_backend(m)
+    g = torch.Generator().manual_seed(5)
+    r = lambda n: torch.randint(3, 30, (n,), generator=g).tolist()  # noqa: E731
+    s14, s8, s6, s4, t7 = r(14), r(8), r(6), r(4), r(7)
+    # (a) over max_prompt; (b) a record of 8 + 30 = 38 tokens, over max_record; (c) two-way; (d) a record of 24: the
+    # 5-token prompts two-way, the 13-token ones (over max_prompt, 11 tokens in common) one way
+    groups = [([s14 + [40, 41], s14 + [42, 43, 44], s14 + [45, 46], s14 + [47, 48, 49]], [[1, 2]] * 4),
+              ([s8 + [30 + q, 50, 51] for q in range(10)], [[1, 2, 3]] * 10),
+              ([s6 + [40, 41], s6 + [42, 43]], [[1, 2]] * 2),
+              ([s4 + [40], s4 + t7 + [50, 51], s4 + t7 + [52, 53], s4 + [41]], [[1, 2]] * 4)]
+    units = be._units(groups)
+    by = {}
+    for u in units:
+        by.setdefault(u[2], []).append(u)
+    for k in (0, 1):  # one trie each: the state once, then every question
+        assert len(by[k]) == 1 and len(by[k][0][0][4]) > 1 and len(by[k][0][1]) == len(groups[k][0])
+    assert [(len(u[0][4]), u[0].two_way) for u in by[2]] == [(1, True), (1, True)]
+    assert [(u[3], len(u[1]), len(u[0][4]), getattr(u[0], "two_way", False)) for u in by[3]] == [
+        (0, 1, 1, True), (1, 2, 3, False), (3, 1, 1, True)]
+    assert by[3][1][0][2].index(1) == 11  # the pair's root: the 11 tokens they share
+    packs = [u[0] for u in units]
+    assert sum(len(p[0]) for p in packs) < sum(len(t) for grp in groups for t in grp[0])
+    h = be._llama_flat_hidden(packs, list(range(len(units))))
+    j = 0
+    for pk, lids, k, a in units:
+        for t in groups[k][0][a: a + len(lids)]:
+            twl = torch.tensor([len(t) - 1]) if getattr(pk, "two_way", False) else None
+            ref = hf_bidir_reference(m, torch.tensor([t]), twl)[0, -1]
+            assert torch.allclose(h[j], ref, atol=1e-5), (k, a, (h[j] - ref).abs().max())
+            j += 1
+    assert j == len(h)
+
+
 def test_llamagraph_engine_label_and_calibration_file_routing(tmp_path):
     """--llama-graph on gets its own engine label & CALIBRATION.<engine>.json (llamagraph, llamagraph.fp8,
     llamagraph.int8), leaving default --llama-graph off 100% identical to 3.0.0."""

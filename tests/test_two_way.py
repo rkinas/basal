@@ -204,6 +204,33 @@ def test_graph_engine_reads_two_way():
             assert torch.allclose(torch.tensor(p), want, atol=1e-5), (len(t), two)
 
 
+def test_graph_engine_shares_the_state_of_prompts_read_one_way():
+    """A two-way model's prompts read one way (here: requests over max_record) share their state: one trie per request
+    (pass 1 over the state once, pass 2 over every question), each readout still transformers' one-way forward of its
+    prompt. Without a key / value buffer (a served two-way model) every root runs alone into fresh buffers, a root
+    within the graphs' lengths too."""
+    from test_gemma4_graph import tiny as gtiny
+    m = gtiny("e4b", torch.float32)
+    be = graph_stub(m, {"max_prompt": 12, "max_record": 30})
+    g = torch.Generator().manual_seed(3)
+    r = lambda n: torch.randint(1, 40, (n,), generator=g).tolist()  # noqa: E731
+    groups = [([state + [40 + q, 41] for q in range(12)], [[7, 8]] * 12) for state in (r(8), r(8))]  # 8 + 24 > 30
+
+    def check(got):
+        for (toks, lids), res in zip(groups, got):
+            for t, ids, p in zip(toks, lids, res):
+                with torch.no_grad():
+                    lp = torch.log_softmax(m(input_ids=torch.tensor([t])).logits[0, -1].float(), -1)
+                assert torch.allclose(torch.tensor(p), torch.softmax(lp[ids], -1), atol=1e-5), t
+    units = be._units(groups)
+    assert [(u[2], len(u[1]), len(u[0][4])) for u in units] == [(0, 12, 13), (1, 12, 13)]  # a root and 12 branches
+    check(be.run_shared(groups))
+    be._kv, be.PLAIN_LENS = None, [64]
+    be.LENS = be.PLAIN_LENS
+    assert be._forwards(be._units(groups)) == [([0], "tree"), ([1], "tree")]
+    check(be.run_shared(groups))
+
+
 def ref_masks_g(m, n):
     i = torch.arange(n)
     causal = i[None] <= i[:, None]
