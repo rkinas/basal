@@ -1943,7 +1943,8 @@ class GraphBackend(EagerBackend):
             ck = None if self.gemma is None else self.gemma.kernels
             if ck is not None and self.two_way and not self.pb and ck.get("full_attention") == "math":
                 ck = {**ck, "full_attention": "flex"}  # a two-way model: math in its plain rows' global layers (their
-                # two-way mask), a flex block mask per prompt in its compact rows' (Gemma4Graph._compact_masks)
+                # two-way mask), flex in its compact rows': Gemma4Graph._compact_masks gives every layer without FA3
+                # varlen a flex block mask, whatever gemma.kernels says, and Gemma4Graph._attend runs the mask's kernel
             fa3 = self.attn == "fa3" and (ck is None or ck.get("sliding_attention") == "fa3"
                                           and ck.get("full_attention") != "math")
             why = torch_varlen_available(getattr(torch, dtype)) if self.gemma is None else None
