@@ -649,11 +649,12 @@ class Gemma4Graph:
             return (q >= kv) & (q - kv < W) if W else q >= kv
         return BlockMask.from_kv_blocks(*_pack(part), *_pack(full), BLOCK_SIZE=Bk, mask_mod=mod, seq_lengths=(L, L))
 
-    def _compact_window_block(self, T, cu, W, mod):
+    def _compact_window_block(self, T, cu, W, mod, hi=None):
         """FlexAttention block mask of compact rows when every layer runs flex (Blackwell workstation GPUs: no varlen
         FlashAttention): query block i visits only the key blocks from its first query's prompt start (and window, W
-        not None) on, up to i; a key block is full (no mask evaluated) when it and the query block lie in one prompt
-        and every pair is within the window. mod: the mask inside the partial blocks."""
+        not None) on, up to i (hi: up to hi[i], a global layer's two-way prompts, _compact_hi); a key block is full (no
+        mask evaluated) when it and the query block lie in one prompt, the key block before it, and every pair is within
+        the window. mod: the mask inside the partial blocks."""
         from torch.nn.attention.flex_attention import BlockMask
         Bk, dev = self.BLOCK, cu.device
         n = -(-T // Bk)
@@ -665,7 +666,7 @@ class Gemma4Graph:
             lo = torch.maximum(lo, (first - W + 1).clamp(min=0) // Bk)
         cols = torch.arange(n, device=dev)[None]
         d = torch.arange(n, device=dev)[:, None] - cols                 # [n, n]: query block - key block
-        vis = (cols >= lo[:, None]) & (d >= 0)
+        vis = (cols >= lo[:, None]) & ((d >= 0) if hi is None else (cols <= hi[:, None]))
         full = (d >= 1) & (doc[0][None] == doc[1][:, None])
         if W:
             full = full & (d <= (W - Bk) // Bk)
@@ -752,43 +753,68 @@ class Gemma4Graph:
         return self._dense_block(sp.shape[0], S if R is None else R, P + S, mod, sp.device)
 
     # -- the forward --------------------------------------------------------------------------------------------------
+    def _compact_hi(self, T, cu, doc, tw):
+        """Last key block per query block of compact rows: the query block itself (causal), or the last block of the
+        prompt of its last token when that prompt is read two-way (tw [prompts + 1] bool; None: every prompt one
+        way)."""
+        Bk, n = self.BLOCK, -(-T // self.BLOCK)
+        qb = torch.arange(n, device=cu.device)
+        if tw is None:
+            return qb
+        dl = doc[(qb * Bk + Bk - 1).clamp(max=T - 1)]
+        return torch.where(tw[dl], torch.maximum((cu[dl + 1] - 1) // Bk, qb), qb)
+
+    def _compact_global_blocks(self, T, cu, doc, hi):
+        """The key blocks a global layer's query block visits over compact rows: from the start of the prompt of its
+        first query on (the prompts are contiguous) up to hi (_compact_hi) -> (their number [n], their indices [n, n];
+        int32)."""
+        Bk, n = self.BLOCK, -(-T // self.BLOCK)
+        qb = torch.arange(n, device=cu.device)
+        lo = cu[doc[qb * Bk]] // Bk                                      # first key block of each query block
+        idx = torch.minimum(lo[:, None] + qb[None], hi[:, None]).to(torch.int32)
+        return (hi - lo + 1).to(torch.int32), idx
+
     def _compact_masks(self, kernels, T, cu, ro, pads):
-        """Masks of compact rows: each prompt attends to itself only. With the fa3 kernels: FlashAttention 3's varlen
-        kernel with the window in the sliding layers and in the global layers a flex block mask that visits, for each
-        query block, the key blocks from the start of its first query's prompt on (the prompts are contiguous); with
+        """Masks of compact rows: each prompt attends to itself only, causally, and in the global layers a prompt read
+        two-way (pads["tw"]: a two-way model) both ways. With the fa3 kernels: FlashAttention 3's varlen kernel with the
+        window in the sliding layers and in the global layers a flex block mask that visits, for each query block, the
+        key blocks from the start of its first query's prompt on (the prompts are contiguous) up to _compact_hi; with
         flex in every layer, _compact_window_block. The readout rows: a dense block mask over the row (one query per
         prompt)."""
         from torch.nn.attention.flex_attention import BlockMask
         Bk, dev = self.BLOCK, cu.device
-        tok = torch.arange(T, device=dev)
-        doc = torch.bucketize(tok, cu[1:], right=True)                 # the prompt of every token
-        start = cu[doc]                                                  # its prompt's first token
-        n = -(-T // Bk)
-        qb = torch.arange(n, device=dev)
-        lo = start[qb * Bk] // Bk                                        # first key block of each query block
-        idx = torch.minimum(lo[:, None] + qb[None], qb[:, None]).to(torch.int32)
-        num = (qb - lo + 1).to(torch.int32)
-        docp, rop = pads["doc"], pads["ro"]
+        doc = torch.bucketize(torch.arange(T, device=dev), cu[1:], right=True)  # the prompt of every token
+        docp, rop, tw = pads["doc"], pads["ro"], pads.get("tw")
+        hi = self._compact_hi(T, cu, doc, tw)                           # last key block of each query block
+        num, idx = self._compact_global_blocks(T, cu, doc, hi)
 
         m_all, m_ro = {}, {}
         for t in set(self.types):
             W = self._window(t)
+            two = W is None and tw is not None  # a global layer of a two-way model (the sliding ones stay causal)
+            if two:  # (docp is -1 past the row: tw[-1], one more than a row's prompts, is never set)
+                def same(b, h, q, kv):  # the same prompt, causal, or all of it where read two-way
+                    return (docp[q] == docp[kv]) & ((q >= kv) | tw[docp[q]])
 
-            def same(b, h, q, kv, W=W):  # the same prompt, causal (and the window: positions advance with indices)
-                ok = (docp[q] == docp[kv]) & (q >= kv)
-                return ok & (q - kv < W) if W else ok
+                def rows(b, h, q, kv):
+                    p = rop[0, q]
+                    return (docp[p] == docp[kv]) & ((p >= kv) | tw[docp[p]])
+            else:
+                def same(b, h, q, kv, W=W):  # the same prompt, causal (and the window: positions advance with indices)
+                    ok = (docp[q] == docp[kv]) & (q >= kv)
+                    return ok & (q - kv < W) if W else ok
+
+                def rows(b, h, q, kv, W=W):
+                    p = rop[0, q]
+                    ok = (docp[p] == docp[kv]) & (p >= kv)
+                    return ok & (p - kv < W) if W else ok
             if kernels[t] == "fa3":
                 m_all[t] = ("fa3v", W, cu)
             elif "fa3" not in kernels.values():  # (fa3: the global layers' mask below, as gated on Hopper)
-                m_all[t] = self._compact_window_block(T, cu, W, same)
+                m_all[t] = self._compact_window_block(T, cu, W, same, hi if two else None)
             else:
                 m_all[t] = BlockMask.from_kv_blocks(num[None, None], idx[None, None].contiguous(), BLOCK_SIZE=Bk,
                                                     mask_mod=same, seq_lengths=(T, T))
-
-            def rows(b, h, q, kv, W=W):
-                p = rop[0, q]
-                ok = (docp[p] == docp[kv]) & (p >= kv)
-                return ok & (p - kv < W) if W else ok
             m_ro[t] = self._dense_block(1, ro.shape[1], T, rows, dev)
         return m_all, m_ro
 
@@ -909,14 +935,18 @@ class Gemma4Graph:
                          compiled=compiled and self.compiled, twl=twl)
 
     @torch.no_grad()
-    def forward_compact(self, ids, pos, cu, ro, compiled=True):
+    def forward_compact(self, ids, pos, cu, ro, compiled=True, tw=None):
         """Compact rows (--batches compact, with the fa3 or flex kernels): single prompts packed back to back in one row
         [1, T] (positions from 0 per prompt, cu: cumulative token counts [prompts + 2], int32; the padding after the
         last prompt is one more prompt nobody reads) -> final hidden states at ro [R] (one readout per prompt): [R, D].
-        No padding of rows to graph lengths or of row counts."""
+        No padding of rows to graph lengths or of row counts. tw [prompts + 1 or more] bool (a two-way model): the
+        prompts read two-way in the global layers (_compact_masks; the padding prompt's entry and the last one
+        False)."""
         T = ids.shape[1]
         doc = torch.bucketize(torch.arange(T, device=ids.device), cu[1:], right=True)
         pads = dict(ro=F.pad(ro[None], (0, self.BLOCK)), doc=F.pad(doc, (0, self.BLOCK), value=-1))
+        if tw is not None:
+            pads["tw"] = tw
         out = self._run(self.kernels, ids, pos, ro=ro[None], pads=pads, compiled=compiled and self.compiled, cu=cu)
         return out[0]
 
