@@ -2450,8 +2450,15 @@ class GraphBackend(EagerBackend):
             # up the path a request of their length takes (one forward, not chunks)
             self.one_forward = self._one_forward_tokens()
             root = [self.tok.pad_token_id] * n
-            self.run_shared([([root + [5]], [[10, 11]])] + ([([root + [5, 6], root + [6, 5]], [[10, 11], [10, 11]])]
-                                                             if self.shared or self._shares_one_way() else []))
+            groups = [([root + [5]], [[10, 11]])]
+            if self.shared or self._shares_one_way():
+                # a two-way model's branched path is its prompts read one way: a root over its max_prompt (n is over
+                # the default limits, 4,096 / 8,192)
+                nb = n if self.shared else max(n, self.two_way["max_prompt"] + 64)
+                if getattr(cfg, "max_position_embeddings", 0) >= nb + 8:
+                    br = root if nb == n else [self.tok.pad_token_id] * nb
+                    groups.append(([br + [5, 6], br + [6, 5]], [[10, 11], [10, 11]]))
+            self.run_shared(groups)
             if self.gemma is not None and self.flex and self.shared:
                 self._warm_pass2(n)
         if self.shared and self.fuse_merge and self._cascade_why is None:

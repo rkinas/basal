@@ -231,6 +231,21 @@ def test_graph_engine_shares_the_state_of_prompts_read_one_way():
     check(be.run_shared(groups))
 
 
+def test_warm_up_reads_its_branched_request_one_way(monkeypatch):
+    """warm() of a two-way model: its branched request has a root over max_prompt whatever the grid (here the longest
+    graph + 64 would be within the limits), so it is read one way and sets up the trie path at start-up."""
+    from test_gemma4_graph import tiny as gtiny
+    be = graph_stub(gtiny("e4b", torch.float32), {"max_prompt": 100, "max_record": 300})
+    be._kv, be.PLAIN_LENS, be.LENS = None, [8, 16], [8]
+    calls = []
+    for name in ("_graph", "_capture_deferred", "_cold_line"):  # (no CUDA graphs here)
+        monkeypatch.setattr(be, name, lambda *a: None)
+    monkeypatch.setattr(be, "run_shared", lambda groups, *a, **k: calls.append(groups))
+    be.warm()
+    branched = [g for g in calls[0] if len(g[0]) == 2]
+    assert [(len(u[1]), len(u[0][4])) for u in be._units(branched)] == [(2, 3)]  # one trie: a root, two branches
+
+
 def ref_masks_g(m, n):
     i = torch.arange(n)
     causal = i[None] <= i[:, None]
