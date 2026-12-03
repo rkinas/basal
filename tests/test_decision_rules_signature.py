@@ -357,3 +357,26 @@ def test_legacy_signature_distinguishes_a_new_whole_root_deployment(tmp_path):
     assert rules.signature["state_cache_match"] is None
     with pytest.raises(dr.DecisionRulesError, match="state_cache_match"):
         rules.check_signature(dict(rules.signature, state_cache_match="whole"))
+
+
+def test_a_file_from_before_varloop_contrast_omega_is_compared_not_refused_as_invalid(tmp_path):
+    """A 3.0.3 rules file lacks varloop_contrast_omega (added in 3.0.4): it reads as null, the value of every server
+    before it, so the file loads and is refused for the field that differs (engine_version for a 3.0.3 file), not as
+    an invalid file."""
+    path = rules_file(tmp_path / "old.json")
+    data = json.loads(path.read_text())
+    data["inference_signature"].pop("varloop_contrast_omega")
+    path.write_text(json.dumps(data))
+    rules = dr.load(path)
+    assert rules.signature["varloop_contrast_omega"] is None
+    rules.check_signature(dict(rules.signature))
+    with pytest.raises(dr.DecisionRulesError, match="varloop_contrast_omega"):
+        rules.check_signature(dict(rules.signature, varloop_contrast_omega=0.1))
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "-0.1", "x"])
+def test_varloop_contrast_omega_is_a_finite_number_at_least_zero(value, capsys):
+    with pytest.raises(SystemExit):
+        parser().parse_args(["--model", "m", "--varloop-contrast-omega", value])
+    assert "--varloop-contrast-omega" in capsys.readouterr().err
+    assert parser().parse_args(["--model", "m", "--varloop-contrast-omega", "0.1"]).varloop_contrast_omega == 0.1

@@ -36,7 +36,7 @@ from basal.varloop_graph import VarLoopGemma4Graph, VarLoopLlamaGraph
 
 
 # ---------------------------------------------------------------------------
-# Reference VarLoop math (exact mirror of src/jevpl/varloop.py)
+# Reference VarLoop math (an independent mirror of the training-side implementation)
 # ---------------------------------------------------------------------------
 def _ref_rms_unit(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     xf = x.float()

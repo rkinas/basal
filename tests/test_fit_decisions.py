@@ -407,6 +407,15 @@ def test_evaluate_from_rows_and_its_refusals(tmp_path, capsys):
                  "--report", str(tmp_path / "x-report.json")])
 
 
+def test_a_rows_file_from_before_varloop_contrast_omega_loads(tmp_path):
+    """--save-rows files of 3.0.3 lack varloop_contrast_omega (added in 3.0.4): it reads as null, not as "not a rows
+    file"."""
+    old = dict(HEADER, inference_signature={k: v for k, v in SIG.items() if k != "varloop_contrast_omega"})
+    write_rows(tmp_path / "rows.jsonl", noul_rows(30), header=old)
+    header, rows = fd.load_rows(tmp_path / "rows.jsonl")
+    assert header["inference_signature"]["varloop_contrast_omega"] is None and len(rows) == 30
+
+
 def test_bad_rows_files_are_refused(tmp_path):
     good = noul_rows(30)
     cases = [("", "empty"), ("{}\n", "not a rows file"),

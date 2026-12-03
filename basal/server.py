@@ -4532,13 +4532,13 @@ def add_engine_args(ap):
                          "Single-Pass Flat SOAM, fused Triton layer ops, last-layer readout slicing, two-way reading "
                          "(basal.json \"two_way\"), lossless FP8 merging, and block-FP8/INT8 (off: 3.0.0)")
     ap.add_argument("--varloop-passes", dest="varloop_passes", type=int, default=None,
-                    help="VarLoop looped models (varloop.json, 3.0.3): number of core passes T (default: model's "
+                    help="VarLoop looped models (varloop.json): number of core passes T (default: model's "
                          "varloop.json default_passes, 1..max_passes)")
     ap.add_argument("--varloop-exit-tau", dest="varloop_exit_tau", type=float, default=None,
                     help="VarLoop adaptive early exit threshold tau in [0, 1]: exit after Pass 1 when "
                          "CoreGateHead or Coda-Lens confidence >= tau, skipping Passes 2..T "
                          "(default: 0.88 on V6/V7 checkpoints with CoreGateHead, off otherwise)")
-    ap.add_argument("--varloop-contrast-omega", dest="varloop_contrast_omega", type=float, default=None,
+    ap.add_argument("--varloop-contrast-omega", dest="varloop_contrast_omega", type=_finite_nonnegative, default=None,
                     help="VarLoop LoopCD-Hidden pre-Coda extrapolation strength omega >= 0 (3.0.4): "
                          "extrapolates h' = h_T + omega*(h_T - h_1) before Coda at zero extra Coda cost; with "
                          "CoreGateHead early exit, scales adaptively per item by (1 - p_gate) on looped items "
@@ -4735,6 +4735,17 @@ def _stall_arg(text):
         return _positive(float)(text)
     except (ValueError, argparse.ArgumentTypeError):
         raise argparse.ArgumentTypeError(f"auto, off or a number of seconds above 0, got {text!r}") from None
+
+
+def _finite_nonnegative(text):
+    """argparse type: a finite number >= 0 (float() alone takes "nan" and "inf", which no check below refuses)."""
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
+    if not math.isfinite(v) or v < 0:
+        raise argparse.ArgumentTypeError(f"{text!r}: give a finite number >= 0")
+    return v
 
 
 def parser():

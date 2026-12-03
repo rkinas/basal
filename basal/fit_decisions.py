@@ -332,6 +332,8 @@ def load_rows(path):
         header = strict_json(lines[0][1])
     except ValueError as e:
         raise FitError(f"{path}: line {lines[0][0]}: not JSON ({getattr(e, 'msg', e)})") from None
+    if isinstance(header, dict) and isinstance(header.get("inference_signature"), dict):
+        header["inference_signature"] = dr.with_added_fields(header["inference_signature"])
     if not isinstance(header, dict) or header.get("format") != ROWS_FORMAT \
             or not isinstance(header.get("inference_signature"), dict) \
             or any(k not in header["inference_signature"] for k in dr.SIGNATURE_FIELDS):

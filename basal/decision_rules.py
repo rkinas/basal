@@ -175,6 +175,17 @@ def schema_hash(item):
     return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()
 
 
+# signature fields added after files were written: a file without one was written by a server where it was this value
+# (state_cache_match: incremental state matching; varloop_contrast_omega: none before 3.0.4)
+ADDED_FIELDS = {"state_cache_match": None, "varloop_contrast_omega": None}
+
+
+def with_added_fields(sig):
+    """A signature read from a file, with the fields added since (ADDED_FIELDS) filled where it lacks them, so an older
+    file is compared field by field (and refused for the field that differs) instead of being an invalid file."""
+    return {**ADDED_FIELDS, **sig}
+
+
 def inference_signature(model_entry):
     """The fields of one GET /v1/models entry that change the probabilities it serves (SIGNATURE_FIELDS) -> {field:
     value}, a field the entry lacks as null; the values as JSON reads them back (tuples as lists)."""
@@ -442,7 +453,7 @@ def _validated(data, digest, where):
     sig = data["inference_signature"]
     if not isinstance(sig, dict):
         raise _invalid(where, "inference_signature must be an object")
-    sig = {"state_cache_match": None, **sig}  # older files used incremental state matching
+    sig = with_added_fields(sig)
     missing = [k for k in SIGNATURE_FIELDS if k not in sig]
     if missing:
         raise _invalid(where, f"inference_signature lacks {', '.join(missing)}")
