@@ -4,6 +4,8 @@ in Qwen's own FP8 checkpoints, the edge layers (--fp8-bf16-layers), the norms, t
 embeddings and the readout as loaded; served at the gated shapes (GDN_FP8_SHAPES), others with --fp8-experimental on
 only, with the model's own calibration. On the CPU the GEMM is the same maths dequantised; the bf16 forward is the one
 it was."""
+import sys
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -231,8 +233,11 @@ def test_the_engine_answers_in_fp8_close_to_bf16_with_the_state_cache_and_the_lo
     long = be.run_long([g + (len(ROOT),) if len(g[0][0]) > len(ROOT) else g for g in GROUPS], None,
                        between=calls.append)
     # (row: each token's activations take their own e4m3 scale, so a last-bit difference of the CPU's fp32 GEMMs
-    # between the lanes' batch shapes can move a value by an e4m3 step; on Linux it moved them by up to 0.0027)
-    assert max_dp(long, first) < (1e-5 if be.fp8_scaling == "block" else 1e-2) and calls[:3] == [0, 1, 2]
+    # between the lanes' batch shapes can move a value by an e4m3 step; on Linux it moved them by up to 0.0027.
+    # block: within 1e-5 on Linux and on an M4 Pro, but macOS's BLAS may sum each batch shape in its own order, and on
+    # GitHub's macOS runner the lanes differed by 1.7e-4)
+    block = 1e-3 if sys.platform == "darwin" else 1e-5
+    assert max_dp(long, first) < (block if be.fp8_scaling == "block" else 1e-2) and calls[:3] == [0, 1, 2]
 
 
 def test_fp8_is_refused_at_shapes_that_did_not_pass_the_gate(monkeypatch, tmp_path):
