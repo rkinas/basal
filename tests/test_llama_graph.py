@@ -262,7 +262,10 @@ def test_graph_options_off_preserves_300_and_on_unlocks_llama(tmp_path):
             assert opt.two_way == TWO_WAY and opt.pb is None and opt.batches == "default", kw
         (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "two_way": {"max_prompt": 1024}}))
         assert graph_options(str(tmp_path), llama_graph="on").two_way == {**TWO_WAY, "max_prompt": 1024}
-        for kw, what in ((dict(state_cache_gb=2), "--state-cache-gb"), (dict(prefix=True), "--prefix-cache on"),
+        # --state-cache-gb keeps the states it reads one way; the template prefix and the disk tier stay refused
+        opt = graph_options(str(tmp_path), llama_graph="on", state_cache_gb=2)
+        assert opt.two_way == {**TWO_WAY, "max_prompt": 1024}
+        for kw, what in ((dict(prefix=True), "--prefix-cache on"),
                          (dict(state_cache_dir="/tmp/x"), "--state-cache-dir")):
             with pytest.raises(ValueError, match=what):
                 graph_options(str(tmp_path), llama_graph="on", **kw)
