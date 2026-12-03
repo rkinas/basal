@@ -4,13 +4,14 @@ request goes to the chat server as sent with "model" set to the chat model's ser
 it gave it (JSON or a stream, its errors too), --chat-max-requests bounds the requests in flight, and the start-up
 refusals name what is missing. Through basal-serve's app on the stub engine, with a stub chat server in this process."""
 import asyncio
+import gzip
 import json
 import sys
 
 import httpx
 import pytest
 from starlette.applications import Starlette
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 from test_calibrate import StubBackend
 from test_http_status import AppServer, on_app
@@ -27,13 +28,21 @@ class Upstream:
     """A stub chat server: what it was sent, and an answer per request ("hold": waits for release)."""
 
     def __init__(self):
-        self.sent, self.release = [], asyncio.Event()
+        self.sent, self.headers, self.release = [], [], asyncio.Event()
 
         async def chat(request):
             body = json.loads(await request.body())
             self.sent.append(body)
+            self.headers.append(dict(request.headers))
             if body.get("hold"):
                 await self.release.wait()
+            if body.get("busy"):
+                return JSONResponse({"error": {"message": "busy", "type": "server_error", "param": None,
+                                               "code": 429}}, status_code=429, headers={"Retry-After": "7"})
+            if body.get("gzip"):  # (a chat server that compresses whatever it is asked)
+                return Response(gzip.compress(json.dumps({"choices": [{"message": {"content": "Dzień dobry"}}]})
+                                              .encode()), media_type="application/json",
+                                headers={"content-encoding": "gzip"})
             if body.get("fail"):
                 return JSONResponse({"error": {"message": "bad tool schema", "type": "BadRequestError", "param": None,
                                                "code": 400}}, status_code=400)
@@ -111,6 +120,31 @@ def test_a_stream_comes_back_as_the_chat_server_sent_it():
     assert status == 200 and ctype.startswith("text/event-stream")
     assert content == b"".join(CHUNKS)
     assert chat.inflight == 0
+
+
+def test_a_compressed_response_keeps_its_encoding_and_a_retry_after_passes_through():
+    """The chat server is asked for an uncompressed response; one that compresses it anyway keeps its content-encoding,
+    so the client decodes it, and a 429's Retry-After reaches the client."""
+    up = Upstream()
+
+    async def go(c):
+        z = await c.post(cs.ROUTE, json={"messages": [], "gzip": True})
+        busy = await c.post(cs.ROUTE, json={"messages": [], "busy": True})
+        return z.status_code, z.headers.get("content-encoding"), z.json(), busy.status_code, busy.headers.get(
+            "retry-after")
+    chat = sidecar(up)
+    status, enc, out, busy, retry = run(server(chat), go)
+    assert (status, enc, busy, retry) == (200, "gzip", 429, "7")
+    assert out["choices"][0]["message"]["content"] == "Dzień dobry"
+    assert up.headers[0]["accept-encoding"] == "identity" and chat.inflight == 0
+
+
+def test_a_proxy_from_the_environment_only_for_a_chat_server_on_another_host():
+    """HTTP_PROXY / ALL_PROXY would send the prompts through that proxy: never for 127.0.0.1 (a started chat server,
+    or a --chat-url there), only for a --chat-url on another host."""
+    assert cs.ChatSidecar("m", "n", url="http://10.0.0.5:8000").trust_env
+    for url in ("http://127.0.0.1:8001", "http://localhost:8001/", "http://[::1]:8001"):
+        assert not cs.ChatSidecar("m", "n", url=url).trust_env
 
 
 def test_the_chat_servers_errors_pass_through():
@@ -222,6 +256,12 @@ def test_join_values_rewrites_only_the_spaced_form():
     (["--chat", "sidecar", "--chat-gpu-memory", "1.2"], "eager", "between 0 and 1"),
     (["--chat", "sidecar", "--chat-max-requests", "0"], "eager", "at least 1"),
     (["--chat", "sidecar", "--chat-url", "http://h"], "eager", "--chat-name"),
+    (["--chat", "sidecar", "--chat-vllm-args", "--enable-auto-tool-choice --host 0.0.0.0"], "eager",
+     "--host: basal-serve binds the chat server to 127.0.0.1"),
+    (["--chat", "sidecar", "--chat-vllm-args=--port=9000"], "eager", "--port: basal-serve binds"),
+    (["--chat", "sidecar", "--chat-vllm-args", "--api-key k"], "eager", "--api-key on basal-serve guards"),
+    (["--chat", "sidecar", "--chat-vllm-args", "--max_model_len 4096"], "eager", "--max-model-len: use --chat-max-len"),
+    (["--chat", "sidecar", "--chat-vllm-args", "--chat-template 'a b"], "eager", "--chat-vllm-args: No closing"),
 ])
 def test_refusals(extra, kind, why):
     assert why in cs.refused(args(*extra), kind)
@@ -230,6 +270,7 @@ def test_refusals(extra, kind, why):
 @pytest.mark.parametrize("extra, kind", [
     (["--chat", "sidecar", "--graph-memory-gb", "30"], "graph"), (["--chat", "sidecar"], "eager"),
     (["--chat", "sidecar"], "vllm"), (["--chat", "sidecar", "--chat-url", "http://h", "--chat-name", "n"], "eager"),
+    (["--chat", "sidecar", "--chat-vllm-args", "--enable-auto-tool-choice --tool-call-parser hermes"], "eager"),
 ])
 def test_accepted(extra, kind):
     assert cs.refused(args(*extra), kind) is None
@@ -258,11 +299,12 @@ def test_the_chat_servers_command():
     cmd = cs.command("speakleash/" + NAME, NAME, 8123, "/opt/vllm/bin/python", 0.25, 16384,
                      "--enable-auto-tool-choice --tool-call-parser bielik --reasoning-parser bielik")
     assert cmd[:3] == ["/opt/vllm/bin/python", "-m", "vllm.entrypoints.openai.api_server"]
-    flags = dict(zip(cmd[3::2], cmd[4::2]))
+    # --chat-vllm-args first, basal-serve's own options last: argparse keeps an option's last value
+    assert cmd[3:8] == ["--enable-auto-tool-choice", "--tool-call-parser", "bielik", "--reasoning-parser", "bielik"]
+    flags = dict(zip(cmd[8::2], cmd[9::2]))
     assert flags["--model"] == "speakleash/" + NAME and flags["--served-model-name"] == NAME
     assert (flags["--host"], flags["--port"]) == ("127.0.0.1", "8123")
     assert (flags["--gpu-memory-utilization"], flags["--max-model-len"]) == ("0.25", "16384")
-    assert cmd[-5:] == ["--enable-auto-tool-choice", "--tool-call-parser", "bielik", "--reasoning-parser", "bielik"]
 
 
 FAKE_VLLM = '''#!/usr/bin/env python3
@@ -289,7 +331,11 @@ HTTPServer(("127.0.0.1", port), H).serve_forever()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="a script as the chat server's Python")
-def test_the_chat_server_is_started_used_and_stopped(tmp_path):
+def test_the_chat_server_is_started_used_and_stopped(tmp_path, monkeypatch):
+    for k in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):  # (a proxy that does not answer: never used here)
+        monkeypatch.setenv(k, "http://127.0.0.1:9")
+    for k in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(k, raising=False)
     py = tmp_path / "python"
     py.write_text(FAKE_VLLM, encoding="utf-8")
     py.chmod(0o755)
@@ -304,7 +350,7 @@ def test_the_chat_server_is_started_used_and_stopped(tmp_path):
             return r.status_code, r.json()
         status, out = run(server(chat), go)
         assert status == 200 and out["model"] == out["served"] == "speakleash/" + NAME
-        assert out["argv"][-2:] == ["--reasoning-parser", "bielik"]
+        assert out["argv"][2:4] == ["--reasoning-parser", "bielik"]  # (after "-m vllm....api_server")
         assert out["path0"] == str(tmp_path)  # (the chat Python's directory first: tools beside it, such as ninja)
     finally:
         chat.close()

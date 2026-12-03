@@ -26,12 +26,22 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.responses import JSONResponse, StreamingResponse
 
 ROUTE = "/v1/chat/completions"
 READ_TIMEOUT_S = 600.0  # the longest wait for the chat server's next bytes (a generation's next chunk)
+LOOPBACK = ("127.0.0.1", "localhost", "::1")
+# vllm serve options basal-serve sets itself: the address (only basal-serve reaches the chat server, without a key), and
+# those with a --chat-* flag of their own
+OWN_OPTIONS = {"--host": "basal-serve binds the chat server to 127.0.0.1 itself: only basal-serve reaches it",
+               "--port": "basal-serve binds the chat server to 127.0.0.1 itself: only basal-serve reaches it",
+               "--uds": "basal-serve binds the chat server to 127.0.0.1 itself: only basal-serve reaches it",
+               "--api-key": "basal-serve sends the chat server no key: --api-key on basal-serve guards the chat route",
+               "--model": "use --chat-model", "--served-model-name": "use --chat-name",
+               "--gpu-memory-utilization": "use --chat-gpu-memory", "--max-model-len": "use --chat-max-len"}
 
 
 def add_chat_args(ap):
@@ -105,6 +115,15 @@ def refused(a, kind):
         return "--chat-max-requests: give at least 1"
     if a.chat_url and not (a.chat_name or a.chat_model):
         return "--chat-url needs --chat-name: the model name the chat server serves"
+    if not a.chat_url:
+        try:
+            words = shlex.split(a.chat_vllm_args or "")
+        except ValueError as e:
+            return f"--chat-vllm-args: {e}"
+        for w in words:
+            flag = w.split("=", 1)[0].replace("_", "-")
+            if flag in OWN_OPTIONS:
+                return f"--chat-vllm-args {flag}: {OWN_OPTIONS[flag]}"
     return None
 
 
@@ -132,12 +151,12 @@ def served_name(model, name=None):
 
 
 def command(model, name, port, python=None, mem=0.3, max_len=8192, extra=""):
-    """The chat server's command line: vLLM's OpenAI server on 127.0.0.1 (only basal-serve reaches it), then
-    --chat-vllm-args."""
-    return [python or sys.executable, "-m", "vllm.entrypoints.openai.api_server", "--model", str(model),
-            "--served-model-name", name, "--host", "127.0.0.1", "--port", str(port),
-            "--gpu-memory-utilization", str(mem), "--max-model-len", str(max_len), "--uvicorn-log-level", "warning",
-            *shlex.split(extra)]
+    """The chat server's command line: vLLM's OpenAI server with --chat-vllm-args, then basal-serve's own options, last
+    so that they hold (argparse keeps an option's last value, also of an abbreviation such as --hos): on 127.0.0.1, so
+    only basal-serve reaches it (refused() names the options it sets)."""
+    return [python or sys.executable, "-m", "vllm.entrypoints.openai.api_server", *shlex.split(extra),
+            "--model", str(model), "--served-model-name", name, "--host", "127.0.0.1", "--port", str(port),
+            "--gpu-memory-utilization", str(mem), "--max-model-len", str(max_len), "--uvicorn-log-level", "warning"]
 
 
 def error(message, kind, status, headers=None):
@@ -154,6 +173,9 @@ class ChatSidecar:
         self.model, self.name, self.max_requests, self.log = model, name, max_requests, log
         self.proc, self.log_file, self.ready, self.inflight = None, None, False, 0
         self.http = http  # (an httpx.AsyncClient; made on the first request, in the server's event loop)
+        # the proxy environment variables (HTTP_PROXY, ALL_PROXY) only for a --chat-url on another host: requests to
+        # 127.0.0.1 never go through a proxy, which would see the prompts
+        self.trust_env = bool(url) and urlsplit(url).hostname not in LOOPBACK
         if url:
             self.url = url.rstrip("/")
             return
@@ -193,7 +215,7 @@ class ChatSidecar:
                 tail = Path(self.log).read_text(errors="replace", encoding="utf-8").splitlines()[-15:]
                 raise SystemExit(f"basal chat: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
             try:
-                if httpx.get(self.url + "/health", timeout=5).status_code == 200:
+                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env).status_code == 200:
                     self.ready = True
                     return
             except httpx.HTTPError:
@@ -241,9 +263,12 @@ class ChatSidecar:
                 return error("the request body must be a JSON object", "invalid_request_error", 400)
             if self.http is None:
                 self.http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=READ_TIMEOUT_S),
-                                              limits=httpx.Limits(max_connections=self.max_requests + 8))
+                                              limits=httpx.Limits(max_connections=self.max_requests + 8),
+                                              trust_env=self.trust_env)
+            # (identity: the chunks are relayed as they come, so the chat server is asked not to compress them)
             req = self.http.build_request("POST", self.url + ROUTE, json=dict(body, model=self.name),
-                                          headers={"accept": request.headers.get("accept", "*/*")})
+                                          headers={"accept": request.headers.get("accept", "*/*"),
+                                                   "accept-encoding": "identity"})
             try:
                 upstream = await self.http.send(req, stream=True)
             except httpx.HTTPError as e:
@@ -258,13 +283,16 @@ class ChatSidecar:
         self.inflight -= 1
 
 
+RELAYED_HEADERS = ("content-type", "cache-control", "content-encoding", "retry-after")
+
+
 class _Relay(StreamingResponse):
-    """The chat server's response as it comes (status, content type, chunks). However the response ends (sent, the
-    client gone, an error), the chat server's response is closed, which stops its generation, and the request's place
-    is given back."""
+    """The chat server's response as it comes (status, the headers that say how to read it or when to retry, chunks as
+    sent: a compressed body keeps its content-encoding). However the response ends (sent, the client gone, an error),
+    the chat server's response is closed, which stops its generation, and the request's place is given back."""
 
     def __init__(self, upstream, done):
-        headers = {k: v for k, v in upstream.headers.items() if k.lower() in ("content-type", "cache-control")}
+        headers = {k: v for k, v in upstream.headers.items() if k.lower() in RELAYED_HEADERS}
         super().__init__(upstream.aiter_raw(), status_code=upstream.status_code, headers=headers)
         self.upstream, self.done = upstream, done
 
