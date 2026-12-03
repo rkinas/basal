@@ -160,3 +160,429 @@ def test_core_gate_probe_and_pass2_lora_from_dir(tmp_path):
     y0 = torch.zeros(1, 3, D)
     y1 = p2.apply(2, "q", x, y0)
     assert float(y1.abs().max().item()) > 0.0
+
+
+def _write_tiny_v6_controller(md, D: int, core_phys: int = 2, coda_phys: int = 6, seed: int = 19):
+    from safetensors.torch import save_file
+
+    g = torch.Generator().manual_seed(seed)
+    R = 4
+    sd = {
+        "tau_anchor": torch.randn(4, D, generator=g) * 0.2,
+        "coda_skip_norm.weight": torch.ones(D),
+        "coda_skip_gate.weight": torch.randn(D, D, generator=g) * 0.1,
+        "coda_skip_gate.bias": torch.randn(D, generator=g) * 0.05,
+        "coda_hist_query": torch.randn(D, generator=g) * 0.2,
+        "coda_hist_bias": torch.zeros(4),
+        f"coda_overlays.coda_{coda_phys}_self_attn_q_proj.lora_A": torch.randn(R, D, generator=g) * 0.2,
+        f"coda_overlays.coda_{coda_phys}_self_attn_q_proj.lora_B": torch.randn(D, R, generator=g) * 0.2,
+        f"coda_overlays.coda_{coda_phys}_self_attn_q_proj.tau_gate": torch.randn(4, R, generator=g) * 0.2,
+        f"deep_overlays.core_{core_phys}_self_attn_q_proj.lora_A": torch.randn(R, D, generator=g) * 0.2,
+        f"deep_overlays.core_{core_phys}_self_attn_q_proj.lora_B": torch.randn(D, R, generator=g) * 0.2,
+        f"deep_overlays.core_{core_phys}_self_attn_q_proj.tau_gate": torch.randn(4, R, generator=g) * 0.2,
+    }
+    save_file(sd, str(md / v67.V6_CTRL_FILE))
+
+
+def _write_tiny_core_gate(md, D: int, bias_logit: float = -3.0, non_constant: bool = False, seed: int = 23):
+    from safetensors.torch import save_file
+
+    g = torch.Generator().manual_seed(seed)
+    (md / vl.CORE_GATE_HEAD_CONFIG).write_text(json.dumps({"hidden_size": D, "bottleneck": 8, "eps": 1e-6}))
+    fc1_w = torch.randn(8, D, generator=g) * 0.3 if non_constant else torch.zeros(8, D)
+    fc2_w = torch.randn(1, 8, generator=g) * 0.5 if non_constant else torch.zeros(1, 8)
+    save_file({
+        "norm.weight": torch.ones(D),
+        "fc1.weight": fc1_w, "fc1.bias": torch.zeros(8),
+        "fc2.weight": fc2_w, "fc2.bias": torch.tensor([bias_logit]),
+    }, str(md / vl.CORE_GATE_HEAD_FILE))
+
+
+def test_u1_a16_never_writes_into_model_dir_and_preserves_calibration(tmp_path, monkeypatch):
+    """#964 / #969: auto W4A16 packing writes only into BASAL_CACHE_DIR, never mutating an HF snapshot."""
+    import os
+    from tests import test_varloop as tv
+    from basal.server import calibration_mismatch, model_content_id, model_files
+
+    md_src, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "src", n_layers=8, D=64, awaken=True, seed=31)
+    root = tmp_path / "hub" / "models--Remek--toy"
+    blobs, snap = root / "blobs", root / "snapshots" / ("a" * 40)
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    cal = {"temperature_per_prim": {"noul": 1.0}, "thresholds": {"noul": 0.9}, "fitted_on": {"data": "x"}}
+    extra_files = {
+        "model.safetensors": b"\x08" + b"\0" * 7 + b"{}",
+        "config.json": b"{}",
+        "CALIBRATION.json": json.dumps(cal).encode(),
+        "u1a16_gauge_meta.json": json.dumps({"u1_layers": [1]}).encode(),
+        vl.VARLOOP_CONFIG_FILE: (md_src / vl.VARLOOP_CONFIG_FILE).read_bytes(),
+        vl.VARLOOP_GATES_FILE: (md_src / vl.VARLOOP_GATES_FILE).read_bytes(),
+    }
+    for name, data in extra_files.items():
+        b = blobs / (name + ".blob")
+        b.write_bytes(data)
+        os.symlink(os.path.relpath(b, snap), snap / name)
+
+    cache_dir = tmp_path / "basal_cache"
+    monkeypatch.setenv("BASAL_CACHE_DIR", str(cache_dir))
+    mf_before = model_files(snap)
+    assert mf_before is not None
+    cid_before = model_content_id(snap, "graph")
+    assert calibration_mismatch(cal, "Remek/toy", snap, kind="graph") is None
+
+    g = vg.VarLoopGemma4Graph(model, snap, num_passes=2, merge=True)
+    assert g.u1_a16_stats is not None
+    assert g.resolved_quant == "u1a16:1"
+    assert model_files(snap) == mf_before
+    assert model_content_id(snap, "graph") == cid_before
+    assert calibration_mismatch(cal, "Remek/toy", snap, kind="graph") is None
+    cache_files = list((cache_dir / "u1_a16").glob("u1_a16_1_emb0_*.safetensors"))
+    assert len(cache_files) == 1
+    assert not any(snap.glob("u1_a16_cache_*.safetensors"))
+
+
+def test_u1_a16_ignores_shipped_cache_when_adapter_merged(tmp_path, monkeypatch):
+    """#964: with has_adapter=True, shipped u1_a16_cache is ignored and merged weights are repacked."""
+    import copy
+    from tests import test_varloop as tv
+
+    md, model_base, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=41)
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+    cache_dir = tmp_path / "basal_cache"
+    monkeypatch.setenv("BASAL_CACHE_DIR", str(cache_dir))
+
+    # Build a shipped cache from the unmodified base model
+    model_ship = copy.deepcopy(model_base)
+    g_ship = vg.VarLoopGemma4Graph(model_ship, md, num_passes=2, merge=True)
+    built = list((cache_dir / "u1_a16").glob("u1_a16_1_emb0_*.safetensors"))
+    assert len(built) == 1
+    shipped_p = md / "u1_a16_cache_1_emb0.safetensors"
+    shipped_p.write_bytes(built[0].read_bytes())
+
+    # Simulate an adapter merged into layer 1 weights
+    model_adapted = copy.deepcopy(model_base)
+    with torch.no_grad():
+        model_adapted.model.language_model.layers[1].self_attn.q_proj.weight.add_(0.75)
+
+    ids = torch.tensor([[5, 12, 23, 7, 9]])
+    ro = torch.tensor([[4]])
+    out_base = g_ship.forward(ids, ro=ro)
+
+    g_adapted = vg.VarLoopGemma4Graph(
+        model_adapted, md, num_passes=2, merge=True,
+        has_adapter=True, weights_digest="adapter:demo:1.0",
+    )
+    out_adapted = g_adapted.forward(ids, ro=ro)
+    assert g_adapted.u1_a16_stats["cache_file"] != str(shipped_p)
+    assert float((out_adapted - out_base).abs().max().item()) > 1e-2
+
+
+def test_moe_v6_never_drops_experts_in_workset_path(tmp_path, monkeypatch):
+    """#965: Gemma 4 MoE V6 checkpoint at L > w_suf + k_top must NOT enter dense-only WorkSet."""
+    import copy
+    from basal.readout import CodeReadout
+    from tests import test_varloop as tv
+
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    md, model_a, _, _ = tv._save_varloop_gemma4_files(tmp_path / "moe", n_layers=8, D=64, awaken=True, seed=51)
+    _write_tiny_v6_controller(md, D=64)
+    _write_tiny_core_gate(md, D=64, bias_logit=-3.0)
+
+    model_b = copy.deepcopy(model_a)
+    with torch.no_grad():
+        for layer in model_b.model.language_model.layers:
+            layer.experts.down_proj.zero_()
+
+    ga = vg.VarLoopGemma4Graph(model_a, md, num_passes=2, merge=True)
+    gb = vg.VarLoopGemma4Graph(model_b, md, num_passes=2, merge=True)
+    assert ga._has_moe is True
+    ids = torch.arange(1, 17).unsqueeze(0)  # L = 16 > 4 + 4
+    ro = torch.tensor([[15]])
+    lids = [[4, 14, 24]]
+
+    fa = ga.forward(ids, ro=ro)
+    fb = gb.forward(ids, ro=ro)
+    assert float((fa - fb).abs().max().item()) > 1e-2
+
+    ra = CodeReadout(model_a.get_output_embeddings(), softcap=ga.softcap)
+    rb = CodeReadout(model_b.get_output_embeddings(), softcap=gb.softcap)
+    ha, _, pa = ga.forward_with_exit(ids, ro, ra, lids)
+    hb, _, pb = gb.forward_with_exit(ids, ro, rb, lids)
+    assert int(pa[0].item()) == 2 and int(pb[0].item()) == 2
+    assert ga.last_exit_stats["mode"] == "core_gate"
+    assert float((ha - hb).abs().max().item()) > 1e-2
+
+
+def test_non_v6_gemma4_moe_rowfp8_preserves_bf16_experts_and_303_defaults(tmp_path, monkeypatch):
+    """#966: non-V6/V7 Gemma 4 MoE keeps BF16 experts & 3.0.3 defaults unless opted in."""
+    import copy
+    from tests import test_varloop as tv
+
+    for k in ("VARLOOP_FP8_EXPERTS", "VARLOOP_FAST_KERNELS", "VARLOOP_SKIP_PAD"):
+        monkeypatch.delenv(k, raising=False)
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m303", n_layers=8, D=64, awaken=True, seed=61)
+    g303 = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+    assert g303.rt_cfg.fp8_experts is False
+    assert g303.rt_cfg.fast_kernels is False
+    assert g303.rt_cfg.skip_pad is False
+    assert g303.fp8_experts == {}
+    assert g303.signature_options() is None
+    assert type(g303.layers[2].experts).__name__ == "_TinyGemma4Experts"
+
+    monkeypatch.setenv("VARLOOP_FP8_EXPERTS", "1")
+    g_opt = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+    assert g_opt.rt_cfg.fp8_experts is True
+    assert len(g_opt.fp8_experts) > 0
+    assert g_opt.signature_options()["fp8_experts"] is True
+
+
+def test_v6_controller_refused_in_eager_and_llama_and_wired_in_coda_lens_and_pass2_lora(tmp_path):
+    """#967: V6 refused in eager/Llama, wired in Gemma Coda-Lens deep path, pass2_lora wired in Llama graph."""
+    import copy
+    import pytest
+    from safetensors.torch import save_file
+    from basal.readout import CodeReadout
+    from tests import test_varloop as tv
+
+    # 1. V6 refused in VarLoopForward & VarLoopLlamaGraph
+    md_l, model_l, _, _ = tv._save_varloop_llama(tmp_path / "l_v6", n_layers=4, awaken=True, bias=True)
+    _write_tiny_v6_controller(md_l, D=64, core_phys=1, coda_phys=3)
+    with pytest.raises(ValueError, match="V6/V7"):
+        vl.VarLoopForward(model_l, md_l, num_passes=2)
+    with pytest.raises(ValueError, match="V6/V7"):
+        vg.VarLoopLlamaGraph(model_l, md_l, num_passes=2, compile=False, merge=True)
+
+    # 2. pass2_lora parity between VarLoopForward (eager) and VarLoopLlamaGraph
+    md_p2, model_p2, _, _ = tv._save_varloop_llama(tmp_path / "l_p2", n_layers=4, awaken=True, bias=True, seed=71)
+    D = model_p2.config.hidden_size
+    I = model_p2.config.intermediate_size
+    H = model_p2.config.num_attention_heads
+    Hkv = model_p2.config.num_key_value_heads
+    hd = D // H
+    R = 4
+    g_rng = torch.Generator().manual_seed(72)
+    (md_p2 / vl.PASS2_LORA_CONFIG).write_text(json.dumps({
+        "rank": R, "alpha": 16.0, "rslora": True, "core_start": 1, "core_end": 3,
+    }))
+    p2_sd = {}
+    for li in (1, 2):
+        for sub_n, p_n, in_d, out_d in (
+            ("self_attn", "q_proj", D, H * hd), ("self_attn", "k_proj", D, Hkv * hd),
+            ("self_attn", "v_proj", D, Hkv * hd), ("self_attn", "o_proj", H * hd, D),
+            ("mlp", "gate_proj", D, I), ("mlp", "up_proj", D, I), ("mlp", "down_proj", I, D),
+        ):
+            p2_sd[f"core.{li}.{sub_n}.{p_n}.lora_A"] = torch.randn(R, in_d, generator=g_rng) * 0.1
+            p2_sd[f"core.{li}.{sub_n}.{p_n}.lora_B"] = torch.randn(out_d, R, generator=g_rng) * 0.1
+    save_file(p2_sd, str(md_p2 / vl.PASS2_LORA_FILE))
+
+    vf = vl.VarLoopForward(copy.deepcopy(model_p2), md_p2, num_passes=2)
+    vlg = vg.VarLoopLlamaGraph(copy.deepcopy(model_p2), md_p2, num_passes=2, compile=False, merge=True)
+    seqs = [[5, 12, 23, 7, 9], [5, 12, 41, 8]]
+    S = max(map(len, seqs))
+    ids = torch.tensor([s + [0] * (S - len(s)) for s in seqs])
+    ro = torch.tensor([[len(s) - 1] for s in seqs])
+    h_eager, _ = vf.forward_batch(seqs)
+    h_graph = vlg.forward(ids, ro=ro, compiled=False)[:, 0]
+    assert torch.allclose(h_eager, h_graph, atol=1e-4, rtol=1e-4), f"max diff {(h_eager - h_graph).abs().max()}"
+
+    # 3. Gemma 4 Coda-Lens deep path wires V6 controller when core_gate is absent
+    md_g0, model_g, _, _ = tv._save_varloop_gemma4_files(tmp_path / "g_no_v6", n_layers=8, D=64, awaken=True, seed=73)
+    md_g1 = tmp_path / "g_with_v6"
+    md_g1.mkdir()
+    for f in (vl.VARLOOP_CONFIG_FILE, vl.VARLOOP_GATES_FILE):
+        (md_g1 / f).write_bytes((md_g0 / f).read_bytes())
+    _write_tiny_v6_controller(md_g1, D=64)
+
+    g0 = vg.VarLoopGemma4Graph(copy.deepcopy(model_g), md_g0, num_passes=2, merge=True)
+    g1 = vg.VarLoopGemma4Graph(copy.deepcopy(model_g), md_g1, num_passes=2, merge=True)
+    ids_g = torch.tensor([[5, 12, 23, 7, 9, 14]])
+    ro_g = torch.tensor([[5]])
+    lids_g = [[4, 14, 24]]
+    r0 = CodeReadout(g0.lm.embed_tokens if False else model_g.get_output_embeddings(), softcap=g0.softcap)
+    h0, _, p0 = g0.forward_with_exit(ids_g, ro_g, r0, lids_g, tau=1.0)
+    h1, _, p1 = g1.forward_with_exit(ids_g, ro_g, r0, lids_g, tau=1.0)
+    assert int(p0[0].item()) == 2 and int(p1[0].item()) == 2
+    assert float((h0 - h1).abs().max().item()) > 1e-3
+
+
+def test_v6_serving_path_invariant_single_vs_multi_vs_state_cache(tmp_path):
+    """#968: V6/V7 GraphBackend serves identical probabilities alone vs multi-question on same state."""
+    from basal.engine import GraphBackend, StateCache
+    from tests import test_varloop as tv
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "g_srv", n_layers=8, D=64, awaken=True, seed=81)
+    _write_tiny_v6_controller(md, D=64)
+    _write_tiny_core_gate(md, D=64, bias_logit=-3.0)
+
+    g = vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True)
+    assert g.uses_v6v7_operating_point is True
+
+    # Construct a minimal CPU GraphBackend exercising _units + _run_shared + _varloop_exit_probs
+    be = object.__new__(GraphBackend)
+    be._init_packing(torch.device("cpu"), shared=True)
+    be.model = model
+    be.varloop_graph = g
+    be.llama = None
+    be.gemma = None
+    be.llama_flat = False
+    be.pb = None
+    be.stream = None
+    be.softcap = g.softcap
+    be.head = model.get_output_embeddings().weight.detach()
+    be._v6v7_op = g.uses_v6v7_operating_point
+    be.shared = True and not be._v6v7_op
+    be.state_cache = None if be._v6v7_op else StateCache(1 << 20)
+    be.prefix = False
+    be.PLAIN_LENS = (32, 64)
+    be.BATCHES = (1, 2, 4)
+    be.TOKEN_BUDGET = 1024
+    be.SHARE_SPLIT_ROOTS = False
+    be.encode = lambda ps: [list(p) for p in ps]
+    be.tok = type("T", (), {"pad_token_id": 0})()
+
+    p1 = [5, 12, 23, 7, 9, 14, 3, 21]
+    p2 = [5, 12, 23, 7, 9, 31, 42, 11]  # shares prefix with p1!
+    lids1, lids2 = [4, 14, 24], [8, 18, 28]
+
+    assert be.shared is False and be.state_cache is None
+    alone = torch.tensor(be.run_shared([([p1], [lids1])])[0][0])
+    grouped = torch.tensor(be.run_shared([([p1, p2], [lids1, lids2])])[0][0])
+    assert torch.allclose(alone, grouped, atol=1e-5, rtol=1e-5), f"max diff {(alone - grouped).abs().max()}"
+
+
+def test_varloop_cli_and_env_validation_and_startup_freeze(tmp_path, monkeypatch):
+    """#971: --varloop-exit-tau off, --varloop-auto off, bool/float env validation, and startup config freeze."""
+    import copy
+    import pytest
+    from basal.readout import CodeReadout
+    from basal.server import parser
+    from tests import test_varloop as tv
+
+    # CLI parsing
+    a_off = parser().parse_args(["--model", "x", "--varloop-exit-tau", "off", "--varloop-auto", "off"])
+    assert a_off.varloop_exit_tau == "off" and a_off.varloop_auto == "off"
+    a_num = parser().parse_args(["--model", "x", "--varloop-exit-tau", "0.75"])
+    assert a_num.varloop_exit_tau == 0.75
+    for bad in ("nan", "inf", "-0.1", "1.5", "bogus"):
+        with pytest.raises(SystemExit):
+            parser().parse_args(["--model", "x", "--varloop-exit-tau", bad])
+
+    # Boolean env var parsing accepts true/false/yes/no/on/off/1/0 and rejects garbage
+    for val, want in (("true", True), ("YES", True), ("on", True), ("1", True),
+                      ("false", False), ("No", False), ("OFF", False), ("0", False)):
+        monkeypatch.setenv("VARLOOP_WORKSET", val)
+        assert vg.parse_varloop_runtime_config(default_v6=False).workset is want
+    monkeypatch.setenv("VARLOOP_WORKSET", "maybe")
+    with pytest.raises(ValueError, match="VARLOOP_WORKSET"):
+        vg.parse_varloop_runtime_config(default_v6=False)
+    monkeypatch.delenv("VARLOOP_WORKSET")
+
+    monkeypatch.setenv("VARLOOP_POSTCODA_CLEAN_CD", "nan")
+    with pytest.raises(ValueError, match="VARLOOP_POSTCODA_CLEAN_CD"):
+        vg.parse_varloop_runtime_config(default_v6=False)
+    monkeypatch.delenv("VARLOOP_POSTCODA_CLEAN_CD")
+
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "abc")
+    with pytest.raises(ValueError, match="VARLOOP_WORKSET_SUFFIX"):
+        vg.parse_varloop_runtime_config(default_v6=False)
+    monkeypatch.delenv("VARLOOP_WORKSET_SUFFIX")
+
+    # V6 checkpoint with u1a16_gauge_meta + core_gate_head: test exit_tau="off", auto_mode="off", and startup freeze
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "v6_cfg", n_layers=8, D=64, awaken=True, seed=91)
+    _write_tiny_v6_controller(md, D=64)
+    _write_tiny_core_gate(md, D=64, bias_logit=2.0)  # high prob -> would exit under auto 0.88
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+    monkeypatch.setenv("BASAL_CACHE_DIR", str(tmp_path / "cache"))
+
+    g_tau_off = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, exit_tau="off", merge=True)
+    assert g_tau_off.exit_tau is None
+    assert g_tau_off.needs_readout_for_guard is True
+    ids = torch.tensor([[5, 12, 23, 7, 9]])
+    ro = torch.tensor([[4]])
+    lids = [[4, 14, 24]]
+    r_off = CodeReadout(model.get_output_embeddings(), softcap=g_tau_off.softcap)
+    h_before, _, passes = g_tau_off.forward_with_exit(ids, ro, r_off, lids)
+    assert int(passes[0].item()) == 2  # did NOT exit early even though core_gate prob > 0.88!
+
+    # Mutating env AFTER init must have ZERO effect on subsequent forwards
+    monkeypatch.setenv("VARLOOP_POSTCODA_CLEAN_CD", "0")
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0")
+    h_after, _, _ = g_tau_off.forward_with_exit(ids, ro, r_off, lids)
+    assert torch.equal(h_before, h_after)
+    monkeypatch.delenv("VARLOOP_POSTCODA_CLEAN_CD")
+    monkeypatch.delenv("VARLOOP_P1_CONF_GUARD")
+
+    g_auto_off = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, auto_mode="off", merge=True)
+    assert g_auto_off.exit_tau is None
+    assert g_auto_off.rt_cfg.workset is False
+    assert g_auto_off.rt_cfg.postcoda_clean_cd == 0.0
+    assert g_auto_off.rt_cfg.p1_conf_guard == 0.0
+    assert g_auto_off.u1_a16_stats is None
+    assert g_auto_off.resolved_quant is None
+
+
+def test_loopcd_shared_prefix_and_duplicate_readouts_batch_invariant(tmp_path):
+    """#973: contrast_omega > 0 with CoreGateHead is invariant to batch-mates on shared prefixes & duplicates."""
+    import copy
+    from basal.engine import GraphBackend
+    from basal.readout import CodeReadout
+    from tests import test_varloop as tv
+
+    md, model, _, _ = tv._save_varloop_llama(tmp_path / "l_cd", n_layers=4, awaken=True, bias=True, seed=101)
+    _write_tiny_core_gate(md, D=model.config.hidden_size, bias_logit=-1.0, non_constant=True, seed=102)
+
+    p1 = [5, 12, 23, 7, 9, 14]
+    p2 = [5, 12, 23, 7, 41, 8, 19]  # shares prefix [5, 12, 23, 7] with p1
+    lids1, lids2 = [4, 14, 24], [8, 18, 28]
+
+    # 1. VarLoopForward (eager) SOAM shared prefix
+    vf = vl.VarLoopForward(copy.deepcopy(model), md, num_passes=2, exit_tau=0.99, contrast_omega=0.5)
+    p1_alone = torch.tensor(vf.run_groups([([p1], [lids1])])[0][0])
+    p1_shared = torch.tensor(vf.run_groups([([p1, p2], [lids1, lids2])])[0][0])
+    assert torch.allclose(p1_alone, p1_shared, atol=1e-5, rtol=1e-5), f"eager diff {(p1_alone - p1_shared).abs().max()}"
+
+    # 2. VarLoopLlamaGraph forward_flat_with_exit (shared prefix AND duplicate readouts)
+    vlg = vg.VarLoopLlamaGraph(
+        copy.deepcopy(model), md, num_passes=2, exit_tau=0.99, compile=False, merge=True, contrast_omega=0.5
+    )
+    readout = CodeReadout(model.get_output_embeddings())
+    pk_alone = GraphBackend._pack([p1])
+    pk_shared = GraphBackend._pack([p1, p2])
+    pk_dup = GraphBackend._pack([p1, p1])
+
+    _, prob_alone, _ = vlg.forward_flat_with_exit([pk_alone], [0], 0, readout, [lids1])
+    _, prob_shared, _ = vlg.forward_flat_with_exit([pk_shared], [0], 0, readout, [lids1, lids2])
+    _, prob_dup, _ = vlg.forward_flat_with_exit([pk_dup], [0], 0, readout, [lids1, lids2])
+    assert torch.allclose(prob_alone[0], prob_shared[0], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(prob_alone[0], prob_dup[0], atol=1e-5, rtol=1e-5)
+
+
+def test_llama_graph_mixed_qkv_mlp_gate_ranks(tmp_path):
+    """#974: VarLoopLlamaGraph handles mixed q/k/v vs mlp gate ranks cleanly."""
+    import copy
+    from safetensors.torch import save_file
+    from tests import test_varloop as tv
+
+    md, model, vl_cfg, _ = tv._save_varloop_llama(tmp_path / "l_mix", n_layers=4, awaken=True, bias=True, seed=111)
+    D = model.config.hidden_size
+    r_qkv, r_mlp = 8, 4
+    g_rng = torch.Generator().manual_seed(112)
+    sd = {}
+    for j in range(vl_cfg.n_core):
+        for name, r in (("q", r_qkv), ("k", r_qkv), ("v", r_qkv), ("mlp", r_mlp)):
+            sd[f"{j}.{name}.reader"] = torch.randn(D, generator=g_rng) * 0.5
+            sd[f"{j}.{name}.proj.weight"] = torch.randn(r, 2 * D, generator=g_rng) * 0.2
+            sd[f"{j}.{name}.keep.weight"] = torch.randn(D, r, generator=g_rng) * 0.15
+            sd[f"{j}.{name}.gain.weight"] = torch.randn(D, r, generator=g_rng) * 0.15
+    save_file(sd, str(md / vl.VARLOOP_GATES_FILE))
+
+    vf = vl.VarLoopForward(copy.deepcopy(model), md, num_passes=2)
+    vlg = vg.VarLoopLlamaGraph(copy.deepcopy(model), md, num_passes=2, compile=False, merge=True)
+    seqs = [[5, 12, 23, 7, 9], [5, 12, 41, 8]]
+    S = max(map(len, seqs))
+    ids = torch.tensor([s + [0] * (S - len(s)) for s in seqs])
+    ro = torch.tensor([[len(s) - 1] for s in seqs])
+    h_eager, _ = vf.forward_batch(seqs)
+    h_graph = vlg.forward(ids, ro=ro, compiled=False)[:, 0]
+    assert torch.allclose(h_eager, h_graph, atol=1e-4, rtol=1e-4), f"max diff {(h_eager - h_graph).abs().max()}"

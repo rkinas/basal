@@ -14,7 +14,8 @@ from tests.test_interpolate import make_ckpt
 
 # a source folder's files under every rule (folders: a file inside them)
 FITTED = ["NVFP4_AMAX.json", "evidence_head.pt", "exit_heads/heads.pt", "exit_heads/thresholds.json",
-          "think/adapter/adapter_config.json", "think/config.json"]
+          "think/adapter/adapter_config.json", "think/config.json",
+          "u1a16_gauge_meta.json", "u1_a16_cache_outer17_emb0.safetensors"]
 DESCRIBES = ["README.md", "MANIFEST.md", "SHA256SUMS"]
 CALIBRATIONS = ["CALIBRATION.json", "CALIBRATION.nvfp4.json", "CALIBRATION.think.json"]
 KEPT = ["tokenizer.json", "chat_template.jinja", "processor_config.json"]

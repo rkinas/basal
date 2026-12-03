@@ -265,6 +265,8 @@ def _weight_names(ad, md):
     from safetensors import safe_open
     found = {}
     for f in sorted(Path(md).glob("*.safetensors")):
+        if derive.stale(f.name):
+            continue
         with safe_open(f, "pt") as st:
             for name in st.keys():
                 if not name.endswith(".weight"):
@@ -302,6 +304,8 @@ def fuse_checkpoint(md, ad, out):
         by_file.setdefault(f, {})[name] = key
     out.mkdir(parents=True, exist_ok=True)
     for f in sorted(md.glob("*.safetensors")):
+        if derive.stale(f.name):
+            continue
         if f not in by_file:  # nothing of the adapter in this file: the same bytes
             shutil.copyfile(f, out / f.name)
             continue

@@ -32,7 +32,10 @@ from pathlib import Path, PurePath
 from .prompt import model_option_isolation, model_prefix_bidir, model_two_way
 
 # names (fnmatch patterns) of the files and folders at the top of a model folder in each group
-FITTED = ("NVFP4_AMAX.json", "evidence_head.pt", "exit_heads", "think")
+FITTED = (
+    "NVFP4_AMAX.json", "evidence_head.pt", "exit_heads", "think",
+    "u1a16_gauge_meta.json", "u1_a16_cache_*.safetensors",
+)
 CALIBRATIONS = ("CALIBRATION*",)
 DESCRIBES = ("README.md", "MANIFEST.md", "SHA256SUMS")
 

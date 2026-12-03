@@ -90,6 +90,8 @@ def shards(model_dir):
         return out
     out = {}
     for f in sorted(d.glob("*.safetensors")):
+        if derive.stale(f.name):
+            continue
         with safe_open(f, "pt") as s:
             out.update(dict.fromkeys(s.keys(), f))
     return out

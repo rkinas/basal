@@ -1490,6 +1490,20 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
     graph, fp8, nvfp4 = kind in ("graph", "exit"), quant == "fp8", quant == "nvfp4"
     amax = g("nvfp4_amax") or (Path(md) / NVFP4_AMAX if nvfp4 and md is not None and (Path(md) / NVFP4_AMAX).exists()
                                else None)
+    vl_res = backend.varloop_resolved() if (kind in ("eager", "graph") and hasattr(backend, "varloop_resolved")) else None
+    if vl_res is not None:
+        vl_passes = vl_res["varloop_passes"]
+        vl_tau = vl_res["varloop_exit_tau"]
+        vl_omega = vl_res["varloop_contrast_omega"]
+        vl_opts = vl_res["varloop_options"]
+    elif kind in ("eager", "graph"):
+        vl_passes = g("varloop_passes")
+        raw_tau = g("varloop_exit_tau")
+        vl_tau = None if (raw_tau is None or raw_tau == "off") else raw_tau
+        vl_omega = g("varloop_contrast_omega")
+        vl_opts = {"auto": "off"} if g("varloop_auto", "auto") == "off" else None
+    else:
+        vl_passes = vl_tau = vl_omega = vl_opts = None
     return {
         "gguf": path_digest(g("gguf")) if kind == "gguf" else None,
         "ollama_model": g("ollama_model") if kind == "ollama" else None,
@@ -1523,9 +1537,10 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         "exit_heads": path_digest(g("exit_heads") or (Path(md) / "exit_heads" if md is not None else None))
         if kind == "exit" else None,
         "early_exit_default": g("early_exit", "off") if kind == "exit" else None,
-        "varloop_passes": g("varloop_passes") if kind in ("eager", "graph") else None,
-        "varloop_exit_tau": g("varloop_exit_tau") if kind in ("eager", "graph") else None,
-        "varloop_contrast_omega": g("varloop_contrast_omega") if kind in ("eager", "graph") else None}
+        "varloop_passes": vl_passes,
+        "varloop_exit_tau": vl_tau,
+        "varloop_contrast_omega": vl_omega,
+        "varloop_options": vl_opts}
 
 
 def device_of(backend, device=None):
@@ -2634,6 +2649,8 @@ class Server:
             vl_kw["varloop_exit_tau"] = a.varloop_exit_tau
         if getattr(a, "varloop_contrast_omega", None) is not None:
             vl_kw["varloop_contrast_omega"] = a.varloop_contrast_omega
+        if getattr(a, "varloop_auto", "auto") != "auto":
+            vl_kw["varloop_auto"] = a.varloop_auto
         if kind == "eager":
             self.backend = EagerBackend(md, a.dtype, device=a.device, media=getattr(a, "media", "off") == "on",
                                         forward=getattr(a, "eager_forward", None),
@@ -2807,7 +2824,9 @@ class Server:
             self.name, self.revision, self.adapter.identity if self.adapter else None, self.mode_label or a.mode,
             self.layout, self.orders, applied, dual) if self.log else None
         # GET /v1/models' serving_fields: what else makes this server's probabilities (decision rules' signature)
-        self.cal_sha256, self.quant = decision_log.calibration_sha256(applied), quant
+        self.cal_sha256, self.quant = decision_log.calibration_sha256(applied), (
+            getattr(self.backend, "resolved_quant", None) or quant
+        )
         # GET /v1/models' serving_numerics (provenance): the GPU and --graph-memory-gb
         self.gpu_name = torch.cuda.get_device_name() if torch.cuda.is_available() else None
         self.graph_memory_gb = getattr(a, "graph_memory_gb", None)
@@ -4532,18 +4551,37 @@ def add_engine_args(ap):
                     help="CUDA graph engine, Llama / Bielik 3.0 models (opt-in, 3.0.1): pure-Triton LlamaGraph with "
                          "Single-Pass Flat SOAM, fused Triton layer ops, last-layer readout slicing, two-way reading "
                          "(basal.json \"two_way\"), lossless FP8 merging, and block-FP8/INT8 (off: 3.0.0)")
+    def _varloop_exit_tau_arg(text):
+        s = str(text).strip().lower()
+        if s == "off":
+            return "off"
+        try:
+            v = float(s)
+        except ValueError:
+            raise argparse.ArgumentTypeError(
+                f"invalid --varloop-exit-tau {text!r}: expected 'off' or a finite float in [0, 1]"
+            ) from None
+        if not (math.isfinite(v) and 0.0 <= v <= 1.0):
+            raise argparse.ArgumentTypeError(f"--varloop-exit-tau must be in [0, 1] or 'off', got {text!r}")
+        return v
+
     ap.add_argument("--varloop-passes", dest="varloop_passes", type=int, default=None,
                     help="VarLoop looped models (varloop.json): number of core passes T (default: model's "
                          "varloop.json default_passes, 1..max_passes)")
-    ap.add_argument("--varloop-exit-tau", dest="varloop_exit_tau", type=float, default=None,
-                    help="VarLoop adaptive early exit threshold tau in [0, 1]: exit after Pass 1 when "
+    ap.add_argument("--varloop-exit-tau", dest="varloop_exit_tau", type=_varloop_exit_tau_arg, default=None,
+                    help="VarLoop adaptive early exit threshold tau in [0, 1] or 'off': exit after Pass 1 when "
                          "CoreGateHead or Coda-Lens confidence >= tau, skipping Passes 2..T "
-                         "(default: 0.88 on V6/V7 checkpoints with CoreGateHead, off otherwise)")
+                         "(default: 0.88 on Gemma 4 V6/V7 checkpoints with CoreGateHead in graph mode; 'off' disables auto exit)")
     ap.add_argument("--varloop-contrast-omega", dest="varloop_contrast_omega", type=_finite_nonnegative, default=None,
                     help="VarLoop LoopCD-Hidden pre-Coda extrapolation strength omega >= 0 (3.0.4): "
                          "extrapolates h' = h_T + omega*(h_T - h_1) before Coda at zero extra Coda cost; with "
                          "CoreGateHead early exit, scales adaptively per item by (1 - p_gate) on looped items "
                          "(default: off / 0.0)")
+    ap.add_argument("--varloop-auto", dest="varloop_auto", choices=["auto", "off"], default="auto",
+                    help="VarLoop V6/V7 and W4A16 automatic checkpoint defaults (3.0.4): 'auto' (default) enables "
+                         "checkpoint-calibrated defaults (CoreGateHead exit tau=0.88, WorkSet v2, PostCoda Clean CD, "
+                         "Pass-1 confidence guard, and W4A16 outer17 from u1a16_gauge_meta.json); 'off' disables all "
+                         "automatic VarLoop defaults so only explicit flags / VARLOOP_* overrides apply")
     ap.add_argument("--compile-scope", dest="compile_scope", choices=["model", "layer"], default="model",
                     help="CUDA graph engine, Llama models, compiled modes: torch.compile the transformers model as a "
                          "whole (model) or each decoder layer, one compiled layer function for all of them (layer: "

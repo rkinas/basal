@@ -394,14 +394,79 @@ def _apply_rotary_gemma(x, cos, sin):
     return (x * c + x_rot * s).transpose(1, 2)
 
 
+def parse_bool_env(name: str, default: bool) -> bool:
+    """Parse a boolean environment variable strictly at start-up (accepts 1/0/true/false/yes/no/on/off)."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return bool(default)
+    v = raw.strip().lower()
+    if v in ("1", "true", "yes", "on"):
+        return True
+    if v in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"{name}: invalid boolean {raw!r} (expected 1/0/true/false/yes/no/on/off)")
+
+
+def parse_float_env(name: str, default: float, *, lo: float | None = None, hi: float | None = None) -> float:
+    """Parse a finite float environment variable strictly at start-up."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return float(default)
+    try:
+        v = float(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name}: invalid float {raw!r}") from None
+    if not math.isfinite(v):
+        raise ValueError(f"{name}: must be finite, got {raw!r}")
+    if lo is not None and v < lo:
+        raise ValueError(f"{name}: must be >= {lo}, got {v}")
+    if hi is not None and v > hi:
+        raise ValueError(f"{name}: must be <= {hi}, got {v}")
+    return v
+
+
+def parse_int_env(name: str, default: int, *, lo: int | None = None) -> int:
+    """Parse an integer environment variable strictly at start-up."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return int(default)
+    try:
+        v = int(raw.strip())
+    except ValueError:
+        raise ValueError(f"{name}: invalid integer {raw!r}") from None
+    if lo is not None and v < lo:
+        raise ValueError(f"{name}: must be >= {lo}, got {v}")
+    return v
+
+
+def parse_cd_env() -> dict:
+    """Parse and validate VARLOOP_CD_* env vars once at start-up."""
+    raw_ref = os.environ.get("VARLOOP_CD_REF", "first").strip().lower()
+    if raw_ref not in ("first", "prev"):
+        raise ValueError(f"VARLOOP_CD_REF: expected 'first' or 'prev', got {raw_ref!r}")
+    return {
+        "cd_ref": raw_ref,
+        "outlier_thresh": parse_float_env("VARLOOP_CD_OUTLIER_THRESH", 0.0, lo=0.0),
+        "rms_match": parse_bool_env("VARLOOP_CD_RMS_MATCH", False),
+    }
+
+
 def apply_loopcd_hidden(h_deep: torch.Tensor, h_pass1: torch.Tensor, omega: float,
                         p_gate: torch.Tensor | None = None,
-                        h_prev: torch.Tensor | None = None) -> torch.Tensor:
+                        h_prev: torch.Tensor | None = None,
+                        *, cd_ref: str | None = None,
+                        outlier_thresh: float | None = None,
+                        rms_match: bool | None = None) -> torch.Tensor:
     """Zero-Coda-Tax LoopCD-Hidden pre-Coda extrapolation (Liu et al., arXiv:2610.02185 Eq. 2).
     Supports VARLOOP_CD_REF=prev (uses h_prev = h_{T-1} when T>=3) and VARLOOP_CD_RMS_MATCH=1 (FP32 RMS match)."""
     if not omega or omega <= 0.0:
         return h_deep
-    ref = h_prev if (h_prev is not None and os.environ.get("VARLOOP_CD_REF", "first") == "prev") else h_pass1
+    if cd_ref is None or outlier_thresh is None or rms_match is None:
+        env_cd = parse_cd_env()
+        cd_ref = env_cd["cd_ref"] if cd_ref is None else cd_ref
+        outlier_thresh = env_cd["outlier_thresh"] if outlier_thresh is None else float(outlier_thresh)
+        rms_match = env_cd["rms_match"] if rms_match is None else bool(rms_match)
+    ref = h_prev if (h_prev is not None and cd_ref == "prev") else h_pass1
     if p_gate is not None:
         w = (float(omega) * (1.0 - p_gate.float())).to(h_deep.dtype)
         while w.ndim < h_deep.ndim:
@@ -409,12 +474,11 @@ def apply_loopcd_hidden(h_deep: torch.Tensor, h_pass1: torch.Tensor, omega: floa
         out = h_deep + w * (h_deep - ref)
     else:
         out = h_deep + float(omega) * (h_deep - ref)
-    out_th = float(os.environ.get("VARLOOP_CD_OUTLIER_THRESH", "0.0"))
-    if out_th > 0.0:
+    if outlier_thresh > 0.0:
         hd_f = h_deep.float()
         rf_f = ref.float()
         rms_h = hd_f.pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
-        keep = hd_f.abs() <= (out_th * rms_h)
+        keep = hd_f.abs() <= (outlier_thresh * rms_h)
         delta_m = torch.where(keep, hd_f - rf_f, torch.zeros_like(hd_f))
         if p_gate is not None:
             wf = float(omega) * (1.0 - p_gate.float())
@@ -423,14 +487,14 @@ def apply_loopcd_hidden(h_deep: torch.Tensor, h_pass1: torch.Tensor, omega: floa
             cand = hd_f + wf * delta_m
         else:
             cand = hd_f + float(omega) * delta_m
-        if os.environ.get("VARLOOP_CD_RMS_MATCH", "0") == "1":
+        if rms_match:
             km = keep.float()
             cnt = km.sum(dim=-1, keepdim=True).clamp_min(1.0)
             r_src = ((cand * km).pow(2).sum(dim=-1, keepdim=True) / cnt).add(1e-6).sqrt()
             r_ref = ((hd_f * km).pow(2).sum(dim=-1, keepdim=True) / cnt).add(1e-6).sqrt()
             cand = torch.where(keep, cand * (r_ref / r_src), hd_f)
         return cand.to(h_deep.dtype)
-    if os.environ.get("VARLOOP_CD_RMS_MATCH", "0") == "1":
+    if rms_match:
         rt = h_deep.float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
         ro = out.float().pow(2).mean(dim=-1, keepdim=True).add(1e-6).sqrt()
         out = (out.float() * (rt / ro)).to(h_deep.dtype)
@@ -452,9 +516,15 @@ class VarLoopForward:
     CHUNK = 2048
     MAX_BATCH_TOKENS = 16384
 
-    def __init__(self, model, model_dir, num_passes: int | None = None, exit_tau: float | None = None,
+    def __init__(self, model, model_dir, num_passes: int | None = None, exit_tau: float | str | None = None,
                  two_way: dict | None = None, prefix: dict | None = None, bidir_layers: list[int] | None = None,
-                 contrast_omega: float | None = None):
+                 contrast_omega: float | None = None, auto_mode: str = "auto"):
+        from . import v6v7_ext as v67
+        if v67.has_v6v7_controller(model_dir):
+            raise ValueError(
+                f"{model_dir}: V6/V7 VarLoop controllers ({v67.V6_CTRL_FILE} / {v67.V7_CTRL_FILE}) "
+                "require the Gemma 4 CUDA graph backend (--mode fast or --mode fp8); eager mode does not apply them"
+            )
         self.model = model
         self.cfg = load_varloop_config(model_dir)
         self.lm = text_model(model)
@@ -472,12 +542,17 @@ class VarLoopForward:
         self.num_passes = self.cfg.default_passes if num_passes is None else int(num_passes)
         if not 1 <= self.num_passes <= self.cfg.max_passes:
             raise ValueError(f"varloop_passes {self.num_passes} out of range 1..{self.cfg.max_passes}")
-        self.exit_tau = None if exit_tau is None else float(exit_tau)
-        if self.exit_tau is not None and not (0.0 <= self.exit_tau <= 1.0):
-            raise ValueError(f"varloop_exit_tau must be in [0, 1], got {self.exit_tau}")
+        self.auto_mode = "off" if str(auto_mode).lower() == "off" else "auto"
+        if exit_tau is None or (isinstance(exit_tau, str) and exit_tau.strip().lower() == "off"):
+            self.exit_tau = None
+        else:
+            self.exit_tau = float(exit_tau)
+            if not (math.isfinite(self.exit_tau) and 0.0 <= self.exit_tau <= 1.0):
+                raise ValueError(f"varloop_exit_tau must be in [0, 1] or 'off', got {exit_tau!r}")
         self.contrast_omega = 0.0 if contrast_omega is None else float(contrast_omega)
-        if self.contrast_omega < 0.0:
-            raise ValueError(f"varloop_contrast_omega must be >= 0, got {self.contrast_omega}")
+        if not math.isfinite(self.contrast_omega) or self.contrast_omega < 0.0:
+            raise ValueError(f"varloop_contrast_omega must be finite and >= 0, got {contrast_omega!r}")
+        self._cd_kw = parse_cd_env()
         self.two_way = dict(two_way) if two_way else None
         self.prefix = dict(prefix) if prefix else None
         self.types = (list(self.tcfg.layer_types[: len(self.layers)]) if self.is_gemma4
@@ -656,8 +731,14 @@ class VarLoopForward:
         else:
             h_q = h_k = h_v = layer.input_layernorm(h)
 
-        k = attn.k_proj(h_k).view(B, S, -1, attn.head_dim).transpose(1, 2)
-        v = attn.v_proj(h_v).view(B, S, -1, attn.head_dim).transpose(1, 2)
+        p2 = self.pass2_lora if (gated and self.pass2_lora is not None and self.pass2_lora.has_layer(phys_idx)) else None
+        k_lin = attn.k_proj(h_k)
+        v_lin = attn.v_proj(h_v)
+        if p2 is not None:
+            k_lin = p2.apply(phys_idx, "k", h_k, k_lin)
+            v_lin = p2.apply(phys_idx, "v", h_v, v_lin)
+        k = k_lin.view(B, S, -1, attn.head_dim).transpose(1, 2)
+        v = v_lin.view(B, S, -1, attn.head_dim).transpose(1, 2)
         _, k = _apply_rotary_llama(k[:, :1], k, cos, sin)  # rotate k only (exact match)
         if kv_out is not None:
             kv_out[logical_idx] = (k, v)
@@ -680,10 +761,16 @@ class VarLoopForward:
         else:
             Sq = S
 
-        q = attn.q_proj(h_q).view(B, Sq, -1, attn.head_dim).transpose(1, 2)
+        q_lin = attn.q_proj(h_q)
+        if p2 is not None:
+            q_lin = p2.apply(phys_idx, "q", h_q, q_lin)
+        q = q_lin.view(B, Sq, -1, attn.head_dim).transpose(1, 2)
         q, _ = _apply_rotary_llama(q, q[:, :1], cos, sin)
         o = self._sdpa(q, k, v, m, attn.scaling)
-        o = attn.o_proj(o.transpose(1, 2).reshape(B, Sq, -1))
+        o_in = o.transpose(1, 2).reshape(B, Sq, -1)
+        o = attn.o_proj(o_in)
+        if p2 is not None:
+            o = p2.apply(phys_idx, "o", o_in, o)
         h = h + o
 
         residual = h
@@ -694,6 +781,12 @@ class VarLoopForward:
                 gemma_norm=False)
         else:
             h_mlp = layer.post_attention_layernorm(h)
+        if p2 is not None:
+            g_lin = p2.apply(phys_idx, "gate", h_mlp, layer.mlp.gate_proj(h_mlp))
+            u_lin = p2.apply(phys_idx, "up", h_mlp, layer.mlp.up_proj(h_mlp))
+            act = layer.mlp.act_fn(g_lin) * u_lin
+            mlp_out = p2.apply(phys_idx, "down", act, layer.mlp.down_proj(act))
+            return residual + mlp_out
         return residual + layer.mlp(h_mlp)
 
     def _build_rope_masks(self, h, pos, valid, kpos=None, grp=None, two_way=False):
@@ -825,7 +918,7 @@ class VarLoopForward:
                     prev_v3_hat = vk.varloop_delta_rms_unit(h_core, h_b2, self.cfg.rms_eps)
                     h_core, h_b2 = self._run_core_pass(
                         v1, prev_v2_hat, prev_v3_hat, pass_idx, rope_ctx, masks, None, None, None)
-                h_final_core = apply_loopcd_hidden(h_core, h_core_1, omega, p_gate=p_gate)
+                h_final_core = apply_loopcd_hidden(h_core, h_core_1, omega, p_gate=p_gate, **self._cd_kw)
                 coda_passes = T
             else:
                 idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
@@ -840,7 +933,7 @@ class VarLoopForward:
                     if pass_idx + 1 < T:
                         prev_v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
                         prev_v3_hat = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
-                sub_h = apply_loopcd_hidden(sub_h, h_core_1[idx], omega, p_gate=p_gate[idx])
+                sub_h = apply_loopcd_hidden(sub_h, h_core_1[idx], omega, p_gate=p_gate[idx], **self._cd_kw)
                 h_final_core = h_core.clone()
                 h_final_core[idx] = sub_h
                 coda_passes = T
@@ -879,7 +972,7 @@ class VarLoopForward:
                 if pass_idx + 1 < T:
                     prev_v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
                     prev_v3_hat = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
-            sub_h = apply_loopcd_hidden(sub_h, h_core_1[idx], omega)
+            sub_h = apply_loopcd_hidden(sub_h, h_core_1[idx], omega, **self._cd_kw)
             h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, None, None, None, read=sub_read)
             probs_deep = self._code_readout().probs_each(h_deep.float(), [ids_list[b] for b in need_deep])
             out_h = h1.clone()
@@ -896,7 +989,7 @@ class VarLoopForward:
             prev_v3_hat = vk.varloop_delta_rms_unit(h_core, h_b2, self.cfg.rms_eps)
             h_core, h_b2 = self._run_core_pass(v1, prev_v2_hat, prev_v3_hat, pass_idx, rope_ctx, masks, None, None, None)
         if T > 1:
-            h_core = apply_loopcd_hidden(h_core, h_core_1, omega)
+            h_core = apply_loopcd_hidden(h_core, h_core_1, omega, **self._cd_kw)
         final_h = self._run_coda(h_core, T, rope_ctx, masks, None, None, None, read=read)
         probs = self._code_readout().probs_each(final_h.float(), ids_list) if ids_list is not None else None
         return final_h, probs
@@ -1036,8 +1129,6 @@ class VarLoopForward:
                     p_v2h = vk.varloop_delta_rms_unit(p_hb2, p_v1, self.cfg.rms_eps)
                     p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
             idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
-            p_hcore_c = apply_loopcd_hidden(p_hcore, p_hcore_1, omega, p_gate=p_gate[idx].mean().unsqueeze(0))
-            self._run_coda(p_hcore_c, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
             kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
             sub_v1 = s_v1[idx]
             sub_v2h = vk.varloop_delta_rms_unit(s_hb2[idx], sub_v1, self.cfg.rms_eps)
@@ -1052,8 +1143,26 @@ class VarLoopForward:
                 if pass_idx + 1 < T:
                     sub_v2h = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
                     sub_v3h = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
-            sub_h = apply_loopcd_hidden(sub_h, s_hcore[idx], omega, p_gate=p_gate[idx])
-            h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, kv_use, sub_grp, None, read=sub_read)
+            sub_h = apply_loopcd_hidden(sub_h, s_hcore[idx], omega, p_gate=p_gate[idx], **self._cd_kw)
+            if omega > 0.0 and n_deep > 1:
+                # Per-item prefix Coda LoopCD so each item uses its own p_gate (no batch-mate dependence).
+                z_d = torch.zeros(n_deep, dtype=torch.long, device=self.dev)
+                p_rope_d, p_masks_d = self._slice_rope_masks(p_rope, p_masks, z_d)
+                p_hcore_c = apply_loopcd_hidden(
+                    p_hcore.expand(n_deep, -1, -1), p_hcore_1.expand(n_deep, -1, -1),
+                    omega, p_gate=p_gate[idx], **self._cd_kw)
+                kv_coda = {}
+                self._run_coda(p_hcore_c, T, p_rope_d, p_masks_d, None, None, kv_coda, kv_only=True)
+                kpos_d = {t: kpos_full[t].expand(n_deep, -1) for t in kpos_full}
+                kv_coda_use, _ = self._trim_sliding(kv_coda, kpos_d)
+                coda_grp = torch.arange(n_deep, device=self.dev)
+            else:
+                p_hcore_c = (apply_loopcd_hidden(p_hcore, p_hcore_1, omega, p_gate=p_gate[idx], **self._cd_kw)
+                             if omega > 0.0 else p_hcore)
+                self._run_coda(p_hcore_c, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
+                kv_coda_use, _ = self._trim_sliding(kv_pre, kpos_full)
+                coda_grp = sub_grp
+            h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, kv_coda_use, coda_grp, None, read=sub_read)
             probs_deep = self._code_readout().probs_each(h_deep.float(), [ids_list[b] for b in need_deep])
             for b, p in zip(need_deep, probs_deep):
                 out_p[b] = p
@@ -1090,7 +1199,7 @@ class VarLoopForward:
                 if pass_idx + 1 < T:
                     p_v2h = vk.varloop_delta_rms_unit(p_hb2, p_v1, self.cfg.rms_eps)
                     p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
-            p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega)
+            p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega, **self._cd_kw)
             self._run_coda(p_hcore, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
             kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
 
@@ -1109,7 +1218,7 @@ class VarLoopForward:
                 if pass_idx + 1 < T:
                     sub_v2h = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg.rms_eps)
                     sub_v3h = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg.rms_eps)
-            sub_h = apply_loopcd_hidden(sub_h, s_hcore[idx], omega)
+            sub_h = apply_loopcd_hidden(sub_h, s_hcore[idx], omega, **self._cd_kw)
             h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, kv_use, sub_grp, None, read=sub_read)
             probs_deep = self._code_readout().probs_each(h_deep.float(), [ids_list[b] for b in need_deep])
             out_p = list(probs1)
@@ -1123,7 +1232,7 @@ class VarLoopForward:
             p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
             p_hcore, p_hb2 = self._run_core_pass(p_v1, p_v2h, p_v3h, pass_idx, p_rope, p_masks, None, None, kv_pre)
         if T > 1:
-            p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega)
+            p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega, **self._cd_kw)
         self._run_coda(p_hcore, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
         kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
 
@@ -1136,9 +1245,22 @@ class VarLoopForward:
             s_v3h = vk.varloop_delta_rms_unit(s_hcore, s_hb2, self.cfg.rms_eps)
             s_hcore, s_hb2 = self._run_core_pass(s_v1, s_v2h, s_v3h, pass_idx, s_rope, s_masks, kv_use, grp, None)
         if T > 1:
-            s_hcore = apply_loopcd_hidden(s_hcore, s_hcore_1, omega)
+            s_hcore = apply_loopcd_hidden(s_hcore, s_hcore_1, omega, **self._cd_kw)
         final_h = self._run_coda(s_hcore, T, s_rope, s_masks, kv_use, grp, None, read=s_read)
         return self._code_readout().probs_each(final_h.float(), ids_list)
+
+    def signature_options(self) -> dict | None:
+        """Canonical dict of active non-default VarLoop runtime options for decision_rules signature, else None."""
+        opts = {}
+        if self.auto_mode == "off":
+            opts["auto"] = "off"
+        if self._cd_kw["cd_ref"] != "first":
+            opts["cd_ref"] = self._cd_kw["cd_ref"]
+        if self._cd_kw["outlier_thresh"] > 0.0:
+            opts["cd_outlier_thresh"] = self._cd_kw["outlier_thresh"]
+        if self._cd_kw["rms_match"]:
+            opts["cd_rms_match"] = True
+        return opts or None
 
     def two_way_rows(self, toks: list[list[int]]) -> list[bool]:
         if not self.two_way:

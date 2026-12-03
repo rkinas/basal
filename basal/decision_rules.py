@@ -73,7 +73,7 @@ SIGNATURE_FIELDS = (
     "attn", "gemma_attn", "global_attn", "merge", "lean", "llama_graph", "compile_scope", "tree", "batches", "readout_layer",
     "template_prefix", "prefix_cache", "state_cache_bits", "state_cache_match", "long_lane",
     "fp8_scaling", "fp8_bf16_layers", "fp8_accum", "nvfp4_amax", "nvfp4_scope",
-    "varloop_passes", "varloop_exit_tau", "varloop_contrast_omega",
+    "varloop_passes", "varloop_exit_tau", "varloop_contrast_omega", "varloop_options",
     # how a request is read
     "prompt_format", "layout", "option_isolation", "soam", "dual_reading", "media", "context",
     "orders", "orders_auto", "reread", "early_exit", "early_exit_default", "exit_heads", "think",
@@ -104,7 +104,7 @@ SERVE_OPTIONS = {
     "think_model": "think", "think_adapter": "think", "think_max_len": "think",
     "calibration": "calibration_sha256", "no_calibration": "calibration_sha256",
     "varloop_passes": "varloop_passes", "varloop_exit_tau": "varloop_exit_tau",
-    "varloop_contrast_omega": "varloop_contrast_omega",
+    "varloop_contrast_omega": "varloop_contrast_omega", "varloop_auto": "varloop_options",
 }
 _LOAD = "load: which requests share a forward or when they run (the noise --deterministic removes)"
 _CACHED = "load: whether a state was cached by an earlier request"
@@ -182,7 +182,7 @@ def schema_hash(item):
 
 # signature fields added after files were written: a file without one was written by a server where it was this value
 # (state_cache_match: incremental state matching; varloop_contrast_omega: none before 3.0.4)
-ADDED_FIELDS = {"state_cache_match": None, "varloop_contrast_omega": None}
+ADDED_FIELDS = {"state_cache_match": None, "varloop_contrast_omega": None, "varloop_options": None}
 
 
 def with_added_fields(sig):

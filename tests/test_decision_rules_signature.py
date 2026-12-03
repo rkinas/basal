@@ -199,6 +199,7 @@ def cases(tmp_path):
         "varloop_passes": pair(on("eager"), "--varloop-passes", "2"),
         "varloop_exit_tau": pair(on("eager"), "--varloop-exit-tau", "0.9"),
         "varloop_contrast_omega": pair(on("eager"), "--varloop-contrast-omega", "0.15"),
+        "varloop_auto": pair(on("fast"), "--varloop-auto", "off"),
     }
 
 
@@ -380,3 +381,76 @@ def test_varloop_contrast_omega_is_a_finite_number_at_least_zero(value, capsys):
         parser().parse_args(["--model", "m", "--varloop-contrast-omega", value])
     assert "--varloop-contrast-omega" in capsys.readouterr().err
     assert parser().parse_args(["--model", "m", "--varloop-contrast-omega", "0.1"]).varloop_contrast_omega == 0.1
+
+
+def test_legacy_303_signature_lacking_varloop_304_fields_parses_and_mismatches(tmp_path):
+    path = rules_file(tmp_path / "rules303.json")
+    data = json.loads(path.read_text())
+    sig = data["inference_signature"]
+    sig.pop("varloop_contrast_omega")
+    sig.pop("varloop_options")
+    path.write_text(json.dumps(data))
+    rules = dr.load(path)
+    assert rules.signature["varloop_contrast_omega"] is None
+    assert rules.signature["varloop_options"] is None
+    with pytest.raises(dr.DecisionRulesError, match="varloop_options"):
+        rules.check_signature(dict(rules.signature, varloop_options={"auto": "auto", "workset": True}))
+
+
+def test_varloop_resolved_signature_tracks_auto_defaults_w4a16_and_env(tmp_path, start, monkeypatch):
+    """GET /v1/models reflects resolved VarLoop passes, auto exit_tau, W4A16 quant, and VARLOOP_* options (#970/#971)."""
+    from basal import varloop_graph as vg
+
+    md = model(tmp_path, "v6")
+
+    class VarLoopStub(Kept):
+        def __init__(self, *args, **kw):
+            super().__init__(*args, **kw)
+            auto_mode = kw.get("varloop_auto", "auto")
+            rt = vg.parse_varloop_runtime_config(default_v6=True, auto_mode=auto_mode)
+            raw_tau = kw.get("varloop_exit_tau")
+            tau_off = isinstance(raw_tau, str) and raw_tau == "off"
+            self._passes = kw.get("varloop_passes") or 2
+            self._tau = None if tau_off else (0.88 if (raw_tau is None and auto_mode != "off") else raw_tau)
+            self._omega = kw.get("varloop_contrast_omega") or 0.0
+            self.resolved_quant = "u1a16:outer17" if (auto_mode != "off" and rt.u1_a16_layers != "off") else None
+            self._opts = {
+                "auto": rt.auto_mode, "workset": rt.workset,
+                "postcoda_clean_cd": rt.postcoda_clean_cd, "p1_conf_guard": rt.p1_conf_guard,
+                "u1_a16_layers": "outer17" if self.resolved_quant else None,
+            }
+
+        def varloop_resolved(self):
+            return {
+                "varloop_passes": self._passes,
+                "varloop_exit_tau": self._tau,
+                "varloop_contrast_omega": self._omega or None,
+                "varloop_options": self._opts,
+            }
+
+    monkeypatch.setattr(server_module, "GraphBackend", VarLoopStub)
+    for k in ("VARLOOP_WORKSET", "VARLOOP_POSTCODA_CLEAN_CD", "VARLOOP_P1_CONF_GUARD", "VARLOOP_U1_A16_LAYERS"):
+        monkeypatch.delenv(k, raising=False)
+
+    sig_zero = dr.inference_signature(start("--mode", "fast", "--model", str(md)))
+    sig_expl = dr.inference_signature(start("--mode", "fast", "--model", str(md),
+                                            "--varloop-passes", "2", "--varloop-exit-tau", "0.88"))
+    assert sig_zero == sig_expl
+    assert sig_zero["varloop_passes"] == 2
+    assert sig_zero["varloop_exit_tau"] == 0.88
+    assert sig_zero["quant"] == "u1a16:outer17"
+
+    sig_tau_off = dr.inference_signature(start("--mode", "fast", "--model", str(md), "--varloop-exit-tau", "off"))
+    assert sig_tau_off["varloop_exit_tau"] is None
+    assert dr.signature_diff(sig_zero, sig_tau_off) == ["varloop_exit_tau"]
+
+    sig_auto_off = dr.inference_signature(start("--mode", "fast", "--model", str(md), "--varloop-auto", "off"))
+    assert sig_auto_off["varloop_exit_tau"] is None
+    assert sig_auto_off["quant"] is None
+    assert "varloop_options" in dr.signature_diff(sig_zero, sig_auto_off)
+    assert "quant" in dr.signature_diff(sig_zero, sig_auto_off)
+
+    monkeypatch.setenv("VARLOOP_WORKSET", "0")
+    sig_ws0 = dr.inference_signature(start("--mode", "fast", "--model", str(md)))
+    assert dr.signature_diff(sig_zero, sig_ws0) == ["varloop_options"]
+    assert sig_ws0["varloop_options"]["workset"] is False

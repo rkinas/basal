@@ -12,13 +12,16 @@ Runtime identity:
     `x @ W_hat^T = (x @ (I_{K/16} x R^T)) @ dequant(qweight, scales)^T`.
   Hadamard rotation runs only on activations `x [M, K]`, and the Triton CUDA kernel unpacks `uint8` nibbles
   directly in SRAM into Tensor-Core `tl.dot` without materializing `W_hat` in HBM. On CPU or when Triton is
-  unavailable, an exact PyTorch fallback executes the identical algebraic product.
+  unavailable, a PyTorch fallback runs the same maths in fp32 (algebraically equivalent, not bitwise identical to
+  the bf16 Triton kernel).
 """
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+U1A16_PACKER_VERSION = "v1"
 
 try:
     import triton

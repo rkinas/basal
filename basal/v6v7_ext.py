@@ -11,6 +11,12 @@ import torch.nn.functional as F
 V6_CTRL_FILE = "v6_controller.safetensors"
 V7_CTRL_FILE = "v7_controller.safetensors"
 
+
+def has_v6v7_controller(model_dir) -> bool:
+    """True when `model_dir` contains a V6 or V7 recurrent loop controller file."""
+    mdir = Path(model_dir)
+    return (mdir / V7_CTRL_FILE).exists() or (mdir / V6_CTRL_FILE).exists()
+
 _PROJ_MAP = (
     ("self_attn", "q_proj", "q"),
     ("self_attn", "k_proj", "k"),

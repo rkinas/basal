@@ -224,7 +224,8 @@ class EagerBackend(Capable):
     fla_configs = None  # Qwen3.5 on CUDA: fla's kernel configs "pinned" or "timed" (gdn_graph.eager_fla_configs)
 
     def __init__(self, model_dir, dtype="bfloat16", device=None, media=False, forward=None, ple_offload=False,
-                 attn="math", adapter=None, varloop_passes=None, varloop_exit_tau=None, varloop_contrast_omega=None):
+                 attn="math", adapter=None, varloop_passes=None, varloop_exit_tau=None, varloop_contrast_omega=None,
+                 varloop_auto="auto"):
         why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
         if why:
             raise ValueError(f"{model_dir}: {why}")
@@ -289,7 +290,8 @@ class EagerBackend(Capable):
             self.varloop = VarLoopForward(self.model, model_dir, num_passes=varloop_passes,
                                           exit_tau=varloop_exit_tau, two_way=two_way, prefix=prefix,
                                           bidir_layers=bidir_layers_of(model_dir),
-                                          contrast_omega=varloop_contrast_omega)
+                                          contrast_omega=varloop_contrast_omega,
+                                          auto_mode=varloop_auto)
         elif is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni
             # kernel check 2026-10-07: expanded keys / values at query lengths = 1 mod 32, pytorch/pytorch#191937, as
@@ -329,6 +331,16 @@ class EagerBackend(Capable):
         self.softcap = getattr(cfg, "final_logit_softcapping", None)
         self._head_in = None
         self.head.register_forward_hook(self._grab)
+
+    def varloop_resolved(self):
+        if self.varloop is None:
+            return None
+        return {
+            "varloop_passes": self.varloop.num_passes,
+            "varloop_exit_tau": self.varloop.exit_tau,
+            "varloop_contrast_omega": self.varloop.contrast_omega or None,
+            "varloop_options": self.varloop.signature_options(),
+        }
 
     def _grab(self, module, inputs, output):
         self._head_in = inputs[0]
@@ -1903,7 +1915,7 @@ class GraphBackend(EagerBackend):
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
                  state_cache_match="prefix", llama_graph="off", varloop_passes=None, varloop_exit_tau=None,
-                 varloop_contrast_omega=None):
+                 varloop_contrast_omega=None, varloop_auto="auto"):
         if compile:
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
@@ -1957,7 +1969,8 @@ class GraphBackend(EagerBackend):
         from .varloop import is_varloop_dir
         if is_varloop_dir(model_dir):
             self._varloop_graph_init(model_dir, merge, quant, compile, fp8_scaling, fp8_bf16_layers,
-                                     varloop_passes, varloop_exit_tau, varloop_contrast_omega)
+                                     varloop_passes, varloop_exit_tau, varloop_contrast_omega,
+                                     varloop_auto=varloop_auto, adapter=adapter)
         elif gemma4_graph.is_gemma4(self.model):
             self._gemma_init(gemma_attn, quant, compile, merge, fp8_scaling, fp8_bf16_layers, nvfp4_amax, nvfp4_scope,
                              global_attn)
@@ -1968,7 +1981,11 @@ class GraphBackend(EagerBackend):
         else:
             causal_sdpa(self.model)
             self._llama_init(merge, quant, lean, tree, compile)
-        self.shared = shared and (not self.two_way or bool(self.pb))
+        self.resolved_quant = getattr(self.varloop_graph, "resolved_quant", None)
+        self._v6v7_op = bool(self.varloop_graph is not None and getattr(self.varloop_graph, "uses_v6v7_operating_point", False))
+        # V6/V7 operating points (CoreGateHead exit, WorkSet v2, PostCoda Clean CD, Pass-1 conf guard) must serve
+        # every question through the same plain path whether alone, grouped on one state, or repeated (#968).
+        self.shared = shared and (not self.two_way or bool(self.pb)) and not self._v6v7_op
         self._launch = threading.Lock()
         self._wrows = {}
         if batches == "fine":
@@ -2004,14 +2021,14 @@ class GraphBackend(EagerBackend):
                 last = self.model.model.layers[-1]
                 self.readout_layer = readout_layer in ("on", "auto") and type(last).__name__ == "LlamaDecoderLayer" \
                     and type(last.self_attn).__name__ == "LlamaAttention" and type(last.mlp).__name__ == "LlamaMLP"
-        self.prefix = bool(prefix) and shared
-        used = state_cache_used(state_cache_gb, quant, fp8_scaling)
+        self.prefix = bool(prefix) and shared and not self._v6v7_op
+        used = 0 if self._v6v7_op else state_cache_used(state_cache_gb, quant, fp8_scaling)
         if state_cache_match not in ("prefix", "whole") or state_cache_match == "whole" and state_cache_bits != 16:
             raise ValueError("whole-state matching requires uncompressed KV and a valid match mode")
         self.state_cache_match = state_cache_match
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
-        self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and shared else None
+        self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if (gb and shared and not self._v6v7_op) else None
         unused = state_disk_unused(used, shared) if state_cache_dir else None
         if unused:
             print(unused, flush=True)
@@ -2142,7 +2159,7 @@ class GraphBackend(EagerBackend):
 
     def _varloop_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto",
                             fp8_bf16_layers=FP8_BF16_LAYERS, varloop_passes=None, varloop_exit_tau=None,
-                            varloop_contrast_omega=None):
+                            varloop_contrast_omega=None, varloop_auto="auto", adapter=None):
         """VarLoop GPU Graph Engine (3.0.4): supports both Llama and Gemma 4 (dense and MoE) models
         with fused Triton cross-loop gates, independent per-pass KV cache, two-way reading, adaptive early exit,
         WorkSet v2 active-token attention, and Rowwise-FP8 / Had.16.3+A16 W4A16 quantization."""
@@ -2152,6 +2169,8 @@ class GraphBackend(EagerBackend):
         int8 = quant == "int8"
         vl_fp8 = "row" if row_fp8 else "block" if block else "int8" if int8 else None
         bidir_layers = lg.bidir_layers_of(model_dir)
+        has_adapter = bool(adapter)
+        weights_digest = f"adapter:{adapter.identity}:{adapter.scale}" if adapter is not None else None
         if gemma4_graph.is_gemma4(self.model):
             for name in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
                 if getattr(self.model.model, name, None) is not None:
@@ -2164,7 +2183,8 @@ class GraphBackend(EagerBackend):
                 self.model, model_dir, num_passes=varloop_passes, exit_tau=varloop_exit_tau,
                 merge=do_merge, fp8=vl_fp8,
                 fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
-                contrast_omega=varloop_contrast_omega)
+                contrast_omega=varloop_contrast_omega, auto_mode=varloop_auto,
+                weights_digest=weights_digest, has_adapter=has_adapter)
             self.softcap = self.varloop_graph.softcap
             self.merged = self.varloop_graph.merged
             self.lean = None
@@ -2183,7 +2203,7 @@ class GraphBackend(EagerBackend):
                 fp8=vl_fp8,
                 fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
                 stream=stream, deterministic=quant == "fp8",
-                contrast_omega=varloop_contrast_omega)
+                contrast_omega=varloop_contrast_omega, auto_mode=varloop_auto)
             self.llama = self.varloop_graph
             self.merged = self.varloop_graph.merged
             self.lean = None
@@ -2192,6 +2212,16 @@ class GraphBackend(EagerBackend):
             self.fwd_sfx = self.varloop_graph.forward_suffix
             self.fwd_c = self.varloop_graph.forward_compact
             self._staging = llama_kernels.HostStaging(self.dev)
+
+    def varloop_resolved(self):
+        if self.varloop_graph is None:
+            return None
+        return {
+            "varloop_passes": self.varloop_graph.num_passes,
+            "varloop_exit_tau": self.varloop_graph.exit_tau,
+            "varloop_contrast_omega": self.varloop_graph.contrast_omega or None,
+            "varloop_options": self.varloop_graph.signature_options(),
+        }
 
     def _llama_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto", fp8_bf16_layers=FP8_BF16_LAYERS):
         """Pure-Triton LlamaGraph (--llama-graph on, 3.0.1): Single-Pass Flat SOAM, fused Triton layer ops,
@@ -3813,6 +3843,13 @@ class GraphBackend(EagerBackend):
         the state cache: one plain row whose prefix is read both ways."""
         ok = bool(cut) and cut <= self.pb["max_prefix"] and all(len(t) > cut for t in toks) \
             and len({tuple(t[:cut]) for t in toks}) == 1
+        if getattr(self, "_v6v7_op", False):
+            out = []
+            for a, (tk, x) in enumerate(zip(toks, lids)):
+                pk = _Rows(self._pack([tk]))
+                pk.bidir = cut if ok else 0
+                out.append((pk, [x], k, a))
+            return out
         cache = getattr(self, "state_cache", None) is not None
         if ok and not cache and len(toks) == 1 and len(toks[0]) <= self.PLAIN_LENS[-1]:
             pk = _Rows(self._pack(toks))
@@ -4032,7 +4069,8 @@ class GraphBackend(EagerBackend):
             for idx, kind in self._forwards(units, hits):
                 with self._launch:  # the static buffers of a graph are shared by concurrent calls
                     if (kind in ("plain", "llama_flat") and self.varloop_graph is not None
-                            and self.varloop_graph.exit_tau is not None):
+                            and (self.varloop_graph.exit_tau is not None
+                                 or getattr(self.varloop_graph, "needs_readout_for_guard", False))):
                         if kind == "llama_flat" and self.llama is not None:
                             has_tw = bool(self.two_way or self.pb)
                             _, p, _ = self.varloop_graph.forward_flat_with_exit(
