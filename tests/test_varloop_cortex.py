@@ -706,3 +706,22 @@ def test_llama_graph_mixed_qkv_mlp_gate_ranks(tmp_path):
     h_eager, _ = vf.forward_batch(seqs)
     h_graph = vlg.forward(ids, ro=ro, compiled=False)[:, 0]
     assert torch.allclose(h_eager, h_graph, atol=1e-4, rtol=1e-4), f"max diff {(h_eager - h_graph).abs().max()}"
+
+
+def test_u1_a16_exact_bit_summary_order_independent_and_bit_sensitive():
+    """#1012: exact integer bit checksum handles bf16/fp16/fp32/uint8, non-contiguous views, and 1-LSB flips."""
+    torch.manual_seed(1012)
+    for dt in (torch.bfloat16, torch.float16, torch.float32, torch.uint8):
+        t = torch.randint(0, 255, (64, 128), dtype=torch.uint8) if dt == torch.uint8 else torch.randn(64, 128, dtype=dt)
+        sums_a, samp_a = vg._tensor_exact_bit_summary(t)
+        # Non-contiguous transpose copy matches contiguous tensor of same layout
+        t_nc = t.t().contiguous().t()
+        assert vg._tensor_exact_bit_summary(t_nc) == (sums_a, samp_a)
+        # Flipping 1 LSB in a non-sampled interior element changes chunk_sums deterministically
+        t_flip = t.clone()
+        raw = t_flip.view(torch.uint8).reshape(-1)
+        raw[13] = raw[13] ^ 1
+        assert vg._tensor_exact_bit_summary(t_flip) != (sums_a, samp_a)
+        # If CUDA is available, CPU and CUDA must be bit-identical
+        if torch.cuda.is_available():
+            assert vg._tensor_exact_bit_summary(t.cuda()) == (sums_a, samp_a)

@@ -125,3 +125,35 @@ def test_triton_u1_a16_linear_vs_fp32_fallback():
     rel = float((y_triton.float() - y_ref.float()).norm() / y_ref.float().norm().clamp_min(1e-6))
     assert rel < 1.5e-2
     assert math.isfinite(float(y_triton.float().abs().max().item()))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_u1_a16_weight_fingerprint_identical_cpu_and_cuda(tmp_path, monkeypatch):
+    """#1012: exact integer bit checksum produces identical fingerprints on CPU and CUDA (including multi-chunk BF16)."""
+    import copy
+    import json
+    from basal import varloop_graph as vg
+    from tests import test_varloop as tv
+
+    # 1. Multi-chunk BF16 tensor (>16M elements) + FP16 + FP32 + uint8: exact bit equality CPU vs CUDA
+    torch.manual_seed(1012)
+    for dt, shape in (
+        (torch.bfloat16, (4096, 4200)),  # 17,203,200 elements (> 16M chunk boundary)
+        (torch.float16, (1024, 1024)),
+        (torch.float32, (512, 512)),
+        (torch.uint8, (256, 256)),
+    ):
+        t_cpu = torch.randint(0, 255, shape, dtype=torch.uint8) if dt == torch.uint8 else torch.randn(shape, dtype=dt)
+        t_gpu = t_cpu.cuda()
+        assert vg._tensor_exact_bit_summary(t_cpu) == vg._tensor_exact_bit_summary(t_gpu)
+
+    # 2. Full VarLoopGemma4Graph fingerprint matches bit-identically between CPU and CUDA
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    md, model_cpu, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m_fp", n_layers=8, D=64, awaken=True, seed=1012)
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+    model_cpu = model_cpu.to(torch.bfloat16)
+    model_gpu = copy.deepcopy(model_cpu).cuda()
+
+    g_cpu = vg.VarLoopGemma4Graph(model_cpu, md, num_passes=2, merge=True)
+    g_gpu = vg.VarLoopGemma4Graph(model_gpu, md, num_passes=2, merge=True)
+    assert g_cpu.u1_a16_stats["weight_fingerprint"] == g_gpu.u1_a16_stats["weight_fingerprint"]

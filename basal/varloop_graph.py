@@ -1386,6 +1386,33 @@ def _gemma4_rot(x, cos, sin):
     return (x * c + torch.cat((-x[..., half:], x[..., :half]), -1) * s).transpose(1, 2)
 
 
+def _tensor_exact_bit_summary(t: torch.Tensor) -> tuple[list[int], bytes]:
+    """Order-independent exact integer bit checksum (chunked int64 sums) + strided raw-bit samples.
+
+    Produces identical outputs across CPU, MPS, and any CUDA GPU / PyTorch version because integer addition
+    over <= 16M int16/int32/uint8 words is exact and cannot overflow int64 (zero float reduction variance).
+    """
+    flat = t.detach().contiguous().reshape(-1)
+    n_el = int(flat.numel())
+    if not n_el:
+        return [], b""
+    es = t.element_size()
+    if es % 4 == 0:
+        bits = flat.view(torch.int32)
+    elif es % 2 == 0:
+        bits = flat.view(torch.int16)
+    else:
+        bits = flat.view(torch.uint8)
+    n_words = int(bits.numel())
+    chunk = 16_777_216
+    chunk_sums = [int(bits[off:off + chunk].sum(dtype=torch.int64).item()) for off in range(0, n_words, chunk)]
+    k = min(64, n_words)
+    step = max(1, (n_words - 1) // max(1, k - 1)) if k > 1 else 1
+    idx = (torch.arange(k, device=bits.device, dtype=torch.long) * step).clamp_(0, n_words - 1)
+    samp = bits.index_select(0, idx).to(torch.int32).cpu().numpy().astype("<i4").tobytes()
+    return chunk_sums, samp
+
+
 class VarLoopGemma4Graph:
     """High-performance GPU Engine for VarLoop Gemma 4 26B-A4B-it (30L = 6 + (9 + 9) * T + 6, 128-expert MoE).
 
@@ -1583,17 +1610,9 @@ class VarLoopGemma4Graph:
         h.update(f"packer={u1a.U1A16_PACKER_VERSION};wd={weights_digest or ''};emb={int(pack_emb)}".encode())
 
         def _feed(tag: str, t: torch.Tensor):
-            flat = t.detach().reshape(-1)
-            n_el = int(flat.numel())
-            if n_el:
-                k = min(64, n_el)
-                step = max(1, (n_el - 1) // max(1, k - 1)) if k > 1 else 1
-                idx = (torch.arange(k, device=flat.device, dtype=torch.long) * step).clamp_(0, n_el - 1)
-                samp = flat.index_select(0, idx).float().cpu().numpy().tobytes()
-                s_val = float(flat.sum(dtype=torch.float32).item())
-            else:
-                samp, s_val = b"", 0.0
-            h.update(f"|{tag}:{tuple(t.shape)}:{t.dtype}:{s_val:.8e}:".encode())
+            chunk_sums, samp = _tensor_exact_bit_summary(t)
+            sums_s = ",".join(str(v) for v in chunk_sums)
+            h.update(f"|{tag}:{tuple(t.shape)}:{t.dtype}:{sums_s}:".encode())
             h.update(samp)
 
         for i in sorted(u1_set):
