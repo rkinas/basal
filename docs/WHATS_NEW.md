@@ -1,28 +1,86 @@
 # What is new in basal 3.0.4
 
-Released 3 December 2026. Production VarLoop runtime for looped models (`basal-cortex-1.0-max` and `basal-cortex-1.0-edge`):
-zero-env-var plug-and-play serving for V6/V7 recurrent controllers, Active-Token Working-Set v2 attention, Pre-Coda
-`CoreGateHead` early exit, Post-Coda Clean-RMS LoopCD, and fused Triton `Had.16.3 + A_16` 4.50-bpw W4A16 quantization.
-Checkpoints without `v6_controller.safetensors` or `u1a16_gauge_meta.json` are served identically to 3.0.3.
+Released [[DAY]] December 2026. Serving for the basal-cortex 1.0 looped models, chat beside the decisions on one port
+(experimental), and fixes for Apple Silicon and the router. Every other model, and every looped checkpoint without the
+new files listed below, is served as in 3.0.3. The [release notes](RELEASE_NOTES_3_0_4.md).
 
-- **V6/V7 recurrent controllers & `Pass2LoRA` (`basal/v6v7_ext.py`, `basal/varloop.py`, `basal/varloop_graph.py`)**:
-  first-class support for `pass2_lora.safetensors`, `v6_controller.safetensors` (`DeepCoreLoRA`, `CodaEntryLoRA`,
-  `tau_anchor`, `AnchoredSkip`), and `v7_controller.safetensors` (`MoLE`, `WrapUpExitBridge`), strictly inactive on Pass 1
-  (`0.0000` single-pass drift).
-- **Pre-Coda `CoreGateHead` early exit & Active-Token Working-Set v2 (`M = 512`)**: evaluates Pass-1 sufficiency before
-  the Coda block (`core_gate_head.safetensors`), exiting easy items after Pass 1 (`tau = 0.88` default on V6/V7
-  checkpoints) and updating only the top-256 salient document tokens + 256 suffix tokens on extra passes with shared
-  Pass-1 KV cache.
-- **Post-Coda Clean-RMS LoopCD & `--varloop-contrast-omega`**: adds clean-channel (`|h_i| <= 8 * RMS`) contrastive
-  extrapolation with Pass-1 confidence guard (`p1 >= 0.95`) and `--varloop-contrast-omega` pre-Coda extrapolation
-  (tracked in `decision_rules.SIGNATURE_FIELDS`).
-- **Physical 4.50-bpw `Had.16.3 + A_16` lattice quantization (`basal/u1_a16_triton.py`)**: fused Triton W4A16 Tensor-Core
-  GEMM + skinny readout kernel (with exact PyTorch fallback off CUDA/Triton), auto-enabled when a checkpoint ships
-  `u1a16_gauge_meta.json` and its pre-packed `u1_a16_cache_*.safetensors` (disable with `VARLOOP_U1_A16_LAYERS=off`).
-- **Zero-env-var plug-and-play defaults**: running `basal-serve --model <checkpoint> --mode fp8` on a V6/V7 or `Had.16.3 + A_16`
-  checkpoint automatically activates the calibrated operating point (`WorkSet v2` 256/256, `tau = 0.88`,
-  `postcoda_clean_cd = 0.10`, `p1_conf_guard = 0.95`, `outer17` W4A16), matching explicit `VARLOOP_*` environment
-  variables bit-for-bit (`max |dp| = 0.000000`) while keeping every env var and CLI override intact.
+- **Looped models with learned controllers: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
+  `--mode fp8`). basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read, and
+  decide per question whether the second pass is needed. 3.0.4 serves the files they ship, and when a checkpoint has
+  them it applies the settings the model was calibrated with, with no option or environment variable to set:
+  - `core_gate_head.safetensors`: a question the first pass already answers with confidence (0.88 or more) skips the
+    second pass;
+  - on a prompt over 512 tokens, the second pass reads only its last 256 tokens and the state's 256 most salient
+    tokens again; the first pass's keys and values serve the rest;
+  - `v6_controller.safetensors` or `v7_controller.safetensors`, `pass2_lora.safetensors` and a `pass_embed` tensor in
+    `varloop_gates.safetensors`: learned changes to the later passes (the first pass is unchanged);
+  - a contrast step after the last pass (strength 0.10), skipped when the first pass's answer has probability 0.95
+    or more.
+
+  `--varloop-auto off` turns all of them off, and `--varloop-exit-tau off` only the early exit; explicit flags and
+  `VARLOOP_*` variables still take precedence. A checkpoint with a V6/V7 controller needs an NVIDIA GPU: the eager
+  engine, Apple Silicon and the Llama engine refuse it at start-up. A V6/V7 checkpoint reads a question through the
+  same path alone, beside other questions on its state and after a state-cache hit. For one that does not read
+  two-way, that means one full read per question, with `--prefix-cache` and the state cache off; the server says so
+  at start-up.
+  The basal-cortex 1.0 models read two-way and batch the questions on a state as before.
+- **4.5-bit layers for basal-cortex-1.0-edge** (W4A16, when a checkpoint ships `u1a16_gauge_meta.json`): the layers
+  it names are stored at 4.5 bits per weight and run in a Triton kernel on NVIDIA GPUs. basal-cortex-1.0-edge starts
+  in 13.46 GiB of GPU memory with `--mode fp8`, against 16.90 GiB for basal-cortex-1.0-max (the models' cards).
+  Without Triton those layers run in PyTorch in fp32: slower, the same maths, not bitwise the same.
+  - The packed layers come from the model's own cache file when its fingerprint matches the weights being served.
+    Otherwise (with `--adapter`, for example) they are packed at start-up, in about 12 s on an RTX PRO 6000, into
+    `$XDG_CACHE_HOME/basal/u1_a16` (else `~/.cache/basal/u1_a16`): about 2 GB per variant of a 12B model, which
+    nothing deletes. The model folder is never written to, so its calibration stays bound to it.
+  - A cache folder that can't be written, or a cache file that can't be read, gives a warning, and the model is
+    served all the same. `VARLOOP_U1_A16_LAYERS=off` serves those layers unpacked.
+- **Looped checkpoints from 3.0.3 answer as in 3.0.3.** A checkpoint without `pass2_lora.safetensors`, a `pass_embed`
+  tensor, a V6/V7 controller or `u1a16_gauge_meta.json` gives the same answers as in 3.0.3, bit for bit, on the CPU
+  and on NVIDIA GPUs, in `--mode fast` and `--mode fp8`. The faster paths written for basal-cortex (FP8 MoE experts,
+  the Triton RMSNorm and attention kernels, skipping padding rows) are on only for checkpoints with a V6/V7
+  controller. `VARLOOP_FP8_EXPERTS=1`, `VARLOOP_FAST_KERNELS=1` and `VARLOOP_SKIP_PAD=1` turn them on for another
+  checkpoint, where they change its answers slightly.
+- **`--varloop-contrast-omega`** (looped models, off by default): moves the last pass's hidden state away from the
+  first pass's before the readout, by the strength given (a finite number of 0 or more). A question's answer does not
+  depend on the other questions in its batch.
+- **The inference signature names the VarLoop settings in effect** (decision rules, `GET /v1/models`): the passes, the
+  exit threshold, `--varloop-contrast-omega`, the automatic settings and the W4A16 layers, as the server resolved
+  them. Rules and rows files written by 3.0.3, which lack the new fields, still load and read them as null.
+  `VARLOOP_*` variables are read once at start-up, and a malformed value stops the server with its name.
+- **Chat beside the decisions** (`--chat sidecar`, experimental, opt-in): one basal-serve, one port, for chat and
+  typed decisions. `POST /v1/chat/completions` (tool calls, reasoning, streaming) is answered by vLLM's OpenAI server
+  on the chat model you name (`--chat-model`, or `basal.json` `"chat_model"`; there is no default), which
+  basal-serve starts in its own process and stops with it; `--chat-url` uses one already running. The decisions are
+  served as without it; with the CUDA graph engine it needs `--graph-memory-gb`. The GPU holds both models' weights
+  (`--chat-gpu-memory` is the chat server's share). `--chat-max-requests` bounds the chat requests on their own, and
+  `GET /health` and `GET /v1/models` report `"chat"`.
+  - The chat server listens on 127.0.0.1 only. basal-serve's `--api-key` guards the chat route, and requests to the
+    chat server skip `HTTP_PROXY` and `ALL_PROXY`.
+  - `--chat-vllm-args` passes options to vLLM's server, such as the chat model's tool-call and reasoning parsers
+    ([SERVING](SERVING.md#chat-beside-the-decisions-304-experimental)). It refuses the options basal-serve sets itself:
+    `--host`, `--port`, `--uds` and `--api-key`, and the ones with a `--chat-*` flag.
+- **basal-omni mini answers on the Mac's GPU as on the CPU** (`--mode eager` and `--mode mps` on Apple Silicon, torch
+  before 2.14.1). PyTorch MPS in torch 2.13.0 reads no row of an embedding table that starts at element 2**31 or
+  beyond: it returns zeros for it, with no error. Gemma 4 E4B's per-layer embedding table (262,144 x 10,752) has such
+  rows from token id 199,729 on, and they include ":", "," and the digits, so almost every prompt read some of them
+  as zeros: on the bundled questions basal-omni-2.0-mini-preview in `--mode eager` or `--mode mps` on MPS was off by up
+  to 0.16 in probability from the CPU (bf16 and fp32 alike), and 1 of 48 top answers differed.
+  - **Now:** on MPS with torch before 2.14.1 that table stays in host memory, as with `--ple-offload on`, and only the
+    rows of each forward's tokens go to the GPU: the answers are the CPU's (fp32: within 1.4e-5; 48 of 48 top
+    answers), at no cost in speed we could measure (bf16, 24 bundled questions: 1.4 s either way, single timings,
+    M5 Max). Gemma 4 E2B (262,144 x 8,960, from id 239,675 on) gets the same. Any other embedding table with such
+    rows is refused at start-up (none of the basal models has one), as is `basal-finetune --device mps` of E2B / E4B,
+    which writes its merged checkpoint from the model.
+  - torch 2.14.1 and 2.15.0 read every row, and there, on the CPU, on CUDA and for every other model, nothing changes.
+    `--mode mlx` reads them whole (MLX 0.32.4). Contributed by Greg Brzezinka (@agentGreg),
+    [#153](https://github.com/rkinas/basal/pull/153).
+- **Correct cascade fallback provenance** (`basal-router`): fallback after one escalation names the model that produced
+  the replaced basal answer, or null if no model was reported, without changing ordinary cascade response fields.
+  Contributed by Paweł Kiszczak (@pawelkiszczak), [#152](https://github.com/rkinas/basal/pull/152).
+- **What `"facts": "auto"` reads** ([FEATURES](FEATURES.md#facts-auto)): the facts are computed from the state before
+  the questions are read, so dates and amounts in a question's instructions are never related to the state's. The
+  guide says so, and that such a rule belongs in the state. Contributed by Greg Brzezinka (@agentGreg),
+  [#151](https://github.com/rkinas/basal/pull/151).
 
 # What is new in basal 3.0.3
 

@@ -94,7 +94,7 @@ The answers look like this (example numbers):
 
 ## What is new in basal 3.0
 
-Released 2 December 2026. See the [basal 3.0.3 release notes](docs/RELEASE_NOTES_3_0_3.md). The [2.x upgrade guide](docs/UPGRADING.md) describes changes in returned answers and the new package names.
+3.0.3 was released on 2 December 2026, 3.0.4 on [[DAY]] December 2026. See the [basal 3.0.4 release notes](docs/RELEASE_NOTES_3_0_4.md) and the [basal 3.0.3 release notes](docs/RELEASE_NOTES_3_0_3.md). The [2.x upgrade guide](docs/UPGRADING.md) describes changes in returned answers and the new package names.
 All changes: [WHATS_NEW](docs/WHATS_NEW.md).
 
 - **Two packages**: `basal-engine`, the server (**uninstall 2.x's `basal` first**: [why](docs/UPGRADING.md#install-two-packages)),
@@ -127,13 +127,13 @@ All changes: [WHATS_NEW](docs/WHATS_NEW.md).
   for Bielik/Llama models on Apple Silicon (`CALIBRATION.mlx.metal.json`; default `mlx-lm` and `basal` stay untouched).
   Measured on a 48 GB Apple M4 Pro: **14% to 33% higher batched throughput** and state-cache hits up to **1.68×
   faster**.
-- **Looped models (VarLoop, 3.0.3 / 3.0.4)**: checkpoints with a `varloop.json` run their middle layers more than once
-  per read, with learned gates between the passes, in `--mode fast`, `fp8`, `int8` and `eager`. In 3.0.4, VarLoop adds
-  V6/V7 recurrent controllers (`v6_controller.safetensors`, `Pass2LoRA`), Pre-Coda `CoreGateHead` early exit,
-  Active-Token Working-Set v2 attention (`M = 512`), Post-Coda Clean-RMS LoopCD with confidence guard,
-  `--varloop-contrast-omega`, and fused Triton `Had.16.3 + A_16` W4A16 lattice quantization (`u1a16_gauge_meta.json`) —
-  auto-configured at load time so `basal-serve --model <checkpoint> --mode fp8` runs with zero environment variables.
-  Other models are served as before.
+- **Looped models (VarLoop)**: checkpoints with a `varloop.json` run their middle layers more than once per read,
+  with learned gates between the passes (3.0.3; `--mode fast`, `fp8`, `int8` and `eager`). 3.0.4 serves the
+  basal-cortex 1.0 models: an early exit after the first pass, learned controllers for the later passes and 4.5-bit
+  layers (basal-cortex-1.0-edge), all set up from the checkpoint's own files, on NVIDIA GPUs (`--mode fast` and
+  `--mode fp8`). Other models are served as before.
+- **Chat beside the decisions** (3.0.4, `--chat sidecar`, experimental): `POST /v1/chat/completions` on the same port,
+  answered by a vLLM server on the chat model you name, which basal-serve starts and stops.
 - **basal-router**: bounded (`--max-requests`), checks API keys itself (`--api-keys`, `--max-requests-per-key`), and
   sends a growing state to the replica that has its beginning cached (`--prefix-affinity`, `--state-holders`).
 - **Clients** (Python and TypeScript): a timeout per call, retries with jittered backoff, `fail_open`; the

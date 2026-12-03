@@ -1,0 +1,35 @@
+# basal 3.0.4 release notes
+
+basal 3.0.4 follows 3.0.3. It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni mini on Apple Silicon. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-304) lists every change. Nothing changes when upgrading from 3.0.3: `pip install -U "basal-engine[fp8]"`.
+
+## Looped models: basal-cortex 1.0
+
+basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read and decide per question whether the second pass is needed. basal-engine 3.0.4 sets them up from their own files, with no option or environment variable to set:
+
+- **Early exit:** a question the first pass answers with confidence skips the second pass.
+- **Second pass:** reads only the end of the prompt and the most salient tokens of the state again.
+- **Learned controllers:** change the later passes; the first pass is unchanged.
+- **4.5-bit layers (edge):** basal-cortex-1.0-edge starts in 13.46 GiB of GPU memory with `--mode fp8`, against 16.90 GiB for basal-cortex-1.0-max.
+
+They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). `--varloop-auto off` turns the automatic settings off, and the inference signature records the settings in effect.
+
+## Chat beside the decisions (experimental)
+
+`--chat sidecar` serves `POST /v1/chat/completions` on the same port as the decisions, answered by vLLM's OpenAI server on the chat model you name. basal-serve starts the chat server, keeps it on 127.0.0.1 and guards its route with its own `--api-key`. Off by default; [SERVING](SERVING.md#chat-beside-the-decisions-304-experimental) covers the chat models' tool-call and reasoning options.
+
+## Fixes
+
+- **basal-omni mini on Apple Silicon** (`--mode eager` and `--mode mps`, torch before 2.14.1): the answers are now the CPU's. Contributed by Greg Brzezinka (@agentGreg).
+- **basal-router:** cascade fallback names the model that produced the replaced answer. Contributed by Paweł Kiszczak (@pawelkiszczak).
+- **Docs:** what `"facts": "auto"` reads, and where a rule with dates or amounts belongs. Contributed by Greg Brzezinka (@agentGreg).
+
+## Launch models
+
+**basal-cortex 1.0**, looped, built on basal-omni-2.0-max:
+
+| Model | Base | Weights | Ports |
+|---|---|---|---|
+| [basal-cortex-1.0-max](https://huggingface.co/Remek/basal-cortex-1.0-max) | [Remek/basal-omni-2.0-max](https://huggingface.co/Remek/basal-omni-2.0-max) (Gemma 4 12B) | BF16, served in FP8 | no ports |
+| [basal-cortex-1.0-edge](https://huggingface.co/Remek/basal-cortex-1.0-edge) | [Remek/basal-omni-2.0-max](https://huggingface.co/Remek/basal-omni-2.0-max) (Gemma 4 12B) | BF16 and packed 4.5-bit layers, served in FP8 + W4A16 | no ports |
+
+The basal-3.0 and basal-omni-2.0 models of [3.0.3](RELEASE_NOTES_3_0_3.md#launch-models) are served as before.

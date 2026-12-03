@@ -1414,7 +1414,8 @@ def _tensor_exact_bit_summary(t: torch.Tensor) -> tuple[list[int], bytes]:
 
 
 class VarLoopGemma4Graph:
-    """High-performance GPU Engine for VarLoop Gemma 4 26B-A4B-it (30L = 6 + (9 + 9) * T + 6, 128-expert MoE).
+    """CUDA graph engine for VarLoop Gemma 4 text models: dense Gemma 4 12B (basal-cortex 1.0, 48 layers = 12 + 24 * T
+    + 12) and the 26B-A4B MoE (30 layers = 6 + (9 + 9) * T + 6, 128 experts).
 
     Features:
     - Zero-sync 128-expert grouped GEMM (`torch._grouped_mm` via `varloop_kernels.grouped_moe_forward`)!
@@ -1442,7 +1443,7 @@ class VarLoopGemma4Graph:
         if self.cfg_vl.n_total != n:
             raise ValueError(f"varloop.json sums to {self.cfg_vl.n_total} layers, model has {n}")
         if getattr(cfg, "num_kv_shared_layers", 0) or getattr(cfg, "hidden_size_per_layer_input", 0):
-            raise ValueError("VarLoopGemma4Graph requires num_kv_shared_layers == 0 and no PLE (26B-A4B)")
+            raise ValueError("VarLoopGemma4Graph requires num_kv_shared_layers == 0 and no PLE (Gemma 4 12B or 26B-A4B, not E2B or E4B)")
 
         dev = self.lm.embed_tokens.weight.device
         dt = self.lm.embed_tokens.weight.dtype
