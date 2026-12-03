@@ -26,7 +26,7 @@ GEMMA = {"model_type": "gemma4"}
 
 
 @pytest.mark.parametrize("cfg, basal, kw, why", [
-    (GEMMA, {"two_way": True}, dict(state_cache_gb=2), "--state-cache-gb"),
+    (GEMMA, {"two_way": True}, dict(prefix=True), "--prefix-cache on: not with a two-way model"),
     # a two-way model's global layers run the math kernel: --global-attn triton is refused before the weights load
     (GEMMA, {"two_way": True}, dict(global_attn="triton"), "--global-attn triton: not with a two-way model"),
     (LLAMA, None, dict(quant="fp8", fp8_scaling="block"), "--fp8-scaling block: --mode fp8 with basal-omni"),
@@ -51,6 +51,8 @@ def test_refusals(tmp_path, cfg, basal, kw, why, monkeypatch):
 def test_resolved_values(tmp_path):
     opt = graph_options(model(tmp_path, GEMMA, {"two_way": True}), batches="auto")
     assert opt.two_way == {"max_prompt": 4096, "max_record": 8192} and opt.batches == "default" and opt.attn == "fa2"
+    # --state-cache-gb: a two-way model's states read one way are kept (not refused before the weights load)
+    assert graph_options(model(tmp_path, GEMMA, {"two_way": True}), state_cache_gb=2).two_way is not None
     opt = graph_options(model(tmp_path, LLAMA, {}), batches="auto")
     assert opt.two_way is None and opt.batches == "auto" and not opt.fp8_checkpoint
 

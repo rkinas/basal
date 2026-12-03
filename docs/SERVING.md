@@ -96,8 +96,9 @@ benchmarking a GPU.
 - **SOAM** (`--soam on`, default; off for a two-way model, below): every question and option order of a request is one
   packed row over the state.
   `--soam off` restores the per-question path of basal-1.0 (same answers in fp32). See [SOAM.md](SOAM.md). With
-  `--orders 1` as well, the CUDA graph engine shares no prefix and caches none: `--state-cache-gb`, `--prefix-cache
-  on` and `--state-cache-dir` are then not used, and the start-up prints one warning naming those given.
+  `--orders 1` as well, the CUDA graph engine shares no prefix and caches none (a two-way model's states read one
+  way excepted, below): `--state-cache-gb`, `--prefix-cache on` and `--state-cache-dir` are then not used, and the
+  start-up prints one warning naming those given.
 - **Start-up**: `fast` compiles and captures CUDA graphs for all input shapes before accepting requests (several
   minutes the first time, about half with a warm compile cache). A request with several branches (option orders,
   questions, `multi` labels) runs in two exact passes: the state once, keeping its keys and values, then all branches
@@ -155,10 +156,13 @@ benchmarking a GPU.
   read each prompt whole, both ways, so the state is read knowing the question; the sliding-window layers stay
   causal. `"two_way": true` takes the limits 4,096 / 8,192 tokens, or set `{"max_prompt": ..., "max_record": ...}`.
   A prompt over `max_prompt` tokens, or every prompt of a request over `max_record` tokens (its shared prefix once,
-  then every prompt's own tokens), is read one way, as the model was trained. Nothing is shared between questions, so
-  such a model is served with SOAM off (`--soam` defaults to off for it; `--soam on` is refused) and without
-  `--state-cache-gb` / `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward) or the CUDA graph
-  engine (`fast`, `fast-nocompile`: every prompt a plain row of its own, the math kernel in the global layers; not
+  then every prompt's own tokens), is read one way, as the model was trained. A question read two-way shares nothing
+  with the others, so such a model is served with SOAM off (`--soam` defaults to off for it; `--soam on` is refused)
+  and without `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward) or the CUDA graph engine
+  (`fast`, `fast-nocompile`: every prompt read two-way a plain row of its own, the math kernel in the global layers;
+  the prompts of a request read one way share their state as SOAM's packed row does, once per row: a request with
+  more than 8,192 tokens of questions below its state is split into rows; `--state-cache-gb` keeps that state for the
+  next request over it, or one whose state begins with it; not
   with `--batches compact`, `--lean`, `--template-prefix`, `--long-lane` or `--global-attn triton`). `--reread` is
   refused too: it reads the state twice (the state_twice layout), which a two-way model was not trained on.
   `/v1/models` reports the limits.

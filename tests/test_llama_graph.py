@@ -262,7 +262,10 @@ def test_graph_options_off_preserves_300_and_on_unlocks_llama(tmp_path):
             assert opt.two_way == TWO_WAY and opt.pb is None and opt.batches == "default", kw
         (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "two_way": {"max_prompt": 1024}}))
         assert graph_options(str(tmp_path), llama_graph="on").two_way == {**TWO_WAY, "max_prompt": 1024}
-        for kw, what in ((dict(state_cache_gb=2), "--state-cache-gb"), (dict(prefix=True), "--prefix-cache on"),
+        # --state-cache-gb keeps the states it reads one way; the template prefix and the disk tier stay refused
+        opt = graph_options(str(tmp_path), llama_graph="on", state_cache_gb=2)
+        assert opt.two_way == {**TWO_WAY, "max_prompt": 1024}
+        for kw, what in ((dict(prefix=True), "--prefix-cache on"),
                          (dict(state_cache_dir="/tmp/x"), "--state-cache-dir")):
             with pytest.raises(ValueError, match=what):
                 graph_options(str(tmp_path), llama_graph="on", **kw)
@@ -394,6 +397,119 @@ def test_graph_backend_cpu_flat_and_state_cache_and_cli_parser():
     assert torch.allclose(h_miss, ref_causal, atol=1e-5), (h_miss - ref_causal).abs().max()
     assert torch.allclose(h_hit, ref_causal, atol=1e-5), (h_hit - ref_causal).abs().max()
     assert torch.allclose(h_miss, h_hit, atol=1e-6)
+
+
+def two_way_cpu_backend(m):
+    """test_graph_backend_cpu_flat_and_state_cache_and_cli_parser's CPU GraphBackend, as it serves a two-way model
+    (max_prompt 12, max_record 30): no prefix sharing (SOAM off), no key / value buffer, flat rows, no state cache."""
+    lg = LlamaGraph(m, compile=False, merge=True)
+    be = GraphBackend.__new__(GraphBackend)
+    be.model, be.tok, be.dev = m, SimpleNamespace(pad_token_id=0), torch.device("cpu")
+    be.llama, be.gemma, be.gdn, be.lean, be.varloop_graph = lg, None, None, None, None
+    be.flex, be.graphs, be._staging, be.prefix = True, {}, None, None
+    be.two_way, be.pb, be.state_cache = {"max_prompt": 12, "max_record": 30}, None, None
+    be.shared, be._kv, be.llama_flat, be.compact = False, None, True, False
+    be.PLAIN_LENS = be.LENS = be.SUFFIX_LENS = (4,)
+    be.TREE_ROWS = be.BATCHES = (1,)
+    be.SUFFIX, be.one_forward = 4, 1 << 30
+    be.kv_shapes = [(lg.Hkv, lg.d)] * len(lg.layers)
+    be.fwd, be.fwd_sfx = lg.forward, lg.forward_suffix
+    be.encode = lambda ps: [list(p) for p in ps]
+    return be
+
+
+def test_two_way_prompts_read_one_way_share_their_state():
+    """A two-way model's prompts read one way (over max_prompt, or a request over max_record) are packed as one trie
+    per run of them (the state once), its prompts read two-way stay single prompts; in one flat row every readout
+    equals the separate forward of its prompt, two-way or causal."""
+    m = make_bielik("mini")
+    be = two_way_cpu_backend(m)
+    g = torch.Generator().manual_seed(5)
+    r = lambda n: torch.randint(3, 30, (n,), generator=g).tolist()  # noqa: E731
+    s14, s8, s6, s4, t7 = r(14), r(8), r(6), r(4), r(7)
+    # (a) over max_prompt; (b) a record of 8 + 30 = 38 tokens, over max_record; (c) two-way; (d) a record of 24: the
+    # 5-token prompts two-way, the 13-token ones (over max_prompt, 11 tokens in common) one way
+    groups = [([s14 + [40, 41], s14 + [42, 43, 44], s14 + [45, 46], s14 + [47, 48, 49]], [[1, 2]] * 4),
+              ([s8 + [30 + q, 50, 51] for q in range(10)], [[1, 2, 3]] * 10),
+              ([s6 + [40, 41], s6 + [42, 43]], [[1, 2]] * 2),
+              ([s4 + [40], s4 + t7 + [50, 51], s4 + t7 + [52, 53], s4 + [41]], [[1, 2]] * 4)]
+    units = be._units(groups)
+    by = {}
+    for u in units:
+        by.setdefault(u[2], []).append(u)
+    for k in (0, 1):  # one trie each: the state once, then every question
+        assert len(by[k]) == 1 and len(by[k][0][0][4]) > 1 and len(by[k][0][1]) == len(groups[k][0])
+    assert [(len(u[0][4]), u[0].two_way) for u in by[2]] == [(1, True), (1, True)]
+    assert [(u[3], len(u[1]), len(u[0][4]), getattr(u[0], "two_way", False)) for u in by[3]] == [
+        (0, 1, 1, True), (1, 2, 3, False), (3, 1, 1, True)]
+    assert by[3][1][0][2].index(1) == 11  # the pair's root: the 11 tokens they share
+    packs = [u[0] for u in units]
+    assert sum(len(p[0]) for p in packs) < sum(len(t) for grp in groups for t in grp[0])
+    h = be._llama_flat_hidden(packs, list(range(len(units))))
+    j = 0
+    for pk, lids, k, a in units:
+        for t in groups[k][0][a: a + len(lids)]:
+            twl = torch.tensor([len(t) - 1]) if getattr(pk, "two_way", False) else None
+            ref = hf_bidir_reference(m, torch.tensor([t]), twl)[0, -1]
+            assert torch.allclose(h[j], ref, atol=1e-5), (k, a, (h[j] - ref).abs().max())
+            j += 1
+    assert j == len(h)
+
+
+def test_continue_in_chunks_and_over_a_cached_state():
+    """_continue in LlamaGraph: a state in chunks of CHUNK tokens, each over the keys / values before it, and a state
+    continued from its cached first tokens run pass 2 with a TreeMask (LlamaGraph.forward_suffix takes no dense mask:
+    a growing state with --state-cache-gb was an HTTP 500); the last hidden state equals one forward of the state."""
+    m = make_bielik("mini")
+    be = two_way_cpu_backend(m)
+    be.CHUNK = 4
+    tokens = torch.randint(3, 61, (14,), generator=torch.Generator().manual_seed(9)).tolist()
+    with torch.no_grad():
+        ref = m.model(input_ids=torch.tensor([tokens])).last_hidden_state[0, -1]
+    _, h = be._continue(tokens)
+    assert torch.allclose(h, ref, atol=1e-5), (h - ref).abs().max()
+    kv6, _ = be._continue(tokens[:6])
+    _, h2 = be._continue(tokens, prefix=kv6, m=6)
+    assert torch.allclose(h2, ref, atol=1e-5), (h2 - ref).abs().max()
+
+
+def test_two_way_state_cache_holds_states_read_one_way():
+    """--state-cache-gb with a two-way model: a run of prompts read one way is cut at its state, which pass 1 computes
+    into fresh buffers (no key / value buffer: roots within the graphs' lengths too) and stores; a request over that
+    state reads it from the cache instead, one over a longer state continues it (_extend_states: its new tokens in
+    chunks over it). Prompts read two-way get no cache key. Every readout equals the causal forward of its prompt."""
+    m = make_bielik("mini")
+    be = two_way_cpu_backend(m)
+    be.state_cache, be.CHUNK, be.state_cache_lock = StateCache(1 << 24), 4, False
+    be.state_cache.BLOCK = 4
+    be.PLAIN_LENS = be.LENS = (64,)
+    g = torch.Generator().manual_seed(7)
+    r = lambda n: torch.randint(3, 30, (n,), generator=g).tolist()  # noqa: E731
+    state, more, s6 = r(14), r(6), r(6)
+
+    def hidden(toks, cut, hit):
+        grp = (toks, [[1, 2]] * len(toks), cut)
+        units = be._units([grp])
+        assert len(units) == 1 and units[0][0][2].index(1) == cut  # one trie, its root the state
+        keys, hits = be._cache_keys([grp], units)
+        be._extend_states(units, keys, hits)
+        assert keys[0] is not None and (0 in hits) == hit
+        return be._tree_hidden([units[0][0]], [0], keys, [hits.get(0)])
+
+    def ref(toks):
+        with torch.no_grad():
+            return torch.stack([m.model(input_ids=torch.tensor([t])).last_hidden_state[0, -1] for t in toks])
+    first = [state + [40, 41], state + [42, 43, 44], state + [45, 46]]  # over max_prompt: read one way
+    h1 = hidden(first, 14, False)
+    assert torch.allclose(h1, ref(first), atol=1e-5), (h1 - ref(first)).abs().max()
+    assert torch.allclose(hidden(first, 14, True), h1, atol=1e-6)  # pass 1 skipped
+    longer = [state + more + [40, 41], state + more + [42, 43]]
+    h3 = hidden(longer, 20, True)  # the cached state continued: its 6 new tokens only
+    assert torch.allclose(h3, ref(longer), atol=1e-5), (h3 - ref(longer)).abs().max()
+    s = be.state_cache.stats()
+    assert s["entries"] == 1 and s["hits"] == 1 and s["prefix_hits"] == 1  # (the longer state replaced it)
+    two = ([s6 + [40, 41], s6 + [42, 43]], [[1, 2]] * 2, 6)  # read two-way
+    assert be._cache_keys([two], be._units([two]))[0] == [None, None]
 
 
 def test_llamagraph_engine_label_and_calibration_file_routing(tmp_path):

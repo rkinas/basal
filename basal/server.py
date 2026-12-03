@@ -1779,15 +1779,18 @@ def reread_refused(threshold, fmt, image=None, media=False):
 
 def two_way_refused(kind, a):
     """Why a two-way model (basal.json "two_way") cannot be served with these options, or None. It reads the state
-    with each question: nothing is shared between questions (SOAM) or cached before the question (the state and prefix
-    caches); the engine's own eager Gemma 4 forward, the CUDA graph engine (fast, fast-nocompile; a Llama model with
-    --llama-graph on, engine.graph_two_way_refused) and the MLX pure-Metal forward (--mode mlx --mlx-forward metal)
-    read two-way."""
+    with each question: nothing is shared between questions (SOAM) or cached before the question (the prefix cache);
+    only the states of the prompts it reads one way are kept (--state-cache-gb: the CUDA graph engine). The engine's own
+    eager Gemma 4 forward, the CUDA graph engine (fast, fast-nocompile; a Llama model with --llama-graph on,
+    engine.graph_two_way_refused) and the MLX pure-Metal forward (--mode mlx --mlx-forward metal) read two-way."""
     if a.soam == "on":
         return "--soam on: a two-way model reads the state with each question, so the questions cannot share it"
-    if getattr(a, "state_cache_gb", 0) or getattr(a, "prefix_cache", "off") == "on":
-        return ("--state-cache-gb and --prefix-cache keep a state read before its question; a two-way model reads it "
-                "with the question")
+    if getattr(a, "prefix_cache", "off") == "on":
+        return ("--prefix-cache keeps a template prefix read before its question; a two-way model reads it with the "
+                "question")
+    if getattr(a, "state_cache_gb", 0) and kind != "graph":
+        return ("--state-cache-gb: a two-way model's states read one way are cached by the CUDA graph engine only "
+                "(--mode fast, fast-nocompile, fp8, nvfp4, int8)")
     if kind == "mlx":
         if getattr(a, "mlx_forward", "mlx-lm") != "metal":
             return "a two-way model (basal.json \"two_way\") on --mode mlx needs --mlx-forward metal"
@@ -2569,7 +2572,8 @@ class Server:
         self.prefix_bidir = model_prefix_bidir(md)
         if self.layout != "canonical" and not (self.prefix_bidir and self.layout == "header"):
             refuse_layout_caches(self.layout, a)
-        # two-way reading (basal.json "two_way"): each prompt read whole, so SOAM is off (its default) and no cache
+        # two-way reading (basal.json "two_way"): each prompt read whole, so SOAM is off (its default); the CUDA graph
+        # engine caches only the states of the prompts it reads one way (--state-cache-gb)
         self.two_way = model_two_way(md)
         # a dual model (both readings): a request of one question read two-way in the canonical layout, of several
         # questions prefix-bidirectionally in the model's layout (header); --dual-reading forces one of them
@@ -2609,7 +2613,7 @@ class Server:
         if why:
             raise SystemExit(why)
         shared = self.orders != 1 or self.soam  # prefix sharing: option orders, or the questions of a request
-        note = caches_unused(a, kind, shared)
+        note = caches_unused(a, kind, shared or bool(self.two_way))  # (a two-way model: the states it reads one way)
         if note:
             print(note, flush=True)
         base = Path(a.model).name or Path(a.model).resolve().name  # --model . : the directory's name
@@ -4551,8 +4555,9 @@ def add_engine_args(ap):
                     help="CUDA graph engine and --mode mlx: keep the keys and values of request states on the GPU "
                          "up to this many GB (least recently used evicted); a later request with the same state "
                          "computes only its questions and options, one whose state begins with a cached one only its "
-                         "new tokens (0: off). The cache is shared by all clients: a client can tell from the response "
-                         "time whether a state it guesses is cached")
+                         "new tokens (0: off; a two-way model: the states of the prompts it reads one way). The cache "
+                         "is shared by all clients: a client can tell from the response time whether a state it "
+                         "guesses is cached")
     ap.add_argument("--state-cache-match", choices=("prefix", "whole"), default="prefix",
                     help="whole reuses identical state roots only and prefills an edited state from its beginning")
     ap.add_argument("--state-cache-lock", dest="state_cache_lock", choices=["off", "on"], default="off",

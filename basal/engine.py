@@ -1251,8 +1251,8 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
                           readout_layer="off", template="off", global_attn="flex", llama_graph="off"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
     Gemma 4 models, and Llama models in the pure-Triton LlamaGraph forward (--llama-graph on, 3.0.1; the others have
-    no two-way forward here), and none of the options that share or cache a state prefix or pack prompts back to
-    back."""
+    no two-way forward here), and none of the options that share or cache a template prefix or pack prompts back to
+    back. --state-cache-gb keeps the states of the prompts read one way (not of a VarLoop model)."""
     from .gemma4_graph import is_gemma4_dir
     from .varloop import is_varloop_dir
     if not is_gemma4_dir(model_dir) and not is_varloop_dir(model_dir):
@@ -1264,13 +1264,15 @@ def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="de
     if global_attn == "triton":
         return ("--global-attn triton: not with a two-way model (its global layers read each prompt both ways, with "
                 "the math kernel; the triton kernel is causal only)")
-    opts = [name for name, on in (("--state-cache-gb", state_cache_gb), ("--prefix-cache on", prefix),
+    if state_cache_gb and is_varloop_dir(model_dir):
+        return "--state-cache-gb: not with a two-way VarLoop model"
+    opts = [name for name, on in (("--prefix-cache on", prefix),
                                   ("--batches compact", batches == "compact"), ("--lean", lean),
                                   ("--tree flex", tree == "flex"), ("--readout-layer on", readout_layer == "on"),
                                   ("--template-prefix on", template == "on")) if on]
     if opts:
-        return (f"{', '.join(opts)}: not with a two-way model (each prompt is read whole, nothing shared or cached "
-                "before its question)")
+        return (f"{', '.join(opts)}: not with a two-way model (a prompt read two-way is read whole, nothing of it "
+                "shared or cached before its question)")
     return None
 
 
@@ -1861,8 +1863,9 @@ class GraphBackend(EagerBackend):
         opt = graph_options(model_dir, dtype, quant, compile, attn, lean, tree, state_cache_gb, prefix, batches,
                             readout_layer, template, gemma_attn, fp8_scaling, fp8_bf16_layers, nvfp4_amax, quant_load,
                             global_attn, state_cache_dir, llama_graph)
-        # basal.json "two_way" (a model trained with two-way reading): every prompt is a plain row of its own, read
-        # two-way in the global layers where it fits the limits (Gemma4Graph._plain_masks), nothing shared or cached
+        # basal.json "two_way" (a model trained with two-way reading): every prompt read two-way (within the limits) is
+        # a plain row of its own, two-way in the global layers (Gemma4Graph._plain_masks); the prompts of a request
+        # read one way share their state as a trie (_units, _shares_one_way), kept by the state cache (--state-cache-gb)
         # basal.json "prefix_bidir" (prefix-bidirectional reading): a request's state prefix (the server's cut) read
         # both ways in the global layers, in pass 1 (the root) or in a plain row of a single prompt; every question
         # causally over its keys in pass 2 (SOAM), and the prefix cacheable as a whole (the state cache). A dual model
@@ -1919,7 +1922,7 @@ class GraphBackend(EagerBackend):
         else:
             causal_sdpa(self.model)
             self._llama_init(merge, quant, lean, tree, compile)
-        self.shared = shared and (not self.two_way or bool(self.pb))
+        self.shared = shared and (not self.two_way or bool(self.pb))  # (a two-way model: no key / value buffer)
         self._launch = threading.Lock()
         self._wrows = {}
         if batches == "fine":
@@ -1962,7 +1965,9 @@ class GraphBackend(EagerBackend):
         self.state_cache_match = state_cache_match
         self.state_cache_off = bool(state_cache_gb) and not used
         gb = max(used, self.PREFIX_GB if self.prefix else 0)
-        self.state_cache = StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and shared else None
+        # (a two-way model: the states of the prompts it reads one way, _shares_one_way)
+        self.state_cache = (StateCache(gb * 2 ** 30, bits=state_cache_bits) if gb and (shared or self._shares_one_way())
+                            else None)
         unused = state_disk_unused(used, shared) if state_cache_dir else None
         if unused:
             print(unused, flush=True)
@@ -2449,8 +2454,15 @@ class GraphBackend(EagerBackend):
             # up the path a request of their length takes (one forward, not chunks)
             self.one_forward = self._one_forward_tokens()
             root = [self.tok.pad_token_id] * n
-            self.run_shared([([root + [5]], [[10, 11]])] + ([([root + [5, 6], root + [6, 5]], [[10, 11], [10, 11]])]
-                                                             if self.shared else []))
+            groups = [([root + [5]], [[10, 11]])]
+            if self.shared or self._shares_one_way():
+                # a two-way model's branched path is its prompts read one way: a root over its max_prompt (n is over
+                # the default limits, 4,096 / 8,192)
+                nb = n if self.shared else max(n, self.two_way["max_prompt"] + 64)
+                if getattr(cfg, "max_position_embeddings", 0) >= nb + 8:
+                    br = root if nb == n else [self.tok.pad_token_id] * nb
+                    groups.append(([br + [5, 6], br + [6, 5]], [[10, 11], [10, 11]]))
+            self.run_shared(groups)
             if self.gemma is not None and self.flex and self.shared:
                 self._warm_pass2(n)
         if self.shared and self.fuse_merge and self._cascade_why is None:
@@ -2719,13 +2731,13 @@ class GraphBackend(EagerBackend):
             e = min(L, s + self.CHUNK)
             n = e - s
             ids = self._to_dev(torch.tensor([tokens[s:e]]))
-            ro = self._to_dev(torch.tensor([[n - 1]])) if self.gemma is not None else None
+            ro = self._to_dev(torch.tensor([[n - 1]])) if self.gemma is not None or self.llama is not None else None
             out_kv = [(kb[:, :, c: c + n], vb[:, :, c: c + n]) for (kb, vb), c in zip(bufs, cur)]
             if s == 0:  # from position 0: a plain causal forward
                 out = self._forward(ids, out_kv, ro)
             else:  # the chunk as one block of a trie over the keys / values before it: positions continue from s
                 pos = self._to_dev(torch.arange(s, e)[None])
-                if self.flex and self.gemma is not None:
+                if self.flex and (self.gemma is not None or self.llama is not None):  # (LlamaGraph: a TreeMask only)
                     mask = self._tree_mask(np.zeros((1, n), dtype=np.int64), [[-1]], [s], n)
                 else:
                     m2 = self._mask_from_seg(self._to_dev(torch.zeros((1, n), dtype=torch.long)), [[-1]])
@@ -3471,7 +3483,7 @@ class GraphBackend(EagerBackend):
             assert b == 1 and P[0] > self.PLAIN_LENS[-1]
             L, B, kv = P[0], 1, root["kv"]
         elif all(e is not None for e in hits):  # every root from the state cache: no pass 1
-            if max(P) > self.PLAIN_LENS[-1]:
+            if max(P) > self.PLAIN_LENS[-1] or getattr(self, "_kv", None) is None:  # (None: a two-way model's)
                 assert b == 1
                 L = P[0]
                 kv = self._kv_new(L)
@@ -3498,10 +3510,12 @@ class GraphBackend(EagerBackend):
                     ke, ve = ke[:, -z:], ve[:, -z:]
                     kb[:, :, z - ke.shape[1]: z].index_copy_(0, ix, ke[None].expand(len(rs), *ke.shape))
                     vb[:, :, z - ke.shape[1]: z].index_copy_(0, ix, ve[None].expand(len(rs), *ve.shape))
-        elif max(P) > self.PLAIN_LENS[-1]:
+        elif max(P) > self.PLAIN_LENS[-1] or getattr(self, "_kv", None) is None:
             # a root longer than the largest graph runs uncompiled, like a long single prompt: the compiled forward
             # recompiles for these fresh key / value buffers (44-109 s on the first long request on an H100), the
-            # uncompiled one costs a few percent of a forward that is rare and long anyway
+            # uncompiled one costs a few percent of a forward that is rare and long anyway. A two-way model has no key
+            # / value buffer: its roots (prompts read one way, _shares_one_way) run so too, into fresh buffers
+            # (_kv_new), one unit per forward (_forwards)
             assert b == 1
             L, B = P[0], 1
             bidir = getattr(packs[idx[0]], "bidir", 0)  # (a prefix read both ways is read whole)
@@ -3720,10 +3734,32 @@ class GraphBackend(EagerBackend):
         root = pack[2].index(1) if 1 in pack[2] else len(pack[0])
         return pack[4].count(-1) > 1 or len(pack[0]) - root > self.BRANCH_TOKENS
 
+    def _shares_one_way(self):
+        """Whether a two-way model's prompts read one way (two_way_rows: over max_prompt, or a request over
+        max_record) share their state as a trie: in LlamaGraph's flat rows and the Gemma 4 graph engine; not a
+        prefix-bidirectional or dual model (self.pb: its own units) nor VarLoop."""
+        return (bool(getattr(self, "two_way", None)) and not getattr(self, "pb", None)
+                and getattr(self, "varloop_graph", None) is None
+                and (getattr(self, "llama", None) is not None or getattr(self, "gemma", None) is not None))
+
+    def _trie_units(self, toks, lids, cut, k, a0, b0):
+        """Prompts a0..b0-1 of group k packed as tries at cut (_pack), bisected while _oversize asks -> units."""
+        units, todo = [], [(a0, b0)]
+        while todo:
+            a, b = todo.pop()
+            pk = self._pack(toks[a:b], cut)
+            if self._oversize(pk, b - a) and b - a > 1:
+                m = (a + b) // 2
+                todo += [(m, b), (a, m)]
+            else:
+                units.append((pk, lids[a:b], k, a))
+        return units
+
     def _units(self, groups):
         """Groups -> packed rows ("units"). A group whose packed row must be split is bisected (exact: every branch
-        still sees its own prompt only). Without `shared` every prompt is a unit of its own. -> [(pack, lids, group,
-        first)]."""
+        still sees its own prompt only). Without `shared` every prompt is a unit of its own. A two-way model: a prompt
+        read two-way is a unit of its own (flagged), and its prompts read one way share their state where
+        _shares_one_way (each run of them packed as a group). -> [(pack, lids, group, first)]."""
         units = []
         for k, g in enumerate(groups):
             prompts, lids = g[0], g[1]
@@ -3732,24 +3768,27 @@ class GraphBackend(EagerBackend):
             if self.pb and (len(g) > 2 and g[2] or not self.two_way):  # a dual model: a request with a cut only
                 units += self._prefix_units(toks, lids, g[2] if len(g) > 2 else None, k)
                 continue
-            if self.two_way:  # each prompt alone, flagged where it is read two-way
-                for a, (tk, x, tw) in enumerate(zip(toks, lids, two_way_rows(toks, self.two_way))):
-                    pk = _Rows(self._pack([tk]))
-                    pk.two_way = tw
-                    units.append((pk, [x], k, a))
+            if self.two_way:  # each prompt read two-way alone, flagged; a run of prompts read one way as tries
+                flags, share, a = two_way_rows(toks, self.two_way), self._shares_one_way(), 0
+                while a < len(toks):
+                    if flags[a] or not share:
+                        pk = _Rows(self._pack([toks[a]]))
+                        pk.two_way = flags[a]
+                        units.append((pk, [lids[a]], k, a))
+                        a += 1
+                        continue
+                    b = a + 1
+                    while b < len(toks) and not flags[b]:
+                        b += 1
+                    # (runs, not any subset: the readouts go back by index ranges, _run_shared); with the state cache
+                    # cut at the state (one prompt too: the state is its root, cached)
+                    units += self._trie_units(toks, lids, cut, k, a, b)
+                    a = b
                 continue
             if not self.shared:
                 units += [(self._pack([tk]), [x], k, a) for a, (tk, x) in enumerate(zip(toks, lids))]
                 continue
-            todo = [(0, len(toks))]
-            while todo:
-                a, b = todo.pop()
-                pk = self._pack(toks[a:b], cut)
-                if self._oversize(pk, b - a) and b - a > 1:
-                    m = (a + b) // 2
-                    todo += [(m, b), (a, m)]
-                else:
-                    units.append((pk, lids[a:b], k, a))
+            units += self._trie_units(toks, lids, cut, k, 0, len(toks))
         return units
 
     def _prefix_units(self, toks, lids, cut, k):
@@ -3798,11 +3837,19 @@ class GraphBackend(EagerBackend):
     def run(self, prompts, ids_list):
         return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
 
+    def _one_per_forward(self, packs, tree, kind):
+        """Branched units without a static key / value buffer (a two-way model, _shares_one_way): each root in its own
+        pass 1, into fresh buffers (_tree_hidden) -> [([unit], kind)], shortest root first; None when there is a
+        buffer."""
+        if getattr(self, "_kv", None) is not None:
+            return None
+        return [([k], kind) for k in sorted(tree, key=lambda k: packs[k][2].index(1))]
+
     def _forwards(self, units, cached=()):
         """Units -> [(unit indices, kind)] in launch order: single prompts in plain graphs (short first), then branched
         units in two passes, batched by the length of their roots; units whose root is in the state cache (`cached`)
         are batched separately ("cached": pass 2 only). With LlamaGraph flat SOAM, uncached units pack back-to-back
-        into single-pass flat rows."""
+        into single-pass flat rows. Without a key / value buffer, one branched unit per forward (_one_per_forward)."""
         packs = [u[0] for u in units]
         out = []
         if self.llama_flat:
@@ -3834,6 +3881,10 @@ class GraphBackend(EagerBackend):
                         if k not in flat_set and len(pk[4]) > 1 and (k in cached) == (kind == "cached")]
                 if not tree:
                     continue
+                one = self._one_per_forward(packs, tree, kind)
+                if one is not None:
+                    out += one
+                    continue
                 roots = [packs[k][2].index(1) for k in tree]
                 rest = [len(packs[k][0]) - r for k, r in zip(tree, roots)]
                 out += [([tree[j] for j in idx], kind) for idx in self._chunks(roots, self.PLAIN_LENS, rest,
@@ -3861,6 +3912,10 @@ class GraphBackend(EagerBackend):
                                                                            self.PLAIN_LENS)]
         for kind in ("tree", "cached"):
             tree = [k for k, pk in enumerate(packs) if len(pk[4]) > 1 and (k in cached) == (kind == "cached")]
+            one = self._one_per_forward(packs, tree, kind)
+            if one is not None:
+                out += one
+                continue
             if kind == "cached" and self.prefix:  # short requests over a cached template prefix: by length below it
                 short = [k for k in tree if packs[k][2].index(1) <= self.PREFIX_ROOT
                          and len(packs[k][0]) - packs[k][2].index(1) <= self.PREFIX_SFX[-1]]
