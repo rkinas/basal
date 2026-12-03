@@ -25,9 +25,70 @@ answers, and triage with a confidence threshold that sends uncertain cases to a 
 
 > The name comes from the *basal ganglia*, the part of the brain that selects one action among competing options.
 
+## Quick start
+
+Install the server and start a model, one of three ways. Each starts
+[basal-3.0-mini](https://huggingface.co/Remek/basal-3.0-mini) on port 8000.
+
+**NVIDIA GPU** (Linux, a driver for CUDA 12.8 or newer, Python 3.10 to 3.13 in a fresh virtual environment):
+
+```bash
+pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+pip install "basal-engine[fp8]"
+basal-serve --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off
+```
+
+**Docker** (NVIDIA GPU and the NVIDIA Container Toolkit; the image holds the install above):
+
+```bash
+docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.3 \
+    --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off
+```
+
+**Apple Silicon** (macOS, a native arm64 Python 3.10 to 3.13 in a fresh virtual environment):
+
+```bash
+pip install "basal-engine[mlx]"
+basal-serve --model Remek/basal-3.0-mini-MLX-8bit --mode mlx --mlx-forward metal
+```
+
+The first start downloads the model (9.5 GB; the MLX port 5.2 GB). `--mode fast` then compiles it, which takes
+several minutes. The server prints `basal: model ... ready` when it serves. Coming from basal 2.x? Run
+`pip uninstall basal` first ([why](docs/UPGRADING.md#install-two-packages)).
+
+Ask questions with curl. Several questions about one state go into one request and share the state; each answer has a
+probability for every option, the chosen key and the confidence ([response](docs/API.md#response)):
+
+```bash
+curl -s localhost:8000/v1/systemone -H 'content-type: application/json' -d '{
+  "state": "Klient: od wczoraj nie mogę zalogować się do bankowości internetowej, system pokazuje błąd hasła.",
+  "questions": {
+    "dept":   {"type": "choice", "instructions": "Do którego działu skierować zgłoszenie?",
+               "criteria": {"cards": "Reklamacje kart", "online": "Wsparcie bankowości elektronicznej", "loans": "Kredyty"}},
+    "urgent": {"type": "noul", "instructions": "Czy klient nie może korzystać z usługi?"}}}'
+```
+
+The answers look like this (example numbers):
+
+```jsonc
+"answers": {
+  "dept":   {"type": "choice", "choice": "online", "probabilities": {"cards": 0.03, "online": 0.95, "loans": 0.02},
+             "confidence": 0.95},
+  "urgent": {"type": "noul", "noul": 0.91, "probabilities": {"true": 0.91, "false": 0.09}, "confidence": 0.91}}
+```
+
+`probabilities` lists every option, so the runner-up and its margin are in every answer; `confidence` is
+`probabilities[choice]`, the probability of the chosen option.
+
+- **Only the client:** `pip install basal-sdk` (Python, no torch) or `npm install basal-client` (TypeScript).
+- **Another model:** pick one from [Models](#models) and start it with its card's flags: basal-3.0-max with
+  `--mode fast --llama-graph on`, the basal-omni-2.0 models with `--mode fast`.
+- **More:** uv, the notes on torch and CUDA, and other engines (vLLM, Ollama, llama.cpp, LM Studio):
+  [Install and run](#install-and-run).
+
 ## Contents
 
-- [What is new in basal 3.0](#what-is-new-in-basal-30) · [Upgrading from 2.x](docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Quick start](#quick-start) · [API](#api)
+- [Quick start](#quick-start) · [What is new in basal 3.0](#what-is-new-in-basal-30) · [Upgrading from 2.x](docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Install and run](#install-and-run) · [API](#api)
 - [Images and audio: basal-omni](#images-and-audio-basal-omni-experimental) · [MCP for agents](#mcp-basal-as-a-tool-for-agents) · [Documentation](#documentation)
 - [Limitations](#limitations) · [Previous releases](#previous-releases) · [Citation](#citation) · [Contributors](#contributors) · [License](#license)
 
@@ -159,20 +220,22 @@ basal-1.5 (4.5B) and basal-1.5-max are measured on SGLang, their fastest configu
 (mini) and 0.823 (max). Hosted API models and larger open decision systems score above basal-2.0 (the
 [board](https://basal.si5.pl/benchmark/)). Intervals, calibration, other benchmarks, speed: [RESULTS](docs/RESULTS.md).
 
-## Quick start
+## Install and run
 
-The example runs the BF16 basal-omni-1.0-mini on an NVIDIA GPU.
+The [Quick start](#quick-start) install with [uv](https://docs.astral.sh/uv/), which also fetches a matching Python,
+and what to know about it.
 
-NVIDIA GPU, with [uv](https://docs.astral.sh/uv/) in a fresh environment:
+NVIDIA GPU, with uv in a fresh environment:
 
 ```bash
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 uv pip install "basal-engine[fp8]"
-basal-serve --model Remek/basal-omni-1.0-mini --mode fast --port 8000
+basal-serve --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off --port 8000
 ```
 
-- **`--template-prefix off` for the 4.5B model** (bf16 and `-FP8`); mini and max run with the default.
+- **`--template-prefix off` for basal-3.0-mini** (bf16 and `-FP8`); basal-3.0-max and the basal-omni-2.0 models run
+  with the default.
 - **Install torch first, from the CUDA 12.8 index**: a plain `pip install basal-engine` may take a torch built for a
   newer CUDA than your driver. DGX Spark and B300: the cu130 build ([docs/HARDWARE.md](docs/HARDWARE.md)).
 - **Upgrading from basal 2.x: `uv pip uninstall basal` first.** The package is now `basal-engine` (the same import and
@@ -185,7 +248,7 @@ Apple Silicon, with the native arm64 Python (`--python 3.12` can take an x86_64 
 uv python install cpython-3.12-macos-aarch64-none
 uv venv --python cpython-3.12-macos-aarch64-none --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install "basal-engine[mlx]"
-basal-serve --model Remek/basal-2.0-4.5B-MLX-8bit --mode mlx --port 8000
+basal-serve --model Remek/basal-3.0-mini-MLX-8bit --mode mlx --mlx-forward metal --port 8000
 ```
 
 `uname -m` prints `arm64` in a terminal that does not run under Rosetta (`x86_64` under Rosetta). An environment made
@@ -193,29 +256,7 @@ earlier under Rosetta keeps its x86_64 packages under `--allow-existing`: if
 `grep -l x86_64 ~/basal-env/lib/python3*/site-packages/*.dist-info/WHEEL` lists any, make it once with `--clear` in
 place of `--allow-existing`.
 
-Ask questions with curl. Several questions about one state go into one request and share the state; each answer has a
-probability for every option, the chosen key and the confidence ([response](docs/API.md#response)):
-
-```bash
-curl -s localhost:8000/v1/systemone -H 'content-type: application/json' -d '{
-  "state": "Klient: od wczoraj nie mogę zalogować się do bankowości internetowej, system pokazuje błąd hasła.",
-  "questions": {
-    "dept":   {"type": "choice", "instructions": "Do którego działu skierować zgłoszenie?",
-               "criteria": {"cards": "Reklamacje kart", "online": "Wsparcie bankowości elektronicznej", "loans": "Kredyty"}},
-    "urgent": {"type": "noul", "instructions": "Czy klient nie może korzystać z usługi?"}}}'
-```
-
-The answers look like this (example numbers):
-
-```jsonc
-"answers": {
-  "dept":   {"type": "choice", "choice": "online", "probabilities": {"cards": 0.03, "online": 0.95, "loans": 0.02},
-             "confidence": 0.95},
-  "urgent": {"type": "noul", "noul": 0.91, "probabilities": {"true": 0.91, "false": 0.09}, "confidence": 0.91}}
-```
-
-`probabilities` lists every option, so the runner-up and its margin are in every answer; `confidence` is
-`probabilities[choice]`, the probability of the chosen option.
+The [curl request in the Quick start](#quick-start) then works as it is.
 
 Other ways to run: [FP8 checkpoints](docs/INSTALL.md#fp8-checkpoints-basal-engine), [in a container (Docker)](docs/INSTALL.md#nvidia-gpu-in-a-container), [vLLM or SGLang](docs/INSTALL.md#vllm-or-sglang-with-bf16-weights),
 [Ollama and llama.cpp](docs/INSTALL.md#ollama-and-llamacpp-gguf), [LM Studio](docs/INSTALL.md#lm-studio-gguf-as-a-decision-model), [Apple Silicon in detail, CPU](docs/INSTALL.md#apple-silicon-mlx),
