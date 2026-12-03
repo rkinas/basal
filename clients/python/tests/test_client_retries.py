@@ -274,7 +274,10 @@ def test_a_timed_out_attempt_ends_with_its_connection(stub, waits):
     s = stub(trickle(0.05))  # about 3.5 s a reply: far longer than the attempts and the wait below
     b = Basal(s.url, timeout=0.1, retries=2, backoff=0)
     t = time.monotonic()
-    with pytest.raises(httpx.ReadTimeout, match="no answer in 0.1 s"):
+    # the attempt has two limits of the same length: the client's own deadline ("no answer in 0.1 s") and httpx's read
+    # timeout ("timed out"); which one fires first depends on the machine (httpx's on GitHub's macOS runner), and either
+    # ends the attempt: what this test checks is that its thread and connection end with it
+    with pytest.raises(httpx.ReadTimeout, match=r"no answer in 0\.1 s|timed out"):
         b.yes_no("s", "Late?")
     took = time.monotonic() - t
     assert len(s.seen) == 3 and 0.3 <= took < 0.9 and len(waits) == 2
