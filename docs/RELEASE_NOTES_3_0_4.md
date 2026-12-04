@@ -1,6 +1,6 @@
 # basal 3.0.4 release notes
 
-basal 3.0.4 follows 3.0.3. It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni mini on Apple Silicon. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-304) lists every change. Nothing changes when upgrading from 3.0.3: `pip install -U "basal-engine[fp8]"`.
+basal 3.0.4 follows 3.0.3. It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni on Apple Silicon and the state cache with `--llama-graph on`. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-304) lists every change. Nothing changes when upgrading from 3.0.3: `pip install -U "basal-engine[fp8]"`.
 
 ## Looped models: basal-cortex 1.0
 
@@ -20,6 +20,8 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 ## Fixes
 
 - **basal-omni mini on Apple Silicon** (`--mode eager` and `--mode mps`, torch before 2.14.1): the answers are now the CPU's. Contributed by Greg Brzezinka (@agentGreg).
+- **The state cache with `--llama-graph on`** (Llama models read one way, `--state-cache-gb`): a cached state continued, or a shared prompt longer than one forward, failed with HTTP 500. It is now read in parts, as on the Gemma 4 engine. The basal-3.0 models read two-way and were not affected. Found and fixed by Miłosz Kucharski (@Butterski).
+- **`--mode eager` on Apple Silicon:** memory freed by a long request is given back, so the server no longer grows with each long request until MPS runs out of memory. Reported by @suchysuchar.
 - **basal-router:** cascade fallback names the model that produced the replaced answer. Contributed by Paweł Kiszczak (@pawelkiszczak).
 - **Docs:** what `"facts": "auto"` reads, and where a rule with dates or amounts belongs. Contributed by Greg Brzezinka (@agentGreg).
 

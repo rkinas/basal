@@ -30,6 +30,8 @@ answers, and triage with a confidence threshold that sends uncertain cases to a 
 Install the server and start a model, one of three ways. Each starts
 [basal-3.0-mini](https://huggingface.co/Remek/basal-3.0-mini) on port 8000.
 
+The server's package is `basal-engine`: `pip install basal` installs an unrelated project of that name.
+
 **NVIDIA GPU** (Linux, a driver for CUDA 12.8 or newer, Python 3.10 to 3.13 in a fresh virtual environment):
 
 ```bash

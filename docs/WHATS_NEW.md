@@ -1,8 +1,9 @@
 # What is new in basal 3.0.4
 
 Released [[DAY]] December 2026. Serving for the basal-cortex 1.0 looped models, chat beside the decisions on one port
-(experimental), and fixes for Apple Silicon and the router. Every other model, and every looped checkpoint without the
-new files listed below, is served as in 3.0.3. The [release notes](RELEASE_NOTES_3_0_4.md).
+(experimental), and fixes for Apple Silicon, the state cache with `--llama-graph on` and the router. Every other model,
+and every looped checkpoint without the new files listed below, is served as in 3.0.3. The
+[release notes](RELEASE_NOTES_3_0_4.md).
 
 - **Looped models with learned controllers: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
   `--mode fp8`). basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read, and
@@ -77,6 +78,23 @@ new files listed below, is served as in 3.0.3. The [release notes](RELEASE_NOTES
   - torch 2.14.1 and 2.15.0 read every row, and there, on the CPU, on CUDA and for every other model, nothing changes.
     `--mode mlx` reads them whole (MLX 0.32.4). Contributed by Greg Brzezinka (@agentGreg),
     [#153](https://github.com/rkinas/basal/pull/153).
+- **`--llama-graph on` with `--state-cache-gb` no longer fails on cached or long states** (Llama models read one way,
+  the CUDA graph engine). A cached state continued, and a shared prompt whose state is longer than one forward can take
+  (the server prints the limit at start-up: "states beyond N tokens are prefilled in chunks"), are prefilled in parts.
+  Every part after the first raised an error, an HTTP 500, and with a small `--graph-memory-gb` the server did not
+  start. Those parts now run as on the Gemma 4 graph engine and decide as one forward does (on an RTX PRO 6000: the
+  same 15 decisions, probabilities within 5e-4). The basal-3.0 models read two-way, which takes no state cache, and
+  were not affected. Found and fixed by Miłosz Kucharski (@Butterski), in
+  [#167](https://github.com/rkinas/basal/pull/167).
+- **`--mode eager` on Apple Silicon gives back the memory a long request freed.** The MPS allocator kept every block
+  a request freed: with basal-omni-2.0-max each 10k-token request added about 3 GB, until MPS ran out of memory and
+  every later request got HTTP 503 (reported on an M5 Ultra, torch 2.14.1). After a call that leaves more than
+  2 GiB of freed blocks, the server now runs gc and hands them back (`torch.mps.empty_cache()`), after the forward,
+  so the answers do not change. basal-omni-2.0-nano on an M4 Pro, 10k-token requests: 7.8 GB instead of 12 GB,
+  the same answers and speed; short requests stay under the bound and release nothing. Reported by @suchysuchar,
+  [#162](https://github.com/rkinas/basal/issues/162).
+- **The Claude Code plugin's marketplace entry gives the plugin's version** (it said 2.5.0). Reported by
+  @suchysuchar, [#164](https://github.com/rkinas/basal/issues/164).
 - **Correct cascade fallback provenance** (`basal-router`): fallback after one escalation names the model that produced
   the replaced basal answer, or null if no model was reported, without changing ordinary cascade response fields.
   Contributed by Paweł Kiszczak (@pawelkiszczak), [#152](https://github.com/rkinas/basal/pull/152).
