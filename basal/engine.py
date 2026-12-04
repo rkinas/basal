@@ -2832,13 +2832,13 @@ class GraphBackend(EagerBackend):
             e = min(L, s + self.CHUNK)
             n = e - s
             ids = self._to_dev(torch.tensor([tokens[s:e]]))
-            ro = self._to_dev(torch.tensor([[n - 1]])) if self.gemma is not None else None
+            ro = self._to_dev(torch.tensor([[n - 1]])) if self.gemma is not None or self.llama is not None else None
             out_kv = [(kb[:, :, c: c + n], vb[:, :, c: c + n]) for (kb, vb), c in zip(bufs, cur)]
             if s == 0:  # from position 0: a plain causal forward
                 out = self._forward(ids, out_kv, ro)
             else:  # the chunk as one block of a trie over the keys / values before it: positions continue from s
                 pos = self._to_dev(torch.arange(s, e)[None])
-                if self.flex and self.gemma is not None:
+                if self.flex and (self.gemma is not None or self.llama is not None):  # (LlamaGraph: a TreeMask only)
                     mask = self._tree_mask(np.zeros((1, n), dtype=np.int64), [[-1]], [s], n)
                 else:
                     m2 = self._mask_from_seg(self._to_dev(torch.zeros((1, n), dtype=torch.long)), [[-1]])

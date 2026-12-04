@@ -468,3 +468,52 @@ if __name__ == "__main__":
         test_graph_options_off_preserves_300_and_on_unlocks_llama(Path(td))
         print("PASS: test_graph_options_off_preserves_300_and_on_unlocks_llama")
     print("ALL TESTS PASSED")
+
+
+def _continue_cpu_backend(m):
+    """test_graph_backend_cpu_flat_and_state_cache_and_cli_parser's CPU GraphBackend, for _continue and _plain_hidden."""
+    lg = LlamaGraph(m, compile=False, merge=True)
+    be = GraphBackend.__new__(GraphBackend)
+    be.model, be.tok, be.dev = m, SimpleNamespace(pad_token_id=0), torch.device("cpu")
+    be.llama, be.gemma, be.gdn, be.lean, be.varloop_graph = lg, None, None, None, None
+    be.flex, be.graphs, be._staging, be.prefix = True, {}, None, None
+    be.two_way, be.pb, be.state_cache = None, None, None
+    be.PLAIN_LENS = be.LENS = be.SUFFIX_LENS = (4,)
+    be.TREE_ROWS = be.BATCHES = (1,)
+    be.SUFFIX, be.one_forward = 4, 1 << 30
+    be.kv_shapes = [(lg.Hkv, lg.d)] * len(lg.layers)
+    be.fwd, be.fwd_sfx = lg.forward, lg.forward_suffix
+    return be
+
+
+def test_continue_in_chunks_and_over_a_cached_state():
+    """_continue with LlamaGraph (--llama-graph on): a state in chunks of CHUNK tokens, each over the keys / values
+    before it, and a state continued from its cached first tokens run pass 2 with a TreeMask (LlamaGraph.forward_suffix
+    takes no dense mask: in 3.0.3, with --state-cache-gb on a model read one way, a cached state continued or a shared
+    root longer than one_forward raised ValueError, an HTTP 500); the last hidden state equals one forward of the state.
+    Found by Butterski (public PR #167)."""
+    m = make_bielik("mini")
+    be = _continue_cpu_backend(m)
+    be.CHUNK = 4
+    tokens = torch.randint(3, 61, (14,), generator=torch.Generator().manual_seed(9)).tolist()
+    with torch.no_grad():
+        ref = m.model(input_ids=torch.tensor([tokens])).last_hidden_state[0, -1]
+    _, h = be._continue(tokens)
+    assert torch.allclose(h, ref, atol=1e-5), (h - ref).abs().max()
+    kv6, _ = be._continue(tokens[:6])
+    _, h2 = be._continue(tokens, prefix=kv6, m=6)
+    assert torch.allclose(h2, ref, atol=1e-5), (h2 - ref).abs().max()
+
+
+def test_single_prompt_longer_than_one_forward_runs_in_chunks():
+    """A single prompt read one way beyond one_forward through _plain_hidden -> _continue with LlamaGraph: its readout
+    equals one forward of the prompt. (Serving runs LlamaGraph's single prompts in flat rows, not here: this keeps the
+    chunked path right for any caller.)"""
+    m = make_bielik("mini")
+    be = _continue_cpu_backend(m)
+    be.CHUNK, be.one_forward = 4, 8
+    tokens = torch.randint(3, 61, (14,), generator=torch.Generator().manual_seed(11)).tolist()
+    with torch.no_grad():
+        ref = m.model(input_ids=torch.tensor([tokens])).last_hidden_state[0, -1]
+    h = be._plain_hidden([_Rows(GraphBackend._pack([tokens]))], [0])
+    assert h.shape[0] == 1 and torch.allclose(h[0], ref, atol=1e-5), (h[0] - ref).abs().max()
