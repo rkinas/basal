@@ -167,3 +167,30 @@ def test_finetune_refuses_before_writing(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit, match="model.embed_tokens_per_layer"):
         finetune.main(args + ["--force"])
     assert (out / "heldout.jsonl").read_text() == "kept"
+
+
+def test_eager_backend_gives_the_mps_cache_back_after_a_large_call(monkeypatch):
+    """--mode eager on MPS: after a call, the allocator's freed blocks go back to the system when they are over
+    MPS_CACHE_BYTES (gc first), and not otherwise, nor on another device (a public report: basal-omni-2.0-max grew by
+    ~3 GB per 10k-token request until MPS ran out of memory; basal-omni-2.0-nano, torch 2.13.0, M4 Pro: 12 GB -> 7.8 GB
+    after 10k-token requests, the same answers, short requests release nothing)."""
+    import gc
+
+    calls, mem = [], {"driver": 0, "live": 0}
+    monkeypatch.setattr(torch.mps, "driver_allocated_memory", lambda: mem["driver"])
+    monkeypatch.setattr(torch.mps, "current_allocated_memory", lambda: mem["live"])
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: calls.append("empty"))
+    monkeypatch.setattr(gc, "collect", lambda *a: calls.append("gc") or 0)
+    be = EagerBackend.__new__(EagerBackend)
+    be.dev = "mps"
+    mem.update(driver=12 << 30, live=10 << 30)  # 2 GiB freed: not over the bound
+    be._mps_release()
+    assert calls == []
+    mem.update(driver=16 << 30, live=10 << 30)  # 6 GiB freed
+    be._mps_release()
+    assert calls == ["gc", "empty"]
+    calls.clear()
+    for dev in ("cpu", "cuda:0"):
+        be.dev = dev
+        be._mps_release()
+    assert calls == []

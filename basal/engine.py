@@ -368,12 +368,29 @@ class EagerBackend(Capable):
     # GPU memory and fail its requests)
     CHUNK = 2048
     MAX_BATCH_TOKENS = 16384
+    # MPS: the freed blocks the allocator may keep after a call (its driver memory beyond the live tensors). It keeps
+    # every block a request freed, and on Apple Silicon these did not come back: basal-omni-2.0-max in --mode eager
+    # grew by ~3 GB with each 10k-token request until MPS ran out of memory (M5 Ultra, torch 2.14.1, 3 Dec 2026).
+    # A short request keeps less than this, so it pays nothing (releasing after each one cost ~50 ms in 0.7 s).
+    MPS_CACHE_BYTES = 2 << 30
+
+    def _mps_release(self):
+        """After a call on MPS: the allocator's freed blocks back to the system when they are over MPS_CACHE_BYTES
+        (gc first, for tensors held in reference cycles). The answers do not change: it runs after the forward."""
+        if torch.device(self.dev).type != "mps":  # (a string here: "mps", "cuda:0", "cpu")
+            return
+        if torch.mps.driver_allocated_memory() - torch.mps.current_allocated_memory() > self.MPS_CACHE_BYTES:
+            gc.collect()
+            torch.mps.empty_cache()
 
     def run(self, prompts, ids_list):
         if self.g4 is not None or self.varloop is not None:
             return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
         with self.lock:
-            return self._run(prompts, ids_list)
+            try:
+                return self._run(prompts, ids_list)
+            finally:
+                self._mps_release()
 
     @torch.no_grad()
     def run_media(self, msgs_list, ids_list, images, audio, max_soft_tokens, max_tokens=None):
@@ -404,6 +421,7 @@ class EagerBackend(Capable):
                     feats = self.g4.media_features(encs[0][0])
                     hid = self.g4.hidden([[e["input_ids"][0].tolist() for e, _, _ in encs]], media=feats)[0]
                     ps = self._codes(torch.stack(hid).float(), ids_list)
+                    self._mps_release()
                 return [(p, n, n_media) for p, (_, n, n_media) in zip(ps, encs)]
             out = []
             for (enc, n, n_media), lid in zip(encs, ids_list):
@@ -412,6 +430,7 @@ class EagerBackend(Capable):
                 with self.lock:
                     self._forward(**x, logits_to_keep=1)
                     p = self._codes(self._head_in[:, -1, :].float(), [lid])[0]
+                    self._mps_release()
                 out.append((p, n, n_media))
             return out
 
@@ -473,12 +492,19 @@ class EagerBackend(Capable):
     def run_shared(self, groups, policy=None):
         if self.varloop is not None:
             with self.lock, torch.no_grad():
-                return self.varloop.run_groups([(self.encode(g[0]), g[1]) for g in groups])
+                try:
+                    return self.varloop.run_groups([(self.encode(g[0]), g[1]) for g in groups])
+                finally:
+                    self._mps_release()
         if self.g4 is not None:  # Gemma 4: the shared prefix of each group once (SOAM)
             with self.lock, torch.no_grad():
-                kw = dict(cuts=[g[2] if len(g) > 2 else None for g in groups]) if self.g4.prefix else {}
-                hid = self.g4.hidden([self.encode(g[0]) for g in groups], **kw)
-                flat = self._codes(torch.stack([h for g in hid for h in g]).float(), [x for g in groups for x in g[1]])
+                try:
+                    kw = dict(cuts=[g[2] if len(g) > 2 else None for g in groups]) if self.g4.prefix else {}
+                    hid = self.g4.hidden([self.encode(g[0]) for g in groups], **kw)
+                    flat = self._codes(torch.stack([h for g in hid for h in g]).float(),
+                                       [x for g in groups for x in g[1]])
+                finally:
+                    self._mps_release()
         else:
             flat = self.run([p for g in groups for p in g[0]], [x for g in groups for x in g[1]])
         return _split(flat, groups)
