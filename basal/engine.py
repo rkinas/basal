@@ -821,9 +821,9 @@ def nvfp4_refused():
         return "--mode nvfp4 needs a CUDA GPU of compute capability 10.0 or newer (Blackwell)"
     cc = torch.cuda.get_device_capability()
     if tuple(cc) < (10, 0):
+        other = "--mode fp8 or --mode fast (bf16)" if tuple(cc) >= (8, 9) else "--mode fast (bf16)"
         return (f"--mode nvfp4 needs a GPU of compute capability 10.0 or newer (Blackwell) for its FP4 matrix "
-                f"multiplies; {torch.cuda.get_device_name()} is sm_{cc[0]}{cc[1]}. Serve with --mode fp8 or --mode fast "
-                "(bf16) on this GPU")
+                f"multiplies; {torch.cuda.get_device_name()} is sm_{cc[0]}{cc[1]}. Serve with {other} on this GPU")
     return None
 
 # block FP8 (basal-omni): the first and the last this many decoder layers keep bf16 weights (--fp8-bf16-layers)
@@ -2138,8 +2138,10 @@ class GraphBackend(EagerBackend):
         self.graphs = {}
         if warm and not (self.varloop_graph is not None and self.llama is None):
             self.warm()  # (sets one_forward before its long-shape warm-up)
-        # (a looped Gemma 4 model is not captured: VarLoopGemma4Graph runs eagerly, dense or MoE, since its early exit
-        # picks the rows of the second pass from the first pass's answers, on the host)
+        # (a looped Gemma 4 model is not warmed up. Its single-prompt units run forward_with_exit eagerly, dense or MoE:
+        # the early exit picks the rows of the second pass from the first pass's answers, on the host. With V6/V7
+        # controllers (basal-cortex 1.0) prefix sharing is off, so every unit runs that way; without them, units with
+        # a shared prompt capture their tree / suffix graphs on first use)
         if not (warm and self.__dict__.get("one_forward")):
             self.one_forward = self._one_forward_tokens()
         self._shape_line()
@@ -5019,7 +5021,7 @@ class MLXBackend(Capable):
                                  "--mlx-forward metal on a supported Llama / Bielik decoder (head_dim 64 or 128)")
         if self._metal and self.state_cache is not None:
             # a cached continuation runs the prefix / past-key Metal kernels, the uncached request the packed row
-            # (flat_soam_attn), and _uncut pads only the matmuls and MLX's attention: not bit for bit (a 2-layer bf16
+            # (MLX's masked attention up to STEEL_FLAT_TOKENS, flat_soam_attn above): not bit for bit (a 2-layer bf16
             # test model: up to 9e-4 in probability; float32: 4e-7)
             print("basal: --mlx-forward metal with --state-cache-gb / --prefix-cache: an answer over a cached state can "
                   "differ from the uncached one by rounding (not bit for bit); --mlx-forward basal keeps it bit for bit",
@@ -5544,7 +5546,8 @@ class MLXBackend(Capable):
             grp = mx.array(grp_l, dtype=mx.int32)
             seg = mx.array(seg_l, dtype=mx.int32)
             ro = mx.array(ro_l, dtype=mx.int32)
-            bb = ma.compute_block_bounds(grp_l, seg_l, two_way=True)
+            bb = (None if len(ids_l) <= self.fwd.STEEL_FLAT_TOKENS  # (read only above it, by flat_soam_attn)
+                  else ma.compute_block_bounds(grp_l, seg_l, two_way=True))
             h = self.fwd.hidden_flat(ids, pos, grp, seg, ro, bb, two_way=True)
             for k, p in zip(chunk, self._letters(h, [lids[k] for k in chunk])):
                 res[k] = p

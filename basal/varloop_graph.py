@@ -1962,7 +1962,8 @@ class VarLoopGemma4Graph:
 
     @staticmethod
     def _active_indices(B: int, L: int, ro: torch.Tensor | None, twl: torch.Tensor | None = None):
-        """Return 1D flat indices of non-padding tokens when B > 1 has right-padding, else None."""
+        """Return 1D flat indices of non-padding tokens when B > 1 has right-padding, else None. Only MoE layers read them (the
+        callers ask only when the model has one): on a dense model they would cost two host syncs for nothing."""
         if B <= 1 or ro is None:
             return None
         max_pos = ro.amax(dim=1)
@@ -2684,7 +2685,7 @@ class VarLoopGemma4Graph:
                 p_used[idx_d] = T
                 d_rope = {t: (c[idx_d], s[idx_d]) for t, (c, s) in rope_ws.items()}
                 d_masks = {k: (v[idx_d] if isinstance(v, torch.Tensor) else v) for k, v in masks_ws.items()}
-                d_act = self._active_indices(n_d, L_ws, ro[idx_d], tw_d) if rc.skip_pad else None
+                d_act = self._active_indices(n_d, L_ws, ro[idx_d], tw_d) if rc.skip_pad and self._has_moe else None
                 hc_d = self.v6v7.format_for_coda(f_hc, hist_d, T - 1) if self.v6v7 is not None else f_hc
                 for ii in range(lc.n_coda):
                     ph = lc.n_prelude + lc.n_core + ii
@@ -2715,7 +2716,7 @@ class VarLoopGemma4Graph:
                     idx_e = (~need_d).nonzero(as_tuple=False).squeeze(-1)
                     e_rope = {t: (c[idx_e], s[idx_e]) for t, (c, s) in rope_ws.items()}
                     e_masks = {k: (v[idx_e] if isinstance(v, torch.Tensor) else v) for k, v in masks_ws.items()}
-                    e_act = self._active_indices(int(idx_e.shape[0]), L_ws, ro[idx_e], twl[idx_e] if twl is not None else None) if rc.skip_pad else None
+                    e_act = self._active_indices(int(idx_e.shape[0]), L_ws, ro[idx_e], twl[idx_e] if twl is not None else None) if rc.skip_pad and self._has_moe else None
                     hc_e = hc1_ws[idx_e]
                     for ii in range(lc.n_coda):
                         ph = lc.n_prelude + lc.n_core + ii
@@ -2734,7 +2735,7 @@ class VarLoopGemma4Graph:
         pos = torch.arange(L, device=ids.device)[None].expand(B, L)
         h0 = self.lm.embed_tokens(ids)
         masks = self._plain_masks(B, L, ids.device, twl=twl)
-        active_idx = self._active_indices(B, L, ro, twl=twl) if rc.skip_pad else None
+        active_idx = self._active_indices(B, L, ro, twl=twl) if rc.skip_pad and self._has_moe else None
         rope_ctx = {t: self.lm.rotary_emb(h0, pos, t) for t in set(self.types)}
 
         # Prelude + Pass 1
@@ -2788,7 +2789,7 @@ class VarLoopGemma4Graph:
                 d_prev = None
                 sub_rope = {t: (c[idx], s[idx]) for t, (c, s) in rope_ctx.items()}
                 sub_masks = {k: (v[idx] if isinstance(v, torch.Tensor) else v) for k, v in masks.items()}
-                sub_active = self._active_indices(int(idx.shape[0]), L, ro[idx], twl[idx] if twl is not None else None) if rc.skip_pad else None
+                sub_active = self._active_indices(int(idx.shape[0]), L, ro[idx], twl[idx] if twl is not None else None) if rc.skip_pad and self._has_moe else None
                 for pass_idx in range(1, T):
                     sub_h_prev = sub_h
                     v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1_ref, lc.rms_eps)
@@ -2854,7 +2855,7 @@ class VarLoopGemma4Graph:
                     idx_e = (~need_deep).nonzero(as_tuple=False).squeeze(-1)
                     e_rope = {t: (c[idx_e], s[idx_e]) for t, (c, s) in rope_ctx.items()}
                     e_masks = {k: (v[idx_e] if isinstance(v, torch.Tensor) else v) for k, v in masks.items()}
-                    e_act = self._active_indices(int(idx_e.shape[0]), L, ro[idx_e], twl[idx_e] if twl is not None else None) if rc.skip_pad else None
+                    e_act = self._active_indices(int(idx_e.shape[0]), L, ro[idx_e], twl[idx_e] if twl is not None else None) if rc.skip_pad and self._has_moe else None
                     h_cd_e = h_core[idx_e]
                     for i in range(lc.n_coda):
                         phys = lc.n_prelude + lc.n_core + i
@@ -2909,7 +2910,7 @@ class VarLoopGemma4Graph:
         sub_rope = {t: (c[idx], s[idx]) for t, (c, s) in rope_ctx.items()}
         sub_masks = {k: (v[idx] if isinstance(v, torch.Tensor) else v) for k, v in masks.items()}
         sub_ro = ro[idx]
-        sub_active = self._active_indices(int(idx.shape[0]), L, sub_ro, twl[idx] if twl is not None else None) if rc.skip_pad else None
+        sub_active = self._active_indices(int(idx.shape[0]), L, sub_ro, twl[idx] if twl is not None else None) if rc.skip_pad and self._has_moe else None
         for pass_idx in range(1, T):
             sub_h_prev = sub_h
             v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1_ref, lc.rms_eps)

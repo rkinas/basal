@@ -25,8 +25,8 @@ and every looped checkpoint without the new files listed below, is served as in 
   two-way, that means one full read per question, with `--prefix-cache` and the state cache off; the server says so
   at start-up.
   The basal-cortex 1.0 models read two-way and batch the questions on a state as before.
-  In the CUDA graph engine a looped Gemma 4 model runs its layers without CUDA graphs: the early exit picks the
-  questions of the second pass from the first pass's answers.
+  In the CUDA graph engine basal-cortex 1.0 runs its looped layers without CUDA graphs: the early exit picks the
+  questions of the second pass from the first pass's answers, on the CPU.
   Under concurrent load, a question near the 0.88 threshold can take one pass in one batch and two in another, so
   its answer can move further with the batch than with a model that has no early exit. `--deterministic` makes every
   answer independent of the batch, at 39–48% lower throughput with 8 concurrent clients on an RTX PRO 6000.

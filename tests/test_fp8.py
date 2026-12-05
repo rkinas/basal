@@ -105,6 +105,10 @@ def test_nvfp4_refused_below_blackwell(monkeypatch):
         assert why and f"is sm_{cc[0]}{cc[1]}" in why and "--mode fp8" in why
         with pytest.raises(ValueError, match="needs a GPU of compute capability 10.0"):
             engine.graph_options("/nonexistent", quant="nvfp4")
+    for cc in ((8, 6), (8, 0)):  # (an A100 or an RTX 3090 is not sent to --mode fp8, which refuses it too)
+        monkeypatch.setattr(engine.torch.cuda, "get_device_capability", lambda *_, c=cc: c)
+        why = engine.nvfp4_refused()
+        assert why and "--mode fast" in why and "--mode fp8" not in why
     for cc in ((10, 0), (12, 0), (12, 1)):
         monkeypatch.setattr(engine.torch.cuda, "get_device_capability", lambda *_, c=cc: c)
         assert engine.nvfp4_refused() is None
