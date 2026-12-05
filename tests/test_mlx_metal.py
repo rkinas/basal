@@ -442,6 +442,8 @@ def test_metal_state_cache_equals_the_uncached_answers_to_rounding(tmp_path, cap
     """--mlx-forward metal with a state cache: the metal forward is built (head_dim 64), the answers over a cached state
     equal the uncached ones to rounding, not bit for bit (other Metal kernels: past keys / values instead of the packed
     row; a 2-layer bf16 model differed by up to 9e-4), and the start-up says so. The basal forward stays bit for bit."""
+    pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
     import random
     m = _tiny_llama(tmp_path, H=12, Hkv=2, D=64, bias=True)
     m.to(dtype).save_pretrained(tmp_path)
