@@ -365,7 +365,7 @@ def test_legacy_signature_distinguishes_a_new_whole_root_deployment(tmp_path):
 
 
 def test_a_file_from_before_varloop_contrast_omega_is_compared_not_refused_as_invalid(tmp_path):
-    """A 3.0.3 rules file lacks varloop_contrast_omega (added in 3.0.4): it reads as null, the value of every server
+    """A 3.0.3 rules file lacks varloop_contrast_omega (added in 3.0.5): it reads as null, the value of every server
     before it, so the file loads and is refused for the field that differs (engine_version for a 3.0.3 file), not as
     an invalid file."""
     path = rules_file(tmp_path / "old.json")

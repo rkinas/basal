@@ -1,6 +1,6 @@
 """V6 (`v6_controller.safetensors`) and V7 (`v7_controller.safetensors`: MoLE + Side-Branch
 WrapUpExitBridge + CodaEntryLoRA) recurrent loop controllers and WorkSet v2 salience selection
-for VarLoop checkpoints (basal-engine 3.0.4)."""
+for VarLoop checkpoints (basal-engine 3.0.5)."""
 from __future__ import annotations
 
 import math

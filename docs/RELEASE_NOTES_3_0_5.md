@@ -1,10 +1,10 @@
-# basal 3.0.4 release notes
+# basal 3.0.5 release notes
 
-basal 3.0.4 follows 3.0.3. It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni on Apple Silicon and the state cache with `--llama-graph on`. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-304) lists every change. Nothing changes when upgrading from 3.0.3: `pip install -U "basal-engine[fp8]"`.
+basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni on Apple Silicon and the state cache with `--llama-graph on`. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-305) lists every change. Nothing changes when upgrading from 3.0.3: `pip install -U "basal-engine[fp8]"`.
 
 ## Looped models: basal-cortex 1.0
 
-basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read and decide per question whether the second pass is needed. basal-engine 3.0.4 sets them up from their own files, with no option or environment variable to set:
+basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read and decide per question whether the second pass is needed. basal-engine 3.0.5 sets them up from their own files, with no option or environment variable to set:
 
 - **Early exit:** a question the first pass answers with confidence skips the second pass.
 - **Second pass:** reads only the end of the prompt and the most salient tokens of the state again.
@@ -15,7 +15,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 
 ## Chat beside the decisions (experimental)
 
-`--chat sidecar` serves `POST /v1/chat/completions` on the same port as the decisions, answered by vLLM's OpenAI server on the chat model you name. basal-serve starts the chat server, keeps it on 127.0.0.1 and guards its route with its own `--api-key`. Off by default; [SERVING](SERVING.md#chat-beside-the-decisions-304-experimental) covers the chat models' tool-call and reasoning options.
+`--chat sidecar` serves `POST /v1/chat/completions` on the same port as the decisions, answered by vLLM's OpenAI server on the chat model you name. basal-serve starts the chat server, keeps it on 127.0.0.1 and guards its route with its own `--api-key`. Off by default; [SERVING](SERVING.md#chat-beside-the-decisions-305-experimental) covers the chat models' tool-call and reasoning options.
 
 ## Fixes
 

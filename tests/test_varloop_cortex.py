@@ -1,4 +1,4 @@
-"""Unit tests for VarLoop 3.0.4 extensions: Had.16.3 + A_16 W4A16 lattice packing,
+"""Unit tests for VarLoop 3.0.5 extensions: Had.16.3 + A_16 W4A16 lattice packing,
 V6/V7 recurrent loop controllers, WorkSet v2 salience selection, Post-Coda Clean-RMS LoopCD,
 CoreGateProbe, PackedPass2LoRA, and V6/U1-A16 auto-defaults with env-var overrides."""
 from __future__ import annotations

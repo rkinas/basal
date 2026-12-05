@@ -1,4 +1,4 @@
-"""High-performance GPU Graph Engines for VarLoop looped transformers (basal-engine 3.0.4):
+"""High-performance GPU Graph Engines for VarLoop looped transformers (basal-engine 3.0.5):
 
 1. VarLoopLlamaGraph (Llama, e.g. 60L = 15 + (15 + 15) * T + 15, biased GQA-8):
    - Reuses basal/llama_attn.py (pure-Triton metadata attention: plain causal, two_way, Single-Pass Flat SOAM
@@ -221,7 +221,7 @@ def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb
 
 
 class VarLoopLlamaGraph:
-    """Pure-Triton VarLoop Llama GPU Graph Engine (basal-engine 3.0.4).
+    """Pure-Triton VarLoop Llama GPU Graph Engine (basal-engine 3.0.5).
 
     Drop-in compatible with GraphBackend's LlamaGraph interface (`forward`, `forward_flat`, `forward_compact`,
     `forward_suffix`) plus Coda-Lens early exit (`forward_with_exit`, `forward_flat_with_exit`).

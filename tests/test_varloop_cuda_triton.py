@@ -1,4 +1,4 @@
-"""CUDA / Triton numerical parity tests for 3.0.4 VarLoop kernels (#975, #979):
+"""CUDA / Triton numerical parity tests for 3.0.5 VarLoop kernels (#975, #979):
   - gemma4_rms (weighted & unweighted)
   - attn512_twoway (causal & two-way bidirectional prefix, D=256 and D=512, GQA)
   - workset_gqa_attn (causal, sliding window, and two-way bidirectional prefix, GQA)

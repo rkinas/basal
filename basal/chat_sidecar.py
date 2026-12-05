@@ -1,4 +1,4 @@
-"""Chat beside the decisions (3.0.4, experimental, opt-in): --chat sidecar serves POST /v1/chat/completions on
+"""Chat beside the decisions (3.0.5, experimental, opt-in): --chat sidecar serves POST /v1/chat/completions on
 basal-serve's port, next to /v1/systemone and the other decision routes.
 
 The chat runs on vLLM's OpenAI server in its own process (its own Python, --chat-python, and its share of the GPU's

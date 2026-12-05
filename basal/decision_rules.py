@@ -181,7 +181,7 @@ def schema_hash(item):
 
 
 # signature fields added after files were written: a file without one was written by a server where it was this value
-# (state_cache_match: incremental state matching; varloop_contrast_omega: none before 3.0.4)
+# (state_cache_match: incremental state matching; varloop_contrast_omega: none before 3.0.5)
 ADDED_FIELDS = {"state_cache_match": None, "varloop_contrast_omega": None, "varloop_options": None}
 
 

@@ -1,6 +1,6 @@
 """One version everywhere: the package, the Python client (basal-sdk), the Claude Code plugin and the TypeScript client
 are released together, so a release that bumps basal/__init__.py and pyproject.toml must bump the others too (they
-lagged at 2.5.0 in 2.5.3, and the plugin's marketplace entry until 3.0.4). basal-engine requires basal-sdk at exactly its own version, and in this tree nothing else
+lagged at 2.5.0 in 2.5.3, and the plugin's marketplace entry until 3.0.5). basal-engine requires basal-sdk at exactly its own version, and in this tree nothing else
 checks that pin: uv takes the workspace member clients/python whatever its version, while an install from PyPI would
 look for basal-sdk of the pinned one."""
 import json

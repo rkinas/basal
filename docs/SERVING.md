@@ -308,9 +308,9 @@ benchmarking a GPU.
 - `--chat-classify on` (3.0; off by default) also serves `POST /v1/chat/completions` for an LLM gateway's
   classification prompt ("pick 1..n, or 0 if none fits"): one `choice` decision over the numbered list, answered as
   a chat completion whose message is the chosen number ([API.md](API.md#a-gateways-classification-prompt-post-v1chatcompletions-30)).
-- `--chat sidecar` (3.0.4, experimental; off by default) also serves chat on this port, `POST /v1/chat/completions`
+- `--chat sidecar` (3.0.5, experimental; off by default) also serves chat on this port, `POST /v1/chat/completions`
   with tool calls and reasoning, from a chat model of your choice in a second process:
-  [Chat beside the decisions](#chat-beside-the-decisions-304-experimental).
+  [Chat beside the decisions](#chat-beside-the-decisions-305-experimental).
 - `--log-decisions file.jsonl` appends one line per request with the served probabilities (a propensity log, for later
   use of production feedback): `ts`, `model`, `request_sha256`, `reviewed` (null, for your feedback) and per question
   its `type`, answer, `probabilities` and `confidence`. Each line is strict JSON: a NaN or infinite number is written
@@ -862,7 +862,7 @@ Like the router's `/metrics`, its page and its own numbers are open to whoever r
 before it shows anything. With replicas started with `--api-keys`, the page asks for a key for their parts: it stays
 in that browser tab and goes to the router, which passes it on to the replicas.
 
-## Chat beside the decisions (3.0.4, experimental)
+## Chat beside the decisions (3.0.5, experimental)
 
 `--chat sidecar` serves chat and decisions on one port: `POST /v1/chat/completions` (OpenAI's chat completions, with
 tool calls, reasoning and streaming) next to `/v1/systemone` and the other decision routes. The chat comes from vLLM's

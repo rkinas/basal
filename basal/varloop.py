@@ -1,4 +1,4 @@
-"""Variable-Depth Looped Transformer (VarLoop) core support (basal-engine 3.0.4).
+"""Variable-Depth Looped Transformer (VarLoop) core support (basal-engine 3.0.5).
 
 Supports both target VarLoop architectures using the exact on-disk checkpoint format:
   - Standard HF weights (config.json, model*.safetensors, tokenizer)

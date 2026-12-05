@@ -1,4 +1,4 @@
-"""Golden 3.0.3 (1081637d) parity & gate regression guards for VarLoop checkpoints without 3.0.4 extensions (#966/#979)."""
+"""Golden 3.0.3 (1081637d) parity & gate regression guards for VarLoop checkpoints without 3.0.5 extensions (#966/#979)."""
 from __future__ import annotations
 
 import copy

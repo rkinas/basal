@@ -1,13 +1,13 @@
-# What is new in basal 3.0.4
+# What is new in basal 3.0.5
 
 Released [[DAY]] December 2026. Serving for the basal-cortex 1.0 looped models, chat beside the decisions on one port
 (experimental), and fixes for Apple Silicon, the state cache with `--llama-graph on` and the router. Every other model,
 and every looped checkpoint without the new files listed below, is served as in 3.0.3. The
-[release notes](RELEASE_NOTES_3_0_4.md).
+[release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an internal build and was not published: 3.0.5 follows 3.0.3.
 
 - **Looped models with learned controllers: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
   `--mode fp8`). basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read, and
-  decide per question whether the second pass is needed. 3.0.4 serves the files they ship, and when a checkpoint has
+  decide per question whether the second pass is needed. 3.0.5 serves the files they ship, and when a checkpoint has
   them it applies the settings the model was calibrated with, with no option or environment variable to set:
   - `core_gate_head.safetensors`: a question the first pass already answers with confidence (0.88 or more) skips the
     second pass;
@@ -61,7 +61,7 @@ and every looped checkpoint without the new files listed below, is served as in 
   - The chat server listens on 127.0.0.1 only. basal-serve's `--api-key` guards the chat route, and requests to the
     chat server skip `HTTP_PROXY` and `ALL_PROXY`.
   - `--chat-vllm-args` passes options to vLLM's server, such as the chat model's tool-call and reasoning parsers
-    ([SERVING](SERVING.md#chat-beside-the-decisions-304-experimental)). It refuses the options basal-serve sets itself:
+    ([SERVING](SERVING.md#chat-beside-the-decisions-305-experimental)). It refuses the options basal-serve sets itself:
     `--host`, `--port`, `--uds` and `--api-key`, and the ones with a `--chat-*` flag.
 - **basal-omni mini answers on the Mac's GPU as on the CPU** (`--mode eager` and `--mode mps` on Apple Silicon, torch
   before 2.14.1). PyTorch MPS in torch 2.13.0 reads no row of an embedding table that starts at element 2**31 or

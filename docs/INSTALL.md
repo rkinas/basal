@@ -80,8 +80,8 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
   alone looks for basal-sdk on PyPI:
 
   ```bash
-  uv pip install "basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.4.tar.gz#subdirectory=clients/python" \
-      "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.4.tar.gz"
+  uv pip install "basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz#subdirectory=clients/python" \
+      "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz"
   ```
 - **Install torch first, from the CUDA 12.8 index.** A plain `pip install basal-engine` takes the newest torch from
   PyPI, which may be built for a newer CUDA than your GPU driver ("The NVIDIA driver on your system is too old"). The
@@ -306,8 +306,8 @@ release. Each release's image is published on ghcr.io (`:3` follows the latest 3
 model.
 
 ```bash
-docker pull ghcr.io/rkinas/basal-serve:3.0.4
-docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.4 \
+docker pull ghcr.io/rkinas/basal-serve:3.0.5
+docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.5 \
     --model Remek/basal-2.0-4.5B --mode fast --template-prefix off
 ```
 
@@ -361,7 +361,7 @@ basal-serve --model Remek/basal-2.0-4.5B --mode vllm --port 8000          # --ma
 uv venv --python 3.12 --allow-existing ~/basal-sglang && source ~/basal-sglang/bin/activate
 uv pip install --prerelease=allow "sglang[srt]==0.5.21"
 uv pip install --no-deps "basal-engine"
-uv pip install "basal-sdk==3.0.4"   # the Python client (basal.client, presets, adapters) at the engine's version
+uv pip install "basal-sdk==3.0.5"   # the Python client (basal.client, presets, adapters) at the engine's version
 uv pip install starlette uvicorn httpx accelerate safetensors   # if missing
 basal-serve --model Remek/basal-2.0-4.5B --mode sglang --port 8000
 ```

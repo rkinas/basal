@@ -2230,7 +2230,7 @@ class GraphBackend(EagerBackend):
     def _varloop_graph_init(self, model_dir, merge, quant, compile, fp8_scaling="auto",
                             fp8_bf16_layers=FP8_BF16_LAYERS, varloop_passes=None, varloop_exit_tau=None,
                             varloop_contrast_omega=None, varloop_auto="auto", adapter=None):
-        """VarLoop GPU Graph Engine (3.0.4): supports both Llama and Gemma 4 (dense and MoE) models
+        """VarLoop GPU Graph Engine (3.0.5): supports both Llama and Gemma 4 (dense and MoE) models
         with fused Triton cross-loop gates, independent per-pass KV cache, two-way reading, adaptive early exit,
         WorkSet v2 active-token attention, and Rowwise-FP8 / Had.16.3+A16 W4A16 quantization."""
         from . import gemma4_graph, llama_graph as lg, llama_kernels, varloop_graph as vg
