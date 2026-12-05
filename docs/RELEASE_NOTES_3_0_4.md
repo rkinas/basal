@@ -20,6 +20,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 ## Fixes
 
 - **basal-omni mini on Apple Silicon** (`--mode eager` and `--mode mps`, torch before 2.14.1): the answers are now the CPU's. Contributed by Greg Brzezinka (@agentGreg).
+- **Looped models on other engines:** `--mode mlx`, the default on a Mac with mlx installed, served a looped model as its base model, without the loop. Every engine without a looped forward now refuses a looped model at start-up.
 - **The state cache with `--llama-graph on`** (Llama models read one way, `--state-cache-gb`): a cached state continued, or a shared prompt longer than one forward, failed with HTTP 500. It is now read in parts, as on the Gemma 4 engine. The basal-3.0 models read two-way and were not affected. Found and fixed by Miłosz Kucharski (@Butterski).
 - **`--mode eager` on Apple Silicon:** memory freed by a long request is given back, so the server no longer grows with each long request until MPS runs out of memory. Reported by @suchysuchar.
 - **basal-router:** cascade fallback names the model that produced the replaced answer. Contributed by Paweł Kiszczak (@pawelkiszczak).

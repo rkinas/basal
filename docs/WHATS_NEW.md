@@ -78,6 +78,13 @@ and every looped checkpoint without the new files listed below, is served as in 
   - torch 2.14.1 and 2.15.0 read every row, and there, on the CPU, on CUDA and for every other model, nothing changes.
     `--mode mlx` reads them whole (MLX 0.32.4). Contributed by Greg Brzezinka (@agentGreg),
     [#153](https://github.com/rkinas/basal/pull/153).
+- **A looped model is no longer served without its loop.** A VarLoop checkpoint's `config.json` and weights are its
+  base model's, and only the eager and CUDA graph engines checked for one: `--mode mlx`, the default on a Mac with
+  mlx installed, served a looped model as its base model without a word, as did `--mode mps` a looped Llama model.
+  Every engine without a looped forward (MLX, MPS, vLLM, SGLang, GGUF, Ollama, llama.cpp, Strix Halo, TPU) and
+  `--mode fast-exit` now refuse a looped model at start-up, before any weights are downloaded. Without `--mode`, a
+  looped model gets `--mode eager` where the default engine has no looped forward: it serves a looped model without
+  a V6/V7 controller and refuses the basal-cortex 1.0 models, which need an NVIDIA GPU.
 - **`--llama-graph on` with `--state-cache-gb` no longer fails on cached or long states** (Llama models read one way,
   the CUDA graph engine). A cached state continued, and a shared prompt whose state is longer than one forward can take
   (the server prints the limit at start-up: "states beyond N tokens are prefilled in chunks"), are prefilled in parts.

@@ -55,7 +55,7 @@ from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFB
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
                      VLLM_PRESETS, VLLMBackend, default_device, fp8_refused, gdn_mps_refused, gemma_fast_kernels,
                      graph_options, modelopt_algo, modelopt_message, modelopt_refused, recurrent_layers,
-                     recurrent_refused, resolve, set_fp8_fast_accum)
+                     recurrent_refused, resolve, set_fp8_fast_accum, VARLOOP_KINDS, varloop_refused)
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
@@ -152,7 +152,8 @@ def default_mode(model=None, revision=None):
     stopped at "'Gemma4Model' object has no attribute 'layers'"). A model with recurrent-state layers gets eager on CUDA
     and Apple Silicon (mps refuses it; mlx serves Qwen3.5 only when asked, --mode mlx), except a Qwen3.5 model (Gated
     DeltaNet), which gets fast on the capabilities allowed by gdn_graph.default_fast with importable fla:
-    sm90 (checked on H100) and sm120 (checked on RTX 5060 Ti).
+    sm90 (checked on H100) and sm120 (checked on RTX 5060 Ti). A looped model (varloop.json) gets eager where the pick
+    has no looped forward (mlx, mps, tpu: varloop_refused).
 
     A ModelOpt checkpoint (the -FP8 / -NVFP4 repositories) is never given an engine that cannot read it
     (engine.MODELOPT_READERS): where the pick above is eager, mps, mlx or tpu, SystemExit names the modes that serve it
@@ -160,6 +161,8 @@ def default_mode(model=None, revision=None):
     with its FP8 weights unscaled, every answer wrong). Where it is fast, the CUDA graph engine reads its FP8 layers
     (and refuses what it cannot read at start-up)."""
     mode = _default_mode(model, revision)
+    if model is not None and MODES[mode][0] not in VARLOOP_KINDS and _varloop(model, revision):
+        mode = "eager"  # a looped model: the engines without a looped forward (mlx, mps, tpu) refuse it
     if model is not None and MODES[mode][0] not in ("graph", "exit"):
         algo = _modelopt(model, revision)
         if algo:
@@ -2514,6 +2517,8 @@ class Server:
         # start-up; GET /v1/capabilities, /v1/models and /metrics name the mode "fp8 (experimental)")
         experimental = getattr(a, "fp8_experimental", "off") == "on"
         self.fp8_experimental, self.mode_label, warning = False, None, None
+        if kind not in VARLOOP_KINDS and a.model is not None and _varloop(a.model, a.revision):
+            raise SystemExit(varloop_refused(a.model, a.mode))  # (from its metadata files, before any weights)
         if kind in ("graph", "exit"):  # before the weights are downloaded (mps: MPSBackend, when it shares prefixes)
             what = _recurrent(a.model, a.revision)
             gdn = bool(what) and _gdn(a.model, a.revision)

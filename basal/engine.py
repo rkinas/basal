@@ -784,6 +784,19 @@ def gdn_mps_refused(model):
             "CUDA")
 
 
+VARLOOP_KINDS = ("eager", "graph")  # the engines with a looped forward: VarLoopForward, the CUDA graph engine's
+
+
+def varloop_refused(model, mode):
+    """The refusal of an engine without a looped forward (MLX, MPS, vLLM, GGUF, ...; VARLOOP_KINDS have one) for a
+    VarLoop checkpoint (varloop.json). Its config.json and weights are its base model's, so such an engine loaded them
+    as a plain model: 3.0.3's --mode mps and mlx (the default on a Mac with mlx installed) served the base model's
+    answers without its loop and without a word."""
+    return (f"{model}: a looped model (varloop.json) runs its middle layers more than once per read; --mode {mode} has "
+            "no looped forward and would serve its base model without the loop. Serve it with --mode fast or fp8 "
+            "(the CUDA graph engine, NVIDIA GPUs); --mode eager also serves one without a V6/V7 controller")
+
+
 def fp8_refused():
     """Why torchao FP8 (--mode fp8, --quant fp8) cannot run here, None if it can: its FP8 matrix multiplies need a GPU
     of compute capability 8.9 or newer (Ada, Hopper, Blackwell); on older GPUs torchao failed only after the model was
@@ -4419,6 +4432,9 @@ class MPSBackend(GraphBackend):
         return super().__new__(cls)
 
     def __init__(self, model_dir, dtype="bfloat16", shared=True, device=None, adapter=None):
+        from .varloop import is_varloop_dir
+        if is_varloop_dir(model_dir):
+            raise ValueError(varloop_refused(model_dir, "mps"))
         what = recurrent_layers(model_dir) if shared else None  # without sharing: EagerBackend's forwards (exact)
         if what:
             from .gdn_graph import is_gdn
@@ -4865,6 +4881,10 @@ class MLXBackend(Capable):
     def __init__(self, model_dir, max_rows=None, quant=None, packed=False, forward="mlx-lm", state_cache_gb=0,
                  prefix=False, compute="auto", adapter=None):
         from concurrent.futures import ThreadPoolExecutor
+
+        from .varloop import is_varloop_dir
+        if is_varloop_dir(model_dir):
+            raise ValueError(varloop_refused(model_dir, "mlx"))
         self.prefix = bool(prefix)
         gb = max(state_cache_gb, self.PREFIX_GB if self.prefix else 0)
         self.state_cache = StateCache(gb * 2 ** 30) if gb else None
