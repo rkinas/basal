@@ -87,6 +87,15 @@ and every looped checkpoint without the new files listed below, is served as in 
   `--mode fast-exit` now refuse a looped model at start-up, before any weights are downloaded. Without `--mode`, a
   looped model gets `--mode eager` where the default engine has no looped forward: it serves a looped model without
   a V6/V7 controller and refuses the basal-cortex 1.0 models, which need an NVIDIA GPU.
+- **`--mode nvfp4` is refused at start-up below Blackwell.** NVFP4's block-scaled FP4 matrix multiplies need compute
+  capability 10.0 or newer (B200, B300, RTX PRO 6000, RTX 50xx, DGX Spark). `--mode fp8` had this check; `--mode
+  nvfp4` had none, so on an H100 or an Ada GPU it loaded the weights and failed at warm-up.
+- **`--mlx-forward metal` with a state cache says it is equal to rounding.** A cached continuation on the Metal forward
+  runs other kernels than the uncached request, so its answers can differ from the uncached ones by rounding (a
+  two-layer bf16 test model: up to 0.0009 in probability), not bit for bit as with `--mlx-forward basal`.
+  basal-serve now says so at start-up, and the test of this path runs the Metal forward.
+- **Looped models without MoE layers skip two host synchronisations per call** (basal-cortex 1.0): the row indices
+  they computed are read by MoE layers only.
 - **`--llama-graph on` with `--state-cache-gb` no longer fails on cached or long states** (Llama models read one way,
   the CUDA graph engine). A cached state continued, and a shared prompt whose state is longer than one forward can take
   (the server prints the limit at start-up: "states beyond N tokens are prefilled in chunks"), are prefilled in parts.
