@@ -4842,7 +4842,8 @@ class MLXBackend(Capable):
     (state_cache_gb, prefix: --state-cache-gb / --prefix-cache, as on the CUDA graph engine) a group the server cut at
     its state or template prefix takes the keys / values of that root from the cache across requests (_state) and
     computes only the rest; such groups use the KV-cache path, and those forwards run at the row and key counts of
-    the uncached forward (_uncut), so their probabilities equal it bit for bit. All MLX work runs on one dedicated
+    the uncached forward (_uncut), so their probabilities equal it bit for bit (with --mlx-forward metal to rounding
+    only: a cached continuation runs other Metal kernels than the uncached packed row). All MLX work runs on one dedicated
     thread (the server calls the backend from an executor).
 
     forward="mlx-lm" (the default) is mlx-lm's forward, as before 2.5. forward="basal" (opt-in, basal-serve --mlx-forward
@@ -5014,6 +5015,13 @@ class MLXBackend(Capable):
             if not self._metal:
                 raise SystemExit(f"{md}: two-way reading (basal.json \"two_way\") on --mode mlx requires "
                                  "--mlx-forward metal on a supported Llama / Bielik decoder (head_dim 64 or 128)")
+        if self._metal and self.state_cache is not None:
+            # a cached continuation runs the prefix / past-key Metal kernels, the uncached request the packed row
+            # (flat_soam_attn), and _uncut pads only the matmuls and MLX's attention: not bit for bit (a 2-layer bf16
+            # test model: up to 9e-4 in probability; float32: 4e-7)
+            print("basal: --mlx-forward metal with --state-cache-gb / --prefix-cache: an answer over a cached state can "
+                  "differ from the uncached one by rounding (not bit for bit); --mlx-forward basal keeps it bit for bit",
+                  flush=True)
         # Qwen3.5: unrelated prompts run one per forward. Its forward is compute-bound from a few hundred tokens, so a
         # right-padded batch costs its longest prompt for every row (0.8B pico, M4 Pro, 200 held-out prompts of 722
         # tokens on average: 175 ms per prompt in batches of 16, 146 ms one at a time). The suffixes of a group go by

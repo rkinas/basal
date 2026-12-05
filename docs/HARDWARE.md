@@ -769,7 +769,9 @@ while without the cache it grows with it:
   readouts per run (640 in five-question requests over ~1.5k-token states, 200 single questions, 192 in growing
   states), cache off, then on (cold), then on again: every readout bit-identical to the cache off in all four runs,
   cold and cached (the contributed version: the same top answer on 98.84-99.42%). p50 per request, cache off / state
-  from the cache:
+  from the cache (3.0.5: with `--mlx-forward metal`, 3.0.1's Metal kernels, a cached state's answers equal the
+  uncached ones to rounding only, since a cached continuation runs other kernels than the uncached packed row: up to
+  0.0009 in probability on a two-layer bf16 test model; basal-serve says so at start-up):
 
   | model | `--mlx-forward` | five questions | one question |
   |---|---|---|---|

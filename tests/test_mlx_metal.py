@@ -435,3 +435,29 @@ def test_mlx_two_way_server_and_backend_guards(tmp_path):
     (d64 / "basal.json").write_text(json.dumps({"two_way": True}))
     with pytest.raises(SystemExit, match="--state-cache-gb"):
         _stub(d64, forward="metal", state_cache_gb=0.25)
+
+
+@pytest.mark.parametrize("dtype, tol", [(torch.float32, 1e-5), (torch.bfloat16, 5e-3)])
+def test_metal_state_cache_equals_the_uncached_answers_to_rounding(tmp_path, capsys, dtype, tol):
+    """--mlx-forward metal with a state cache: the metal forward is built (head_dim 64), the answers over a cached state
+    equal the uncached ones to rounding, not bit for bit (other Metal kernels: past keys / values instead of the packed
+    row; a 2-layer bf16 model differed by up to 9e-4), and the start-up says so. The basal forward stays bit for bit."""
+    import random
+    m = _tiny_llama(tmp_path, H=12, Hkv=2, D=64, bias=True)
+    m.to(dtype).save_pretrained(tmp_path)
+    random.seed(0)
+    state = [random.randrange(3, 64) for _ in range(190)]
+    toks = [state + [5, 6, 10, 11], state + [5, 6, 11, 10], state + [7, 8, 9, 10, 11, 12]]
+    lids = [[10, 11], [10, 11], [10, 11, 12]]
+    for fwd in ("metal", "basal"):
+        plain, cached = _stub(tmp_path, forward=fwd), _stub(tmp_path, forward=fwd, state_cache_gb=0.25)
+        assert cached._metal == (fwd == "metal")
+        notice = "an answer over a cached state can differ from the uncached one by rounding" in capsys.readouterr().out
+        assert notice == (fwd == "metal")
+        p = plain.run_shared([(toks, lids)])[0]
+        for _ in range(2):  # cold, then from the cache
+            c = cached.run_shared([(toks, lids, len(state))])[0]
+            if fwd == "basal":
+                assert p == c
+            else:
+                assert max(abs(x - y) for a, b in zip(p, c) for x, y in zip(a, b)) < tol

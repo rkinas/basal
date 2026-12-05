@@ -2,7 +2,9 @@
 state's keys / values from the cache across requests. Cold and cached requests give the same probabilities, equal to
 the PyTorch readout; single prompts are cut too; a state that begins with a cached one computes only its new tokens;
 entries are copies within the byte budget. Each test runs with mlx-lm's forward and with basal's (--mlx-forward
-basal), which continues the cached keys / values in its own loop."""
+basal), which continues the cached keys / values in its own loop. (forward="metal" falls back to basal's forward on
+this head_dim-16 model; the metal path with a state cache is tested in test_mlx_metal.py, where it is equal to rounding
+only.)"""
 import gc
 import random
 
