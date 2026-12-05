@@ -5403,12 +5403,13 @@ class MLXBackend(Capable):
             grp = mx.array(grp_l, dtype=mx.int32)
             seg = mx.array(seg_l, dtype=mx.int32)
             ro = mx.array(ro_l, dtype=mx.int32)
+            if len(ids_l) <= self.fwd.STEEL_FLAT_TOKENS:  # (MLX's attention with a mask: no block bounds, no sfx_bstart;
+                return self.fwd.hidden_flat(ids, pos, grp, seg, ro, None)  # their Python loops cost every request)
+            blk_bounds = ma.compute_block_bounds(grp_l, seg_l, two_way=False)
             if len(groups) == 1 and single_p and single_p < len(ids_l):
                 sfx_bstart = mx.array(sfx_bstart_l, dtype=mx.int32)
-                blk_bounds = ma.compute_block_bounds(grp_l, seg_l, two_way=False)
                 return self.fwd.hidden_flat(ids, pos, grp, seg, ro, blk_bounds,
                                             single_group_p=single_p, sfx_bstart=sfx_bstart)
-            blk_bounds = ma.compute_block_bounds(grp_l, seg_l, two_way=False)
             return self.fwd.hidden_flat(ids, pos, grp, seg, ro, blk_bounds)
         rows = []
         for toks in groups:

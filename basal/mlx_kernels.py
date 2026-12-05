@@ -2,7 +2,7 @@
 
 Compiled on first use via `mx.fast.metal_kernel` (zero Xcode/C++ build step, cached per dtype/shape):
   - `add_rmsnorm(h, r, w, eps)` -> `(h_out, x_norm)`: fused residual add + RMSNorm in one pass.
-  - `swiglu(gu)` / `geglu(gu)` -> `out`: fused split + activation * up on merged `[..., 2*I]` output.
+  - `swiglu(gu)` -> `out`: fused split + activation * up on merged `[..., 2*I]` output.
   - `qkv_rope(qkv, pos, inv_freq, H, Hkv, D)` -> `(q, k, v)` in native NHD `[T, H, D]` layout.
   - `kv_rope(kv, pos, inv_freq, Hkv, D)` -> `(k, v)` in native NHD `[T, Hkv, D]` layout (last layer).
   - `q_rope(q_in, pos, inv_freq, H, D)` -> `q` in native NHD `[R, H, D]` layout (last-layer readouts).
@@ -131,21 +131,6 @@ _SWIGLU_SRC = r"""
     out[idx] = T(s * u);
 """
 
-_GEGLU_SRC = r"""
-    uint idx = thread_position_in_grid.x;
-    uint I = gu_shape[gu_ndim - 1] / 2;
-    uint total = gu_shape[0] * I;
-    if (idx >= total) return;
-    uint row = idx / I;
-    uint col = idx - row * I;
-    uint base = row * (2 * I);
-    float g = float(gu[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
-    float u = float(gu[base + I + col]) + (HAS_BIAS ? float(bias[I + col]) : 0.0f);
-    constexpr float k = 0.7978845608028654f; // sqrt(2 / pi)
-    float s = 0.5f * g * (1.0f + metal::tanh(k * (g + 0.044715f * g * g * g)));
-    out[idx] = T(s * u);
-"""
-
 
 @lru_cache(maxsize=4)
 def _swiglu_kernel():
@@ -154,18 +139,6 @@ def _swiglu_kernel():
         input_names=["gu", "bias"],
         output_names=["out"],
         source=_SWIGLU_SRC,
-        ensure_row_contiguous=True,
-        compile_options={"math_mode": "safe"},
-    )
-
-
-@lru_cache(maxsize=4)
-def _geglu_kernel():
-    return mx.fast.metal_kernel(
-        name="basal_geglu",
-        input_names=["gu", "bias"],
-        output_names=["out"],
-        source=_GEGLU_SRC,
         ensure_row_contiguous=True,
         compile_options={"math_mode": "safe"},
     )
@@ -182,27 +155,6 @@ def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(gu.dtype)
     (out,) = _swiglu_kernel()(
-        inputs=[gu.reshape(rows, 2 * I), b],
-        template=[("T", gu.dtype), ("HAS_BIAS", int(has_bias))],
-        grid=(grid, 1, 1),
-        threadgroup=(tg, 1, 1),
-        output_shapes=[(rows, I)],
-        output_dtypes=[gu.dtype],
-    )
-    return out.reshape(*shape[:-1], I)
-
-
-def geglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
-    """Fused split (+ optional bias) + GELU_approx(gate) * up on merged [..., 2*I] -> [..., I]."""
-    shape = gu.shape
-    I = shape[-1] // 2
-    rows = gu.size // (2 * I)
-    total = rows * I
-    tg = 256
-    grid = ((total + tg - 1) // tg) * tg
-    has_bias = bias is not None
-    b = bias if has_bias else _dummy_bias(gu.dtype)
-    (out,) = _geglu_kernel()(
         inputs=[gu.reshape(rows, 2 * I), b],
         template=[("T", gu.dtype), ("HAS_BIAS", int(has_bias))],
         grid=(grid, 1, 1),

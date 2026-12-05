@@ -2,7 +2,7 @@
 
 Tests run on tiny synthetic 2-layer Llama models (D=64/128, GQA=6/8/4, biased/unbiased) so they
 execute in < 2 seconds with minimal memory on any Apple Silicon Mac while exercising every Metal
-kernel (`add_rmsnorm`, `swiglu`, `geglu`, `qkv_rope`, `kv_rope`, `q_rope`, `flat_soam_attn`,
+kernel (`add_rmsnorm`, `swiglu`, `qkv_rope`, `kv_rope`, `q_rope`, `flat_soam_attn`,
 `suffix_soam_attn`, `readout_attn`, `past_kv_attn`, `past_kv_readout_attn`) and `MLXMetalForward`.
 """
 import pytest

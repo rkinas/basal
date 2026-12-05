@@ -133,6 +133,9 @@ class MLXMetalForward:
     ASYNC_EVERY = 4
     # Enable flat packing up to 1024 tokens for multi-group / short SOAM (zero dense mask!).
     FLAT_PACK_TOKENS = 1024
+    # a packed row up to this many tokens runs MLX's attention with a mask; above it, the mask-free Metal kernels
+    # (flat_soam_attn, which reads the block bounds; suffix_soam_attn for one group, which reads sfx_bstart)
+    STEEL_FLAT_TOKENS = 1024
 
     @classmethod
     def build(cls, lm):
@@ -252,7 +255,12 @@ class MLXMetalForward:
           `past_kv_readout_attn`) across all B suffix rows with ZERO `mx.repeat` and ZERO `mx.concatenate`!
         - `past is None, pos is None`: runs Steel FlashAttention on B right-padded causal rows +
           last-layer readout slicing.
+        - `full=True` (MLXForward's every-position hidden states, which no serving path asks of this forward): refused,
+          since the last layer here reads the readout rows only.
         """
+        if full:
+            raise NotImplementedError("MLXMetalForward.hidden(full=True): the Metal forward reads its last layer at the "
+                                      "readout rows only; use MLXForward (--mlx-forward basal)")
         ro_1d = ro[:, 0].astype(mx.int32)  # [B] readout index within each row
         if past is not None:
             return self._hidden_past_kv(ids, ro_1d, past)
@@ -407,7 +415,7 @@ class MLXMetalForward:
         h = self.m.embed_tokens(ids)  # [T, D_model]
         x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps)
 
-        use_steel_flat = (T <= 1024)
+        use_steel_flat = (T <= self.STEEL_FLAT_TOKENS)
         flat_mask = None
         if use_steel_flat:
             gi, gj = grp[:, None], grp[None, :]
