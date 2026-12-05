@@ -457,8 +457,11 @@ def test_metal_state_cache_equals_the_uncached_answers_to_rounding(tmp_path, cap
         notice = "an answer over a cached state can differ from the uncached one by rounding" in capsys.readouterr().out
         assert notice == (fwd == "metal")
         p = plain.run_shared([(toks, lids)])[0]
-        for _ in range(2):  # cold, then from the cache
+        for n in range(2):  # cold, then from the cache
             c = cached.run_shared([(toks, lids, len(state))])[0]
+            st = cached.state_cache.stats()
+            assert (st["entries"], st["misses"], st["hits"]) == (1, 1, n)  # the second request continued the cached state
+            assert [len(a) for a in c] == [len(a) for a in p] == [len(x) for x in lids]
             if fwd == "basal":
                 assert p == c
             else:
