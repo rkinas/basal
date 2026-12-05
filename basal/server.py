@@ -54,7 +54,7 @@ from .disconnect import CLIENT_GONE, until_disconnect  # (torch-free: basal-rout
 from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend,
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
                      VLLM_PRESETS, VLLMBackend, default_device, fp8_refused, gdn_mps_refused, gemma_fast_kernels,
-                     graph_options, modelopt_algo, modelopt_message, modelopt_refused, recurrent_layers,
+                     graph_options, modelopt_algo, modelopt_message, modelopt_refused, nvfp4_refused, recurrent_layers,
                      recurrent_refused, resolve, set_fp8_fast_accum, VARLOOP_KINDS, varloop_refused)
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
@@ -2567,6 +2567,8 @@ class Server:
                              "passed its accuracy gate)")
         if kind in ("graph", "exit") and (a.quant or quant) == "fp8" and fp8_refused():
             raise SystemExit(fp8_refused())
+        if kind in ("graph", "exit") and (a.quant or quant) == "nvfp4" and nvfp4_refused():
+            raise SystemExit(nvfp4_refused())  # (before any weights are downloaded: an H100 failed at warm-up)
         if getattr(a, "state_cache_match", "prefix") == "whole" and gdn:
             raise SystemExit("--state-cache-match whole requires the attention graph backend")
         if kind == "graph" and not (what and gdn):  # GraphBackend's own option checks (engine.graph_options), on the

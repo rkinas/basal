@@ -48,6 +48,7 @@ def test_graph_backend_tells_the_attention_choice_about_fp8(monkeypatch):
         raise RuntimeError("stop")   # before any model is loaded
     monkeypatch.setattr(E, "resolve_attention", stop)  # (graph_options resolves --attn before anything is loaded)
     monkeypatch.setattr(E, "fp8_refused", lambda: None)  # a GPU that runs torchao FP8 (sm 8.9+)
+    monkeypatch.setattr(E, "nvfp4_refused", lambda: None)  # and NVFP4 (sm 10.0+)
     for checkpoint, quant in ((True, None), (False, "fp8"), (False, None), (False, "nvfp4")):
         monkeypatch.setattr(E, "modelopt_fp8", lambda d, c=checkpoint: c)
         with pytest.raises(RuntimeError, match="stop"):

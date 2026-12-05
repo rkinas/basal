@@ -222,9 +222,11 @@ def test_per_layer_compiled_forward_equals_the_model_and_compiles_once():
     assert 1 <= dynamo.utils.counters["stats"]["unique_graphs"] <= 2 < len(m.model.layers)
 
 
-def test_per_layer_compile_refused_where_not_measured(tmp_path):
+def test_per_layer_compile_refused_where_not_measured(tmp_path, monkeypatch):
     """--compile-scope layer is the bf16 Llama forward's: FP8 / NVFP4 weights and --lean are refused before anything
     is loaded."""
+    import basal.engine as engine_module
+    monkeypatch.setattr(engine_module, "nvfp4_refused", lambda: None)  # a GPU that runs NVFP4 (sm 10.0+)
     for kw, what in ((dict(quant="nvfp4"), "NVFP4"), (dict(lean=True), "--lean")):
         with pytest.raises(ValueError, match=f"compile-scope layer.*{what}"):
             GraphBackend(str(tmp_path), compile="layer", **kw)

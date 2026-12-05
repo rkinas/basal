@@ -811,6 +811,21 @@ def fp8_refused():
     return None
 
 
+
+def nvfp4_refused():
+    """Why NVFP4 (--mode nvfp4, --quant nvfp4) cannot run here, None if it can: its block-scaled FP4 matrix multiplies
+    (torchao's, and basal/nvfp4.py's for basal-omni) need a GPU of compute capability 10.0 or newer (B200 / B300
+    sm_100, RTX PRO 6000 / RTX 50xx sm_120, GB10 sm_121). Without this check an H100 or an Ada GPU loaded the weights
+    and failed in the first FP4 GEMM at warm-up."""
+    if not torch.cuda.is_available():
+        return "--mode nvfp4 needs a CUDA GPU of compute capability 10.0 or newer (Blackwell)"
+    cc = torch.cuda.get_device_capability()
+    if tuple(cc) < (10, 0):
+        return (f"--mode nvfp4 needs a GPU of compute capability 10.0 or newer (Blackwell) for its FP4 matrix "
+                f"multiplies; {torch.cuda.get_device_name()} is sm_{cc[0]}{cc[1]}. Serve with --mode fp8 or --mode fast "
+                "(bf16) on this GPU")
+    return None
+
 # block FP8 (basal-omni): the first and the last this many decoder layers keep bf16 weights (--fp8-bf16-layers)
 FP8_BF16_LAYERS = 2
 
@@ -1521,6 +1536,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         batches = "default" if batches == "auto" else batches
     if quant == "fp8" and fp8_refused():
         raise ValueError(fp8_refused())
+    if quant == "nvfp4" and nvfp4_refused():
+        raise ValueError(nvfp4_refused())
     if quant == "int8":
         from .int8block import int8_refused
         if int8_refused():

@@ -65,6 +65,7 @@ def start(tmp_path, monkeypatch):
     for name in BACKENDS:
         monkeypatch.setattr(server_module, name, Kept)
     monkeypatch.setattr(server_module, "fp8_refused", lambda: None)  # (the GPU checks of the graph engine's modes)
+    monkeypatch.setattr(server_module, "nvfp4_refused", lambda: None)
     monkeypatch.setattr(server_module, "refuse_graph_options", lambda *_, **__: None)
 
     def resolve(m, revision=None, **_):

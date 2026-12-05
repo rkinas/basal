@@ -88,5 +88,25 @@ def test_fp8_checkpoint_refuses_other_quantisation(tmp_path, monkeypatch):
     from basal import engine
     monkeypatch.setattr(engine.AutoTokenizer, "from_pretrained", lambda *_: type("T", (), {"pad_token": 1})())
     monkeypatch.setattr(engine.torch.backends.cuda, "enable_cudnn_sdp", lambda *_: None)
+    monkeypatch.setattr(engine, "nvfp4_refused", lambda: None)  # a GPU that runs NVFP4 (sm 10.0+)
     with pytest.raises(ValueError, match="FP8 checkpoint"):
         engine.GraphBackend(tmp_path, quant="nvfp4", warm=False)
+
+
+def test_nvfp4_refused_below_blackwell(monkeypatch):
+    """--mode nvfp4 needs compute capability 10.0 or newer: an H100 (9.0) or an Ada GPU (8.9) is refused at start-up
+    (before, it loaded the weights and failed in the first FP4 GEMM at warm-up); Blackwell (10.0, 12.0, 12.1) runs."""
+    from basal import engine
+    monkeypatch.setattr(engine.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(engine.torch.cuda, "get_device_name", lambda *_: "NVIDIA H100 80GB HBM3")
+    for cc in ((9, 0), (8, 9)):
+        monkeypatch.setattr(engine.torch.cuda, "get_device_capability", lambda *_, c=cc: c)
+        why = engine.nvfp4_refused()
+        assert why and f"is sm_{cc[0]}{cc[1]}" in why and "--mode fp8" in why
+        with pytest.raises(ValueError, match="needs a GPU of compute capability 10.0"):
+            engine.graph_options("/nonexistent", quant="nvfp4")
+    for cc in ((10, 0), (12, 0), (12, 1)):
+        monkeypatch.setattr(engine.torch.cuda, "get_device_capability", lambda *_, c=cc: c)
+        assert engine.nvfp4_refused() is None
+    monkeypatch.setattr(engine.torch.cuda, "is_available", lambda: False)
+    assert "needs a CUDA GPU" in engine.nvfp4_refused()
