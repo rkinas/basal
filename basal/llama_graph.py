@@ -427,6 +427,7 @@ class LlamaGraph:
             int8block.build()
         else:
             fp8block.FORMAT.build()  # pure Triton (no FlashInfer dependency required)
+            fp8block.sm90()  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
         n = 0
 
         def ok_merged(pair):

@@ -412,6 +412,7 @@ class VarLoopLlamaGraph:
             int8block.build()
         else:
             fp8block.FORMAT.build()
+            fp8block.sm90()  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
         n = 0
 
         def ok_merged(pair):
@@ -1517,6 +1518,10 @@ class VarLoopGemma4Graph:
             self.fp8 = 0
         self.args = self._layer_args()
         self._has_moe = any(c.has_moe for _, c in self.args)
+        # the mask-free fast path (fast_kernels) reads two-way in attn512_twoway, which takes these head sizes; a global
+        # layer of another size would fall back to causal attention there and lose its two-way reading, so such a
+        # model keeps the dense masks (every Gemma 4 global layer is 512 wide)
+        self._fast_global_ok = all(c.d in (64, 128, 256, 512) for _, c in self.args if not c.sliding)
         self.uses_v6v7_operating_point = bool(
             self.v6v7 is not None or self.rt_cfg.workset
             or self.rt_cfg.postcoda_clean_cd > 0.0 or self.rt_cfg.p1_conf_guard > 0.0
@@ -1836,6 +1841,7 @@ class VarLoopGemma4Graph:
             int8block.build()
         else:
             fp8block.FORMAT.build()
+            fp8block.sm90()  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
         n = 0
         for i, layer in enumerate(self.layers):
             if i < keep_start or i >= coda_start:
@@ -2116,7 +2122,7 @@ class VarLoopGemma4Graph:
     def _plain_masks(self, B, L, dev, twl=None):
         # On CUDA BF16/FP16 when fast_kernels is enabled (V6/V7 or opt-in): sliding layers use FA2 sliding_window,
         # and global layers (256D/512D) use Triton attn512_twoway (causal & Two-Way) — ZERO [B, 1, L, L] masks in HBM!
-        if self.rt_cfg.fast_kernels and dev.type == "cuda" and self._dtype_fast_fa2():
+        if self.rt_cfg.fast_kernels and self._fast_global_ok and dev.type == "cuda" and self._dtype_fast_fa2():
             return {
                 "sliding_attention": None,
                 "full_attention": None,
@@ -2533,7 +2539,10 @@ class VarLoopGemma4Graph:
         pos = torch.arange(L, device=ids.device)[None].expand(B, L)
         h0 = self.lm.embed_tokens(ids)
         masks = self._plain_masks(B, L, ids.device, twl=twl)
-        active_idx = self._active_indices(B, L, ro, twl=twl) if (self.rt_cfg.skip_pad and kv is None and not kv_only) else None
+        # (the non-padding rows: only MoE layers read them; on a dense model, basal-cortex 1.0's 12B, they cost two host
+        # syncs per call for nothing)
+        active_idx = (self._active_indices(B, L, ro, twl=twl)
+                      if (self._has_moe and self.rt_cfg.skip_pad and kv is None and not kv_only) else None)
         return self._run_passes(h0, pos, masks, kv=kv, ro=ro, kv_only=kv_only, num_passes=num_passes,
                                 active_idx=active_idx)
 
@@ -2565,7 +2574,7 @@ class VarLoopGemma4Graph:
             pos_ws = torch.arange(L_ws, device=ids.device)[None].expand(B_ws, L_ws)
             h0_ws = self.lm.embed_tokens(ids)
             masks_ws = self._plain_masks(B_ws, L_ws, ids.device, twl=twl)
-            act_ws = self._active_indices(B_ws, L_ws, ro, twl=twl) if rc.skip_pad else None
+            act_ws = None  # (WorkSet runs on dense models only, whose layers do not read the non-padding rows)
             rope_ws = {t: self.lm.rotary_emb(h0_ws, pos_ws, t) for t in set(self.types)}
             hh = h0_ws
             for ii in range(lc.n_prelude):

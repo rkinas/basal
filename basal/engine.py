@@ -2137,7 +2137,9 @@ class GraphBackend(EagerBackend):
         self.pool = torch.cuda.graph_pool_handle()
         self.graphs = {}
         if warm and not (self.varloop_graph is not None and self.llama is None):
-            self.warm()  # (sets one_forward before its long-shape warm-up; Gemma 4 MoE _grouped_mm skips graph capture)
+            self.warm()  # (sets one_forward before its long-shape warm-up)
+        # (a looped Gemma 4 model is not captured: VarLoopGemma4Graph runs eagerly, dense or MoE, since its early exit
+        # picks the rows of the second pass from the first pass's answers, on the host)
         if not (warm and self.__dict__.get("one_forward")):
             self.one_forward = self._one_forward_tokens()
         self._shape_line()
