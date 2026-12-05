@@ -163,6 +163,22 @@ def test_state_cache_keeps_the_prefix_read_both_ways():
     assert be.state_cache.stats()["prefix_hits"] == 0  # (not even looked up: no prefix hit counted)
 
 
+def test_a_state_past_max_prefix_does_not_continue_a_prefix_read_both_ways():
+    """Given a cached prefix read both ways (cut within max_prefix), when a later state past max_prefix begins with it
+    whole, then that state is read one way, afresh: the entry's keys depend on every token of it, so it is not
+    continued, and the answers are transformers' one-way ones. (31b: e4b's last layers reuse keys / values, so its
+    answers here do not depend on how the prefix was read.)"""
+    from basal.engine import StateCache
+    m = tiny("31b", torch.float32)
+    be = GStub(m, pb={"max_prefix": 32})
+    be.state_cache = StateCache(1 << 24)
+    be.state_cache.BLOCK = 4  # (blocks of 4 tokens: the 12-token entry is found as the longer state's start)
+    toks, lids, cut, _ = requests()[0]
+    be.run_shared([(toks, lids, cut)])
+    longer = toks[0][:cut] + rnd_tokens(torch.Generator().manual_seed(7), 28)  # 40 tokens: past max_prefix
+    check(be, m, [([longer + t[cut:] for t in toks], lids, len(longer), 0)])
+
+
 def dense(bm, L, rows):
     """The boolean mask a block mask gives: full blocks visible, partial blocks through mask_mod, others hidden."""
     B = bm.BLOCK_SIZE[0]
