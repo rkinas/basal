@@ -168,3 +168,14 @@ def test_engine_size_flags_out_of_their_range_are_refused_at_start_up(flags, mes
     with pytest.raises(SystemExit):
         parser().parse_args(flags)
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("flag", ["--state-cache-disk-gb", "--graph-memory-gb"])
+def test_a_size_given_as_inf_is_refused_before_the_model_loads(flag):
+    """--state-cache-disk-gb inf and --graph-memory-gb inf passed the start-up check ("more than 0"): the first kept
+    no bound on the state files, the second was refused only once the weights were loaded. Both are refused by
+    serve_options, before the model loads, naming the flag."""
+    from basal.server import serve_options
+    with pytest.raises(SystemExit, match=flag + ".*finite"):
+        serve_options(parser().parse_args(["--mode", "fast", flag, "inf"]))
+    serve_options(parser().parse_args(["--mode", "fast", flag, "4"]))

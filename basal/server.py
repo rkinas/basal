@@ -2511,8 +2511,10 @@ def serve_options(a):
     if getattr(a, "state_cache_dir", None) and (kind != "graph" or not getattr(a, "state_cache_gb", 0)):
         raise SystemExit("--state-cache-dir needs --state-cache-gb in the CUDA graph engine (fast, fast-nocompile, "
                          "fp8, int8, nvfp4)")
-    if not getattr(a, "state_cache_disk_gb", 20.0) > 0:
-        raise SystemExit("--state-cache-disk-gb must be more than 0")
+    disk_gb = getattr(a, "state_cache_disk_gb", 20.0)
+    if not 0 < disk_gb < math.inf:  # (inf too: the most GB to keep is a number)
+        raise SystemExit(f"--state-cache-disk-gb must be more than 0 and finite, got {disk_gb:g}: give the most GB of "
+                         "state files to keep")
     if getattr(a, "state_cache_dir", None):  # DIR's own checks (its mode, a symlink, the directories above it)
         from .state_disk import preflight
         try:
@@ -2555,8 +2557,8 @@ def serve_options(a):
         if kind != "graph":
             raise SystemExit("--graph-memory-gb needs the CUDA graph engine (fast, fast-nocompile, fp8, int8, "
                              "nvfp4)")
-        if not a.graph_memory_gb > 0:
-            raise SystemExit(f"--graph-memory-gb {a.graph_memory_gb:g}: give a size in GiB above 0")
+        if not 0 < a.graph_memory_gb < math.inf:  # (inf too: refused here, not once the weights are loaded)
+            raise SystemExit(f"--graph-memory-gb {a.graph_memory_gb:g}: give a finite size in GiB above 0")
     if getattr(a, "vllm_preset", "default") != "default" and kind != "vllm":
         raise SystemExit("--vllm-preset needs --mode vllm (the CUDA graph engine has --deterministic)")
     if getattr(a, "global_attn", "flex") != "flex" and kind != "graph":
