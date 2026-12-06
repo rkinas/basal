@@ -3856,7 +3856,18 @@ class GraphBackend(EagerBackend):
                         elif getattr(packs[idx[r]], "bidir", 0):
                             h_tw[r] = packs[idx[r]].bidir - 1
                     twl = self._to_dev(torch.from_numpy(h_tw))
-                out = self.varloop_graph.forward(self._to_dev(h_ids), ro=self._to_dev(torch.from_numpy(h_ro)), twl=twl)
+                try:
+                    out = self.varloop_graph.forward(self._to_dev(h_ids), ro=self._to_dev(torch.from_numpy(h_ro)),
+                                                     twl=twl)
+                except torch.OutOfMemoryError as e:  # a single prompt beyond what one forward holds: in chunks after
+                    # all (_continue runs the loop), as the other engines' long prompts; rows read two-way cannot
+                    t, _, _, last, _ = packs[idx[0]]
+                    if len(idx) > 1 or has_tw or any(i != len(t) - 1 for i in last):
+                        raise
+                    traceback.clear_frames(e.__traceback__)  # (the failed forward's tensors, held by the error)
+                    torch.cuda.empty_cache()
+                    self.one_forward = min(self.one_forward, n - 1)
+                    return self._continue(list(t))[1][None].expand(len(last), -1).clone()
                 return out[self._to_dev(torch.tensor(rows)), 0]
             assert len(idx) == 1
             t, _, _, last, _ = packs[idx[0]]

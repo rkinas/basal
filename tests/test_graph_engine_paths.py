@@ -361,3 +361,27 @@ def test_a_looped_gemma4_buffer_follows_the_rule_its_grid_was_fitted_by():
     be.llama, be.prefix = object(), False  # a looped Llama model
     be.TOKEN_BUDGET, be.PLAIN_LENS = GraphBackend.TOKEN_BUDGET, GraphBackend.PLAIN_LENS
     assert be._kv_tokens() == 16384 and be._pass2_ok(8, 2048)
+
+
+def test_a_looped_gemma_prompt_beyond_one_forward_runs_in_chunks(tmp_path, monkeypatch):
+    """A looped Gemma 4 model's single prompt ran in one forward whatever its length: when the GPU ran out of memory
+    the request failed, and every retry failed again (the other engines fall back to chunks). It now runs in chunks
+    (_continue, the loop included) after an out-of-memory error, with the answer of the prompt alone; batches and rows
+    read two-way still raise, as elsewhere."""
+    be, vg = _looped_gemma(tmp_path)
+    toks = torch.randint(3, 120, (14,), generator=torch.Generator().manual_seed(7)).tolist()
+    ref = _alone(vg, toks)
+    real, calls = vg.forward, []
+
+    def full(ids, kv=None, ro=None, **k):
+        calls.append(ids.shape)
+        if kv is None and ids.shape[1] == len(toks):
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return real(ids, kv, ro, **k)
+    monkeypatch.setattr(vg, "forward", full)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    h = be._plain_hidden([_Rows(GraphBackend._pack([toks]))], [0])
+    assert torch.allclose(h[0], ref, atol=1e-5), (h[0] - ref).abs().max()
+    assert be.one_forward == len(toks) - 1 and len(calls) > 1
+    with pytest.raises(torch.OutOfMemoryError):
+        be._plain_hidden([_Rows(GraphBackend._pack([toks]))] * 2, [0, 1])
