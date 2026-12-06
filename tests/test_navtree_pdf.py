@@ -253,3 +253,13 @@ def test_a_text_the_tree_file_cannot_hold_stops_the_build_with_a_message(tmp_pat
     with pytest.raises(SystemExit, match=r"^basal-navigate build: .*tree\.jsonl: record \d+: .*surrogates not allowed"):
         main(["build", str(docs), "-o", str(out)])
     assert out.read_text(encoding="utf-8") == "old\n"
+
+
+def test_a_reader_whose_message_is_not_in_the_locales_encoding_is_named_not_a_traceback(tmp_path, monkeypatch):
+    """The reader child's output was decoded strictly with the locale's codec: a crash message in another encoding
+    (the child, started with -I, ignores PYTHONUTF8 / PYTHONIOENCODING the parent may have) raised UnicodeDecodeError
+    instead of a PDFError; undecodable bytes read as replacement characters."""
+    p = manual(tmp_path)
+    monkeypatch.setattr(P, "_CHILD", "import sys; sys.stderr.buffer.write(b'Fehler: \\xff\\xfe\\n'); sys.exit(1)")
+    with pytest.raises(P.PDFError, match=r"manual\.pdf: the reader stopped \(exit 1\): Fehler: ��$"):
+        P.read(p)

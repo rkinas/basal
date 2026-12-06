@@ -154,7 +154,7 @@ def read(path, **limits):
     args = json.dumps({**lim, "outline": OUTLINE, "path": str(Path(path).resolve())})
     try:
         p = subprocess.run([sys.executable, "-I", "-c", _CHILD, args], capture_output=True, text=True,
-                           timeout=lim["seconds"])
+                           errors="replace", timeout=lim["seconds"])  # (stdout is ASCII JSON; a crash's stderr any)
     except subprocess.TimeoutExpired:
         raise PDFError(f"{path}: not read in {lim['seconds']} s (--pdf-seconds)") from None
     try:
