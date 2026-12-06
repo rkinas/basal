@@ -496,6 +496,8 @@ class EagerBackend(Capable):
         return self._code_readout().probs_each(h, ids_list)
 
     def run_shared(self, groups, policy=None):
+        if not groups:  # (as GraphBackend: Gemma 4's forward stacked an empty list)
+            return []
         if self.varloop is not None:
             with self.lock, torch.no_grad():
                 try:
@@ -4552,21 +4554,25 @@ class MPSBackend(GraphBackend):
         # group's shared prefix is computed once
         if not self.shared or self.g4 is not None:
             return EagerBackend.run_shared(self, groups)
-        units = self._units(groups)
-        probs = [None] * len(units)
-        for idx in self._chunks([len(u[0][0]) for u in units]):
-            if len(units[idx[-1]][0][0]) > self.LENS[-1]:
+        try:  # the MPS allocator's freed blocks back after the call, as EagerBackend's calls do (_mps_release)
+            units = self._units(groups)
+            probs = [None] * len(units)
+            for idx in self._chunks([len(u[0][0]) for u in units]):
+                if len(units[idx[-1]][0][0]) > self.LENS[-1]:
+                    for k in idx:
+                        probs[k] = self._long(units[k][0], units[k][1])
+                    continue
+                L = max(len(units[k][0][0]) for k in idx)
+                ids, pos, seg, rows, cols, parents = self._host_rows([u[0] for u in units], idx, len(idx), L)
+                h = self._forward_masked(ids.to(self.dev), self._mask_from_seg(seg.to(self.dev), parents),
+                                         pos.to(self.dev))
+                pr = self._readout(h[rows, cols], [x for k in idx for x in units[k][1]])
+                j = 0
                 for k in idx:
-                    probs[k] = self._long(units[k][0], units[k][1])
-                continue
-            L = max(len(units[k][0][0]) for k in idx)
-            ids, pos, seg, rows, cols, parents = self._host_rows([u[0] for u in units], idx, len(idx), L)
-            h = self._forward_masked(ids.to(self.dev), self._mask_from_seg(seg.to(self.dev), parents), pos.to(self.dev))
-            pr = self._readout(h[rows, cols], [x for k in idx for x in units[k][1]])
-            j = 0
-            for k in idx:
-                n = len(units[k][1]); probs[k] = pr[j: j + n]; j += n
-        return self._assemble(groups, units, probs)
+                    n = len(units[k][1]); probs[k] = pr[j: j + n]; j += n
+            return self._assemble(groups, units, probs)
+        finally:
+            self._mps_release()
 
 
 VLLM_PRESETS = {

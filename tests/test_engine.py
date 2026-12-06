@@ -458,3 +458,32 @@ def test_mps_refuses_shared_prefixes_through_the_transformers_forward_of_a_slidi
     be = eng.MPSBackend("llama", device="cpu")
     assert be.shared and be.state_cache is None and be.dev.type == "cpu"
     assert eng.MPSBackend("gemma", device="cpu", shared=False).shared is False  # (eager forwards: whole prompts)
+
+
+def test_mps_run_shared_gives_the_allocator_cache_back_after_each_call(monkeypatch):
+    """--mode mps: the shared path never returned the MPS allocator's freed blocks (EagerBackend's calls do: _mps_release),
+    so the cache grew with the longest request seen; now after every call, also one that fails."""
+    import pytest
+    be = MPSStub(tiny())
+    calls = []
+    monkeypatch.setattr(be, "_mps_release", lambda: calls.append(1))
+    be.run_shared([([[1, 2, 3, 4], [1, 2, 3, 5]], [[7, 8], [7, 8]])])
+    assert calls == [1]
+    monkeypatch.setattr(be, "_units", lambda groups: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        be.run_shared([([[1, 2, 3]], [[7, 8]])])
+    assert calls == [1, 1]
+
+
+def test_eager_run_shared_of_no_groups_is_no_answers():
+    """EagerBackend.run_shared([]) of a Gemma 4 model raised in torch.stack of no states (GraphBackend's returns no
+    answers); the transformers forward of other models returned none already."""
+    from basal.engine import EagerBackend
+    from basal.gemma4 import Gemma4Forward
+    from test_gemma4_graph import tiny as gtiny
+    m = gtiny("e4b", torch.float32)
+    be = EagerBackend.__new__(EagerBackend)
+    be.model, be.dev, be.g4 = m, torch.device("cpu"), Gemma4Forward(m)
+    assert be.run_shared([]) == []
+    be.model, be.g4 = tiny(), None
+    assert be.run_shared([]) == []
