@@ -223,3 +223,22 @@ def test_refit_from_rows_keeps_the_model_files(tmp_path):
     main([str(path), "--from-rows", "--no-calibration", "--targets", "0.05", "--out", str(out)])
     fitted = json.loads(out.read_text(encoding="utf-8"))["fitted_on"]
     assert (fitted["revision"], fitted["model_files"]) == (R1, "0123456789abcdef")
+
+
+def test_the_models_entry_names_no_local_folder(tmp_path, engine, monkeypatch):  # noqa: F811
+    """GET /v1/models "calibration_warning" named the local folders of the file's model and the served one (a home
+    folder, a user name); it names their last parts, as a Hugging Face repo id stays whole. The start-up log keeps
+    the paths, for the operator."""
+    served = tmp_path / "My Models" / "basal-local"
+    shutil.copytree(engine, served)
+    monkeypatch.setattr(server, "resolve", lambda *_, **__: served)  # (a local folder resolves to itself)
+    f = tmp_path / "C.json"
+    f.write_text(json.dumps(dict(CAL, fitted_on={"model": "/home/alice/runs/step-9", "model_content": "x" * 64})),
+                 encoding="utf-8")
+    srv = Server(parser().parse_args(["--mode", "eager", "--model", str(served), "--calibration", str(f)]))
+    assert "/home/alice/runs/step-9" in srv.cal_mismatch  # (the log's text)
+    warning = server.calibration_warning_of(srv)
+    assert "step-9" in warning and "basal-local" in warning, warning
+    assert "/home" not in warning and str(tmp_path) not in warning and "My Models" not in warning
+    hub = "it was fitted on Remek/basal-omni-1.0-max, the served model is Remek/basal-omni-1.1-max"
+    assert server.without_local_paths(hub) == hub

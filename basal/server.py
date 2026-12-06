@@ -1684,15 +1684,33 @@ def weights_of(srv):
     return srv._model_weights
 
 
+# an absolute, home or ./ path in a text (a Hugging Face repo id, "org/name", is not one: its "/" follows a letter)
+LOCAL_PATH = re.compile(r"(?<![\w/~.:])(?:~|\.{1,2}|[A-Za-z]:)?[/\\][^\s,;()]*")
+
+
+def without_local_paths(text, known=()):
+    """A text with each local path in it shortened to its last part: the known paths first (they may hold spaces),
+    then any absolute, home or ./ path. GET /v1/models names no folder of the machine; the start-up log still does."""
+    last = lambda p: re.split(r"[/\\]", p.rstrip("/\\"))[-1] or p
+    for p in sorted({str(k) for k in known if k}, key=len, reverse=True):
+        if LOCAL_PATH.match(p):
+            text = text.replace(p, last(p))
+    return LOCAL_PATH.sub(lambda m: last(m.group(0)), text)
+
+
 def calibration_warning_of(srv):
     """GET /v1/models "calibration_warning": a calibration fitted on another model (calibration_mismatch), or, in the
     opt-in LlamaGraph and MLX Metal engines (3.0.1), why their file is applied unvalidated (fitted on another engine,
-    or on other orders / layout: thresholds dropped), which the start-up log warns of too; else None."""
+    or on other orders / layout: thresholds dropped), which the start-up log warns of too; else None. The models in
+    it are named without their local folders (without_local_paths)."""
+    fitted = (getattr(srv, "cal", None) or {}).get("fitted_on")
+    known = (fitted.get("model") if isinstance(fitted, dict) else None, getattr(srv, "md", None))
     mismatch = getattr(srv, "cal_mismatch", None)
     if mismatch:
-        return mismatch
+        return without_local_paths(mismatch, known)
     if getattr(srv, "llama_graph", False) or getattr(srv, "mlx_metal", False):
-        return getattr(srv, "cal_unvalidated", None) or None
+        why = getattr(srv, "cal_unvalidated", None)
+        return without_local_paths(why, known) if why else None
     return None
 
 
