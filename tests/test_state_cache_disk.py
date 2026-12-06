@@ -1265,3 +1265,110 @@ def test_the_writer_goes_on_after_a_failure_past_a_writes_own_handling(model_dir
     done.join(30)
     assert not done.is_alive()
     OPEN.pop(str(root), None)
+
+
+@pytest.mark.parametrize("offsets", ["unaligned", "overlapping"])
+def test_tensor_data_off_its_place_is_a_damaged_file(tmp_path, offsets):
+    """Each tensor's data starts where the one before ends, as the writer puts it. A header whose offsets start a
+    float32 tensor one byte in passed the checks, then failed as a tensor view (RuntimeError), so the damaged file was
+    kept and read again on every miss; spans that overlap were read as they were. Both are content checks now: the
+    file goes."""
+    d, keyfn = tier(tmp_path)
+    k = keyfn([1, 2, 3])
+    assert d.save(k, [(torch.ones(1, 3, 2), torch.ones(1, 3, 2))], [1, 2, 3])
+    d.flush()
+    (f,) = d.root.glob("*/*.state")
+    header, data = header_of(f)
+    n = header["k.0"]["data_offsets"][1]
+    if offsets == "unaligned":  # (the reader reads the data in order into each span: digests of what lands there)
+        header["k.0"]["data_offsets"], header["v.0"]["data_offsets"] = [1, 1 + n], [1 + n, 1 + 2 * n]
+        data = b"\0" + data
+        header["__metadata__"]["digests"] = json.dumps([state_disk._digest(memoryview(data[i * n: (i + 1) * n]))
+                                                        for i in range(2)])
+    else:  # (the keys' bytes read for the values too: both are ones, so the digests hold)
+        header["v.0"]["data_offsets"] = [0, n]
+    rewrite(f, header, data)
+    assert d.load(k) is None and not d.has(k)
+    d.flush()
+    assert not f.exists()
+    d.close()
+
+
+def test_a_state_file_is_read_with_blocking_reads(tmp_path):
+    """A state file was opened O_NONBLOCK (so that opening a FIFO in its place does not block) and read so: a read
+    returning nothing (EAGAIN, where a filesystem honours the flag on a regular file) counted as truncated data, and
+    the valid file was removed. The descriptor is blocking once it is known to be a regular file."""
+    d, keyfn = tier(tmp_path)
+    k = keyfn([1, 2, 3])
+    assert d.save(k, [(torch.ones(1, 3, 2), torch.ones(1, 3, 2))], [1, 2, 3])
+    d.flush()
+    fd, _ = d._open(d._dir(k), d._name(k))
+    try:
+        assert os.get_blocking(fd)
+    finally:
+        os.close(fd)
+    d.close()
+
+
+def test_a_state_larger_than_the_arena_is_dropped_when_the_tier_closes_during_its_copy(tmp_path):
+    """A state larger than the arena is copied to host memory outside the lock. A close() meanwhile stopped the writer,
+    and the copy was queued after its end marker, where it stayed (several GB on a real model). It is dropped now."""
+    d, keyfn = tier(tmp_path, budget=1 << 30)
+
+    class Closing:  # a tensor whose copy closes the tier first
+        def __init__(self, t):
+            self.t = t
+
+        def numel(self):
+            return self.t.numel()
+
+        def element_size(self):
+            return self.t.element_size()
+
+        def detach(self):
+            d.close()
+            return self.t
+    big = torch.ones(1, d.arena.numel() // 4 // 2 + 1, 2)  # (keys + values: past the arena)
+    k = keyfn([1, 2, 3])
+    assert d.save(k, [(Closing(big), big)], [1, 2, 3]) is False
+    assert d.queue.empty()  # (the writer took its end marker and stopped: nobody takes another item)
+    assert not d.pending and not d.oversize and d.stats()["disk_write_drops"] == 1
+
+
+def test_an_unusable_file_on_disk_leaves_the_next_shorter_one_to_try(tmp_path, monkeypatch):
+    """The disk tier's best match for a prompt was read, and when the caller could not continue it (Gemma 4: a long
+    state whose sliding layers hold too few of its last tokens for the match), no other file was tried, though a
+    shorter state on disk could continue it. The next shorter file is tried now."""
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    root = tmp_path / "states"
+
+    def cache():
+        c = StateCache(1 << 30)
+        c.disk = state_disk.DiskTier(root, 1 << 30, "sig", c.key, c._blocks, lambda n, kv: None)
+        return c
+    first = cache()
+    long, short = list(range(1, 17)), list(range(1, 9))
+    for t in (long, short):
+        first.put(first.key(t), [(torch.ones(1, len(t), 2), torch.ones(1, len(t), 2))], tokens=t)
+    first.close()
+    again = cache()  # (a restart: both states on disk only)
+    found = again.longest(long[:12] + [99, 98], usable=lambda kv, m, n: m if n <= 8 else 0)
+    assert found is not None and found[0] == again.key(short) and found[2:] == (8, 8)
+    again.close()
+
+
+def test_a_dir_ending_in_dotdot_is_the_directory_the_system_resolves(tmp_path):
+    """--state-cache-dir LINK/.. with LINK a symlink: the tier uses the directory the operating system resolves for
+    that path (the symlink's target's parent, as ls or cd -P do), not the lexical parent os.path.abspath would give."""
+    real, other = tmp_path / "real", tmp_path / "other"
+    (real / "sub").mkdir(parents=True)
+    other.mkdir()
+    os.chmod(real, 0o700)
+    (other / "link").symlink_to(real / "sub")
+    d = state_disk.DiskTier(other / "link" / "..", 1 << 20, "sig", StateCache(1 << 20).key, lambda t: [],
+                            lambda n, kv: None)
+    try:
+        assert os.path.samestat(os.fstat(d.base_fd), os.stat(other / "link" / ".."))
+        assert os.path.samestat(os.fstat(d.base_fd), os.stat(real))
+    finally:
+        d.close()

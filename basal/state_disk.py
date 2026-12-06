@@ -426,6 +426,7 @@ class DiskTier:
         try:
             st = os.fstat(fd)
             _owned(st, name, stat.S_ISREG)
+            os.set_blocking(fd, True)  # (O_NONBLOCK was for a FIFO only: a read returning nothing was "truncated")
         except BaseException:
             os.close(fd)
             raise
@@ -708,8 +709,11 @@ class DiskTier:
         try:
             host = [(k.detach().to("cpu", copy=True), v.detach().to("cpu", copy=True)) for k, v in kv]  # (pageable)
             with self.lock:
+                if self.closed:  # (closed during the copy: its writer is gone, the copy would stay in its queue)
+                    raise queue.Full
                 self.queue.put_nowait((key, host, None, np.asarray(tokens, dtype=np.int64), replaces, None))
         except BaseException as e:
+            host = None
             with self.lock:
                 self.pending.discard(key)
                 self.write_drops += 1
@@ -858,8 +862,12 @@ class DiskTier:
                         dt = BY_NAME.get(h.get("dtype"))
                         shape, (a, b) = [int(s) for s in h["shape"]], [int(o) for o in h["data_offsets"]]
                         n = math.prod(shape)  # (Python integers: a header's huge shape cannot overflow)
-                        if dt is None or min(shape, default=0) < 0 or not 0 <= a <= b <= end \
-                                or b - a != n * torch.empty((), dtype=dt).element_size():
+                        # (each tensor right after the one before, as _write puts them: overlapping spans or one that
+                        # starts off its dtype's alignment are a damaged file, never a tensor view's RuntimeError)
+                        at = spans[-1][3] if spans else 0
+                        if dt is None or min(shape, default=0) < 0 or a != at or not a <= b <= end \
+                                or b - a != n * torch.empty((), dtype=dt).element_size() \
+                                or a % torch.empty((), dtype=dt).element_size():
                             raise ValueError(f"{name}: {x}.{i}: dtype, shape or data offsets")
                         spans.append((dt, shape, a, b))
             except (TypeError, KeyError, AttributeError) as e:
@@ -917,13 +925,14 @@ class DiskTier:
             self.touch.append(key)
         return kv, tokens
 
-    def best(self, tokens, blocks):
+    def best(self, tokens, blocks, skip=()):
         """(key, matched length) of the file sharing the longest prefix with tokens (the most recent of equals), or
-        None: the deepest of these chained block hashes any file holds, only that block's files compared."""
+        None: the deepest of these chained block hashes any file holds, only that block's files compared. Files in
+        skip are left out (ones the caller found unusable: the next best is then a shorter one)."""
         t = np.asarray(tokens, dtype=np.int64)
         with self.lock:
             for h in reversed(blocks):
-                keys = self.index.get(h)
+                keys = [k for k in self.index.get(h) or () if k not in skip]
                 if not keys:
                     continue
                 best, matched = None, -1

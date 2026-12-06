@@ -1914,30 +1914,41 @@ class StateCache:
             out.append(h)
         return out
 
+    DISK_TRIES = 4  # files longest() reads from the disk tier at most, the next shorter one after an unusable one
+
     def longest(self, tokens, usable=None, use=None):
         """The longest cached prefix -> (key, KV, matched length, state length), or None.
         usable(KV, matched length, state length) may reject a match whose KV cannot continue it. use(key): whether the
         caller will continue the found entry (a prefix hit is counted only then; default: yes). With the disk tier, a
-        file that matches more than every entry in memory is read and stored here first (then used as an entry)."""
+        file that matches more than every entry in memory is read and stored here first (then used as an entry); one
+        usable rejects leaves the next shorter file to try (Gemma 4: a long state's sliding layers too short for the
+        match, beside a shorter state that can continue it), DISK_TRIES files at most."""
         t = np.asarray(tokens, dtype=np.int64)
         blocks = self._blocks(t)
         with self.lock:
             best = self._scan(t, blocks, usable)
         read = False  # best is a state read from disk that the memory budget cannot hold (as computed)
-        if self.disk is not None:
-            d = self.disk.best(t, blocks)  # (key, matched length) of the best file, or None
-            if d is not None and (best is None or d[1] > best[2]) and not self._in_memory(d[0]):
-                got = self._promote(d[0])
-                if got is not None:
-                    with self.disk.lock:
-                        self.disk.prefix_loads += 1
-                    kv, own = got
-                    with self.lock:
-                        e = self.entries.get(d[0])
-                    if e is not None:  # (stored: used as a memory entry, at 8 / 4 bits as quantised there)
-                        kv = e[0]
-                    if usable is None or usable(kv if e is None else self._shapes(kv), d[1], len(own)):
-                        best, read = (d[0], kv, d[1], len(own)), e is None
+        skip = set()  # files found unusable (or unreadable): the next best file is tried, a few at most
+        while self.disk is not None and len(skip) < self.DISK_TRIES:
+            d = self.disk.best(t, blocks, skip)  # (key, matched length) of the best file, or None
+            if d is None or not (best is None or d[1] > best[2]):
+                break
+            skip.add(d[0])
+            if self._in_memory(d[0]):  # (_scan weighed it already)
+                continue
+            got = self._promote(d[0])
+            if got is None:
+                continue
+            with self.disk.lock:
+                self.disk.prefix_loads += 1
+            kv, own = got
+            with self.lock:
+                e = self.entries.get(d[0])
+            if e is not None:  # (stored: used as a memory entry, at 8 / 4 bits as quantised there)
+                kv = e[0]
+            if usable is None or usable(kv if e is None else self._shapes(kv), d[1], len(own)):
+                best, read = (d[0], kv, d[1], len(own)), e is None
+                break
         if best is None:
             return None
         with self.lock:
