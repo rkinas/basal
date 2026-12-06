@@ -70,7 +70,7 @@ export interface BasalOptions {
  *  it is. */
 export function complete<A>(answer: A): A {
   const a = answer as unknown as Partial<NoulAnswer> | null;
-  if (a && typeof a === "object" && a.type === "noul" && a.probabilities === undefined && a.noul !== undefined) {
+  if (a && typeof a === "object" && a.type === "noul" && a.probabilities === undefined) {
     // a noul that is no probability (null, text, outside 0..1) is the server's error, which failOpen answers: null
     // became Number(null) = 0, a certain "no" the server never gave
     const p = a.noul as unknown;
@@ -468,9 +468,7 @@ export class Basal<C extends BasalOptions = {}> {
     extra: E = {} as E,
   ): Promise<CallAnswer<C, E, ChoiceAnswer | FallbackChoiceAnswer>> {
     const [own, options] = split(extra, QUESTION_FIELDS);
-    // basal-serve reads a list of keys as the map {key: null}; other servers need the map
-    const crit = Array.isArray(criteria) ? Object.fromEntries(criteria.map((k) => [k, null])) : criteria;
-    const q = defined({ type: "choice", instructions: question, criteria: crit, ...own });
+    const q = defined({ type: "choice", instructions: question, criteria, ...own });
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, ChoiceAnswer |
       FallbackChoiceAnswer>;
   }

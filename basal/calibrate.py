@@ -116,7 +116,7 @@ from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
 from .server import (ENGINE_FILES, MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
                      calibration_file, calibration_name, certified, check_calibration, default_mode, engine_family, identity_mismatch,
-                     load_calibration, model_content_id, model_files_id, model_identity, model_weights_id,
+                     load_calibration, model_content_id, model_files_id, model_identity, model_weights_id, path_digest,
                      refuse_lean_flex, temper, temperature, to_items, validate_baseline)
 from .sets import label_set_id
 from .sets import select as select_set
@@ -130,7 +130,8 @@ MIN_BLEND = 10      # from this many FIT decisions (below --min-per-type) a temp
 RECOMMENDED = 200   # fewer labelled decisions: loose bounds
 T_GRID = (0.25, 8.0)  # temperatures searched (as for the shipped files)
 METHOD = "bound-controlled (one-sided 95% Clopper-Pearson on FIT)"
-CONFORMAL_METHOD = "split conformal on CERT (score 1 - p(gold), p_min = k-th largest p(gold), k = ceil((n + 1) L))"
+CONFORMAL_METHOD = ("split conformal on CERT (per group: worst score 1 - p(gold), p_min = k-th largest group min "
+                    "p(gold), k = ceil((G + 1) L))")
 POOLED_NOTE = ("informational: \"confidence\" here is one threshold pooled over all types; basal-serve applies only "
                "per_type[type].confidence and defers a type without one")
 YES, NO = {"yes", "true", "tak"}, {"no", "false", "nie"}
@@ -151,9 +152,18 @@ class InputError(ValueError):
 
 
 # -- input ---------------------------------------------------------------------------------------------------------
+def json_key(k):
+    """Canonical JSON-key spelling of an option key: None -> 'null', bool -> 'true'/'false', else str(k)."""
+    if k is None:
+        return "null"
+    if isinstance(k, bool):
+        return "true" if k else "false"
+    return str(k)
+
+
 def gold_index(q, item):
     """The gold answer of a question -> index of the correct option among the item's keys."""
-    g, keys = q["gold"], [str(k) for k in item["keys"]]
+    g, keys = q["gold"], [json_key(k) for k in item["keys"]]
     if keys == ["true", "false"]:  # noul, or act with yes/no outcomes
         s = str(g).strip().lower() if isinstance(g, (str, bool)) else None
         if s in YES or s in NO:
@@ -167,8 +177,8 @@ def gold_index(q, item):
             raise ValueError(f"gold {g} is ambiguous: level index {g} is key {keys[g]!r}, while key {str(g)!r} is "
                              f"level {keys.index(str(g))}; give the key as a string")
         return g
-    if not isinstance(g, (dict, list)) and str(g) in keys:
-        return keys.index(str(g))
+    if not isinstance(g, (dict, list)) and json_key(g) in keys:
+        return keys.index(json_key(g))
     texts = list(crit.values()) if isinstance(crit, dict) else list(crit)
     hits = {i for i, t in enumerate(texts) if t is not None and _text(t) == _text(g)}
     hits |= {i for i, t in enumerate(item["options"]) if t == _text(g)}
@@ -182,13 +192,13 @@ def gold_index(q, item):
 
 def gold_set(q, item):
     """The gold of a multi question (the labels that apply) -> sorted label indices."""
-    g, keys = q["gold"], [str(k) for k in item["keys"]]
+    g, keys = q["gold"], [json_key(k) for k in item["keys"]]
     if not isinstance(g, list):
         raise ValueError("gold of a multi question must be the list of labels that apply ([] = none)")
     out = set()
     for x in g:
-        if not isinstance(x, (dict, list)) and str(x) in keys:
-            out.add(keys.index(str(x)))
+        if not isinstance(x, (dict, list)) and json_key(x) in keys:
+            out.add(keys.index(json_key(x)))
             continue
         hits = [i for i, t in enumerate(item["labels"]) if t == _text(x)]
         if len(hits) != 1:
@@ -419,8 +429,10 @@ def read(path):
                 continue
             body["questions"][name] = clean
             d = dict(line=n, req=len(bodies), name=name, prim=item.get("base", t), gold=gold,
-                     keys=[str(k) for k in item["keys"]], group=group_of(q, rec, n),
+                     keys=[json_key(k) for k in item["keys"]], group=group_of(q, rec, n),
                      family=str(next((x for x in (q.get("family"), rec.get("family")) if x is not None), name)))
+            if rec.get("media") or rec.get("images"):
+                d["media"] = True
             if t == "multi":
                 d.update(prim="multi", set=dict(
                     id=label_set_id(item["keys"], item["labels"], item["fallback"]), objective=item["objective"],
@@ -524,8 +536,9 @@ def raw_rows(decisions, responses):
         if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
             failed[(d["req"], d["name"])] = f"line {d['line']}, question {d['name']!r}: no answer"
             continue
-        p = a["probabilities"]
-        rows.append(dict(d, p=[float(p[k]) if isinstance(p.get(k), (int, float)) else math.nan for k in d["keys"]]))
+        p = {json_key(k): v for k, v in a["probabilities"].items()}
+        rows.append(dict(d, p=[float(p[k]) if isinstance(p.get(k), (int, float)) and not isinstance(p.get(k), bool)
+                               else math.nan for k in (json_key(k) for k in d["keys"])]))
     return rows, list(failed.values())
 
 
@@ -791,22 +804,43 @@ def start_level(lv, risk, alpha=ALPHA, min_n=MIN_ACCEPTED):
     return next((k for k, (_, n, _) in enumerate(lv) if n >= need), None)
 
 
-def threshold(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0):
+def effective_levels(cs, deff=1.0, groups=None):
+    """[(confidence, n_eff, e_eff)] from the most confident level down, ties together. When `groups` is given, each
+    level is discounted by the Kish design effect of the decisions it accepts (running sum while scanning down:
+    sq += 2 * size[g] + 1; size[g] += 1; m_k = sq / n_k); otherwise every level uses constant `deff`."""
+    if groups is None:
+        return [(c, *effective(n, e, deff)) for c, n, e in levels(cs)]
+    by = defaultdict(list)
+    for (c, ok), g in zip(cs, groups):
+        by[c].append((ok, g))
+    out, n, e, sq, size = [], 0, 0, 0, defaultdict(int)
+    for c in sorted(by, reverse=True):
+        for ok, g in by[c]:
+            n += 1
+            e += not ok
+            sq += 2 * size[g] + 1
+            size[g] += 1
+        out.append((c, *effective(n, e, sq / n)))
+    return out
+
+
+def threshold(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0, groups=None):
     """The certified threshold of a fixed-sequence test: the levels are tested from the most confident down, starting
     at start_level (set by the counts alone, before any outcome is read), each at the one-sided bound <= risk, and the
     scan stops at the first level that fails; the threshold is the last level that passed, None when the first one
     fails. Testing in a fixed order and stopping at the first failure keeps the chance of certifying a threshold whose
     accepted decisions are above `risk` at <= alpha; scanning on past failures until one level passes does not. A
-    level that adds no error to a passing one passes too (more decisions, the same errors: a lower bound), so the
-    bound is computed only where errors are added. deff (design_effect, > 1 when decisions share groups) counts every
-    level's decisions and errors as fewer independent ones."""
-    lv = [(c, *effective(n, e, deff)) for c, n, e in levels(cs)]
+    level that adds no error to a passing one without shrinking the effective count passes too (more decisions, the
+    same errors: a lower bound), so the bound is recomputed only where errors are added or the effective count drops.
+    With `groups`, each level's accepted decisions and errors are discounted by the Kish design effect of that level's
+    accepted set (else by constant `deff`)."""
+    lv = effective_levels(cs, deff, groups)
     k = start_level(lv, risk, alpha, min_n)
-    thr, passed = None, None  # passed: the errors of the last level that passed
+    thr, passed, passed_n = None, None, None  # passed: (errors, n_eff) of the last level that passed
     for c, n, e in (lv[k:] if k is not None else ()):
-        if e != passed and not within(e, n, risk, alpha):
+        if not (passed is not None and e == passed and n >= passed_n) and not within(e, n, risk, alpha):
             break
-        thr, passed = c, e
+        thr, passed, passed_n = c, e, n
     return thr
 
 
@@ -825,28 +859,36 @@ def accepted_needed(risk, errors=0, alpha=ALPHA, min_n=MIN_ACCEPTED):
 
 
 def sample_size(decisions, units, targets):
-    """Before any readout: per question type (decisions) and task (units) and per target, whether its FIT decisions
-    (the groups outside CERT, about 70%) could certify the target at all, i.e. with every one of them accepted and
-    correct -> warnings for those that cannot."""
-    count = defaultdict(lambda: [0, 0])  # name -> [labelled decisions, FIT decisions]
-    for name, group in [(d["prim"], d["group"]) for d in decisions if d["prim"] != "multi"] + \
+    """Before any readout: per question type (text decisions only; media decisions fit temperatures only) and task
+    (units) and per target, whether its FIT decisions (the groups outside CERT, about 70%, discounted by their Kish
+    design effect) could certify the target at all, i.e. with every one of them accepted and correct -> warnings for
+    those that cannot."""
+    count = defaultdict(lambda: [0, [], set()])  # name -> [labelled decisions, FIT groups, all groups]
+    for name, group in [(d["prim"], d["group"]) for d in decisions if d["prim"] != "multi" and not d.get("media")] + \
             [(u["task"], u["group"]) for u in units]:
         count[name][0] += 1
-        count[name][1] += not is_cert(group)
+        count[name][2].add(group)
+        if not is_cert(group):
+            count[name][1].append(group)
     out = []
-    for name, (n, n_fit) in count.items():
+    for name, (n, fit_groups, all_groups) in count.items():
+        n_fit = len(fit_groups)
+        deff = design_effect_of(fit_groups)
+        n_eff = effective(n_fit, 0, deff)[0]
         what = {"verify": "claims", "extract": "fields"}.get(name, "questions")
         for risk in sorted(targets):
             need = accepted_needed(risk)
-            if n_fit >= need:
+            if n_eff >= need:
                 continue
             falls = ("its answers report automated: null at this max_error" if name in TASKS else
                      f"basal-serve defers the automatic actions of act and tool on {name} at this max_error")
+            worth = f" (worth {n_eff} independent: deff {deff:.2f})" if deff > 1 else ""
+            more = (f"label about {max(1, math.ceil(need / 0.7) - len(all_groups))} more {name} groups"
+                    if deff > 1 else f"label about {max(1, math.ceil(need / 0.7) - n)} more {name} {what}")
             out.append(f"{name}: max_error {risk:g} needs >= {need} accepted FIT decisions without an error "
                        f"({accepted_needed(risk, 1)} with 1 error, {accepted_needed(risk, 2)} with 2); this file gives "
-                       f"{n_fit} FIT decisions of {n} (FIT: about 70% of the groups); label about "
-                       f"{max(1, math.ceil(need / 0.7) - n)} more {name} {what}. {name} will not be certified at "
-                       f"max_error {risk:g}: {falls}")
+                       f"{n_fit} FIT decisions{worth} of {n} (FIT: about 70% of the groups); {more}. "
+                       f"{name} will not be certified at max_error {risk:g}: {falls}")
     return out
 
 
@@ -889,45 +931,55 @@ def cert_notes(report, task_report, targets):
     return [x for x in out if x]
 
 
-def no_threshold_reason(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0):
+def no_threshold_reason(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0, groups=None):
     need = accepted_needed(risk, 0, alpha, min_n)  # accepted decisions without an error
-    worth = "" if deff <= 1 else f" (worth {deff:.2f} times fewer independent ones: they share groups)"
-    if effective(len(cs), 0, deff)[0] < need:
+    deff_all = design_effect_of(groups) if groups is not None else deff
+    worth = "" if deff_all <= 1 else f" (worth {deff_all:.2f} times fewer independent ones: they share groups)"
+    lv = effective_levels(cs, deff, groups)
+    k = start_level(lv, risk, alpha, min_n)
+    if k is None:
         return (f"a {risk:g} bound needs at least {need} accepted FIT decisions without an error; FIT has {len(cs)}"
                 + worth)
-    lv = [(c, *effective(n, e, deff)) for c, n, e in levels(cs)]
-    c, n, e = lv[start_level(lv, risk, alpha, min_n)]
-    what = f"the top {n} FIT decisions" if deff <= 1 else f"FIT decisions worth {n} independent ones"
+    c, n, e = lv[k]
+    what = f"the top {n} FIT decisions" if deff_all <= 1 else f"FIT decisions worth {n} independent ones"
     return (f"the first level tested (confidence {c:.4f}, {what}, {e} error{'' if e == 1 else 's'}) does not meet the "
             f"bound (upper bound {cp_upper(e, n, alpha):.3f}), and the fixed sequence stops there")
 
 
-def gate(cs, thr, deff=1.0):
+def gate(cs, thr, deff=1.0, groups=None):
     """Coverage, error and upper bound of the decisions a threshold accepts (the bound on as many independent ones as
-    they are worth: effective)."""
-    acc = [ok for c, ok in cs if thr is not None and c >= thr]
-    e = len(acc) - sum(acc)
-    n_i, e_i = effective(len(acc), e, deff)
+    they are worth: effective, using the accepted set's Kish design effect when `groups` is given)."""
+    if groups is not None:
+        acc = [(ok, g) for (c, ok), g in zip(cs, groups) if thr is not None and c >= thr]
+        e = sum(not ok for ok, _ in acc)
+        acc_deff = design_effect_of([g for _, g in acc]) if acc else 1.0
+        n_i, e_i = effective(len(acc), e, acc_deff)
+    else:
+        acc = [ok for c, ok in cs if thr is not None and c >= thr]
+        e = len(acc) - sum(acc)
+        n_i, e_i = effective(len(acc), e, deff)
     return dict(coverage=len(acc) / len(cs) if cs else None, accepted=len(acc), errors=e,
                 error=e / len(acc) if acc else None, upper95=cp_upper(e_i, n_i) if acc else None)
 
 
-def certify(cf, cc, risk, deff=1.0, deff_c=1.0, veto=True, method=False):
+def certify(cf, cc, risk, deff=1.0, deff_c=1.0, veto=True, method=False, groups_f=None, groups_c=None):
     """The one entry builder of a certified threshold (pooled, per type, per task): the fixed-sequence threshold of
     the FIT decisions cf at target `risk`, with its FIT and CERT (cc) coverage, error and bound; withdrawn when CERT
-    refutes it (`veto`; the informational pooled entry is never withdrawn); deff / deff_c: the design effects of FIT
-    and CERT -> (entry, CERT gate at the threshold)."""
+    refutes it (`veto`; the informational pooled entry is never withdrawn); deff / deff_c (or per-level groups_f /
+    groups_c): the design effects of FIT and CERT -> (entry, CERT gate at the threshold)."""
     head = dict(method=METHOD) if method else {}
-    thr = threshold(cf, risk, deff=deff) if cf else None
-    g_cert = gate(cc, thr, deff_c)
+    thr = threshold(cf, risk, deff=deff, groups=groups_f) if cf else None
+    g_cert = gate(cc, thr, deff_c, groups=groups_c)
     if thr is None:
-        return dict(confidence=None, **head, reason=no_threshold_reason(cf, risk, deff=deff) if cf else
+        return dict(confidence=None, **head, reason=no_threshold_reason(cf, risk, deff=deff, groups=groups_f) if cf else
                     "no FIT decisions"), g_cert
-    g_fit = gate(cf, thr, deff)
+    g_fit = gate(cf, thr, deff, groups=groups_f)
     entry = dict(confidence=thr, **head, fit_coverage=g_fit["coverage"], fit_error=g_fit["error"],
                  fit_upper95=g_fit["upper95"], cert_coverage=g_cert["coverage"], cert_error=g_cert["error"],
                  cert_upper95=g_cert["upper95"], cert_accepted=g_cert["accepted"])
-    return (withdrawn(entry, risk, deff_c) if veto else entry), g_cert
+    veto_deff = (design_effect_of([g for (c, _), g in zip(cc, groups_c) if c >= thr])
+                 if groups_c is not None else deff_c)
+    return (withdrawn(entry, risk, veto_deff) if veto else entry), g_cert
 
 
 def floor(entries):
@@ -935,12 +987,13 @@ def floor(entries):
     certified at every looser target too (its bound is below both), so a looser target never keeps a stricter
     threshold than a tighter one: the fixed sequence stops at its first failing level, and at a loose target it starts
     on a small top level and can stop on a few errors below it (5% at 0.9999 against 1% at 0.9587). The looser entry
-    becomes the tighter one, marked "floored_from" -> the targets whose entries changed."""
+    becomes the tighter one, marked "floored_from" (preserving the original source across chains) -> the targets whose
+    entries changed."""
     changed, ks = set(), sorted(entries, key=float)
     for lo, hi in zip(ks, ks[1:]):
         a, b = entries[lo], entries[hi]
         if a.get("confidence") is not None and (b.get("confidence") is None or b["confidence"] > a["confidence"]):
-            entries[hi] = dict(a, floored_from=lo)
+            entries[hi] = dict(a, floored_from=a.get("floored_from", lo))
             changed.add(hi)
     return changed
 
@@ -1102,32 +1155,37 @@ def per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk, tempered=None
             continue
         rc = [r for r in cert_rows if r["prim"] == t]
         cf, cc = tempered.cs(rf), tempered.cs(rc)
-        rho, deff = design_effect(cf, [r["group"] for r in rf])  # each side's own group sizes
-        deff_c = design_effect_of([r["group"] for r in rc])
-        if t in keep:  # FIT and CERT together test it (neither certified it), with their own design effect
-            _, deff_all = design_effect(cf + cc, [r["group"] for r in rf + rc])
-            out[t] = kept_entry(cf, cc, shipped_threshold(baseline, risk, t), risk, deff, deff_c, deff_all)
+        gf, gc = [r["group"] for r in rf], [r["group"] for r in rc]
+        rho, deff = design_effect(cf, gf)  # each side's own group sizes
+        deff_c = design_effect_of(gc)
+        if t in keep:  # FIT and CERT together test it (neither certified it), with their accepted design effect
+            _, deff_all = design_effect(cf + cc, gf + gc)
+            out[t] = kept_entry(cf, cc, shipped_threshold(baseline, risk, t), risk, deff, deff_c, deff_all,
+                                groups_f=gf, groups_c=gc)
         else:
-            out[t], _ = certify(cf, cc, risk, deff, deff_c)
+            out[t], _ = certify(cf, cc, risk, deff, deff_c, groups_f=gf, groups_c=gc)
         if deff > 1:
             out[t].update(icc=rho, design_effect=deff)
     return out
 
 
-def kept_entry(cf, cc, thr, risk, deff=1.0, deff_c=1.0, deff_all=1.0):
+def kept_entry(cf, cc, thr, risk, deff=1.0, deff_c=1.0, deff_all=1.0, groups_f=None, groups_c=None):
     """--keep-shipped: the entry of a type's shipped threshold thr (certified on the compared file's data), with its
     coverage, error and bound on this file's FIT (cf) and CERT (cc) decisions; withdrawn (null: basal-serve defers)
     when they refute it at `risk`, as a fitted threshold CERT refutes (withdrawn). Neither split took part in
-    certifying it, so both test it together, counted as the independent decisions they are worth (deff_all)."""
+    certifying it, so both test it together, counted as the independent decisions they are worth (the accepted set's
+    Kish design effect when groups_f / groups_c are given, else deff_all)."""
     if thr is None:
         return dict(confidence=None, kept="shipped", reason="the compared file has no threshold for this type at this "
                                                             "max_error")
-    g_fit, g_cert, g_all = gate(cf, thr, deff), gate(cc, thr, deff_c), gate(cf + cc, thr)
+    g_fit, g_cert, g_all = gate(cf, thr, deff, groups=groups_f), gate(cc, thr, deff_c, groups=groups_c), gate(cf + cc, thr)
     entry = dict(confidence=thr, fit_coverage=g_fit["coverage"], fit_error=g_fit["error"], fit_upper95=g_fit["upper95"],
                  cert_coverage=g_cert["coverage"], cert_error=g_cert["error"], cert_upper95=g_cert["upper95"],
                  cert_accepted=g_cert["accepted"], kept="shipped")
     n, e = g_all["accepted"], g_all["errors"]
-    if withdrawn(dict(confidence=thr, cert_accepted=n, cert_error=g_all["error"]), risk, deff_all)["confidence"] is None:
+    veto_deff = (design_effect_of([g for (c, _), g in zip(cf + cc, list(groups_f) + list(groups_c)) if c >= thr])
+                 if groups_f is not None and groups_c is not None else deff_all)
+    if withdrawn(dict(confidence=thr, cert_accepted=n, cert_error=g_all["error"]), risk, veto_deff)["confidence"] is None:
         entry = dict(entry, confidence=None, refuted=thr,
                      reason=f"the compared file's threshold {thr:.4f}, but your FIT and CERT decisions refute it: {e} "
                             f"error{'' if e == 1 else 's'} in {n} accepted, a one-sided 95% lower bound above {risk:g}")
@@ -1177,25 +1235,33 @@ def type_threshold(entry, q_type):
     return ((((entry or {}).get("per_type") or {}).get(q_type)) or {}).get("confidence")
 
 
-def conformal_p_min(p_gold, level):
-    """Split conformal with the score 1 - p(gold): the k-th largest p(gold), k = ceil((n + 1) level), at least the
-    first (a level so small that (n + 1) level rounds to 0 took k = 0, the smallest p(gold) through index -1, and an
-    IndexError with no decision); None when k > n (too few decisions for the level: the set is every option)."""
-    k = max(1, math.ceil(round((len(p_gold) + 1) * level, 9)))
-    return sorted(p_gold, reverse=True)[k - 1] if k <= len(p_gold) else None
+def conformal_p_min(p_gold, level, groups=None):
+    """Split conformal with the score 1 - p(gold): with `groups`, one score per group (the worst/max nonconformity
+    score, i.e. the group's smallest p(gold), so group coverage holds at G groups); the k-th largest score,
+    k = ceil((G + 1) level), at least the first; None when k > G (too few groups for the level: the set is every
+    option)."""
+    if groups is not None:
+        by = {}
+        for p, g in zip(p_gold, groups):
+            by[g] = p if g not in by else min(by[g], p)
+        scores = list(by.values())
+    else:
+        scores = list(p_gold)
+    k = max(1, math.ceil(round((len(scores) + 1) * level, 9)))
+    return sorted(scores, reverse=True)[k - 1] if k <= len(scores) else None
 
 
 def conformal_needed(level):
-    """The fewest decisions of a type that give a coverage level a p_min (ceil((n + 1) level) <= n). The condition only
-    turns true as n grows (the margin (n + 1) level - n falls, and the rounding never moves it back), so a bisection
-    finds the n that counting up from 1 found, in at most about 2 log2(n) steps instead of a loop of about
+    """The fewest CERT groups of a type that give a coverage level a p_min (ceil((G + 1) level) <= G). The condition
+    only turns true as G grows (the margin (G + 1) level - G falls, and the rounding never moves it back), so a
+    bisection finds the G that counting up from 1 found, in at most about 2 log2(G) steps instead of a loop of about
     1 / (1 - level) (a level of 1 - 1e-9 took minutes)."""
-    if level >= 1:  # (no n is enough: the count went on for ever)
+    if level >= 1:  # (no count is enough: the count went on for ever)
         raise ValueError(f"coverage level {level}: below 1")
 
     def enough(n):
         return math.ceil(round((n + 1) * level, 9)) <= n
-    lo, hi = 0, 1  # (lo: no n checked yet; the answer is the fewest n >= 1 that is enough)
+    lo, hi = 0, 1  # (lo: no count checked yet; the answer is the fewest G >= 1 that is enough)
     while not enough(hi):
         lo, hi = hi, 2 * hi
     while hi - lo > 1:
@@ -1214,7 +1280,7 @@ def set_gate(rows, probs, p_min):
 
 
 def fit_conformal(fit_rows, cert_rows, temps, buckets, levels):
-    """--conformal: per coverage level and type, p_min on the type's CERT decisions (as served with the fitted
+    """--conformal: per coverage level and type, group-level p_min on the type's CERT groups (as served with the fitted
     temperatures), with the coverage and size of the sets on CERT and, held out from p_min, on FIT."""
     by_type = {}
     for t in PRIMS:
@@ -1225,11 +1291,15 @@ def fit_conformal(fit_rows, cert_rows, temps, buckets, levels):
     for level in levels:
         per = {}
         for t, (rf, pf, rc, pc) in by_type.items():
-            p_min = conformal_p_min([p[r["gold"]] for r, p in zip(rc, pc)], level)
-            e = dict(p_min=p_min, n=len(rc))
+            groups_c = [r["group"] for r in rc]
+            n_groups = len(set(groups_c))
+            p_min = conformal_p_min([p[r["gold"]] for r, p in zip(rc, pc)], level, groups_c)
+            e = dict(p_min=p_min, n=len(rc), n_groups=n_groups)
             if p_min is None:
-                e["reason"] = (f"{len(rc)} CERT decisions of this type, coverage {level:g} needs >= "
-                               f"{conformal_needed(level)}: the set is every option")
+                what = (f"{n_groups} CERT groups ({len(rc)} decisions)" if n_groups != len(rc)
+                        else f"{n_groups} CERT groups")
+                e["reason"] = (f"{what} of this type, coverage {level:g} needs >= "
+                               f"{conformal_needed(level)} CERT groups: the set is every option")
             g_c, g_f = set_gate(rc, pc, p_min), set_gate(rf, pf, p_min)
             e.update(cert_coverage=g_c["coverage"], cert_mean_size=g_c["mean_size"], fit_coverage=g_f["coverage"],
                      fit_mean_size=g_f["mean_size"], fit_singleton=g_f["singleton"], fit_n=len(rf))
@@ -1373,35 +1443,45 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
     rows = [r for r in rows if r["prim"] != "multi"]
     fit_rows = [r for r in rows if not is_cert(r["group"])]
     cert_rows = [r for r in rows if is_cert(r["group"])]
+    text_fit = [r for r in fit_rows if not r.get("media")]
+    text_cert = [r for r in cert_rows if not r.get("media")]
+    media_n = sum(bool(r.get("media")) for r in rows)
     shipped_T = baseline.get("temperature_per_prim", {})
     shipped_B = baseline.get("temperature_per_bucket", {}) if fmt == 2 else {}
     keep = check_keep(keep, baseline)
     temps, source, buckets, bsource = fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend, keep)
     fitted, shipped = Tempered(temps, buckets), Tempered(shipped_T, shipped_B)  # each row tempered once
-    cs_fit, cs_cert = fitted.cs(fit_rows), fitted.cs(cert_rows)
-    shipped_cert = shipped.cs(cert_rows)
-    thresholds, report = {}, dict(types={}, targets={}, n_fit=len(fit_rows), n_cert=len(cert_rows), compared={},
-                                  dropped=dropped)
-    _, deff_pool = design_effect(cs_fit, [r["group"] for r in fit_rows])
+    cs_fit, cs_cert = fitted.cs(text_fit), fitted.cs(text_cert)
+    shipped_cert = shipped.cs(text_cert)
+    thresholds, report = {}, dict(types={}, targets={}, n_fit=len(fit_rows), n_cert=len(cert_rows),
+                                  media_decisions=media_n, compared={}, dropped=dropped)
+    gf_pool, gc_pool = [r["group"] for r in text_fit], [r["group"] for r in text_cert]
+    _, deff_pool = design_effect(cs_fit, gf_pool)
+    deff_c_pool = design_effect_of(gc_pool)
     for risk in targets:
-        entry, g_cert = certify(cs_fit, cs_cert, risk, deff_pool, veto=False, method=True)  # informational
-        entry["per_type"] = per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk, fitted, baseline, keep)
+        entry, g_cert = certify(cs_fit, cs_cert, risk, deff_pool, deff_c_pool, veto=False, method=True,
+                                groups_f=gf_pool, groups_c=gc_pool)  # informational
+        entry["per_type"] = per_type_thresholds(text_fit, text_cert, temps, buckets, risk, fitted, baseline, keep)
         entry["pooled"] = POOLED_NOTE
         thresholds[str(float(risk))] = entry
         if (baseline.get("thresholds") or {}).get(str(float(risk))):  # the compared file as basal-serve applies it
-            report["compared"][str(float(risk))] = automated_gate(cert_rows, shipped, baseline, risk)
+            report["compared"][str(float(risk))] = automated_gate(text_cert, shipped, baseline, risk)
         old = ((baseline.get("thresholds") or {}).get(str(float(risk))) or {}).get("confidence")
-        report["targets"][risk] = dict(shipped=old, shipped_cert=gate(shipped_cert, old) if old is not None else None,
+        report["targets"][risk] = dict(shipped=old,
+                                       shipped_cert=gate(shipped_cert, old, deff_c_pool, groups=gc_pool)
+                                       if old is not None else None,
                                        fitted=entry, fitted_cert=g_cert,
                                        shipped_per_type={t: c for t in PRIMS
                                                          if (c := shipped_threshold(baseline, risk, t)) is not None})
     for k in floor_thresholds(thresholds, targets):  # a floored target's figures, as served
-        report["targets"][float(k)].update(fitted=thresholds[k], fitted_cert=gate(cs_cert, thresholds[k]["confidence"]))
+        report["targets"][float(k)].update(fitted=thresholds[k],
+                                           fitted_cert=gate(cs_cert, thresholds[k]["confidence"], deff_c_pool,
+                                                            groups=gc_pool))
     automated, automated_pooled, automated_error = {}, {}, {}
     for k, entry in thresholds.items():
-        eff = automated_gate(cert_rows, fitted, {"thresholds": thresholds}, float(k))
+        eff = automated_gate(text_cert, fitted, {"thresholds": thresholds}, float(k))
         automated[k], automated_error[k] = eff["coverage"], eff["error"]
-        automated_pooled[k] = gate(cs_cert, entry["confidence"])["coverage"] if cs_cert else None
+        automated_pooled[k] = gate(cs_cert, entry["confidence"], deff_c_pool, groups=gc_pool)["coverage"] if cs_cert else None
     for t in PRIMS:
         rs = [r for r in rows if r["prim"] == t]
         if not rs:
@@ -1428,15 +1508,23 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
     multi = fit_fallback(sets, temps.get("noul", 1.0), min_per_set) if sets else {}
     report["multi"] = multi
     report["kept_whole"] = not rows and bool(baseline.get("thresholds"))
+    cal_gates = gates
     if report["kept_whole"]:  # multi questions only: no choice / noul / score temperature is refitted (temps are the
-        # compared file's), so its thresholds still hold and are kept whole, as with task questions only (a fit wrote
-        # empty per_type thresholds at every target)
+        # compared file's), so its thresholds, gates, conformal sets and untouched multi label sets still hold
         thresholds = json.loads(json.dumps(baseline["thresholds"]))
-    extra = dict(gates=gates)
-    if multi:
-        extra["multi"] = {k: v for k, v in multi.items() if "reason" not in v}
+        if isinstance(baseline.get("gates"), dict):
+            cal_gates = json.loads(json.dumps(baseline["gates"]))
+    extra = dict(gates=cal_gates)
+    base_multi = (json.loads(json.dumps(baseline["multi"]))
+                  if report["kept_whole"] and isinstance(baseline.get("multi"), dict) else {})
+    fitted_multi = {k: v for k, v in multi.items() if "reason" not in v}
+    merged_multi = {**base_multi, **fitted_multi}
+    if merged_multi:
+        extra["multi"] = merged_multi
     if conformal:
-        extra["conformal"] = report["conformal"] = fit_conformal(fit_rows, cert_rows, temps, buckets, conformal)
+        extra["conformal"] = report["conformal"] = fit_conformal(text_fit, text_cert, temps, buckets, conformal)
+    elif report["kept_whole"] and isinstance(baseline.get("conformal"), dict):
+        extra["conformal"] = json.loads(json.dumps(baseline["conformal"]))
     if fmt == 2:
         report["buckets"] = {}
         for name, lo, hi in BUCKETS:
@@ -1591,16 +1679,19 @@ def fit_tasks(rows, targets, shipped=None):
             continue
         cf = [(r["c"], r["ok"]) for r in rs if not is_cert(r["group"])]
         cc = [(r["c"], r["ok"]) for r in rs if is_cert(r["group"])]
-        rho, deff = design_effect(cf, [r["group"] for r in rs if not is_cert(r["group"])])
-        deff_c = design_effect_of([r["group"] for r in rs if is_cert(r["group"])])
+        gf = [r["group"] for r in rs if not is_cert(r["group"])]
+        gc = [r["group"] for r in rs if is_cert(r["group"])]
+        rho, deff = design_effect(cf, gf)
+        deff_c = design_effect_of(gc)
         e = dict(n=len(rs), n_fit=len(cf), n_cert=len(cc), accuracy=float(np.mean([r["ok"] for r in rs])),
-                 fit_groups=len({r["group"] for r in rs if not is_cert(r["group"])}), icc=rho, icc_use=ICC_USE,
+                 fit_groups=len(set(gf)), icc=rho, icc_use=ICC_USE,
                  design_effect=deff, method=METHOD, targets={})
         for risk in targets:
             old = ((shipped or {}).get(t) or {}).get(str(float(risk)))
             if old is not None:
-                e.setdefault("shipped", {})[str(float(risk))] = dict(confidence=old, cert=gate(cc, old))
-            e["targets"][str(float(risk))], _ = certify(cf, cc, risk, deff, deff_c)
+                e.setdefault("shipped", {})[str(float(risk))] = dict(confidence=old,
+                                                                     cert=gate(cc, old, deff_c, groups=gc))
+            e["targets"][str(float(risk))], _ = certify(cf, cc, risk, deff, deff_c, groups_f=gf, groups_c=gc)
         floor(e["targets"])  # a looser target never keeps a stricter threshold
         thresholds.update({t: {k: x["confidence"] for k, x in e["targets"].items() if x["confidence"] is not None}}
                           if any(x["confidence"] is not None for x in e["targets"].values()) else {})
@@ -1913,9 +2004,16 @@ def refit(a, targets, reference, reference_name):
                       head.get("vllm_preset"), lg, mm)
     cal, report = fit(rows, baseline, targets, a.min_per_type, head["fmt"], a.min_family, reference, a.min_per_set,
                       a.min_blend, a.conformal, a.keep_shipped)
-    cal["gates"]["ece_reference"] = reference_name
+    if reference_name is not None or not report.get("kept_whole"):
+        cal["gates"]["ece_reference"] = reference_name
+    if report.get("kept_whole"):
+        if baseline.get("task_thresholds"):
+            cal["task_thresholds"] = json.loads(json.dumps(baseline["task_thresholds"]))
+        if baseline.get("task_gates"):
+            cal["task_gates"] = json.loads(json.dumps(baseline["task_gates"]))
     cal["engine"] = engine_name(head["kind"], head["quant"], head.get("vllm_preset"), lg, mm)
     cal["fitted_on"] = dict(data=head["data"], decisions=sum(r["prim"] != "multi" for r in good),
+                            media_decisions=sum(r["prim"] != "multi" and bool(r.get("media")) for r in good),
                             requests=head["requests"], fit=report["n_fit"], cert=report["n_cert"],
                             per_type={t: r["n"] for t, r in report["types"].items()},
                             multi=sum(r["prim"] == "multi" for r in good), date=datetime.date.today().isoformat(),
@@ -1928,8 +2026,9 @@ def refit(a, targets, reference, reference_name):
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
     cal["baseline"] = str(base_file) if baseline else "none"
     print(table(report))
-    notes = [f"{t}: task thresholds are not refitted from rows (they are certified on the answers as served); the "
-             "refitted file leaves them out: fit them with the engine" for t in sorted(baseline.get("task_thresholds") or {})]
+    notes = [] if report.get("kept_whole") else [
+        f"{t}: task thresholds are not refitted from rows (they are certified on the answers as served); the "
+        "refitted file leaves them out: fit them with the engine" for t in sorted(baseline.get("task_thresholds") or {})]
     for w in warnings(report, targets) + notes:
         print(f"warning: {w}")
     if a.report_only:
@@ -2073,6 +2172,24 @@ def server_identity(c, entry, a):
 QUANTS = ("fp8", "nvfp4", "int8", "q8")  # basal-serve --quant's choices
 
 
+def external_content_id(md, kind, gguf=None):
+    """Content digest for gguf / llamacpp / ollama when a local weights file is known (so stale calibrations on a
+    replaced GGUF are detected)."""
+    if kind not in ("gguf", "llamacpp", "ollama"):
+        return None
+    if gguf and Path(gguf).is_file():
+        return path_digest(gguf)
+    if md is not None:
+        p = Path(md)
+        if p.is_file():
+            return path_digest(p)
+        if p.is_dir():
+            ggufs = sorted(p.glob("*.gguf"))
+            if len(ggufs) == 1:
+                return path_digest(ggufs[0])
+    return None
+
+
 def http_context(a):
     """--url: the running server (it must serve raw probabilities) and the calibration to compare with -> the engine
     context (base URL, mode, engine text, adapter identity, orders, kind, quant, preset, model, revision, model files,
@@ -2115,7 +2232,8 @@ def http_context(a):
     c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
     c.files = model_files_id(md, c.kind) if md is not None else None  # (when the cache holds the weights too)
     # The serving process owns the weights. Its digest also binds a fit made with --url alone.
-    c.content = entry.get("model_content") or (model_content_id(md, c.kind) if md is not None else None)
+    c.content = (entry.get("model_content") or (model_content_id(md, c.kind) if md is not None else None)
+                 or external_content_id(md, c.kind, getattr(a, "gguf", None)))
     c.weights = entry.get("model_weights") or (model_weights_id(md, c.kind) if md is not None else None)  # (its tensors)
     c.served = None
     if md is not None:  # the revision and model files the server serves (2.8)
@@ -2164,13 +2282,14 @@ def local_context(a):
     a.layout = srv.layout  # --layout, else the model's basal.json "layout"
     c.model, c.revision = model_identity(a.model, srv.md)
     c.files = model_files_id(srv.md, srv.kind)
-    c.content = model_content_id(srv.md, srv.kind)
+    c.content = model_content_id(srv.md, srv.kind) or external_content_id(srv.md, srv.kind, getattr(a, "gguf", None))
     c.weights = model_weights_id(srv.md, srv.kind)
     c.adapter = srv.adapter.identity if srv.adapter else None
     c.baseline, c.base_file, c.base_why = compared(srv.md, srv.kind, a.calibration, c.quant, c.orders,
                                                    a.no_calibration, c.preset, a.layout, srv.adapter,
                                                    identity=(c.model, c.revision, c.adapter), fmt=c.fmt,
-                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal)
+                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
+                                                   content=c.content)
     c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
         + (f" --vllm-preset {c.preset}" if c.preset not in (None, "default") else "") \
         + (" --llama-graph on" if c.llama_graph else "") \
@@ -2202,7 +2321,8 @@ def main(argv=None):
                               c.preset, getattr(c, "llama_graph", False), getattr(c, "mlx_metal", False))
             cal, report = fit(rows, c.baseline, targets, a.min_per_type, c.fmt, a.min_family, reference, a.min_per_set,
                               a.min_blend, a.conformal, a.keep_shipped)
-            cal["gates"]["ece_reference"] = reference_name
+            if reference_name is not None or not report.get("kept_whole"):
+                cal["gates"]["ece_reference"] = reference_name
         else:  # task questions only: the temperatures and thresholds of the compared file stay as they are
             cal, report = {k: v for k, v in c.baseline.items() if k not in KEPT_OUT}, None
         fitted.update(rows=rows, failed=failed, cal=cal, report=report,
@@ -2261,6 +2381,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
                                 getattr(c, "mlx_metal", False))
     good = clean_rows(rows)[0]
     cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in good),
+                            media_decisions=sum(r["prim"] != "multi" and bool(r.get("media")) for r in good),
                             requests=fitted["requests"],
                             fit=report["n_fit"] if report else 0, cert=report["n_cert"] if report else 0,
                             per_type={t: r["n"] for t, r in report["types"].items()} if report else {},

@@ -8,7 +8,9 @@ The texts are meaningless as decisions; only their shape (length, language, opti
 """
 import argparse
 import random
+from pathlib import Path
 
+from .cli import positive
 from .jsonl import write
 
 CHARS_PER_TOKEN = {"pl": 2.1, "en": 1.85}  # Bielik v3 tokenizers on these logs (dates and amounts; measured)
@@ -77,14 +79,15 @@ def items(n, tokens=1500, seed=0, options=None, spread=0.33, langs=("pl", "en"),
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--n", type=int, default=500)
-    ap.add_argument("--tokens", type=int, default=1500, help="mean state length in tokens")
+    ap.add_argument("--n", type=positive, default=500)
+    ap.add_argument("--tokens", type=positive, default=1500, help="mean state length in tokens")
     ap.add_argument("--options", type=int, default=None, help="options per item (default: 2..6 at random)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--long-frac", dest="long_frac", type=float, default=0.0, help="share of long states (e.g. 0.1)")
     ap.add_argument("--long-tokens", dest="long_tokens", type=int, nargs=2, default=(3000, 10000))
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     write(a.out, items(a.n, a.tokens, a.seed, a.options, long_frac=a.long_frac, long_tokens=tuple(a.long_tokens)))
 
 

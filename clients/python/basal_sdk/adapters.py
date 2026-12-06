@@ -19,13 +19,13 @@ def decide_fn(url="http://127.0.0.1:8000", preset=None, lang=None, client=None):
     from .client import Basal
     b = client or Basal(url)
 
-    def basal_decide(state: str, questions: dict | None = None) -> dict:
+    def basal_decide(state: str, questions: dict | str | None = None) -> dict:
         if preset:  # (the questions an agent passes anyway are not read: text that is no JSON failed the call)
             return b.preset(state, preset, lang)
         if isinstance(questions, str):  # agents often pass JSON text
             questions = json.loads(questions)
-        if not questions:
-            raise ValueError("questions are needed (or create the tool with a preset)")
+        if not isinstance(questions, dict) or not questions:
+            raise ValueError("questions are needed as a non-empty JSON object (or create the tool with a preset)")
         return b.decide(state, questions)
     return basal_decide
 
@@ -70,6 +70,6 @@ def crewai_tool(url="http://127.0.0.1:8000", preset=None, lang=None, client=None
         name: str = NAME
         description: str = _describe(preset)
 
-        def _run(self, state: str, questions: dict | None = None) -> str:
+        def _run(self, state: str, questions: dict | str | None = None) -> str:
             return json.dumps(fn(state, questions), ensure_ascii=False)
     return BasalDecide()

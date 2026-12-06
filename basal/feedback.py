@@ -130,15 +130,21 @@ def read_labels(path):
 
 def labelled(line, gold, ident=None):
     """The labelled request of a kept line: its request as sent, its id (the body's, else the request id, else ident:
-    the id of the label that named it), its group as logged, only the labelled questions with their gold -> (request,
-    the label's questions it has not)."""
+    the id of the label that named it), its group as logged, only the labelled questions with their gold (without
+    decision_rule, which never changes probabilities) -> (request, the label's questions it has not)."""
     req = json.loads(json.dumps(line["request"]))  # (a copy)
-    questions = req.get("questions") if isinstance(req.get("questions"), dict) else {}
+    raw_questions = req.get("questions") if isinstance(req.get("questions"), dict) else {}
+    questions = {q: v for q, v in raw_questions.items() if isinstance(v, dict)}
     unknown = sorted(q for q in gold if q not in questions)
-    req["questions"] = {q: {**questions[q], "gold": gold[q]} for q in questions if gold.get(q) is not None}
+    req["questions"] = {
+        q: {**{k: v for k, v in questions[q].items() if k != "decision_rule"}, "gold": gold[q]}
+        for q in questions if gold.get(q) is not None
+    }
     req["id"] = next((x for x in (line.get("id"), line.get("request_id"), ident) if x is not None), None)
     if line.get("group") is not None:
         req["group"] = line["group"]
+    else:
+        req.pop("group", None)
     return req, unknown
 
 

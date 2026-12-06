@@ -22,7 +22,7 @@ import httpx
 from . import synth
 from .bench import DEFAULT_QUESTIONS, questions_or_exit
 from .auth import env_certs, proxied
-from .cli import add_api_key, headers, pool, refused
+from .cli import add_api_key, headers, non_negative, pool, positive, refused
 from .jsonl import finite, write_json
 
 
@@ -147,7 +147,16 @@ async def _determinism(a, bodies):
 
     def probs(r):
         r.raise_for_status()
-        return [list(ans["probabilities"].values()) for ans in r.json()["answers"].values()]
+        data = r.json()
+        if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
+            return None
+        out = {}
+        for qname, ans in data["answers"].items():
+            if isinstance(ans, dict) and isinstance(ans.get("probabilities"), dict):
+                out[qname] = dict(ans["probabilities"])
+            else:
+                out[qname] = None
+        return out
     async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None)),
                                  trust_env=proxied(a.url), **env_certs(a.url), limits=pool(a.concurrency)) as c:
         first = await c.post(a.url, json=probe[0])
@@ -168,11 +177,43 @@ async def _determinism(a, bodies):
         if isinstance(r, Exception):
             raise r
     loaded = [probs(r) for r in res[::2]]
-    gap = lambda x, y: abs(x - y) if math.isfinite(x) and math.isfinite(y) else 1.0  # noqa: E731  NaN or inf (inf - inf is NaN) is the largest possible change, not a skipped comparison
-    diffs = [1.0 if [len(pa) for pa in p] != [len(qa) for qa in q] else  # an answer that vanished under load: the largest |dp|
-             max(gap(x, y) for pa, qa in zip(p, q) for x, y in zip(pa, qa)) for p, q in zip(alone, loaded)]
-    top = lambda ps: max(range(len(ps)), key=ps.__getitem__)  # noqa: E731
-    flips = sum(top(pa) != top(qa) for p, q in zip(alone, loaded) for pa, qa in zip(p, q))
+
+    def valid_num(x):
+        return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+
+    def gap(x, y):
+        return abs(x - y) if valid_num(x) and valid_num(y) else 1.0
+
+    diffs, flips = [], 0
+    for req_body, p_map, q_map in zip(probe, alone, loaded):
+        expected = set(req_body.get("questions") or ()) if isinstance(req_body, dict) else set()
+        if p_map is None or q_map is None:
+            diffs.append(1.0)
+            flips += max(1, len(expected))
+            continue
+        all_qs = set(p_map) | set(q_map)
+        if not all_qs:
+            if expected:
+                diffs.append(1.0)
+                flips += len(expected)
+            else:
+                diffs.append(0.0)
+            continue
+        req_diff = 0.0
+        for qn in all_qs:
+            pa, qa = p_map.get(qn), q_map.get(qn)
+            if not isinstance(pa, dict) or not isinstance(qa, dict) or not pa or not qa or set(pa) != set(qa):
+                req_diff = 1.0
+                flips += 1
+                continue
+            q_diff = max(gap(pa[k], qa[k]) for k in pa)
+            req_diff = max(req_diff, q_diff)
+            if all(valid_num(v) for v in pa.values()) and all(valid_num(v) for v in qa.values()):
+                if max(pa, key=pa.__getitem__) != max(qa, key=qa.__getitem__):
+                    flips += 1
+            else:
+                flips += 1
+        diffs.append(req_diff)
     out = dict(url=a.url, determinism=dict(requests=n, identical=sum(d == 0.0 for d in diffs), max_abs_diff=max(diffs),
                                            decision_flips=flips, concurrency=a.concurrency,
                                            load_errors=sum(isinstance(r, Exception) or r.status_code != 200
@@ -197,7 +238,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--url", default="http://127.0.0.1:8000/v1/systemone")
     ap.add_argument("--questions", nargs="+", default=DEFAULT_QUESTIONS, help="JSONL file(s) with simple items")
-    ap.add_argument("--synthetic", type=int, default=None,
+    ap.add_argument("--synthetic", type=positive, default=None,
                     help="synthetic items with states of about this many tokens instead of --questions (basal.synth)")
     ap.add_argument("--long-frac", dest="long_frac", type=float, default=0.0,
                     help="--synthetic: share of long states (3k-10k tokens)")
@@ -208,11 +249,11 @@ def main():
                     choices=range(1, 65), metavar="1-64",
                     help="2-64: that many fixed questions over each item's state in one request (SOAM; past 5 the "
                          "fixed questions repeat, numbered)")
-    ap.add_argument("--n-seq", dest="n_seq", type=int, default=200)
-    ap.add_argument("--n-conc", dest="n_conc", type=nonnegative, default=1000)
+    ap.add_argument("--n-seq", dest="n_seq", type=positive, default=200)
+    ap.add_argument("--n-conc", dest="n_conc", type=non_negative, default=1000)
     ap.add_argument("--concurrency", type=int, default=32)
     ap.add_argument("--early-exit", dest="early_exit", default=None)
-    ap.add_argument("--determinism", type=nonnegative, default=0,
+    ap.add_argument("--determinism", type=non_negative, default=0,
                     help="N: compare N answers given alone and under load (instead of the load test)")
     ap.add_argument("--out", default=None)
     add_api_key(ap)

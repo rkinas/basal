@@ -261,7 +261,7 @@ describe("request bodies (a recording fetch)", () => {
     assert.deepEqual(seen[0].body, { state: "x", questions: { q: { type: "noul", instructions: "Urgent?" } }, early_exit: "0.99", facts: "auto" });
     assert.equal(seen[0].init.headers.authorization, "Bearer k");
     await c.choice("x", "Which team?", ["billing", "tech"]);
-    assert.deepEqual(seen[1].body.questions.q.criteria, { billing: null, tech: null });
+    assert.deepEqual(seen[1].body.questions.q.criteria, ["billing", "tech"]);
   });
 
   test("images reach the body untouched; imageFromBytes makes a data URL", async () => {

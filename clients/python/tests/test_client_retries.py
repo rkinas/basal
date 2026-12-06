@@ -208,9 +208,9 @@ def test_the_wait_honours_retry_after(stub):
 
 def test_a_retry_after_longer_than_max_wait_ends_the_retries(stub, waits):
     s = stub((503, {"error": "maintenance"}, {"Retry-After": "3600"}), OK)
-    with pytest.raises(C.OutOfMemory) as e:
+    with pytest.raises(C.ServerError) as e:
         Basal(s.url, retries=3).yes_no("s", "Late?")
-    assert e.value.retry_after == 3600.0 and len(s.seen) == 1 and waits == []
+    assert e.value.status == 503 and e.value.retry_after == 3600.0 and len(s.seen) == 1 and waits == []
 
 
 @pytest.mark.parametrize("value,seconds", [("1", 1.0), (" 2 ", 2.0), ("0", 0.0), ("-5", 0.0), ("1.5", 1.5),

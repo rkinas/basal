@@ -37,6 +37,7 @@ import json
 import random
 import statistics
 import time
+from pathlib import Path
 
 import torch
 
@@ -134,6 +135,9 @@ def main(argv=None):
                     help="Gemma 4 models: the attention kernel of the engine under test (basal-serve --gemma-attn)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
+    if a.n_single == 0 and a.n_multi == 0 and a.n_long == 0 and (not a.questions or a.n_questions == 0):
+        raise SystemExit("basal-identity: nothing to check (--n-single, --n-multi and --n-long are all 0 and no "
+                         "--questions)")
     if (a.reference_merge or a.reference_lean) and not a.reference_attn:
         a.reference_attn = a.attn
     why = identity_refused(resolve(a.model, metadata_only=True), a.model)  # (before the weights download)
@@ -170,6 +174,8 @@ def main(argv=None):
     if a.questions:
         qs = own_questions(a.questions, fmt, a.n_questions)
     single, multi, long = build(ref_be.tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
+    if not (single or multi or long):
+        raise SystemExit("basal-identity: nothing to check (no synthetic items and no usable --questions items)")
     rnd = random.Random(a.seed)
     origin = list(range(len(single)))  # index >= a.n_single: an item of --questions
     rnd.shuffle(origin)
@@ -203,10 +209,13 @@ def main(argv=None):
                               startup_s=round(time.time() - t0, 1))), flush=True)
     lens = [len(t) for toks, _ in single for t in toks]
     long_lens = [len(t) for toks, _ in long for t in toks]
-    print(json.dumps(dict(reference_s=reference_s, prompt_tokens_p50=statistics.median(lens),
-                          long_tokens=[min(long_lens), max(long_lens)])), flush=True)
+    print(json.dumps(dict(reference_s=reference_s,
+                          prompt_tokens_p50=statistics.median(lens) if lens else None,
+                          long_tokens=[min(long_lens), max(long_lens)] if long_lens else None)), flush=True)
     rows = []
     for name, (groups, per_call, data) in paths.items():
+        if not groups:
+            continue
         got = run_path(be, groups, per_call)
         r = dict(path=name, per_call=per_call, **compare(refs[data], got))
         if data == "single":  # decisions in the canonical order, as the server answers by default (default_orders)
@@ -225,6 +234,7 @@ def main(argv=None):
         print(f"{r['path']:<15}{r['readouts']:>9}{r['agreement']:>9.4f}{r['max_dp']:>10.2e}{r['p99_dp']:>10.2e}"
               f"{str(r['near_ties']) + '/' + str(r['disagreements']):>7}{d:>10}  {r['gate']}")
     if a.out:
+        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         write_json(a.out, finite(dict(model=a.model, dtype=a.dtype, quant=a.quant, prompt_format=fmt,
                                       attention=be.attn, reference_attention=a.reference_attn,
                                       merged_layers=be.merged, reference_merge=a.reference_merge,

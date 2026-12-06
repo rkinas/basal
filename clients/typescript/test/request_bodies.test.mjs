@@ -185,7 +185,7 @@ describe("choice(), yesNo() and score() put a question's own fields on the quest
     await client.score("s", "How bad?", ["low", "high"], { evidence: true, ask_if: { x: ["a"] }, depends_on: ["x"],
       facts: "auto" });
     const [c, y, s] = sent.map(body);
-    assert.deepEqual(c.questions.q, { type: "choice", instructions: "Which?", criteria: { a: null, b: null },
+    assert.deepEqual(c.questions.q, { type: "choice", instructions: "Which?", criteria: ["a", "b"],
       evidence: true, option_keys: "hide", coverage: 0.9 });
     assert.equal(c.lang, "en");
     assert.equal(c.trace, true);

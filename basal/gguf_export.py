@@ -268,12 +268,30 @@ def check_systemone(tok, template):
 def systemone_temperatures(cal):
     """{"<type>.<llama.cpp bucket>": T} of a basal calibration (calibration file 2, one option order, the canonical
     layout, as basal-serve reads them: fitted_on.orders / fitted_on.layout first, a file that records neither counts
-    as one order, canonical); ValueError when a llama.cpp bucket would need two of basal's temperatures."""
-    from .server import calibration_layout, calibration_orders, temperature
+    as one order, canonical); ValueError when the calibration is semantically invalid, when a temperature does not
+    remain finite and strictly positive as float32, or when a llama.cpp bucket would need two of basal's
+    temperatures."""
+    import numpy as np
 
+    from .server import QUESTION_TYPES, calibration_layout, calibration_orders, check_calibration, temperature
+
+    if not isinstance(cal, dict):
+        raise ValueError("calibration must be a JSON object")
     orders, layout = calibration_orders(cal), calibration_layout(cal)
     if cal.get("prompt", 2) != 2:
         raise ValueError("the calibration was fitted for another prompt format; llama.cpp reads prompt format 2")
+    for where, val in (
+        [(f"temperature_per_prim[{t!r}]", T) for t, T in (cal.get("temperature_per_prim") or {}).items()
+         if t in QUESTION_TYPES]
+        + [(f"temperature_per_bucket[{t!r}][{b!r}]", T) for t, bs in (cal.get("temperature_per_bucket") or {}).items()
+           if t in QUESTION_TYPES and isinstance(bs, dict) for b, T in bs.items()]
+    ):
+        if isinstance(val, bool):
+            raise ValueError(f"{where} is {val!r}, a temperature is a finite number above 0")
+    try:
+        check_calibration(cal, 2, "calibration")
+    except SystemExit as e:
+        raise ValueError(str(e)) from None
     if orders not in (None, 1) or layout != "canonical":
         raise ValueError(f"the calibration was fitted on {orders} option order{'' if orders == 1 else 's'} in the "
                          f"{layout} layout; llama.cpp "
@@ -287,7 +305,13 @@ def systemone_temperatures(cal):
                 raise ValueError(f"{typ} options {b_lo}-{b_hi} have {len(temps)} temperatures in this calibration; "
                                  "llama.cpp keeps one per bucket (2, 3-5, 6-10, 11+)")
             if temps:
-                out[f"{typ}.{name}"] = temps.pop()
+                t = temps.pop()
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    t32 = np.float32(t)
+                if not (np.isfinite(t32) and t32 > 0.0):
+                    raise ValueError(f"{typ} options {b_lo}-{b_hi}: temperature {t!r} is not finite and strictly "
+                                     f"positive as float32 ({float(t32)!r})")
+                out[f"{typ}.{name}"] = float(t)
     return out
 
 

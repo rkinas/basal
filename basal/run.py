@@ -78,6 +78,8 @@ def to_request(item, early_exit=None, preset=None, lang=None):
         body = {k: v for k, v in item.items() if k not in LOCAL and not k.startswith("_")}
     else:
         t, opts = item.get("type", "choice"), item["options"]
+        if not isinstance(opts, list):
+            raise ValueError(f"options must be a list, not {type(opts).__name__}")
         if t == "noul":
             if len(opts) != 2:
                 raise ValueError("a noul item needs exactly two options: [yes-text, no-text]")
@@ -94,8 +96,9 @@ def to_request(item, early_exit=None, preset=None, lang=None):
 
 
 def summarise(item, resp):
-    out = {"id": item.get("id"), "answers": resp.get("answers"), "latency_ms": resp.get("usage", {}).get("latency_ms")}
-    if "question" in item and "questions" not in item and resp.get("answers"):  # a simple line (a --preset line has neither)
+    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+    out = {"id": item.get("id"), "answers": resp.get("answers"), "latency_ms": usage.get("latency_ms")}
+    if "error" not in resp and "question" in item and "questions" not in item and resp.get("answers"):  # a simple line (a --preset line has neither)
         a = resp["answers"]["q"]
         p = a["probabilities"]
         keys = ["true", "false"] if a["type"] == "noul" else [str(k) for k in range(len(item["options"]))]
@@ -386,6 +389,15 @@ async def locked_run(a, transport, files):
                         resp = {"error": f"HTTP {r.status_code}" if gone else str(e) or type(e).__name__}
                     if not r.is_success and not (isinstance(resp, dict) and "error" in resp):  # (a failed line,
                         resp = {"error": f"HTTP {r.status_code}: {r.text[:200]}"}  # not an answer)
+                    elif r.is_success and not (isinstance(resp, dict) and "error" in resp):
+                        expected = body.get("questions") if isinstance(body.get("questions"), dict) else {}
+                        if not isinstance(resp, dict) or not isinstance(resp.get("answers"), dict):
+                            resp = {"error": f"unexpected answer: missing answers object ({str(resp)[:200]})"}
+                        else:
+                            missing = [k for k in expected if k not in resp["answers"]]
+                            if missing:
+                                resp = {"error": f"unexpected answer: missing question(s) {', '.join(missing[:5])}",
+                                        "answers": resp["answers"]}
                 except httpx.TransportError as e:  # (connection refused or reset, a timeout)
                     gone, resp = True, {"error": str(e) or type(e).__name__}
                 except httpx.HTTPError as e:
@@ -459,6 +471,10 @@ async def locked_run(a, transport, files):
             tmp = files["the temporary file of the record"]
             tmp.unlink(missing_ok=True)  # (left by a run that died: this run holds the lock, and it is not the input)
             write_new(tmp, json.dumps(want, ensure_ascii=False))
+            # clear the partial output BEFORE replacing the checkpoint record so an interruption between the two can
+            # never pair a new input's record with old answers
+            with open(part, "wb"):
+                pass
             os.replace(tmp, record_path)
 
         done = False

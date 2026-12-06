@@ -378,7 +378,8 @@ def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
             raise ValueError(f"the basal server at {url}: {type(e).__name__}: {e}") from None
         if r.status_code != 200:
             try:
-                msg = r.json()["error"]
+                err = r.json()["error"]
+                msg = err.get("message") or r.text if isinstance(err, dict) else err
             except Exception:  # noqa: BLE001
                 msg = r.text
             raise ValueError(f"basal server {r.status_code}: {msg}")

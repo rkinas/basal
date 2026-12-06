@@ -97,8 +97,12 @@ def top(p):
 def compare(ref, got):
     """Lists of probability vectors -> agreement, |dp| statistics (per readout: the largest change of an option's
     probability), near-tie disagreements."""
+    if len(ref) != len(got):
+        raise ValueError(f"readout count mismatch: expected {len(ref)}, got {len(got)}")
     agree, dps, ties = 0, [], 0
-    for r, g in zip(ref, got):
+    for idx, (r, g) in enumerate(zip(ref, got)):
+        if len(r) != len(g) or not r:
+            raise ValueError(f"readout {idx}: expected {len(r)} options, got {len(g)}")
         if any(x != x or abs(x) == float("inf") for x in (*g, *r)):  # a NaN or infinite readout or reference disagrees, with the largest change
             dps.append(1.0)
             continue
@@ -106,7 +110,7 @@ def compare(ref, got):
         agree += a == b
         if a != b:
             hi = sorted(r, reverse=True)
-            ties += hi[0] - hi[1] < 0.02
+            ties += len(hi) > 1 and hi[0] - hi[1] < 0.02
         dps.append(max(abs(x - y) for x, y in zip(r, g)))
     mean = sum(dps) / len(dps)
     dps.sort()
@@ -160,9 +164,37 @@ def regroup(rows, groups):
     return out
 
 
+def shape_mismatch(sets, ref, got, ind=None):
+    """Validate group count, readouts per group, and options per readout against reference -> first divergence or None."""
+    for k in sets:
+        rg_list, gg_list = ref.get(k) or [], got.get(k) or []
+        if len(gg_list) != len(rg_list):
+            return f"set {k}: expected {len(rg_list)} groups, got {len(gg_list)}"
+        for gi, (rg, gg) in enumerate(zip(rg_list, gg_list)):
+            if len(gg) != len(rg):
+                return f"set {k}, group {gi}: expected {len(rg)} readouts, got {len(gg)}"
+            for ri, (r, g) in enumerate(zip(rg, gg)):
+                if len(g) != len(r):
+                    return f"set {k}, group {gi}, readout {ri}: expected {len(r)} options, got {len(g)}"
+    if ind is not None:
+        ref_multi = flat(ref.get("multi") or [])
+        if len(ind) != len(ref_multi):
+            return f"independence: expected {len(ref_multi)} readouts, got {len(ind)}"
+        for ri, (r, g) in enumerate(zip(ref_multi, ind)):
+            if len(g) != len(r):
+                return f"independence, readout {ri}: expected {len(r)} options, got {len(g)}"
+    return None
+
+
 def score(sets, ref, got, ind, gold, seed=0, orders=2):
     """One backend's row: readouts per set and overall (with the bootstrap interval over requests), decisions,
     accuracy against gold, question independence. ref / got: per set, per group, the readouts."""
+    bad = shape_mismatch(sets, ref, got, ind)
+    if bad:
+        total_ref = sum(len(flat(ref[k])) for k in sets if ref.get(k))
+        return dict(sets={}, readouts=total_ref, agreement=0.0, mean_dp=1.0, max_dp=1.0, p99_dp=1.0,
+                    disagreements=total_ref, near_ties=0, agreement_ci=[0.0, 0.0],
+                    readouts_multi=len(flat(ref.get("multi") or [])), shape_error=bad)
     row = {"sets": {k: compare(flat(ref[k]), flat(got[k])) for k in sets if ref[k]}}
     units = [(r, g) for k in sets for r, g in zip(ref[k], got[k])]
     row.update(compare([p for r, _ in units for p in r], [p for _, g in units for p in g]))
@@ -187,8 +219,12 @@ def score(sets, ref, got, ind, gold, seed=0, orders=2):
 
 def gate(row, g=GATE):
     """Agreement outside near ties >= g, for the readouts and for question independence."""
+    if row.get("shape_error") or not row.get("readouts"):
+        return "FAIL"
     ok = row["agreement"] + row["near_ties"] / row["readouts"] >= g
     if "independence" in row:
+        if not row.get("readouts_multi"):
+            return "FAIL"
         ok = ok and row["independence"] + row["independence_ties"] / (row["readouts_multi"]) >= g
     return "pass" if ok else "FAIL"
 
@@ -345,6 +381,8 @@ def main(argv=None):
     ap.add_argument("--llamacpp-url", dest="llamacpp_url", default=LLAMACPP_URL)
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
+    if a.n_single == 0 and a.n_multi == 0 and a.n_long == 0 and (not a.questions or a.n_questions == 0):
+        raise SystemExit("basal-agree: nothing to check (--n-single, --n-multi and --n-long are all 0 and no --questions)")
     from transformers import AutoTokenizer
 
     from . import __version__
@@ -361,6 +399,8 @@ def main(argv=None):
     if a.questions:
         qs = own_questions(a.questions, fmt, a.n_questions)
     single, multi, long = build(tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
+    if not (single or multi or long):
+        raise SystemExit("basal-agree: nothing to check (no synthetic items and no usable --questions items)")
     sets = {"single": single, "multi": multi, "long": long}
     gold = gold_items(qs, a.n_single)
     model, revision = model_identity(a.model, md)
@@ -384,7 +424,7 @@ def main(argv=None):
         free(be)
         row = dict(backend=spec, load_s=round(load_s, 1), run_s=round(run_s, 1), **score(sets, ref, got, ind, gold,
                                                                                     orders=default_orders(None, fmt)))
-        row["readouts_multi"] = len(flat(got["multi"]))
+        row["readouts_multi"] = len(flat(ref["multi"]))
         row["gate"] = gate(row, a.gate)
         rows.append(row)
         print(json.dumps({k: round(v, 7) if isinstance(v, float) else v for k, v in row.items() if k != "sets"}),

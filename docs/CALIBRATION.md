@@ -130,10 +130,10 @@ The shipped files were fitted with the same steps:
    not (the reason names the first level and its errors).
    **Decisions that share a group** (several claims of one document, fields of one form, questions about one state)
    are not independent when a wrong one makes the others likelier wrong. The bound therefore counts them as fewer
-   independent decisions: every level's accepted decisions and errors are divided by the design effect *m*, the mean
-   size of the group a FIT decision is in (the same *m* for every level), as if a group's decisions were right or
-   wrong together. The design effect depends on the groups alone, not on the errors, so one more error never
-   certifies more. Before 3.0.5 it was 1 + (*m* − 1) *ρ*, with *ρ* the intraclass correlation of the errors estimated
+   independent decisions: every level's accepted decisions and errors are divided by the Kish design effect *m_k* of
+   the decisions accepted at that level (the sum of squared accepted group sizes over the accepted count at that
+   level), as if a group's decisions were right or wrong together. The design effect depends on the groups and
+   confidences alone, not on the errors, so one more error never certifies more. Before 3.0.5 it was 1 + (*m* − 1) *ρ*, with *ρ* the intraclass correlation of the errors estimated
    from the same decisions, and an added error could move it down: 700 decisions in groups of 5 certified nothing at
    a 1% target with no error, and all 700 with one error at the lowest confidence. With one decision per group
    nothing changes. In simulations of 70 FIT documents × 30 claims whose error rate varies strongly by document (a 1%

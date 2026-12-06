@@ -46,7 +46,7 @@ def test_one_floor_for_types_pooled_and_tasks():
                "0.1": dict(confidence=0.95)}
     assert calibrate.floor(entries) == {"0.05", "0.1"}
     assert entries["0.05"] == dict(confidence=0.9, fit_error=0.0, floored_from="0.01")   # no stale reason left
-    assert entries["0.1"]["floored_from"] == "0.05" and entries["0.1"]["confidence"] == 0.9
+    assert entries["0.1"]["floored_from"] == "0.01" and entries["0.1"]["confidence"] == 0.9
 
 
 def test_a_floored_pooled_entry_keeps_no_stale_reason():

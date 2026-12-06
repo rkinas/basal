@@ -247,11 +247,13 @@ async def main():
 asyncio.run(main())
 ```
 
-Errors are `InvalidRequest` (422), `OutOfMemory` (503), `NotReady` (an `OutOfMemory`: the 503 of a server still
-starting, with `--max-requests` in flight or a router with no replica ready), `AuthError` (a `ServerError`: 401 / 403)
-and `ServerError` (500 and any other status), all `BasalError` with `.status`, `.retry_after` (seconds, the reply's
-`Retry-After`; a `RuntimeError`, as before) and `.code`, the server's error code (`OVERLOADED`, `OUT_OF_MEMORY`,
-`ENGINE_STALLED`, ...: it tells the 503s apart; `None` without one). No answer at all raises httpx's error
+Errors are `InvalidRequest` (422), `OutOfMemory` (503 `OUT_OF_MEMORY`), `NotReady` (an `OutOfMemory`: the 503 of a
+server still starting, with `--max-requests` in flight or a router with no replica ready), `EngineStalled` (a
+`ServerError`: 503 `ENGINE_STALLED`, or `/health` `"stalled"`, a hung engine call), `AuthError` (a `ServerError`:
+401 / 403) and `ServerError` (500 and any other status, including other 503s such as `/health` `"worker_failed"`), all
+`BasalError` with `.status`, `.retry_after` (seconds, the reply's `Retry-After`; a `RuntimeError`, as before) and
+`.code`, the server's error code (`OVERLOADED`, `OUT_OF_MEMORY`, `ENGINE_STALLED`, ...: it tells the 503s apart;
+`None` without one). No answer at all raises httpx's error
 (`httpx.ReadTimeout`, `httpx.ConnectError`, ...), as before. `http=` takes your own `httpx.Client` /
 `httpx.AsyncClient` (headers, proxies, transport); `close()` / `aclose()` (and the end of a `with` block) leave it
 open, as it may serve other clients.
@@ -314,7 +316,7 @@ b.decide("", {"receipt": yes_no("Is there a receipt in the picture?")}, files=["
 - `files=[...]` (`decide` and `request`) sends images and audio as `multipart/form-data` parts instead of base64 in
   the JSON, to a server started with media on, after any `media` the call gives: each file a path, bytes, a binary
   file object or `(one of them, content type)`. The type is the one given, else the file name's, else what its first
-  bytes show (PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3; `basal_sdk.media_type`); a file of no known
+  bytes show (PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIC, HEIF, WAV, FLAC, Ogg, MP3; `basal_sdk.media_type`); a file of no known
   type raises `ValueError` before any request. The files are read once, so a retry sends the same bytes. The answer
   is that of the same request with base64 `media`.
 
@@ -628,7 +630,9 @@ curl -s localhost:8000/v1/systemone -H 'content-type: application/json' -d '{
   `"detail": "high"` reads small print (1,120 image tokens instead of 280; slower).
   Audio: WAV, FLAC, OGG or MP3, at a sample rate of 800 to 384,000 Hz (3.0.5: others get a 422), at most 30 s a clip (a longer clip is refused after reading 30 s of it). At most 8
   items and 20 MB each per request.
-- Answers carry `"calibration": "text"`: the temperatures and thresholds were fitted on text, so validate them on your
-  own media before automating with them. Text requests to the same server take the usual text path.
+- Answers carry `"calibration": "text"`: temperatures from the calibration file apply (media decisions in
+  `basal-calibrate` contribute to temperature fitting only), while certified thresholds (`max_error`) and conformal
+  answer sets (`coverage`) apply to text requests only (media requests abstain/defer under `max_error` and return all
+  options under `coverage`). Text requests to the same server take the usual text path.
 - Details, memory and what the engine does differently for Gemma 4: [OMNI.md](OMNI.md). Media results:
   the model cards.

@@ -216,10 +216,12 @@ def _media_part(n, item):
 def _multipart(body, files):
     """The httpx keywords of a request: json=body, or with files multipart/form-data (the "request" part, the body as
     httpx encodes JSON, then one "media" part per file)."""
-    if not files:
+    if files is None:
         return {"json": body}
     if not isinstance(files, list):
         raise TypeError(f"files must be a list of files, not {type(files).__name__}")
+    if not files:
+        return {"json": body}
     request = json.dumps(body, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
     return {"files": [("request", (None, request, "application/json"))] + [_media_part(n, f) for n, f in enumerate(files)]}
 
@@ -412,8 +414,9 @@ def _error(r):
     if r.status_code in (401, 403):
         cls = AuthError
     elif r.status_code == 503:
-        stalled = isinstance(data, dict) and data.get("code") == "ENGINE_STALLED"
-        cls = NotReady if starting else EngineStalled if stalled else OutOfMemory
+        stalled = isinstance(data, dict) and (data.get("code") == "ENGINE_STALLED" or data.get("status") == "stalled")
+        oom = isinstance(data, dict) and data.get("code") == "OUT_OF_MEMORY"
+        cls = NotReady if starting else EngineStalled if stalled else OutOfMemory if oom else ServerError
     else:
         cls = {422: InvalidRequest}.get(r.status_code, ServerError)
     why = data.get("decision_rules_code") if isinstance(data, dict) else None
@@ -437,6 +440,12 @@ def _answers(reply):
     if not isinstance(answers, dict):
         raise ServerError(200, f"the reply has no answers: {str(reply)[:200]!r}")
     return answers
+
+
+def _reply(reply):
+    """Validate a POST /v1/systemone reply's answers object and complete any noul-only answers."""
+    answers = _answers(reply)
+    return dict(reply, answers={k: complete(a) for k, a in answers.items()})
 
 
 def _models(reply):
@@ -499,8 +508,6 @@ def _client_timeout(timeout):
 
 def choice(question, criteria, **opts):
     """criteria: {key: description} or a list of keys."""
-    if isinstance(criteria, list) and all(isinstance(k, str) for k in criteria):
-        criteria = dict.fromkeys(criteria)  # basal-serve reads a list of keys so; other servers need the map
     return {"type": "choice", "instructions": question, "criteria": criteria, **opts}
 
 
@@ -694,7 +701,7 @@ class Basal(_Client):
     def request(self, body, *, timeout=None, files=None):
         """The whole response to a request body (answers, model, usage, and "trace" with "trace": true). files: media
         sent as multipart/form-data parts (the module's docstring)."""
-        return self._send("POST", self.url, timeout, **_multipart(body, files))
+        return _reply(self._send("POST", self.url, timeout, **_multipart(body, files)))
 
     def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
         """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, trace, errors, ...).
@@ -814,8 +821,8 @@ class AsyncBasal(_Client):
 
     async def request(self, body, *, timeout=None, files=None):
         # files are read in a worker thread: a slow disk or file object would otherwise hold the event loop
-        kw = await asyncio.to_thread(_multipart, body, files) if files else _multipart(body, files)
-        return await self._send("POST", self.url, timeout, **kw)
+        kw = await asyncio.to_thread(_multipart, body, files) if isinstance(files, list) and files else _multipart(body, files)
+        return _reply(await self._send("POST", self.url, timeout, **kw))
 
     async def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
         """As Basal.decide; fail_open may be a coroutine function."""

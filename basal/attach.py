@@ -29,7 +29,7 @@ import shutil
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, derive
 from .prompt import FORMATS, letter_ids, max_options, render
 
 PLAIN_TEMPLATE = ("{% for m in messages %}{{ m['role'] | capitalize }}: {{ m['content'] }}\n\n{% endfor %}"
@@ -89,8 +89,11 @@ def forget_previous(out, names):
     except (OSError, ValueError, AttributeError):
         before = {}
     linked = set(before.get("files") or ()) if isinstance(before.get("files"), list) else set()
-    for f in out.iterdir():  # (a link; or a hard link or copy it made where links cannot be made: "files")
-        if (f.is_symlink() or f.name in linked) and f.name not in names and f.name not in OWN:
+    for f in list(out.iterdir()):  # (a link; or a hard link or copy it made where links cannot be made: "files")
+        if f.name in OWN:
+            continue
+        if (f.is_symlink() or f.name in linked or f.name.endswith(".index.json") or derive.stale(f.name)) \
+                and f.name not in names:
             shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
     template = out / "chat_template.jinja"
     if str(before.get("chat_template", "")).startswith("chat_template.jinja (") and template.is_file() \

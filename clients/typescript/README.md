@@ -99,7 +99,7 @@ const photo = await basal.yesNo("", "Is there a receipt in the picture?", {}, { 
   with a 422 `BasalError`, as before. `usage.errors` (in `request()`) names them.
 - `files` sends each `Blob` or `File` as a `media` part of a `multipart/form-data` request, after any `media` the
   call gives, to a server started with media on. A file's type is its `type` when it is `image/...` or `audio/...`,
-  else what its first bytes show (`mediaTypeOf`: PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3); bytes go as
+  else what its first bytes show (`mediaTypeOf`: PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIC, HEIF, WAV, FLAC, Ogg, MP3); bytes go as
   `new Blob([bytes], { type: "image/png" })`. The files are read for each attempt, so a retry sends them again, and
   `fetch` sets the `Content-Type` with its boundary. The answer is that of the same request with base64 `media`.
 - `basal.capabilities()` says whether the server takes them: `request.trace`, `request.errors` and

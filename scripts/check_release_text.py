@@ -97,9 +97,21 @@ def problems(root=ROOT):
     released = iso(date)
     if release_date(root) != released:
         out.append(f"basal/server.py: RELEASE_DATE is {release_date(root)}, docs/WHATS_NEW.md says {released}")
+    if want and re.fullmatch(r"\d{4}-\d{2}-\d{2}", released):
+        readme_re = re.compile(rf"\b{re.escape(want)}(?: was released)? on (\d{{1,2}}) ({'|'.join(MONTHS)}) (\d{{4}})\b")
+        for m in readme_re.finditer(texts["README.md"]):
+            if iso(m) != released:
+                out.append(f"README.md: {want} on {iso(m)}, docs/WHATS_NEW.md says {released}")
+        for m in RELEASED.finditer(texts["README.md"]):
+            if iso(m) != released:
+                out.append(f"README.md: released {iso(m)}, docs/WHATS_NEW.md says {released}")
     if f"docs/{notes.name}" in texts:
-        out += [f"docs/{notes.name}: released {iso(m)}, docs/WHATS_NEW.md says {released}"
-                for m in RELEASED.finditer(texts[f"docs/{notes.name}"]) if iso(m) != released]
+        note_dates = list(RELEASED.finditer(texts[f"docs/{notes.name}"]))
+        if not note_dates:
+            out.append(f"docs/{notes.name}: no \"Released <day> <month> <year>\"")
+        else:
+            out += [f"docs/{notes.name}: released {iso(m)}, docs/WHATS_NEW.md says {released}"
+                    for m in note_dates if iso(m) != released]
     return out
 
 

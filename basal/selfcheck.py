@@ -130,9 +130,13 @@ def make_reference(url, out, note="", key=None):
 
 
 def compare(ref, got):
-    """Probability dicts of one question -> (top-1 agrees, agrees outside near ties, max |dp|, sum |dp|, options)."""
+    """Probability dicts of one question -> (top-1 agrees, agrees outside near ties, max |dp|, sum |dp|, options).
+    Requires identical non-empty option key sets."""
+    if not isinstance(ref, dict) or not isinstance(got, dict) or not ref or not got or set(ref) != set(got):
+        raise ValueError(f"option key mismatch: ref={sorted(ref) if isinstance(ref, dict) else ref!r}, "
+                         f"got={sorted(got) if isinstance(got, dict) else got!r}")
     keys = list(ref)
-    r, g = [ref[k] for k in keys], [got.get(k, 0.0) for k in keys]
+    r, g = [ref[k] for k in keys], [got[k] for k in keys]
     def bad(x):  # (a NaN, an infinity, or no number at all: null in a reply that could not write NaN, text)
         return isinstance(x, bool) or not isinstance(x, (int, float)) or x != x or abs(x) == float("inf")
     if any(bad(x) for x in g + r):  # a NaN or infinite answer or reference is the largest possible change, never an agreement
@@ -152,7 +156,7 @@ def check(url, reference, gate, note, key=None):
     if not info["uncalibrated"]:
         print("warning: the server applies a calibration; start it with --no-calibration, or the probabilities are "
               "tempered and the |dp| below is not the engine's", file=sys.stderr)
-    rows, cut, errors, missing, times = [], 0, 0, 0, []
+    rows, cut, errors, missing, malformed, times = [], 0, 0, 0, 0, []
     for it in ref["items"]:
         t = time.perf_counter()
         try:
@@ -175,10 +179,26 @@ def check(url, reference, gate, note, key=None):
             if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
                 missing += 1  # unanswered or without probabilities: not a pass
                 continue
-            rows.append((it["id"], name, want["type"], *compare(want["probabilities"], a["probabilities"])))
+            ref_p, got_p = want.get("probabilities"), a["probabilities"]
+            if not isinstance(ref_p, dict) or not ref_p or not got_p or set(ref_p) != set(got_p):
+                malformed += 1
+                miss_k = sorted(set(ref_p or ()) - set(got_p))
+                extra_k = sorted(set(got_p) - set(ref_p or ()))
+                detail = []
+                if not got_p:
+                    detail.append("empty probabilities")
+                if miss_k:
+                    detail.append(f"missing keys {miss_k}")
+                if extra_k:
+                    detail.append(f"extra keys {extra_k}")
+                print(f"{it['id']} {name}: malformed readout ({', '.join(detail) or 'empty reference'})",
+                      file=sys.stderr)
+                continue
+            rows.append((it["id"], name, want["type"], *compare(ref_p, got_p)))
     if not rows:
         raise SystemExit("no readouts compared (every request failed, was cut or came back without answers: "
-                         f"{errors} failed, {cut} cut, {missing} answers missing)")
+                         f"{errors} failed, {cut} cut, {missing} answers missing"
+                         + (f", {malformed} malformed" if malformed else "") + ")")
     n = len(rows)
     top1 = sum(r[3] for r in rows) / n
     agree = sum(r[4] for r in rows) / n
@@ -188,7 +208,8 @@ def check(url, reference, gate, note, key=None):
     print(f"basal-selfcheck {__version__}  reference {ref['model']} ({ref['engine']}, basal {ref['basal']}): {ref['note']}")
     print(f"server       {info['name']} ({info['mode']})" + (f"   {note}" if note else ""))
     print(f"requests     {len(ref['items'])}: {len(ref['items']) - cut - errors} compared, {cut} cut by the context "
-          f"(usage.truncated), {errors} failed, {missing} answers missing")
+          f"(usage.truncated), {errors} failed, {missing} answers missing"
+          + (f", {malformed} malformed" if malformed else ""))
     print(f"readouts     {n}")
     print(f"top-1        {top1:.4f}   outside near ties (server's top within {TIE} of the reference's top) {agree:.4f}")
     print(f"|dp|         mean {sum(r[6] for r in rows) / options:.4f}   max {worst[5]:.4f} ({worst[0]} {worst[1]})")
@@ -198,9 +219,10 @@ def check(url, reference, gate, note, key=None):
         if sub:
             print(f"  {t:<7}    {len(sub):>4} readouts  top-1 {sum(r[3] for r in sub) / len(sub):.4f}  "
                   f"max |dp| {max(r[5] for r in sub):.4f}")
-    ok = agree >= gate and not errors and not missing and len(ref["items"]) - cut - errors >= len(ref["items"]) / 2
-    print(f"{'PASS' if ok else 'FAIL'}  (gate: agreement outside near ties >= {gate}, no failed request, no missing answer, "
-          "at least half of the requests compared)")
+    ok = (agree >= gate and not errors and not missing and not malformed
+          and len(ref["items"]) - cut - errors >= len(ref["items"]) / 2)
+    print(f"{'PASS' if ok else 'FAIL'}  (gate: agreement outside near ties >= {gate}, no failed request, no missing "
+          "or malformed answer, at least half of the requests compared)")
     return 0 if ok else 1
 
 

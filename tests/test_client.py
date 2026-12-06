@@ -79,7 +79,7 @@ def test_defaults_and_fields_of_decide():
     assert b.request({"state": STATE, "questions": qs})["usage"] == {}
 
 
-@pytest.mark.parametrize("status,cls", [(422, InvalidRequest), (503, OutOfMemory), (500, ServerError),
+@pytest.mark.parametrize("status,cls", [(422, InvalidRequest), (503, ServerError), (500, ServerError),
                                         (404, ServerError)])
 def test_status_codes_are_exceptions(status, cls):
     _, handler = recording(statuses=[status])
@@ -87,15 +87,20 @@ def test_status_codes_are_exceptions(status, cls):
         client(handler).yes_no(STATE, "Late?")
     assert str(e.value) == f"status {status}"  # the server's "error" text, not the JSON body
     assert e.value.status == status and isinstance(e.value, RuntimeError)  # the 2.4 client raised RuntimeError
+    # 503 with code OUT_OF_MEMORY raises OutOfMemory
+    oom = Basal("http://basal", http=httpx.Client(transport=httpx.MockTransport(
+        lambda r: httpx.Response(503, json={"error": "oom", "code": "OUT_OF_MEMORY"}))))
+    with pytest.raises(OutOfMemory):
+        oom.yes_no(STATE, "Late?")
 
 
 def test_a_503_is_retried_and_a_422_is_not():
     sent, handler = recording(statuses=[503, 503])
     assert client(handler, retries=2).yes_no(STATE, "Late?") == {"n": "q"} and len(sent) == 3
     sent, handler = recording(statuses=[503, 503])
-    with pytest.raises(OutOfMemory):
+    with pytest.raises(ServerError) as e:
         client(handler, retries=1).yes_no(STATE, "Late?")
-    assert len(sent) == 2
+    assert e.value.status == 503 and len(sent) == 2
     sent, handler = recording(statuses=[422])
     with pytest.raises(InvalidRequest):
         client(handler, retries=3).yes_no(STATE, "Late?")
@@ -219,10 +224,10 @@ def test_noul_with_only_p_gets_probabilities_and_confidence():
     assert served({"q": OTHER["score"]}, []).score("x", "Tone?", ["calm", "annoyed", "furious"]) == OTHER["score"]
 
 
-def test_choice_list_criteria_are_sent_as_a_map():
+def test_choice_list_criteria_are_sent_as_a_list():
     seen = []
     served({"q": OTHER["choice"]}, seen).choice("x", "Which team?", ["billing", "tech"])
-    assert seen[0][1]["questions"]["q"]["criteria"] == {"billing": None, "tech": None}
+    assert seen[0][1]["questions"]["q"]["criteria"] == ["billing", "tech"]
     # basal-serve reads both forms as the same options
     same = [to_items("x", {"q": {"type": "choice", "instructions": "Which team?", "criteria": c}})[0]
             for c in (["billing", "tech"], {"billing": None, "tech": None})]

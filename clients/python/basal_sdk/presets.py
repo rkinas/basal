@@ -272,7 +272,8 @@ def route(answers, min_confidence=0.6, max_error=None):
     lvl, conf = _level(comp), _prob(intent.get("confidence"))
     if lvl is None or conf is None or not isinstance(intent.get("choice"), str):
         return {"route": "human", "why": "malformed answer"}
-    legend = comp.get("legend") or {}
+    legend = comp.get("legend")
+    legend = legend if isinstance(legend, dict) else {}
     out = {"route": intent["choice"], "complexity": legend.get(str(lvl)), "level": lvl, "confidence": conf}
     if max_error is not None:
         if not isinstance(intent.get("abstain"), bool) or not isinstance(comp.get("abstain"), bool):

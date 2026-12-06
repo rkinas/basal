@@ -35,8 +35,8 @@ from .calibrate import InputError, load, read
 from .engine import default_device, mps_host_tables, resolve
 from .facts import inject as inject_facts
 from .jsonl import read_lines
-from .prompt import RequestError, letter_ids, max_options, model_format, model_layout, render
-from .server import to_items
+from .prompt import RequestError, lang_of, letter_ids, max_options, model_format, model_layout, render
+from .server import _text, to_items
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".gguf")
 
@@ -87,11 +87,16 @@ def split(path, holdout=0.25, seed=0):
 def example(tok, body, d, fmt, layout, max_len):
     """(prompt ids per option order, code ids, gold index per order) for one labelled decision, or None with why."""
     state = body["state"]
+    force_lang = body.get("lang")
     if body.get("facts") == "auto":
-        state = inject_facts(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False))
+        raw = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+        if force_lang is None:
+            instr = _text(body["questions"][d["name"]].get("instructions", ""))
+            force_lang = "pl" if lang_of(raw) == "pl" else lang_of(instr)
+        state = inject_facts(raw)
     try:
         item = to_items(state, {d["name"]: body["questions"][d["name"]]}, max_options(fmt),
-                        force_lang=body.get("lang"))[0]
+                        force_lang=force_lang)[0]
     except RequestError as e:  # (more options than the format shows: a traceback after the weights loaded)
         return None, ("more options than the model's prompt format shows" if "options (supported" in str(e)
                       else f"not a request the model reads ({e})")
@@ -136,6 +141,15 @@ def lora_targets(model):
     them), not the vision / audio towers ("all-linear" would train those too, and --adapter refuses such an adapter)."""
     from .adapter import _LAYER
     return sorted(n for n, mod in model.named_modules() if isinstance(mod, torch.nn.Linear) and _LAYER.match(n))
+
+
+def clean_stale(out):
+    """Remove files in `out` that must not survive from an earlier model under --force: stale calibrations and
+    derived files (derive.stale), chat_template.jinja, *.index.json and *.safetensors."""
+    for f in list(Path(out).iterdir()):
+        if derive.stale(f.name) or f.name == "chat_template.jinja" or f.name.endswith(".index.json") \
+                or f.name.endswith(".safetensors"):
+            shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
 
 
 def copy_side_files(src, out):
@@ -345,9 +359,8 @@ def main(argv=None):
 
     model.save_pretrained(out / "lora")
     merged = model.merge_and_unload()
+    clean_stale(out)
     copy_side_files(src, out)
-    for old in out.glob("*.safetensors"):
-        old.unlink()
     merged.save_pretrained(out, safe_serialization=True)
     meta = json.loads((src / "basal.json").read_text(encoding="utf-8"))
     meta.pop("test_metrics", None)

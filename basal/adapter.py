@@ -87,20 +87,30 @@ def validate(path):
         if cfg.get("rank_pattern") or cfg.get("alpha_pattern"):
             _fail(path, "rank_pattern / alpha_pattern: per-module scales are not supported")
         r, alpha = cfg.get("r"), cfg.get("lora_alpha")
-        if not r or alpha is None:
+        if r is None or alpha is None:
             _fail(path, f"{CONFIG} lacks r / lora_alpha")
+        if isinstance(r, bool) or not isinstance(r, (int, float)) or not math.isfinite(r) or r <= 0:
+            _fail(path, f"{CONFIG} has invalid r ({r!r})")
+        if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha):
+            _fail(path, f"{CONFIG} has invalid lora_alpha ({alpha!r})")
         fmt, weights, scale = "peft", p / PEFT_WEIGHTS, alpha / (math.sqrt(r) if cfg.get("use_rslora") else r)
     else:
         kind = cfg.get("fine_tune_type", "lora")
         if kind != "lora":
             _fail(path, f"fine_tune_type {kind}: only LoRA adapters can be merged")
-        lp = cfg.get("lora_parameters") or {}
-        if "scale" not in lp:
+        lp = cfg.get("lora_parameters")
+        if not isinstance(lp, dict) or "scale" not in lp:
             _fail(path, f"{CONFIG} lacks lora_parameters.scale")
-        fmt, weights, scale = "mlx", p / MLX_WEIGHTS, float(lp["scale"])
+        raw_scale = lp["scale"]
+        if isinstance(raw_scale, bool) or not isinstance(raw_scale, (int, float)):
+            _fail(path, f"{CONFIG} has invalid lora_parameters.scale ({raw_scale!r})")
+        fmt, weights, scale = "mlx", p / MLX_WEIGHTS, float(raw_scale)
+    scale = float(scale)
+    if not math.isfinite(scale):
+        _fail(path, f"{CONFIG} has non-finite scale ({scale!r})")
     if not weights.is_file():
         _fail(path, f"no {weights.name} next to its {fmt} {CONFIG}")
-    return fmt, weights, float(scale)
+    return fmt, weights, scale
 
 
 def identity(path):
@@ -363,6 +373,16 @@ def fuse_checkpoint(md, ad, out):
     by_file = {}
     for key, (f, name) in names.items():
         by_file.setdefault(f, {})[name] = key
+    # Pre-check every target shard's dtype and shape before creating/writing anything to out.
+    for f, targets in sorted(by_file.items()):
+        with safe_open(f, "pt") as st:
+            for name, key in targets.items():
+                sl = st.get_slice(name)
+                if sl.get_dtype() not in ("BF16", "F16", "F32"):
+                    t = st.get_tensor(name)
+                    raise SystemExit(f"--adapter {ad.name}: {key}: {t.dtype} weights cannot take a merge (an FP8 "
+                                     "checkpoint: fuse the bf16 repository)")
+                _check_shape(ad, key, sl.get_shape())
     out.mkdir(parents=True, exist_ok=True)
     for f in sorted(md.glob("*.safetensors")):
         if derive.stale(f.name):

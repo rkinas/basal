@@ -33,7 +33,7 @@ from .gemma4 import is_gemma4, text_model
 from .jsonl import read_lines
 from .prompt import FORMATS, PREFILL, RequestError
 from .run import to_request
-from .server import Server, certified, http_status, temperature, to_items
+from .server import Server, _port, certified, http_status, temperature, to_items
 from .server import parser as serve_parser
 
 HERE = Path(__file__).resolve().parent
@@ -300,14 +300,21 @@ class Explainer:
         is refused."""
         if body.get("facts", "off") not in ("off", "auto"):
             raise RequestError('facts must be "off" or "auto"')
-        if body.get("media"):  # (the client's to change: 422, not a server error)
+        if body.get("media") or body.get("images"):  # (the client's to change: 422, not a server error)
             raise RequestError("basal-viz reads text only: remove the media to inspect this request")
+        if hasattr(self.srv, "admit"):
+            self.srv.admit(body)
         with self.lock:
             t0 = time.perf_counter()
             state = body["state"]
+            state_pl = None
             if body.get("facts") == "auto":
-                state = inject_facts(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False))
-            items = to_items(state, body["questions"], self.srv.max_options, force_lang=body.get("lang"))
+                from .prompt import lang_of
+                raw_text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+                state_pl = (lang_of(raw_text) == "pl") if not body.get("lang") else None
+                state = inject_facts(raw_text)
+            items = to_items(state, body["questions"], self.srv.max_options, force_lang=body.get("lang"),
+                             state_pl=state_pl)
             qs = [self.explain_branch(q, bi) for q in items for bi in range(len(q["branches"]))]
             return {"model": self.name, "questions": qs, "total_ms": (time.perf_counter() - t0) * 1000}
 
@@ -353,7 +360,7 @@ def main():
                     help="option orders per question (default: the model's, 1 for prompt-format-2 models)")
     ap.add_argument("--calibration", default=None, help="a calibration file instead of the model's (as basal-serve)")
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--port", type=_port, default=8080)
     a = ap.parse_args()
 
     import uvicorn
@@ -391,7 +398,7 @@ def main():
         yield
         task.cancel()
 
-    from .auth import allowed_hosts, host_check
+    from .auth import allowed_hosts, host_check, loopback
     from .request import MAX_BODY_BYTES, check_json, limit_body, request_json
     from .server import check_body
     from .ui import page_headers  # (as basal-serve's UI page: nothing from outside, never framed, no referrer)
@@ -404,7 +411,12 @@ def main():
     ], lifespan=lifespan)
     # as basal-serve: a body over its default limit answers 413 before it is read whole, a page of another site is
     # refused, and on a loopback --host (the default) so is a request that names another host (DNS rebinding)
-    app = host_check(limit_body(app, MAX_BODY_BYTES), allowed_hosts(a.host))
+    hosts = allowed_hosts(a.host)
+    app = host_check(limit_body(app, MAX_BODY_BYTES), hosts)
+    if not loopback(a.host):
+        print(f"basal-viz: warning: --host {a.host}: anyone who can reach port {a.port} can use this server"
+              + (", and a web page can reach it through DNS rebinding" if hosts is None else "")
+              + "; pass --host 127.0.0.1 to serve this machine only", file=sys.stderr, flush=True)
     print(f"basal-viz: {ex.name} on {ex.dev} ready in {time.time() - t0:.0f}s -> http://{a.host}:{a.port}", flush=True)
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
 

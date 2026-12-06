@@ -374,7 +374,9 @@ image tokens) and `"lang": "pl" | "en"`; see `basal/media.py` for the formats an
 go as files: a `multipart/form-data` request with a `request` part and `media` parts ([API.md](API.md#request)). The media go where the state
 text goes, before it (`prompt.media_messages`), the prompt the basal-omni evaluation reads media with. Since 2.3 the
 image and audio encoders run once per request and the media and state run once for all its questions (above).
-Answers carry `"calibration": "text"`, and `usage.media` counts the items and their tokens.
+Answers carry `"calibration": "text"` (temperatures apply, while certified thresholds and conformal answer sets apply
+to text requests only, so media requests abstain/defer under `max_error` and return all options under `coverage`), and
+`usage.media` counts the items and their tokens.
 
 Checked 2026-10-20 on one H100 against `--eager-forward hf` (150 images and 150 audio clips of omni-probe-pl, one
 question per request and three questions over the same media): the same top answer on every decision with a margin
