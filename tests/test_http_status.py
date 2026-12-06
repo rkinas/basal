@@ -354,3 +354,23 @@ def test_health_counts_running_and_queued_requests():
     assert health == [{"status": "ok", "running": 1, "queued": 0, "reading": 0},
                       {"status": "ok", "running": 1, "queued": 1, "reading": 0},
                       {"status": "ok", "running": 0, "queued": 0, "reading": 0}]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("MPS backend out of memory (MPS allocated: 20 GB)"),
+                                   RuntimeError("[METAL] Command buffer execution failed: Insufficient Memory "
+                                                "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"),
+                                   torch.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB")])
+def test_a_request_out_of_gpu_memory_releases_the_cached_blocks_on_mps_too(error, monkeypatch):
+    """A request that ran out of GPU memory (503) releases the allocator's cached blocks, so the next requests do not
+    run out too. Only torch.OutOfMemoryError did, and only CUDA's cache: on Apple's MPS the error is a RuntimeError
+    and torch.cuda.empty_cache does nothing there. Every out-of-memory error (out_of_memory) releases the cache of
+    the devices in use."""
+    import basal.server as S
+    released = []
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
+    monkeypatch.setattr(torch.mps, "empty_cache", lambda: released.append("mps"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: released.append("cuda"))
+    assert S.out_of_memory(error)
+    r = post(AppServer(Engine(error)), BODY)
+    assert r.status_code == 503 and released == ["cuda", "mps"]

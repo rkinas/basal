@@ -1198,6 +1198,17 @@ def out_of_memory(e):
         "out of memory" in str(e).lower() or "OutOfMemory" in str(e))
 
 
+def release_gpu_memory():
+    """After an engine call that ran out of GPU memory: the failed forward's blocks back to the device, which the
+    allocator keeps cached (CUDA, and Apple's MPS, where the error is a RuntimeError, not torch.OutOfMemoryError, and
+    the cache was never released)."""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+        gc.collect()  # (a failed request's tensors still referenced from its traceback's frames)
+        torch.mps.empty_cache()
+
+
 def http_status(e):
     """The status code of a failed request: 422 for an invalid request (RequestError: the client must change it),
     503 when the GPU ran out of memory (a retry may succeed: the server frees the request's memory) or more requests
@@ -5425,8 +5436,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         if status == 500:
             traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
             sys.stderr.flush()
-        if isinstance(e, torch.OutOfMemoryError):  # the failed forward's blocks back to the GPU: kept by the
-            torch.cuda.empty_cache()  # allocator, they failed the next requests too (ultra, 20 Oct)
+        if out_of_memory(e):  # the failed forward's blocks back to the GPU: kept by the allocator, they failed the
+            release_gpu_memory()  # next requests too (ultra, 20 Oct; on MPS the error is a RuntimeError)
         return e
 
     async def tool_call(body):
