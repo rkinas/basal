@@ -4607,18 +4607,19 @@ class Server:
     def log_decision(self, body, out, review=None, request=None, part=None, final=None):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
         feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
-        request_sha256: the sha256 of the request's state and questions, and of its media and language when it has
-        them; the "images" alias is keyed as the media items it stands for (the think server logs the request as it
-        came, decide() as it turned it into media). request_key: the request's identity for basal-feedback, from the
-        request as received in the form --log-requests stores it (decision_log.request_key: its order and its reading
-        settings kept). After those fields (basal/decision_log.py): request_id, id and group, the serving
-        configuration, every answer's review_p, the audit sample (--review-sample) and the request as received
-        (request, default body; --log-requests)."""
+        request_sha256: the sha256 of the request's state and questions as sent (request, default body: a task
+        request's questions as the client gave them, not the decisions they were expanded into), and of its media and
+        language when it has them; the "images" alias is keyed as the media items it stands for (the think server logs
+        the request as it came, decide() as it turned it into media). The audit sample draws by this same key.
+        request_key: the request's identity for basal-feedback, from the request as received in the form
+        --log-requests stores it (decision_log.request_key: its order and its reading settings kept). After those
+        fields (basal/decision_log.py): request_id, id and group, the serving configuration, every answer's review_p,
+        the audit sample (--review-sample) and the request as received (request, default body; --log-requests)."""
+        h = self.request_sha256(request or body)
         if review is None:
             rate = getattr(self, "review_rate", None)
             review = decision_log.review_of(request or body, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
-                                            self.request_sha256(request or body) if rate else None)
-        h = self.request_sha256(body)
+                                            h if rate else None)
         stored = decision_log.logged_request(request if request is not None else body)  # (what --log-requests keeps)
 
         def finite(v):  # a NaN / inf would be written as the non-standard JSON tokens NaN / Infinity

@@ -135,6 +135,20 @@ def test_a_task_request_with_a_second_round_is_one_line():
     assert rec["answers"]["x::s::seller"]["type"] == "choice" and rec["answers"]["x::s::seller"]["probabilities"]
 
 
+def test_a_task_requests_line_is_keyed_by_the_request_as_sent():
+    """request_sha256 is the sha256 of the request's state and questions (docs/SERVING.md). A task request's line was
+    keyed by the decisions its questions were expanded into, so a client could not find its line by the request it
+    sent, and the key was not the one its audit draw used (nor the one --think auto logged). It is the key of the
+    request as sent; a request without task questions keeps its key."""
+    for body, probs in (({"state": STATE, "questions": EXTRACT}, seller),
+                        ({"state": "s", "questions": {"t": {"type": "classify", "labels": ["a", "b"]}}}, [0.6, 0.4]),
+                        ({"state": "s", "questions": {"q": {"type": "noul", "instructions": "ok?"}}}, [0.6, 0.4])):
+        srv = FakeServer(probs)
+        srv.orders, srv.log = 1, Log()
+        asyncio.run(srv._run(json.loads(json.dumps(body))))
+        assert json.loads(srv.log.lines[0], parse_constant=refuse)["request_sha256"] == Server.request_sha256(body)
+
+
 def test_a_think_server_logs_a_task_request_once():
     """--think auto logs the served answers of the request as it came: one line, not one more for the second round."""
     class Probe(T.ThinkServer, FakeServer):
