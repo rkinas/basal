@@ -8,8 +8,10 @@ before the decision engine loads (so vLLM's memory profile does not see the engi
 ready, and stops it with basal-serve; --chat-url names one already running instead, and nothing is started. The server
 it starts listens on 127.0.0.1 and answers only a key made for it at start-up (VLLM_API_KEY, whatever the environment
 holds), which only basal-serve sends; it runs in a session of its own, whose whole process group (vLLM's engine and
-GPU workers too) basal-serve ends when it stops, also when it exits without its exit handlers (--stall-exit). A chat
-request goes to it as sent, with "model" set to the chat model's served name; the response comes back as the chat
+GPU workers too) basal-serve ends when it stops, also when it exits without its exit handlers (--stall-exit). Its port
+is picked free and given up for vLLM to take, so another process may take it first: a server that exits with "address
+already in use", or a port whose GET /v1/models (asked with the start's key) does not list the chat model, starts the
+chat server again on another port with another key, up to 3 ports. A chat request goes to it as sent, with "model" set to the chat model's served name; the response comes back as the chat
 server gave it, streamed when the request asks for "stream". A client that leaves before the answer is complete
 cancels its request at the chat server, streamed or not. Tool calls and reasoning are vLLM's, with the parsers
 --chat-vllm-args gives it (e.g. --tool-call-parser, --reasoning-parser). The GPU holds two copies of weights, the
@@ -25,6 +27,7 @@ import asyncio
 import atexit
 import json
 import os
+import re
 import secrets
 import shlex
 import socket
@@ -45,6 +48,9 @@ ROUTE = "/v1/chat/completions"
 READ_TIMEOUT_S = 600.0  # the longest wait for the chat server's next bytes (a generation's next chunk)
 PROBE_S = 5.0  # --chat-url: its GET /health read again at most this often (status(), a request that finds it down)
 PROBE_TIMEOUT_S = 2.0
+READY_POLL_S = 2.0  # a starting chat server's /health read this often
+PORT_TRIES = 3  # ports a started chat server is given before basal-serve gives up: each one another process took
+PORT_TAKEN = re.compile(r"address already in use|EADDRINUSE", re.I)  # (in the output of a server that could not bind)
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 # vllm serve options basal-serve sets itself: the address and the key (only basal-serve reaches the chat server, with a
 # key made for it), and those with a --chat-* flag of their own
@@ -172,6 +178,14 @@ def command(model, name, port, python=None, mem=0.3, max_len=8192, extra=""):
             "--gpu-memory-utilization", str(mem), "--max-model-len", str(max_len), "--uvicorn-log-level", "warning"]
 
 
+def free_port():
+    """A port on 127.0.0.1 that no socket has now; given up again for the chat server to take, so another process may
+    take it first: ChatSidecar.wait_ready sees that and starts the server again on another one."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 def error(message, kind, status, headers=None):
     """A chat route's own error, in OpenAI's shape (an error of the chat server passes through as it gave it)."""
     return JSONResponse({"error": {"message": message, "type": kind, "param": None, "code": status}},
@@ -194,13 +208,20 @@ class ChatSidecar:
         if url:
             self.url = url.rstrip("/")
             return
-        # (a free port, given up again for vLLM to take: another local process that took it first would get only
-        # requests with the key, which it cannot use against the chat server, and vLLM, failing to bind, exits, which
-        # alive() sees)
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        self.spawn_args, self.ports = (python, mem, max_len, extra), []
+        self.log_file = open(log, "ab")  # (vLLM's output, of every start; closed with the sidecar)
+        self.spawn()
+        atexit.register(self.close)
+        on_hard_exit(self.kill)
+
+    def spawn(self):
+        """The chat server started on a free port with a new key (wait_ready: again on another port when another
+        process had taken the one it was given; a key sent to that process is never the next server's)."""
+        python, mem, max_len, extra = self.spawn_args
+        port = free_port()
+        self.ports.append(port)
         self.url = f"http://127.0.0.1:{port}"
+        self.log_from = os.path.getsize(self.log)  # (where this start's output begins in the log)
         # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports),
         # and that Python's directory first on PATH, as in its activated environment (vLLM's kernel builds run the
         # tools installed next to it: flashinfer's JIT runs ninja, H100 job 67507671); a key of its own, so that no
@@ -214,12 +235,9 @@ class ChatSidecar:
         bin_dir = os.path.dirname(python or sys.executable)
         if bin_dir:
             env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
-        self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
-        self.proc = subprocess.Popen(command(model, name, port, python, mem, max_len, extra), stdout=self.log_file,
-                                     stderr=subprocess.STDOUT, env=env, start_new_session=hasattr(os, "killpg"),
-                                     preexec_fn=_death_signal())
-        atexit.register(self.close)
-        on_hard_exit(self.kill)
+        self.proc = subprocess.Popen(command(self.model, self.name, port, python, mem, max_len, extra),
+                                     stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
+                                     start_new_session=hasattr(os, "killpg"), preexec_fn=_death_signal())
 
     @classmethod
     def start(cls, a, model_dir=None):
@@ -234,20 +252,75 @@ class ChatSidecar:
         return chat
 
     def wait_ready(self, timeout=1200):
+        """Until the chat server answers (SystemExit when it does not). A server started here must be the one on its
+        port: one that exits because another process had the port ("address already in use"), or a port whose server
+        does not list the chat model in GET /v1/models with this start's key, is a port taken by another process, and
+        the chat server is started again on another port, PORT_TRIES ports in all."""
         t0 = time.time()
         while time.time() - t0 < timeout:
             if self.proc is not None and self.proc.poll() is not None:
-                tail = Path(self.log).read_text(errors="replace", encoding="utf-8").splitlines()[-15:]
+                out = self.output()
+                if PORT_TAKEN.search(out):
+                    self.again()
+                    t0 = time.time()
+                    continue
+                tail = out.splitlines()[-15:]
                 raise SystemExit(f"basal chat: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
             try:
-                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
-                             headers=self.auth()).status_code == 200:
-                    self.ready = True
-                    return
+                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env).status_code == 200:
+                    mine = True if self.proc is None else self.ours()
+                    if mine:
+                        self.ready = True
+                        return
+                    if mine is False:
+                        self.again()
+                        t0 = time.time()
+                        continue
             except httpx.HTTPError:
                 pass
-            time.sleep(2)
+            time.sleep(READY_POLL_S)
         raise SystemExit(f"basal chat: the chat server at {self.url} was not ready in {timeout}s (log: {self.log})")
+
+    def ours(self):
+        """Whether the server on the chat server's port is the one started here: its GET /v1/models, asked with this
+        start's key, lists the chat model (a server another process runs on the port answers otherwise); None when it
+        does not answer (asked again: a server that keeps the port without answering makes the one started here exit,
+        "address already in use")."""
+        try:
+            r = httpx.get(self.url + "/v1/models", timeout=5, trust_env=False, headers=self.auth())
+        except httpx.HTTPError:
+            return None
+        try:
+            return r.status_code == 200 and any(isinstance(m, dict) and m.get("id") == self.name
+                                                for m in r.json()["data"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    def again(self):
+        """Another process has the chat server's port: this start ends (its process group), and the server starts
+        on another port, up to PORT_TRIES ports (SystemExit after them)."""
+        end_group(self.proc, hard=True)
+        try:
+            self.proc.wait(10)
+        except subprocess.TimeoutExpired:
+            pass
+        if len(self.ports) >= PORT_TRIES:
+            raise SystemExit(f"basal chat: another process took the port given to the vLLM server each of {PORT_TRIES} "
+                             f"times (127.0.0.1 ports {', '.join(map(str, self.ports))}): find what keeps taking new "
+                             f"ports on 127.0.0.1, or start the chat server yourself and give --chat-url (log: "
+                             f"{self.log})")
+        print(f"basal chat: port {self.ports[-1]} on 127.0.0.1 was taken by another process: the vLLM server starts "
+              "again on another port", file=sys.stderr, flush=True)
+        self.spawn()
+
+    def output(self):
+        """What this start of the chat server wrote to the log."""
+        try:
+            with open(self.log, "rb") as f:
+                f.seek(self.log_from)
+                return f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return ""
 
     def auth(self):
         """The headers of basal-serve's requests to the chat server: its key, for a server started here."""

@@ -311,9 +311,12 @@ def test_the_chat_servers_command():
 
 
 FAKE_VLLM = '''#!/usr/bin/env python3
-"""A stand-in for "python -m vllm.entrypoints.openai.api_server ...": /health, and a chat completion naming its model."""
-import json, os, sys
+"""A stand-in for "python -m vllm.entrypoints.openai.api_server ...": /health, GET /v1/models listing its served name,
+and a chat completion naming its model; it binds its port after $FAKE_VLLM_DELAY seconds (vLLM's imports), and a port
+another process has makes it exit with Python's "Address already in use"."""
+import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+time.sleep(float(os.environ.get("FAKE_VLLM_DELAY", "0")))
 argv = sys.argv[1:]
 port, name = int(argv[argv.index("--port") + 1]), argv[argv.index("--served-model-name") + 1]
 class H(BaseHTTPRequestHandler):
@@ -322,6 +325,8 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
+        if self.path == "/v1/models":
+            return self.reply(200, {"object": "list", "data": [{"id": name, "object": "model"}]})
         self.reply(200, {}) if self.path == "/health" else self.reply(404, {})
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -378,6 +383,7 @@ import json, os, subprocess, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 argv = sys.argv[1:]
 port, key = int(argv[argv.index("--port") + 1]), os.environ.get("VLLM_API_KEY")
+name = argv[argv.index("--served-model-name") + 1]
 engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
 class H(BaseHTTPRequestHandler):
     def reply(self, code, body):
@@ -385,6 +391,10 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data))); self.end_headers(); self.wfile.write(data)
     def do_GET(self):
+        if self.path == "/v1/models":
+            if key and self.headers.get("authorization") != "Bearer " + key:
+                return self.reply(401, {"error": "Unauthorized"})
+            return self.reply(200, {"object": "list", "data": [{"id": name, "object": "model"}]})
         self.reply(200, {}) if self.path == "/health" else self.reply(404, {})
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
@@ -655,3 +665,125 @@ def test_an_external_chat_server_is_reported_down_and_back_up(monkeypatch):
         out.append(await ready_becomes(False))                               # (no request needed to see it down)
         return out
     assert run(server(chat), go) == [True, 502, False, True, 200, True]
+
+
+# -- the started chat server's port: another process that has it is found, and the server starts on another one -----
+def fake_python(tmp_path, monkeypatch, delay=0.0):
+    py = tmp_path / "python"
+    py.write_text(FAKE_VLLM, encoding="utf-8")
+    py.chmod(0o755)
+    monkeypatch.setenv("FAKE_VLLM_DELAY", str(delay))
+    monkeypatch.setattr(cs, "READY_POLL_S", 0.05, raising=False)
+    for k in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    return py
+
+
+@pytest.fixture
+def held_port():
+    """A port on 127.0.0.1 another process holds without speaking HTTP: it takes each connection and closes it."""
+    import socket
+    import threading
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(16)
+    stop = threading.Event()
+
+    def take():
+        while not stop.is_set():
+            try:
+                conn, _ = s.accept()
+                conn.close()
+            except OSError:
+                return
+    threading.Thread(target=take, daemon=True).start()
+    yield s.getsockname()[1]
+    stop.set()
+    s.close()
+
+
+def ports(monkeypatch, first, always=False):
+    """cs.free_port gives `first`, then a port nobody has (always: `first` each time) -> the ports it gave."""
+    import socket
+    given = []
+
+    def free_port():
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = first if always or not given else s.getsockname()[1]
+        given.append(port)
+        return port
+    monkeypatch.setattr(cs, "free_port", free_port, raising=False)
+    return given
+
+
+@posix
+def test_a_chat_server_whose_port_was_taken_starts_again_on_another(tmp_path, monkeypatch, held_port, capsys):
+    """The port is picked free and given up again for vLLM to take: another process that took it first made vLLM exit
+    ("address already in use") and basal-serve with it. It now starts the server again on another port."""
+    py = fake_python(tmp_path, monkeypatch)
+    given = ports(monkeypatch, held_port)
+    a = args("--chat", "sidecar", "--chat-model", "m", "--chat-python", str(py), "--chat-log", str(tmp_path / "c.log"))
+    chat = cs.ChatSidecar.start(a)
+    try:
+        assert len(given) == 2 and given[0] == held_port and chat.url == f"http://127.0.0.1:{given[1]}"
+        assert chat.alive() and "Address already in use" in (tmp_path / "c.log").read_text()
+        assert f"port {held_port} on 127.0.0.1 was taken by another process" in capsys.readouterr().err
+
+        async def go(c):
+            r = await c.post(cs.ROUTE, json={"messages": []})
+            return r.status_code, r.json()["served"]
+        assert run(server(chat), go) == (200, "m")
+    finally:
+        chat.close()
+
+
+@posix
+def test_a_server_on_the_port_that_does_not_list_the_chat_model_is_not_taken_for_it(tmp_path, monkeypatch):
+    """Another HTTP server on the port, answering /health before vLLM bound it (vLLM imports for seconds first): the
+    readiness check took it for the chat server, and chat requests would have gone to it. GET /v1/models with the
+    start's key must list the chat model; this one does not, so the server starts again on another port, with
+    another key (the one sent to the other server is never the chat server's)."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Other(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("authorization")))
+            data = json.dumps({"object": "list", "data": [{"id": "another-model"}]} if self.path == "/v1/models"
+                              else {}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Other)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    py = fake_python(tmp_path, monkeypatch, delay=1.5)
+    given = ports(monkeypatch, other.server_address[1])
+    a = args("--chat", "sidecar", "--chat-model", "m", "--chat-python", str(py), "--chat-log", str(tmp_path / "c.log"))
+    try:
+        chat = cs.ChatSidecar.start(a)
+        try:
+            assert len(given) == 2 and chat.url == f"http://127.0.0.1:{given[1]}" and chat.alive()
+            sent = [k for path, k in seen if path == "/v1/models"]
+            assert sent and all(k != f"Bearer {chat.key}" for k in sent)
+        finally:
+            chat.close()
+    finally:
+        other.shutdown()
+        other.server_close()
+
+
+@posix
+def test_a_port_taken_each_time_ends_the_start_with_what_to_do(tmp_path, monkeypatch, held_port):
+    py = fake_python(tmp_path, monkeypatch)
+    given = ports(monkeypatch, held_port, always=True)
+    a = args("--chat", "sidecar", "--chat-model", "m", "--chat-python", str(py), "--chat-log", str(tmp_path / "c.log"))
+    with pytest.raises(SystemExit, match=r"took the port given to the vLLM server each of 3 times[\s\S]*--chat-url"):
+        cs.ChatSidecar.start(a)
+    assert given == [held_port] * 3
