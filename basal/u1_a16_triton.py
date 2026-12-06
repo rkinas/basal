@@ -237,6 +237,8 @@ if HAS_TRITON:
 
         mask_m = offs_m < M
         mask_n = offs_n < N
+        rows = offs_m.to(tl.int64)  # (offsets in int64: rows * stride_om passes 2^31 on a wide output, e.g. a vocabulary)
+        cols = offs_n.to(tl.int64)
 
         acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
 
@@ -244,17 +246,17 @@ if HAS_TRITON:
             cur_kp = kp0 + offs_kp
             mask_kp = cur_kp < KP
 
-            x_ptrs_off = offs_m[:, None] * stride_xm + cur_kp[None, :] * stride_xkp
+            x_ptrs_off = rows[:, None] * stride_xm + cur_kp[None, :] * stride_xkp
             x_mask = mask_m[:, None] & mask_kp[None, :]
             x_lo = tl.load(X_lo_ptr + x_ptrs_off, mask=x_mask, other=0.0)
             x_hi = tl.load(X_hi_ptr + x_ptrs_off, mask=x_mask, other=0.0)
 
-            q_ptrs = Q_ptr + offs_n[:, None] * stride_qn + cur_kp[None, :] * stride_qkp
+            q_ptrs = Q_ptr + cols[:, None] * stride_qn + cur_kp[None, :] * stride_qkp
             q_mask = mask_n[:, None] & mask_kp[None, :]
             b_u8 = tl.load(q_ptrs, mask=q_mask, other=8)
 
             cur_g = cur_kp // 16
-            s_ptrs = S_ptr + offs_n[:, None] * stride_sn + cur_g[None, :] * stride_sg
+            s_ptrs = S_ptr + cols[:, None] * stride_sn + cur_g[None, :] * stride_sg
             sc = tl.load(s_ptrs, mask=q_mask, other=0.0).to(tl.float32)
 
             w_lo_t = (((b_u8 & 0x0F).to(tl.float32) - 8.0) * sc).to(tl.bfloat16)
@@ -263,7 +265,7 @@ if HAS_TRITON:
             acc += tl.dot(x_lo, tl.trans(w_lo_t))
             acc += tl.dot(x_hi, tl.trans(w_hi_t))
 
-        out_ptrs = Out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_on
+        out_ptrs = Out_ptr + rows[:, None] * stride_om + cols[None, :] * stride_on
         tl.store(out_ptrs, acc.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
 
     @triton.jit
@@ -289,11 +291,12 @@ if HAS_TRITON:
     ):
         """Bandwidth-optimal SIMD reduction kernel for skinny `M <= 8` (e.g. 1-token decision readout `lm_head`)."""
         pid_n = tl.program_id(0)
-        pid_m = tl.program_id(1)
+        pid_m = tl.program_id(1).to(tl.int64)
 
         offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
         offs_kp = tl.arange(0, BLOCK_KP)
         mask_n = offs_n < N
+        cols = offs_n.to(tl.int64)
 
         acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
 
@@ -305,14 +308,14 @@ if HAS_TRITON:
             x_lo = tl.load(X_lo_ptr + pid_m * stride_xm + cur_kp * stride_xkp, mask=mask_kp, other=0.0).to(tl.float32)
             x_hi = tl.load(X_hi_ptr + pid_m * stride_xm + cur_kp * stride_xkp, mask=mask_kp, other=0.0).to(tl.float32)
 
-            b_u8 = tl.load(Q_ptr + offs_n[:, None] * stride_qn + cur_kp[None, :] * stride_qkp, mask=q_mask, other=8)
-            sc = tl.load(S_ptr + offs_n[:, None] * stride_sn + (cur_kp // 16)[None, :] * stride_sg, mask=q_mask, other=0.0).to(tl.float32)
+            b_u8 = tl.load(Q_ptr + cols[:, None] * stride_qn + cur_kp[None, :] * stride_qkp, mask=q_mask, other=8)
+            sc = tl.load(S_ptr + cols[:, None] * stride_sn + (cur_kp // 16)[None, :] * stride_sg, mask=q_mask, other=0.0).to(tl.float32)
 
             w_lo = ((b_u8 & 0x0F).to(tl.float32) - 8.0) * sc
             w_hi = ((b_u8 >> 4).to(tl.float32) - 8.0) * sc
             acc += tl.sum(w_lo * x_lo[None, :] + w_hi * x_hi[None, :], axis=1)
 
-        tl.store(Out_ptr + pid_m * stride_om + offs_n * stride_on, acc.to(tl.bfloat16), mask=mask_n)
+        tl.store(Out_ptr + pid_m * stride_om + cols * stride_on, acc.to(tl.bfloat16), mask=mask_n)
 
 
 def u1_had16_w4a16_linear(

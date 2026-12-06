@@ -53,7 +53,7 @@ def _build():
         qk_scale = qk_scale.to(tl.float32)  # (a compiled graph passes Python floats as fp64)
         pid_m = n_m - 1 - tl.program_id(0)  # the longest rows of the causal triangle first
         bh, part = tl.program_id(1), tl.program_id(2)
-        b, h = bh // HQ, bh % HQ
+        b, h = bh // HQ, (bh % HQ).to(tl.int64)  # (h * sq_h passes 2^31 on long contiguous rows)
         offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
         offs_d = tl.arange(0, D)

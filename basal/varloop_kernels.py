@@ -707,7 +707,7 @@ def _build():
         bh = tl.program_id(1)
         part = tl.program_id(2)
         b = bh // HQ
-        h = bh % HQ
+        h = (bh % HQ).to(tl.int64)  # (h * sq_h passes 2^31 on long contiguous rows)
         m0 = pid_m * BLOCK_M
         offs_m = m0 + tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)
@@ -770,7 +770,7 @@ def _build():
         bh = tl.program_id(1)
         part = tl.program_id(2)
         b = bh // HQ
-        h = bh % HQ
+        h = (bh % HQ).to(tl.int64)  # (h * sq_h passes 2^31 on long contiguous rows)
         m0 = pid_m * BLOCK_M
         offs_m = m0 + tl.arange(0, BLOCK_M)
         offs_n = tl.arange(0, BLOCK_N)

@@ -37,3 +37,19 @@ def test_causal_512_wide_heads(L, B, hq, hkv, same):
     # P is rounded to bf16 before the PV product and the output to bf16 (each <= 2^-8 of |v| or |o|); the fp32
     # reference has neither: 2.5e-2 absolute as test_varloop_cuda_triton's 512-wide attention test, 1e-2 relative
     torch.testing.assert_close(got.float(), ref, atol=2.5e-2, rtol=1e-2)
+
+
+def test_head_offsets_past_2_31():
+    """Head offsets in int64: with a head stride just over 2^30 elements, head 2 starts past 2^31, where h * sq_h
+    wrapped in int32. The kernel reads the same numbers through that stride as through a contiguous copy."""
+    free, _ = torch.cuda.mem_get_info()
+    if free < 6 * 2**30:
+        pytest.skip("needs 6 GiB of free GPU memory")
+    torch.manual_seed(19)
+    L, Hq = 128, 3
+    sq_h = 2**30 + L * 512
+    buf = torch.empty((Hq - 1) * sq_h + L * 512, device=DEV, dtype=torch.bfloat16)
+    q = buf.as_strided((1, Hq, L, 512), ((Hq - 1) * sq_h + L * 512, sq_h, 512, 1))
+    q.copy_(torch.randn(1, Hq, L, 512, device=DEV, dtype=torch.bfloat16))
+    k = torch.randn(1, 1, L, 512, device=DEV, dtype=torch.bfloat16)
+    assert torch.equal(attn512.attention(q, k, k, 512 ** -0.5), attn512.attention(q.contiguous(), k, k, 512 ** -0.5))

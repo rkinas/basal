@@ -127,6 +127,49 @@ def test_triton_u1_a16_linear_vs_fp32_fallback():
     assert math.isfinite(float(y_triton.float().abs().max().item()))
 
 
+def _gib_free(n):
+    free, _ = torch.cuda.mem_get_info()
+    if free < n * 2**30:
+        pytest.skip(f"needs {n} GiB of free GPU memory")
+
+
+def test_u1_a16_gemm_offsets_past_2_31():
+    """Row offsets in int64: 8,200 rows of a 262,144-wide output (a Gemma vocabulary) pass 2^31 elements at row 8,192,
+    where the int32 offsets wrapped and stored outside the output."""
+    _gib_free(8)
+    torch.manual_seed(13)
+    N, K, M = 262144, 32, 8200
+    r_mat = u1a.get_had16_3_matrix("cuda", torch.float32)
+    q_u8, sc_h = (t.cuda() for t in u1a.pack_u1_had16_a16(torch.randn(N, K, device="cuda") * 0.05, r_mat))
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+    out = u1a.u1_had16_w4a16_linear(x, q_u8, sc_h, r_mat)  # (the GEMM kernel)
+    rows = torch.tensor([0, 8191, 8192, M - 1], device="cuda")
+    w_deq = u1a.dequant_u1_had16_a16_rows(q_u8, sc_h, r_mat, out_dtype=torch.float32)
+    ref = F.linear(x[rows].float(), w_deq)  # (the fp32 fallback's maths, as test_triton_u1_a16_linear_vs_fp32_fallback)
+    for got, want in zip(out[rows].float(), ref):
+        assert float((got - want).norm() / want.norm()) < 1.5e-2
+    del out
+
+
+def test_attn512_twoway_head_offsets_past_2_31():
+    """Head offsets in int64: with a head stride just over 2^30 elements, head 2 starts past 2^31, where h * sq_h
+    wrapped in int32. The kernel reads the same numbers through that stride as through a contiguous copy."""
+    _gib_free(6)
+    torch.manual_seed(17)
+    L, D, Hq = 64, 64, 3
+    sq_h = 2**30 + L * D
+    buf = torch.empty((Hq - 1) * sq_h + L * D, device="cuda", dtype=torch.bfloat16)
+    q = buf.as_strided((1, Hq, L, D), ((Hq - 1) * sq_h + L * D, sq_h, D, 1))
+    q.copy_(torch.randn(1, Hq, L, D, device="cuda", dtype=torch.bfloat16))
+    k = torch.randn(1, 1, L, D, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn(1, 1, L, D, device="cuda", dtype=torch.bfloat16)
+    for twl in (None, torch.tensor([L // 2], device="cuda")):
+        got = vk.attn512_twoway(q, k, v, D ** -0.5, twl=twl)
+        ref = vk.attn512_twoway(q.contiguous(), k, v, D ** -0.5, twl=twl)
+        assert torch.equal(got, ref)
+    del buf, q
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_u1_a16_weight_fingerprint_identical_cpu_and_cuda(tmp_path, monkeypatch):
     """#1012: exact integer bit checksum produces identical fingerprints on CPU and CUDA (including multi-chunk BF16)."""
@@ -138,7 +181,7 @@ def test_u1_a16_weight_fingerprint_identical_cpu_and_cuda(tmp_path, monkeypatch)
     # 1. Multi-chunk BF16 tensor (>16M elements) + FP16 + FP32 + uint8: exact bit equality CPU vs CUDA
     torch.manual_seed(1012)
     for dt, shape in (
-        (torch.bfloat16, (4096, 4200)),  # 17,203,200 elements (> 16M chunk boundary)
+        (torch.bfloat16, (4096, 4200)),  # 17,203,200 elements (five 4M-word checksum chunks)
         (torch.float16, (1024, 1024)),
         (torch.float32, (512, 512)),
         (torch.uint8, (256, 256)),
