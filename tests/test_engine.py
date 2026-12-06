@@ -637,3 +637,36 @@ def test_the_inductor_cache_setup_leaves_the_directory_alone_without_torchs_priv
     monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
     eng._persist_inductor_cache()
     assert "TORCHINDUCTOR_CACHE_DIR" not in os.environ
+
+
+def test_an_eager_engine_on_a_numbered_gpu_makes_it_the_current_device(monkeypatch):
+    """The capability checks (attention kernels, GEMM formats) read the current CUDA device. BASAL_DEVICE=cuda:1 put
+    the eager engine on GPU 1 while they read GPU 0, wrong on a host with mixed GPUs. A numbered CUDA device is now
+    made the current device; "cuda", cpu and mps are left as they are."""
+    import inspect
+
+    from basal import engine as eng
+    made = []
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda d: made.append(torch.device(d).index))
+    assert eng.serve_on("cuda:1") == "cuda:1" and made == [1]
+    for d in ("cuda", "cuda:0", "cpu", "mps"):
+        assert eng.serve_on(d) == d
+    assert made == [1]
+    src = inspect.getsource(eng.EagerBackend.__init__)
+    assert "serve_on(device or default_device())" in src
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_a_numbered_gpu_is_the_one_the_capability_checks_read_cuda():
+    """On each GPU of the host (a host with mixed GPUs is the case that matters), serve_on makes it current, so the
+    capability checks read that GPU's compute capability."""
+    from basal import engine as eng
+    before = torch.cuda.current_device()
+    try:
+        for i in range(torch.cuda.device_count()):
+            eng.serve_on(f"cuda:{i}")
+            assert torch.cuda.current_device() == i
+            assert torch.cuda.get_device_capability() == torch.cuda.get_device_capability(i)
+    finally:
+        torch.cuda.set_device(before)

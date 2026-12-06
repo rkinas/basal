@@ -78,6 +78,17 @@ def default_device():
     return "cpu"
 
 
+def serve_on(device):
+    """The device an engine serves on; a CUDA device with an index (BASAL_DEVICE=cuda:1, a library caller's) is made
+    the current device. The capability checks (attention kernels, the GEMM formats, the prepared engine's record) read
+    the current device: on a host with mixed GPUs they read the one served on. "cuda" (the current device) and
+    other devices are left as they are."""
+    d = torch.device(device)
+    if d.type == "cuda" and d.index is not None and d.index != torch.cuda.current_device():
+        torch.cuda.set_device(d)
+    return device
+
+
 def eager_sdpa_kernels(device):
     """The SDPA kernels the eager backend's transformers forward may use: None (every enabled one), or, on CUDA with
     torch older than 2.14.1, the enabled ones without the memory-efficient kernel. That kernel returns wrong attention
@@ -275,7 +286,7 @@ class EagerBackend(Capable):
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.tok.padding_side = "left"
         self.tok.pad_token = self.tok.pad_token or self.tok.eos_token
-        dev = device or default_device()
+        dev = serve_on(device or default_device())
         # media (basal-omni, --media on): the model with its image / audio encoders and the processor; text requests
         # read the same decoder as AutoModelForCausalLM does
         self.media_kinds, self.max_audio_s, self.proc = (), None, None
