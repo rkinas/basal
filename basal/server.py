@@ -2520,6 +2520,10 @@ class Server:
         self.fp8_experimental, self.mode_label, warning = False, None, None
         if kind not in VARLOOP_KINDS and a.model is not None and _varloop(a.model, a.revision):
             raise SystemExit(varloop_refused(a.model, a.mode))  # (from its metadata files, before any weights)
+        if kind == "graph" and getattr(a, "long_lane", "off") == "on" and a.model is not None \
+                and _varloop(a.model, a.revision):  # (GraphBackend.long_lane_refused, before any weights)
+            raise SystemExit(f"{a.model}: --long-lane on: not with a looped model (varloop.json); serve it with "
+                             "--long-lane auto or off")
         if kind in ("graph", "exit"):  # before the weights are downloaded (mps: MPSBackend, when it shares prefixes)
             what = _recurrent(a.model, a.revision)
             gdn = bool(what) and _gdn(a.model, a.revision)
@@ -2889,12 +2893,15 @@ class Server:
         why in long_off, which the ready line names (long_lane_note)."""
         self.long_tokens = None
         mode = getattr(a, "long_lane", "off")
+        why = getattr(getattr(self, "backend", None), "long_lane_refused", None)  # (GraphBackend: a looped model)
         if mode == "on":
             if kind != "graph":
                 raise SystemExit("--long-lane needs the CUDA graph engine (fast, fast-nocompile, fp8, nvfp4)")
+            if why:
+                raise SystemExit(f"--long-lane on: not with {why}; serve it with --long-lane auto or off")
             self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
         elif mode in ("auto", "eager") and kind == "graph":
-            self.long_off = long_lane_auto_off(kind, a, self.two_way, self.gdn_graph)
+            self.long_off = why or long_lane_auto_off(kind, a, self.two_way, self.gdn_graph)
             if self.long_off is None:
                 self.long_lane(a.long_tokens, a.long_slice_ms / 1000, cuda=True, share=getattr(a, "long_share", 0.5))
                 self.long_auto, self.long_fits_main = True, mode == "auto"

@@ -2802,6 +2802,9 @@ class GraphBackend(EagerBackend):
             return self.gemma.forward(ids, kv, ro, compiled=False, twl=twl)
         if self.llama is not None:
             return self.llama.forward(ids, kv, ro, compiled=False, twl=twl, kv_only=kv_only)
+        if self.varloop_graph is not None:  # a looped Gemma 4 model (a looped Llama one is self.llama): never the base
+            # model, which has no loop and ignores kv
+            return self.varloop_graph.forward(ids, kv, ro, compiled=False, twl=twl, kv_only=kv_only)
         return self.model.model(input_ids=ids, use_cache=False, basal_kv=kv).last_hidden_state
 
     @torch.no_grad()
@@ -2850,6 +2853,8 @@ class GraphBackend(EagerBackend):
             return self.gemma.forward_suffix(ids, mask, pos, prefix, ro, compiled=False, kv=kv)
         if self.llama is not None:
             return self.llama.forward_suffix(ids, mask, pos, prefix, ro, compiled=False, kv=kv)
+        if self.varloop_graph is not None:  # a looped Gemma 4 model: its own pass 2 (a dense mask), as _forward
+            return self.varloop_graph.forward_suffix(ids, mask, pos, prefix, ro, compiled=False, kv=kv)
         return self.model.model(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=False,
                                 basal_prefix=prefix, basal_kv=kv).last_hidden_state
 
@@ -2875,6 +2880,9 @@ class GraphBackend(EagerBackend):
         would take them; compact rows call it directly, torch_varlen_available)."""
         if self.dev.type != "cuda" or self.gemma is not None or self.lean is not None:
             return "CUDA graph engine, Llama, without --lean"
+        if self.llama is not None or self.varloop_graph is not None:  # (_forward_cascade is the transformers forward,
+            # which these engines do not install basal's attention in: it would drop the roots' keys / values)
+            return "LlamaGraph and looped models run their own pass 2"
         if not attention_only(self.model.config):
             return "sliding-window or linear-attention layers"
         why = torch_varlen_available(self._dtype)
@@ -4315,12 +4323,24 @@ class GraphBackend(EagerBackend):
                                        _varlen_tree(seg2, par2, [P], kv[0][0].shape[2], self._to_dev,
                                                     self.fuse_merge))[0]
         else:
-            m2 = self._mask_from_seg(self._to_dev(torch.from_numpy(seg2)), par2)                # [1, 1, n, n]
-            m2 = torch.cat([torch.zeros((1, 1, n, P), dtype=m2.dtype, device=self.dev), m2], -1)  # the root: visible
+            if self.llama is not None:  # LlamaGraph takes a TreeMask only, as in _continue
+                m2 = self._tree_mask(seg2, par2, [P], n)
+            else:
+                m2 = self._mask_from_seg(self._to_dev(torch.from_numpy(seg2)), par2)                # [1, 1, n, n]
+                m2 = torch.cat([torch.zeros((1, 1, n, P), dtype=m2.dtype, device=self.dev), m2], -1)  # the root
             h2 = self._forward_suffix(self._to_dev(torch.tensor([t[P:]])), m2, self._to_dev(torch.tensor([pp[P:]])),
                                       kv)[0]
         assert h1 is not None or min(last) >= P, "a readout inside a cached root"
         return torch.stack([h1[i] if i < P else h2[i - P] for i in last])
+
+    @property
+    def long_lane_refused(self):
+        """Why the long lane (run_long) does not serve this engine, or None. A looped model (varloop.json): its Gemma 4
+        forward does not give the GPU back between layers, and its early exit and serving policy are the main lane's
+        only, so a request would be answered otherwise in the long lane (basal-serve leaves it out)."""
+        if self.varloop_graph is not None:
+            return "a looped model (varloop.json)"
+        return None
 
     @torch.no_grad()
     def run_long(self, groups, policy=None, between=None):
@@ -4328,6 +4348,8 @@ class GraphBackend(EagerBackend):
         one decoder layer at a time (between(i) before layer i), over fresh key / value buffers, so it can run while
         the main lane's graphs replay; the state cache is shared with the main lane. -> the option probabilities of
         every prompt, as run_shared."""
+        if self.long_lane_refused:
+            raise ValueError(f"the long lane does not serve {self.long_lane_refused}; use the main lane (run_shared)")
         compile_apply()
         units = self._units(groups)
         keys, hits = self._cache_keys(groups, units)

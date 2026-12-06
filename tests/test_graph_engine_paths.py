@@ -1,0 +1,120 @@
+"""The CUDA graph engine's paths beside its graphs, on the CPU with the real forwards and stubbed set-up: a looped
+Gemma 4 model's chunked and long roots, the long lane with LlamaGraph, and the paths each forward does not take."""
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+
+from basal.engine import GraphBackend, _Rows
+from basal.llama_graph import LlamaGraph
+from basal.varloop_graph import VarLoopGemma4Graph
+from test_llama_graph import make_bielik
+from test_varloop import _save_varloop_gemma4_files
+
+
+def _stub(model, eng, **kw):
+    """A GraphBackend over `eng` without its __init__: tiny grids, so a short root counts as beyond the largest graph."""
+    be = GraphBackend.__new__(GraphBackend)
+    be.model, be.tok, be.dev = model, SimpleNamespace(pad_token_id=0), torch.device("cpu")
+    be.llama = be.gemma = be.lean = be.varloop_graph = None
+    be.graphs, be._staging, be.prefix, be.shared = {}, None, False, True
+    be.two_way = be.pb = be.state_cache = None
+    be.PLAIN_LENS = be.LENS = be.SUFFIX_LENS = (4,)
+    be.TREE_ROWS = be.BATCHES = (1,)
+    be.SUFFIX, be.one_forward, be.CHUNK = 4, 1 << 30, 4
+    be.kv_shapes = list(eng.kv_shapes)
+    be.fwd, be.fwd_sfx = eng.forward, eng.forward_suffix
+    for k, v in kw.items():
+        setattr(be, k, v)
+    return be
+
+
+def _looped_gemma(tmp_path):
+    md, model, _, _ = _save_varloop_gemma4_files(tmp_path, n_layers=8, awaken=True)
+    vg = VarLoopGemma4Graph(model, md, num_passes=2, merge=True)
+    return _stub(model, vg, varloop_graph=vg, flex=False), vg
+
+
+def _alone(vg, t):
+    """The looped forward of one prompt alone, read at its last token."""
+    return vg.forward(torch.tensor([t]), ro=torch.tensor([[len(t) - 1]]))[0, 0]
+
+
+def test_looped_gemma_chunks_and_long_roots_run_the_loop(tmp_path):
+    """A looped Gemma 4 model without V6/V7 controllers keeps prefix sharing and the state cache. A state prefilled in
+    chunks (_continue), a state continued from its cached first tokens, and a shared root beyond the largest graph
+    (_tree_hidden pass 1, then pass 2) run its looped forward: in 3.0.5 _forward / _forward_suffix ran the base model
+    without the loop there (a stub base model raises)."""
+    be, vg = _looped_gemma(tmp_path)
+    toks = torch.randint(3, 120, (14,), generator=torch.Generator().manual_seed(5)).tolist()
+    ref = _alone(vg, toks)
+    _, h = be._continue(toks)
+    assert torch.allclose(h, ref, atol=1e-5), (h - ref).abs().max()
+    kv6, _ = be._continue(toks[:6])
+    _, h2 = be._continue(toks, prefix=kv6, m=6)
+    assert torch.allclose(h2, ref, atol=1e-5), (h2 - ref).abs().max()
+    root = toks[:9]
+    prompts = [root + [40, 41, 42], root + [50, 51], root + [60, 61, 62, 63]]
+    got = be._tree_hidden([_Rows(GraphBackend._pack(prompts))], [0])
+    for g, p in zip(got, prompts):
+        want = _alone(vg, p)
+        assert torch.allclose(g, want, atol=1e-5), (g - want).abs().max()
+
+
+def _llama_backend():
+    m = make_bielik("mini")
+    lg = LlamaGraph(m, compile=False, merge=True)
+    return _stub(m, lg, llama=lg, flex=True), m
+
+
+def test_long_lane_runs_a_branched_unit_with_llama_graph():
+    """The long lane (run_long -> _long_hidden) with LlamaGraph (--llama-graph on): pass 2 takes a TreeMask, as in
+    _continue. In 3.0.5 it built a dense mask, which LlamaGraph.forward_suffix refuses: --long-lane on failed the
+    request, the default auto turned the long lane off for the rest of the process."""
+    be, m = _llama_backend()
+    root = torch.randint(3, 61, (9,), generator=torch.Generator().manual_seed(3)).tolist()
+    prompts = [root + [40, 41, 42], root + [50, 51], root + [60, 61, 62, 63]]
+    got = be._long_hidden(_Rows(GraphBackend._pack(prompts)), between=lambda i: None)
+    with torch.no_grad():
+        for g, p in zip(got, prompts):
+            want = m.model(input_ids=torch.tensor([p])).last_hidden_state[0, -1]
+            assert torch.allclose(g, want, atol=1e-5), (g - want).abs().max()
+
+
+def test_no_cascade_with_llama_graph_or_a_looped_model(monkeypatch, tmp_path):
+    """The cascade (_forward_cascade) is the transformers forward with basal's attention, which LlamaGraph and the
+    looped graphs do not install: with them it dropped the roots' keys / values (the long lane, 1024+ tokens below the
+    root). Its gate now says no for them, and still yes for the transformers Llama forward."""
+    from basal import engine
+    monkeypatch.setattr(engine, "torch_varlen_available", lambda dt: None)
+    be, m = _llama_backend()
+    be.dev = torch.device("cuda")  # (the gate's question only: nothing runs)
+    assert be._cascade_why is not None and "LlamaGraph" in be._cascade_why
+    plain = _stub(m, be.llama, dev=torch.device("cuda"))
+    assert plain._cascade_why is None
+    looped, _ = _looped_gemma(tmp_path)
+    looped.dev = torch.device("cuda")
+    assert looped._cascade_why is not None
+
+
+def test_the_long_lane_leaves_looped_models_out(tmp_path):
+    """A looped model has no long lane: its Gemma 4 forward does not give the GPU back between layers (and ran the
+    base model there in 3.0.5), and its early exit is the main lane's only. --long-lane on is refused at start-up,
+    auto / eager leave the lane out and the ready line says why; run_long itself refuses."""
+    from basal.server import Server, long_lane_note, parser
+    looped, _ = _looped_gemma(tmp_path)
+    assert looped.long_lane_refused == "a looped model (varloop.json)"
+    with pytest.raises(ValueError, match="looped"):
+        looped.run_long([([[1, 2, 3]], [[4, 5]])])
+    be, _ = _llama_backend()
+    assert be.long_lane_refused is None
+    srv = object.__new__(Server)
+    srv.two_way, srv.gdn_graph, srv.backend = None, False, looped
+    with pytest.raises(SystemExit, match="looped"):
+        srv.long_lane_setup("graph", parser().parse_args(["--long-lane", "on"]))
+    srv.long_lane_setup("graph", parser().parse_args([]))
+    assert srv.long_tokens is None and long_lane_note(srv) == " no long lane (a looped model (varloop.json))"
+    srv.backend = be
+    srv.long_lane_setup("graph", parser().parse_args([]))
+    assert srv.long_tokens is not None
