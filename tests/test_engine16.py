@@ -635,6 +635,35 @@ def test_long_lane_answers_as_the_main_lane():
     assert be.state_cache.stats()["hits"] >= 2
 
 
+@pytest.mark.parametrize("cache", [False, True])
+def test_the_long_lane_runs_pass_1_once_for_the_parts_of_a_split_group(cache):
+    """A group split into parts over one root: the long lane ran the root's pass 1 again for every part (7 times for
+    2 roots here), the main lane once per root. Now once per root too, with or without the state cache (whose hits
+    are looked up before the call), and the answers stay the main lane's, a readout inside the root among them."""
+    from basal.engine import StateCache
+    rnd = random.Random(12)
+    be = Stub(tiny())
+    be.BRANCH_TOKENS = 12
+    if cache:
+        be.state_cache = StateCache(1e9)
+    toks, lids = split_group(rnd, roots=2, root_prompt=True)
+    assert sum(1 for pk, *_ in be._units([(toks, lids)]) if len(pk[4]) > 1) == 7  # (a part of one prompt is plain)
+    seen, real = [], be._forward_layered
+
+    def layered(ids, kv, *a, **k):
+        if kv is not None:
+            seen.append(ids.shape[1])
+        return real(ids, kv, *a, **k)
+    be._forward_layered = layered
+    (long,) = be.run_long([(toks, lids)])
+    assert seen == [60, 60]
+    be.state_cache = None
+    (main,) = be.run_shared([(toks, lids)])
+    for x, y, e in zip(long, main, separate(be.model, toks, lids)):
+        assert torch.allclose(torch.tensor(x), torch.tensor(y), atol=1e-5) and torch.allclose(torch.tensor(x), e,
+                                                                                             atol=1e-5)
+
+
 def test_code_logits_in_fp32():
     """The option-code logits are computed in fp32 from the (bf16) hidden state, not rounded to bf16 steps."""
     be = Stub(tiny())

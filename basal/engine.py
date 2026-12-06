@@ -4634,24 +4634,33 @@ class GraphBackend(EagerBackend):
                 torch.cuda.empty_cache()
 
     @torch.no_grad()
-    def _long_hidden(self, pack, key=None, hit=None, between=None):
+    def _long_hidden(self, pack, key=None, hit=None, between=None, last_root=None):
         """One unit of the long lane -> hidden states at its readout positions: a single prompt in one layered forward;
         a branched unit in the two passes over fresh key / value buffers (pass 1 layered, or the cached state; pass 2
-        uncompiled). The static buffers of the main lane's graphs are never touched."""
+        uncompiled). The static buffers of the main lane's graphs are never touched. last_root (a dict, run_long's):
+        the previous unit's root, its pass 1 kept for the next parts of a split group, as the main lane does (pass 1
+        ran again for each part)."""
         t, pp, sg, last, par = pack
-        tw = getattr(pack, "twl", -1)  # a two-way prompt or a prefix read both ways (dual / prefix models)
-        tw = self._to_dev(torch.tensor([tw])) if tw >= 0 else None
+        twl = getattr(pack, "twl", -1)  # a two-way prompt or a prefix read both ways (dual / prefix models)
+        tw = self._to_dev(torch.tensor([twl])) if twl >= 0 else None
         if len(par) == 1:
             return self._forward_layered(self._to_dev(torch.tensor([t])), None, between, twl=tw)[0, last]
         P = sg.index(1)  # block 0 (the root) comes first and is contiguous
         h1 = None
+        rk = (tuple(t[:P]), twl)
         if hit is not None:
             kv = [(k[None], v[None]) for k, v in hit]
+        elif last_root is not None and last_root.get("root") == rk:
+            kv, h1 = last_root["kv"], last_root["h1"]  # (pass 2 only reads the root's keys / values)
         else:
+            if last_root is not None:
+                last_root.clear()  # (the previous root's buffers freed before this one's are made)
             kv = self._kv_new(P)
             h1 = self._forward_layered(self._to_dev(torch.tensor([t[:P]])), kv, between, twl=tw)[0]
             if key is not None and self.state_cache is not None:
                 self.state_cache.put(key, [(k[0].clone(), v[0].clone()) for k, v in kv], tokens=t[:P])
+            if last_root is not None:
+                last_root.update(root=rk, kv=kv, h1=h1)
         n = len(t) - P
         seg2, par2 = np.array([[x - 1 for x in sg[P:]]]), [[-1 if q <= 0 else q - 1 for q in par[1:]]]
         if self._cascades(n):
@@ -4690,7 +4699,8 @@ class GraphBackend(EagerBackend):
         units = self._units(groups)
         keys, hits = self._cache_keys(groups, units)
         self._extend_states(units, keys, hits)
-        probs = [self._readout(self._long_hidden(pk, keys[k] if keys else None, hits.get(k), between), lids)
+        last_root = {}  # (the parts of a split group are consecutive units)
+        probs = [self._readout(self._long_hidden(pk, keys[k] if keys else None, hits.get(k), between, last_root), lids)
                  for k, (pk, lids, _, _) in enumerate(units)]
         return self._assemble(groups, units, probs)
 

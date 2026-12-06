@@ -1774,11 +1774,12 @@ class GDNGraphBackend(GraphBackend):
         return net
 
     @torch.no_grad()
-    def _long_hidden(self, pack, key=None, hit=None, between=None):
+    def _long_hidden(self, pack, key=None, hit=None, between=None, last_root=None):
         """One unit of the long lane (GraphBackend.run_long) -> hidden states at its readout positions, uncompiled and
         one layer at a time over fresh buffers: a single prompt as one row; a branched unit's root as one row that
         writes its keys, values and recurrent states (or its state-cache checkpoint), stored when keyed, then one row
-        per leaf from them. The main lane's static buffers and graphs are never touched."""
+        per leaf from them. The main lane's static buffers and graphs are never touched. last_root: the previous
+        unit's root, kept for the next parts of a split group (GraphBackend._long_hidden)."""
         net, dev = self._long_net(between), self._to_dev
         t, pp, sg, last, par = pack
         if len(par) == 1:
@@ -1786,14 +1787,21 @@ class GDNGraphBackend(GraphBackend):
         P = sg.index(1)  # block 0 (the root) comes first and is contiguous
         rows, reads = self._leaves(pack, P)
         h1, na = None, len(self.kv_shapes)
+        rk = tuple(t[:P])
         if hit is not None and all(q is not None for q, _ in reads):  # (a prompt that is the root needs pass 1)
             kv = [(k[None], v[None]) for k, v in hit[:na]]
             st = [(s[None], c[None]) for s, c in hit[na:]]
+        elif last_root is not None and last_root.get("root") == rk:
+            kv, st, h1 = last_root["kv"], last_root["st"], last_root["h1"]  # (the leaves only read them)
         else:
+            if last_root is not None:
+                last_root.clear()
             kv, st = self._fresh(1, P)
             h1 = net.forward(dev(torch.tensor([t[:P]])), dev(torch.tensor([P])), kv, st)[0]
             if key is not None and self.state_cache is not None:
                 self.state_cache.put(key, self._entry(kv, st, 0, P), tokens=t[:P])
+            if last_root is not None:
+                last_root.update(root=rk, kv=kv, st=st, h1=h1)
         S = max(map(len, rows))
         ids = np.full((len(rows), S), self.tok.pad_token_id, dtype=np.int64)
         pos = np.zeros((len(rows), S), dtype=np.int64)
