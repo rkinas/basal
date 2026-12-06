@@ -216,7 +216,8 @@ def main(argv=None):
     ap.add_argument("--calibration", default=None, help="the calibration file to fold from (default: the model's "
                                                         "CALIBRATION.json); one outside the model folder is written "
                                                         "into --out too, rescaled")
-    ap.add_argument("--type", dest="q_type", default="choice", help="the question type whose temperature is folded")
+    ap.add_argument("--type", dest="q_type", default="choice", choices=TEMPERATURE_TYPES,
+                    help="the question type whose temperature is folded")  # (another name folded temperature 1)
     ap.add_argument("--bucket", default=None, help="its option-count bucket (default 2-10 where the file has one)")
     ap.add_argument("--temperature", type=float, default=None, help="fold this temperature instead")
     a = ap.parse_args(argv)

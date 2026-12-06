@@ -290,6 +290,15 @@ def test_a_missing_calibration_file_given_is_refused_before_anything_is_written(
     assert not out.exists()
 
 
+def test_an_unknown_question_type_is_refused(tmp_path, capsys):
+    """--type yes_no (no such type) took temperature 1 and folded nothing, without a word."""
+    src, out = tmp_path / "m", tmp_path / "folded"
+    save(tiny_llama(), src)
+    with pytest.raises(SystemExit):
+        main(["--model", str(src), "--out", str(out), "--type", "yes_no"])
+    assert "invalid choice: 'yes_no'" in capsys.readouterr().err and not out.exists()
+
+
 @pytest.mark.parametrize("subdir", ["", "shards/"])
 def test_the_norm_folded_is_the_one_the_index_loads(tmp_path, subdir):
     """An indexed checkpoint with a leftover shard that also holds the final norm (sorted after the indexed ones): the
