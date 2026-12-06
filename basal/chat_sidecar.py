@@ -352,13 +352,13 @@ class ChatSidecar:
         if self.log_file is not None:
             self.log_file.close()
             self.log_file = None
+        self.http = None  # (closed by aclose in basal-serve's event loop; one whose loop has ended is let go)
 
     async def aclose(self):
         """The client of the requests to the chat server is closed (its connections): at basal-serve's shutdown, in its
         event loop (it was never closed)."""
-        if self.http is not None:
-            http, self.http = self.http, None
-            await http.aclose()
+        if self.http is not None and not self.http.is_closed:
+            await self.http.aclose()
 
     def kill(self):
         """SIGKILL to the chat server's process group, without waiting: before basal-serve ends without its exit

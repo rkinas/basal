@@ -117,12 +117,12 @@ class Sidecar:
                 pass
         if self.log_file is not None:
             self.log_file.close()
+        self.http = None  # (closed by aclose in basal-serve's event loop; one whose loop has ended is let go)
 
     async def aclose(self):
         """The client of the requests to the vLLM server is closed: at basal-serve's shutdown, in its event loop."""
-        if self.http is not None:
-            http, self.http = self.http, None
-            await http.aclose()
+        if self.http is not None and not self.http.is_closed:
+            await self.http.aclose()
 
     def kill(self):
         """SIGKILL to the vLLM server's process group, without waiting: before basal-serve ends without its exit

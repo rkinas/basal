@@ -856,7 +856,7 @@ def test_a_server_url_without_http_and_a_host_is_refused_before_anything_loads(f
 
 def test_the_clients_of_the_chat_and_think_servers_are_closed_when_the_server_stops():
     """The httpx clients of the requests to the chat server (made at its first request) and to the think server were
-    never closed. basal-serve's shutdown (its app's lifespan) now closes them."""
+    never closed. basal-serve's shutdown (its app's lifespan) now closes them, and close() lets them go."""
     from basal.think import Sidecar
     chat = cs.ChatSidecar(NAME, NAME, url="http://chat", http=httpx.AsyncClient(transport=httpx.MockTransport(
         lambda r: httpx.Response(200, json={"choices": []}))))
@@ -873,7 +873,10 @@ def test_the_clients_of_the_chat_and_think_servers_are_closed_when_the_server_st
             made = [chat.http, think.http]
         return made
     made = asyncio.run(go())
-    assert all(c.is_closed for c in made) and chat.http is None and think.http is None
+    assert all(c.is_closed for c in made) and [chat.http, think.http] == made
+    chat.close()
+    think.close()
+    assert chat.http is None and think.http is None
 
 
 @pytest.mark.parametrize("text", ["{not json", "[1, 2]", "﻿﻿"])
