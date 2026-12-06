@@ -132,7 +132,16 @@ async def run(a):
 
 
 async def determinism(a, bodies):
-    """The same requests alone and under load -> identical answers, max |dp|."""
+    """The same requests alone and under load -> identical answers, max |dp|. A request of the load that fails (an
+    HTTP error or a lost connection) is a load error; a probe that fails ends the run with a message (unreachable),
+    not with httpx's traceback."""
+    try:
+        return await _determinism(a, bodies)
+    except httpx.HTTPError as e:
+        raise SystemExit(unreachable(a.url, e)) from None
+
+
+async def _determinism(a, bodies):
     n = a.determinism
     probe, other = bodies[:n], bodies[n: 2 * n]
 
@@ -149,9 +158,15 @@ async def determinism(a, bodies):
 
         async def one(b):
             async with sem:
-                return await c.post(a.url, json=b)
+                try:
+                    return await c.post(a.url, json=b)
+                except httpx.HTTPError as e:  # (a lost connection of the load is counted, not the end of the run)
+                    return e
         mixed = [x for pair in zip(probe, other) for x in pair]
         res = await asyncio.gather(*[one(b) for b in mixed])
+    for r in res[::2]:  # a probe under load that failed: no answer to compare
+        if isinstance(r, Exception):
+            raise r
     loaded = [probs(r) for r in res[::2]]
     gap = lambda x, y: abs(x - y) if math.isfinite(x) and math.isfinite(y) else 1.0  # noqa: E731  NaN or inf (inf - inf is NaN) is the largest possible change, not a skipped comparison
     diffs = [1.0 if [len(pa) for pa in p] != [len(qa) for qa in q] else  # an answer that vanished under load: the largest |dp|
@@ -160,7 +175,8 @@ async def determinism(a, bodies):
     flips = sum(top(pa) != top(qa) for p, q in zip(alone, loaded) for pa, qa in zip(p, q))
     out = dict(url=a.url, determinism=dict(requests=n, identical=sum(d == 0.0 for d in diffs), max_abs_diff=max(diffs),
                                            decision_flips=flips, concurrency=a.concurrency,
-                                           load_errors=sum(r.status_code != 200 for r in res[1::2])))
+                                           load_errors=sum(isinstance(r, Exception) or r.status_code != 200
+                                                           for r in res[1::2])))
     print(json.dumps(out))
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)

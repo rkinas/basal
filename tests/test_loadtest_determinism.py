@@ -133,3 +133,34 @@ def test_a_server_that_is_down_or_busy_is_a_message_not_a_traceback(monkeypatch,
     want = "no answer .*is the server running" if fail == "down" else f"HTTP {fail} on a probe request"
     with pytest.raises(SystemExit, match=rf"basal-loadtest: http://test/v1/systemone: {want}"):
         loadtest.main()
+
+
+def test_determinism_called_alone_counts_a_lost_load_request_and_names_a_failed_probe(monkeypatch, tmp_path):
+    """determinism() itself (not only main) let httpx errors out: a load request that lost its connection ended the
+    run with a traceback. It is counted as a load error (exit status 1); a probe that fails is a message."""
+    real = httpx.AsyncClient  # (once: loadtest.httpx is httpx, so the patch below replaces it for both)
+
+    def run(handler):
+        monkeypatch.setattr(loadtest.httpx, "AsyncClient",
+                            lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+        bodies = [{"state": s, "questions": {}} for s in ("a", "b", "c", "d")]
+        a = argparse.Namespace(determinism=2, url="http://test/v1/systemone", concurrency=2,
+                               out=str(tmp_path / "d.json"))
+        return asyncio.run(loadtest.determinism(a, bodies))
+
+    def ok():
+        return httpx.Response(200, json={"answers": {"q": {"probabilities": {"x": 0.6, "y": 0.4}}}})
+
+    def lost_load(request):
+        if json.loads(request.content)["state"] == "d":
+            raise httpx.ConnectError("connection reset by the server")
+        return ok()
+    assert run(lost_load) == 1
+    d = json.loads((tmp_path / "d.json").read_text(encoding="utf-8"))["determinism"]
+    assert d["load_errors"] == 1 and d["identical"] == 2
+    calls = itertools.count(1)
+
+    def probe_500(request):
+        return httpx.Response(500, json={"error": "INTERNAL_ERROR"}) if next(calls) == 2 else ok()
+    with pytest.raises(SystemExit, match="http://test/v1/systemone: HTTP 500 on a probe request"):
+        run(probe_500)
