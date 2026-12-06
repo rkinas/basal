@@ -343,3 +343,21 @@ def test_compact_padding_stays_inside_a_short_context(context, wrapped):
     be._compact_hidden(packs, [0, 1])
     pad = pos[0, 8:].tolist()
     assert pad == ([x % 16 for x in range(40)] if wrapped else list(range(40)))
+
+
+def test_a_looped_gemma4_buffer_follows_the_rule_its_grid_was_fitted_by():
+    """A looped Gemma 4 model's grid is fitted by Gemma 4's rule (_fit_grid: the buffer holds max(TOKEN_BUDGET,
+    PLAIN_LENS[-1]) tokens), but its key / value buffer was then sized by Llama's (every pass-2 graph's rows x root):
+    16,384 tokens instead of 12,288 on the default grid, room no forward used. It follows Gemma 4's rule now, as do
+    its pass-2 shapes and short requests per forward over a cached template; a looped Llama model keeps Llama's."""
+    be = GraphBackend.__new__(GraphBackend)
+    be.gemma, be.llama, be.varloop_graph, be.prefix = None, None, object(), False
+    assert be._kv_tokens() == max(GraphBackend.TOKEN_BUDGET, GraphBackend.PLAIN_LENS[-1]) == 12288
+    assert not be._pass2_ok(8, 2048) and be._pass2_ok(4, 2048)
+    be.prefix = True
+    assert be._prefix_rows() == GraphBackend.PREFIX_ROWS[-1]  # (the default grid: 32 rows of 256 fit)
+    be.TOKEN_BUDGET, be.PLAIN_LENS = 4096, [x for x in GraphBackend.PLAIN_LENS if x <= 4096]  # (_fit_grid shrank it)
+    assert be._prefix_rows() == 16 and be._kv_tokens() == 4096
+    be.llama, be.prefix = object(), False  # a looped Llama model
+    be.TOKEN_BUDGET, be.PLAIN_LENS = GraphBackend.TOKEN_BUDGET, GraphBackend.PLAIN_LENS
+    assert be._kv_tokens() == 16384 and be._pass2_ok(8, 2048)

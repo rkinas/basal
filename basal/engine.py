@@ -2758,20 +2758,27 @@ class GraphBackend(EagerBackend):
         buffer holds them all, _kv_tokens)."""
         out = [(b, S, L) for L in self.LENS if L <= self.PREFIX_ROOT for S in self.PREFIX_SFX for b in self.PREFIX_ROWS
                if b * S <= self.TOKEN_BUDGET]
-        return [x for x in out if self.gemma is None or x[0] * x[2] <= self._kv_tokens()]
+        return [x for x in out if not self._gemma_kv or x[0] * x[2] <= self._kv_tokens()]
 
     def _prefix_rows(self):
         """Most short requests per forward over cached template prefixes: PREFIX_ROWS[-1], and for Gemma 4 no more rows
         of the longest such root than its key / value buffer holds."""
-        if self.gemma is None:
+        if not self._gemma_kv:
             return self.PREFIX_ROWS[-1]
         L = next((x for x in self.PLAIN_LENS if x >= self.PREFIX_ROOT), self.PREFIX_ROOT)
         return max(1, min(self.PREFIX_ROWS[-1], self._kv_tokens() // L))
 
+    @property
+    def _gemma_kv(self):
+        """Whether the key / value buffer and the pass-2 graphs follow Gemma 4's rule (_fit_grid): a Gemma 4 forward,
+        plain or looped. A looped Gemma 4 model's grid was fitted by that rule and its buffer then sized by Llama's:
+        16,384 tokens instead of 12,288 on the default grid, room no forward used."""
+        return self.gemma is not None or (self.varloop_graph is not None and self.llama is None)
+
     def _kv_tokens(self):
         """Tokens of the key / value buffer: the largest plain graph and the largest captured pass-2 graph's rows over
         its root (_pass2_ok; Gemma 4: within TOKEN_BUDGET, see _fit_grid)."""
-        if self.gemma is not None:
+        if self._gemma_kv:
             return max(self.TOKEN_BUDGET, self.PLAIN_LENS[-1])
         n = [self.TOKEN_BUDGET, self.PLAIN_LENS[-1]]
         n += [b * L for b in self.TREE_ROWS for L in self.LENS if self._pass2_ok(b, L)]
@@ -2786,7 +2793,7 @@ class GraphBackend(EagerBackend):
         within TOKEN_BUDGET (_chunks; units with cached roots are chunked the same way). Llama: 12 of the 276 default
         pass-2 graphs (8 rows over roots of 2,304-3,072 tokens) could never run, and the key / value buffer held
         24,576 tokens for them instead of 16,384. Gemma 4: rows x root within TOKEN_BUDGET (_fit_grid)."""
-        if self.gemma is not None:
+        if self._gemma_kv:
             return b * L <= self.TOKEN_BUDGET
         prev = ([0] + self.TREE_ROWS)[self.TREE_ROWS.index(b)]
         return self._bucket(prev + 1, self.BATCHES) * L <= self.TOKEN_BUDGET
