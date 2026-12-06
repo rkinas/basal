@@ -539,13 +539,21 @@ class Denied:
 class Upstream:
     """A replica's response the router relays as it comes (Router._send with stream=True): aiter_raw() its bytes as
     sent; aclose(), once however the relay ends, closes it (a chat server stops the generation) and ends the call's
-    count in the replica's load."""
+    count in the replica's load. broke: called when the replica breaks the stream mid-way (a reset connection, a read
+    past --replica-timeout), a failed call of the replica's; a client that leaves is none."""
 
-    def __init__(self, resp, done):
-        self.resp, self.done = resp, done
+    def __init__(self, resp, done, broke=None):
+        self.resp, self.done, self.broke = resp, done, broke
 
-    def aiter_raw(self):
-        return self.resp.aiter_raw()
+    async def aiter_raw(self):
+        import httpx
+        try:
+            async for chunk in self.resp.aiter_raw():
+                yield chunk
+        except httpx.TransportError:
+            if self.broke is not None:
+                self.broke()
+            raise
 
     async def aclose(self):
         done, self.done = self.done, None
@@ -1247,7 +1255,8 @@ class Router:
             ctype = resp.headers.get("content-type", "application/json")
             if streamed:
                 handed = True
-                return resp.status_code, Upstream(resp, functools.partial(self._unload, r)), ctype
+                return resp.status_code, Upstream(resp, functools.partial(self._unload, r),
+                                                  functools.partial(self._broke, r)), ctype
             return resp.status_code, resp.content, ctype
         except (asyncio.TimeoutError, httpx.TimeoutException) as e:
             self.failed[r] += 1
@@ -1295,6 +1304,10 @@ class Router:
     def _unload(self, r):
         """A relayed response of replica r ended: its call no longer counts in r's load."""
         self.load[r] -= 1
+
+    def _broke(self, r):
+        """A relayed response of replica r broke mid-way: a failed call (it answered 200, so none was counted)."""
+        self.failed[r] += 1
 
     def metrics(self):
         return prometheus([

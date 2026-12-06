@@ -97,8 +97,9 @@ def test_a_chat_stream_reaches_the_client_event_by_event(leave):
             await rt.client.aclose()
         start = next(m for m in sent if m["type"] == "http.response.start")
         body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-        return during, start, body, (rt.load[url], rt.in_flight), ended
-    during, start, body, after, ended = asyncio.run(go())
+        return during, start, body, (rt.load[url], rt.in_flight), ended, rt.failed[url]
+    during, start, body, after, ended, failed = asyncio.run(go())
+    assert failed == 0  # (a client that leaves is not the replica's failure)
     assert during == (1, 1, [])  # (the request's place and the replica's load are kept while it streams)
     assert after == (0, 0)       # (and given back when it ends, or when the client leaves)
     assert ended == (["cut"] if leave else ["sent"])  # (a client that leaves stops the replica's stream)
@@ -106,6 +107,42 @@ def test_a_chat_stream_reaches_the_client_event_by_event(leave):
     assert start["status"] == 200 and headers["content-type"] == "text/event-stream"
     assert headers["cache-control"] == "no-cache" and headers["x-basal-cache"] == "miss"
     assert body == (EVENTS[0] if leave else b"".join(EVENTS))
+
+
+def test_a_stream_the_replica_breaks_midway_is_counted_as_its_failed_call():
+    """SF-M-05.4: a replica that answered 200 and broke its chat stream after the first event (its connection reset)
+    was not counted in basal_router_failed_total: the call had answered 200. Its place and load are given back
+    as before."""
+    async def go():
+        async def handle(reader, writer):
+            head = await reader.readuntil(b"\r\n\r\n")
+            await reader.readexactly(int(re.search(rb"content-length: *(\d+)", head, re.I).group(1)))
+            writer.write(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n"
+                         b"%x\r\n%s\r\n" % (len(EVENTS[0]), EVENTS[0]))
+            await writer.drain()
+            writer.close()  # (no last chunk: the stream ends broken)
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        rt = R.Router([url])
+        rt.set_ready(url)
+        sent, msgs = [], [{"type": "http.request", "body": CHAT, "more_body": False}]
+
+        async def receive():
+            if msgs:
+                return msgs.pop(0)
+            await asyncio.get_running_loop().create_future()
+
+        async def send(message):
+            sent.append(message)
+        try:
+            with pytest.raises(httpx.TransportError):
+                await asyncio.wait_for(R.app(rt)(scope("/v1/chat/completions", CHAT), receive, send), 5)
+        finally:
+            server.close()
+            await rt.client.aclose()
+        body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+        return body, rt.failed[url], rt.load[url], rt.in_flight
+    assert asyncio.run(go()) == (EVENTS[0], 1, 0, 0)
 
 
 def test_the_replicas_headers_reach_the_client():
