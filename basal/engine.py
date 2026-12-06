@@ -163,6 +163,12 @@ def has_sliding_window(cfg):
     return bool(getattr(cfg, "sliding_window", None)) and getattr(cfg, "use_sliding_window", True) is not False
 
 
+class Refused(SystemExit, ValueError):
+    """An engine's constructor refusing a model or an option: a SystemExit for the commands (their message and exit 1,
+    no traceback, as before) that is also a ValueError, so code that builds an engine as a library catches it with
+    `except ValueError` or `except Exception` as it does the constructors' other refusals."""
+
+
 class Capabilities(NamedTuple):
     """What the engine of one kind (server.MODES: eager, graph, exit, mps, ...) can do, the one place this is said: its
     class reads streams / inflight from it, and the server's option checks (server.options_refused) read the rest."""
@@ -254,7 +260,7 @@ class EagerBackend(Capable):
             from .media import audio_window, kinds_of
             self.media_kinds = kinds_of(json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8")))
             if not self.media_kinds:
-                raise SystemExit("--media on: the model has no image or audio encoder (config.json: vision_config, "
+                raise Refused("--media on: the model has no image or audio encoder (config.json: vision_config, "
                                  "audio_config)")
             from transformers import AutoModelForImageTextToText, AutoProcessor
             cls, self.proc = AutoModelForImageTextToText, AutoProcessor.from_pretrained(model_dir)
@@ -267,7 +273,7 @@ class EagerBackend(Capable):
         if ple_offload:  # --ple-offload on (Gemma 4 E2B / E4B): the per-layer embedding table stays in host memory
             from .gemma4 import offload_ple
             if not offload_ple(self.model):
-                raise SystemExit("--ple-offload on: the model has no per-layer embeddings (Gemma 4 E2B / E4B)")
+                raise Refused("--ple-offload on: the model has no per-layer embeddings (Gemma 4 E2B / E4B)")
         # (the per-layer table of --ple-offload on is no nn.Embedding any more: any other table MPS would read in part
         # as zeros is refused here too)
         if held := mps_host_tables(self.model, dev, f"{model_dir}: --mode {self.KIND} on MPS"):
@@ -319,15 +325,15 @@ class EagerBackend(Capable):
                 self.g4 = Gemma4Forward(self.model, attn=attention_plan(attn), two_way=two_way, option_isolation=iso,
                                         prefix=prefix)
         if prefix and self.g4 is None and self.varloop is None:
-            raise SystemExit(f"{model_dir}: prefix-bidirectional reading (basal.json \"prefix_bidir\") runs in the "
+            raise Refused(f"{model_dir}: prefix-bidirectional reading (basal.json \"prefix_bidir\") runs in the "
                              "engine's own Gemma 4 forward only (a Gemma 4 model, --eager-forward basal)")
         if two_way and self.g4 is None and self.varloop is None:
-            raise SystemExit(f"{model_dir}: two-way reading (basal.json \"two_way\") runs in the engine's own Gemma 4 "
+            raise Refused(f"{model_dir}: two-way reading (basal.json \"two_way\") runs in the engine's own Gemma 4 "
                              "forward only (a Gemma 4 model, --eager-forward basal); a Llama model's in the CUDA graph "
                              "engine with --llama-graph on")
         if iso:
             if self.g4 is None or media:
-                raise SystemExit(f"{model_dir}: isolated options (basal.json \"option_isolation\") run in the engine's "
+                raise Refused(f"{model_dir}: isolated options (basal.json \"option_isolation\") run in the engine's "
                                  "own Gemma 4 forward only (a Gemma 4 model, --eager-forward basal), text only")
             check_option_tokenizer(self.tok)
         self.dev = dev
@@ -2433,7 +2439,7 @@ class GraphBackend(EagerBackend):
             print(e, file=sys.stderr, flush=True)
         except (ValueError, OSError) as e:  # (DIR refused: what to fix in one line, no traceback; basal-serve checked
             # what it could before loading the model, state_disk.preflight)
-            raise SystemExit(str(e) if isinstance(e, ValueError) else f"--state-cache-dir: {root}: {e}") from None
+            raise Refused(str(e) if isinstance(e, ValueError) else f"--state-cache-dir: {root}: {e}") from None
         else:
             atexit.register(cache.close)  # (the writes still queued at exit)
         self.state_cache = cache
@@ -4982,7 +4988,7 @@ class VLLMBackend(Capable):
         # basal-fuse-adapter writes, so its answers are those of the fused checkpoint
         self.adapter_modules = len(adapter.deltas) if adapter else 0
         if adapter and recurrent_layers(model_dir):
-            raise SystemExit(vllm_adapter_refused(adapter.name, recurrent_layers(model_dir)))
+            raise Refused(vllm_adapter_refused(adapter.name, recurrent_layers(model_dir)))
         model_dir = adapter_module.fused_copy(model_dir, adapter) if adapter else model_dir
         cfg_file = Path(model_dir) / "config.json"
         cfg = json.loads(cfg_file.read_text(encoding="utf-8")) if cfg_file.exists() else {}
@@ -4991,7 +4997,7 @@ class VLLMBackend(Capable):
             from .media import audio_window, kinds_of
             self.media_kinds = kinds_of(cfg)
             if not self.media_kinds:
-                raise SystemExit("--media on: the model has no image or audio encoder (config.json: vision_config, "
+                raise Refused("--media on: the model has no image or audio encoder (config.json: vision_config, "
                                  "audio_config)")
             pc = Path(model_dir) / "processor_config.json"
             self.max_audio_s = audio_window(json.loads(pc.read_text(encoding="utf-8"))) if pc.exists() else None
@@ -5302,7 +5308,7 @@ class MLXBackend(Capable):
         self.max_rows = max_rows or self.MAX_ROWS
         self.pool.submit(self._load, Path(model_dir), quant, packed, forward, compute, adapter).result()
         if self.state_cache is not None and not self._cache_rope_ok():
-            raise SystemExit("--state-cache-gb / --prefix-cache on --mode mlx need a RoPE that does not depend on the "
+            raise Refused("--state-cache-gb / --prefix-cache on --mode mlx need a RoPE that does not depend on the "
                              "sequence length in every layer (default, linear, llama3, yarn, longrope, Gemma 4's "
                              "proportional; not dynamic NTK): cached keys are continued in forwards of other lengths")
 
@@ -5403,18 +5409,18 @@ class MLXBackend(Capable):
         self.two_way = model_two_way(md)
         if self.two_way:
             if model_prefix_bidir(md):
-                raise SystemExit(f"{md}: prefix-bidirectional / dual reading (basal.json \"prefix_bidir\") is not "
+                raise Refused(f"{md}: prefix-bidirectional / dual reading (basal.json \"prefix_bidir\") is not "
                                  "supported on --mode mlx in this version")
             from .llama_graph import bidir_layers_of
             bidir = bidir_layers_of(md)
             if bidir is not None and not set(range(len(self.lm.model.layers))) <= set(bidir):
                 # The Metal forward reads every layer two-way.
-                raise SystemExit(f"{md}: two-way reading in some layers only (basal.json \"bidir_layers\") is not "
+                raise Refused(f"{md}: two-way reading in some layers only (basal.json \"bidir_layers\") is not "
                                  "supported on --mode mlx; serve this model with --mode fast --llama-graph on (NVIDIA)")
             if self.state_cache is not None:
-                raise SystemExit(f"{md}: --state-cache-gb and --prefix-cache are not supported with two-way reading")
+                raise Refused(f"{md}: --state-cache-gb and --prefix-cache are not supported with two-way reading")
             if not self._metal:
-                raise SystemExit(f"{md}: two-way reading (basal.json \"two_way\") on --mode mlx requires "
+                raise Refused(f"{md}: two-way reading (basal.json \"two_way\") on --mode mlx requires "
                                  "--mlx-forward metal on a supported Llama / Bielik decoder (head_dim 64 or 128)")
         if self._metal and self.state_cache is not None:
             # a cached continuation runs the prefix / past-key Metal kernels, the uncached request the packed row
