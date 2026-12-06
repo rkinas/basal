@@ -855,7 +855,8 @@ The numbers start at zero with every start and live only in the server's memory 
 moment in that page only. The page and its fonts ship with basal and load nothing from the network.
 
 With `--api-keys`, `/ui` itself is open (it holds no data; it asks for a key, which stays in that browser tab) and
-`GET /ui/state` needs a key, like the API. Any valid key reads the configuration (secrets shown as `(set)`), the GPU
+`GET /ui/state` needs a key, like the API. Any valid key reads the configuration (secrets shown as `(set)`; so is
+`--chat-vllm-args`, free text for `vllm serve` that may hold its own secrets, to any key but an admin key), the GPU
 telemetry and the traffic totals. The recent requests (route, status, time, questions and options) are listed to an
 admin key all of them, and to any other key only those made with it; with `--ui full` the request and answer texts
 follow the same rule. Give the UI to keys you would trust with the configuration and telemetry, or leave it off on a

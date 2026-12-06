@@ -72,6 +72,29 @@ def test_a_client_key_sees_only_its_own_recent_requests(tmp_path, full):
         assert all(KEYS[k][0] not in json.dumps(got[n]) for k in KEYS)
 
 
+def test_free_text_handed_to_the_chat_server_is_shown_only_to_an_admin_key(tmp_path):
+    """--chat-vllm-args is free text handed to vllm serve, which takes secrets of its own (--hf-token for a gated chat
+    model); /ui/state showed it in full to every client key. Now a key that is not an admin key reads "(set)", an admin
+    key the value; an option left empty stays empty, and without --api-keys the page shows it as before."""
+    token = "hf_aBcDeF0123456789secret"
+    keys = keyfile(tmp_path)
+    given = f"--enable-prefix-caching --hf-token {token}"
+
+    def options(argv, **kw):
+        srv, u, app = app_of(argv, **kw)
+
+        async def go(c):
+            return {n: (await c.get("/ui/state", headers={"Authorization": f"Bearer {KEYS[n][0]}"})).json()
+                    for n in KEYS}
+        return {n: dict((o[0], o[1]) for o in st["config"]["options"]) for n, st in asyncio.run(on(srv, app, go)).items()}
+    got = options(["--api-keys", str(keys), "--chat", "sidecar", "--chat-vllm-args", given], keys=keys)
+    assert got["alice"]["chat_vllm_args"] == got["bob"]["chat_vllm_args"] == "(set)"
+    assert got["ops"]["chat_vllm_args"] == given
+    assert got["alice"]["chat"] == got["ops"]["chat"] == "sidecar"  # (the other options as before)
+    assert options(["--api-keys", str(keys)], keys=keys)["alice"]["chat_vllm_args"] == ""
+    assert options(["--chat", "sidecar", "--chat-vllm-args", given])["alice"]["chat_vllm_args"] == given
+
+
 def test_two_keys_with_one_name_do_not_read_each_others_requests(tmp_path):
     """--ui full checked a kept request's owner by its key's name: two keys under one name (a rotation, or "") read
     each other's requests. The owner is now the key itself (its digest)."""

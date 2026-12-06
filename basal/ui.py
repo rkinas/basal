@@ -41,6 +41,8 @@ DECISIONS = ("/v1/systemone", "/v1/basal", "/v1/decisions")  # the routes whose 
 FONTS = ("dm-sans-latin.woff2", "dm-sans-latin-ext.woff2", "space-grotesk-latin.woff2",
          "space-grotesk-latin-ext.woff2", "OFL-DMSans.txt", "OFL-SpaceGrotesk.txt")
 SECRET = {"key", "keys", "token", "secret", "password", "passwd", "auth", "credentials"}  # words of a secret's name
+PASS_ON = {"chat_vllm_args"}  # options whose value is free text handed to another program, which may hold its secrets
+# (vllm serve --hf-token): shown to an admin key, "(set)" to any other key
 PACKAGES = ("torch", "transformers", "vllm", "sglang", "mlx", "mlx-lm", "llama-cpp-python", "torchao", "triton",
             "flash-attn", "starlette", "uvicorn", "nvidia-ml-py", "psutil")
 END = itemgetter(0)  # a ring row's end time
@@ -399,6 +401,8 @@ class UI:
         defaults = defaults or {}
         self.config = {"options": [[k, redact(k, v), k in defaults and defaults[k] != v] for k, v in vars(a).items()],
                        "facts": facts(srv, a, mode)}
+        self.config_open = {**self.config, "options": [[k, "(set)" if k in PASS_ON and v else v, d]
+                                                       for k, v, d in self.config["options"]]}  # (a non-admin key's)
 
     def record(self, handler, endpoint):
         """handler with its request's metadata appended to the ring once it is answered: all the work --ui on adds to
@@ -526,13 +530,14 @@ class UI:
         """GET /ui/state: the JSON snapshot, built at most once per MEMO_S. key: the caller's API key record
         (--api-keys; None without): one that is not an admin key sees only the recent requests made with it (every
         key's were open to any key), as GET /ui/request/<id> shows a request only to its key or an admin key. The
-        configuration (secrets hidden), the telemetry and the traffic totals stay open to any key: the page needs them."""
+        configuration (secrets hidden; to such a key also the options in PASS_ON, free text handed to another program),
+        the telemetry and the traffic totals stay open to any key: the page needs them."""
         full = self._state(counts)
         if key is None or key.get("admin", False):
             return full
         mine = owner(key)
         recent = [row for row, made_by in zip(self.memo_d["recent"], self.memo_owners) if made_by == mine]
-        return json.dumps({**self.memo_d, "recent": recent}, separators=(",", ":")).encode()
+        return json.dumps({**self.memo_d, "recent": recent, "config": self.config_open}, separators=(",", ":")).encode()
 
     def _state(self, counts):
         self.telemetry.view()
