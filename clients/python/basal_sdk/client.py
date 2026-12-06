@@ -433,6 +433,25 @@ def _models(reply):
     return models
 
 
+def _proxied(url):
+    """Whether the client's own http client may send to url through the proxy of HTTP_PROXY / ALL_PROXY: only for a
+    server on another host. One on this machine (localhost, *.localhost, 127.0.0.0/8, ::1) is reached directly: a proxy
+    would see the documents and the key, and one that cannot reach this machine's 127.0.0.1 failed every call. The
+    same rule as basal's own clients (basal.auth.proxied), kept here: basal-sdk does not import basal."""
+    import ipaddress
+    from urllib.parse import urlsplit
+    try:
+        host = (urlsplit(url).hostname or "").strip("[]").lower()
+    except ValueError:
+        return True
+    if host == "localhost" or host.endswith(".localhost"):
+        return False
+    try:
+        return not ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return True
+
+
 def _client_timeout(timeout):
     """A client's timeout, checked as a call's (seconds > 0 or an httpx.Timeout), or None: no limit."""
     return None if timeout is None else _timeout(timeout)
@@ -601,7 +620,8 @@ class _Client:
 
 class Basal(_Client):
     """A blocking client. http: an httpx.Client of your own (headers, transport, proxies), which close() leaves open;
-    timeout and transport apply otherwise. api_key: sent as "Authorization: Bearer <key>". timeout, retries, backoff and
+    timeout and transport apply otherwise, and the client's own uses HTTP_PROXY / ALL_PROXY only for a url on another
+    host (a server on this machine directly). api_key: sent as "Authorization: Bearer <key>". timeout, retries, backoff and
     fail_open: the module's docstring."""
 
     def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
@@ -609,7 +629,8 @@ class Basal(_Client):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)  # (a timeout of -1 or NaN failed every call as a timeout)
         self.owned = http is None  # (an http client of the caller's stays open: it may serve other clients)
-        self.http = http or httpx.Client(timeout=timeout, transport=transport)
+        # (the client's own: no proxy for a server on this machine, _proxied; an http client of the caller's as it is)
+        self.http = http or httpx.Client(timeout=timeout, transport=transport, trust_env=_proxied(self.base))
         self.timeout = None if http else _deadline(timeout)  # (an http client of your own: its timeouts)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
@@ -723,7 +744,7 @@ class AsyncBasal(_Client):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)
         self.owned = http is None
-        self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport)
+        self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport, trust_env=_proxied(self.base))
         self.timeout = None if http else _deadline(timeout)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
