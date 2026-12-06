@@ -1358,6 +1358,15 @@ class LaneGate:
         self.t_busy = self.mark = time.perf_counter()
         self.held, self.holds, self.opened = False, 0, None  # hold: the long lane's call has the GPU (opened: the
         # main lane's asyncio.Event, set while it may start engine calls)
+        self.main_stalled = False  # a main-lane engine call is stalled (Server.on_stall): the long lane waits for none
+
+    def main_stall(self, on):
+        """A main-lane engine call is stalled (on) or no longer (off): the long lane does not wait for the main lane's
+        next call to end (between), which a hung call would not do. It waited until its call held the GPU, up to
+        MAX_WAIT_S of a long request's wait, at every stall."""
+        with self.cv:
+            self.main_stalled = on
+            self.cv.notify_all()
 
     def hold(self, on):
         """The long lane's call holds the GPU (on) or no longer (off); on the event loop's thread. A long lane waiting
@@ -1420,14 +1429,15 @@ class LaneGate:
             self._account("long", now - self.mark)
             share = self.long_share()
         self.mark = now
-        if not self.held and self.pending and now - self.resumed >= self.slice and share >= self.share:
+        if not self.held and not self.main_stalled and self.pending and now - self.resumed >= self.slice \
+                and share >= self.share:
             if self.cuda:
                 torch.cuda.current_stream().synchronize()
             with self.cv:
                 # the hold may begin during the sync or the wait: the main lane then starts no engine call until this
                 # one ends (main_turn), so waiting for one would deadlock both lanes (hold notifies)
                 target = self.calls + 1
-                self.cv.wait_for(lambda: self.held or self.calls >= target or self.pending <= 0)
+                self.cv.wait_for(lambda: self.held or self.main_stalled or self.calls >= target or self.pending <= 0)
             self.yields += 1
             self.resumed = self.mark = time.perf_counter()
         if self.cuda:
@@ -3542,6 +3552,8 @@ class Server:
                 self.stalled[w[3]] = other
                 return
             del self.stalled[w[3]]
+            if w[3] == "main" and getattr(self, "gate", None) is not None:
+                self.gate.main_stall(False)
             print(f"basal: the stalled engine call ({w[3]} lane) ended after {time.perf_counter() - w[0]:.0f} s; "
                   "serving again", file=sys.stderr, flush=True)
 
@@ -3592,6 +3604,8 @@ class Server:
             # waited at every slice for a main-lane call to end, and a long request alone on the server hung
             if drained and getattr(self, "gate", None) is not None:
                 self.gate.main_dropped(drained)
+            if getattr(self, "gate", None) is not None:  # (the stalled call's own entries stay pending until it ends)
+                self.gate.main_stall(True)
         if self.stall_exit:
             sys.stdout.flush()
             sys.stderr.flush()

@@ -458,3 +458,42 @@ def test_a_long_lane_call_past_a_stall_s_number_keeps_the_main_lane_serving_unti
     assert [w[3] for w in watched.values()] == ["long"] and list(watched.values())[0][1] >= srv.STALL_FLOOR_S
     assert stalled[1] == 503 and stalled[0]["status"] == "stalled" and type(failed).__name__ == "EngineStalled"
     assert after[1] == 200  # (the call ended: serving again)
+
+
+def test_a_long_lane_call_does_not_wait_for_a_stalled_main_lane_call(capfd):
+    """--long-lane with --stall-s: while a main-lane call is stalled, its own entries stay pending in the lane gate
+    until it ends, so a long-lane call at its slice boundary waited for the main lane's next call to end, which a hung
+    call does not do, until its own call held the GPU (up to MAX_WAIT_S of a long request's wait). It goes on at
+    once while the main lane is stalled, waiting already or not, and yields as before once the stall ends."""
+    import threading
+
+    from basal.server import LaneGate
+
+    srv = AppServer(Engine())
+    srv.stall_s, srv.gate = "auto", LaneGate(0.0, cuda=False)
+    gate = srv.gate
+
+    def at_slice():  # a long-lane call past its slice, over its share, with a main-lane call pending
+        gate.busy, gate.resumed = {"long": 1.0, "main": 0.0}, 0.0
+        done = threading.Event()
+        threading.Thread(target=lambda: (gate.between(0), done.set()), daemon=True).start()
+        return done
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        running = [loop.create_future() for _ in range(2)]
+        gate.main_add(2)  # (the main-lane call's two entries)
+        waiting = at_slice()
+        await asyncio.sleep(0.2)
+        before = waiting.is_set()  # (it waits for the main lane's call to end)
+        call = object()
+        srv.watch(call, "main", 2, running)
+        srv.on_stall(call, srv.watched[call], 400.0)
+        woke = await loop.run_in_executor(None, waiting.wait, 2.0)
+        during = await loop.run_in_executor(None, at_slice().wait, 2.0)
+        gate.main_done(2, 0.0)  # the stalled call ends after all
+        srv.unwatch(call)
+        return before, woke, during, getattr(gate, "main_stalled", None)
+    before, woke, during, after = asyncio.run(go())
+    assert not before and woke and during and after is False
+    capfd.readouterr()
