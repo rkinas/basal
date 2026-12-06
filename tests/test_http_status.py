@@ -113,6 +113,9 @@ def test_models_endpoint_reports_the_bucket_temperatures():
            b'"costs": {"wrong": 1}}}}', "finite number"),
     # two list keys that are one key of the answer: written as one JSON key twice, or merged without a word
     ({"state": "s", "questions": {"q": {"type": "choice", "criteria": [1, "1"]}}}, None, 'keys 1 and "1" are one key'),
+    # an object or a list as an option key: "unhashable type" (HTTP 500) before
+    ({"state": "s", "questions": {"q": {"type": "choice", "criteria": [{}, "a"]}}}, None, "not an object or a list"),
+    ({"state": "s", "questions": {"q": {"type": "multi", "criteria": [["x"], "a"]}}}, None, "not an object or a list"),
     ({"state": "s", "questions": {"q": {"type": "choice", "criteria": [True, 1, "b"]}}}, None, "keys true and 1 are"),
     ({"state": "s", "questions": {"q": {"type": "choice", "criteria": ["a", "a", "b"]}}}, None, 'keys "a" and "a"'),
     ({"state": "s", "questions": {"q": {"type": "multi", "criteria": [1.0, "1.0", "c"]}}}, None, "own key"),
