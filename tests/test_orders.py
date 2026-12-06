@@ -151,3 +151,20 @@ def test_an_auto_band_given_high_first_is_refused_with_the_order_to_give():
     a = parser().parse_args(["--mode", "eager", "--orders", "auto", "--auto-band", "0.1", "0.9", "--port", "0"])
     assert a.auto_band == [0.1, 0.9] and a.port == 0
     serve_options(a)
+
+
+@pytest.mark.parametrize("flags,message", [
+    (["--state-cache-gb", "-1"], "'-1': give a finite number >= 0"),
+    (["--state-cache-gb", "nan"], "'nan': give a finite number >= 0"),
+    (["--gpu-memory", "1.5"], "must be a rate above 0 and at most 1, got '1.5'"),
+    (["--gpu-memory", "0"], "must be a rate above 0 and at most 1, got '0'"),
+    (["--max-len", "0"], "must be a number above 0, got '0'"),
+    (["--http-parallel", "-2"], "must be a number above 0, got '-2'"),
+])
+def test_engine_size_flags_out_of_their_range_are_refused_at_start_up(flags, message, capsys):
+    """--state-cache-gb -1 or nan, --gpu-memory 1.5 or 0, --max-len 0 and --http-parallel -2 were taken and failed
+    later, in the engine or at the first request, or served without the cache. They are refused as the flags are
+    read, with the range to give; --graph-memory-gb and --state-cache-disk-gb are checked at start-up as before."""
+    with pytest.raises(SystemExit):
+        parser().parse_args(flags)
+    assert message in capsys.readouterr().err

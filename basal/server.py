@@ -4833,7 +4833,7 @@ def add_engine_args(ap):
                          "one question (or with media) read two-way in the canonical layout, of several questions "
                          "with its state prefix read both ways once in the model's layout (header) and every question "
                          "over it; two-way / prefix = every request that way")
-    ap.add_argument("--gpu-memory", dest="gpu_memory", type=float, default=0.6, help="vLLM memory fraction")
+    ap.add_argument("--gpu-memory", dest="gpu_memory", type=_rate, default=0.6, help="vLLM memory fraction")
     ap.add_argument("--vllm-preset", dest="vllm_preset", choices=list(VLLM_PRESETS), default="default",
                     help="--mode vllm: default = as 2.2; deterministic = batch-invariant kernels without the prefix "
                          "cache and chunked prefill (VLLM_BATCH_INVARIANT: answers independent of the other requests, "
@@ -4852,7 +4852,7 @@ def add_engine_args(ap):
                          "batches requests with media too (basal-omni-1.1-max, one H100, 8 clients: new images "
                          "1.18-1.49x the requests per second; audio clips about the same as off (0.89-1.23x); the same "
                          "top answer as off on 99.65-100%%, accuracy within 0.35 points)")
-    ap.add_argument("--max-len", dest="max_len", type=int, default=4096,
+    ap.add_argument("--max-len", dest="max_len", type=_positive(int), default=4096,
                     help="--mode vllm / sglang / tpu: context length in tokens (longer states are refused; raise it for "
                          "long documents)")
     ap.add_argument("--gguf", default=None, help="--mode gguf: GGUF weights (a -GGUF file or one converted from --model)")
@@ -4860,7 +4860,7 @@ def add_engine_args(ap):
     ap.add_argument("--ollama-model", dest="ollama_model", default=None,
                     help="--mode ollama: Ollama model name (the -GGUF repositories); --model gives the tokenizer")
     ap.add_argument("--llamacpp-url", dest="llamacpp_url", default="http://127.0.0.1:8080", help="--mode llamacpp")
-    ap.add_argument("--http-parallel", dest="http_parallel", type=int, default=1,
+    ap.add_argument("--http-parallel", dest="http_parallel", type=_positive(int), default=1,
                     help="--mode ollama / llamacpp: concurrent requests (match OLLAMA_NUM_PARALLEL / llama-server -np)")
     ap.add_argument("--attn", choices=list(ATTN), default="auto",
                     help="attention kernel of the CUDA graph engine: auto (FlashAttention 3 on Hopper when installed, "
@@ -4941,7 +4941,7 @@ def add_engine_args(ap):
     ap.add_argument("--tree", choices=["auto", "dense", "flex"], default="dense",
                     help="with --lean pass2: the pass-2 trie mask as a dense additive mask (KV heads repeated) or as a "
                          "FlexAttention mask over the KV heads as they are. auto: flex with --lean pass2, else dense")
-    ap.add_argument("--state-cache-gb", dest="state_cache_gb", type=float, default=0,
+    ap.add_argument("--state-cache-gb", dest="state_cache_gb", type=_finite_nonnegative, default=0,
                     help="CUDA graph engine and --mode mlx: keep the keys and values of request states on the GPU "
                          "up to this many GB (least recently used evicted); a later request with the same state "
                          "computes only its questions and options, one whose state begins with a cached one only its "
