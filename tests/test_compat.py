@@ -182,3 +182,23 @@ def test_error_format():
     assert default.content == basal.content
     assert basal.json()["error"] == "missing field 'state'" and basal.json()["code"] == "INVALID_REQUEST"  # #62
     assert openai.json()["error"]["message"] == "missing field 'state'"
+
+
+def test_ask_if_names_a_choice_key_given_as_a_number_or_null_by_its_json_text():
+    """A choice whose options are a list of keys, some not text (1, null): ask_if on it answered HTTP 500 (its message
+    sorted the keys, and text and numbers do not sort together), and such a key could not be named at all. It is named
+    by its JSON text, as the answer writes it ("1", "null"); an unknown value is refused with the keys listed."""
+    from basal.server import ask_gates, to_items
+    choice = {"type": "choice", "instructions": "Which?", "criteria": [1, "b", None]}
+
+    def gates(ask_if):
+        questions = {"c": choice, "d": dict(noul(0.5), ask_if=ask_if)}
+        return ask_gates(questions, to_items("x", questions))
+    assert gates({"c": ["1", "null"]}) == [("d", {"c": {1, None}})]
+    with pytest.raises(ValueError, match=r"ask_if values \['z'\] for 'c' must be among \['1', 'b', 'null'\]"):
+        gates({"c": ["z"]})
+    srv = FakeServer([0.7, 0.2, 0.1])
+    srv.orders = 1
+    out = asyncio.run(srv._run({"state": "x", "questions": {"c": choice, "d": dict(noul(0.5), ask_if={"c": ["1"]}),
+                                                            "e": dict(noul(0.5), ask_if={"c": ["null"]})}}))
+    assert out["answers"]["c"]["choice"] == 1 and out["answers"]["d"] is not None and out["answers"]["e"] is None

@@ -708,7 +708,9 @@ def answer_ids(q):
     (or true / false), a choice option key, a score level key or its text."""
     if q["type"] == "noul":
         return {"yes": "true", "true": "true", "no": "false", "false": "false"}
-    ids = {k: k for k in q["keys"]}
+    # (a key given as a number or null, in a list of options: named by its JSON text, as the answer writes it; a
+    # mix of such keys and text gave a 500 sorting them for the message, and they could not be named at all)
+    ids = {k if isinstance(k, str) else json.dumps(k): k for k in q["keys"]}
     if q["type"] == "score":
         ids.update({o: k for k, o in zip(q["keys"], q["options"]) if o not in ids})
     return ids
