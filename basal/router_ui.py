@@ -23,7 +23,9 @@ from .router import POLL_S, key_headers
 from .ui import END, FOLD, MEMO_S, RECENT, RING, Hist, _ms, exact, redact, with_page
 from .ui import versions as ui_versions
 
-DECISIONS = ("/v1/systemone", "/v1/basal", "/v1/decisions")  # the router's routes whose requests are recorded
+# the router's routes whose requests are recorded: the decision routes, and the chat completions it relays (basal-serve
+# --chat-classify's decisions, or a chat server's answers: the replicas' traffic either way; they were not on the page)
+DECISIONS = ("/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/chat/completions")
 REPLICA_TIMEOUT = 2.0  # seconds a replica's GET /ui/state may take; then the page shows what the router knows
 MEMO_KEYS = 8  # snapshots kept, one per set of key headers (a viewer's key never reads another key's snapshot); also
 # the most built in MEMO_S. One more set of key headers gets the snapshot read without key headers (RouterUI.shared),

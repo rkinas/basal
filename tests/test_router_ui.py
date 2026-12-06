@@ -327,14 +327,15 @@ def test_new_keys_beyond_the_limit_lock_no_viewer_out(monkeypatch):
     assert "busy: [" in page and "x.ui === 'busy'" in page
 
 
-def test_a_chat_completion_through_the_router_is_neither_counted_nor_missed_on_its_page():
-    """Not a bug (SF-M-05, the router's half): the router's page counts the requests it records itself
-    (RouterUI.record), so a chat completion it relays is in neither its totals nor its ring, and the page never says
-    it missed requests ("N of M requests seen")."""
+def test_a_chat_completion_through_the_router_is_counted_on_its_page():
+    """SF-M-05 (the router's half): a chat completion the router relayed (a --chat-classify decision) was not on its
+    page, which showed no traffic for a router that classified chats. It is recorded as the decision routes are, in
+    the totals and the ring alike (so the page never says it missed requests)."""
     rt, ui = ui_router()
     with TestClient(R.app(rt, poll_s=3600, ui=ui)) as c:
         asyncio.run(rt.poll())
         c.post("/v1/systemone", json={"state": "Doc", "questions": {}})
         assert c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}).status_code == 200
         t = c.get("/ui/state").json()["traffic"]
-    assert t["requests"] == t["seen"] == 1
+    assert t["requests"] == t["seen"] == 2
+    assert "/v1/chat/completions" in [e["endpoint"] for e in t["endpoints"]]
