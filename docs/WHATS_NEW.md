@@ -282,8 +282,8 @@ Each line names the engine and the condition: most of these answers were wrong, 
   decimal durations, a capitalised verb, negative amounts and the 2011 / 2018 day-off rules right:
   - "14.500 euro" was read as 500 euro and "2.000.000 euro" as 0;
   - "1,5 roku" or "pół roku" was "+ 1 rok", and now gives no duration fact;
-  - "Wykorzystano 3 000 zł." at the start of a sentence, or a list of spending sentences, was left out of the budget
-    remainder;
+  - "Wykorzystano 3 000 zł." at the start of a sentence was left out of the budget remainder. A spending named in the
+    sentence after the budget's two could make the remainder wrong (8 000 where 5 000 was left): none is given then;
   - "-500 zł" lost its minus;
   - 6 January was a day off in every year, not only from 2011, and 12 November 2018 was missing.
 

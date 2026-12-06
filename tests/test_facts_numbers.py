@@ -69,14 +69,33 @@ def test_a_capitalised_spending_verb_is_subtracted_from_the_budget():
         "budżet 10 000,00 zł − wykorzystano 3 000,00 zł = 7 000,00 zł")
 
 
-def test_a_list_of_spending_sentences_after_the_budget_is_subtracted_whole():
-    """A spending two sentences after the budget was left out when the sentence between also named one: 10 000 − 2 000
-    = 8 000 instead of 5 000. Each next sentence that names a spending continues the list; a sentence without one ends
-    it, as the window of the budget's sentence and the next one did."""
-    out = facts("Budżet projektu wynosi 10 000 zł. Na sprzęt wydano 2 000 zł. Wydano też 3 000 zł na szkolenia.")
-    assert out[0] == "budżet 10 000,00 zł − wydano 2 000,00 zł − wydano 3 000,00 zł = 5 000,00 zł", out
+@pytest.mark.parametrize("third", ["Wydano też 3 000 zł na szkolenia.", "W 2024 wydano 3 000 zł.",
+                                   "Wykorzystano też 3 000 zł."], ids=["same-budget", "other-period", "capitalised"])
+def test_a_spending_right_after_the_budgets_two_sentences_gives_no_remainder(third):
+    """The remainder takes the spending of the budget's sentence and the next one. A spending named in the sentence
+    after those may belong to the budget or not, so no remainder is given: 10 000 − 2 000 = 8 000 was given where 5 000
+    was left. The amounts are compared as amounts of their own, as when no spending is found."""
+    out = facts(f"Budżet projektu wynosi 10 000 zł. Na sprzęt wydano 2 000 zł. {third}")
+    assert not any(x.startswith("budżet") for x in out) and "= 8 000,00 zł" not in " ".join(out), out
+    assert out == ["10 000,00 zł > 2 000,00 zł", "10 000,00 zł > 3 000,00 zł", "2 000,00 zł < 3 000,00 zł"], out
+
+
+def test_a_spending_right_after_the_window_also_stops_the_remainder_of_the_budgets_own_sentence():
+    """The sentence after the budget's two names a spending, the one between none: no remainder either (8 000 was
+    given, whichever budget the 3 000 belonged to)."""
+    out = facts("Budżet projektu wynosi 10 000 zł, wydano 2 000 zł. Umowę podpisano w marcu. Wydano 3 000 zł.")
+    assert not any(x.startswith("budżet") for x in out), out
+
+
+def test_a_remainder_of_the_budgets_two_sentences_is_given_as_before():
+    """Spending in the budget's sentence and the next one, with no spending named right after: the remainder, byte for
+    byte as before; a spending only two sentences after the budget is not read, as before."""
+    assert facts("Budżet projektu wynosi 10 000 zł, na sprzęt wydano 2 000 zł. Wydano też 3 000 zł na szkolenia.")[0] == (
+        "budżet 10 000,00 zł − wydano 2 000,00 zł − wydano 3 000,00 zł = 5 000,00 zł")
+    assert facts("Budżet projektu wynosi 10 000 zł. Na sprzęt wydano 2 000 zł. Umowę podpisano w marcu.") == [
+        "budżet 10 000,00 zł − wydano 2 000,00 zł = 8 000,00 zł"]
     out = facts("Budżet projektu wynosi 10 000 zł. Umowę podpisano w marcu. Wydano 3 000 zł.")
-    assert not any(x.startswith("budżet") for x in out), out  # (not after a sentence without one: as before)
+    assert not any(x.startswith("budżet") for x in out), out
 
 
 def test_a_negative_amount_keeps_its_minus_sign():
