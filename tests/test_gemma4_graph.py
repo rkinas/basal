@@ -402,7 +402,7 @@ def test_engine_calls_in_other_threads_compile_with_the_start_ups_settings(tmp_p
     seen = []
 
     class Calls:  # the engine call's own work: what its thread's settings are then
-        stream = None
+        stream, long_lane_refused = None, None
 
         def _run_shared(self, groups, done):
             seen.append((torch._dynamo.config.recompile_limit, torch._dynamo.config.force_compile_during_fx_trace,
