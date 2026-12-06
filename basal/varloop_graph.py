@@ -1700,6 +1700,11 @@ class VarLoopGemma4Graph:
                 u1_set = {int(x) for x in spec.split(",") if x.strip()}
             except ValueError:
                 raise ValueError(f"VARLOOP_U1_A16_LAYERS: invalid layer spec {spec!r}") from None
+        bad = sorted(i for i in u1_set if not 0 <= i < len(self.layers))
+        if bad:  # (a negative index packed a layer counted from the end, one past the last was skipped silently)
+            where = "VARLOOP_U1_A16_LAYERS" if env_spec is not None else str(mdir / "u1a16_gauge_meta.json")
+            raise ValueError(f"{where}: W4A16 layers {bad} are not layers of this model (0..{len(self.layers) - 1}); "
+                             "name layers it has, or set VARLOOP_U1_A16_LAYERS=off to serve them unpacked")
         pack_emb = self.rt_cfg.u1_a16_embed
         dev = self.lm.norm.weight.device
         r_mat = u1a.get_had16_3_matrix(dev, torch.float32)
@@ -1750,6 +1755,14 @@ class VarLoopGemma4Graph:
             if cached is not None:
                 cache_source = str(user_cache_p)
 
+        def _cached(key, n_out, k_in):
+            """The cached (qweight, scales) of `key` when both are there in this weight's shapes, else None: it is
+            packed again (a cache cut short, or written for other shapes)."""
+            q, sc = (None, None) if cached is None else (cached.get(f"{key}.q"), cached.get(f"{key}.s"))
+            if q is None or sc is None or tuple(q.shape) != (n_out, k_in // 2) or tuple(sc.shape) != (n_out, k_in // 32):
+                return None
+            return q, sc
+
         to_save = {} if cached is None else None
         n_mod = 0
         for i in sorted(u1_set):
@@ -1763,8 +1776,9 @@ class VarLoopGemma4Graph:
                     continue
                 bias = sub.bias.detach().clone() if sub.bias is not None else None
                 kp = f"L{i}.{name}"
-                if cached is not None and f"{kp}.q" in cached and tuple(cached[f"{kp}.q"].shape) == (sub.weight.shape[0], sub.weight.shape[1] // 2):
-                    q_u8, sc_h = cached[f"{kp}.q"], cached[f"{kp}.s"]
+                hit = _cached(kp, *sub.weight.shape)
+                if hit is not None:
+                    q_u8, sc_h = hit
                 else:
                     q_u8, sc_h = u1a.pack_u1_had16_a16(sub.weight.detach(), r_mat)
                     if to_save is not None:
@@ -1775,8 +1789,9 @@ class VarLoopGemma4Graph:
             if i in self.gu and isinstance(self.gu[i][0], torch.nn.Linear):
                 gu_lin, sizes = self.gu[i]
                 kp = f"L{i}.gu"
-                if cached is not None and f"{kp}.q" in cached and tuple(cached[f"{kp}.q"].shape) == (gu_lin.weight.shape[0], gu_lin.weight.shape[1] // 2):
-                    q_u8, sc_h = cached[f"{kp}.q"], cached[f"{kp}.s"]
+                hit = _cached(kp, *gu_lin.weight.shape)
+                if hit is not None:
+                    q_u8, sc_h = hit
                 else:
                     q_u8, sc_h = u1a.pack_u1_had16_a16(gu_lin.weight.detach(), r_mat)
                     if to_save is not None:
@@ -1789,8 +1804,9 @@ class VarLoopGemma4Graph:
         if pack_emb:
             old_emb = self.lm.embed_tokens
             emb_scale = float(getattr(old_emb, "scalar_embed_scale", getattr(old_emb, "embed_scale", _math.sqrt(float(self.cfg.hidden_size)))))
-            if cached is not None and "embed.q" in cached and tuple(cached["embed.q"].shape) == (old_emb.weight.shape[0], old_emb.weight.shape[1] // 2):
-                q_e, s_e = cached["embed.q"], cached["embed.s"]
+            hit = _cached("embed", *old_emb.weight.shape)
+            if hit is not None:
+                q_e, s_e = hit
             else:
                 q_e, s_e = u1a.pack_u1_had16_a16(old_emb.weight.detach(), r_mat)
                 if to_save is not None:

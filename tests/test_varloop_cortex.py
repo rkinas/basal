@@ -812,3 +812,38 @@ def test_u1_a16_fingerprint_sees_a_same_sum_permutation(tmp_path, monkeypatch):
         return q.qweight, q.scales
     assert all(torch.equal(a, b) for a, b in zip(packed(warm), packed(cold)))
     assert not all(torch.equal(a, b) for a, b in zip(packed(warm), packed(g1)))
+
+
+def test_u1_a16_layer_spec_out_of_range_and_cache_without_scales(tmp_path, monkeypatch):
+    """VARLOOP_U1_A16_LAYERS=-1 packed the last layer (a Python index from the end), and an index past the last layer
+    was skipped without a word; both are refused now, from the variable or the checkpoint's u1a16_gauge_meta.json. A
+    verified cache file without a layer's scales raised KeyError; that layer is packed again."""
+    import copy
+    import pytest
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from tests import test_varloop as tv
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=53)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    for spec in ("-1", "1,8", "99"):
+        monkeypatch.setenv("VARLOOP_U1_A16_LAYERS", spec)
+        with pytest.raises(ValueError, match=r"VARLOOP_U1_A16_LAYERS: W4A16 layers \[.*\] are not layers of this model"):
+            vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    monkeypatch.delenv("VARLOOP_U1_A16_LAYERS")
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1, -1]}))
+    with pytest.raises(ValueError, match=r"u1a16_gauge_meta.json: W4A16 layers \[-1\] are not layers"):
+        vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+    ids, ro = torch.tensor([[5, 12, 23, 7, 9]]), torch.tensor([[4]])
+    g_ref = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    out_ref = g_ref.forward(ids, ro=ro)
+    cache_p = g_ref.u1_a16_stats["cache_file"]
+    with safe_open(cache_p, framework="pt", device="cpu") as sf:
+        meta, tensors = sf.metadata(), {k: sf.get_tensor(k) for k in sf.keys()}
+    del tensors["L1.q_proj.s"]
+    save_file(tensors, cache_p, metadata=meta)
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    assert g.u1_a16_stats["cache_file"] == cache_p
+    assert torch.equal(g.forward(ids, ro=ro), out_ref)
