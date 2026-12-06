@@ -379,6 +379,25 @@ def rope_inv_freq(rope) -> tuple[mx.array, bool]:
     raise TypeError(f"unsupported RoPE for Metal kernels: {type(rope).__name__}")
 
 
+def _check_rope(fn, x, pos, inv_freq, heads, D, bias):
+    """The RoPE kernels' preconditions, checked before a launch (a kernel would read out of bounds otherwise): an
+    inv_freq of D / 2 values (the kernels pair d with d + D / 2 for every d < D / 2, so a RoPE over part of the head is
+    not supported), rows of `heads` heads of size D (and a bias of one row), and a position for every row."""
+    rows = x.shape[0]
+    why = None
+    if D % 2 or inv_freq.size != D // 2:
+        why = (f"inv_freq of {inv_freq.size} values for heads of size {D}; the kernels rotate the whole head "
+               f"({D // 2} values), not a part of it")
+    elif x.size != rows * heads * D:
+        why = f"input {tuple(x.shape)}, not {rows} rows of {heads} heads of size {D}"
+    elif bias is not None and bias.size != heads * D:
+        why = f"bias {tuple(bias.shape)}, not {heads} heads of size {D}"
+    elif pos.size < rows:
+        why = f"{pos.size} positions for {rows} rows"
+    if why:
+        raise ValueError(f"{fn}: {why}")
+
+
 def qkv_rope(
     qkv: mx.array,
     pos: mx.array,
@@ -394,6 +413,7 @@ def qkv_rope(
 
     Returns NHD `(q[T,H,D], k[T,Hkv,D], v[T,Hkv,D])` or BHD `(q[1,H,T,D], k[1,Hkv,T,D], v[1,Hkv,T,D])`.
     """
+    _check_rope("qkv_rope", qkv, pos, inv_freq, H + 2 * Hkv, D, bias)
     T = qkv.shape[0]
     half_d = D // 2
     tg_x = min(half_d, 64)
@@ -431,6 +451,7 @@ def kv_rope(
     bhd: bool = False,
 ):
     """Split merged kv `[T, 2*Hkv*D]` (+ optional bias) and apply RoPE to K -> NHD or BHD `(k, v)`."""
+    _check_rope("kv_rope", kv, pos, inv_freq, 2 * Hkv, D, bias)
     T = kv.shape[0]
     half_d = D // 2
     tot_h = 2 * Hkv
@@ -468,6 +489,7 @@ def q_rope(
     bhd: bool = False,
 ):
     """Reshape & apply RoPE (+ optional bias) to q_in `[R, H*D]` -> NHD `[R,H,D]` or BHD `[1,H,R,D]`."""
+    _check_rope("q_rope", q_in, pos, inv_freq, H, D, bias)
     R = q_in.shape[0]
     half_d = D // 2
     tg_x = min(half_d, 64)

@@ -1055,3 +1055,26 @@ def test_metal_attention_kernels_refuse_inputs_they_would_read_out_of_bounds():
         if name.startswith("past"):
             with pytest.raises(ValueError, match=name):
                 call()
+
+
+def test_metal_rope_kernels_refuse_an_inv_freq_shorter_than_half_the_head():
+    """The RoPE kernels read inv_freq[d] for every d < D / 2: given the 16-value table of a RoPE over 32 of 64
+    dimensions, they read past its end. MLXMetalForward.build refuses such a model (rope.dims == D in every layer),
+    and the kernels now refuse such a table too; the whole table still runs."""
+    mx = pytest.importorskip("mlx.core")
+    nn = pytest.importorskip("mlx.nn")
+    from basal import mlx_kernels as mk
+
+    T, H, Hkv, D = 9, 4, 2, 64
+    qkv = mx.random.normal((T, (H + 2 * Hkv) * D), key=mx.random.key(3))
+    pos = mx.arange(T, dtype=mx.int32)
+    full, _ = mk.rope_inv_freq(nn.RoPE(D, base=10000.0))
+    short, trad = mk.rope_inv_freq(nn.RoPE(32, base=10000.0))
+    assert (full.size, short.size) == (32, 16)
+    calls = {"qkv_rope": lambda inv: mk.qkv_rope(qkv, pos, inv, H, Hkv, D, trad),
+             "kv_rope": lambda inv: mk.kv_rope(qkv[:, H * D:], pos, inv, Hkv, D, trad),
+             "q_rope": lambda inv: mk.q_rope(qkv[:, : H * D], pos, inv, H, D, trad)}
+    for name, call in calls.items():
+        mx.eval(call(full))
+        with pytest.raises(ValueError, match=name):
+            call(short)
