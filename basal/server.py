@@ -66,8 +66,8 @@ from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warni
                         fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
                         refused as gdn_refused)
 from . import decision_log, decision_rules, rank, tasks
-from .request import (CHECKED, MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
-                      named_options, read_multipart, request_json, text_of)
+from .request import (BODY_TIMEOUT_S, CHECKED, MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body,
+                      multipart_key, named_options, read_multipart, request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
                      lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
                      model_option_isolation, model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request,
@@ -2775,6 +2775,7 @@ class Server:
         self.stall_exit = getattr(a, "stall_exit", "off") == "on"
         self.max_prompt = int(getattr(a, "max_prompt_mb", MAX_PROMPT_MB) * 2**20)
         self.max_body = int(getattr(a, "max_body_mb", MAX_BODY_BYTES / 2**20) * 2**20)
+        self.body_timeout = getattr(a, "body_timeout", BODY_TIMEOUT_S)
         self.orders = served_orders(a, self.fmt)
         # the prompt layout (prompt.LAYOUTS; 2.4.1): --layout, else the model's basal.json "layout", else canonical
         self.layout = getattr(a, "layout", None) or model_layout(md)
@@ -3638,7 +3639,7 @@ class Server:
         an engine call is stalled (--stall-s auto, the default: past its limit, Server.stall_limit), and with --stall-s
         S also while one has run longer than S seconds (a hung GPU call: a router stops sending this replica requests
         until it answers 200 again). "reading": the requests whose body is being read, which hold a --max-requests
-        place too (request.BODY_TIMEOUT_S bounds how long)."""
+        place too (--body-timeout bounds how long)."""
         body = {"status": "ok", **self.load(), "reading": getattr(self, "reading", 0)}
         if getattr(self, "worker_failure", None):
             return dict(body, status="worker_failed", reason=self.worker_failure), 503
@@ -5241,6 +5242,9 @@ def parser():
     ap.add_argument("--request-timeout", dest="request_timeout", type=_positive(float), default=None, metavar="S",
                     help="a request not answered in S seconds answers 504 (code TIMEOUT); its work still queued is "
                          "dropped, an engine call already running finishes. Default: none")
+    ap.add_argument("--body-timeout", dest="body_timeout", type=_positive(float), default=BODY_TIMEOUT_S, metavar="S",
+                    help="a request body not whole S seconds after its headers answers 408 (code REQUEST_TIMEOUT) and "
+                         "gives back its --max-requests place. Default %(default)s")
     ap.add_argument("--shutdown-timeout", dest="shutdown_timeout", type=_positive(float), default=SHUTDOWN_S,
                     metavar="S", help="on SIGTERM / SIGINT / SIGHUP the requests in flight get at most S seconds to "
                                       "finish; then they are cancelled and the exit handlers run (the vLLM servers of "
@@ -5693,7 +5697,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         routes.append(Route("/v1/chat/completions", chat_route, methods=["POST"]))
     elif getattr(srv, "chat_sidecar", None) is not None:  # (--chat sidecar: the chat server's, basal/chat_sidecar.py)
         routes.append(Route("/v1/chat/completions", srv.chat_sidecar.proxy, methods=["POST"]))
-    limit = [Middleware(limit_body, getattr(srv, "max_body", MAX_BODY_BYTES))]  # (413 before a body is read whole)
+    limit = [Middleware(limit_body, getattr(srv, "max_body", MAX_BODY_BYTES),  # (413 before a body is read whole)
+                        getattr(srv, "body_timeout", BODY_TIMEOUT_S))]
     return Starlette(routes=ui.routes(routes, counts) if ui is not None else routes, lifespan=lifespan,
                      middleware=limit)
 

@@ -18,7 +18,7 @@ from collections import Counter
 from .prompt import RequestError
 
 MAX_BODY_BYTES = 256 * 2**20  # --max-body-mb: a request body (8 media items of 20 MB are ~214 MB in base64)
-BODY_TIMEOUT_S = 60.0  # seconds from a request's headers to the end of its body: past them it answers 408 and gives
+BODY_TIMEOUT_S = 60.0  # --body-timeout: seconds from a request's headers to the end of its body: past them it answers 408 and gives
 #                        back its --max-requests place (a connection that never sent its body held one for good)
 MAX_DEPTH = 256  # objects and arrays nested in a request body (JSON states nest a few levels; Python's parser and
 #                  the recursive readers after it stop near 1,000, with a 500)
@@ -354,10 +354,10 @@ def error_object(path, status, message, code=None):
     return {"error": message, "code": code} if code else {"error": message}
 
 
-def limit_body(app, max_bytes):
+def limit_body(app, max_bytes, timeout=BODY_TIMEOUT_S):
     """ASGI: a request body over max_bytes answers 413 before the app reads it (its Content-Length), or as soon as more
     of it arrived (a body sent without one: the app sees the client gone, and its answer is replaced by the 413). A
-    body not whole within BODY_TIMEOUT_S of the request answers 408 the same way: the app sees the client gone, so
+    body not whole within `timeout` seconds of the request (--body-timeout) answers 408 the same way: the app sees the client gone, so
     its place under --max-requests is given back (a client opening that many connections that never send their body
     had every other request answered 503). Once the body is whole, the app's wait for a disconnect has no deadline."""
     async def refused(scope, send, status, msg, code):
@@ -380,7 +380,7 @@ def limit_body(app, max_bytes):
             return
         seen, over, late, whole = 0, False, False, False
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + BODY_TIMEOUT_S
+        deadline = loop.time() + timeout
 
         async def counted():
             nonlocal seen, over, late, whole
@@ -412,6 +412,6 @@ def limit_body(app, max_bytes):
         if over:
             await too_large(scope, send)
         elif late:
-            await refused(scope, send, 408, f"the request body did not arrive within {BODY_TIMEOUT_S:g} s of its "
+            await refused(scope, send, 408, f"the request body did not arrive within {timeout:g} s of its "
                           "headers: send it whole at once, or a smaller one", "REQUEST_TIMEOUT")
     return limited

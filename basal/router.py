@@ -53,6 +53,8 @@ Off by default (the replicas' answers then pass through untouched):
   --max-requests N                        decision requests in flight at the router at once (1,024 per replica of
                                           --replicas / --gpus by default, basal-serve's own cap for each); one beyond
                                           them answers 503 (code OVERLOADED, Retry-After: 1) before its body is read
+  --body-timeout S                        a request body not whole S seconds (60) after its headers answers 408 and
+                                          gives back its place under --max-requests
   --shutdown-timeout S                    on SIGTERM / SIGINT the requests in flight get at most S seconds (25) to
                                           finish, then they are cancelled and the replicas of --gpus stopped
   --api-keys PATH                         the router checks a client's key itself (basal-serve's key file): 401
@@ -124,7 +126,7 @@ import sys
 import time
 
 from .metrics import prometheus
-from .request import (MAX_BODY_BYTES, RequestError, error_object, is_multipart, limit_body, named_options, parse_body,
+from .request import (BODY_TIMEOUT_S, MAX_BODY_BYTES, RequestError, error_object, is_multipart, limit_body, named_options, parse_body,
                       read_multipart, text_of)
 from .signals import end_group
 from .trace import _f as fmt, routed, skipped as skip_trace
@@ -1273,7 +1275,7 @@ def overloaded_body(path, e):
 
 
 def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signal.SIGTERM), on_stop=None, ui=None,
-        max_body=MAX_BODY_BYTES, hosts=None, keys=None):
+        max_body=MAX_BODY_BYTES, hosts=None, keys=None, body_timeout=BODY_TIMEOUT_S):
     """The router's app. procs: the replicas it started (--gpus); on_stop: called at shutdown (main: Replicas.stop);
     ui: the basal.router_ui.RouterUI of --ui on (its decision routes recorded, GET /ui/state, and the page at /ui);
     max_body: --max-body-mb in bytes (a larger body answers 413 before the router reads it whole, as basal-serve);
@@ -1420,7 +1422,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     from .auth import host_check, protect, request_ids
     ids = [Middleware(request_ids),  # x-request-id on every response, passed on to the replicas
            *([Middleware(protect, keys)] if keys is not None else []),  # (401 before anything reads the request)
-           Middleware(limit_body, max_body)]  # (413 before a body is read whole)
+           Middleware(limit_body, max_body, body_timeout)]  # (413 before a body is read whole, 408 if never)
     # (outermost: other sites' pages, and with hosts DNS rebinding, are refused first)
     ids.insert(0, Middleware(host_check, hosts))
     routes = [Route("/v1/systemone", post, methods=["POST"]), Route("/v1/basal", post, methods=["POST"]),
@@ -1671,6 +1673,9 @@ def main(argv=None):
                     help="decision requests in flight at the router at once (default: 1,024 per replica of --replicas "
                          "/ --gpus); one beyond them answers 503 (code OVERLOADED, Retry-After: 1) before its body is "
                          "read")
+    ap.add_argument("--body-timeout", dest="body_timeout", type=float, default=BODY_TIMEOUT_S, metavar="S",
+                    help="a request body not whole S seconds after its headers answers 408 (code REQUEST_TIMEOUT) and "
+                         "gives back its place under --max-requests (default %(default)s)")
     ap.add_argument("--shutdown-timeout", dest="shutdown_timeout", type=float, default=25.0, metavar="S",
                     help="on SIGTERM / SIGINT / SIGHUP the requests in flight get at most S seconds to finish; then "
                          "they are cancelled and the replicas of --gpus stopped (default %(default)s)")
@@ -1711,6 +1716,8 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if not (math.isfinite(a.shutdown_timeout) and a.shutdown_timeout > 0):
         raise SystemExit("basal-router: --shutdown-timeout must be a number of seconds above 0")
+    if not (math.isfinite(a.body_timeout) and a.body_timeout > 0):
+        raise SystemExit("basal-router: --body-timeout must be a number of seconds above 0")
     if a.replica_timeout is not None and not (math.isfinite(a.replica_timeout) and a.replica_timeout > 0):
         raise SystemExit("basal-router: --replica-timeout must be a number of seconds > 0")
     if not (math.isfinite(a.max_body_mb) and a.max_body_mb > 0):
@@ -1767,7 +1774,8 @@ def main(argv=None):
         from .auth import ApiKeys, allowed_hosts
         hosts = allowed_hosts(a.host, a.allowed_hosts, a.api_keys)
         uvicorn.run(app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
-                        hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None), host=a.host, port=a.port,
+                        hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None, body_timeout=a.body_timeout),
+                    host=a.host, port=a.port,
                     log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)  # (it waited without bound)
     finally:
         replicas.stop()
