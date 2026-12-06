@@ -33,9 +33,15 @@ def _rewrite(path, raw, header=None, data=None, length=None):
                      + (raw[8 + n:] if data is None else data))
 
 
-def test_safetensors_reader_refuses_a_truncated_or_damaged_file(tmp_path):
-    pytest.importorskip("ml_dtypes")
+def test_safetensors_reader_refuses_a_truncated_or_damaged_file(tmp_path, monkeypatch):
+    import importlib.util
+    import sys
+    import types
+
+    import numpy as np
     from safetensors.torch import save_file
+    if importlib.util.find_spec("ml_dtypes") is None:  # (a float32 file never needs its bfloat16)
+        monkeypatch.setitem(sys.modules, "ml_dtypes", types.SimpleNamespace(bfloat16=np.float16))
 
     from basal.tpu import load_safetensors
     p = tmp_path / "model.safetensors"
