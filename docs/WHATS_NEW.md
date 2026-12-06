@@ -426,6 +426,9 @@ Each refusal names what to use instead.
   passed in open.
 - Python SDK: preset(), guard() and route() take a dict or list state; errors have `.code`; models() on a reply
   without models raises ServerError; AsyncBasal reads files in a thread.
+- Python SDK: the client it makes for itself reaches a server on this machine (the default `http://127.0.0.1:8000`,
+  localhost, ::1) directly, without HTTP_PROXY / ALL_PROXY; an http client passed in is used as it is. basal-navigate
+  gets the same.
 - basal-sdk's wheel and sdist and basal-client's package include LICENSE and NOTICE. The PyPI pages of basal-engine
   and basal-sdk link the repository, the docs, this file and the issues.
 - README: its links work on PyPI and npm, it lists basal-cortex 1.0, and it asks Python 3.11 to 3.13 on Apple Silicon
