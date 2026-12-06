@@ -511,7 +511,7 @@ class HostStaging:
         return out
 
 
-# -- Self-contained sm_12x L2-chunked per-row FP8 GEMM (defers to basal.fp8rows when present on 3.1+) ---------------
+# -- Self-contained sm_12x L2-chunked per-row FP8 GEMM ----------------------------------------------------------------
 _FP8_ROWS_ORIG = []
 _FP8_ROWS_L2 = [0]
 _FP8_ROWS_CHUNK = 0.7
@@ -555,13 +555,8 @@ def _(a, b, scale_a, scale_b, bias, out_dtype, use_fast_accum, rows):
 
 def install_fp8_row_chunks(cc, l2, shapes):
     """Route torchao per-row FP8 GEMMs into L2-fitting row chunks on sm_12x (GB10: +1.50x on Bielik 4.5B,
-    bit-identical). Defers to basal.fp8rows when available (3.1+)."""
+    bit-identical)."""
     import os
-    try:
-        from . import fp8rows
-        return fp8rows.install(cc, l2, shapes)
-    except ImportError:
-        pass
     if os.environ.get("BASAL_FP8_ROWS", "1") == "0" or tuple(cc)[0] != 12 or not l2:
         return None
     chunked = sorted({(K, N, _fp8_rows_for(K, N, l2)) for K, N in shapes if _fp8_rows_for(K, N, l2)})
@@ -593,11 +588,6 @@ def install_fp8_row_chunks(cc, l2, shapes):
 
 
 def fp8_rows_cache_key():
-    try:
-        from . import fp8rows
-        return fp8rows.cache_key()
-    except ImportError:
-        pass
     if not _FP8_ROWS_ORIG or not _FP8_ROWS_L2[0]:
         return None
     return f"basal.llama_fp8rows:1:{_FP8_ROWS_CHUNK}:{_FP8_ROWS_TILE}:{_FP8_ROWS_L2[0]}"

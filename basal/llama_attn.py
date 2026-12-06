@@ -1,5 +1,5 @@
-"""Self-contained pure-Triton metadata attention for Llama / Bielik 3.0 (basal/llama_graph.py).
-Zero dependency on 3.1+'s attn_meta.py so 3.0.1 forward-ports cleanly across release/3.1..3.4.
+"""Self-contained pure-Triton metadata attention for Llama / Bielik 3.0 (basal/llama_graph.py), with no dependency on
+another attention module.
 
 Tile tuning targets:
 - H100 / H200 (sm_90) and B200 / B300 (sm_100): 227 KB smem -> BM=128, BN=64 (D=128) / BN=128 (D=64), 8 warps, 3 stages

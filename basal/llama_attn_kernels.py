@@ -1,6 +1,5 @@
-"""Self-contained pure-Triton attention kernels for Llama / Bielik 3.0 (basal/llama_attn.py).
-Kept separate from 3.1+'s attn_meta_kernels.py so 3.0.1 forward-ports cleanly across release/3.1..3.4 with zero merge
-conflicts.
+"""Self-contained pure-Triton attention kernels for Llama / Bielik 3.0 (basal/llama_attn.py), kept apart from the other
+attention kernels.
 
 Supports every Llama / Bielik full-attention row kind in one CUDA-graph-capturable kernel:
 - Plain causal rows (single prompts, Pass-1 roots)

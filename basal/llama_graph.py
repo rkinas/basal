@@ -3,12 +3,14 @@
 Mirrors basal/gemma4_graph.py for LlamaForCausalLM models (Bielik-1.5B nano: 32L GQA-6 biased; Bielik-4.5B mini:
 60L GQA-8 biased; Bielik-11B max: 50L GQA-4 unbiased) with zero external CUDA dependencies (pure Triton + PyTorch):
 
-- Native NHD layout [B, L, H, D] throughout (zero transpose copies).
+- Native NHD layout [B, L, H, D] for the activations; keys / values are written transposed into GraphBackend's
+  [B, Hkv, L, D] buffers.
 - Fused Triton layer ops (basal/llama_kernels.py): add_rmsnorm (+FP8), qkv_rope, kv_rope, q_rope, swiglu (+FP8).
 - Unified pure-Triton metadata attention (basal/llama_attn.py): D=64/128 tiles for sm_90, sm_100, sm_120/sm_121 (GB10),
   safe non-pow2 GQA (GQA=6 -> HP=2), two_way / prefix_bidir / dual rows (HAS_TW + optional bidir_layers; served:
   basal.json "two_way" with --llama-graph on, 3.0.1 - prefix_bidir / dual are refused by engine.graph_prefix_refused),
-  Single-Pass Flat SOAM (forward_flat), Pass-2 Tree (forward_suffix without KV concat/repeat/dense mask), and
+  Single-Pass Flat SOAM (forward_flat), Pass-2 Tree (forward_suffix: the root's keys / values concatenated before the
+  branches' in every layer, without repeat or a dense mask), and
   Split-KV readout attention on long states.
 - Complete last-layer readout slicing: layer N-1 keeps q_proj separate from merged kv_proj (preserving biases on
   1.5B & 4.5B!). Pass 1 with kv_only=True stops immediately after layer N-1's K/V; Plain, Compact, Flat, and Pass 2

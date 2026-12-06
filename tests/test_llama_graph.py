@@ -607,3 +607,15 @@ def test_flat_padding_stays_inside_a_short_context():
     be.graphs[("lf", T, R)] = (SimpleNamespace(replay=lambda: None), *static, out)
     be._llama_flat_hidden([pk1, pk2], [0, 1])
     assert static[1][0, A:].tolist() == list(range(40))
+
+
+def test_the_llama_modules_say_what_they_do():
+    """Their docstrings named unreleased branches, llama_kernels imported a module that is not in the tree (always an
+    ImportError, then its own code), and llama_graph's docstring claimed no transpose copies and no key / value
+    concatenation in pass 2, which it does."""
+    from pathlib import Path
+    src = {n: (Path(__file__).parents[1] / "basal" / f"{n}.py").read_text()  # (llama_attn_kernels needs triton)
+           for n in ("llama_attn", "llama_attn_kernels", "llama_graph", "llama_kernels")}
+    assert not [n for n, s in src.items() if "release/3." in s or "import fp8rows" in s]
+    from basal import llama_graph
+    assert "zero transpose copies" not in llama_graph.__doc__ and "without KV concat" not in llama_graph.__doc__
