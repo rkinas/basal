@@ -1633,6 +1633,13 @@ class VarLoopGemma4Graph:
                 n += 1
         return n
 
+    def _dense_projections(self, i):
+        """The (module, name) pairs of layer i's dense linears that the quantisers convert one by one: attention, down,
+        and gate / up where they are not merged into self.gu (--merge off), which the quantisers convert merged."""
+        a, m = self.layers[i].self_attn, self.layers[i].mlp
+        pairs = [(a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (a, "o_proj"), (m, "down_proj")]
+        return pairs + ([] if i in self.gu else [(m, "gate_proj"), (m, "up_proj")])
+
     def _u1_a16_weight_fingerprint(self, u1_set, pack_emb: bool, weights_digest: str | None) -> str:
         """Deterministic digest of live target weights + packer version so cache keys never collide across
         --adapter merges, derived weights, or modified tensors."""
@@ -1653,9 +1660,7 @@ class VarLoopGemma4Graph:
         for i in sorted(u1_set):
             if i >= len(self.layers):
                 continue
-            layer = self.layers[i]
-            a, m = layer.self_attn, layer.mlp
-            for holder, name in ((a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (a, "o_proj"), (m, "down_proj")):
+            for holder, name in self._dense_projections(i):
                 sub = getattr(holder, name, None)
                 if sub is not None and isinstance(sub, torch.nn.Linear):
                     _feed(f"L{i}.{name}", sub.weight)
@@ -1768,9 +1773,8 @@ class VarLoopGemma4Graph:
         for i in sorted(u1_set):
             if i >= len(self.layers):
                 continue
-            layer = self.layers[i]
-            a, m = layer.self_attn, layer.mlp
-            for holder, name in ((a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (a, "o_proj"), (m, "down_proj")):
+            m = self.layers[i].mlp
+            for holder, name in self._dense_projections(i):
                 sub = getattr(holder, name, None)
                 if sub is None or not isinstance(sub, torch.nn.Linear):
                     continue
@@ -1856,8 +1860,8 @@ class VarLoopGemma4Graph:
         for i, layer in enumerate(self.layers):
             if i < keep_start or i >= end_layer:
                 continue
-            a, m = layer.self_attn, layer.mlp
-            for mod, name in ((a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (a, "o_proj"), (m, "down_proj")):
+            m = layer.mlp
+            for mod, name in self._dense_projections(i):
                 sub = getattr(mod, name, None)
                 if sub is not None and cls.fits(sub):
                     setattr(mod, name, cls.of(sub))
@@ -1892,8 +1896,8 @@ class VarLoopGemma4Graph:
         for i, layer in enumerate(self.layers):
             if i < keep_start or i >= coda_start:
                 continue
-            a, m = layer.self_attn, layer.mlp
-            for mod, name in ((a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (a, "o_proj"), (m, "down_proj")):
+            m = layer.mlp
+            for mod, name in self._dense_projections(i):
                 sub = getattr(mod, name, None)
                 if sub is not None and isinstance(sub, torch.nn.Linear) and blockquant.fits(sub):
                     setattr(mod, name, cls.of(sub))

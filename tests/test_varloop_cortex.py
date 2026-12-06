@@ -847,3 +847,33 @@ def test_u1_a16_layer_spec_out_of_range_and_cache_without_scales(tmp_path, monke
     g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
     assert g.u1_a16_stats["cache_file"] == cache_p
     assert torch.equal(g.forward(ids, ro=ro), out_ref)
+
+
+def test_merge_off_still_quantises_gate_and_up(tmp_path, monkeypatch):
+    """--merge off: the looped Gemma 4 quantisers reached gate / up only through the merged projection, so W4A16 and
+    row FP8 left both dense while the server reported the quantisation. Unmerged, they are quantised one by one, and
+    answer as the merged ones do."""
+    import copy
+    from tests import test_varloop as tv
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=59)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    ids, ro = torch.tensor([[5, 12, 23, 7, 9]]), torch.tensor([[4]])
+    monkeypatch.setenv("VARLOOP_U1_A16_LAYERS", "1")
+    g_on = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    g_off = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=False)
+    mlp = g_off.layers[1].mlp
+    assert isinstance(mlp.gate_proj, u1a.PackedU1A16Linear) and isinstance(mlp.up_proj, u1a.PackedU1A16Linear)
+    assert g_off.u1_a16_stats["n_u1_modules"] == g_on.u1_a16_stats["n_u1_modules"] + 1  # (gate and up, not gu)
+    assert g_off.u1_a16_stats["weight_fingerprint"] != g_on.u1_a16_stats["weight_fingerprint"]
+    assert torch.allclose(g_off.forward(ids, ro=ro), g_on.forward(ids, ro=ro), atol=1e-5, rtol=1e-5)
+    monkeypatch.delenv("VARLOOP_U1_A16_LAYERS")
+
+    r_on = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+    r_off = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=False, fp8="row", fp8_bf16_layers=1)
+    for i in range(1, 7):
+        mlp = r_off.layers[i].mlp
+        assert type(mlp.gate_proj).__name__ == type(mlp.up_proj).__name__ == "RowFP8Linear"
+    assert type(r_off.layers[0].mlp.gate_proj) is torch.nn.Linear  # (the boundary layers stay bf16)
+    assert r_off.fp8 == r_on.fp8 + 6
+    assert torch.allclose(r_off.forward(ids, ro=ro), r_on.forward(ids, ro=ro), atol=1e-5, rtol=1e-5)
