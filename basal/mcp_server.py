@@ -333,13 +333,27 @@ def http(server, host, models=None, navigate=None):
     return routes, m.session_manager.run
 
 
+def proxied(url):
+    """Whether the bridge's requests to url may go through the proxy of HTTP_PROXY / ALL_PROXY: only for a server on
+    another host (one on this machine never, as basal-serve's --chat-url: a proxy would see the documents and the key,
+    and one that cannot reach 127.0.0.1 failed every call)."""
+    from urllib.parse import urlsplit
+
+    from .auth import loopback
+    try:
+        return not loopback(urlsplit(url).hostname)
+    except ValueError:
+        return True
+
+
 def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
     """decide over HTTP for the bridge: POST <url>/v1/systemone (with `model` when given, and the bearer api_key); the
     server's error message on HTTP errors, and what failed when there is no answer (a timeout: --timeout)."""
     import httpx
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    client = httpx.AsyncClient(base_url=url.rstrip("/"), timeout=timeout, transport=transport, headers=headers)
+    client = httpx.AsyncClient(base_url=url.rstrip("/"), timeout=timeout, transport=transport, headers=headers,
+                               trust_env=proxied(url))
 
     async def decide(body):
         if model is not None:
@@ -368,7 +382,8 @@ def model_name(url, timeout=5.0, api_key=None):
 
     try:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        return httpx.get(url.rstrip("/") + "/v1/models", timeout=timeout, headers=headers).json()["models"][0]["name"]
+        return httpx.get(url.rstrip("/") + "/v1/models", timeout=timeout, headers=headers,
+                         trust_env=proxied(url)).json()["models"][0]["name"]
     except Exception:  # noqa: BLE001
         return "basal"
 

@@ -580,9 +580,22 @@ class Router:
         self.rng = random.Random(seed)
         self.dead = False
         self.timeout = timeout
+        # the replicas are reached directly, never through HTTP_PROXY / ALL_PROXY (a proxy would see the documents and
+        # the client's keys, and one that cannot reach 127.0.0.1 left every replica not ready); the --fallback LLM goes
+        # through them only on another host than this one, as basal-serve's --chat-url does
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=CONNECT_S if timeout is None else min(CONNECT_S, timeout)),
-            transport=transport, limits=httpx.Limits(max_connections=None, max_keepalive_connections=256))
+            transport=transport, limits=httpx.Limits(max_connections=None, max_keepalive_connections=256),
+            trust_env=False)
+        self.fallback_client = None
+        if fallback:
+            from urllib.parse import urlsplit
+
+            from .auth import loopback
+            self.fallback_client = httpx.AsyncClient(
+                timeout=httpx.Timeout(fallback.get("timeout", 60.0)), transport=transport,
+                limits=httpx.Limits(max_connections=None, max_keepalive_connections=256),
+                trust_env=not loopback(urlsplit(fallback["url"]).hostname))
 
     def admit(self, key=None):
         """A decision request's place (Admitted), or Overloaded: --max-requests in flight at the router, or key (the
@@ -844,7 +857,7 @@ class Router:
         for attempt in (0, 1):
             left = deadline - time.monotonic()
             try:
-                r = await asyncio.wait_for(self.client.post(
+                r = await asyncio.wait_for(self.fallback_client.post(
                     f["url"].rstrip("/") + "/chat/completions", content=json.dumps(body).encode(), headers=headers,
                     timeout=left), left)
                 break
@@ -1224,6 +1237,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
         yield
         task.cancel()
         await router.client.aclose()
+        if router.fallback_client is not None:
+            await router.fallback_client.aclose()
         if on_stop is not None:  # (uvicorn's shutdown: before it re-raises the signal that stopped it)
             await asyncio.get_running_loop().run_in_executor(None, on_stop)
 
