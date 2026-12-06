@@ -27,7 +27,7 @@ _ADD_RMSNORM_SRC = r"""
     uint D = h_shape[h_ndim - 1];
     float eps = eps_arr[0];
 
-    uint base = row * D;
+    ulong base = ulong(row) * D;  // 64-bit: the rows of a forward times D can pass 2^32 elements.
     float ss = 0.0f;
 
     // Cache up to 16 elements per thread in registers (covers D <= 4096 in a single DRAM read).
@@ -124,7 +124,7 @@ _SWIGLU_SRC = r"""
     if (idx >= total) return;
     uint row = idx / I;
     uint col = idx - row * I;
-    uint base = row * (2 * I);
+    ulong base = ulong(row) * (2 * I);  // 64-bit: the merged input holds twice the output's elements.
     float g = float(gu[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
     float u = float(gu[base + I + col]) + (HAS_BIAS ? float(bias[I + col]) : 0.0f);
     float s = g / (1.0f + metal::exp(-g));
@@ -171,8 +171,8 @@ _SWIGLU_SEP_SRC = r"""
     uint total = g_in_shape[0] * I;
     if (idx >= total) return;
     uint col = idx - (idx / I) * I;
-    float g = float(g_in[idx]) + (HAS_BIAS ? float(g_bias[col]) : 0.0f);
-    float u = float(u_in[idx]) + (HAS_BIAS ? float(u_bias[col]) : 0.0f);
+    float g = float(g_in[idx]) + (HAS_G_BIAS ? float(g_bias[col]) : 0.0f);
+    float u = float(u_in[idx]) + (HAS_U_BIAS ? float(u_bias[col]) : 0.0f);
     float s = g / (1.0f + metal::exp(-g));
     out[idx] = T(s * u);
 """
@@ -198,12 +198,12 @@ def swiglu_sep(g: mx.array, u: mx.array, g_bias: mx.array | None = None, u_bias:
     total = rows * I
     tg = 256
     grid = ((total + tg - 1) // tg) * tg
-    has_bias = g_bias is not None and u_bias is not None
-    gb = g_bias if has_bias else _dummy_bias(g.dtype)
-    ub = u_bias if has_bias else _dummy_bias(u.dtype)
+    # Each bias is added on its own: a gate bias without an up bias (or the reverse) is not dropped.
+    gb = g_bias if g_bias is not None else _dummy_bias(g.dtype)
+    ub = u_bias if u_bias is not None else _dummy_bias(u.dtype)
     (out,) = _swiglu_sep_kernel()(
         inputs=[g.reshape(rows, I), u.reshape(rows, I), gb, ub],
-        template=[("T", g.dtype), ("HAS_BIAS", int(has_bias))],
+        template=[("T", g.dtype), ("HAS_G_BIAS", int(g_bias is not None)), ("HAS_U_BIAS", int(u_bias is not None))],
         grid=(grid, 1, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(rows, I)],
@@ -232,13 +232,13 @@ _QKV_ROPE_SRC = r"""
     float s, c;
     s = metal::sincos(angle, c);
 
-    uint row_base = t * stride_in;
+    ulong row_base = ulong(t) * stride_in;  // 64-bit: the rows of a forward times its width can pass 2^32 elements.
     for (uint h = 0; h < H; ++h) {
         uint col0 = h * D + d0;
         uint col1 = h * D + d1;
         float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
         float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
-        uint o_base = BHD ? ((h * T_len + t) * D) : ((t * H + h) * D);
+        ulong o_base = ulong(BHD ? (h * T_len + t) : (t * H + h)) * D;
         q_out[o_base + d0] = T(x0 * c - x1 * s);
         q_out[o_base + d1] = T(x0 * s + x1 * c);
     }
@@ -247,7 +247,7 @@ _QKV_ROPE_SRC = r"""
         uint col1 = (H + hk) * D + d1;
         float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
         float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
-        uint o_base = BHD ? ((hk * T_len + t) * D) : ((t * HKV + hk) * D);
+        ulong o_base = ulong(BHD ? (hk * T_len + t) : (t * HKV + hk)) * D;
         k_out[o_base + d0] = T(x0 * c - x1 * s);
         k_out[o_base + d1] = T(x0 * s + x1 * c);
     }
@@ -256,7 +256,7 @@ _QKV_ROPE_SRC = r"""
         uint col1 = (H + HKV + hv) * D + d1;
         float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
         float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
-        uint o_base = BHD ? ((hv * T_len + t) * D) : ((t * HKV + hv) * D);
+        ulong o_base = ulong(BHD ? (hv * T_len + t) : (t * HKV + hv)) * D;
         v_out[o_base + d0] = T(x0);
         v_out[o_base + d1] = T(x1);
     }
@@ -276,19 +276,20 @@ _KV_ROPE_SRC = r"""
     uint d0 = TRAD ? (2 * d) : d;
     uint d1 = TRAD ? (2 * d + 1) : (d + half_d);
 
-    float x0 = float(kv[t * stride_in + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
-    float x1 = float(kv[t * stride_in + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+    ulong row_base = ulong(t) * stride_in;  // Offsets are 64-bit, as in _QKV_ROPE_SRC.
+    float x0 = float(kv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
+    float x1 = float(kv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
 
     if (h < HKV) {
         float angle = float(pos[t]) * inv_freq[d];
         float s, c;
         s = metal::sincos(angle, c);
-        uint o_base = BHD ? ((h * T_len + t) * D) : ((t * HKV + h) * D);
+        ulong o_base = ulong(BHD ? (h * T_len + t) : (t * HKV + h)) * D;
         k_out[o_base + d0] = T(x0 * c - x1 * s);
         k_out[o_base + d1] = T(x0 * s + x1 * c);
     } else {
         uint hv = h - HKV;
-        uint o_base = BHD ? ((hv * T_len + t) * D) : ((t * HKV + hv) * D);
+        ulong o_base = ulong(BHD ? (hv * T_len + t) : (t * HKV + hv)) * D;
         v_out[o_base + d0] = T(x0);
         v_out[o_base + d1] = T(x1);
     }
@@ -307,12 +308,13 @@ _Q_ROPE_SRC = r"""
     uint d0 = TRAD ? (2 * d) : d;
     uint d1 = TRAD ? (2 * d + 1) : (d + half_d);
 
-    float x0 = float(q_in[t * (H * D) + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
-    float x1 = float(q_in[t * (H * D) + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+    ulong row_base = ulong(t) * (H * D);  // Offsets are 64-bit, as in _QKV_ROPE_SRC.
+    float x0 = float(q_in[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
+    float x1 = float(q_in[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
     float angle = float(pos[t]) * inv_freq[d];
     float s, c;
     s = metal::sincos(angle, c);
-    uint o_base = BHD ? ((h * R_len + t) * D) : ((t * H + h) * D);
+    ulong o_base = ulong(BHD ? (h * R_len + t) : (t * H + h)) * D;
     q_out[o_base + d0] = T(x0 * c - x1 * s);
     q_out[o_base + d1] = T(x0 * s + x1 * c);
 """

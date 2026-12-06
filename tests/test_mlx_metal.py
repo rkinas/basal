@@ -563,6 +563,19 @@ def test_metal_forward_needs_whole_head_rope_in_every_layer():
     assert MLXMetalForward.build(lm) is None
 
 
+def test_swiglu_sep_adds_a_one_sided_bias():
+    """swiglu_sep adds a gate bias without an up bias (and the reverse), instead of dropping both."""
+    mx = pytest.importorskip("mlx.core")
+    import mlx.nn as nn
+
+    from basal import mlx_kernels as mk
+    g, u = mx.random.normal((7, 96), key=mx.random.key(1)), mx.random.normal((7, 96), key=mx.random.key(2))
+    b = mx.random.normal((96,), key=mx.random.key(3))
+    for gb, ub in ((b, None), (None, b), (b, b), (None, None)):
+        want = nn.silu(g + (gb if gb is not None else 0)) * (u + (ub if ub is not None else 0))
+        assert mx.max(mx.abs(mk.swiglu_sep(g, u, gb, ub) - want)).item() < 1e-5
+
+
 def test_metal_hidden_refuses_several_readouts_per_row(tmp_path):
     """MLXMetalForward.hidden reads one readout per row; ro with more columns is refused (it read the first only)."""
     mx = pytest.importorskip("mlx.core")
