@@ -1501,6 +1501,37 @@ def llama_graph_head_refused(model_dir, looped=False):
     return f"--llama-graph on: head size {d}: its Triton attention takes {sizes}; serve it with --llama-graph off"
 
 
+def rope_length_refused(model_dir):
+    """Why the CUDA graph engine cannot serve a model whose rotary frequencies depend on the sequence's length, from
+    its config.json, or None. longrope ("su" in older configs) uses its short factors up to
+    original_max_position_embeddings and its long ones past it, chosen in each transformers call by the call's last
+    position. The engine reads every position with one set: LlamaGraph, the lean layer and the looped Llama graph build
+    one table at start-up (the short factors), and the transformers forward chooses by a padded batch's length. A model
+    whose original limit is max_position_embeddings or more never switches, and dynamic NTK keeps its base for every
+    position below max_position_embeddings (the tables' rows): both are served."""
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None  # (unknown: the model load reports what is wrong)
+    for c in (cfg, cfg.get("text_config") if isinstance(cfg, dict) else None):
+        if not isinstance(c, dict):
+            continue
+        ropes = [c.get("rope_scaling"), c.get("rope_parameters")]
+        ropes += [v for r in ropes if isinstance(r, dict) for v in r.values() if isinstance(v, dict)]  # (per layer type)
+        for r in ropes:
+            if not isinstance(r, dict) or (r.get("rope_type") or r.get("type")) not in ("longrope", "su"):
+                continue
+            n = c.get("max_position_embeddings")
+            orig = r.get("original_max_position_embeddings", c.get("original_max_position_embeddings"))
+            if isinstance(n, int) and isinstance(orig, int) and orig >= n:
+                continue
+            return (f"longrope rotary embeddings (short factors up to {orig} positions, long ones past them): the CUDA "
+                    "graph engine reads every prompt with one set of factors (one rotary table in its Llama forwards, "
+                    "chosen by a padded batch's length in the transformers forward), so a prompt can be read with the "
+                    "frequencies of another length; serve it with --mode eager")
+    return None
+
+
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
                           readout_layer="off", template="off", global_attn="flex", llama_graph="off"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
@@ -1620,8 +1651,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
     """Every check of GraphBackend's options that needs no weights, in one pure function (ValueError with the reason;
     only the model's config / basal.json and what this machine runs are read): recurrent models, two-way and
     prefix-bidirectional reading (with --global-attn, --state-cache-dir), the quantisations, --compile-scope layer, --fp8-scaling /
-    --fp8-bf16-layers, --quant-load, --attn, --batches compact and --gemma-attn. -> GraphOptions, the values the engine
-    then applies."""
+    --fp8-bf16-layers, --quant-load, --attn, --batches compact, --gemma-attn and longrope RoPE. -> GraphOptions, the
+    values the engine then applies."""
     from . import gemma4_graph
     from .varloop import is_varloop_dir
     varloop_m = is_varloop_dir(model_dir)
@@ -1631,6 +1662,9 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
     if what:
         from .gdn_graph import is_gdn
         raise ValueError(recurrent_refused(model_dir, what, is_gdn(model_dir)))
+    why = rope_length_refused(model_dir)
+    if why:
+        raise ValueError(f"{model_dir}: {why}")
     pb = model_prefix_bidir(model_dir)  # (a dual model: both keys; its prefix is cacheable as a whole)
     if pb:
         why = graph_prefix_refused(model_dir, prefix, batches, readout_layer, template, global_attn)

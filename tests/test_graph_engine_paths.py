@@ -220,3 +220,76 @@ def test_block_fp8_and_int8_refusals_name_every_engine_that_serves_them(tmp_path
     with pytest.raises(ValueError, match="--llama-graph on; serve this one with --mode fast"):
         engine.graph_options(str(tmp_path), quant="int8")
     engine.graph_options(str(tmp_path), quant="fp8", fp8_scaling="block", llama_graph="on")
+
+
+LONGROPE = {"rope_type": "longrope", "rope_theta": 10000.0, "original_max_position_embeddings": 8,
+            "short_factor": [1.0] * 4, "long_factor": [4.0] * 4}
+
+
+def test_longrope_tables_hold_the_short_factors_only():
+    """Why longrope is refused: LlamaGraph and the lean layer build one rotary table at start-up, the short factors.
+    transformers reads a prompt past original_max_position_embeddings (8 here) with the long ones, so their hidden
+    states match it up to 8 tokens and differ past it."""
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from basal.engine import causal_sdpa
+    from basal.lean import Lean
+    torch.manual_seed(0)
+    cfg = LlamaConfig(vocab_size=64, hidden_size=32, intermediate_size=48, num_hidden_layers=2, num_attention_heads=4,
+                      num_key_value_heads=2, head_dim=8, max_position_embeddings=32, rope_parameters=dict(LONGROPE))
+    m = causal_sdpa(LlamaForCausalLM(cfg).eval())
+    g, lean = LlamaGraph(m, compile=False, merge=False), Lean(m, compile=False)
+    for n, same in ((6, True), (8, True), (9, False), (18, False)):
+        ids = torch.randint(0, 64, (1, n))
+        with torch.no_grad():
+            ref = m.model(input_ids=ids, use_cache=False).last_hidden_state
+            got = g.forward(ids, None, compiled=False)
+            kv = [(torch.zeros(1, 2, n, 8), torch.zeros(1, 2, n, 8)) for _ in m.model.layers]
+            got_lean = lean.forward(ids, kv)
+        for out in (got, got_lean):
+            assert torch.allclose(out, ref, atol=1e-5) == same, (n, float((out - ref).abs().max()))
+
+
+@pytest.mark.parametrize("rope, refused", [
+    (dict(LONGROPE), True),
+    ({"type": "su", "short_factor": [1.0] * 4, "long_factor": [4.0] * 4}, True),  # (an older config's keys)
+    (dict(LONGROPE, original_max_position_embeddings=32), False),  # (never past its original limit)
+    ({"rope_type": "default", "rope_theta": 10000.0}, False),
+    ({"rope_type": "dynamic", "rope_theta": 10000.0, "factor": 2.0}, False),
+    ({"rope_type": "llama3", "rope_theta": 10000.0, "factor": 8.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+      "original_max_position_embeddings": 8}, False),
+    ({"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0, "original_max_position_embeddings": 8}, False),
+])
+def test_longrope_is_refused_before_the_weights(tmp_path, rope, refused):
+    """A model with longrope RoPE short of its max_position_embeddings got the short-context frequencies past its
+    original limit in LlamaGraph, the lean layer and the looped Llama graph, and the frequencies of its padded batch's
+    length in the transformers forward. The CUDA graph engine refuses it from config.json now, every forward and the
+    server's check before the download, naming --mode eager; the RoPE types whose table is exact are served."""
+    import json
+
+    from basal import server
+    from basal.engine import graph_options
+    key = "rope_scaling" if "type" in rope else "rope_parameters"
+    cfg = {"model_type": "llama", "hidden_size": 512, "num_attention_heads": 8, "max_position_embeddings": 32, key: rope}
+    if key == "rope_scaling":
+        cfg["original_max_position_embeddings"] = 8
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    runs = [dict(llama_graph="on"), dict(llama_graph="off"), dict(lean=True)]
+    for kw in runs:
+        if refused:
+            with pytest.raises(ValueError, match="longrope rotary embeddings .*up to 8 positions.*--mode eager"):
+                graph_options(str(tmp_path), **kw)
+        else:
+            graph_options(str(tmp_path), **kw)
+    a = SimpleNamespace(model="the-model", dtype="bfloat16", quant=None)
+    if refused:
+        with pytest.raises(SystemExit, match="the-model: .*longrope.*--mode eager"):
+            server.refuse_graph_options(a, None, False, "auto", str(tmp_path))
+    else:
+        server.refuse_graph_options(a, None, False, "auto", str(tmp_path))
+    (tmp_path / "varloop.json").write_text("{}")  # a looped Llama model: its graph builds one table as well
+    if refused:
+        with pytest.raises(ValueError, match="longrope"):
+            graph_options(str(tmp_path))
+    else:
+        graph_options(str(tmp_path))
