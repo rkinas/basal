@@ -118,3 +118,28 @@ def test_the_long_lane_leaves_looped_models_out(tmp_path):
     srv.backend = be
     srv.long_lane_setup("graph", parser().parse_args([]))
     assert srv.long_tokens is not None
+
+
+def test_pass2_padding_near_the_context_limit_stays_in_the_rope_table():
+    """Pass 2 pads its rows to a multiple of SUFFIX; the padding's positions continued past the last real one, so a
+    request within that distance of the context limit (accepted by the server's context check) indexed past
+    LlamaGraph's RoPE table: IndexError on the CPU, a device-side assert on CUDA. They are clamped to the table now;
+    the padding is masked, so the real rows are the same bit for bit as with a table long enough for the old
+    positions."""
+    be, m = _llama_backend()
+    be.SUFFIX = 32
+    limit = m.config.max_position_embeddings  # 256
+    root = torch.randint(3, 61, (limit - 14,), generator=torch.Generator().manual_seed(4)).tolist()
+    prompts = [root + [40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53], root + [50, 51]]
+    assert max(map(len, prompts)) == limit
+    packs = [_Rows(GraphBackend._pack(prompts))]
+    got = be._tree_hidden(packs, [0])
+    with torch.no_grad():
+        for g, p in zip(got, prompts):
+            want = m.model(input_ids=torch.tensor([p])).last_hidden_state[0, -1]
+            assert torch.allclose(g, want, atol=1e-4), (g - want).abs().max()
+    lg = be.llama
+    cos, sin = lg.cos, lg.sin
+    lg.cos, lg.sin = torch.cat([cos, cos[:64]]), torch.cat([sin, sin[:64]])  # rows for the old padding positions
+    be._max_pos = limit + 64
+    assert torch.equal(be._tree_hidden(packs, [0]), got)

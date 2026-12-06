@@ -3372,6 +3372,14 @@ class GraphBackend(EagerBackend):
             return _copy_same(out, fwd(i, m, p, kv))
         return self._capture(key, suffix, ids, mask, pos, self._kv_views(b, L))
 
+    @functools.cached_property
+    def _max_pos(self):
+        """The model's context in positions (max_position_embeddings): the rows of the RoPE tables of LlamaGraph, the
+        lean layer and the looped Llama graph; None when the config has none."""
+        cfg = self.model.config
+        cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+        return getattr(cfg, "max_position_embeddings", None)
+
     @property
     def _hidden_size(self):
         if self.varloop_graph is not None:
@@ -3810,11 +3818,17 @@ class GraphBackend(EagerBackend):
         pos2 = np.tile(np.arange(L, L + S, dtype=np.int64), (B, 1))
         seg2 = np.full((B, S), -1, dtype=np.int64)
         par2, sel = [[] for _ in range(B)], []  # sel: (pass, row, column) of every readout, in unit order
+        cap = self._max_pos - 1 if self._max_pos else None
+        if cap is not None:  # (and of the padding rows of a graph)
+            np.minimum(pos2[b:], cap, out=pos2[b:])
         for r, (k, p) in enumerate(zip(idx, P)):
             t, pp, sg, last, par = packs[k]
             n = len(t) - p
             ids2[r, :n], seg2[r, :n] = t[p:], [x - 1 for x in sg[p:]]  # blocks 1.. -> 0..: the trie below the root
             pos2[r, :n], pos2[r, n:] = pp[p:], pp[-1] + 1 + np.arange(S - n)
+            if cap is not None:  # the padding's positions within the RoPE tables (LlamaGraph, lean, the looped Llama
+                # graph) near the context limit; it is masked, so no real row changes
+                np.minimum(pos2[r, n:], cap, out=pos2[r, n:])
             par2[r] = [-1 if q <= 0 else q - 1 for q in par[1:]]
             # Gemma 4: pass 1 holds the root's last token only (column 0 of its readout rows)
             sel += [(1, r, i if self.gemma is None and h1.shape[1] > 1 else 0) if i < p else (2, r, i - p) for i in last]
