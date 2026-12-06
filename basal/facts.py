@@ -44,6 +44,9 @@ DATE_ISO = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 DURATION = re.compile(r"\b(\d{1,3}) (dni|dnia|dzień|tygodni|tygodnie|tydzień|miesięcy|miesiące|miesiąc|lat|lata|rok)\b")
 DUR_WORD = re.compile(r"\b(tydzień|tygodnia|miesiąc|miesiąca|rok|roku)\b")
 YEAR_BEFORE = re.compile(r"\d{4}(?:-\d{2}-\d{2})?\s+$")  # "2025 roku", "2025-03-03 roku": part of a date
+# "1,5 roku", "2.5 tygodnia", "1/2 roku", "pół roku", "półtora miesiąca": a fraction of the unit, not one (it was read
+# as + 1 rok / tydzień / miesiąc)
+FRACTION_BEFORE = re.compile(r"(?:\d[.,/]\d+|(?<!\w)[Pp]ół(?:tora)?)\s+$")
 AGO = re.compile(r"\b(\d{1,3}) (dni|dzień) temu\b")
 TODAY = re.compile(r"\b(?:[Dd]ziś|[Dd]zisiaj)(?: jest| mamy|:)? ")
 # every space separator (Unicode Zs: NBSP, the en / em / figure / thin / hair spaces, the narrow NBSP, ...): a
@@ -163,7 +166,8 @@ def _durations(text):
         if not text[m.end():m.end() + 5].startswith(" temu"):
             out.setdefault((n, unit))
     for m in DUR_WORD.finditer(text):  # "w terminie tygodnia", "miesiąca", "roku" = 1 unit
-        if YEAR_BEFORE.search(text[max(0, m.start() - 20):m.start()]):
+        before = text[max(0, m.start() - 20):m.start()]
+        if YEAR_BEFORE.search(before) or FRACTION_BEFORE.search(before):
             continue
         out.setdefault((1, {"ty": "w", "mi": "m", "ro": "y"}[m.group(1)[:2]]))
     return list(out)[:MAX_DURATIONS]

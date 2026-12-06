@@ -41,3 +41,18 @@ def test_a_dot_thousands_tier_price_is_read_whole():
     out = facts(text)
     assert out[0] == "20 ≤ 25 ≤ 99; 25 × 1 056,60 zł = 26 415,00 zł", out
     assert out == facts(text.replace("1.174", "1 174").replace("1.056", "1 056"))
+
+
+@pytest.mark.parametrize("dur", ["1,5 roku", "2,5 roku", "1.5 roku", "1/2 roku", "pół roku", "Pół roku", "półtora roku",
+                                 "1,5 miesiąca", "półtora miesiąca", "1,5 tygodnia", "2,5 dnia", "7,5 dni"])
+def test_a_fraction_of_a_duration_is_not_read_as_a_whole_unit(dur):
+    """"Umowa na 1,5 roku" gave "+ 1 rok", "2,5 dnia" "+ 5 dni": the unit word or the digits after the comma alone. A
+    fraction of a unit gives no duration fact (the date's own line stays)."""
+    out = facts(f"Umowa z dnia 1 marca 2025 r. zawarta na {dur}.")
+    assert out == ["1 marca 2025 r. to sobota"], out
+
+
+def test_whole_durations_and_a_year_are_read_as_before():
+    out = facts("Umowa z dnia 1 marca 2025 r. na rok, z wypowiedzeniem w terminie 14 dni i karą 2,5% w 2026 roku.")
+    assert out[1:] == ["1 marca 2025 r. + 14 dni (kalendarzowo) = 15 marca 2025 r. (sobota)",
+                       "1 marca 2025 r. + 1 rok (kalendarzowo) = 1 marca 2026 r. (niedziela)"], out
