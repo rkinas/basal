@@ -109,3 +109,26 @@ def test_the_router_passes_the_fields_through():
     with TestClient(R.app(rt, poll_s=0.05)) as c:
         asyncio.run(rt.poll())
         assert c.get("/v1/models").json() == {"models": [entry]}
+
+
+def test_a_file_fitted_through_a_server_records_the_servers_weights(hub, monkeypatch, tmp_path):  # noqa: F811
+    """--url records the served folder's model_weights (GET /v1/models) as it records its model_content: it dropped
+    them with --url alone, and took the local folder's with --model, so the file recorded one model's files and
+    another's tensors, and was refused on the very server it was fitted on."""
+    import shutil
+
+    from basal.server import model_weights_id
+    served, local = tmp_path / "served", tmp_path / "local"  # (plain folders: R3's weights, R1's)
+    shutil.copytree(hub[R3], served)
+    shutil.copytree(hub[R1], local)
+    entry = models_of(served)
+    assert entry["model_weights"] == model_weights_id(served) != model_weights_id(local)
+    out = calibrate_through(entry, monkeypatch, local, tmp_path)  # (--model resolving to another folder)
+    cal = json.loads(out.read_text(encoding="utf-8"))
+    assert cal["fitted_on"]["model_weights"] == entry["model_weights"]
+    assert cal["fitted_on"]["model_content"] == entry["model_content"]
+    assert calibration_mismatch(cal, str(served), served) is None
+    alone = tmp_path / "alone.json"  # --url alone (no --model): the server's weights too
+    labels = tmp_path / "labels.jsonl"
+    main([str(labels), "--url", "http://h", "--no-calibration", "--min-per-type", "1", "--out", str(alone)])
+    assert json.loads(alone.read_text(encoding="utf-8"))["fitted_on"]["model_weights"] == entry["model_weights"]

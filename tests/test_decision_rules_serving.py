@@ -183,6 +183,20 @@ def test_max_error_abstains_on_a_decision_without_certificate(orders, rules):
     assert d["certification"] == "map" and got["score"] == ref["score"][:-1] + ',"decision":' + dumps(d) + "}"
 
 
+def test_the_trace_names_the_decision_rule_when_it_abstains_above_the_threshold(rules):
+    """A ruled answer whose confidence reaches the certified threshold abstains (its rule has no certificate): the
+    trace said "confidence ... reaches the threshold ...: abstain", which contradicts itself; it names the rule."""
+    srv = server(2)
+    srv.decision_rules = rules
+    body = dict(selected("limits", {"noul": "refund-en", "score": "severity"}), trace=True)
+    out = json.loads(post_all(srv, [body])[0])
+    a, t = out["answers"]["noul"], out["trace"]["noul"]
+    assert a["abstain"] is True and a["confidence"] >= t["threshold"]
+    assert t["action"] == "abstain" and "reaches the threshold" in t["reason"]
+    assert "but the answer is decision rule 'refund-en'" in t["reason"] and "certification is 'none'" in t["reason"]
+    assert "decision rule" not in out["trace"]["score"]["reason"]  # (certification "map": the threshold decides)
+
+
 def test_ask_if_reads_the_decision_key(rules):
     """ask_if reads decision.key when the answer has one: the fitted threshold says yes where the argmax says no."""
     gated = {"after_yes": {"type": "noul", "instructions": "Is it urgent?", "ask_if": {"noul": ["yes"]}},

@@ -85,6 +85,11 @@ def one(q, a, cal, certified):
                                                           f"max_error){extra}"}
         base["threshold"] = certified(cal, target, t)
         ok, why = _against(conf, base["threshold"], t, target)
+        rule = a.get("decision") if isinstance(a.get("decision"), dict) else None
+        if a.get("abstain") and ok and rule is not None:  # (the threshold was reached: the rule's answer abstains)
+            why = (f"{why}, but the answer is decision rule {rule.get('rule_id')!r}'s ({rule.get('key')!r}), whose "
+                   f"certification is {rule.get('certification')!r}: the certified thresholds hold for the most "
+                   "probable answer only")
         if a.get("abstain"):
             return {**base, "action": "abstain", "reason": f"{why}: abstain{extra}"}
         return {**base, "action": "answer", "reason": f"{why}: {chosen!r}{extra}"}
