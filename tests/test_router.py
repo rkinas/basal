@@ -589,6 +589,39 @@ def test_cascade_metrics_count_answers_per_level():
     assert 'basal_router_answers_total{answered_by="escalated"} 6' in m
 
 
+ERR = {"error": "question q: the model cannot read this option", "code": "INVALID_REQUEST"}  # "errors": "per_question"
+
+
+def test_a_levels_error_for_a_question_keeps_its_answer_and_the_counts():
+    """A level that answers 200 with an error for one question ("errors": "per_question") leaves that question's
+    answer as the previous level gave it; the questions it answered move up. The counters count the answers returned:
+    a single question escalated into an error gave first = -1, escalated = 1, and the error."""
+    asked = {}
+    conf = {SMALL: {"q1": 0.5, "q2": 0.5, "q3": 0.5}, MID: {"q1": 0.95, "q2": ERR, "q3": 0.85}, BIG: {"q3": ERR}}
+    rt = three_levels(conf, asked)
+    with TestClient(R.app(rt, poll_s=0.05)) as c:
+        asyncio.run(rt.poll())
+        r = c.post("/v1/systemone", json={"state": "Doc", "trace": True,
+                                          "questions": {q: {"type": "choice"} for q in conf[SMALL]}}).json()
+        m = c.get("/metrics").text
+    a = r["answers"]
+    assert {q: (a[q]["level"], a[q]["answered_by"]) for q in a} == {"q1": (2, "escalated"), "q2": (1, "first"),
+                                                                    "q3": (2, "escalated")}
+    assert a["q2"]["probabilities"] == {"a": 0.5, "b": 0.5} and a["q3"]["probabilities"] == {"a": 0.85, "b": 0.15}
+    assert r["cascade"]["escalated"] == ["q1", "q3"] and asked[BIG] == [["q3"]]
+    assert rt.answered == {"first": 1, "escalated": 2} and rt.by_level == {1: 1, 2: 2, 3: 0}
+    assert 'basal_router_answers_total{answered_by="first"} 1' in m
+    assert 'basal_router_level_answers_total{level="3"} 0' in m
+
+    one = R.Router([SMALL], transport=level_transport({SMALL: {"q": 0.5}, MID: {"q": ERR}}, {}), escalate=[MID],
+                   below=0.8)
+    with TestClient(R.app(one, poll_s=0.05)) as c:
+        asyncio.run(one.poll())
+        r = c.post("/v1/systemone", json={"state": "Doc", "questions": {"q": {"type": "choice"}}}).json()
+    assert r["answers"]["q"]["answered_by"] == "first" and r["cascade"]["escalated"] == []
+    assert one.answered == {"first": 1, "escalated": 0}
+
+
 @pytest.mark.parametrize("down", ["not ready", "503", "unreachable"])
 @pytest.mark.parametrize("level", [2, 3])
 def test_cascade_level_down_keeps_the_previous_answers(down, level):

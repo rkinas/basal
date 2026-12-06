@@ -967,7 +967,9 @@ class Router:
                 break
             traces, t2 = traces_of(resp), traces_of(r2) or {}
             for q, a in (r2.get("answers") or {}).items():
-                if q in low and isinstance(a, dict):
+                # (a level's error for a question, "errors": "per_question", leaves the answer it had: its level, model,
+                # trace and counts stay those of the level that answered it)
+                if q in low and isinstance(a, dict) and not failed(a):
                     if traces is not None:  # (the trace of the answer returned: this level's, and why it was asked)
                         why = (f"escalated to level {k + 1} ({r2.get('model')}): level {k}'s top probability "
                                f"{top_probability(answers[q]):.4f} is below {below:g}")
