@@ -5382,7 +5382,8 @@ class MLXBackend(Capable):
                 from .mlx_forward import MLXForward
                 self.fwd = MLXForward.build(self.lm)
                 print("basal: --mlx-forward metal runs Llama / Bielik decoders without sliding windows, with a static RoPE "
-                      "(default, linear, llama3) over whole heads of size 64 or 128; this model runs "
+                      "(default, linear, llama3) over whole heads of size 64 or 128, with plain or quantised weights "
+                      "(not quantised activations); this model runs "
                       f"{'--mlx-forward basal' if self.fwd is not None else 'the mlx-lm forward'} instead", flush=True)
         self.forward = (f"metal ({self.fwd.describe()})" if self._metal else
                         f"basal ({self.fwd.describe()})" if self.fwd else "mlx-lm")

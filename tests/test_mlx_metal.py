@@ -884,3 +884,32 @@ def test_strict_calibration_refuses_an_unvalidated_file_on_the_metal_forward_as_
     assert "fitted on another engine (not mlx.metal)" in Server(parser().parse_args(args)).cal_unvalidated
     with pytest.raises(SystemExit, match=r"fitted on another engine \(not mlx.metal\).*--strict-calibration"):
         Server(parser().parse_args(args + ["--strict-calibration"]))
+
+
+def test_metal_forward_leaves_activation_quantised_checkpoints_to_basals_forward(tmp_path, capsys):
+    """A checkpoint whose config asks mlx-lm to quantise the activations too ("quantize_activations" with mxfp8 or
+    nvfp4 weights) loads as nn.QQLinear layers, which the Metal forward's own products do not compute: its first request
+    failed in a matmul. It runs --mlx-forward basal instead, which calls the layers, with mlx-lm's answers."""
+    import json
+
+    pytest.importorskip("mlx.core")
+    nn = pytest.importorskip("mlx.nn")
+    from mlx_lm.utils import load_model, save_model
+
+    src, dst = tmp_path / "src", tmp_path / "qq"
+    _tiny_llama(src, bias=False)
+    model, _ = load_model(src)
+    nn.quantize(model, group_size=32, bits=8, mode="mxfp8",
+                class_predicate=lambda p, m: isinstance(m, nn.Linear) and p.startswith("model.layers."))
+    dst.mkdir()
+    save_model(dst, model)
+    cfg = json.loads((src / "config.json").read_text())
+    cfg.update(quantization={"group_size": 32, "bits": 8, "mode": "mxfp8"}, quantize_activations=True)
+    (dst / "config.json").write_text(json.dumps(cfg))
+    prompts, lids = [[5, 6, 7, 8], [9, 10, 11]], [[10, 11, 12], [10, 11, 12]]
+    ref = _stub(dst, forward="mlx-lm").run(prompts, lids)
+    be = _stub(dst, forward="metal")
+    assert any(isinstance(m, nn.QQLinear) for _, m in be.model.named_modules())
+    assert not be._metal and be.forward.startswith("basal")
+    assert "not quantised activations); this model runs --mlx-forward basal instead" in capsys.readouterr().out
+    assert be.run(prompts, lids) == ref

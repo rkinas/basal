@@ -154,6 +154,12 @@ class MLXMetalForward:
             D = int(a.q_proj["weight"].shape[0] // a.n_heads)
             if D not in (64, 128) or getattr(a.rope, "dims", None) != D:
                 return None
+            # _NoBiasLinear computes a Linear or a QuantizedLinear only: a checkpoint whose config asks mlx-lm to
+            # quantise the activations too ("quantize_activations", nn.QQLinear) would fail at its first request
+            mlp = layer.mlp
+            if not all(isinstance(m, (nn.Linear, nn.QuantizedLinear)) for m in (
+                    a.q_proj, a.k_proj, a.v_proj, a.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj)):
+                return None
         return cls(lm)
 
     def __init__(self, lm):
