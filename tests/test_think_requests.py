@@ -163,3 +163,27 @@ def test_a_requests_think_calls_run_a_bounded_number_at_once(monkeypatch):
     s = Slow()
     out = asyncio.run(s._run({"state": "text", "think": "force", "questions": {f"q{i}": Q for i in range(10)}}))
     assert out["usage"]["think_questions"] == 10 and most[0] == 3
+
+
+RANK = {"type": "rank", "instructions": "Is {candidate} relevant?", "candidates": ["apple", "banana", "cherry"],
+        "top": 0}
+
+
+@pytest.mark.parametrize("request_think", ["force", "auto", None])
+def test_rank_screening_never_thinks_and_the_other_questions_keep_the_requests_think(request_think):
+    """A rank question's own requests (its yes / no screening, its choice) never think, as docs/THINKING.md says:
+    they took the request's think, so "force" ran a reasoning call per candidate that the rank answer's usage did not
+    count. The request's other questions keep its think, and the usage counts their reasoning tokens."""
+    s = Probe()
+    s.in_flight = 0
+    body = {"state": "Find the fruit.", "questions": {"r": RANK, "q": Q}}
+    if request_think is not None:
+        body["think"] = request_think
+    out = asyncio.run(s._run(body))
+    assert s.thought == ["q"]  # (auto thinks as force here: the stub's calibration certifies no threshold)
+    assert out["answers"]["r"]["type"] == "rank" and out["usage"]["output_tokens"] == len(s.thought)
+    assert out["usage"]["think_questions"] == 1
+    alone = Probe()
+    alone.in_flight = 0
+    out = asyncio.run(alone._run({"state": "Find the fruit.", "think": "force", "questions": {"r": RANK}}))
+    assert alone.thought == [] and out["usage"]["output_tokens"] == 0 and out["usage"]["think_questions"] == 0

@@ -351,6 +351,8 @@ async def decide(srv, body, review=None):
     t0 = time.perf_counter()
     state, specs, others = admit(srv, body)
     fields = {k: v for k, v in body.items() if k not in ("state", "questions")}
+    if getattr(srv, "think", "off") != "off":  # (--think auto: a rank question never thinks, docs/THINKING.md; its
+        fields["think"] = "off"  # requests took the request's think, and their reasoning tokens went uncounted)
     gate = asyncio.Semaphore(parallel(srv))  # (one for the request: its rank questions share the bound)
     jobs = [rank_one(srv, state, s, fields, review, gate) for s in specs]
     if others:
@@ -366,8 +368,12 @@ async def decide(srv, body, review=None):
     if others:
         answers.update(rest["answers"])
     answers = {n: answers[n] for n in body["questions"]}  # the request's order
-    usage = {"input_tokens": sum(o["usage"]["input_tokens"] for o in subs), "output_tokens": 0,
+    # (output tokens: the reasoning of the request's other questions on a think server; rank's own requests have none)
+    usage = {"input_tokens": sum(o["usage"]["input_tokens"] for o in subs),
+             "output_tokens": sum(o["usage"].get("output_tokens", 0) for o in subs),
              "questions": len(body["questions"]), "branches": sum(o["usage"]["branches"] for o in subs),
              "requests": len(subs), "latency_ms": round((time.perf_counter() - t0) * 1000, 2),
              "longest_prompt_tokens": max(o["usage"].get("longest_prompt_tokens", 0) for o in subs)}
+    if any("think_questions" in o["usage"] for o in subs):  # (a think server's count, as its other responses have)
+        usage["think_questions"] = sum(o["usage"].get("think_questions", 0) for o in subs)
     return {"model": srv.name, "answers": answers, "usage": usage}
