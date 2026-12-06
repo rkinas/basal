@@ -70,7 +70,9 @@ Off by default (the replicas' answers then pass through untouched):
                                           gets 504 (a cascade level or a blend model that times out leaves the
                                           previous answers, as one that is down). Off: no deadline, as a long rank
                                           request may need; connecting to a replica is bounded by CONNECT_S (10 s)
-                                          either way
+                                          either way. A chat completion (POST /v1/chat/completions) is relayed as
+                                          the replica sends it, a stream's events as they come: S bounds each wait
+                                          for its next bytes
 
 With --escalate, --blend or --fallback, the questions asked again go without their ask_if / depends_on, and ask_if is
 applied to the final answers: a question whose gate a replaced answer fails is null (usage.skipped), and one whose
@@ -494,6 +496,31 @@ def fallback_parse(data, n):
 
 
 KEY_HEADERS = ("authorization", "x-api-key")  # a client's API key, as basal-serve --api-keys reads it
+# a replica's response headers the client gets with its answer: when to retry (a 429 / 503), why a key was refused, a
+# response-cache hit; and, for a response relayed as it comes (a chat completion), the ones that say how to read it
+RELAYED = ("retry-after", "www-authenticate", "x-basal-cache", "cache-control")
+STREAMED = RELAYED + ("content-type", "content-encoding")
+
+
+class Upstream:
+    """A replica's response the router relays as it comes (Router._send with stream=True): aiter_raw() its bytes as
+    sent; aclose(), once however the relay ends, closes it (a chat server stops the generation) and ends the call's
+    count in the replica's load."""
+
+    def __init__(self, resp, done):
+        self.resp, self.done = resp, done
+
+    def aiter_raw(self):
+        return self.resp.aiter_raw()
+
+    async def aclose(self):
+        done, self.done = self.done, None
+        if done is None:
+            return
+        try:
+            await self.resp.aclose()
+        finally:
+            done()
 
 
 def key_headers(raw):
@@ -691,9 +718,11 @@ class Router:
             (self.set_ready if ok else self.set_unready)(r)
         await asyncio.gather(*(one(r) for r in self.replicas))
 
-    async def forward(self, path, body, headers):
+    async def forward(self, path, body, headers, relayed=None):
         """-> (status, content, content type): the request to the replica its pool and state give, then (--escalate)
-        its low-confidence questions to the escalation replicas."""
+        its low-confidence questions to the escalation replicas. A chat completion is relayed as the replica sends it:
+        its content is then an Upstream. relayed: a dict that gets the replica's response headers the client needs
+        (RELAYED), when the response is the replica's (not one the cascade, blend or fallback rebuilt)."""
         req = parse_body(body)  # read once (None: not a request the replicas take; the replica answers it)
         key = state_key(req)  # (every call of the request goes by its state: the sub-requests keep it)
         if path == "/v1/chat/completions":  # (its state: the last user message, as basal/chat.py reads it)
@@ -701,8 +730,9 @@ class Router:
         if key is None and (self.prefix or self.holding):  # (a list / object state: by its JSON text then)
             key = structured_key(req)
         if path in ("/v1/decisions", "/v1/chat/completions"):  # as it is (OpenAI's shapes: the cascade, blend and
-            # fallback read basal answers)
-            return await self._send("main", path, body, headers, key)
+            # fallback read basal answers); a chat completion's events as they come (a stream's first one at once)
+            return await self._send("main", path, body, headers, key, relayed=relayed,
+                                    stream=path == "/v1/chat/completions")
         only = None  # (a request that selects a decision rule: the replicas whose rules were read for it)
         selecting = path in DECIDING and selects_rule(req if req is not None else
                                                       request_part(body, headers.get("content-type")))
@@ -722,11 +752,13 @@ class Router:
             if sc is not None:
                 self.scripts[sc] = self.scripts.get(sc, 0) + 1
                 pool = f"script:{sc}" if f"script:{sc}" in self.rings else pool
-        status, content, ctype = await self._send(pool, path, body, headers, key, only)
+        status, content, ctype = await self._send(pool, path, body, headers, key, only, relayed)
         if status == 200 and req is not None and (self.levels or self.blends or self.fallback):
+            if relayed is not None:  # (the response the client gets is the router's, not this replica's)
+                relayed.clear()
             content = await self._stages(path, req, content, headers, key)
             if b'"ask_if"' in body:
-                status, content, ctype = await self._gates(pool, path, req, content, headers, key, ctype)
+                status, content, ctype = await self._gates(pool, path, req, content, headers, key, ctype, relayed)
         return status, content, ctype
 
     async def _stages(self, path, req, content, headers, key):
@@ -741,13 +773,14 @@ class Router:
             content = await self._fallback(req, content, level if self.levels else None, origin)
         return content
 
-    async def _gates(self, pool, path, req, content, headers, key, ctype="application/json"):
+    async def _gates(self, pool, path, req, content, headers, key, ctype="application/json", relayed=None):
         """ask_if over the final answers: the replica skipped questions by its own answers, which a cascade level, a
         blend or the fallback may have replaced. In the gates' order, a question whose gate now fails is null; the ones
         it now passes that were skipped are asked (without their gates, through the same stages), and the questions
         gated on them are decided after their answers. usage.skipped names the null ones. -> (status, content, content
-        type): a call asking them that fails fails the request with its status and error, as basal-serve fails a
-        request one of whose engine calls fails (the question was not answered; null would say its condition failed)."""
+        type): a call asking them that fails fails the request with its status, error and headers (relayed), as
+        basal-serve fails a request one of whose engine calls fails (the question was not answered; null would say its
+        condition failed)."""
         try:
             resp = json.loads(content)
             qs, answers = req["questions"], resp["answers"]
@@ -775,8 +808,11 @@ class Router:
                 break
             tried.update(todo)
             sub = dict(req, questions=ungated(qs, todo))
-            st, c2, ct2 = await self._send(pool, path, json.dumps(sub).encode(), headers, key)
+            got = {}
+            st, c2, ct2 = await self._send(pool, path, json.dumps(sub).encode(), headers, key, relayed=got)
             if st != 200:
+                if relayed is not None:
+                    relayed.update(got)
                 return st, c2, ct2
             try:
                 r2 = json.loads(await self._stages(path, sub, c2, headers, key))
@@ -1055,32 +1091,49 @@ class Router:
                                       "selects a rule is decided only when every replica serves the same file"), None
         return None, {r for r, g in gens.items() if r in self.ready and self.gen.get(r, 0) == g}
 
-    async def _send(self, pool, path, body, headers, key=None, only=None):
+    async def _send(self, pool, path, body, headers, key=None, only=None, relayed=None, stream=False):
         """One call of a replica of the pool, chosen by key (state_key of the request: None, by load), among `only`
         when given (a request that selects a decision rule: the replicas whose rules were read for it); with
-        --prefix-affinity or --state-holders, a state the replica answers (200) is remembered for it."""
+        --prefix-affinity or --state-holders, a state the replica answers (200) is remembered for it. relayed: a dict
+        that gets the response headers the client needs (RELAYED). stream: the response is relayed as the replica
+        sends it -> (status, Upstream, content type), the call counted in the replica's load until the relay ends;
+        --replica-timeout then bounds each wait for its next bytes (a generation may stream for longer)."""
         hs = key_blocks(key) if self.prefix and key is not None else None
         r, how = self.choose(key, pool, hs, only)
         if r is None:
             return 503, json.dumps(error_object(path, 503, "no basal replica is ready")).encode(), "application/json"
         self.load[r] += 1
         self.routed[(r, how)] += 1
+        handed = False  # (a relayed response ends the call's load count when it ends)
         import httpx
         try:
-            # (wait_for: the whole call, however slowly a replica sends its bytes; None: no deadline)
-            resp = await asyncio.wait_for(self.client.post(r + path, content=body, headers=headers), self.timeout)
+            if stream:  # (identity: the chunks go on as they come, so the replica is asked not to compress them)
+                resp = await self.client.send(self.client.build_request(
+                    "POST", r + path, content=body, headers={**headers, "accept-encoding": "identity"}), stream=True)
+            else:  # (wait_for: the whole call, however slowly a replica sends its bytes; None: no deadline)
+                resp = await asyncio.wait_for(self.client.post(r + path, content=body, headers=headers), self.timeout)
             if resp.status_code >= 500:
                 self.failed[r] += 1
             if resp.status_code == 503:  # (starting, perhaps after a restart with another rules file, overloaded or
                 self.forget(r)  # stalled: its rules are read again before a request that selects one goes to it)
             if resp.status_code == 200 and key is not None and (self.prefix or self.holding):
                 self._remember(key, hs, pool, r)
-            return resp.status_code, resp.content, resp.headers.get("content-type", "application/json")
+            streamed = stream and not resp.is_stream_consumed  # (one read whole already, as a mock transport gives it,
+            # goes back as any response)
+            if relayed is not None:
+                relayed.clear()
+                relayed.update((k, v) for k, v in resp.headers.items() if k.lower() in (STREAMED if streamed else RELAYED))
+            ctype = resp.headers.get("content-type", "application/json")
+            if streamed:
+                handed = True
+                return resp.status_code, Upstream(resp, functools.partial(self._unload, r)), ctype
+            return resp.status_code, resp.content, ctype
         except (asyncio.TimeoutError, httpx.TimeoutException) as e:
             self.failed[r] += 1
             if isinstance(e, httpx.ConnectTimeout):  # unreachable: out until its next /health poll. A call past the
                 self.set_unready(r)  # deadline was slow (a large rank request): the replica stays in rotation
-            what = "connecting" if isinstance(e, httpx.ConnectTimeout) else f"after {self.timeout:g} s"
+            what = "connecting" if isinstance(e, httpx.ConnectTimeout) else \
+                f"after {self.timeout:g} s" if self.timeout is not None else f"({type(e).__name__})"
             body = error_object(path, 504, f"replica {r}: timed out {what}")
             return 504, json.dumps(body).encode(), "application/json"
         except Exception as e:  # noqa: BLE001
@@ -1089,7 +1142,12 @@ class Router:
             return 502, json.dumps(error_object(path, 502, f"replica {r}: {type(e).__name__}")).encode(), \
                 "application/json"
         finally:
-            self.load[r] -= 1
+            if not handed:
+                self.load[r] -= 1
+
+    def _unload(self, r):
+        """A relayed response of replica r ended: its call no longer counts in r's load."""
+        self.load[r] -= 1
 
     def metrics(self):
         return prometheus([
@@ -1145,7 +1203,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
 
     from starlette.applications import Starlette
     from starlette.requests import ClientDisconnect
-    from starlette.responses import JSONResponse, PlainTextResponse, Response
+    from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
     from starlette.routing import Route
 
     from .disconnect import CLIENT_GONE, until_disconnect
@@ -1155,12 +1213,14 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
         cancelled, which closes that connection, so the replica cancels its own request in turn (its queued work is
         dropped). Without it the router held the replica's connection until the replica answered nobody. The request
         is admitted first (--max-requests, --max-requests-per-key for the key protect checked): one beyond them
-        answers 503 OVERLOADED before its body is read, and one admitted keeps its place to its answer."""
+        answers 503 OVERLOADED before its body is read, and one admitted keeps its place to its answer: a chat
+        completion relayed as it comes, to the end of its relay (Relay)."""
         record = request.scope.get("basal.api_key")
         try:
             place = router.admit(record["name"] if isinstance(record, dict) else None)
         except Overloaded as e:
             return JSONResponse(overloaded_body(request.url.path, e), status_code=503, headers={"Retry-After": "1"})
+        kept = False  # (a Relay gives the place back when it ends)
         try:
             headers = {"content-type": "application/json", **key_headers(request.headers.raw)}
             if is_multipart(request.headers.get("content-type")):  # (media as parts: to a replica as it came, by load)
@@ -1171,13 +1231,37 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                 body = await request.body()
             except ClientDisconnect:  # the client left while sending the body
                 return JSONResponse(*CLIENT_GONE)
-            out = await until_disconnect(request, router.forward(request.url.path, body, headers))
+            relayed = {}  # (the replica's response headers the client needs: Retry-After, ...)
+            out = await until_disconnect(request, router.forward(request.url.path, body, headers, relayed))
             if out is None:  # the client is gone
                 return JSONResponse(*CLIENT_GONE)
             status, content, ctype = out
-            return Response(content, status_code=status, media_type=ctype)
+            if isinstance(content, Upstream):
+                kept = True
+                return Relay(content, status, relayed, place.release)
+            return Response(content, status_code=status, media_type=ctype, headers=relayed)
         finally:
-            place.release()
+            if not kept:
+                place.release()
+
+    class Relay(StreamingResponse):
+        """A replica's chat completion as it comes (its status, its events as sent, the headers that say how to read
+        it or when to retry: a compressed body keeps its content-encoding). However it ends (sent, the client gone, an
+        error), the replica's response is closed, which stops its generation, and the request's place is given
+        back."""
+
+        def __init__(self, upstream, status, headers, release):
+            super().__init__(upstream.aiter_raw(), status_code=status, headers=headers)
+            self.upstream, self.release = upstream, release
+
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                try:
+                    await self.upstream.aclose()
+                finally:
+                    self.release()
 
     def main_ready():
         """The ready replicas of the pool of ordinary requests: an escalation or blend pool alone serves none."""
@@ -1508,6 +1592,8 @@ def main(argv=None):
         raise SystemExit("basal-router: --replica-timeout must be a number of seconds > 0")
     if not (math.isfinite(a.max_body_mb) and a.max_body_mb > 0):
         raise SystemExit("basal-router: --max-body-mb must be a number above 0")
+    if not (math.isfinite(a.load_factor) and a.load_factor > 0):  # (nan or inf failed every request it routed)
+        raise SystemExit(f"basal-router: --load-factor must be a number above 0 (default {LOAD_FACTOR})")
     if a.max_requests_per_key is not None and not a.api_keys:
         raise SystemExit("basal-router: --max-requests-per-key needs --api-keys (the router counts the keys it checks; "
                          "a key it only passes on could be any text)")
