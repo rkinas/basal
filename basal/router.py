@@ -418,7 +418,8 @@ def gates_pass(answers, ask):
 
 
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-FALLBACK_RESULTS = ("answered", "error", "timeout", "unparseable", "not_an_option")
+# (skipped: the LLM answered a question whose ask_if then failed on the final answers, so the answer was not returned)
+FALLBACK_RESULTS = ("answered", "error", "timeout", "unparseable", "not_an_option", "skipped")
 RETRY_MIN_S = 1.0  # a fallback call is retried (once) only with at least this much of --fallback-timeout left
 FALLBACK_SYSTEM = ("You answer a question about a document. Read the document, then pick the one option that answers "
                    'the question. Reply with JSON only: {"answer": "<the letter of the option>"}.')
@@ -798,31 +799,53 @@ class Router:
         if status == 200 and req is not None and (self.levels or self.blends or self.fallback):
             if relayed is not None:  # (the response the client gets is the router's, not this replica's)
                 relayed.clear()
-            content = await self._stages(path, req, content, headers, key)
+            tally = {"cascade": {}, "fallback": []}  # (counted once ask_if has decided which answers are returned)
+            content = await self._stages(path, req, content, headers, key, tally)
             if gated(req):
-                status, content, ctype = await self._gates(pool, path, req, content, headers, key, ctype, relayed)
+                status, content, ctype = await self._gates(pool, path, req, content, headers, key, ctype, relayed,
+                                                           tally)
+            self._count(tally, content if status == 200 else None)
         return status, content, ctype
 
-    async def _stages(self, path, req, content, headers, key):
+    def _count(self, tally, content):
+        """/metrics' counts of a request's stages (tally: Router._stages'), for the answers returned (content: the
+        response; None: the request failed and returned none). A question whose ask_if failed on the final answers is
+        null: it is not counted as answered by a level, and a fallback call that answered it counts as skipped (the
+        call was made; its answer was not returned)."""
+        try:
+            final = json.loads(content)["answers"] if content is not None else {}
+        except (ValueError, KeyError, TypeError):
+            final = {}
+        final = final if isinstance(final, dict) else {}
+        for q, (by, lv) in tally["cascade"].items():
+            if final.get(q) is not None:
+                self.answered[by] += 1
+                self.by_level[lv] += 1
+        for q, result in tally["fallback"]:
+            self.fallback_counts["skipped" if result == "answered" and final.get(q) is None else result] += 1
+
+    async def _stages(self, path, req, content, headers, key, tally=None):
         """The first replica's response (content) to the request req (parse_body) through the cascade, the blend and
-        the fallback."""
+        the fallback. tally: gets what they did for /metrics (Router._count), else counted at once."""
         level, origin, stuck = {}, {}, set()
         if self.levels:
-            content = await self._cascade(path, req, content, headers, key, level, origin, stuck)
+            content = await self._cascade(path, req, content, headers, key, level, origin, stuck, tally)
         if self.blends:
             content = await self._blend(path, req, content, headers, key)
         if self.fallback:
-            content = await self._fallback(req, content, level if self.levels else None, origin, stuck)
+            content = await self._fallback(req, content, level if self.levels else None, origin, stuck, tally)
         return content
 
-    async def _gates(self, pool, path, req, content, headers, key, ctype="application/json", relayed=None):
+    async def _gates(self, pool, path, req, content, headers, key, ctype="application/json", relayed=None,
+                     tally=None):
         """ask_if over the final answers: the replica skipped questions by its own answers, which a cascade level, a
         blend or the fallback may have replaced. In the gates' order, a question whose gate now fails is null; the ones
         it now passes that were skipped are asked (without their gates, through the same stages), and the questions
         gated on them are decided after their answers. usage.skipped names the null ones. -> (status, content, content
         type): a call asking them that fails fails the request with its status, error and headers (relayed), as
         basal-serve fails a request one of whose engine calls fails (the question was not answered; null would say its
-        condition failed)."""
+        condition failed). The questions null at the end leave the response's "cascade" and "fallback" lists (a cascade
+        level or the fallback had answered them before their gate failed), and tally counts them as not answered."""
         try:
             resp = json.loads(content)
             qs, answers = req["questions"], resp["answers"]
@@ -858,7 +881,7 @@ class Router:
                     relayed.update(got)
                 return st, c2, ct2
             try:
-                r2 = json.loads(await self._stages(path, sub, c2, headers, key))
+                r2 = json.loads(await self._stages(path, sub, c2, headers, key, tally))
             except ValueError:
                 continue
             for q in todo:
@@ -875,6 +898,9 @@ class Router:
                         if isinstance(r2[k].get(f), list) and isinstance(resp[k].get(f), list):
                             resp[k][f] += r2[k][f]
         skipped = [name for name, _ in order if answers.get(name) is None]
+        for k, f in (("cascade", "escalated"), ("fallback", "asked"), ("fallback", "answered")):
+            if isinstance(resp.get(k), dict) and isinstance(resp[k].get(f), list):
+                resp[k][f] = [q for q in resp[k][f] if q not in skipped]
         usage = resp.setdefault("usage", {})
         if isinstance(usage, dict):
             if skipped:
@@ -883,7 +909,7 @@ class Router:
                 usage.pop("skipped", None)
         return 200, json.dumps(resp, ensure_ascii=False).encode(), ctype
 
-    async def _fallback(self, req, content, level=None, origin=None, stuck=()):
+    async def _fallback(self, req, content, level=None, origin=None, stuck=(), tally=None):
         """The answers of the last level (level: the cascade's level of each question; None: one model) whose top
         probability is under --fallback-below asked of the LLM, concurrently; its answer replaces the basal one. stuck:
         the questions under their level's --escalate-below whose next level did not answer them (down, an error): the
@@ -908,7 +934,10 @@ class Router:
         res = await asyncio.gather(*(self._ask_fallback(req.get("state"), qs[q], opts) for q, _, opts in go))
         answered = []
         for (q, a, opts), (i, probs, result, model) in zip(go, res):
-            self.fallback_counts[result] += 1
+            if tally is not None:  # (Router._count)
+                tally["fallback"].append((q, result))
+            else:
+                self.fallback_counts[result] += 1
             if i is None:
                 continue
             keys = [k for k, _ in opts]
@@ -1012,7 +1041,7 @@ class Router:
             self.blended[len(members)] = self.blended.get(len(members), 0) + 1
         return json.dumps(resp, ensure_ascii=False).encode()
 
-    async def _cascade(self, path, req, content, headers, key, level_out=None, origin=None, stuck=None):
+    async def _cascade(self, path, req, content, headers, key, level_out=None, origin=None, stuck=None, tally=None):
         """The answers of the first replica (level 1), with those under level k's threshold asked again of level k + 1,
         level by level. A level that is down or does not answer 200 leaves the previous answers (and ends the chain).
         With one level the response is as before; with more, every answer also gives its level and model. stuck: gets
@@ -1070,10 +1099,13 @@ class Router:
                         stuck.discard(q)
                     if k == 1:
                         done.append(q)
-        self.answered["escalated"] += len(done)
-        self.answered["first"] += sum(1 for a in answers.values() if isinstance(a, dict) and not failed(a)) - len(done)
-        for k in level.values():
-            self.by_level[k] += 1
+        got = {q: ("escalated" if q in done else "first", k) for q, k in level.items()}
+        if tally is not None:  # (counted once ask_if has decided which answers are returned: Router._count)
+            tally["cascade"].update(got)
+        else:
+            for by, k in got.values():
+                self.answered[by] += 1
+                self.by_level[k] += 1
         below = [b for _, b in self.levels] if named else self.levels[0][1]
         resp["cascade"] = {"below": below, "escalated": done}
         return json.dumps(resp, ensure_ascii=False).encode()
