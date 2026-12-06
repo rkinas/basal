@@ -18,6 +18,7 @@ import functools
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import tempfile
@@ -29,6 +30,11 @@ import numpy as np
 from . import derive
 from .signals import on_hard_exit
 from .textio import read_text
+
+try:
+    import fcntl
+except ImportError:  # (Windows: no merged copies to mark, vLLM and SGLang do not run there)
+    fcntl = None
 
 MLX_WEIGHTS, PEFT_WEIGHTS, CONFIG = "adapters.safetensors", "adapter_model.safetensors", "adapter_config.json"
 # a text decoder's layer under the prefixes of mlx-lm, PEFT and transformers (model., base_model.model.model.,
@@ -254,11 +260,48 @@ def merge_numpy(weights, ad):
     return len(ad.deltas)
 
 
+TEMP_PREFIX = "basal-adapter-"
+TEMP_LOCK = ".basal-in-use"  # in a merged copy's directory: flock'ed by the server serving it, for its whole life
+_HELD = []  # the descriptors of those locks (never closed: the kernel releases them when the process ends)
+
+
 def _temp_dir():
-    out = Path(tempfile.mkdtemp(prefix="basal-adapter-"))
+    """A directory in $TMPDIR for --adapter's merged copy, removed at exit, and marked in use (TEMP_LOCK, flock'ed for
+    the life of this process) so that a later server removes it if this one dies without its exit handlers (killed,
+    out of memory): a merged copy has the size of the model's weights. The copies of such servers are removed
+    first."""
+    _remove_orphans()
+    out = Path(tempfile.mkdtemp(prefix=TEMP_PREFIX))
     atexit.register(shutil.rmtree, out, True)  # read by the engine's own process until basal-serve exits
     on_hard_exit(functools.partial(shutil.rmtree, out, True))  # (also when it exits without atexit: --stall-exit)
+    if fcntl is not None:  # (locked under another name, then named: a directory with TEMP_LOCK is always held)
+        fd = os.open(out / (TEMP_LOCK + ".new"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.replace(out / (TEMP_LOCK + ".new"), out / TEMP_LOCK)
+        _HELD.append(fd)
     return out
+
+
+def _remove_orphans(tmp=None):
+    """Remove the merged copies in $TMPDIR (or tmp) whose server died: those whose TEMP_LOCK nobody holds (a flock is
+    released when its process ends, also in another PID namespace). A copy without TEMP_LOCK (one of a server before
+    3.0.5, or one being made) and another user's stay. POSIX only (vLLM and SGLang run on Linux)."""
+    if fcntl is None:
+        return
+    for d in Path(tmp or tempfile.gettempdir()).glob(TEMP_PREFIX + "*"):
+        try:
+            if d.is_symlink() or not d.is_dir() or d.stat().st_uid != os.getuid():
+                continue
+            fd = os.open(d / TEMP_LOCK, os.O_RDWR)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:  # (held: its server runs)
+            os.close(fd)
+            continue
+        shutil.rmtree(d, ignore_errors=True)
+        os.close(fd)
 
 
 def _weight_names(ad, md):
@@ -350,7 +393,6 @@ def fused_copy(md, ad):
     the engine serves it as it serves basal-fuse-adapter's output -> its path. Written by a child process
     (basal-fuse-adapter): the server process never runs torch's CPU thread pool before vLLM forks its engine (a forked
     child deadlocks on that pool), and the shard it holds in memory is freed when the child exits."""
-    import os
     import subprocess
     import sys
     check_space(md, tempfile.gettempdir(), f"--adapter {ad.name}: vLLM / SGLang serve a merged copy of the checkpoint "
@@ -370,9 +412,9 @@ def fused_copy(md, ad):
 
 def fused_calibration(cal, ad, out, source=None):
     """An adapter's calibration file for the merged checkpoint `out`: fitted_on names the merged model (no revision, no
-    model files, no adapter) and keeps the origin as fused_from; None for a file fitted with another adapter (or
+    model files, no adapter; its model_content and model_weights) and keeps the origin as fused_from; None for a file fitted with another adapter (or
     none)."""
-    from .server import UNVALIDATED_OUT, calibration_mismatch, model_content_id
+    from .server import UNVALIDATED_OUT, calibration_mismatch, model_content_id, model_weights_id
     if source is not None and any(cal.get(k) for k in UNVALIDATED_OUT):
         if calibration_mismatch(cal, str(source), source, adapter=ad):
             return None
@@ -384,7 +426,9 @@ def fused_calibration(cal, ad, out, source=None):
     origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "")
     fitted = {k: v for k, v in fitted.items() if k not in ("revision", "model_files", "adapter")}
     fitted["model_content"] = model_content_id(out)
-    fitted.pop("model_weights", None)
+    fitted.pop("model_weights", None)  # (the source's)
+    if (weights := model_weights_id(out)) is not None:  # every tensor of the merged weights (model_content samples
+        fitted["model_weights"] = weights  # each file), as basal-calibrate records them for a local folder
     return dict(cal, fitted_on=dict(fitted, model=Path(out).resolve().name, fused_from=f"{origin}+{ad.identity}"))
 
 
@@ -402,7 +446,7 @@ def main():
     out = Path(a.out)
     if out.exists() and not out.is_dir():
         raise SystemExit(f"--out {out}: not a directory")
-    if out.exists() and any(out.iterdir()):
+    if out.exists() and any(f.name != TEMP_LOCK for f in out.iterdir()):  # (--adapter's copy holds its mark)
         raise SystemExit(f"--out {out}: exists and is not empty")
     from .engine import resolve
     why = derive.modelopt_refused(resolve(a.model, a.revision, metadata_only=True), a.model, "basal-fuse-adapter",

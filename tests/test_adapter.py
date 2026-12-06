@@ -484,7 +484,10 @@ def test_fuse_adapter_writes_a_merged_checkpoint(tmp_path, monkeypatch, capsys):
         assert torch.equal(fused.state_dict()[k], v), k
     assert (out / "tokenizer_config.json").exists() and not (out / "CALIBRATION.mlx.json").exists()
     cal = json.loads((out / "CALIBRATION.json").read_text(encoding="utf-8"))
-    assert cal["fitted_on"] == {"model_content": model_content_id(out), "model": "fused", "data": "cal.jsonl", "fused_from": f"Remek/basal@0123456789ab+{ident}"}
+    from basal.server import model_weights_id
+    assert cal["fitted_on"] == {"model_content": model_content_id(out), "model_weights": model_weights_id(out),
+                                "model": "fused", "data": "cal.jsonl", "fused_from": f"Remek/basal@0123456789ab+{ident}"}
+    assert model_weights_id(out) != model_weights_id(md)  # (the merged tensors: bound by every one, not sampled files)
     assert cal["thresholds"] == SHIPPED["thresholds"]
     # served as its own model, the copied file belongs to it
     assert server_module.calibration_mismatch(cal, str(out), out) is None
@@ -602,3 +605,32 @@ def test_torch_merge_refuses_integer_weights(tmp_path):
     q.weight = torch.nn.Parameter(torch.zeros_like(q.weight, dtype=torch.int8), requires_grad=False)
     with pytest.raises(SystemExit, match="int8 weights cannot take a merge"):
         adapter_module.merge_torch(m, ad)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="flock: the merged copies of vLLM / SGLang (Linux)")
+def test_a_merged_copy_left_by_a_killed_server_is_removed_by_the_next(tmp_path, monkeypatch):
+    """--adapter's merged copy (the size of the weights) was removed only by the exit handlers: a killed server left
+    it in $TMPDIR. A copy is marked in use (a flock held for the server's life); the next server removes those whose
+    lock nobody holds, and keeps its own, a live server's and a copy without the mark (a server before 3.0.5)."""
+    import subprocess
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    mine = adapter_module._temp_dir()
+    assert mine.parent == tmp_path and (mine / adapter_module.TEMP_LOCK).exists()
+    old = tmp_path / "basal-adapter-old"
+    old.mkdir()
+    other = tmp_path / "basal-adapter-live"
+    other.mkdir()
+    (other / adapter_module.TEMP_LOCK).write_bytes(b"")
+    holder = subprocess.Popen([sys.executable, "-c", "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR); "
+                               "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(120)",
+                               str(other / adapter_module.TEMP_LOCK)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        adapter_module._remove_orphans()
+        assert mine.exists() and old.exists() and other.exists()
+    finally:
+        holder.kill()  # (as the OOM killer would: no exit handler runs)
+        holder.wait()
+    adapter_module._remove_orphans()
+    assert mine.exists() and old.exists() and not other.exists()
