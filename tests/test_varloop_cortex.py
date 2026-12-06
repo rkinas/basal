@@ -4,6 +4,9 @@ CoreGateProbe, PackedPass2LoRA, and V6/U1-A16 auto-defaults with env-var overrid
 from __future__ import annotations
 
 import json
+import os
+
+import pytest
 import torch
 
 from basal import u1_a16_triton as u1a
@@ -239,7 +242,9 @@ def test_u1_a16_never_writes_into_model_dir_and_preserves_calibration(tmp_path, 
     assert calibration_mismatch(cal, "Remek/toy", snap, kind="graph") is None
     cache_files = list((xdg_cache / "basal" / "u1_a16").glob("u1_a16_1_emb0_*.safetensors"))
     assert len(cache_files) == 1
-    assert (cache_files[0].stat().st_mode & 0o777) == 0o644
+    um = os.umask(0)
+    os.umask(um)
+    assert (cache_files[0].stat().st_mode & 0o777) == 0o666 & ~um  # (0o644 under the usual umask 022)
     with safe_open(str(cache_files[0]), framework="pt", device="cpu") as sf:
         meta = sf.metadata() or {}
         assert meta["weight_fingerprint"] == g.u1_a16_stats["weight_fingerprint"]
@@ -247,6 +252,29 @@ def test_u1_a16_never_writes_into_model_dir_and_preserves_calibration(tmp_path, 
         assert meta["spec"] == "1"
         assert meta["pack_emb"] == "0"
     assert not any(snap.glob("u1_a16_cache_*.safetensors"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+@pytest.mark.parametrize("umask,mode", [(0o077, 0o600), (0o022, 0o644), (0o002, 0o664)],
+                         ids=["umask-077", "umask-022", "umask-002"])
+def test_u1_a16_cache_file_takes_the_mode_the_umask_gives(tmp_path, monkeypatch, umask, mode):
+    """VQ-16: the W4A16 cache was set to 0o644 whatever the umask, so under umask 077 other users could read the
+    packed weights. It now gets the mode any new file gets (0o666 less the umask), as huggingface_hub gives the
+    model files in its cache: 0o644 under the usual 022, as before; 0o600 under 077; group-writable under 002.
+    No probe file is left in the cache folder."""
+    from tests import test_varloop as tv
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=43)
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
+    old = os.umask(umask)
+    try:
+        g = vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True)
+    finally:
+        os.umask(old)
+    cache = g.u1_a16_stats["cache_file"]
+    assert cache.startswith(str(tmp_path / "xdg_cache")) and (os.stat(cache).st_mode & 0o777) == mode
+    assert [p.name for p in (tmp_path / "xdg_cache" / "basal" / "u1_a16").iterdir()] == [os.path.basename(cache)]
 
 
 def test_u1_a16_ignores_shipped_cache_when_adapter_merged(tmp_path, monkeypatch):

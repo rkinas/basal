@@ -149,6 +149,10 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
   the template cache use it. On other GPUs, `--batches compact` runs them through torch's varlen attention (about
   6 GB more GPU memory for mini and 7 GB for the 4.5B where the card has room, 2.4 GB on a full 16 GB card;
   [SERVING.md](SERVING.md#serving-modes)).
+- When a start packs a looped model's W4A16 layers (basal-cortex-1.0-edge), it keeps them in
+  `~/.cache/basal/u1_a16` (`$XDG_CACHE_HOME/basal/u1_a16`): one file per set of weights and packed layers, with the
+  mode your umask gives a new file, as Hugging Face's cache does. Nothing removes the old files. To free their space,
+  delete the directory, or the files of models you no longer serve; the next start packs again.
 - Other models: `--model Remek/basal-2.0-max` or `--model Remek/basal-2.0-mini`.
 - **basal-omni-pico (Qwen3.5) needs flash-linear-attention** for its Gated DeltaNet layers in `--mode fast` (2.4+):
   `uv pip install "flash-linear-attention==0.5.2"`, then `basal-serve --model Remek/basal-omni-pico`. Without it,

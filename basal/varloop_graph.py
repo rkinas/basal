@@ -45,6 +45,18 @@ from .llama_graph import (LlamaLayerC, _attend_nhd, _last_layer_kv, _last_layer_
 from .readout import CodeReadout
 
 
+def _new_file_mode(folder):
+    """The mode a new file gets in this folder: 0o666 less the umask (0o644 under the usual 022, 0o600 under 077), read
+    from a probe file as huggingface_hub does for the model files in its cache (reading os.umask means setting it, which
+    is not thread-safe). The W4A16 cache follows the same rule as the weights it is packed from (VQ-16)."""
+    probe = _Path(folder) / f".mode-probe-{_os.getpid()}-{_threading.get_ident()}.tmp"
+    try:
+        probe.touch(mode=0o666)
+        return probe.stat().st_mode & 0o777
+    finally:
+        probe.unlink(missing_ok=True)
+
+
 def _vl_params(m):
     if isinstance(m, u1a.PackedU1A16Linear):
         return ("u1_a16", m.qweight, m.scales, m.r_mat, m.bias)
@@ -1922,7 +1934,7 @@ class VarLoopGemma4Graph:
                 cache_root.mkdir(parents=True, exist_ok=True)
                 tmp_p = user_cache_p.with_name(f".{user_cache_p.name}.{_os.getpid()}.tmp")
                 _st_save(to_save, str(tmp_p), metadata=expected_meta)
-                _os.chmod(tmp_p, 0o644)
+                _os.chmod(tmp_p, _new_file_mode(cache_root))  # (safetensors writes 0o600)
                 _os.replace(tmp_p, user_cache_p)
                 cache_source = str(user_cache_p)
             except Exception as exc:
