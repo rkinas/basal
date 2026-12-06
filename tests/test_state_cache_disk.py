@@ -214,17 +214,52 @@ def test_dir_swapped_after_start_up_is_not_followed(model_dir, tmp_path):
     assert not list((root / sig).glob("*/*.state"))
 
 
-def test_a_second_server_on_dir_runs_without_the_tier(model_dir, tmp_path, capsys):
-    """One server per DIR and signature (a lock): a second waits LOCK_WAIT for it (a rolling restart), then serves
-    without the disk tier and prints one line; once the first stops, a new one gets the tier."""
+def test_a_second_server_on_dir_runs_without_the_tier_until_the_first_stops(model_dir, tmp_path, capsys):
+    """One server per DIR and signature (a lock): a second waits LOCK_WAIT for it, then serves without the disk tier
+    and prints one line. Once the first stops, the second takes the tier (a rolling update on a shared volume: the old
+    server stops only after the new one is up, so the new one ran without the tier until its next restart, which lost
+    the same way), and writes its next states there; after it stops, a new one gets the tier."""
+    import time
     root = tmp_path / "states"
     first = engine(model_dir, root)
+    check(first, requests(random.Random(20), states(random.Random(20))[0], 1))
+    first.state_cache.disk.flush()
     second = Stub(tiny())
     second._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
     assert second.state_cache is not None and second.state_cache.disk is None
     assert capsys.readouterr().err.count("is in use by another server") == 1
     check(second, requests(random.Random(21), states(random.Random(21))[0], 1))  # (served from memory)
     first.state_cache.close()
+    OPEN.pop(str(root), None)
+    for _ in range(100):
+        if second.state_cache.disk is not None:
+            break
+        time.sleep(0.1)
+    disk = second.state_cache.disk
+    assert disk is not None and "is free now" in capsys.readouterr().err
+    assert disk.stats()["disk_entries"] == 1  # (the first server's state, read back)
+    check(second, requests(random.Random(22), states(random.Random(22))[1], 1))
+    disk.flush()
+    assert disk.stats()["disk_writes"] == 1
+    second.state_cache.close()
+    third = Stub(tiny())
+    third._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+    assert third.state_cache.disk is not None and third.state_cache.disk.stats()["disk_entries"] == 2
+    third.state_cache.close()
+
+
+def test_a_server_stopped_while_it_waits_for_dir_never_takes_it(model_dir, tmp_path):
+    """A server stopped while another holds its DIR leaves the tier alone once that one stops: a new server gets it."""
+    import time
+    root = tmp_path / "states"
+    first = engine(model_dir, root)
+    second = Stub(tiny())
+    second._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+    second.state_cache.close()
+    first.state_cache.close()
+    OPEN.pop(str(root), None)
+    time.sleep(1.0)  # (past the waiter's attempt in progress, 0.3 s here: it may take DIR, then lets it go at once)
+    assert second.state_cache.disk is None or second.state_cache.disk.closed
     third = Stub(tiny())
     third._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
     assert third.state_cache.disk is not None

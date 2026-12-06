@@ -16,7 +16,8 @@ server will use. What the tier checks, and only that:
   group can write, or of another owner than root and this user, is named in a warning. Directories above DIR that do
   not exist yet are made 0700. On network filesystems (NFS, SMB) owners and modes may mean little: not covered.
 - One server per DIR and signature at a time (a lock file, flock). A second one waits up to LOCK_WAIT seconds for it
-  (a rolling restart: the old server writing what it queued), then starts without the tier and prints one line.
+  (a rolling restart: the old server writing what it queued), then starts without the tier, prints one line, and
+  takes the tier once the other one stops (a rolling update that stops the old server only after the new one is up).
 - The budget covers all of DIR: at start-up, the other signature directories (16 hex digits, with a lock file) are
   counted, and while DIR is over budget_bytes, files of those no server holds (their lock free) that were not used for
   OTHERS_AGE are removed, oldest first; one line totals them. No directory or lock file is ever removed.
@@ -102,7 +103,8 @@ class Foreign(Exception):
 
 
 class Busy(ValueError):
-    """DIR's signature directory stays locked by another server (LOCK_WAIT): the server runs without the tier."""
+    """DIR's signature directory stays locked by another server (LOCK_WAIT): the server runs without the tier until
+    the other one stops."""
 
 
 def _owned(st, what, kind):
@@ -305,7 +307,7 @@ class DiskTier:
     OTHERS_AGE = 7 * 86400  # seconds: files of another signature unused for longer may go for the budget of all of DIR
     SUBDIRS = "0123456789abcdef"
 
-    def __init__(self, root, budget_bytes, signature, key, blocks, check, device="cpu"):
+    def __init__(self, root, budget_bytes, signature, key, blocks, check, device="cpu", quiet=False):
         self.signature, self.keyfn, self.blocksfn, self.check = signature, key, blocks, check
         self.device = torch.device(device)
         if not supported():  # (basal-serve refuses it before loading the model: state_disk_supported)
@@ -316,7 +318,7 @@ class DiskTier:
                 os.mkdir(d, 0o700)
             except FileExistsError:
                 pass
-        for line in check_ancestors(base):
+        for line in [] if quiet else check_ancestors(base):  # (quiet: a later attempt, the warnings printed once)
             print(line, file=sys.stderr, flush=True)
         self.fds = []  # every descriptor this tier holds, closed by close() or a failed start
         try:
@@ -342,8 +344,8 @@ class DiskTier:
         self.lock_fd = self._lock_file(self.fd, self.root)
         if not _lock(self.lock_fd, self.LOCK_WAIT):
             raise Busy(f"basal: --state-cache-dir: {base} is in use by another server of this model and settings "
-                       f"(still after {self.LOCK_WAIT:.0f} s): this server runs without the disk tier (give each "
-                       "server its own DIR)")
+                       f"(still after {self.LOCK_WAIT:.0f} s): this server runs without the disk tier until that one "
+                       "stops (give each server its own DIR)")
         self.dirs = {}
         for s in self.SUBDIRS:
             self.dirs[s] = private_dir(s, self.fd, str(self.root / s))

@@ -1902,7 +1902,7 @@ class StateCache:
         self.entries, self.lock = OrderedDict(), threading.Lock()
         self.index = {}  # chained block hash -> one key, or insertion-ordered keys sharing this prefix
         self.hits = self.misses = self.evictions = self.prefix_hits = 0
-        self.disk = disk
+        self.disk, self.closed = disk, False
 
     def _blocks(self, tokens):
         """Chained hashes of the full BLOCK-token blocks of tokens: the i-th covers tokens[: BLOCK * (i + 1)]."""
@@ -2112,6 +2112,7 @@ class StateCache:
 
     def close(self):
         """Writes the disk tier's queued states and stops its writer."""
+        self.closed = True  # (a tier taken later, GraphBackend._attach_disk, is closed there)
         if self.disk is not None:
             self.disk.close()
 
@@ -2442,14 +2443,43 @@ class GraphBackend(EagerBackend):
         cache = StateCache(gb * 2 ** 30, salt=hashlib.sha256(sig.encode()).digest(), bits=bits)
         try:
             cache.disk = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, self._state_check, self.dev)
-        except Busy as e:  # (another server holds DIR, past the wait: this one serves without the disk tier)
-            print(e, file=sys.stderr, flush=True)
+        except Busy as e:  # (another server holds DIR, past the wait: this one serves without the disk tier until the
+            print(e, file=sys.stderr, flush=True)  # other one lets it go, _attach_disk)
+            threading.Thread(target=self._attach_disk, args=(cache, root, disk_gb, sig), daemon=True,
+                             name="basal-state-cache-disk-wait").start()
         except (ValueError, OSError) as e:  # (DIR refused: what to fix in one line, no traceback; basal-serve checked
             # what it could before loading the model, state_disk.preflight)
             raise Refused(str(e) if isinstance(e, ValueError) else f"--state-cache-dir: {root}: {e}") from None
         else:
             atexit.register(cache.close)  # (the writes still queued at exit)
         self.state_cache = cache
+
+    def _attach_disk(self, cache, root, disk_gb, sig):
+        """--state-cache-dir held by another server of this model and settings past DiskTier.LOCK_WAIT: the tier is
+        taken as soon as that server lets it go. In a rolling update on a shared volume the old server stops only after
+        the new one is up, so the new one ran without the tier until its next restart (which lost the same way)."""
+        import atexit
+        import sys
+
+        from .state_disk import Busy, DiskTier
+        while not cache.closed:
+            try:  # (each attempt waits up to LOCK_WAIT for the lock, its descriptors closed when it fails)
+                tier = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, self._state_check, self.dev,
+                                quiet=True)
+            except Busy:
+                continue
+            except Exception as e:
+                print(f"basal: --state-cache-dir: {root}: this server goes on without the disk tier "
+                      f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
+                return
+            cache.disk = tier
+            if cache.closed:  # (stopped meanwhile: close() saw no tier, or closes this one too, which is harmless)
+                tier.close()
+                return
+            atexit.register(cache.close)
+            print(f"basal: --state-cache-dir: {root} is free now: this server uses the disk tier", file=sys.stderr,
+                  flush=True)
+            return
 
     def _state_check(self, n, kv):
         """Raises ValueError unless kv (per layer (K, V) [kv heads, tokens, head size], read from disk) is what this

@@ -478,7 +478,9 @@ the files, least recently used out first.
   `--state-cache-dir` at start-up, before the model loads (run without it there).
 - **One server per DIR** (and model and settings, a lock): a second one started on the same DIR waits up to 60 s for
   it (a rolling restart, the old server writing what it queued), then serves without the disk tier and prints one
-  line (`DIR is in use by another server`); give each server, each `basal-router` replica among them, its own DIR.
+  line (`DIR is in use by another server`). It takes the tier as soon as the other one stops, and prints that too (a
+  rolling update that stops the old server only after the new one is up). Give each server, each `basal-router`
+  replica among them, its own DIR.
 - **Privacy.** DIR holds data derived from the prompts, among it every cached state's token ids, which give the
   prompt text back. Keep it on a local disk only the server's user can read, and encrypted where the prompts are
   sensitive. Like the memory cache it is shared by every client of the server (a client can tell from the response
