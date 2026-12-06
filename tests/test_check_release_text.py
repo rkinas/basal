@@ -1,7 +1,8 @@
 """scripts/check_release_text.py, the release workflow's check (on the tag) that the release's public text is final, on
 trees written here: a released tree passes; a [[DAY]] left in README.md, WHATS_NEW's top section or the release notes,
-a RELEASE_DATE that is not WHATS_NEW's date, release notes with another date and a top section of another version are
-each named. On this tree its readers find what they read (the date itself is filled in on the release day)."""
+a RELEASE_DATE that is not WHATS_NEW's date, release notes with another date, a top section of another version and a
+lone upper-case word left in the docs (RESULTS) are each named. On this tree its readers find what they read (the date
+itself is filled in on the release day)."""
 import re
 
 import pytest
@@ -84,3 +85,36 @@ def test_this_tree_s_files_are_read():
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", crt.release_date())
     assert crt.top_section().startswith(f"# What is new in basal {__version__}\n")
     assert crt.top_section().count("\n# ") == 0
+
+
+FINETUNE = """## What to expect
+
+The toy file gave, on the Mac:
+
+{}
+
+Your numbers depend on your data.
+
+```text
+RESULTS
+```
+"""
+
+
+@pytest.mark.parametrize("where", ["docs/FINETUNE.md", "docs/sub/GUIDE.md", "README.md", "clients/python/README.md"])
+def test_a_placeholder_word_left_in_the_docs_is_named(tmp_path, where):
+    """A line that is only an upper-case word, outside code, is a placeholder left in the text (docs/FINETUNE.md's
+    RESULTS in 3.0.3): named wherever the public docs are; the same word in a code block or in a sentence is not."""
+    root = write_tree(tmp_path / "clean")
+    (root / "docs" / "FINETUNE.md").write_text(FINETUNE.format("| model | accuracy |"), encoding="utf-8")
+    assert crt.problems(root) == []
+    root = write_tree(tmp_path / "left")
+    path = root / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(FINETUNE.format("RESULTS"), encoding="utf-8")
+    assert crt.problems(root) == [f"{where}, line 5: a placeholder is left: RESULTS"]
+
+
+def test_this_tree_s_docs_hold_no_placeholder_word():
+    """Normal CI (not only the tag): no line of this tree's public docs is a lone upper-case word outside code."""
+    assert crt.bare_placeholders() == []

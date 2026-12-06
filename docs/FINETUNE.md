@@ -76,11 +76,8 @@ time and the gradients are accumulated, so the memory is that of one prompt, not
 
 ## What to expect
 
-The toy file in `basal/examples/` gave, on basal-omni-pico on the Mac:
-
-RESULTS
-
-Your numbers depend on your data. Read the held-out accuracy before and after, and `basal-calibrate`'s report:
+What fine-tuning gives depends on your data. Read the held-out accuracy before and after, and `basal-calibrate`'s
+report:
 
 - accuracy up and calibration error small: use it;
 - accuracy up but the confidence thresholds do not certify (too few held-out decisions): label more;

@@ -7,8 +7,10 @@ still to be filled in):
 README.md (PyPI's description of basal-engine), the top section of docs/WHATS_NEW.md and the release notes of this
 version (docs/RELEASE_NOTES_<x_y_z>.md, when there are any) hold no "[[" placeholder such as [[DAY]]; the top section
 of WHATS_NEW is this version's (basal/__init__.py) and says "Released <day> <month> <year>"; basal/server.py's
-RELEASE_DATE (GET /v1/models) is that date, and every "Released <date>" of the release notes names it too. The files
-are read as text, nothing is imported. Standard library only."""
+RELEASE_DATE (GET /v1/models) is that date, and every "Released <date>" of the release notes names it too. No line
+of the public docs (README.md, docs/**/*.md, clients/*/README.md) outside code is a lone upper-case word, such as a
+RESULTS left where a table was to go; normal CI checks this one too (tests/test_check_release_text.py), as it is never
+right. The files are read as text, nothing is imported. Standard library only."""
 import datetime
 import re
 import sys
@@ -18,6 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
           "November", "December"]
 RELEASED = re.compile(rf"\bReleased (\d{{1,2}}) ({'|'.join(MONTHS)}) (\d{{4}})\b")
+DOCS = ("README.md", "docs/**/*.md", "clients/*/README.md")
+BARE = re.compile(r"[A-Z][A-Z0-9_]{2,}")
 
 
 def version(root=ROOT):
@@ -56,6 +60,22 @@ def placeholder(name, text):
     return f"{name}, line {text.count(chr(10), 0, at) + 1}: a placeholder is left: {text[at:].splitlines()[0][:60]}"
 
 
+def bare_placeholders(root=ROOT):
+    """Each line of the public docs (DOCS) that is one upper-case word and nothing else, outside fenced code -> a
+    message: a placeholder such as RESULTS, left where a table or numbers were to go."""
+    root = Path(root)
+    out = []
+    for path in sorted({p for pattern in DOCS for p in root.glob(pattern) if p.is_file()}):
+        fence = None
+        for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            mark = line.lstrip()[:3]
+            if mark in ("```", "~~~"):
+                fence = None if fence == mark else (fence or mark)
+            elif fence is None and BARE.fullmatch(line.strip()):
+                out.append(f"{path.relative_to(root).as_posix()}, line {n}: a placeholder is left: {line.strip()}")
+    return out
+
+
 def problems(root=ROOT):
     """What keeps the tree at root from being released as it is -> messages ([] = none)."""
     root = Path(root)
@@ -65,7 +85,7 @@ def problems(root=ROOT):
     texts = {"README.md": (root / "README.md").read_text(encoding="utf-8"), "docs/WHATS_NEW.md (top section)": top}
     if want and notes.is_file():
         texts[f"docs/{notes.name}"] = notes.read_text(encoding="utf-8")
-    out = [m for m in (placeholder(name, text) for name, text in texts.items()) if m]
+    out = [m for m in (placeholder(name, text) for name, text in texts.items()) if m] + bare_placeholders(root)
     head = re.match(r"# What is new in basal (\S+)\n", top)
     if not head or head[1] != want:
         out.append(f"docs/WHATS_NEW.md: the top section is for {head[1] if head else None}, basal/__init__.py has "
