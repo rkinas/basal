@@ -381,8 +381,9 @@ def test_riccati_step_runs_in_a_captured_cuda_graph():
 
 def test_looped_gemma4_moe_fallback_forward_runs_through_graph_backend_capture(tmp_path, monkeypatch):
     """The MoE per-expert fallback (a GPU before sm90; forced here) picks experts on the host, so a CUDA graph capture
-    of the looped Gemma 4 forward fails; capture_blocker says so, and GraphBackend._capture runs it eagerly instead,
-    with the eager answer."""
+    of the looped Gemma 4 forward would fail; capture_blocker says so, and GraphBackend._capture runs it eagerly
+    instead, with the eager answer. (No capture is tried here: a failed capture can leave the context unusable for
+    the tests after it.)"""
     from basal import varloop_graph as vg
     from basal.engine import GraphBackend, _EagerGraph
     from tests import test_varloop as tv
@@ -395,11 +396,6 @@ def test_looped_gemma4_moe_fallback_forward_runs_through_graph_backend_capture(t
     ids = torch.randint(1, 100, (2, 12), device="cuda")
     ro = torch.full((2, 1), 11, device="cuda")
     want = g.forward(ids, ro=ro)
-    with pytest.raises(Exception):  # (what the capture did before)
-        cg = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(cg):
-            g.forward(ids, ro=ro)
-    torch.cuda.synchronize()
     be = object.__new__(GraphBackend)
     be._deferred, be.frozen, be.graphs, be.capture_blocker = None, False, {}, g.capture_blocker()
     eg, _, _, out = be._capture(("p", 2, 12), lambda i, r: g.forward(i, ro=r), ids, ro)
