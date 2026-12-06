@@ -749,22 +749,34 @@ class DiskTier:
     _FLUSH = object()  # a queue item that only empties the trash (flush)
 
     def _writer(self):
+        """The writer thread. A failure past a write's own handling (_write_one: a full disk, a removed directory) is
+        counted and the thread goes on: it ended the thread, the queue then filled with states nobody wrote, and
+        close() at exit waited forever to queue its end marker."""
         while True:
             try:
                 item = self.queue.get(timeout=0.5)
             except queue.Empty:
-                self._empty_trash()
+                self._tidy()
                 continue
             try:
                 if item is None:
-                    self._empty_trash()
+                    self._tidy()
                     return
                 if item is not self._FLUSH:
                     self._write_one(*item)
+            except Exception as e:
+                self.warn("written", e)
             finally:
                 item = None  # (the host copies are released here, not at the next item)
-                self._empty_trash()
+                self._tidy()
                 self.queue.task_done()
+
+    def _tidy(self):
+        """_empty_trash on the writer thread, whose failure is counted, not raised."""
+        try:
+            self._empty_trash()
+        except Exception as e:
+            self.warn("removed", e)
 
     def _write_one(self, key, host, ev, tokens, replaces, start):
         d, name = self._dir(key), self._name(key)

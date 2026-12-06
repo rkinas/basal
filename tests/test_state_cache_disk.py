@@ -1200,3 +1200,33 @@ def test_flush_after_close_returns(tmp_path):
     t.start()
     t.join(5)
     assert not t.is_alive()
+
+
+def test_the_writer_goes_on_after_a_failure_past_a_writes_own_handling(model_dir, tmp_path, monkeypatch):
+    """A failure in the writer thread outside _write_one's own handling (here in indexing a written file) ended the
+    thread: the next states were queued and never written, and with the queue full, close() at exit waited forever
+    to queue its end marker. The failure is counted now and the writer goes on."""
+    import threading
+    root = tmp_path / "states"
+    be = engine(model_dir, root)
+    disk, real = be.state_cache.disk, be.state_cache.disk._add
+    fails = [1]
+
+    def add(*a, **k):
+        if fails:
+            fails.pop()
+            raise RuntimeError("an index that failed")
+        return real(*a, **k)
+    monkeypatch.setattr(disk, "_add", add)
+    rnd = random.Random(31)
+    for s in states(rnd)[:2]:
+        check(be, requests(rnd, s, 1))
+        disk.flush()
+    assert disk.thread.is_alive() and disk.stats()["disk_errors"] == 1 and disk.stats()["disk_writes"] == 1
+    for _ in range(disk.QUEUE + 2):  # (more than the queue holds; the tier drops what does not fit)
+        check(be, requests(rnd, [1] + [rnd.randrange(3, 50) for _ in range(20)], 1))
+    done = threading.Thread(target=disk.close, daemon=True)
+    done.start()
+    done.join(30)
+    assert not done.is_alive()
+    OPEN.pop(str(root), None)
