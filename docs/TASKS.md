@@ -123,6 +123,9 @@ same answer there reads `"automated": {"0.01": null, "0.05": true}`.)
   keyed by their JSON form (`"\"1\""`), and `data` holds the typed value.
 - `fields` and `data` follow the schema's property names: a property named `customer.name` is one key in `data`, not
   `customer` → `name`; a schema where such a name and a nested object give the same path is refused (422).
+- An extract without a `schema` (or with `{}`) asks for one text field, and a schema that is not an object
+  (`{"type": "integer"}`, `{"enum": ["a", "b"]}`, ...) is one field of that kind. Either way the field is at the root:
+  `data` and `fields` hold the one key `""`, and a labelled question's `gold` is `{"": value}`.
 - `string`, `number` and `integer` fields are two decisions, with no text generation: **which line** of the state
   gives the value (a `choice` over the lines, plus "not stated"), then **which span of that line** is exactly the value
   (a `choice` over the line's candidate spans: the parts between separators, the part after a colon, and runs of
