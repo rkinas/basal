@@ -571,3 +571,39 @@ def test_flat_plan_keeps_a_groups_other_roots_apart():
     single = GraphBackend._pack([[1, 5, 9, 12, 10], [1, 5, 9, 13], [1, 5, 2]])
     (_, _, start, prq, se, _), _ = flat_plan([single], [0], pad_id=0)
     assert start.tolist() == [0] * 7 and prq.tolist() == [1, 2, 2, 2, 2, 2, 2]   # (root [1, 5]: unchecked)
+
+
+def test_flat_padding_stays_inside_a_short_context():
+    """A flat graph's row is padded up to its length T, the padding one more prompt from position 0. Its positions ran
+    to the padding's length, past the RoPE table of a model whose context is shorter than the padding (a CUDA
+    device-side assert in the graph; IndexError here). They wrap at the context now, and the prompts read as
+    unpadded. A context longer than the padding keeps the positions as they were."""
+    m = make_bielik("mini")
+    m.config.max_position_embeddings = 16
+    g = LlamaGraph(m, compile=False, merge=True)
+    root = [1, 5, 9, 12, 3, 7]
+    pk1, pk2 = GraphBackend._pack([root + [10, 11], root + [20]]), GraphBackend._pack([[2, 4, 6, 8, 14]])
+    host, slots = flat_plan([pk1, pk2], [0, 1], pad_id=0)
+    A = host[0].shape[1]
+    with torch.no_grad():
+        want = g.forward_flat(*[torch.from_numpy(x) for x in host[:6]], compiled=False)[slots]
+    T, R = A + 40, 8  # (a flat graph of the next length: the padding longer than the context)
+    shapes, _ = flat_plan([pk1, pk2], [0, 1], pad_id=0, T=T, R=R)
+    static = [torch.zeros(x.shape, dtype=torch.long) for x in shapes]
+    out = torch.zeros(R, m.config.hidden_size)
+
+    class Graph:
+        def replay(self):
+            with torch.no_grad():
+                out.copy_(g.forward_flat(*static[:6], compiled=False))
+    be = GraphBackend.__new__(GraphBackend)
+    be.model, be.llama, be.tok, be.dev = m, g, SimpleNamespace(pad_token_id=0), torch.device("cpu")
+    be.graphs, be.two_way, be.pb, be._staging = {("lf", T, R): (Graph(), *static, out)}, None, None, None
+    be._llama_flat_key = lambda n, r: ("lf", T, R)
+    got = be._llama_flat_hidden([pk1, pk2], [0, 1])
+    assert int(static[1].max()) < 16 and torch.allclose(got, want, atol=1e-5)
+    m.config.max_position_embeddings = 4096  # (positions only: the graph's replay is not run)
+    be.__dict__.pop("_max_pos", None)
+    be.graphs[("lf", T, R)] = (SimpleNamespace(replay=lambda: None), *static, out)
+    be._llama_flat_hidden([pk1, pk2], [0, 1])
+    assert static[1][0, A:].tolist() == list(range(40))

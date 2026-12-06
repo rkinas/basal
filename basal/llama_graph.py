@@ -48,11 +48,12 @@ def bidir_layers_of(model_dir):
     return bl
 
 
-def flat_plan(packs, idx, pad_id, T=None, R=None, has_tw=False):
+def flat_plan(packs, idx, pad_id, T=None, R=None, has_tw=False, max_pos=None):
     """Build host numpy metadata for a single-pass Flat SOAM forward of units `idx`:
     Returns ([ids, pos, start, prq, se, ro] (+ [tw] if has_tw), slots).
     Packs arbitrary mixes of single causal prompts, multi-question SOAM tries, two_way prompts, and prefix_bidir
-    units back-to-back in ONE [1, T] row!"""
+    units back-to-back in ONE [1, T] row! The padding up to T is one more prompt from position 0, its positions
+    wrapped at max_pos (the RoPE table's rows: a model with a context shorter than the padding)."""
     import numpy as np
     A = sum(len(packs[k][0]) for k in idx)
     T = T or A
@@ -107,7 +108,7 @@ def flat_plan(packs, idx, pad_id, T=None, R=None, has_tw=False):
             if slots[-1] == len(ro):
                 ro.append(o + i)
         o += m
-    pos[0, A:] = np.arange(T - A)
+    pos[0, A:] = np.arange(T - A) % max_pos if max_pos else np.arange(T - A)
     h_ro = np.zeros(R or len(ro), dtype=np.int64)
     h_ro[: len(ro)] = ro
     tensors = [ids, pos, start, prq, se, h_ro] + ([tw] if tw is not None else [])

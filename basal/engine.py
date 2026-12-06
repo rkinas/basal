@@ -3884,7 +3884,7 @@ class GraphBackend(EagerBackend):
         key = self._llama_flat_key(n, r)
         graph = self.graphs.get(key) if key is not None else None
         T, R = (key[1], key[2]) if graph is not None else (None, None)
-        host, slots = flat_plan(packs, idx, self.tok.pad_token_id, T=T, R=R, has_tw=has_tw)
+        host, slots = flat_plan(packs, idx, self.tok.pad_token_id, T=T, R=R, has_tw=has_tw, max_pos=self._max_pos)
         if graph is not None:
             g, *static, h = graph
             for j, (dst, arr) in enumerate(zip(static, host)):
@@ -3946,7 +3946,8 @@ class GraphBackend(EagerBackend):
                 ok += m
             o += m
         h_cu[len(idx)] = o
-        h_pos[o:] = np.arange(T - o)  # the padding: one more prompt from position 0
+        h_pos[o:] = np.arange(T - o) % (self._max_pos or T)  # the padding: one more prompt from position 0 (within
+        # the RoPE tables of a model whose context is shorter than the padding)
         ids.copy_(self._to_dev(h_ids[None]), non_blocking=True)
         pos.copy_(self._to_dev(h_pos[None]), non_blocking=True)
         cu.copy_(self._to_dev(h_cu), non_blocking=True)

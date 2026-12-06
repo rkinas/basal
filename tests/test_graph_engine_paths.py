@@ -324,3 +324,22 @@ def test_a_short_context_keeps_the_start_up_graphs_inside_the_rope_table(monkeyp
     for (_, b, S, L), (ids, mask, pos, kv) in captured.items():
         assert int(pos.max()) <= context - 1
         assert torch.equal(pos[0], torch.arange(L, L + S).clamp(max=context - 1))
+
+
+@pytest.mark.parametrize("context, wrapped", [(16, True), (8192, False)])
+def test_compact_padding_stays_inside_a_short_context(context, wrapped):
+    """A compact row is padded up to its graph length, the padding one more prompt from position 0. Its positions ran
+    to the padding's length, past the RoPE table of a forward that reads one (Gemma 4's) when the model's context is
+    shorter than the padding. They wrap at the context now; a context longer than the padding keeps them."""
+    T = 48
+    be = GraphBackend.__new__(GraphBackend)
+    be.model = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=context))
+    be.tok, be.dev, be.template, be.readout_layer = SimpleNamespace(pad_token_id=0), torch.device("cpu"), [], False
+    ids, pos, cu, out = (torch.zeros((1, T), dtype=torch.long), torch.zeros((1, T), dtype=torch.long),
+                         torch.zeros(GraphBackend.COMPACT_SEQS + 2, dtype=torch.int32), torch.zeros((1, T, 4)))
+    be._graph_c = lambda n: (SimpleNamespace(replay=lambda: None), ids, pos, cu, out)
+    packs = GraphBackend._pack([[1, 2, 3, 4, 5]]), GraphBackend._pack([[6, 7, 8]])
+    be.COMPACT_LENS = [T]
+    be._compact_hidden(packs, [0, 1])
+    pad = pos[0, 8:].tolist()
+    assert pad == ([x % 16 for x in range(40)] if wrapped else list(range(40)))
