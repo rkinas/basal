@@ -119,6 +119,17 @@ def _owned(st, what, kind):
         raise Foreign(f"{what}: open to other users (mode {stat.S_IMODE(st.st_mode):o})")
 
 
+def resolved_dir(root):
+    """DIR as the kernel resolves it, before anything is made: the directories above its last part through realpath
+    (the symlinks of the parts that exist followed, a ".." over a missing part taken lexically, so NEW/.. with NEW
+    missing makes no NEW), its last part kept as named, so a DIR that is a symlink is still refused, not followed.
+    A last part of ".." is resolved with the rest (LINK/..: the parent of LINK's target, as the kernel opens it)."""
+    p = Path(root).absolute()
+    if p.name in ("", ".."):
+        return Path(os.path.realpath(p))
+    return Path(os.path.realpath(p.parent)) / p.name
+
+
 def check_ancestors(path):
     """The directories above path (symlinks resolved): ValueError for one that others can write without the sticky
     bit (anyone could rename DIR away and put another in its place); -> warnings (one line each) for one its group can
@@ -175,7 +186,7 @@ def preflight(root):
     Nothing is created (a missing DIR is made at start-up, 0700); the warnings of check_ancestors come at start-up."""
     if not supported():
         raise ValueError(POSIX)
-    base = Path(root).absolute()
+    base = resolved_dir(root)
     top = base  # (DIR, or the first part of it that does not exist yet: the directories above it are checked)
     while not os.path.lexists(top.parent) and top.parent != top:
         top = top.parent
@@ -313,7 +324,7 @@ class DiskTier:
         self.device = torch.device(device)
         if not supported():  # (basal-serve refuses it before loading the model: state_disk_supported)
             raise ValueError(POSIX)
-        base = Path(root).absolute()
+        base = resolved_dir(root)
         for d in reversed([p for p in base.parents if not p.exists()]):  # (made 0700, whatever the umask)
             try:
                 os.mkdir(d, 0o700)

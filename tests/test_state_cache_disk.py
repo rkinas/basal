@@ -1423,3 +1423,33 @@ def test_a_dir_ending_in_dotdot_is_the_directory_the_system_resolves(tmp_path):
         assert os.path.samestat(os.fstat(d.base_fd), os.stat(real))
     finally:
         d.close()
+
+
+def test_a_dir_through_dotdot_is_the_one_the_kernel_resolves_and_makes_no_stray_directory(tmp_path):
+    """--state-cache-dir NEW/.. with NEW missing made a stray directory NEW on the way to DIR (each missing parent of
+    the unresolved path was created). DIR is now resolved first: realpath for the parts above its last one (".." over
+    a missing part lexically). LINK/.. still names the parent of LINK's target, as the kernel resolves it, and a DIR
+    that is itself a symlink is still refused, not followed."""
+    import hashlib
+    os.chmod(tmp_path, 0o700)
+    digest = hashlib.sha256(b"sig").hexdigest()[:16]
+    d = state_disk.DiskTier(os.path.join(str(tmp_path), "new", ".."), 1 << 20, "sig", lambda t: b"k", lambda t: [],
+                            lambda n, kv: None)
+    try:
+        assert d.base == tmp_path and (tmp_path / digest).is_dir() and not (tmp_path / "new").exists()
+    finally:
+        d.close()
+    real = tmp_path / "real"
+    (real / "target").mkdir(parents=True, mode=0o700)
+    os.chmod(real, 0o700)
+    (tmp_path / "link").symlink_to(real / "target")
+    d = state_disk.DiskTier(os.path.join(str(tmp_path), "link", ".."), 1 << 20, "sig", lambda t: b"k", lambda t: [],
+                            lambda n, kv: None)
+    try:
+        assert d.base == real and (real / digest).is_dir()
+    finally:
+        d.close()
+    (tmp_path / "dirlink").symlink_to(real)
+    with pytest.raises(ValueError, match="symlink"):
+        state_disk.preflight(str(tmp_path / "dirlink"))
+    assert state_disk.resolved_dir(str(tmp_path / "dirlink")) == tmp_path / "dirlink"
