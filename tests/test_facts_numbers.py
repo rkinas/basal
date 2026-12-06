@@ -56,3 +56,14 @@ def test_whole_durations_and_a_year_are_read_as_before():
     out = facts("Umowa z dnia 1 marca 2025 r. na rok, z wypowiedzeniem w terminie 14 dni i karą 2,5% w 2026 roku.")
     assert out[1:] == ["1 marca 2025 r. + 14 dni (kalendarzowo) = 15 marca 2025 r. (sobota)",
                        "1 marca 2025 r. + 1 rok (kalendarzowo) = 1 marca 2026 r. (niedziela)"], out
+
+
+def test_a_capitalised_spending_verb_is_subtracted_from_the_budget():
+    """"Budżet ... 10 000 zł. Wykorzystano 3 000 zł." gave no remainder, and a capitalised "Wydano" next to a lower-case
+    one a wrong one (10 000 − 2 000 = 8 000 instead of 5 000). The verb is written in lower case, as before."""
+    out = facts("Budżet projektu wynosi 10 000 zł. Wykorzystano 3 000 zł.")
+    assert out[0] == "budżet 10 000,00 zł − wykorzystano 3 000,00 zł = 7 000,00 zł", out
+    out = facts("Budżet projektu wynosi 10 000 zł, na sprzęt wydano 2 000 zł. Wydano też 3 000 zł na szkolenia.")
+    assert out[0] == "budżet 10 000,00 zł − wydano 2 000,00 zł − wydano 3 000,00 zł = 5 000,00 zł", out
+    assert facts("Budżet wynosi 10 000 zł, wykorzystano 3 000 zł.")[0] == (  # (lower case: as before)
+        "budżet 10 000,00 zł − wykorzystano 3 000,00 zł = 7 000,00 zł")

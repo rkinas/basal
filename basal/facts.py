@@ -81,7 +81,8 @@ KURS = re.compile(r"\b[Kk]urs\w*")
 BOUND = re.compile(r"[.;!?](?=\s+[A-ZĄĆĘŁŃÓŚŹŻ„\"(])|\n")
 LABEL = re.compile(ZS + r"?\(?(netto|brutto)\b")
 BUDGET = re.compile(r"\b[Bb]udżet\w*")
-USED = re.compile(r"\b(wykorzystano|wydano|wydatkowano|zużyto|zaangażowano|rozdysponowano)\b")
+# (also capitalised, as a sentence starts: "Wykorzystano 3 000 zł." was skipped; the fact writes the verb in lower case)
+USED = re.compile(r"\b([Ww]ykorzystano|[Ww]ydano|[Ww]ydatkowano|[Zz]użyto|[Zz]aangażowano|[Rr]ozdysponowano)\b")
 UNIT = r"(?:szt\.|sztuk[ia]?|usł\.|godz\.|kg|op\.|opak\.|kpl\.|os\.)"
 PRODUCT = re.compile(r"(?<![\d,])(?<!\d" + ZS + r")(?<!\d\.)\b(\d{1,4})" + ZS + r"?(?:" + UNIT + ZS + r"?)?×" + ZS + r"?(?=\d)")
 TIER = re.compile(r"(?<![\d,])(?<!\d\.)\b(" + AMT + r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?) zł(?: netto| brutto)?(?: za (?:sztukę|szt\.))?(?: przy (?:zamówieniu|zakupie))?"
@@ -325,7 +326,7 @@ def _money(text, covered):
         for u in USED.finditer(text):
             x = first_free(u.end(), 40) if sent(u.start()) in (sent(b["s"]), sent(b["s"]) + 1) else None
             if x and x is not b and x["s"] not in taken:
-                used.append((u.group(1), x))
+                used.append((u.group(1).lower(), x))
                 taken.add(x["s"])
         if used:
             r = b["v"] - sum(x["v"] for _, x in used)
