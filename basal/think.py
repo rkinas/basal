@@ -96,6 +96,7 @@ class Sidecar:
         if bin_dir:  # ninja of FlashInfer's and Triton's builds, when --think-python is another venv's)
             env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
         self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
+        self.log_from = self.log_file.tell()  # (where this start's output begins: every start appends to the log)
         self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
                                      start_new_session=hasattr(os, "killpg"), preexec_fn=_death_signal())
         atexit.register(self.close)
@@ -134,8 +135,15 @@ class Sidecar:
         t0 = time.time()
         while time.time() - t0 < timeout:
             if self.proc and self.proc.poll() is not None:
-                tail = Path(self.log).read_text(errors="replace", encoding="utf-8").splitlines()[-15:]
-                raise SystemExit(f"basal think: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
+                from .chat_sidecar import PORT_TAKEN
+                with open(self.log, "rb") as f:
+                    f.seek(self.log_from)
+                    out = f.read().decode("utf-8", errors="replace")
+                taken = (f": another process took its port ({self.url}) first; start basal-serve again (it takes "
+                         "another free port), or start the vLLM server yourself and give --think-url"
+                         if PORT_TAKEN.search(out) else "")  # (vLLM's own error does not name the port)
+                raise SystemExit(f"basal think: the vLLM server exited ({self.proc.returncode}){taken}:\n"
+                                 + "\n".join(out.splitlines()[-15:]))
             try:
                 if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
                              **env_certs(self.url)).status_code == 200:

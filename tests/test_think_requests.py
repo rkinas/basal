@@ -279,6 +279,41 @@ def test_an_open_server_listing_base_on_the_port_is_refused_and_never_sent_the_k
         servers[0].shutdown()
 
 
+def test_a_vllm_server_that_could_not_take_its_port_stops_the_start_naming_it(tmp_path, monkeypatch):
+    """Another process took the think server's port between basal's pick and vLLM's bind: vLLM exits ("Address
+    already in use") and basal-serve stops before its own model loads, as it did, now naming the port and what to do
+    (vLLM's error names no port). The log is appended to by every start: an earlier start's taken port is not this
+    one's."""
+    log = tmp_path / "vllm.log"
+
+    class Proc:
+        def __init__(self, cmd, stdout=None, **_):
+            stdout.write(self.output.encode())
+            stdout.flush()
+            self.returncode = 1
+
+        def poll(self):
+            return 1
+    monkeypatch.setattr(T.subprocess, "Popen", Proc)
+    monkeypatch.setattr(T.atexit, "register", lambda f: None)
+    monkeypatch.setattr(T, "on_hard_exit", lambda f: None)
+    Proc.output = "Traceback (most recent call last):\nOSError: [Errno 98] Address already in use\n"
+    car = T.Sidecar("model", log=str(log))
+    with pytest.raises(SystemExit, match=re.escape(f"another process took its port ({car.url}) first")) as e:
+        car.wait_ready(timeout=10)
+    assert "--think-url" in str(e.value) and "Address already in use" in str(e.value)
+    car.proc = None  # (no process to end: only the log is closed)
+    car.close()
+    Proc.output = "RuntimeError: CUDA out of memory\n"  # (the next start fails for another reason)
+    car = T.Sidecar("model", log=str(log))
+    with pytest.raises(SystemExit) as e:
+        car.wait_ready(timeout=10)
+    assert "out of memory" in str(e.value) and "Address already in use" not in str(e.value)
+    assert "took its port" not in str(e.value)
+    car.proc = None
+    car.close()
+
+
 @pytest.mark.parametrize("flag,bad", [("--think-memory", "0"), ("--think-memory", "1"), ("--think-memory", "nan"),
                                       ("--think-memory", "inf"), ("--think-tokens", "0"), ("--think-max-len", "0"),
                                       ("--chat-max-len", "0")])
