@@ -316,16 +316,23 @@ class Navigator:
 
     def cap(self, pool, rank_of, keep=()):
         """The passages of each judged page within its rank's allowance (final "per_page"); a page ranked beyond the
-        last bound adds none; passages without a judged ancestor and pinned passages (keep) are kept."""
+        last bound adds none; passages without a judged ancestor and pinned passages (keep) are kept. The page is the
+        passage's page (kind "page") when it was judged; else (a tree without pages, a page level that needed no
+        request) its nearest judged ancestor stands for it. (A judged section stood for its page: per_page counted per
+        section, by its rank among the sections.)"""
         keep = {leaf for pinned in keep for leaf in self.tree.iter_leaves(pinned)}
-        out, used = [], {}
+        nodes, out, used = self.tree.nodes, [], {}
         for x in pool:
             if x in keep:
                 out.append(x)
                 continue
-            p = self.tree.nodes[x].get("parent")
-            while p is not None and p not in rank_of:
-                p = self.tree.nodes[p].get("parent")
+            p = nodes[x].get("parent")
+            while p is not None and nodes[p].get("kind") != "page":
+                p = nodes[p].get("parent")
+            if p is None or p not in rank_of:
+                p = nodes[x].get("parent")
+                while p is not None and p not in rank_of:
+                    p = nodes[p].get("parent")
             if p is None:
                 out.append(x)
                 continue

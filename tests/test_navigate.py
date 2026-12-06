@@ -269,6 +269,26 @@ def test_nodes_without_a_kind_and_of_kind_item_are_both_asked():
     assert sorted(len(q["candidates"]) for q in c.bodies[0]["questions"].values()) == [1, 2]
 
 
+def test_per_page_follows_the_pages_rank_when_sections_are_judged():
+    """per_page bounds a page's passages by the page's rank (docs/NAVIGATE.md). When the sections were judged too, it
+    counted per section by the section's rank among all sections: the top page lost the passages of its low-ranked
+    section, and the second page kept one passage per section."""
+    nodes = [{"id": "p1", "parent": None, "kind": "page", "title": "Passport", "text": "Passport renewal"},
+             {"id": "p2", "parent": None, "kind": "page", "title": "Visa", "text": "Visa for travel"},
+             {"id": "s1", "parent": "p1", "kind": "section", "title": "Fees", "text": "Passport fees"},
+             {"id": "s2", "parent": "p1", "kind": "section", "title": "Hours", "text": "Opening hours"},
+             {"id": "s3", "parent": "p2", "kind": "section", "title": "Rules", "text": "Visa passport rules"},
+             {"id": "s4", "parent": "p2", "kind": "section", "title": "Contact", "text": "Contact"}]
+    nodes += [{"id": f"{s}#{n}", "parent": s, "kind": "passage", "text": f"{t} {n}."}
+              for s, t in (("s1", "Fees"), ("s2", "Hours"), ("s3", "Rules"), ("s4", "Contact")) for n in (1, 2)]
+    nav = Navigator(Client(passport), Tree(nodes), levels=[{"keep": 10, "min_p": 0.0}],  # (min_p: every level judged)
+                    final={"top": 0, "per_page": [[1, 0], [2, 1]]})
+    r = nav.search("How do I renew my passport?", k=20)
+    assert r["stages"][0]["requests"] and r["stages"][1]["requests"]  # pages and sections were judged
+    got = sorted(h["id"] for h in r["passages"])
+    assert got == ["s1#1", "s1#2", "s2#1", "s2#2", "s3#1"]  # every passage of the top page, the first of the second
+
+
 def test_a_last_stage_over_split_at_ends_with_a_message(tmp_path, monkeypatch):
     """search --split-at N with a last stage over N passages (the default last stage, a choice, takes this path) was a
     ValueError traceback; it ends with the refusal's message, for one query and for --queries (naming the line)."""
