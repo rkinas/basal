@@ -342,7 +342,7 @@ Each refusal names what to use instead.
 - Requests that end within a few tokens of the model's context limit no longer fail in the graph engine's second pass.
 - `--attn cudnn` no longer switches PyTorch's attention backends for the whole process while a request runs.
 - Qwen3.5 on the graph engine: out of memory while continuing a cached state, the state runs again instead of the
-  request failing.
+  request failing; it counts no prefix hit, and replaces the cache entry it extends.
 - `--state-cache-dir`: the signature also covers `--llama-graph`, a looped model's settings and settings files, and
   `--fp8-accum`, so state files written by earlier versions are computed once again. A state larger than
   `--state-cache-disk-gb` is not written (`basal_state_cache_disk_write_drops_total`), and a state saved again while
@@ -449,9 +449,9 @@ Each refusal names what to use instead.
   signature (existing disk caches miss once), and the disk tier hashes every weight file whole, so start-up reads the
   weights once more. A second server on the same directory runs without the tier until the first stops, then takes it
   and says so. Short Gemma 4 states are read back instead of deleted, a file the model cannot use leaves the next
-  shorter one to try, misplaced tensor data counts as damage, and the writer goes on after a failure. The
-  `--state-cache-disk-gb` budget covers every file in the directory: files of other signatures in directories no server
-  holds are removed first, oldest first.
+  shorter one to try, misplaced tensor data counts as damage, and the writer goes on after a failure. `NEW/..` with NEW
+  missing makes no stray NEW directory. The `--state-cache-disk-gb` budget covers every file in the directory: files of
+  other signatures in directories no server holds are removed first, oldest first.
 - `--llama-graph on` or `--lean` with `--state-cache-gb`: a Llama model with a context below 8,192 tokens starts (its
   graph grid ends at the context), and the padding of flat or compact rows stays inside a short context's RoPE table;
   both hit a device-side assert. `--llama-graph on` keeps one copy of a ModelOpt FP8 checkpoint's merged projections,
@@ -474,6 +474,8 @@ Each refusal names what to use instead.
   launched"), and `basal-prepare` with several flag sets keeps every set's configs.
 - `--mode vllm --vllm-overlap on`: a failed engine start no longer leaves its event-loop thread running (library and
   basal-bench callers). A torch without its private Inductor cache module no longer stops the start.
+- `BASAL_DEVICE=cuda:N` makes that GPU the current device at start-up, so the CUDA graph engines and every capability
+  check use it, not GPU 0; an index beyond the host's GPUs stops the start with a message naming BASAL_DEVICE.
 - Library callers: an engine's refusal at construction is also a ValueError. The exit, MPS and GGUF backends run one
   call at a time on their own and let a request's media go when it ends; the Qwen3.5 graph engine refuses `lane()`; an
   unreadable basal.json raises in `bidir_layers_of`; `BlockLinear.part` refuses a part off its blocks; an eager engine
@@ -544,21 +546,28 @@ Each refusal names what to use instead.
   Host or Origin header, and takes another allowed name's page only as the request's own site; a server on https takes
   no plain-http page of its host for one of its own site. With `--cors-origins`, the preflight allows DELETE too (a
   browser MCP client can end its `/mcp` session), and browsers may read Retry-After and x-basal-cache.
+- An Origin of this machine on another port is another site: it passes only as the server's own site (scheme, host and
+  port, on any name the Host check takes) or through `--cors-origins`, on basal-serve and basal-router. A local web app
+  on another port could make a loopback server without keys act. `localhost.` and other loopback names with a trailing
+  dot are loopback, so `--host localhost.` gets the Host check.
 - `/ui`: with `--api-keys`, a client key sees only its own recent requests (an admin key sees all), and a request's
-  owner is its key, not the key's name. The pages' content security policy lets only their own scripts run. The
-  configuration view hides a password inside a composite value and keeps an IPv6 host's brackets; `--ui full` keeps a
-  multipart request as its JSON with each file's type and size; `--chat-classify` decisions show on the page. basal-viz
-  serves its page with the UI's security headers, and its `/api/explain` checks a body as basal-serve does.
+  owner is its key, not the key's name. `--chat-vllm-args` is shown on `/ui/state` only to an admin key (any other reads
+  "(set)"). The pages' content security policy lets only their own scripts run. The configuration view hides a password
+  inside a composite value and keeps an IPv6 host's brackets; `--ui full` keeps a multipart request as its JSON with
+  each file's type and size; `--chat-classify` decisions show on the page. basal-viz serves its page with the UI's
+  security headers, and its `/api/explain` checks a body as basal-serve does.
 - basal-router: only a replica it cannot reach leaves rotation, and a refused connection goes once to another ready
   replica instead of a 502; a request it cannot send on answers 400; a replica that breaks a call mid-way answers 502
   and stays until its next `/health` poll; a body over a replica's own limit answers 413, not 502; `--gpus` replicas get
   the router's `--max-body-mb`; serving starts after the first poll; a relayed stream cancelled at shutdown gives the
-  replica's connection back. Cascade, blend and gated sub-requests are sent in UTF-8; a `--fallback` answer with
-  malformed logprobs is kept without probabilities instead of a 500; a question whose next cascade level is down, or did
-  not answer it, still goes to the `--fallback` LLM; one whose `ask_if` fails on the final answers leaves the cascade
-  and fallback lists and is not counted as answered. Decision rules read with one client's key are not answered to
-  another's, and `--route` compares the rules of the request's own pool. The `--ui` page is behind the Host check, and a
-  network bind without `--api-keys` warns.
+  replica's connection back, and a relayed chat stream the replica breaks mid-way counts as its failed call. Cascade,
+  blend and gated sub-requests are sent in UTF-8; a `--fallback` answer with malformed logprobs is kept without
+  probabilities instead of a 500; a question whose next cascade level is down, or did not answer it, still goes to the
+  `--fallback` LLM; one whose `ask_if` fails on the final answers leaves the cascade and fallback lists and is not
+  counted as answered, nor is a fallback call for it counted in `/metrics`. The router's page records the chat
+  completions it relays. Decision rules read with one client's key are not answered to another's, and `--route` compares
+  the rules of the request's own pool. The `--ui` page is behind the Host check, and a network bind without `--api-keys`
+  warns.
 - The clients of a server on this machine skip the proxy and still verify https with SSL_CERT_FILE / SSL_CERT_DIR, as in
   3.0.3; 0.0.0.0, `localhost.` and `127.1` count as this machine too (basal and basal-sdk). The container's health check
   and the examples skip HTTP_PROXY for a local server.
@@ -725,6 +734,8 @@ Each refusal names what to use instead.
 - Python SDK: a noul answer without a probability is a ServerError that fail_open answers, and a 503 ENGINE_STALLED
   raises EngineStalled, not OutOfMemory. Both clients know an AVIF or HEIF / HEIC image given as bytes without a file
   name, or as an untyped Blob.
+- Presets: a preset tool ignores the questions an agent passes anyway, and the TypeScript presets read a structured
+  state as its JSON text.
 - basal-sdk's wheel and sdist and basal-client's package include LICENSE and NOTICE, and basal-sdk's wheel ships
   py.typed. The PyPI pages of basal-engine and basal-sdk link the repository, the docs, this file and the issues, and
   carry classifiers and keywords; basal-client carries keywords on npm.
