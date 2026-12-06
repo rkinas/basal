@@ -484,13 +484,18 @@ def facts(text):
             k = 1 + Decimal(r) / 100
             kk = str(k).replace(".", ",")
             try:
-                line = f"{_pl_amount(x)} × {kk} = {_pl_amount(x * k)}; {_pl_amount(x)} ÷ {kk} = {_pl_amount(x / k)}"
+                with localcontext() as c:  # (exact to the grosz: at the default 28 digits an amount of about 24
+                    c.prec = 120  # digits or more was rounded, 999...9 × 1,23 written as 1 230 000...000,00 zł)
+                    gross, net = x * k, x / k
+                line = f"{_pl_amount(x)} × {kk} = {_pl_amount(gross)}; {_pl_amount(x)} ÷ {kk} = {_pl_amount(net)}"
             except ArithmeticError:  # an amount of about 58 digits or more cannot be written to the grosz: no fact
                 continue  # for it, rather than an HTTP 500
             lines.append(line)
             covered.add(x)
     try:
-        calc, comps = _money(text, covered)
+        with localcontext() as c:  # (exact to the grosz, as the VAT lines: their gross amounts are compared here)
+            c.prec = 120
+            calc, comps = _money(text, covered)
     except ArithmeticError:  # (as above: no money fact for such a state, rather than an HTTP 500)
         calc, comps = [], []
     room = max(0, MAX_TOTAL - len(lines))
