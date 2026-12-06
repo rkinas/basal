@@ -1079,3 +1079,79 @@ def test_unbound_local_weights_cannot_certify_by_folder_name(tmp_path):
     assert calibration_mismatch({"thresholds": cal["thresholds"]}, tmp_path.name, tmp_path) is not None
     cal["fitted_on"]["model_content"] = model_content_id(tmp_path)
     assert calibration_mismatch(cal, tmp_path.name, tmp_path) is None
+
+
+def tier(tmp_path, budget=1 << 20):
+    keyfn = StateCache(1 << 20).key
+    return state_disk.DiskTier(tmp_path / "states", budget, "sig", keyfn, lambda t: [], lambda n, kv: None), keyfn
+
+
+def test_a_state_saved_again_while_queued_keeps_the_file_it_replaces_until_it_is_written(tmp_path):
+    """save(k, replaces=r) for a state k still queued removed r's file at once: if k's write then failed, neither file
+    was on disk. r goes once k is written, and stays when k's write fails."""
+    d, keyfn = tier(tmp_path)
+    kv = [(torch.ones(1, 3, 2), torch.ones(1, 3, 2))]
+    r, k = keyfn([1, 2]), keyfn([1, 2, 3])
+    assert d.save(r, [(torch.ones(1, 2, 2), torch.ones(1, 2, 2))], [1, 2])
+    d.flush()
+    for fails in (True, False):
+        gate, write = __import__("threading").Event(), d._write
+        d._write = lambda *a: (gate.wait(5), (_ for _ in ()).throw(OSError(5, "I/O error")) if fails else write(*a))[1]
+        assert d.save(k, kv, [1, 2, 3])                 # queued (its write waits for the gate)
+        assert d.save(k, kv, [1, 2, 3], replaces=r)     # again, while queued, now replacing r
+        assert d.has(r)                                 # (not before k is on disk)
+        gate.set()
+        d.flush()
+        d._write = write
+        assert d.has(r) is fails and d.has(k) is not fails
+        assert (d.load(r) is not None) is fails
+    d.close()
+
+
+def test_a_state_larger_than_the_budget_is_not_written(tmp_path):
+    """A state larger than --state-cache-disk-gb was written, then evicted at once, every time it was computed again;
+    it is dropped before the write (counted), and the file it would replace is kept."""
+    d, keyfn = tier(tmp_path, budget=4096)
+    small = [(torch.ones(1, 2, 2), torch.ones(1, 2, 2))]
+    big = [(torch.ones(1, 512, 2), torch.ones(1, 512, 2))]  # (8 KiB)
+    r, k = keyfn([1, 2]), keyfn([1, 2] + [3] * 510)
+    assert d.save(r, small, [1, 2])
+    d.flush()
+    written = []
+    write = d._write
+    d._write = lambda *a: written.append(a[1]) or write(*a)
+    assert d.save(k, big, [1, 2] + [3] * 510, replaces=r) is False
+    d.flush()
+    assert written == [] and d.has(r) and not d.has(k) and d.stats()["disk_write_drops"] == 1
+    d.close()
+
+
+def test_a_huge_shape_in_a_header_is_a_damaged_file(tmp_path):
+    """A header whose shape's product overflows 64 bits (2**32 * 2**32: 0 in numpy) passed the size check for no data,
+    then failed with another error, so the damaged file was kept; it is a content check, and the file goes."""
+    d, keyfn = tier(tmp_path)
+    k = keyfn([1, 2, 3])
+    assert d.save(k, [(torch.ones(1, 3, 2), torch.ones(1, 3, 2))], [1, 2, 3])
+    d.flush()
+    (f,) = d.root.glob("*/*.state")
+    header, data = header_of(f)
+    header["k.0"].update(shape=[2 ** 32, 2 ** 32], data_offsets=[0, 0])
+    header["v.0"]["data_offsets"] = [0, header["v.0"]["data_offsets"][1] - header["v.0"]["data_offsets"][0]]
+    md = header["__metadata__"]
+    md["digests"] = json.dumps([state_disk._digest(memoryview(b"")), json.loads(md["digests"])[1]])
+    rewrite(f, header, data[len(data) // 2:])
+    assert d.load(k) is None and not d.has(k)  # (forgotten: the writer removes it)
+    d.flush()
+    assert not f.exists()
+    d.close()
+
+
+def test_flush_after_close_returns(tmp_path):
+    """flush() on a closed tier waited for ever (its writer gone, nobody took the marker)."""
+    import threading
+    d, _ = tier(tmp_path)
+    d.close()
+    t = threading.Thread(target=d.flush, daemon=True)
+    t.start()
+    t.join(5)
+    assert not t.is_alive()

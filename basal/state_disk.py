@@ -47,6 +47,7 @@ tier keeps at most budget_bytes of files, least recently used out first (a file 
 that order)."""
 import hashlib
 import json
+import math
 import os
 import queue
 import stat
@@ -335,6 +336,7 @@ class DiskTier:
         self.entries, self.index, self.lock = OrderedDict(), {}, threading.Lock()  # key -> (size, tokens, blocks)
         self.loads = self.prefix_loads = self.writes = self.write_drops = self.errors = self.evictions = 0
         self.closed, self.pending, self.cancelled, self.oversize = False, set(), set(), False
+        self.also = {}  # key queued -> the other keys its file replaces once written (saved again while queued)
         self.trash, self.touch = [], []  # keys whose files the writer removes / touches (read: recently used)
         self.warned = set()  # the kinds of failure printed once already (warn)
         self.last_stats = None
@@ -656,10 +658,13 @@ class DiskTier:
                     self._forget(replaces)
                 return True
             self.cancelled.discard(key)
-            if key in self.pending:
+            if key in self.pending:  # (the file it replaces goes once this one is written: a failed write keeps it)
                 if replaces is not None and replaces != key:
-                    self._delete(replaces)
+                    self.also.setdefault(key, set()).add(replaces)
                 return True
+            if size > self.budget:  # (written, it would be evicted at once: every time it is computed again)
+                self.write_drops += 1
+                return False
             if self.queue.full():
                 self.write_drops += 1
                 return False
@@ -762,6 +767,7 @@ class DiskTier:
             with self.lock:
                 self.pending.discard(key)
                 self.cancelled.discard(key)
+                self.also.pop(key, None)
                 if start is not None:
                     self.regions.popleft()
                 else:
@@ -779,6 +785,7 @@ class DiskTier:
             self.warn("synced to disk with its directory", e)
         with self.lock:
             self.pending.discard(key)
+            also = self.also.pop(key, ())
             if start is not None:
                 self.regions.popleft()
             else:
@@ -789,8 +796,8 @@ class DiskTier:
                 return
             if key in self.trash:  # (its earlier file, forgotten before this one was stored: the name holds this one)
                 self.trash = [k for k in self.trash if k != key]
-            if replaces is not None and replaces != key:
-                self._forget(replaces)
+            for r in sorted({replaces, *also} - {None, key}):
+                self._forget(r)
             self._add(key, written, tokens, self.blocksfn(tokens))
             self.writes += 1
             self._evict()
@@ -820,7 +827,7 @@ class DiskTier:
                         h = header[f"{x}.{i}"]
                         dt = BY_NAME.get(h.get("dtype"))
                         shape, (a, b) = [int(s) for s in h["shape"]], [int(o) for o in h["data_offsets"]]
-                        n = int(np.prod(shape)) if shape else 1
+                        n = math.prod(shape)  # (Python integers: a header's huge shape cannot overflow)
                         if dt is None or min(shape, default=0) < 0 or not 0 <= a <= b <= end \
                                 or b - a != n * torch.empty((), dtype=dt).element_size():
                             raise ValueError(f"{name}: {x}.{i}: dtype, shape or data offsets")
@@ -915,9 +922,14 @@ class DiskTier:
         self._forget(key)
 
     def flush(self):
-        """Waits until every queued write is on disk and the writer has emptied the trash."""
+        """Waits until every queued write is on disk and the writer has emptied the trash (at once on a closed tier:
+        close wrote them, and its writer would never take the marker)."""
+        if self.closed:
+            return
         self.queue.put(self._FLUSH)
-        self.queue.join()
+        with self.queue.all_tasks_done:  # (queue.join, but not past the writer's end: closed meanwhile)
+            while self.queue.unfinished_tasks and self.thread.is_alive():
+                self.queue.all_tasks_done.wait(0.5)
 
     def close(self):
         """Writes what is queued, then stops the writer and closes the directories (releasing the lock); later saves
