@@ -635,3 +635,42 @@ def test_riccati_step_reads_nothing_on_the_host_and_settles_each_token_alone(mon
     assert torch.equal(out[0], h_cand[0]) and torch.equal(alone[0], h_cand[0])
     assert torch.equal(d[0], d_alone[0]) and torch.equal(d[0], h_cand[0] - h_prev[0])
     assert not torch.equal(out[1], h_cand[1])  # (row 1 is damped, as before)
+
+
+def test_looped_gemma4_forwards_that_read_on_the_host_say_so(tmp_path, monkeypatch):
+    """GraphBackend captures a looped Gemma 4 model's fixed-pass forwards on first use when prefix sharing is on (no
+    V6/V7 controller): the pass-2 suffix graphs and the shared roots. Its MoE layers' per-expert fallback (a GPU before
+    sm90, or FP8 experts before sm89) picks the experts on the host (torch.unique, .item()), which a capture cannot
+    run, and the first such request failed. The graph says why (capture_blocker), and GraphBackend runs those forwards
+    without a graph. (On the CPU every MoE layer runs the fallback; a dense model has none.)"""
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "moe", n_layers=8, D=64, awaken=True)
+    g = vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True)
+    assert "per-expert fallback" in g.capture_blocker()
+    monkeypatch.setattr(vg.vk, "_can_grouped_mm", lambda *a: True)
+    assert g.capture_blocker() is None
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "dense", n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    monkeypatch.setattr(vg.vk, "_can_grouped_mm", lambda *a: False)
+    assert vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True).capture_blocker() is None
+
+
+def test_graph_backend_runs_a_forward_it_cannot_capture_without_a_graph():
+    """GraphBackend._capture with a capture_blocker: the forward runs eagerly and is kept for its shape (as on a
+    serving lane), instead of a capture that fails on the forward's host read."""
+    from basal.engine import GraphBackend, _EagerGraph
+
+    be = object.__new__(GraphBackend)
+    be._deferred, be.frozen, be.graphs = None, False, {}
+    be.capture_blocker = "its MoE layers run the per-expert fallback here"
+    x = torch.arange(4.0)
+    calls = []
+
+    def fn(t):
+        calls.append(1)
+        return t * 2
+    g, static, out = be._capture(("p", 1, 4), fn, x)
+    assert isinstance(g, _EagerGraph) and torch.equal(out, x * 2)
+    x += 1
+    g.replay()
+    assert torch.equal(out, x * 2) and len(calls) == 2

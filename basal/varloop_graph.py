@@ -1603,6 +1603,25 @@ class VarLoopGemma4Graph:
             return vk.gemma4_rms(x, w, eps)
         return _gemma4_rms_ref(x, w, eps)
 
+    def capture_blocker(self) -> str | None:
+        """Why the fixed-pass forwards (forward, forward_suffix: GraphBackend captures them on first use when prefix
+        sharing is on) read values on the host, which a CUDA graph capture cannot do, or None. GraphBackend runs them
+        without a graph then."""
+        if not self._has_moe:
+            return None
+        dev = self.lm.embed_tokens.weight.device
+        x = torch.empty((1, self.cfg.hidden_size), dtype=self.dtype, device=dev)
+        for P, C in self.args:
+            if not C.has_moe:
+                continue
+            fe = P.get("experts_fp8")
+            if not (vk._can_grouped_fp8_mm(x, fe) and vk.prepare() if fe is not None
+                    else vk._can_grouped_mm(x, P["experts_gu"])):
+                return ("its MoE layers run the per-expert fallback here (the grouped kernels need "
+                        + ("an sm89+ GPU for FP8 experts" if fe is not None else "an sm90+ GPU and torch._grouped_mm")
+                        + "), which picks the experts on the host")
+        return None
+
     def signature_options(self) -> dict | None:
         """Canonical sorted dict of active effective VarLoop settings for decision_rules signature, else None."""
         c = self.rt_cfg

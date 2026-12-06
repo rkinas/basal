@@ -2240,6 +2240,7 @@ class GraphBackend(EagerBackend):
     stream = None                 # a lane's own CUDA stream (lane(); None: every thread's current stream)
     _is_lane = False              # a copy made by lane() (it keeps its backend's one_forward)
     frozen = False                # a serving lane: a graph missing at run time runs eagerly instead of being captured
+    capture_blocker = None        # why the looped Gemma 4 forwards read on the host (no capture: they run eagerly)
     state_cache_off = False       # --state-cache-gb given but not used (state_cache_used): requests are not cut
     state_cache_match = "prefix"   # whole: reuse identical roots only
     state_cache_lock = False      # --state-cache-lock on: cached states continued under _launch (_extend_states)
@@ -2552,6 +2553,7 @@ class GraphBackend(EagerBackend):
             self.flex = False
             self.fwd = self.varloop_graph.forward
             self.fwd_sfx = self.varloop_graph.forward_suffix
+            self.capture_blocker = self.varloop_graph.capture_blocker()
         else:
             stream = None
             if self.quant_load == "cpu":
@@ -3311,9 +3313,12 @@ class GraphBackend(EagerBackend):
                     self._cold.add(key)
                 self._deferred[key] = (fn, static)
             return None
-        if self.frozen:  # a capture would collide with the other lanes' work on the GPU: the forward runs eagerly,
-            with self._eager_lock:  # kept for the shape; its first run one lane at a time (torch.compile is not
-                eager = _EagerGraph(fn, static)  # thread-safe)
+        # (a lane: a capture would collide with the other lanes' work on the GPU; capture_blocker: the forward reads
+        # on the host, which a capture cannot do. The forward runs eagerly, kept for the shape; its first run one lane
+        # at a time, as torch.compile is not thread-safe)
+        if self.frozen or self.capture_blocker:
+            with self._eager_lock:
+                eager = _EagerGraph(fn, static)
             self.graphs[key] = (eager, *static, eager.out)
             return self.graphs[key]
         self._warm_up(fn, static)
