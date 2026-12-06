@@ -1153,3 +1153,74 @@ def test_metal_rope_kernels_refuse_an_inv_freq_shorter_than_half_the_head():
         mx.eval(call(full))
         with pytest.raises(ValueError, match=name):
             call(short)
+
+
+def test_metal_attention_kernels_give_a_key_scored_minus_infinity_zero_weight():
+    """A key whose score q.k overflows float32 to -inf (here q 1e20 and k -1e20 in one dimension) gets zero weight in
+    MLX's attention. The online softmax of past_kv_attn, past_kv_readout_attn, readout_attn and suffix_soam_attn
+    started each simdgroup at m = -inf, so such a key first in its loop gave exp(-inf - -inf) = NaN and the output was
+    NaN. Each kernel now skips the key (flat_soam_attn already did); finite scores are read as before."""
+    mx = pytest.importorskip("mlx.core")
+    import numpy as np
+
+    from basal import mlx_attn_kernels as ma
+
+    rng = np.random.default_rng(0)
+    H, Hkv, D = 4, 2, 64
+    r, scale = H // Hkv, D ** -0.5
+
+    def ref(qv, K, V, keep):  # attention of one query over the keys kept (the overflowing key has zero weight)
+        K, V = K[keep].astype(np.float64), V[keep].astype(np.float64)
+        s = K @ qv.astype(np.float64) * scale
+        p = np.exp(s - s.max())
+        return (p / p.sum()) @ V
+
+    def close(got, want, what):
+        got = np.array(got)
+        assert not np.isnan(got).any(), f"{what}: NaN"
+        assert np.abs(got - want).max() < 1e-4, what
+
+    # past_kv_attn / past_kv_readout_attn: 2 rows of 3 tokens over 8 past keys; past key `bad` overflows
+    B, S, P = 2, 3, 8
+    for bad in (0, 3):
+        q = rng.normal(size=(B, S, H, D)).astype(np.float32)
+        kc, vc = (rng.normal(size=(B, S, Hkv, D)).astype(np.float32) for _ in range(2))
+        pk, pv = (rng.normal(size=(1, Hkv, P, D)).astype(np.float32) for _ in range(2))
+        q[..., 0], kc[..., 0], pk[..., 0] = 1e20, 0.0, 0.0  # (q's 1e20 meets a zero in every other key)
+        pk[0, :, bad, 0] = -1e20
+        out = ma.past_kv_attn(*(mx.array(x) for x in (q, kc, vc, pk, pv)), scale)
+        ro = ma.past_kv_readout_attn(mx.array(q[:, -1]), mx.array(kc), mx.array(vc), mx.array(pk), mx.array(pv),
+                                     mx.array([S - 1] * B, dtype=mx.int32), scale)
+        want = np.zeros((B, S, H, D))
+        for b in range(B):
+            for s in range(S):
+                for h in range(H):
+                    K = np.concatenate([pk[0, h // r], kc[b, : s + 1, h // r]])
+                    V = np.concatenate([pv[0, h // r], vc[b, : s + 1, h // r]])
+                    want[b, s, h] = ref(q[b, s, h], K, V, [j for j in range(len(K)) if j != bad])
+        close(out, want, f"past_kv_attn, key {bad}")
+        close(ro, want[:, -1], f"past_kv_readout_attn, key {bad}")
+
+    # readout_attn / suffix_soam_attn / flat_soam_attn: a 40-token prefix and 3 branches of 12; token 0 overflows
+    P, nq, slen = 40, 3, 12
+    T = P + nq * slen
+    seg_l = [0] * P + [s for s in range(1, nq + 1) for _ in range(slen)]
+    bstart_l = [P + (s - 1) * slen for s in range(1, nq + 1) for _ in range(slen)]
+    q = rng.normal(size=(T, H, D)).astype(np.float32)
+    k, v = (rng.normal(size=(T, Hkv, D)).astype(np.float32) for _ in range(2))
+    q[..., 0], k[..., 0] = 1e20, 0.0
+    k[0, :, 0] = -1e20
+    want = np.zeros((T, H, D))
+    for i in range(1, T):  # (token 0 sees only itself: no key with a weight)
+        keep = [j for j in range(1, i + 1) if seg_l[j] in (0, seg_l[i])]
+        for h in range(H):
+            want[i, h] = ref(q[i, h], k[:, h // r], v[:, h // r], keep)
+    grp, seg = mx.zeros((T,), dtype=mx.int32), mx.array(seg_l, dtype=mx.int32)
+    ro_idx = [P + s * slen - 1 for s in range(1, nq + 1)]
+    qa, ka, va = mx.array(q), mx.array(k), mx.array(v)
+    close(ma.readout_attn(qa[mx.array(ro_idx)], ka, va, mx.array(ro_idx, dtype=mx.int32), grp, seg, scale),
+          want[ro_idx], "readout_attn")
+    close(ma.suffix_soam_attn(qa[P:], ka, va, mx.array(bstart_l, dtype=mx.int32), P, scale), want[P:],
+          "suffix_soam_attn")
+    bb = ma.compute_block_bounds([0] * T, seg_l)
+    close(ma.flat_soam_attn(qa, ka, va, grp, seg, bb, scale)[1:], want[1:], "flat_soam_attn")

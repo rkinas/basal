@@ -509,6 +509,9 @@ _READOUT_SPLITK_SRC = r"""
             dot += q_reg[e] * float(k[kv_base + e]);
         }
         dot = simd_sum(dot) * scale;
+        // A score that overflows to -inf gets zero weight, as in MLX's attention (the online softmax below
+        // would compute exp(-inf - -inf) = NaN while no finite key came before it). Finite scores: unchanged.
+        if (dot == -INFINITY) continue;
 
         float m_new = metal::max(m_s, dot);
         float alpha = (m_s > -INFINITY) ? metal::exp(m_s - m_new) : 0.0f;
@@ -733,6 +736,7 @@ _SUFFIX_SOAM_SRC = r"""
                     dot += q_reg[e] * float(K_smem[sm_off + e]);
                 }
                 dot = simd_sum(dot) * scale;
+                if (dot == -INFINITY) continue;
                 float m_new = metal::max(m_i, dot);
                 float alpha = (m_i > -INFINITY) ? metal::exp(m_i - m_new) : 0.0f;
                 float p = metal::exp(dot - m_new);
@@ -757,6 +761,7 @@ _SUFFIX_SOAM_SRC = r"""
                 dot += q_reg[e] * float(k_all[kv_off + e]);
             }
             dot = simd_sum(dot) * scale;
+            if (dot == -INFINITY) continue;
             float m_new = metal::max(m_i, dot);
             float alpha = (m_i > -INFINITY) ? metal::exp(m_i - m_new) : 0.0f;
             float p = metal::exp(dot - m_new);
@@ -879,6 +884,7 @@ _PAST_KV_ATTN_SRC = r"""
                 float dot = 0.0f;
                 for (uint e = 0; e < ELEMS; ++e) dot += q_reg[e] * float(K_smem[sm_off + e]);
                 dot = simd_sum(dot) * scale;
+                if (dot == -INFINITY) continue;
                 float m_new = metal::max(m_i, dot);
                 float alpha = (m_i > -INFINITY) ? metal::exp(m_i - m_new) : 0.0f;
                 float p = metal::exp(dot - m_new);
@@ -897,6 +903,7 @@ _PAST_KV_ATTN_SRC = r"""
             float dot = 0.0f;
             for (uint e = 0; e < ELEMS; ++e) dot += q_reg[e] * float(k_cur[kv_off + e]);
             dot = simd_sum(dot) * scale;
+            if (dot == -INFINITY) continue;
             float m_new = metal::max(m_i, dot);
             float alpha = (m_i > -INFINITY) ? metal::exp(m_i - m_new) : 0.0f;
             float p = metal::exp(dot - m_new);
@@ -949,6 +956,7 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
             uint off = pk_head_base + kj * D;
             for (uint e = 0; e < ELEMS; ++e) dot += q_reg[e] * float(past_k[off + e]);
             dot = simd_sum(dot) * scale;
+            if (dot == -INFINITY) continue;
             float m_new = metal::max(m_s, dot);
             float alpha = (m_s > -INFINITY) ? metal::exp(m_s - m_new) : 0.0f;
             float p = metal::exp(dot - m_new);
@@ -960,6 +968,7 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
             uint off = ((b * S_len + sj) * HKV + hkv) * D + lane * ELEMS;
             for (uint e = 0; e < ELEMS; ++e) dot += q_reg[e] * float(k_cur[off + e]);
             dot = simd_sum(dot) * scale;
+            if (dot == -INFINITY) continue;
             float m_new = metal::max(m_s, dot);
             float alpha = (m_s > -INFINITY) ? metal::exp(m_s - m_new) : 0.0f;
             float p = metal::exp(dot - m_new);
