@@ -1657,8 +1657,8 @@ def content_of(srv):
 
 
 def weights_of(srv):
-    """The served model folder's model_weights_id, read the first time it is asked for (its safetensors headers and
-    every tensor sampled), then kept; None for a server without a model folder."""
+    """The served model folder's model_weights_id, read the first time it is asked for (every model file whole), then
+    kept; None for a server without a model folder."""
     if not hasattr(srv, "_model_weights"):
         md = getattr(srv, "md", None)
         srv._model_weights = model_weights_id(md, getattr(srv, "kind", None)) if md is not None else None
@@ -1992,9 +1992,6 @@ def files_digest(files):
     return hashlib.sha256("".join(f"{k}\t{s}\t{b}\n" for k, (s, b) in sorted(files.items())).encode()).hexdigest()[:16]
 
 
-SAMPLE = 2**20  # model_content: bytes read at the start, the middle and the end of a file larger than 3 of them
-
-
 def model_content(md):
     """Paths, sizes and full content digests of the model files used for inference."""
     from .file_identity import verified_file
@@ -2027,62 +2024,6 @@ def model_content_id(md, kind=None):
     engine serves weights the folder does not hold (WEIGHTS_ELSEWHERE)."""
     files = model_content(md) if kind not in WEIGHTS_ELSEWHERE else None
     return None if files is None else files_digest(files)
-
-
-TENSOR_SAMPLE = 4096  # model_weights: bytes read at the start, the middle and the end of a tensor larger than 3 of them
-MAX_HEADER = 100 * 2**20  # a safetensors header larger than this is no header: the file is hashed whole
-_WHOLE = {}  # whole_sha256's: (real path, size, mtime_ns) -> sha256 hex, once per process
-
-
-def whole_sha256(f):
-    """The sha256 hex of a file's bytes, read whole once per process for the same file (its real path, size and
-    modification time)."""
-    st = os.stat(f)
-    key = (os.path.realpath(f), st.st_size, st.st_mtime_ns)
-    if key not in _WHOLE:
-        h = hashlib.sha256()
-        with open(f, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 22), b""):
-                h.update(chunk)
-        _WHOLE[key] = h.hexdigest()
-    return _WHOLE[key]
-
-
-def tensors_sampled(f):
-    """The sha256 hex of a .safetensors file by its header (every tensor's name, dtype, shape and offsets, and its
-    metadata) and every tensor's data sampled: the whole tensor up to 3 x TENSOR_SAMPLE bytes, else its first, middle
-    and last TENSOR_SAMPLE bytes, in the order the file holds them. An edit of any tensor's start, middle or end
-    changes it, wherever the tensor lies in the file (model_content's three MiB of the file miss an edit of one deep
-    layer). None for a file that is no safetensors file (model_weights then reads it whole)."""
-    size = os.path.getsize(f)
-    with open(f, "rb") as fh:
-        raw = fh.read(8)
-        n = int.from_bytes(raw, "little") if len(raw) == 8 else 0
-        if not 0 < n <= min(MAX_HEADER, size - 8):
-            return None
-        head = fh.read(n)
-        try:
-            header = json.loads(head)
-        except ValueError:
-            return None
-        if not isinstance(header, dict):
-            return None
-        spans = []
-        for name, t in header.items():
-            if name == "__metadata__":
-                continue
-            offsets = t.get("data_offsets") if isinstance(t, dict) else None
-            if not (isinstance(offsets, list) and len(offsets) == 2 and all(isinstance(x, int) for x in offsets)
-                    and 0 <= offsets[0] <= offsets[1] <= size - 8 - n):
-                return None
-            spans.append((offsets[0], offsets[1]))
-        h, base, k = hashlib.sha256(raw + head), 8 + n, TENSOR_SAMPLE
-        for begin, end in sorted(spans):
-            at = [begin] if end - begin <= 3 * k else [begin, begin + (end - begin) // 2 - k // 2, end - k]
-            for x in at:
-                fh.seek(base + x)
-                h.update(fh.read(min(end - x, 3 * k) if len(at) == 1 else k))
-        return h.hexdigest()
 
 
 def model_weights(md):
@@ -2154,8 +2095,9 @@ def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=N
     A side without a revision (a local folder): the files decide when the file records them (fitted_on.model_content,
     against `content` or model_content_id(md), and fitted_on.model_weights, against `weights` or model_weights_id(md):
     each that the file records must match), whatever the folders are called, so two copies of the same weights match
-    and another checkpoint in a folder of the same name does not, nor one that differs in a single tensor (which
-    model_content can miss); a file without them is matched by the name."""
+    and another checkpoint in a folder of the same name does not, nor one that differs in a single tensor (both read
+    every file whole; before 3.0 model_content read samples of each file, which cannot be compared, and such a file is
+    told to be refitted); a file without them is matched by the name."""
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return None
@@ -2171,6 +2113,11 @@ def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=N
     key = lambda s: (str(s) if full else Path(str(s)).name).lower()
     if served is not None or served_weights is not None:
         if served is not None and fitted["model_content"] != served:
+            old = re.match(r"basal-calibrate (\d+)\.", str(fitted.get("tool") or ""))
+            if old and int(old.group(1)) < 3:  # (model_content then read the first, middle and last MiB of a file)
+                return (f"it was fitted on {fitted['model']} by {fitted['tool']}, whose model_content read samples of "
+                        f"each file; this version reads every file whole, so it cannot tell whether the served model "
+                        f"{model} holds the same files: refit with basal-calibrate")
             return (f"it was fitted on {fitted['model']}, and the served model {model} holds other model files "
                     "(weights, tokenizer or configuration)")
         if served_weights is not None and fitted["model_weights"] != served_weights:

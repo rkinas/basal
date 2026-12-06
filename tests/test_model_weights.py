@@ -1,8 +1,8 @@
-"""model_weights: a local model folder identified so that an edit of one tensor changes it. model_content samples each
-file by its first, middle and last MiB, so a checkpoint whose one deep tensor was edited (outside those MiB) kept the
-original's model_content: rules fitted on the original loaded on it, and the original's calibration file was not foreign
-there. model_weights hashes every safetensors header and every tensor's start, middle and end; model_content stays as it
-was, for the calibration files that record it."""
+"""model_weights: a local model folder identified so that an edit of one tensor changes it. Before 3.0, model_content
+sampled each file by its first, middle and last MiB, so a checkpoint whose one deep tensor was edited (outside those
+MiB) kept the original's model_content: rules fitted on the original loaded on it, and the original's calibration file
+was not foreign there. Both now read every model file whole (model_weights is model_content), and a calibration file
+written before 3.0, whose model_content cannot be compared, is told to be refitted."""
 import json
 import shutil
 from types import SimpleNamespace
@@ -17,17 +17,14 @@ import basal.calibrate as calibrate_module
 from basal import decision_rules as dr
 from basal import server as server_module
 from basal.fold import rescaled
-from basal.server import SAMPLE, calibration_mismatch, foreign_calibration, model_content_id
+from basal.server import calibration_mismatch, foreign_calibration, identity_mismatch, model_content_id
 
 safetensors_numpy = pytest.importorskip("safetensors.numpy")
+SAMPLE = 2**20  # (the bytes model_content read at a file's start, middle and end before 3.0)
 
 
 def model_weights_id(md, kind=None):
     return server_module.model_weights_id(md, kind)
-
-
-def tensors_sampled(f):
-    return server_module.tensors_sampled(f)
 
 
 def checkpoint(path, layers=16):
@@ -94,24 +91,38 @@ def test_an_edit_of_one_deep_tensor_changes_model_weights_not_model_content(pair
     assert model_weights_id(a, "gguf") is None
 
 
-def test_every_tensor_is_sampled_and_a_file_that_is_no_safetensors_is_read_whole(tmp_path):
-    a = checkpoint(tmp_path / "a")
+def test_every_tensor_and_a_file_that_is_no_safetensors_are_read_whole(tmp_path):
+    a = checkpoint(tmp_path / "a", layers=4)
     f = a / "model.safetensors"
     n = int.from_bytes(f.read_bytes()[:8], "little")
     header = json.loads(f.read_bytes()[8:8 + n])
-    first = tensors_sampled(f)
-    for name, t in header.items():  # (each tensor's start, middle and end, one byte flipped in place and back)
+    first = model_weights_id(a)
+    assert first == model_content_id(a)
+    for name, t in header.items():  # (each tensor's start, a byte inside and its end, flipped in place and back)
         if name == "__metadata__":
             continue
         lo, hi = 8 + n + t["data_offsets"][0], 8 + n + t["data_offsets"][1]
-        for at in (lo, (lo + hi) // 2, hi - 4):
+        for at in (lo, lo + (hi - lo) // 3, hi - 1):
             flip(f, at)
-            assert tensors_sampled(f) != first, (name, at)
+            assert model_weights_id(a) != first, (name, at)
             flip(f, at)
-    assert tensors_sampled(f) == first
-    bad = folder(tmp_path / "bad", b"\x01" * 4096)  # (no safetensors header: hashed whole)
+    assert model_weights_id(a) == first
+    bad = folder(tmp_path / "bad", b"\x01" * 4096)  # (no safetensors header: read whole too)
     other = folder(tmp_path / "other", b"\x02" * 4096)
-    assert tensors_sampled(bad / "model.safetensors") is None and model_weights_id(bad) != model_weights_id(other)
+    assert model_weights_id(bad) != model_weights_id(other)
+
+
+def test_a_file_fitted_before_3_0_is_told_to_be_refitted(tmp_path):
+    """A calibration file basal-calibrate 2.8 wrote for a local folder holds that version's model_content (samples of
+    each file), which never equals this version's for a large file: it is not applied, and the reason says to refit
+    it, not that the folder holds other model files."""
+    a = checkpoint(tmp_path / "a")
+    fitted = {"model": str(a), "model_content": "0123456789abcdef", "tool": "basal-calibrate 2.8.1"}
+    why = identity_mismatch({"fitted_on": fitted}, str(a), None, md=a)
+    assert "basal-calibrate 2.8.1" in why and "refit with basal-calibrate" in why and "other model files" not in why
+    for tool in ("basal-calibrate 3.0.3", None):  # (written since 3.0, or by another tool: as before)
+        why = identity_mismatch({"fitted_on": dict(fitted, tool=tool)}, str(a), None, md=a)
+        assert "holds other model files" in why
 
 
 def test_rules_fitted_on_the_original_are_refused_on_the_edited_checkpoint(pair, tmp_path, start):  # noqa: F811
