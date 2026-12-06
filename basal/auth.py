@@ -164,9 +164,10 @@ LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
 
 
 def loopback(host):
-    """A loopback host: localhost or an address of 127.0.0.0/8 / ::1."""
+    """A loopback host: localhost or an address of 127.0.0.0/8 / ::1, a name also with its trailing dot (localhost.,
+    RFC 6761). 0.0.0.0 and :: are not: a server bound to them listens on every interface."""
     import ipaddress
-    host = (host or "").strip().strip("[]").lower()
+    host = (host or "").strip().strip("[]").lower().rstrip(".")
     if host == "localhost" or host.endswith(".localhost"):
         return True
     try:
@@ -270,7 +271,7 @@ def _host_of(value):
         host, rest = value, ""
     if rest and not (rest[0] == ":" and rest[1:].isdigit() and rest[1:].isascii()) or "@" in host or "/" in host:
         return ""
-    return host
+    return host.rstrip(".") if host != "." else ""  # (localhost. is localhost: one name, as DNS reads it)
 
 
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")  # methods a page of another site may send without the Origin check (hosts None)

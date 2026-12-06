@@ -217,6 +217,17 @@ def test_a_server_bound_to_another_loopback_address_answers_requests_to_it():
     assert requests(["--host", "127.0.0.1", "--allowed-hosts", "basal.lan:8000"], calls)({"host": "basal.lan"})[0] == 200
 
 
+def test_a_loopback_name_with_its_trailing_dot_is_loopback_and_its_own_host():
+    """SF-H-06: localhost. (RFC 6761) was not loopback: --host localhost. listened on 127.0.0.1 without the Host check
+    and warned of a network bind, and a request naming localhost.:8000 answered 403. 0.0.0.0 stays a network bind."""
+    assert loopback("localhost.") and loopback("api.localhost.") and not loopback("0.0.0.0") and not loopback("::")
+    assert allowed_hosts("localhost.") == set(LOOPBACK_NAMES)
+    calls = []
+    assert requests(["--host", "127.0.0.1"], calls)({"host": "localhost.:8000"})[0] == 200
+    assert requests(["--host", "localhost."], calls)({"host": "attacker.example"})[0] == 403
+    assert requests(["--host", "127.0.0.1"], calls)({"host": ".:8000"})[0] == 403
+
+
 @pytest.mark.parametrize("host", ["[::1]evil", "localhost:port", "localhost:", "user@localhost", "[::1"])
 def test_a_host_that_is_no_host_and_port_is_refused(host):
     """"[::1]evil" was read as ::1 and "localhost:port" as localhost: a Host is a host and an optional port."""
