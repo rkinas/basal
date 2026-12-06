@@ -155,6 +155,17 @@ def loopback(host):
         return False
 
 
+def proxied(url):
+    """Whether a request to url may go through the proxy of HTTP_PROXY / ALL_PROXY: only one to another host. A server
+    on this machine (a replica, a vLLM server basal started, a basal-serve on 127.0.0.1) is reached directly: a proxy
+    would see the documents and the keys, and one that cannot reach this machine's 127.0.0.1 failed every call."""
+    from urllib.parse import urlsplit
+    try:
+        return not loopback(urlsplit(url).hostname)
+    except ValueError:
+        return True
+
+
 def allowed_hosts(bind, allowed=None, api_keys=None):
     """The Host names a request may give (host_check), or None for no check. --allowed-hosts "*": none; a list: those
     and the loopback names; without it, the loopback names when the server is bound to a loopback host and has no

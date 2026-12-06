@@ -20,6 +20,7 @@ import httpx
 
 from . import synth
 from .bench import DEFAULT_QUESTIONS, questions_or_exit
+from .auth import proxied
 from .cli import add_api_key, headers, refused
 from .jsonl import finite, write_json
 
@@ -75,7 +76,8 @@ async def run(a):
         print(f"warning: {distinct} distinct requests for the {n} of this run (10 to warm up, --n-seq, --n-conc): the "
               "others repeat them, and a server that keeps states or prefixes answers a repeat faster (give more "
               "questions or --synthetic)", file=sys.stderr)
-    async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None))) as c:
+    async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None)),
+                                 trust_env=proxied(a.url)) as c:
         for b in bodies[:10]:  # warm-up
             r = await c.post(a.url, json=b)
             if refused(a.url, r.status_code, getattr(a, "api_key", None)):
@@ -136,7 +138,8 @@ async def determinism(a, bodies):
     def probs(r):
         r.raise_for_status()
         return [list(ans["probabilities"].values()) for ans in r.json()["answers"].values()]
-    async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None))) as c:
+    async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None)),
+                                 trust_env=proxied(a.url)) as c:
         first = await c.post(a.url, json=probe[0])
         if refused(a.url, first.status_code, getattr(a, "api_key", None)):
             raise SystemExit(f"basal-loadtest: {refused(a.url, first.status_code, a.api_key)}")

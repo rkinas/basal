@@ -35,12 +35,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 
+from .auth import proxied
 from .disconnect import CLIENT_GONE, until_disconnect
 from .signals import end_group, on_hard_exit
 
@@ -51,7 +51,6 @@ PROBE_TIMEOUT_S = 2.0
 READY_POLL_S = 2.0  # a starting chat server's /health read this often
 PORT_TRIES = 3  # ports a started chat server is given before basal-serve gives up: each one another process took
 PORT_TAKEN = re.compile(r"address already in use|EADDRINUSE", re.I)  # (in the output of a server that could not bind)
-LOOPBACK = ("127.0.0.1", "localhost", "::1")
 # vllm serve options basal-serve sets itself: the address and the key (only basal-serve reaches the chat server, with a
 # key made for it), and those with a --chat-* flag of their own
 OWN_OPTIONS = {"--host": "basal-serve binds the chat server to 127.0.0.1 itself: only basal-serve reaches it",
@@ -204,7 +203,7 @@ class ChatSidecar:
         self.probe, self.probed = None, -PROBE_S  # (--chat-url: the GET /health being read, and when it was last asked)
         # the proxy environment variables (HTTP_PROXY, ALL_PROXY) only for a --chat-url on another host: requests to
         # 127.0.0.1 never go through a proxy, which would see the prompts
-        self.trust_env = bool(url) and urlsplit(url).hostname not in LOOPBACK
+        self.trust_env = bool(url) and proxied(url)
         if url:
             self.url = url.rstrip("/")
             return

@@ -14,6 +14,8 @@ import inspect
 import json
 from typing import Annotated, Any, Literal
 
+from .auth import proxied  # (the bridge's requests to a server on this machine never go through a proxy)
+
 INSTALL = 'MCP needs the mcp package: uv pip install "basal-engine[mcp]"'
 READ_CHILDREN = 100  # the children read_page lists (children_total: how many there are, when more)
 
@@ -331,19 +333,6 @@ def http(server, host, models=None, navigate=None):
               if isinstance(r, Route) and not inspect.isroutine(r.endpoint) else r  # (the ASGI app at /mcp)
               for r in app.routes]
     return routes, m.session_manager.run
-
-
-def proxied(url):
-    """Whether the bridge's requests to url may go through the proxy of HTTP_PROXY / ALL_PROXY: only for a server on
-    another host (one on this machine never, as basal-serve's --chat-url: a proxy would see the documents and the key,
-    and one that cannot reach 127.0.0.1 failed every call)."""
-    from urllib.parse import urlsplit
-
-    from .auth import loopback
-    try:
-        return not loopback(urlsplit(url).hostname)
-    except ValueError:
-        return True
 
 
 def remote(url, timeout=60.0, transport=None, model=None, api_key=None):

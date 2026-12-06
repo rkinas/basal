@@ -32,6 +32,7 @@ import urllib.request
 from pathlib import Path
 
 from . import __version__, synth
+from .auth import proxied
 from .cli import add_api_key, headers, refused
 from .jsonl import JSONLError, write_json
 from .textio import read_text
@@ -68,8 +69,11 @@ def call(url, path, body=None, timeout=300, key=None):
     req = urllib.request.Request(url.rstrip("/") + path, data=None if body is None else json.dumps(body).encode(),
                                  headers={"content-type": "application/json", **headers(key)},
                                  method="GET" if body is None else "POST")
+    # (a server on this machine directly: urllib reads HTTP_PROXY / ALL_PROXY otherwise, and a proxy's error page
+    # came back for 127.0.0.1)
+    fetch = urllib.request.urlopen if proxied(url) else urllib.request.build_opener(urllib.request.ProxyHandler({})).open
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with fetch(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         raise SystemExit(refused(f"{url}{path}", e.code, key)

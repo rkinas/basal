@@ -109,7 +109,7 @@ def test_calibrate_over_http(server, tmp_path, monkeypatch, key, ok):
     """--url: GET /v1/models and the requests carry the key; without it the tool said no basal server answers."""
     asgi(monkeypatch, server)
 
-    def get(url, headers=None, timeout=None):
+    def get(url, headers=None, timeout=None, trust_env=True):
         with TestClient(server) as c:
             return c.get(url, headers=headers)
     monkeypatch.setattr(httpx, "get", get)

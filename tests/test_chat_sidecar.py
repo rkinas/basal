@@ -146,7 +146,8 @@ def test_a_proxy_from_the_environment_only_for_a_chat_server_on_another_host():
     """HTTP_PROXY / ALL_PROXY would send the prompts through that proxy: never for 127.0.0.1 (a started chat server,
     or a --chat-url there), only for a --chat-url on another host."""
     assert cs.ChatSidecar("m", "n", url="http://10.0.0.5:8000").trust_env
-    for url in ("http://127.0.0.1:8001", "http://localhost:8001/", "http://[::1]:8001"):
+    for url in ("http://127.0.0.1:8001", "http://localhost:8001/", "http://[::1]:8001", "http://127.0.0.2:8001",
+                "http://chat.localhost:8001"):  # (all of 127.0.0.0/8 and *.localhost are this machine: auth.proxied)
         assert not cs.ChatSidecar("m", "n", url=url).trust_env
 
 

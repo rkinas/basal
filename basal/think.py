@@ -35,6 +35,7 @@ import httpx
 import torch
 
 from . import decision_log, rank, server, tasks
+from .auth import proxied
 from .cli import positive
 from .engine import resolve
 from .jsonl import read_lines, write
@@ -57,8 +58,11 @@ class Sidecar:
     def __init__(self, model, adapter=None, python=None, mem=0.3, max_len=8192, max_options=255, deterministic=False,
                  url=None, log="basal-think-vllm.log"):
         self.name = "think" if adapter else "base"
-        self.max_len, self.proc, self.http, self.log_file = max_len, None, None, None
+        self.max_len, self.proc, self.http, self.log_file, self.log = max_len, None, None, None, log
         self.lock = asyncio.Lock() if deterministic else None  # --deterministic: one vLLM request at a time
+        # the proxy of HTTP_PROXY / ALL_PROXY only for a running server on another host: the one started here is on
+        # 127.0.0.1, which a proxy cannot reach (think mode never started) and where it would see every document
+        self.trust_env = bool(url) and proxied(url)
         if url:  # a running server: --served-model-name base, and --lora-modules think=<adapter> with an adapter
             self.url = url.rstrip("/")
             return
@@ -76,7 +80,6 @@ class Sidecar:
             cmd += ["--enable-lora", "--max-lora-rank", "32", "--max-loras", "1", "--lora-modules", f"think={adapter}"]
         if deterministic:
             cmd += ["--no-enable-prefix-caching"]
-        self.log = log
         # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports);
         # a session of its own, whose process group close() ends: vLLM's engine processes outlived a kill of the server
         # alone (on Linux it also gets SIGTERM when basal-serve dies however it dies, as the chat server)
@@ -118,7 +121,7 @@ class Sidecar:
                 tail = Path(self.log).read_text(errors="replace", encoding="utf-8").splitlines()[-15:]
                 raise SystemExit(f"basal think: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
             try:
-                if httpx.get(self.url + "/health", timeout=5).status_code == 200:
+                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env).status_code == 200:
                     return
             except httpx.HTTPError:
                 pass
@@ -127,7 +130,8 @@ class Sidecar:
 
     async def complete(self, body):
         if self.http is None:
-            self.http = httpx.AsyncClient(timeout=600, limits=httpx.Limits(max_connections=512))
+            self.http = httpx.AsyncClient(timeout=600, limits=httpx.Limits(max_connections=512),
+                                          trust_env=self.trust_env)
         body = dict(body, model=self.name, temperature=0.0, seed=0)
         if self.lock:
             async with self.lock:

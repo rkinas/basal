@@ -109,6 +109,7 @@ import torch
 
 from . import __version__
 from . import tasks as task_types
+from .auth import proxied
 from .cli import add_api_key, headers, positive, refused
 from .engine import resolve
 from .jsonl import JSONLError, finite, read_lines, write, write_json
@@ -491,7 +492,7 @@ async def two_passes(srv, bodies, task_bodies, concurrency, settle):
 
 async def over_http(endpoint, bodies, concurrency, api_key=None):
     import httpx
-    async with httpx.AsyncClient(timeout=600, headers=headers(api_key)) as c:
+    async with httpx.AsyncClient(timeout=600, headers=headers(api_key), trust_env=proxied(endpoint)) as c:
         async def decide(b):
             r = await c.post(endpoint, json=b)
             if r.status_code != 200:
@@ -2037,7 +2038,7 @@ def http_context(a):
         raise SystemExit("with --url, give --model (its shipped calibration is compared with and kept for small "
                          "types), --calibration FILE or --no-calibration")
     try:
-        r = httpx.get(base + "/v1/models", timeout=30, headers=headers(a.api_key))
+        r = httpx.get(base + "/v1/models", timeout=30, headers=headers(a.api_key), trust_env=proxied(base))
         if refused(base, r.status_code, a.api_key):
             raise SystemExit(f"--url {a.url}: {refused(base, r.status_code, a.api_key)}")
         entry = uncalibrated(r.json()["models"][0], base)

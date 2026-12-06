@@ -6001,7 +6001,8 @@ class _HTTPLetters(Capable):
         refuse_looped(model_dir, self.KIND)  # (the GGUF file it serves has no loop)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.prefill = PREFILL
-        self.http = httpx.Client(base_url=url.rstrip("/"), timeout=timeout)
+        from .auth import proxied  # (an engine server on this machine is reached directly, never through a proxy)
+        self.http = httpx.Client(base_url=url.rstrip("/"), timeout=timeout, trust_env=proxied(url))
         self.parallel = parallel
         self.pool = None
         if parallel > 1:

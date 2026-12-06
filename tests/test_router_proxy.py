@@ -53,6 +53,8 @@ def servers(monkeypatch):
             return 200, {"status": "ok"}
         if path == "/v1/models":
             return 200, {"models": [{"name": "basal-stub"}]}
+        if path == "/v1/completions":  # (think mode's vLLM server)
+            return 200, {"choices": [{"text": "x"}], "usage": {"completion_tokens": 1}}
         return 200, {"model": "basal-stub", "answers": {q: ANSWER for q in json.loads(body)["questions"]}}
 
     def proxy(method, path, body):  # (a proxy gets the absolute URL: it answers only the LLM's)
@@ -99,3 +101,83 @@ def test_the_mcp_bridge_reaches_a_server_on_this_machine_directly(servers):
     out = asyncio.run(mcp_server.remote(rurl)({"state": "Doc", "questions": {"q": {}}}))
     assert out["answers"]["q"]["choice"] == "a" and plog == []
     assert mcp_server.proxied("http://basal.example:8000") and not mcp_server.proxied("http://localhost:8000")
+
+
+# -- every other client of a server on this machine: think mode's vLLM, the engine servers, the basal-serve clients --
+def test_think_mode_reaches_its_vllm_server_directly(servers, monkeypatch, tmp_path):
+    """think.Sidecar's readiness check and its completions went through HTTP_PROXY: a proxy saw every document, and
+    one that cannot reach 127.0.0.1 left think mode never ready."""
+    from basal import think
+    rurl, rlog, plog = servers
+    car = think.Sidecar("model", url=rurl)
+    car.wait_ready(timeout=5)
+    choice, usage = asyncio.run(car.complete({"prompt": [1, 2], "max_tokens": 1}))
+    assert choice == {"text": "x"} and plog == [] and ("POST", "/v1/completions") in rlog
+    assert think.Sidecar("model", url="http://vllm.example:8000").trust_env  # (another host: the proxy may apply)
+
+    class Proc:  # (a server started here: always 127.0.0.1)
+        returncode = None
+
+        def poll(self):
+            return None
+    monkeypatch.setattr(think.subprocess, "Popen", lambda *a, **k: Proc())
+    monkeypatch.setattr(think.atexit, "register", lambda f: None)
+    monkeypatch.setattr(think, "on_hard_exit", lambda f: None)
+    started = think.Sidecar("model", log=str(tmp_path / "think.log"))
+    started.log_file.close()
+    assert started.trust_env is False
+
+
+def test_the_basal_serve_clients_reach_a_server_on_this_machine_directly(servers, monkeypatch):
+    """basal-selfcheck, basal-fit-decisions and basal-calibrate --url, and the Ollama / llama.cpp server backends."""
+    from basal import calibrate, fit_decisions, selfcheck
+    from basal import engine as E
+    rurl, rlog, plog = servers
+    assert selfcheck.call(rurl, "/v1/models") == {"models": [{"name": "basal-stub"}]}
+    assert fit_decisions.model_entry(rurl, None) == {"name": "basal-stub"}
+    out = asyncio.run(calibrate.over_http(rurl + "/v1/systemone", [{"state": "Doc", "questions": {"q": {}}}], 1))
+    assert out[0]["answers"]["q"]["choice"] == "a"
+    monkeypatch.setattr(E, "AutoTokenizer", type("T", (), {"from_pretrained": staticmethod(lambda d: None)}))
+    backend = E._HTTPLetters("model-dir", rurl)
+    try:
+        assert backend.http.get("/v1/models").status_code == 200
+    finally:
+        backend.http.close()
+    assert plog == []
+
+
+@pytest.mark.parametrize("module", ["loadtest", "run"])
+def test_loadtest_and_run_reach_a_server_on_this_machine_directly(module, monkeypatch, tmp_path):
+    """Their client of --url: no proxy for a server on this machine, the environment's for another host."""
+    import argparse
+    import importlib
+    mod = importlib.import_module(f"basal.{module}")
+
+    class Made(Exception):
+        pass
+    made = []
+
+    def client(*a, **k):
+        made.append(k.get("trust_env", True))
+        raise Made
+    monkeypatch.setattr(mod.httpx, "AsyncClient", client)
+    if module == "loadtest":
+        monkeypatch.setattr(mod, "questions_or_exit", lambda p, n: [dict(state="s", question="q", options=["a", "b"])] * n)
+    for url in ("http://127.0.0.1:8000/v1/systemone", "http://basal.example/v1/systemone"):
+        a = argparse.Namespace(url=url, questions=[], synthetic=None, long_frac=0.0, seed=0, questions_per_request=1,
+                               n_seq=3, n_conc=2, concurrency=4, early_exit=None, out=None, determinism=0,
+                               input=str(tmp_path / "in.jsonl"), output=str(tmp_path / "out.jsonl"), preset=None,
+                               lang=None)
+        (tmp_path / "in.jsonl").write_text("")
+        with pytest.raises(Made):
+            asyncio.run(mod.run(a))
+    assert made == [False, True]
+
+
+def test_a_think_url_that_never_answers_ends_with_its_message(monkeypatch):
+    """--think-url: a server that was not ready in time raised AttributeError (no log of a server not started here)."""
+    from basal import think
+    monkeypatch.setattr(think.time, "sleep", lambda s: None)
+    car = think.Sidecar("model", url="http://127.0.0.1:9")
+    with pytest.raises(SystemExit, match="was not ready in 0.05s"):
+        car.wait_ready(timeout=0.05)
