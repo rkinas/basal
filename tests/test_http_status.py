@@ -142,9 +142,13 @@ def test_invalid_requests_answer_422(body, content, message):
                   "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)"), 503, "OUT_OF_MEMORY"),
 ])
 def test_server_errors_answer_500_and_out_of_memory_503(error, status, code):
+    """Neither reply carries the error's text: a server error's can hold local paths, and the driver's out-of-memory
+    message names the card's capacity and use (the log has both)."""
     srv = AppServer(Engine(error))
     r = post(srv, BODY)
-    text = str(error) if status != 500 else "internal server error: the server's log has its cause"
+    text = ("internal server error: the server's log has its cause" if status == 500 else
+            "out of GPU memory: retry later, or send a shorter request or fewer questions; the server's log has the "
+            "details")
     assert r.status_code == status and r.json() == {"error": text, "code": code}
     assert srv.load() == {"running": 0, "queued": 0}
 

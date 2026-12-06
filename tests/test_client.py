@@ -168,7 +168,7 @@ def test_async_client_errors_through_the_server():
         return await b.yes_no(STATE, "Late?")
     with pytest.raises(OutOfMemory) as e:
         on_app(AppServer(Engine(torch.OutOfMemoryError("CUDA out of memory"))), oom, retries=1, backoff=0)
-    assert str(e.value) == "CUDA out of memory" and e.value.status == 503
+    assert str(e.value).startswith("out of GPU memory: retry later") and e.value.status == 503
 
 
 @pytest.mark.parametrize("retries", [-1, 1.5, None])

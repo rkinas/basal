@@ -5138,11 +5138,14 @@ def error_code(e):
 
 def reply_message(e, status):
     """The message of a failed request's reply: its error's text, except for a server error (HTTP 500), whose text
-    can hold local paths or driver messages. That reply names the request id instead, under which the server's log
-    has the error and its traceback."""
+    can hold local paths or driver messages, and out of GPU memory (503), whose driver message names the card's
+    capacity and use. Those replies name the request id instead, under which the server's log has the error."""
+    rid = REQUEST_ID.get()
+    if status == 503 and out_of_memory(e):
+        return (f"out of GPU memory{f' (request id {rid})' if rid else ''}: retry later, or send a shorter request "
+                "or fewer questions; the server's log has the details")
     if status != 500:
         return str(e)
-    rid = REQUEST_ID.get()
     return f"internal server error{f' (request id {rid})' if rid else ''}: the server's log has its cause"
 
 
