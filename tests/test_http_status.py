@@ -110,6 +110,16 @@ def test_models_endpoint_reports_the_bucket_temperatures():
     (None, b'{"state": "s", "questions": {"q": {"type": "multi", "criteria": ["a", 1e999]}}}', "finite number"),
     (None, b'{"state": "s", "questions": {"q": {"type": "act", "criteria": [-Infinity, "b"], '
            b'"costs": {"wrong": 1}}}}', "finite number"),
+    # two list keys that are one key of the answer: written as one JSON key twice, or merged without a word
+    ({"state": "s", "questions": {"q": {"type": "choice", "criteria": [1, "1"]}}}, None, 'keys 1 and "1" are one key'),
+    ({"state": "s", "questions": {"q": {"type": "choice", "criteria": [True, 1, "b"]}}}, None, "keys true and 1 are"),
+    ({"state": "s", "questions": {"q": {"type": "choice", "criteria": ["a", "a", "b"]}}}, None, 'keys "a" and "a"'),
+    ({"state": "s", "questions": {"q": {"type": "multi", "criteria": [1.0, "1.0", "c"]}}}, None, "own key"),
+    ({"state": "s", "questions": {"q": {"type": "act", "criteria": ["y", "y", "n"],
+                                        "costs": {"wrong": 1}}}}, None, "own key"),
+    # a string as a score's levels was one level per character
+    ({"state": "s", "questions": {"q": {"type": "score", "criteria": "abc"}}}, None, "levels of a score question"),
+    ({"state": "s", "questions": {"q": {"type": "score", "levels": 5}}}, None, "levels of a score question"),
 ])
 def test_invalid_requests_answer_422(body, content, message):
     srv = AppServer(Engine())

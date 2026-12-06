@@ -78,3 +78,14 @@ def test_an_outcome_named_defer_does_not_overwrite_the_defer_costs():
     spec = act_spec("q", {"type": "act", "costs": {"wrong": 1, "defer": 0.2}}, ["yes", "no"])   # control
     rows = cost_rows(spec)
     assert rows["defer"] == {"yes": 0.2, "no": 0.2} and rows["yes"] == {"yes": 0.0, "no": 1.0}
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", 5, 1, 0, -0.1, True, "low", [0.05]])
+def test_an_act_max_error_outside_0_to_1_is_refused(bad):
+    """An act question's max_error is a number between 0 and 1, as on the other types: "nan", 5 or true were taken and
+    deferred every decision (no threshold is certified for them). Numeric text is still read as its number."""
+    short = {"type": "act", "costs": {"wrong": 1, "defer": 0.2}}
+    with pytest.raises(RequestError, match="max_error must be a number between 0 and 1"):
+        act_spec("q", dict(short, max_error=bad), ["yes", "no"])
+    assert act_spec("q", dict(short, max_error="0.05"), ["yes", "no"])["max_error"] == 0.05
+    assert act_spec("q", dict(short, max_error=0.05), ["yes", "no"])["max_error"] == 0.05

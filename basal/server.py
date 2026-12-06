@@ -308,10 +308,20 @@ def yes_no(lang, crit=None):
 
 def listed_options(name, crit):
     """A list of option keys -> {key: None}. A key that is a non-finite number (NaN, or 1e999 read as inf) is refused:
-    it became a key of the answer's probabilities, which are then no JSON (HTTP 500 after the engine's run)."""
+    it became a key of the answer's probabilities, which are then no JSON (HTTP 500 after the engine's run). Two keys
+    that are one key of the answer are refused too: the same key twice, or keys equal as JSON text (1 and "1") or in
+    Python (true and 1), which were merged without a word or written as one JSON key twice."""
     if any(isinstance(k, float) and not math.isfinite(k) for k in crit):
         raise RequestError(f"question {name!r}: an option key must be a string or a finite number")
-    return {k: None for k in crit}
+    out, texts = {}, {}
+    for k in crit:
+        text = k if isinstance(k, str) else json.dumps(k)  # (the key as the answer's JSON writes it)
+        if k in out or text in texts:
+            first = texts.get(text, next((x for x in out if x == k), k))
+            raise RequestError(f"question {name!r}: the option keys {json.dumps(first)} and {json.dumps(k)} are one "
+                               "key of the answer; give each option its own key")
+        out[k], texts[text] = None, k
+    return out
 
 
 MAX_BRANCHES = 4096  # --max-branches: questions of a request, a multi question or a tool set one per label
@@ -496,6 +506,9 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
             keys, opts = yes_no(lang, q.get("criteria"))
         elif t == "score":  # ordered levels (list or {key: description})
             crit = q.get("criteria") or q.get("levels") or []
+            if not isinstance(crit, (list, dict)):  # (a string was one level per character)
+                raise RequestError(f"question {name!r}: the levels of a score question are a list, lowest first, or "
+                                   "an object {key: description}")
             if isinstance(crit, dict):
                 keys, opts = named_options(crit, q.get("option_keys", "show"))
             else:
@@ -534,10 +547,15 @@ def act_spec(name, q, outcomes):
     expected_costs reads the same costs from the two numbers."""
     max_error = q.get("max_error")
     if max_error is not None:
+        # as on the other types, a number between 0 and 1 (the legacy coercion of numeric text stays); "nan", 5 or
+        # true were taken and deferred every decision as having no certified threshold
         try:
-            max_error = float(max_error)
+            max_error = None if isinstance(max_error, bool) else float(max_error)
         except (TypeError, ValueError, OverflowError):
-            raise RequestError(f"question {name!r}: max_error must be a number") from None
+            max_error = None
+        if max_error is None or not 0 < max_error < 1:
+            raise RequestError(f"question {name!r}: max_error must be a number between 0 and 1, got "
+                               f"{json.dumps(q['max_error'])}") from None
     costs = q.get("costs")
     if not isinstance(costs, dict) or not costs:
         raise RequestError(f"question {name!r}: act needs costs")
