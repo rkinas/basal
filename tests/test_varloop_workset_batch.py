@@ -301,7 +301,7 @@ def _save_layout(tmp_path, types):
         layer.enable_moe_block = False
     _, sd = tv._make_gate_state_dict(4, 64, 16, awaken=True, seed=18)
     md = tmp_path / "layout"
-    md.mkdir()
+    md.mkdir(parents=True)
     (md / VARLOOP_CONFIG_FILE).write_text(json.dumps({
         "n_prelude": 2, "n_block2": 2, "n_block3": 2, "n_coda": 2, "gate_rank": 16, "default_passes": 2,
         "max_passes": 4, "rms_eps": 1e-6, "arch": "gemma4"}))

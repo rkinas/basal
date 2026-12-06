@@ -367,3 +367,24 @@ def test_exit_decision_the_same_in_every_engine_and_a_nan_gate_runs_every_pass(t
         assert vf.last_exit_stats["deep"] == (0 if want == 1 else 2)
         _, _, passes = g.forward_with_exit(ids, ro, readout, lids, tau=tau, compiled=False)
         assert passes.tolist() == [want, want]
+
+
+def test_eager_looped_forward_refuses_coda_and_core_layers_of_other_types(tmp_path):
+    """Under shared prefixes the eager looped forward keeps Coda pass 1's keys in the slots of Core pass 2 and trims
+    the sliding ones; where a Coda layer and the Core layer at its offset differ in type, a full-attention layer's keys
+    were trimmed to the window (the request failed). Such a layout is refused at load; a matching one is served."""
+    S, F = "sliding_attention", "full_attention"
+    md, model = wb._save_layout(tmp_path / "odd", [S, F, S, S, S, F, F, S])  # Coda 6 (full) vs Core 2 (sliding)
+    for f in list(md.glob("v6*")) + [md / "core_gate_head.safetensors"]:
+        f.unlink()
+    with pytest.raises(ValueError, match="Coda layer 6 and Core layer 2 differ in attention type"):
+        VarLoopForward(model, md, num_passes=2)
+    md, model = wb._save_layout(tmp_path / "even", [S, F, S, F, S, S, S, F])
+    for f in list(md.glob("v6*")) + [md / "core_gate_head.safetensors"]:
+        f.unlink()
+    vf = VarLoopForward(model, md, num_passes=2)
+    pre = torch.randint(2, 100, (30,), generator=torch.Generator().manual_seed(1)).tolist()  # (longer than the window)
+    toks, lids = [pre + [7, 8, 9], pre + [11, 12]], [[20, 21, 22]] * 2
+    whole = vf.forward_batch(toks, lids, num_passes=1)[1]
+    shared = vf._run_soam_group(toks, lids, num_passes=2, exit_tau=0.0)  # every question exits after pass 1
+    assert torch.allclose(torch.tensor(whole), torch.tensor(shared), atol=1e-5)
