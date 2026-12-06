@@ -119,8 +119,9 @@ follows 3.0.3.
   capability 10.0 or newer (B200, B300, RTX PRO 6000, RTX 50xx, DGX Spark). `--mode fp8` had this check; `--mode
   nvfp4` had none, so on an H100 or an Ada GPU it loaded the weights and failed at warm-up.
 - **`--mlx-forward metal` with a state cache says it is equal to rounding.** A cached continuation on the Metal forward
-  runs other kernels than the uncached request, so its answers can differ from the uncached ones by rounding (a
-  two-layer bf16 test model: up to 0.0009 in probability), not bit for bit as with `--mlx-forward basal`.
+  runs other kernels than the uncached request, so its answers can differ from the uncached ones by rounding (up to
+  0.0009 in probability on a two-layer bf16 test model, 0.029 on basal-2.0-mini-MLX-8bit), not bit for bit as with
+  `--mlx-forward basal`.
   basal-serve now says so at start-up, and the test of this path runs the Metal forward.
 - **Looped models without MoE layers skip two host synchronisations per call** (basal-cortex 1.0): the row indices
   they computed are read by MoE layers only.
@@ -184,6 +185,13 @@ Each line names the engine and the condition: most of these answers were wrong, 
   call packs two or more requests into 1,025 to 2,048 tokens, the attention now multiplies float probabilities by V.
   Those answers move in the last bits and now equal what M1 and M2 Macs compute (largest change on the test models:
   0.011). Single requests, float32 models and M1 / M2 Macs are unchanged; such calls take 1–2% longer.
+- `--mlx-forward metal` with the state cache (`--state-cache-gb`, `--prefix-cache on`): a cached state is reused
+  whatever request cached it, so cached requests run faster (basal-2.0-mini-MLX-8bit on an M4 Pro: 9 instead of 15
+  misses in 18 cached requests; 116 instead of 178 ms for a request over a state another request cached, 146 instead
+  of 223 ms over a state that grows from a cached one). An answer over a state that grows from a cached one can move by
+  up to 0.006 depending on request order (no top answer changed in that test); a state reused as it is answers the
+  same whichever request cached it. Turn the state cache off, or use `--mlx-forward basal`, for answers that do not
+  depend on request order.
 - `--llama-graph on` on CUDA: prompts of one group that begin with different tokens could attend to each other. Such
   a group now reads as the CPU does. The models' templates begin every prompt with the same tokens, so their groups
   have one root and are unchanged.
