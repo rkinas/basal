@@ -123,3 +123,31 @@ def test_order_average_means_over_k_orders():
     assert abs(ans["unsure"]["probabilities"]["a"] - (0.55 + 0.7) / 2) < 1e-6
     two = server(2, by_first_option(table))
     assert asyncio.run(two._run(BODY))["answers"]["unsure"] == ans["unsure"]
+
+
+@pytest.mark.parametrize("flags,message", [
+    (["--auto-tau", "nan"], "must be a probability from 0 to 1, got 'nan'"),
+    (["--auto-tau", "1.5"], "must be a probability from 0 to 1"),
+    (["--auto-band", "0.2", "inf"], "must be a probability from 0 to 1, got 'inf'"),
+    (["--think-tokens", "0"], "must be a number of tokens above 0, got '0'"),
+    (["--rank-max-candidates", "-1"], "must be a number above 0, got '-1'"),
+    (["--port", "99999"], "must be a port from 0 to 65535, got '99999'"),
+    (["--reread-max-tokens", "-5"], "must be a number above 0, got '-5'"),
+])
+def test_server_flags_out_of_their_range_are_refused_at_start_up(flags, message, capsys):
+    """basal-serve took --auto-tau nan, --think-tokens 0, --rank-max-candidates -1, --port 99999 and
+    --reread-max-tokens -5 without a word; each served without the feature or failed later. They are refused as the
+    flags are read, with the range to give."""
+    with pytest.raises(SystemExit):
+        parser().parse_args(flags)
+    assert message in capsys.readouterr().err
+
+
+def test_an_auto_band_given_high_first_is_refused_with_the_order_to_give():
+    """--auto-band 0.9 0.1 was taken: no probability is inside it, so --orders auto never read a yes/no branch twice."""
+    from basal.server import serve_options
+    with pytest.raises(SystemExit, match=r"--auto-band 0.9 0.1: give the lower bound first \(--auto-band 0.1 0.9\)"):
+        serve_options(parser().parse_args(["--mode", "eager", "--orders", "auto", "--auto-band", "0.9", "0.1"]))
+    a = parser().parse_args(["--mode", "eager", "--orders", "auto", "--auto-band", "0.1", "0.9", "--port", "0"])
+    assert a.auto_band == [0.1, 0.9] and a.port == 0
+    serve_options(a)

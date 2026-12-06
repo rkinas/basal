@@ -366,11 +366,23 @@ class ThinkServer(Server):
                 self.log = None
 
 
+def _tokens(text):
+    """argparse type of --think-tokens: a number of tokens above 0 (0 or less was taken, and sent to the reasoning
+    sidecar as its max_tokens)."""
+    try:
+        v = int(text)
+    except ValueError:
+        v = 0
+    if v <= 0:
+        raise argparse.ArgumentTypeError(f"must be a number of tokens above 0, got {text!r}")
+    return v
+
+
 def add_think_args(ap):
     g = ap.add_argument_group("think mode (experimental, opt-in)")
     g.add_argument("--think", choices=["off", "auto"], default="off",
                    help="auto: questions below their type's certified 5%% threshold reason, then are read out again")
-    g.add_argument("--think-tokens", dest="think_tokens", type=int, default=256, help="most reasoning tokens")
+    g.add_argument("--think-tokens", dest="think_tokens", type=_tokens, default=256, help="most reasoning tokens")
     g.add_argument("--think-calibration", dest="think_calibration", default=None,
                    help='readout 2\'s calibration file, or "off" (default: <model>/CALIBRATION.think.json)')
     g.add_argument("--think-model", dest="think_model", default=None,

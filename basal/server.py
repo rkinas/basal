@@ -2426,6 +2426,10 @@ def serve_options(a):
     if getattr(a, "compile_scope", "model") == "layer" and (kind != "graph" or not comp):
         raise SystemExit(f"--compile-scope layer: the CUDA graph engine's compiled modes (--mode fast), not "
                          f"--mode {a.mode}")
+    band = getattr(a, "auto_band", None)
+    if band is not None and band[0] > band[1]:
+        raise SystemExit(f"--auto-band {band[0]:g} {band[1]:g}: give the lower bound first (--auto-band "
+                         f"{band[1]:g} {band[0]:g}); no probability is inside this band")
     if kind == "gguf" and not a.gguf:
         raise SystemExit("--mode gguf needs --gguf <file.gguf> (--model gives tokenizer and calibration)")
     if a.calibration and not a.no_calibration and not Path(a.calibration).exists():
@@ -4729,9 +4733,10 @@ def add_engine_args(ap):
                          "default. --order-average 2 = --orders 2. A calibration fitted on other orders keeps its "
                          "temperatures only and the answers are marked unvalidated, unless the model ships "
                          "CALIBRATION.o<K>.json (basal-calibrate --order-average K fits one)")
-    ap.add_argument("--auto-tau", dest="auto_tau", type=float, default=0.6,
+    ap.add_argument("--auto-tau", dest="auto_tau", type=_probability, default=0.6,
                     help="--orders auto: a second order when the top probability is below this (choice, score)")
-    ap.add_argument("--auto-band", dest="auto_band", type=float, nargs=2, default=[0.2, 0.8],
+    ap.add_argument("--auto-band", dest="auto_band", type=_probability, nargs=2, default=[0.2, 0.8],
+                    metavar=("LOW", "HIGH"),
                     help="--orders auto: a second order when P(true) of a yes/no branch is inside this band")
     ap.add_argument("--reread", type=float, default=None,
                     help="a second read of uncertain answers (prompt format 2): a choice or yes/no answer of a short "
@@ -4740,7 +4745,7 @@ def add_engine_args(ap):
                          "default")
     ap.add_argument("--reread-combine", dest="reread_combine", choices=["mean", "second"], default="mean",
                     help="--reread: mean of the two readouts' log-probabilities (default), or the second read alone")
-    ap.add_argument("--reread-max-tokens", dest="reread_max_tokens", type=int, default=2048,
+    ap.add_argument("--reread-max-tokens", dest="reread_max_tokens", type=_positive(int), default=2048,
                     help="--reread: only requests whose longest first-read prompt has at most this many tokens")
     ap.add_argument("--reread-image", dest="reread_image", type=int, default=None,
                     help="with --reread and --media on: a request with an image reads its uncertain answers again with "
@@ -5024,6 +5029,28 @@ def _positive(kind):
     return read
 
 
+def _probability(text):
+    """argparse type: a probability, 0 to 1 (--auto-tau, --auto-band). NaN was taken, and no order was ever added."""
+    try:
+        v = float(text)
+    except ValueError:
+        v = math.nan
+    if not 0 <= v <= 1:
+        raise argparse.ArgumentTypeError(f"must be a probability from 0 to 1, got {text!r}")
+    return v
+
+
+def _port(text):
+    """argparse type: a TCP port, 0 to 65535 (0: one the system picks). 99999 was taken and failed only at bind."""
+    try:
+        v = int(text)
+    except ValueError:
+        v = -1
+    if not 0 <= v <= 65535:
+        raise argparse.ArgumentTypeError(f"must be a port from 0 to 65535, got {text!r}")
+    return v
+
+
 def _rate(text):
     """argparse type: a rate above 0, at most 1 (--review-sample)."""
     try:
@@ -5156,7 +5183,7 @@ def parser():
                     help="on: a stalled server exits (status 70) after failing its requests, so that its supervisor "
                          "starts it again (a stuck engine thread cannot be stopped from Python); the container image "
                          "sets it. Default: off")
-    ap.add_argument("--rank-max-candidates", dest="rank_max_candidates", type=int, default=rank.MAX_CANDIDATES,
+    ap.add_argument("--rank-max-candidates", dest="rank_max_candidates", type=_positive(int), default=rank.MAX_CANDIDATES,
                     metavar="N", help="rank questions (experimental): at most N candidates per request, all its rank "
                                       "questions together (HTTP 422 above; every 50 take one engine request through "
                                       "the shared queue). Default %(default)s")
@@ -5170,7 +5197,7 @@ def parser():
                          "loopback --host without --api-keys (a web page cannot reach the server through DNS "
                          "rebinding); \"*\": never checked")
     ap.add_argument("--host", default="0.0.0.0")
-    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--port", type=_port, default=8000)
     ap.add_argument("--error-format", dest="error_format", choices=["basal", "openai"], default="basal",
                     help="body of a failed request: {\"error\": message} (basal) or {\"error\": {\"message\", \"type\", "
                          "\"code\"}} (openai, as OpenAI-style servers answer); the status codes are the same")
