@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 import basal_sdk
+import yaml
 from basal import __version__
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -145,3 +146,23 @@ def test_the_typescript_client_s_node_floor_is_the_one_ci_runs():
     assert m and m[1] == floor, (floor, m and m[1])
     readme = (ROOT / "clients" / "typescript" / "README.md").read_text(encoding="utf-8")
     assert f"Node >= {floor}" in readme and "TypeScript 5.0 or newer" in readme
+
+
+def test_only_the_release_s_upload_holds_the_package_write_token():
+    """release.yml builds and checks the image in one of two jobs with the same steps: image, read-only, when nothing
+    uploads (a pull request, a dry run), and image-publish, which alone holds packages: write and logs in and pushes,
+    when the release uploads. The two conditions are complementary, so the image is built once on every run."""
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))["jobs"]
+    check, publish = jobs["image"], jobs["image-publish"]
+    assert check["if"] == "needs.check.outputs.upload != 'true'" and check["permissions"] == {"contents": "read"}
+    assert "environment" not in check
+    assert publish["if"] == "needs.check.outputs.upload == 'true'" and publish["environment"] == "pypi"
+    assert publish["permissions"] == {"contents": "read", "packages": "write"}
+    assert {k: v for k, v in check.items() if k not in ("if", "permissions")} == {
+        k: v for k, v in publish.items() if k not in ("if", "permissions", "environment", "steps")} | {
+        "steps": publish["steps"][:len(check["steps"])]}
+    pushed = publish["steps"][len(check["steps"]):]
+    assert [s.get("uses", "").split("@")[0] for s in pushed] == ["docker/login-action", ""]
+    assert 'docker push "$IMAGE:$VERSION"' in pushed[1]["run"]
+    assert not any("docker push" in s.get("run", "") or "login" in s.get("uses", "") for s in check["steps"])
+    assert [n for n, j in jobs.items() if "packages" in j.get("permissions", {})] == ["image-publish"]
