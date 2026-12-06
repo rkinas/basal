@@ -1122,13 +1122,17 @@ class Router:
                                       "selects a rule is decided only when every replica serves the same file"), None
         return None, {r for r, g in gens.items() if r in self.ready and self.gen.get(r, 0) == g}
 
-    async def _send(self, pool, path, body, headers, key=None, only=None, relayed=None, stream=False):
+    async def _send(self, pool, path, body, headers, key=None, only=None, relayed=None, stream=False, again=True):
         """One call of a replica of the pool, chosen by key (state_key of the request: None, by load), among `only`
         when given (a request that selects a decision rule: the replicas whose rules were read for it); with
         --prefix-affinity or --state-holders, a state the replica answers (200) is remembered for it. relayed: a dict
         that gets the response headers the client needs (RELAYED). stream: the response is relayed as the replica
         sends it -> (status, Upstream, content type), the call counted in the replica's load until the relay ends;
-        --replica-timeout then bounds each wait for its next bytes (a generation may stream for longer)."""
+        --replica-timeout then bounds each wait for its next bytes (a generation may stream for longer). A replica
+        is taken out of rotation (until its next /health poll) only when it cannot be reached; a refused connection,
+        which sent nothing, goes once to another replica (again). A call's own error (a header httpx cannot send)
+        answers 400 and blames no replica, and one that breaks mid-call (a replica that closed on a body over its
+        --max-body-mb) answers 502 and leaves the replica to its next poll."""
         hs = key_blocks(key) if self.prefix and key is not None else None
         r, how = self.choose(key, pool, hs, only)
         if r is None:
@@ -1138,6 +1142,10 @@ class Router:
         handed = False  # (a relayed response ends the call's load count when it ends)
         import httpx
 
+        # the headers as the bytes they came as (Starlette reads them as latin-1): httpx sends text as ASCII only, and
+        # refused a non-ASCII multipart boundary before sending anything
+        sent = {k: v.encode("latin-1") if isinstance(v, str) else v for k, v in headers.items()}
+
         async def call():
             """The call, sent once more when its connection fails before any answer (a pooled connection the replica
             closed as it was reused, at its keep-alive: one such error took a sound replica out of rotation)."""
@@ -1145,9 +1153,9 @@ class Router:
                 try:
                     if stream:  # (identity: the chunks go on as they come, so the replica is asked not to compress them)
                         return await self.client.send(self.client.build_request(
-                            "POST", r + path, content=body, headers={**headers, "accept-encoding": "identity"}),
+                            "POST", r + path, content=body, headers={**sent, "accept-encoding": b"identity"}),
                             stream=True)
-                    return await self.client.post(r + path, content=body, headers=headers)
+                    return await self.client.post(r + path, content=body, headers=sent)
                 except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
                     if attempt:
                         raise
@@ -1179,9 +1187,19 @@ class Router:
                 f"after {self.timeout:g} s" if self.timeout is not None else f"({type(e).__name__})"
             body = error_object(path, 504, f"replica {shown(r)}: timed out {what}")
             return 504, json.dumps(body).encode(), "application/json"
-        except Exception as e:  # noqa: BLE001
+        except httpx.ConnectError as e:  # (refused, no route: nothing was sent)
             self.failed[r] += 1
             self.set_unready(r)
+            others = self.ready & set(self.pools[pool]) & (self.ready if only is None else set(only))
+            if again and others:
+                return await self._send(pool, path, body, headers, key, only, relayed, stream, again=False)
+            return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}")).encode(), \
+                "application/json"
+        except (UnicodeError, httpx.LocalProtocolError) as e:  # (the request's own, before anything was sent)
+            err = error_object(path, 400, f"the request cannot be sent on to a replica: {e}", "INVALID_REQUEST")
+            return 400, json.dumps(err).encode(), "application/json"
+        except Exception as e:  # noqa: BLE001  (broken mid-call: the next /health poll says whether it is down)
+            self.failed[r] += 1
             return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}")).encode(), \
                 "application/json"
         finally:
@@ -1476,14 +1494,20 @@ def devices(gpus, mask=None):
     return [seen[int(g)] for g in gpus]
 
 
-def spawn(gpus, port0, serve_args):
+def spawn(gpus, port0, serve_args, max_body_mb=None):
     """One basal-serve per GPU of --gpus (devices: indexes of the user's CUDA_VISIBLE_DEVICES when it is set), on
     ports port0, port0 + 1, ... -> (processes, URLs). Each in its own process group (Replicas.stop ends the replica
     and whatever it started) that, on Linux, gets SIGTERM when the router dies. The replicas listen on 127.0.0.1 only
     (the router reaches them there; basal-serve's own default, 0.0.0.0, would let the network bypass the router)
-    unless the arguments after -- give --host."""
+    unless the arguments after -- give --host. max_body_mb: the router's --max-body-mb, theirs too unless the arguments
+    give one (a replica with a smaller limit closed the connection on a body the router took, which answered 502)."""
     procs, urls, pre = [], [], _death_signal()
-    host = [] if any(x == "--host" or x.startswith("--host=") for x in serve_args) else ["--host", "127.0.0.1"]
+
+    def given(flag):
+        return any(x == flag or x.startswith(flag + "=") for x in serve_args)
+    host = [] if given("--host") else ["--host", "127.0.0.1"]
+    if max_body_mb is not None and not given("--max-body-mb"):
+        host += ["--max-body-mb", f"{max_body_mb:g}"]
     for i, dev in enumerate(devices(gpus, os.environ.get("CUDA_VISIBLE_DEVICES"))):
         port = port0 + i
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=dev)
@@ -1656,7 +1680,7 @@ def main(argv=None):
     fallback = fallback_config(a, blend)
     procs, urls = ([], list(a.replicas))
     if a.gpus:
-        procs, more = spawn(a.gpus.split(","), a.replica_port, serve_args)
+        procs, more = spawn(a.gpus.split(","), a.replica_port, serve_args, a.max_body_mb)
         urls += more
     replicas = Replicas(procs)
     atexit.register(replicas.stop)  # (from here: a SystemExit below ends the replicas too)
