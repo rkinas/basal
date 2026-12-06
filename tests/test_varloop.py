@@ -941,6 +941,8 @@ def test_row_kernels_refuse_operands_they_would_read_past(monkeypatch):
         vk.varloop_prep_mlp(h, v, v[:1], torch.rand(4, 2).as_subclass(CudaLike))
     with pytest.raises(ValueError, match="pass 64 values"):
         vk.add_rmsnorm_rowfp8(h, v, torch.ones(32).as_subclass(CudaLike), 1e-6)
+    with pytest.raises(ValueError, match="pass 64 values"):  # (the Gemma 4 RMSNorm of VARLOOP_FAST_KERNELS)
+        vk.gemma4_rms(h, torch.ones(32).as_subclass(CudaLike), 1e-6)
 
 
 def test_rowfp8_mm_follows_fp8_accum(monkeypatch):

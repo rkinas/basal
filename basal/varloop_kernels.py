@@ -1270,6 +1270,7 @@ def grouped_moe_forward(x, top_k_index, top_k_weights, gate_up_proj, down_proj):
 def gemma4_rms(x: torch.Tensor, w: torch.Tensor | None, eps: float) -> torch.Tensor:
     """Fused Gemma 4 RMSNorm (fp32 variance + optional fp32 weight) — replaces 6 eager ops per call."""
     if x.is_cuda and prepare():
+        _same_rows(x, (), (w,))
         w_arg = w if w is not None else x.new_empty(1)
         return torch.ops.basal.varloop_gemma4_rms(x, w_arg, float(eps), w is not None)
     return _rmsnorm_ref(x, w, eps, gemma_norm=True)
