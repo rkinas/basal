@@ -193,3 +193,51 @@ def test_an_8_bit_image_is_converted_as_before(mode, fmt):
     rgb = Image.fromarray(rng.integers(0, 256, (24, 40, 3), dtype=np.uint8))
     raw = png(rgb.convert(mode), fmt)
     assert media._image(raw, 0).tobytes() == Image.open(io.BytesIO(raw)).convert("RGB").tobytes()
+
+
+def tiff_turned(mode, orientation=6):
+    """A 40 x 20 TIFF in `mode`, dark block at the top left of the STORED pixels, with an EXIF Orientation tag (a TIFF
+    keeps it among its own tags)."""
+    import numpy as np
+    a = np.full((20, 40), 230, np.uint8)
+    a[:10, :10] = 20
+    im = Image.fromarray(a)
+    im = {"P": lambda: im.convert("RGB").convert("P"), "LA": lambda: im.convert("LA"),
+          "I;16": lambda: Image.fromarray(a.astype(np.uint16) * 257), "F": lambda: Image.fromarray(a.astype(np.float32)),
+          "L": lambda: im, "RGB": lambda: im.convert("RGB")}[mode]()
+    b = io.BytesIO()
+    im.save(b, "TIFF", tiffinfo={0x0112: orientation})
+    return b.getvalue()
+
+
+@pytest.mark.parametrize("mode", ["P", "LA", "I;16", "F", "L", "RGB"])
+def test_a_tiffs_orientation_is_applied_in_every_mode(mode):
+    """The orientation was read after convert: a converted TIFF copy has no TIFF tags, so a palette, LA, 16-bit or
+    float TIFF came out sideways. It is read when the file is opened."""
+    raw = tiff_turned(mode)
+    assert Image.open(io.BytesIO(raw)).mode == mode
+    out = media._image(raw, 0)
+    assert out.size == (20, 40)
+    assert out.convert("L").getpixel((out.size[0] - 2, 2)) < 80 and out.convert("L").getpixel((2, 2)) > 150
+
+
+def test_a_damaged_exif_is_not_a_server_error():
+    """exif_transpose rewrote the EXIF after turning the image, and a tag of the wrong type raised struct.error (not a
+    ValueError: no 422). The image is turned without rewriting it."""
+    ex = Image.Exif()
+    ex[0x0112] = 6
+    ex[0x010F] = "maker"
+    blob = bytearray(ex.tobytes())
+    i = blob.index(b"\x01\x0f\x00\x02")  # tag 0x010F (Make), type ASCII (Pillow writes big-endian EXIF)
+    blob[i + 1] = 0x02  # -> tag 0x0102 (BitsPerSample, a number) holding text
+    raw = jpeg_exif(bytes(blob))
+    out = media._image(raw, 0)
+    assert out.size == (20, 40) and red(out.getpixel((out.size[0] - 2, 2)))
+
+
+def jpeg_exif(exif):
+    im = Image.new("RGB", (40, 20), (255, 255, 255))
+    im.paste((255, 0, 0), (0, 0, 10, 10))
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=95, exif=exif)
+    return b.getvalue()

@@ -75,6 +75,8 @@ def _raw(data, n):
 
 
 ANIMATED = {"GIF", "PNG", "WEBP", "TIFF"}  # formats whose second frame means an animation or several pages
+TURNS = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE", 6: "ROTATE_270", 7: "TRANSVERSE",
+         8: "ROTATE_90"}  # EXIF Orientation -> PIL.Image.Transpose, as ImageOps.exif_transpose turns an image
 
 
 def _high_byte(im):
@@ -105,7 +107,9 @@ def _stretched(im, n):
 
 
 def _image(raw, n):
-    from PIL import Image, ImageOps, UnidentifiedImageError
+    import struct
+
+    from PIL import Image, UnidentifiedImageError
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
     Image.init()  # (the format plugins, HEIF's too when pillow-heif registered it)
     try:
@@ -125,14 +129,20 @@ def _image(raw, n):
         im.thumbnail((MAX_SIDE, MAX_SIDE))  # first, while the image is large: 8 x 50 MP held 1.1 GB RGB per request
         if im.mode in ("I", "F"):  # (after thumbnail: the range is read on at most MAX_SIDE x MAX_SIDE pixels)
             im = _stretched(im, n)
-        im = ImageOps.exif_transpose(im)  # a phone photo is stored sideways with an Orientation tag
+        # A phone photo is stored sideways with an Orientation tag (a TIFF's own, Pillow applies as it loads): turned
+        # as ImageOps.exif_transpose turns it, without rewriting the EXIF, where a damaged one raised struct.error
+        im.load()  # (first, as exif_transpose: a TIFF not loaded yet would be turned twice)
+        turn = TURNS.get(im.getexif().get(0x0112))
+        if turn is not None:
+            im = im.transpose(Image.Transpose[turn])
         if alpha:  # onto white, not onto black
             im = Image.alpha_composite(Image.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA"))
         return im.convert("RGB")
     except UnidentifiedImageError:
         raise ValueError(f"media {n}: not a readable image (one of JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF or "
                          "HEIF)") from None
-    except (Image.DecompressionBombError, OSError, SyntaxError, NotImplementedError) as e:  # (a decoder's own refusal)
+    except (Image.DecompressionBombError, OSError, SyntaxError, NotImplementedError, struct.error,
+            OverflowError) as e:  # (a decoder's own refusal; a damaged EXIF or TIFF directory)
         raise ValueError(f"media {n}: not a readable image ({type(e).__name__})") from None
 
 
