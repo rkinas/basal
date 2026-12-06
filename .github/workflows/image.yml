@@ -11,7 +11,7 @@ name: Container image
 on:
   pull_request:
     paths: ["Dockerfile", ".dockerignore", ".github/workflows/image.yml", ".github/scripts/build-release-image.sh",
-            "pyproject.toml", "clients/python/pyproject.toml", "LICENSE", "NOTICE"]
+            "docker/constraints.txt", "pyproject.toml", "clients/python/pyproject.toml", "LICENSE", "NOTICE"]
   workflow_dispatch:
 
 permissions:

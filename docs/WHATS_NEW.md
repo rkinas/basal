@@ -775,6 +775,8 @@ Each refusal names what to use instead.
   py.typed. The PyPI pages of basal-engine and basal-sdk link the repository, the docs, this file and the issues, and
   carry classifiers and keywords; basal-client carries keywords on npm.
 - The `media` extra requires Pillow 12.2 or later, which turns a TIFF by its orientation tag as it loads it.
+- The Docker image installs the locked versions of its dependencies, so every build of a tag runs what CI tested
+  (apart from the image's own CUDA torch).
 - README: its links work on PyPI and npm, it lists basal-cortex 1.0, and it asks Python 3.11 to 3.13 on Apple Silicon
   (the mlx extra installs nothing on 3.10). INSTALL describes the basal-3.0, basal-omni-2.0 and basal-cortex 1.0
   repositories; NOTICE names their base models.

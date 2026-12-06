@@ -344,8 +344,9 @@ ties, and accuracy moved by −0.8 to +1.4 points against them on a development 
 
 The repository's `Dockerfile` builds `basal-serve` with the install above in an image: Python 3.12, torch 2.11.0 and
 torchvision 0.26.0 for CUDA 12.8, FlashAttention 3, flash-linear-attention 0.5.2 and `basal-engine[fp8,media]` of the
-release. Each release's image is published on ghcr.io (`:3` follows the latest 3.x): pull it and start it with your
-model.
+release, with its other dependencies at the versions of the release's `uv.lock`, the ones CI tests
+(`docker/constraints.txt`). Each release's image is published on ghcr.io (`:3` follows the latest 3.x): pull it and
+start it with your model.
 
 ```bash
 docker pull ghcr.io/rkinas/basal-serve:3.0.5

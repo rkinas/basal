@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 import basal_sdk
+import pytest
 import yaml
 from basal import __version__
 
@@ -225,6 +226,47 @@ def test_npm_publishes_by_trusted_publishing_with_the_token_as_its_fallback():
     assert steps[setup[0]]["with"]["node-version"] == "22"  # (the latest 22.x: 22.14 or later)
     run = steps[publish[0]]
     assert "--provenance" in run["run"] and run["env"]["NODE_AUTH_TOKEN"] == "${{ secrets.NPM_TOKEN }}"
+
+
+def _docker_constraints():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("docker_constraints", ROOT / "scripts" / "docker_constraints.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_image_installs_basal_with_the_lock_s_versions():
+    """The Dockerfile installs basal-engine and basal-sdk with docker/constraints.txt as constraints: uv.lock's versions
+    of their dependencies, so a tag's image runs what CI tested, apart from torch, torchvision, triton and the nvidia-*
+    and cuda-* libraries, which the image installs from the CUDA 12.8 index and the file leaves out. Both builds read the
+    committed file: build-release-image.sh puts it in its context, and .dockerignore lets a build of the repository
+    (docker build https://github.com/rkinas/basal.git) see it; image.yml builds the image when it changes."""
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r'uv pip install --constraints /run/basal-input/docker/constraints\.txt \\\n\s+'
+                     r'flash-linear-attention==\S+ \$\{BASAL_SDK:\+"\$BASAL_SDK"\} "\$BASAL"', docker)
+    script = (ROOT / ".github" / "scripts" / "build-release-image.sh").read_text(encoding="utf-8")
+    assert 'git show HEAD:docker/constraints.txt > "$context/docker/constraints.txt"' in script
+    assert "!docker/constraints.txt" in (ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    image = yaml.safe_load((ROOT / ".github" / "workflows" / "image.yml").read_text(encoding="utf-8"))
+    assert "docker/constraints.txt" in image[True]["pull_request"]["paths"]  # (YAML 1.1 reads `on` as true)
+    lines = (ROOT / "docker" / "constraints.txt").read_text(encoding="utf-8").splitlines()
+    names = {re.match(r"[A-Za-z0-9._-]+", ln)[0].lower() for ln in lines if ln and not ln.startswith("#")}
+    assert {"transformers", "torchao", "pillow"} <= names
+    own = {n for n in names if n in ("torch", "torchvision", "triton") or n.startswith(("nvidia-", "cuda-"))}
+    assert not own, own
+
+
+def test_the_image_s_constraints_are_the_lock_s_export():
+    """docker/constraints.txt is uv.lock's export for the image (scripts/docker_constraints.py: uv export --locked
+    --extra fp8 --extra media --no-emit-workspace --no-hashes, less the image's own CUDA packages). When uv.lock moves,
+    regenerate it: python scripts/docker_constraints.py"""
+    import shutil
+    if shutil.which("uv") is None:
+        pytest.skip("uv is not on PATH")
+    fresh = _docker_constraints().render()
+    assert (ROOT / "docker" / "constraints.txt").read_text(encoding="utf-8") == fresh, (
+        "docker/constraints.txt is not uv.lock's export: run python scripts/docker_constraints.py")
 
 def test_the_image_installs_the_measured_torch_within_the_package_s_range():
     """The image pins torch (and torchvision) to the version the release was measured on, from the CUDA 12.8 index,

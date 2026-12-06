@@ -45,13 +45,16 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # name the archive does not have). From 3.0.0 basal-engine requires basal-sdk at its own version: BASAL_SDK installs
 # it from the same archive (clients/python), so the image never waits for basal-sdk on PyPI (empty up to 2.x, which
 # has no basal-sdk). The release script moves the tag with the install lines of the docs, and the names with it at
-# 3.0.0 (tests/test_versions.py)
+# 3.0.0 (tests/test_versions.py). Their dependencies install at uv.lock's versions, the ones CI tests:
+# docker/constraints.txt, from the build context (scripts/docker_constraints.py writes it; torch, torchvision, triton
+# and the CUDA libraries are the image's own, above)
 ARG BASAL="basal-engine[fp8,media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz"
 ARG BASAL_SDK="basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz#subdirectory=clients/python"
-# Candidate CI passes two source archives through the read-only build context.
+# Candidate CI passes two source archives through the read-only build context, beside docker/constraints.txt.
 RUN --mount=type=bind,target=/run/basal-input \
     --mount=type=cache,target=/root/.cache/uv \
-    uv pip install flash-linear-attention==0.5.2 ${BASAL_SDK:+"$BASAL_SDK"} "$BASAL" \
+    uv pip install --constraints /run/basal-input/docker/constraints.txt \
+        flash-linear-attention==0.5.2 ${BASAL_SDK:+"$BASAL_SDK"} "$BASAL" \
  && python -c "import torch, torchvision; v = torch.__version__, torchvision.__version__; \
 assert v == ('2.11.0+cu128', '0.26.0+cu128'), f'torch and torchvision were replaced: {v}'"
 

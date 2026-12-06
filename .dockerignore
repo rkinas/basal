@@ -3,3 +3,6 @@
 !.candidate-source/
 !.candidate-source/basal-engine.tar.gz
 !.candidate-source/basal-sdk.tar.gz
+# The Dockerfile installs basal's dependencies at uv.lock's versions (docker build of the repository, too).
+!docker/
+!docker/constraints.txt
