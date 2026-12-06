@@ -1224,3 +1224,28 @@ def test_metal_attention_kernels_give_a_key_scored_minus_infinity_zero_weight():
           "suffix_soam_attn")
     bb = ma.compute_block_bounds([0] * T, seg_l)
     close(ma.flat_soam_attn(qa, ka, va, grp, seg, bb, scale)[1:], want[1:], "flat_soam_attn")
+
+
+def test_two_way_packing_follows_the_metal_forward_limit(tmp_path):
+    """_two_way_singles packed short two-way prompts by a hard-coded 512 / 1,024 tokens beside the Metal forward's own
+    STEEL_FLAT_TOKENS (1,024 as well). It reads the forward's limit now: lowered to 256, prompts of up to 128 tokens are
+    packed into chunks of at most 256 and longer ones run alone; at the default the chunks are as before."""
+    pytest.importorskip("mlx.core")
+    import json
+
+    _tiny_llama(tmp_path, H=4, Hkv=2, D=64)
+    (tmp_path / "basal.json").write_text(json.dumps({"two_way": True}))
+    be = _stub(tmp_path, forward="metal")
+    sizes, singles = [], []
+    flat, single = be.fwd.hidden_flat, be.fwd.hidden_two_way_single
+    be.fwd.hidden_flat = lambda ids, *a, **kw: sizes.append(int(ids.shape[0])) or flat(ids, *a, **kw)
+    be.fwd.hidden_two_way_single = lambda ids: singles.append(int(ids.shape[0])) or single(ids)
+    toks = [[(i * 7 + k) % 60 + 3 for i in range(n)] for k, n in enumerate([100] * 6 + [200])]
+    lids = [[10, 11]] * len(toks)
+    want = be._two_way_singles(toks, lids)
+    assert (sizes, singles) == ([800], [])  # (the default: one chunk of all seven prompts)
+    sizes.clear()
+    be.fwd.STEEL_FLAT_TOKENS = 256
+    got = be._two_way_singles(toks, lids)
+    assert (sizes, singles) == ([200, 200, 200], [200])
+    assert max(abs(x - y) for a, b in zip(got, want) for x, y in zip(a, b)) < 1e-4

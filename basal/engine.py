@@ -6051,21 +6051,23 @@ class MLXBackend(Capable):
     def _two_way_singles(self, toks, lids):
         """Read each prompt whole with full bidirectional attention (`allow(i,j) = True` across all layers).
 
-        Prompts <= 512 tokens are packed 1D flat into chunks up to 1024 tokens (zero padding waste, Steel
-        FlashAttention with block-diagonal mask); longer prompts (> 512 up to max_prompt=4096) run via
+        Prompts of at most half the Metal forward's STEEL_FLAT_TOKENS (512 of 1,024) are packed 1D flat into chunks up
+        to STEEL_FLAT_TOKENS (zero padding waste, Steel FlashAttention with block-diagonal mask); longer prompts (up to
+        max_prompt=4096) run via
         `hidden_two_way_single` with 100% unmasked Steel FlashAttention + Split-KV FP32 readout.
         """
         mx = self.mx
         from . import mlx_attn_kernels as ma
 
         res = [None] * len(toks)
-        short_idx = [i for i, t in enumerate(toks) if len(t) <= 512]
-        long_idx = [i for i, t in enumerate(toks) if len(t) > 512]
+        limit = self.fwd.STEEL_FLAT_TOKENS  # (the forward's own limit: a chunk up to it runs MLX's masked attention)
+        short_idx = [i for i, t in enumerate(toks) if len(t) <= limit // 2]
+        long_idx = [i for i, t in enumerate(toks) if len(t) > limit // 2]
 
-        # Pack short two-way prompts into 1D flat chunks <= 1024 tokens (zero right-padding waste).
+        # Pack short two-way prompts into 1D flat chunks <= limit tokens (zero right-padding waste).
         chunks, cur, cur_tok = [], [], 0
         for i in sorted(short_idx, key=lambda k: len(toks[k])):
-            if cur and cur_tok + len(toks[i]) > 1024:
+            if cur and cur_tok + len(toks[i]) > limit:
                 chunks.append(cur)
                 cur, cur_tok = [], 0
             cur.append(i)
