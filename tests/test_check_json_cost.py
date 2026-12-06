@@ -68,3 +68,80 @@ def test_it_refuses_what_the_naming_walk_refuses_and_with_its_message(finite):
         assert got == said
         n += 1
     assert n > 2000
+
+
+def _said(f, *a, **k):
+    try:
+        f(*a, **k)
+    except RequestError as e:
+        return str(e)
+    return None
+
+
+MULTI = [{"state": ["\ud800"], "questions": {"q": {"t": float("nan")}}},  # (two refusals: the walk names one)
+         {"a\ud800": 1, "state": deep(300), "questions": {"q": 1e999}},
+         {"state": "ok", "x": ["\udead"], "questions": {"q": {"criteria": [-math.inf]}}, "y": deep(400)}]
+
+
+@pytest.mark.parametrize("finite", [("questions",), ()])
+def test_a_body_checked_field_by_field_before_is_refused_as_the_whole_walk_refuses_it(finite):
+    """check_json(known=check_parts(body)) (a long body checked as it was read, off the event loop): every body the
+    walk refuses is refused with the same message, every body it takes is taken, also one that shares only some of
+    the fields (a request without "errors"), and one whose field was replaced is walked there again."""
+    from basal.request import check_parts
+    n = 0
+    for body in [*bodies(), *MULTI]:
+        if not isinstance(body, dict):
+            continue
+        said, parts = _said(check_json, body, finite=finite), check_parts(body, finite)
+        assert _said(check_json, body, finite=finite, known=parts) == said, repr(body)[:200]
+        some = {k: v for i, (k, v) in enumerate(body.items()) if i % 2 == 0}
+        assert _said(check_json, some, finite=finite, known=parts) == _said(check_json, some, finite=finite)
+        if body:
+            k = next(iter(body))
+            other = dict(body, **{k: ["\udfff"]})
+            assert _said(check_json, other, finite=finite, known=parts) == _said(check_json, other, finite=finite)
+        n += 1
+    assert n > 1000
+
+
+def test_a_long_body_is_parsed_and_checked_off_the_event_loop(monkeypatch):
+    """Through basal-serve's app: a body over BIG_BODY is parsed and checked in the read threads (32 MiB of small
+    objects held the event loop for about a second there), and admit does not walk its fields again; a short one
+    is read as before. The answers and the refusals are the ones of a body read on the event loop."""
+    import asyncio
+    import threading
+
+    import basal.request as request_module
+    from test_calibrate import StubBackend
+    from test_http_status import AppServer, on_app
+
+    where, walked, real_read, real_refused = [], [], request_module.read_json, request_module._refused
+
+    def read(raw):
+        where.append(threading.current_thread().name)
+        return real_read(raw)
+
+    def refused(body, *a):
+        walked.append(threading.current_thread().name)
+        return real_refused(body, *a)
+    monkeypatch.setattr(request_module, "read_json", read)
+    monkeypatch.setattr(request_module, "_refused", refused)
+    q = {"type": "noul", "instructions": "Ok?", "criteria": {"true": "Yes ~0.8", "false": "No ~0.2"}}
+    long_state = [{"k": i} for i in range(2**20 // 8)]  # (about 1.5 MiB, over BIG_BODY)
+    srv = AppServer(StubBackend())
+    srv.context = (10**9, "test")  # (the stub's tokens: a character each)
+
+    def post(body):
+        async def go(c):
+            return await c.post("/v1/systemone", content=json.dumps(body).encode(),
+                                headers={"content-type": "application/json"})
+        return asyncio.run(on_app(srv, go))
+    r = post({"state": long_state, "questions": {"q": q}})
+    assert r.status_code == 200, r.text
+    assert where and all(n.startswith("basal-read") for n in where), where
+    assert not [n for n in walked if n == threading.main_thread().name], walked  # (admit: not again, not on the loop)
+    bad = post({"state": long_state + ["\udead"], "questions": {"q": q}})
+    assert bad.status_code == 422 and bad.json()["error"] == _said(check_json, {"state": long_state + ["\udead"]})
+    where.clear()
+    assert post({"state": "short", "questions": {"q": q}}).status_code == 200 and not where

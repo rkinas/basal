@@ -9,6 +9,7 @@ written). Each is the request's fault, answered 422 (400 on /v1/decisions) befor
 Also the request helpers both read alike: a value as text (text_of), the options as the model sees them
 (named_options) and a body read once (read_json for basal-serve, parse_body for the router)."""
 import asyncio
+import contextvars
 import json
 import math
 from collections import Counter
@@ -20,6 +21,10 @@ BODY_TIMEOUT_S = 60.0  # seconds from a request's headers to the end of its body
 #                        back its --max-requests place (a connection that never sent its body held one for good)
 MAX_DEPTH = 256  # objects and arrays nested in a request body (JSON states nest a few levels; Python's parser and
 #                  the recursive readers after it stop near 1,000, with a 500)
+BIG_BODY = 2**20  # a longer body is parsed and checked off the event loop (request_json with a pool)
+# a body request_json checked off the event loop: {field: (its value, check_json's RequestError or None)}, for
+# check_json(known=...) in the same request (Server.admit), so the event loop does not walk it again
+CHECKED = contextvars.ContextVar("basal_checked", default=None)
 
 
 def _text_ok(s, where):
@@ -78,13 +83,42 @@ def _refused(body, max_depth, finite):
     return False
 
 
-def check_json(body, max_depth=MAX_DEPTH, finite=("questions",)):
+def check_json(body, max_depth=MAX_DEPTH, finite=("questions",), known=None):
     """A parsed request body -> RequestError when its objects / arrays nest deeper than max_depth, a string (a key or a
     value) holds a lone surrogate, or a number under one of the top-level fields `finite` is NaN or infinite. Iterative:
     a deep body cannot exhaust the stack here. A body it takes is walked once, fast (_refused); only a refused one is
-    walked again, to name where the problem is (_locate)."""
+    walked again, to name where the problem is (_locate). known: check_parts of a body checked before (CHECKED): a
+    field holding the same value is not walked again, and the error is the one the walk of the whole body names (its
+    top-level names first, then its fields from the last, as _locate finds them)."""
+    if known is not None and isinstance(body, dict) and max_depth >= 1:
+        for k in body:
+            if isinstance(k, str):
+                _text_ok(k, "the request body")
+        for k in reversed(list(body)):
+            v, done = body[k], known.get(k)
+            if done is not None and done[0] is v:
+                if done[1] is not None:
+                    raise done[1]
+            else:
+                check_json({k: v}, max_depth, finite)
+        return
     if max_depth < 1 or _refused(body, max_depth, finite):
         _locate(body, max_depth, finite)
+
+
+def check_parts(body, finite=("questions",)):
+    """check_json of each top-level field of a body on its own -> {field: (its value, the RequestError or None)}, the
+    `known` of a later check_json of the body or of one sharing its fields (None for a body that is not an object)."""
+    if not isinstance(body, dict):
+        return None
+    parts = {}
+    for k, v in body.items():
+        try:
+            check_json({k: v}, finite=finite)
+            parts[k] = (v, None)
+        except RequestError as e:
+            parts[k] = (v, e)
+    return parts
 
 
 def _locate(body, max_depth, finite):
@@ -120,9 +154,21 @@ def read_json(raw):
         raise RequestError(f"the request body is not valid JSON: {e}") from None
 
 
-async def request_json(request):
+async def request_json(request, pool=None, check=False):
     """A Starlette request's body as read_json reads it, kept on the request as request.json() keeps it (--ui reads
-    it there)."""
+    it there). pool: a body over BIG_BODY bytes is parsed in that thread pool, and with check also checked
+    (check_parts, kept in CHECKED for Server.admit), so the event loop answers meanwhile (32 MiB of small objects
+    held it for about a second)."""
+    if pool is not None:
+        raw = await request.body()
+        if len(raw) > BIG_BODY:
+            def read():
+                body = read_json(raw)
+                return body, check_parts(body) if check else None
+            body, parts = await asyncio.get_running_loop().run_in_executor(pool, read)
+            request._json = body
+            CHECKED.set(parts)
+            return body
     try:
         return await request.json()
     except (ValueError, RecursionError) as e:

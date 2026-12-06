@@ -66,7 +66,7 @@ from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warni
                         fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
                         refused as gdn_refused)
 from . import decision_log, decision_rules, rank, tasks
-from .request import (MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
+from .request import (CHECKED, MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body, multipart_key,
                       named_options, read_multipart, request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
                      lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
@@ -3240,6 +3240,13 @@ class Server:
             raise Overloaded(f"this server has {n} requests in flight, the most it takes at once (--max-requests "
                              f"{cap}); retry later")
 
+    def read_pool(self):
+        """The threads that parse and check the long bodies of requests (request_json): off the event loop, and apart
+        from the preparation thread, which can be tokenizing a long request for seconds."""
+        if getattr(self, "_read_pool", None) is None:
+            self._read_pool = ThreadPoolExecutor(2, thread_name_prefix="basal-read")
+        return self._read_pool
+
     def prep_pool(self):
         """The thread that renders and tokenizes the prompts of long requests (and reads them against the context), so
         the event loop answers /health and admits other requests meanwhile; one thread: they are prepared in the order
@@ -3289,7 +3296,7 @@ class Server:
         plans or None)."""
         max_branches = getattr(self, "max_branches", MAX_BRANCHES)
         check_body(body, max_branches)
-        check_json(body)
+        check_json(body, known=CHECKED.get())  # (the fields of a long body were checked as it was read)
         check_selectors(body)  # (decision rules: noul and score questions without media, before task expansion)
         pol = body.get("early_exit")
         if pol is not None:
@@ -5297,8 +5304,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                     raw = await request.body()
                     parts = read_multipart(raw, ctype)
                     body = request._json = multipart_body(raw, ctype, parts)  # (--ui reads it there)
-                else:
-                    body = await request_json(request)
+                else:  # (a long body: parsed, and on the System One routes checked, in the read threads)
+                    reads = srv.read_pool() if hasattr(srv, "read_pool") else None
+                    body = await request_json(request, reads, check=multipart)
                 cache = getattr(srv, "response_cache", None) if cached else None
                 if cache is not None:  # --response-cache-mb: the bytes of the same request answered before
                     record = request.scope.get("basal.api_key")  # (--api-keys: the key protect matched; never shared)
@@ -5327,6 +5335,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                 failures[error_code(e)] += 1
                 return error(e)
             finally:
+                CHECKED.set(None)  # (this request's body: not kept past it)
                 if slot is not None:
                     slot.release()  # (nothing once serve has taken it over)
                 counts["seconds"] += time.perf_counter() - t
