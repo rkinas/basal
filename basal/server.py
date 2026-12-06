@@ -4225,12 +4225,13 @@ class Server:
         state = body["state"]
         if body.get("facts") == "auto":  # append computed calendar / arithmetic facts (PL dates, gaps, VAT)
             # (a regex pass over the whole state, linear in its length: off the event loop, which answers /health
-            # meanwhile)
+            # meanwhile, in the preparation thread: in the default executor, which runs the engine calls, 32 requests
+            # of 0.9 MB delayed a small request's engine call by 10 s)
             text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
             if len(text) > FACTS_MAX_CHARS:
                 raise RequestError(f'facts "auto" reads a state of at most {FACTS_MAX_CHARS} characters, this one has '
                                    f'{len(text)}: send "facts": "off" or a shorter state')
-            state = await asyncio.to_thread(inject_facts, text)
+            state = await asyncio.get_running_loop().run_in_executor(self.prep_pool(), inject_facts, text)
         if body.get("images") is not None:  # the alias of vLLM's structured-diffusion example
             body = dict(body, media=images_as_media(body["images"]))
         # (a request with media is decoded off the event loop; without, media_of is None at once)
