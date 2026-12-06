@@ -216,6 +216,27 @@ def test_lossless_merged_fp8_matches_unmerged_exact():
     assert torch.allclose(got, ref, atol=1e-5), (got - ref).abs().max()
 
 
+def test_merged_fp8_keeps_one_copy_of_the_weights():
+    """After the merge, the FP8 projections' own weights and biases are views of the merged ones (as blockquant.fuse
+    does): each FP8 weight byte was held twice, the originals and the concatenation. The originals still answer as
+    before, bit for bit."""
+    torch.manual_seed(9)
+    xs = torch.tensor(0.05)
+    mods = []
+    for out_f in (64, 16, 16):
+        w = torch.randn(out_f, 48)
+        ws = (w.abs().amax() / 448.0).clamp_min(1e-12)
+        mods.append(FP8Linear((w / ws).to(torch.float8_e4m3fn), ws, xs, torch.randn(out_f)))
+    x = torch.randn(2, 5, 48)
+    before = [m(x) for m in mods]
+    merged = LosslessMergedFP8Linear.from_fp8_linears(mods)
+    store = merged.weight.untyped_storage().data_ptr()
+    assert all(m.weight.untyped_storage().data_ptr() == store for m in mods)
+    assert all(m.bias.untyped_storage().data_ptr() == merged.bias.untyped_storage().data_ptr() for m in mods)
+    assert all(torch.equal(m(x), y) for m, y in zip(mods, before))
+    assert torch.allclose(merged(x), torch.cat(before, -1), atol=1e-5)  # (the CPU emulation's fp32 order differs)
+
+
 def test_merged_fp8_needs_every_part_or_none_with_a_bias():
     """FP8 projections where some have a bias and some not stay unmerged (None, as with different input scales): the
     merged bias followed the first part, so the others' biases were dropped (or the merge failed on None)."""

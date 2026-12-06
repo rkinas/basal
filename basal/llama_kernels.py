@@ -435,7 +435,9 @@ class LosslessMergedFP8Linear(torch.nn.Module):
     @classmethod
     def from_fp8_linears(cls, mods):
         """Merge a list of FP8Linear modules losslessly -> LosslessMergedFP8Linear, or None if input_scales differ (or
-        some have a bias and some not: the merged bias was the first one's kind, so the others' were dropped)."""
+        some have a bias and some not: the merged bias was the first one's kind, so the others' were dropped). The
+        modules' own weights and biases become views of the merged ones (as blockquant.fuse does): they stay usable,
+        and no second copy of the weights is kept."""
         from .engine import FP8Linear
         if not all(isinstance(m, FP8Linear) for m in mods) or len({m.bias is None for m in mods}) != 1:
             return None
@@ -445,7 +447,15 @@ class LosslessMergedFP8Linear(torch.nn.Module):
         w = torch.cat([m.weight.detach() for m in mods], dim=0)
         ws = torch.cat([m.weight_scale.float().reshape(1).expand(m.out_features) for m in mods], dim=0)
         bias = None if mods[0].bias is None else torch.cat([m.bias.detach() for m in mods], dim=0)
-        return cls(w, ws, s0.detach(), bias)
+        out = cls(w, ws, s0.detach(), bias)
+        o = 0
+        for m in mods:
+            n = m.out_features
+            m.weight = out.weight[o: o + n]
+            if bias is not None:
+                m.bias = torch.nn.Parameter(out.bias[o: o + n], requires_grad=False)
+            o += n
+        return out
 
     def forward_quantized(self, q, out_dtype):
         """Run GEMM directly on already-quantized FP8 input q [..., K] (from fused add_rmsnorm_fp8 / swiglu_fp8)."""
