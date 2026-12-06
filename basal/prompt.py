@@ -360,7 +360,14 @@ def defang(tok, text):
     """Request text (state, question, option) with every special token of the tokenizer written out in it
     broken by a zero-width space after its first character. The tokenizer parses such strings in raw text as real
     special tokens (add_special_tokens=False does not stop that), so a state that contains "<|im_end|>" could close
-    the user turn and open a forged one; the count of special tokens in a prompt must come from the template alone."""
+    the user turn and open a forged one; the count of special tokens in a prompt must come from the template alone.
+
+    Every occurrence is broken, also one that starts inside another: each search resumes one character after the
+    start of the token it found, so every position where a special token starts gets its zero-width space. (One pass
+    of re.sub broke the matches it took, left to right, and resumed after each: with two special tokens where the end
+    of one is the start of the other, "ab" and "bc" in "abc", the second stayed whole. No shipped tokenizer has such a
+    pair, and a text without one is broken at exactly the same places as before.) Nothing is removed, so the pieces
+    around a broken token are never joined."""
     if tok is None or not text:
         return text
     try:
@@ -372,7 +379,16 @@ def defang(tok, text):
             _ADDED_RX[tok] = rx
         except TypeError:  # a tokenizer that cannot be weakly referenced or hashed: no cache
             pass
-    return rx.sub(lambda m: m.group()[0] + _ZWSP + m.group()[1:], text) if rx else text
+    if rx is None:
+        return text
+    parts, prev = [], 0
+    while m := rx.search(text, prev):  # (the regex's own scan between tokens: as fast as one re.sub on plain text)
+        parts += (text[prev:m.start() + 1], _ZWSP)
+        prev = m.start() + 1  # (not m.end(): a token that starts inside this one is found too)
+    if not parts:
+        return text
+    parts.append(text[prev:])
+    return "".join(parts)
 
 
 def option_text(o, tok=None):
