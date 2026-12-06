@@ -348,6 +348,13 @@ class ChatSidecar:
             self.log_file.close()
             self.log_file = None
 
+    async def aclose(self):
+        """The client of the requests to the chat server is closed (its connections): at basal-serve's shutdown, in its
+        event loop (it was never closed)."""
+        if self.http is not None:
+            http, self.http = self.http, None
+            await http.aclose()
+
     def kill(self):
         """SIGKILL to the chat server's process group, without waiting: before basal-serve ends without its exit
         handlers (signals.hard_exit), so that a restarted server finds the GPU memory free."""

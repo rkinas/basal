@@ -5688,6 +5688,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             yield
         for task in tasks:
             task.cancel()
+        for car in (getattr(srv, "chat_sidecar", None), getattr(srv, "sidecar", None)):  # (--chat sidecar, --think)
+            if car is not None and hasattr(car, "aclose"):
+                await car.aclose()  # (their clients' connections: never closed)
 
     routes = [Route("/v1/systemone", systemone, methods=["POST"]), Route("/v1/basal", systemone, methods=["POST"]),
               Route("/v1/decisions", decisions, methods=["POST"]), Route("/v1/models", models),

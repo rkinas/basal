@@ -852,3 +852,25 @@ def test_a_server_url_without_http_and_a_host_is_refused_before_anything_loads(f
     assert e.value.code == 2 and "give http:// or https:// and the host" in err
     if url == "localhost:8001":
         assert "e.g. http://localhost:8001" in err
+
+
+def test_the_clients_of_the_chat_and_think_servers_are_closed_when_the_server_stops():
+    """The httpx clients of the requests to the chat server (made at its first request) and to the think server were
+    never closed. basal-serve's shutdown (its app's lifespan) now closes them."""
+    from basal.think import Sidecar
+    chat = cs.ChatSidecar(NAME, NAME, url="http://chat", http=httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(200, json={"choices": []}))))
+    chat.ready = True
+    think = Sidecar("model", url="http://think")
+    from basal.server import http_app
+    srv = AppServer(StubBackend())
+    srv.chat_sidecar, srv.sidecar = chat, think
+
+    async def go():
+        app = http_app(srv, "fast")
+        async with app.router.lifespan_context(app):
+            think.http = httpx.AsyncClient()
+            made = [chat.http, think.http]
+        return made
+    made = asyncio.run(go())
+    assert all(c.is_closed for c in made) and chat.http is None and think.http is None
