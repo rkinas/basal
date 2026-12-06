@@ -180,7 +180,9 @@ def test_markdown_lines_that_backtracked_parse_in_linear_time():
 
 @pytest.mark.parametrize("line, want", [
     ("# Title", (1, "Title")), ("## Fees ##", (2, "Fees")), ("### a # b ###  ", (3, "a # b")), ("#   #", (1, "")),
-    ("#\tTabbed\t#\t", (1, "Tabbed")), ("###### six", (6, "six")), ("## Fees##", (2, "Fees"))])
+    ("#\tTabbed\t#\t", (1, "Tabbed")), ("###### six", (6, "six")),
+    # #s that touch the text are part of it (CommonMark): "Intro to C#" lost its # (to "Intro to C"), "Fees##" its #s
+    ("## Intro to C#", (2, "Intro to C#")), ("## Fees##", (2, "Fees##")), ("## F# #", (2, "F#")), ("## ##", (2, ""))])
 def test_headings_read_as_before(line, want):
     m = navtree.HEADING.match(line)
     assert m and navtree.heading(m) == want

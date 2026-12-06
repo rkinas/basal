@@ -42,9 +42,14 @@ def _clean(s):
 
 
 def heading(m):
-    """A HEADING match -> (level, text): the text without its closing #s and the spaces around them, as the pattern
-    did before 3.0.5, in time linear in the line (its lazy group took seconds on a line of a few thousand spaces)."""
-    return len(m.group(1)), _clean(m.group(2).rstrip().rstrip("#"))
+    """A HEADING match -> (level, text): the text without its closing #s and the spaces around them, in time linear in
+    the line (the lazy group of the pattern before 3.0.5 took seconds on a line of a few thousand spaces). The #s close
+    the heading only after a space or a tab, or as its whole text (CommonMark): "Intro to C#" keeps its #."""
+    text = m.group(2).rstrip()
+    bare = text.rstrip("#")
+    if not bare or bare[-1] in " \t":
+        text = bare
+    return len(m.group(1)), _clean(text)
 
 
 def parse_markdown(text, keep_h1=False):
