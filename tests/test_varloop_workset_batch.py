@@ -467,3 +467,33 @@ def test_mixed_exit_rows_answer_as_alone(tmp_path, monkeypatch, T):
         _, p1, passes1 = g.forward_with_exit(ids1, ro1, readout, [LIDS], twl=twl1)
         assert int(passes1[0]) == int(passes[k])
         assert torch.allclose(p[k], p1[0], atol=1e-5, rtol=0), f"row {k}: {p[k].tolist()} vs {p1[0].tolist()}"
+
+
+def test_zscore_of_a_one_position_row_is_zero():
+    """A row with one real position (a one-token row beside longer ones, or a batch one token wide) has no spread: the
+    sample deviation was 0 / 0 and the score NaN. It is 0 now; every other row is normalised as before, bit for bit.
+    (The working set never read the NaN: that position is the row's readout, which it boosts over every score.)"""
+    s = torch.randn(3, 6)
+    z = v67.zscore_rows(s, torch.tensor([0, 5, 2]))
+    assert z[0, 0] == 0.0 and torch.isinf(z[0, 1:]).all()
+    assert torch.equal(z[1], _prefix_zscore(s[1:2].clone())[0])
+    assert torch.equal(z[2, :3], _prefix_zscore(s[2:3, :3].clone())[0])
+    assert torch.equal(v67.zscore_rows(torch.randn(2, 1)), torch.zeros(2, 1))
+    assert torch.equal(v67.zscore_rows(s), _prefix_zscore(s))
+
+
+def test_working_set_keeps_room_for_every_readout(cortex_dense, monkeypatch):
+    """With more readouts per row than VARLOOP_WORKSET_SUFFIX + VARLOOP_WORKSET_TOPK, the working set dropped some
+    of them, and their index into it pointed past its end (the gather failed) or at another token. The set now grows
+    to hold every readout; with fewer readouts it is as before."""
+    sal = torch.randn(2, 10)
+    ro = torch.tensor([[2, 5, 9], [1, 4, 6]])
+    w_idx, new_ro = v67.select_w_idx_from_sal(sal, 10, 1, 1, ro=ro)
+    assert torch.equal(w_idx.gather(1, new_ro), ro)
+    w2, r2 = v67.select_w_idx_from_sal(sal, 10, 1, 1, ro=ro[:, :1])
+    assert w2.shape[1] == 2 and torch.equal(w2.gather(1, r2), ro[:, :1])
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "1")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "1")
+    md, model = cortex_dense
+    out = _graph(md, model, 2).forward(torch.randint(1, 100, (2, 12)), ro=torch.tensor([[3, 7, 11], [2, 6, 10]]))
+    assert out.shape == (2, 3, 64) and torch.isfinite(out).all()

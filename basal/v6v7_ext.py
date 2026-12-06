@@ -281,9 +281,14 @@ def zscore_rows(sal: torch.Tensor, act_hi: torch.Tensor | None = None) -> torch.
     L = sal.shape[-1]
     hi = None if act_hi is None else act_hi.tolist()
     if hi is None or all(h >= L - 1 for h in hi):
+        if L == 1:  # (one position: no spread, its score is 0, not the 0 / 0 of the sample deviation)
+            return torch.zeros_like(sal)
         return (sal - sal.mean(dim=-1, keepdim=True)) / sal.std(dim=-1, keepdim=True).clamp_min(1e-5)
     out = torch.full_like(sal, float("-inf"))
     for b, h in enumerate(hi):
+        if h == 0:
+            out[b, 0] = 0.0
+            continue
         x = sal[b, : h + 1].clone()[None]  # (a fresh tensor: the reduction runs as on the row alone)
         out[b, : h + 1] = ((x - x.mean(dim=-1, keepdim=True)) / x.std(dim=-1, keepdim=True).clamp_min(1e-5))[0]
     return out
@@ -331,8 +336,10 @@ def select_w_idx_from_sal(
     all its tokens and, after them, padding that no real token attends to."""
     B = sal.shape[0]
     dev = sal.device
-    M_target = min(L, w_suffix + k_topk)
     ro_q = ro.clamp(0, L - 1) if ro is not None else torch.full((B, 1), L - 1, dtype=torch.long, device=dev)
+    # (room for every readout: with more readouts than w_suffix + k_topk, the set would drop some, and their
+    # searchsorted index would point past it or at another token)
+    M_target = min(L, max(w_suffix + k_topk, ro_q.shape[1]))
     pos_all = torch.arange(L, device=dev)[None].expand(B, L)
     r_max = ro_q.amax(dim=1, keepdim=True)
     suf_lo = (r_max - w_suffix + 1).clamp(min=0)
