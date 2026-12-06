@@ -147,6 +147,11 @@ follows 3.0.3.
 A review of 3.0.5 before its release found and fixed the following. A line whose fix changes answers says on which
 engine and when; most of them are under [answers that change](#answers-that-change).
 
+### Changes that need action
+
+- basal-serve listens on 127.0.0.1 by default (it listened on every interface); pass `--host 0.0.0.0`, with
+  `--api-keys`, to serve other machines. The Docker image is unchanged.
+
 ### Answers that change
 
 Each line names the engine and the condition: most of these answers were wrong, and some move only by rounding.
@@ -492,8 +497,8 @@ Each refusal names what to use instead.
   `--allowed-hosts`), it covers every method, and an empty Host gets 403. Clients that are not browsers send no Origin
   and are not affected; `--cors-origins '*'` still allows any origin.
 - **A start-up warning without `--api-keys` on a network address.** basal-serve listening on an address other than
-  loopback without `--api-keys` says so at start-up and names `--api-keys PATH` and `--host 127.0.0.1`. The default
-  `--host` is unchanged (0.0.0.0).
+  loopback without `--api-keys` says so at start-up and names `--api-keys PATH` and `--host 127.0.0.1`, the default
+  now ([changes that need action](#changes-that-need-action)).
 - basal-viz checks Host and Origin as basal-serve does and refuses bodies over the limit (413).
 - `/mcp` accepts `--allowed-hosts` names behind a loopback bind (no more 421), and its decision log line has the HTTP
   request id. basal-mcp's `--api-key` defaults to `$BASAL_API_KEY`.

@@ -56,7 +56,10 @@ basal-serve --model Remek/basal-3.0-mini-MLX-8bit --mode mlx --mlx-forward metal
 ```
 
 The first start downloads the model (9.5 GB; the MLX port 5.2 GB). `--mode fast` then compiles it, which takes
-several minutes. The server prints `basal: model ... ready` when it serves. Coming from basal 2.x? Run
+several minutes. The server prints `basal: model ... ready` when it serves. It listens on 127.0.0.1, this machine
+only: to serve other machines, pass `--host 0.0.0.0` with `--api-keys`
+([API access](https://github.com/rkinas/basal/blob/main/docs/SERVING.md#api-access)); the Docker image listens on
+every interface. Coming from basal 2.x? Run
 `pip uninstall basal` first ([why](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md#install-two-packages)).
 
 Ask questions with curl. Several questions about one state go into one request and share the state; each answer has a
@@ -318,8 +321,8 @@ calibration, so validate them on your own media. Request format and limits:
 
 *Experimental.* With the `basal-engine[mcp]` extra, `basal-serve --mcp on` also serves the decisions over the
 [Model Context Protocol](https://modelcontextprotocol.io) at `/mcp` (tools `decide` and `decide_many`); `basal-mcp` is
-a stdio bridge for hosts that start local processes. Protect HTTP and MCP requests with `--api-keys PATH` or bind to
-`127.0.0.1` ([SERVING](https://github.com/rkinas/basal/blob/main/docs/SERVING.md#api-access), [MCP](https://github.com/rkinas/basal/blob/main/docs/MCP.md)).
+a stdio bridge for hosts that start local processes. basal-serve listens on `127.0.0.1` by default; to serve other
+machines, pass `--host 0.0.0.0` and protect HTTP and MCP requests with `--api-keys PATH` ([SERVING](https://github.com/rkinas/basal/blob/main/docs/SERVING.md#api-access), [MCP](https://github.com/rkinas/basal/blob/main/docs/MCP.md)).
 
 ```bash
 uv pip install "basal-engine[fp8,mcp]"

@@ -244,7 +244,8 @@ Dla MCP `basal-serve --mcp on` udostępnia `/mcp`, a `basal-mcp` łączy z hosta
 **Bezpieczeństwo.** Serwer jest domyślnie otwarty:
 
 - `--api-keys keys.json` wymaga klucza na każdej trasie poza `/health` ([docs/SERVING.md](../../docs/SERVING.md#api-access));
-- `--host 127.0.0.1`, gdy basala woła tylko `app.py` na tej samej maszynie;
+- basal-serve domyślnie słucha na 127.0.0.1, co wystarcza, gdy basala woła tylko `app.py` na tej samej maszynie;
+  `--host 0.0.0.0`, razem z `--api-keys`, tylko gdy wołają go inne maszyny;
 - zgłoszenia zawierają dane osobowe, więc trzymaj basala i webhook w swojej sieci.
 
 ## 7. Na produkcji: zamknij pętlę

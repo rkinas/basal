@@ -234,12 +234,14 @@ Both clients (Python `basal-sdk`, TypeScript `basal-client`):
 **Operator:**
 1. `uv pip uninstall basal`, then install `basal-engine` (and torch first, from the CUDA index your driver takes).
 2. A proxy or harness that calls a loopback server by another name: `--allowed-hosts <name>`.
-3. More than 1,024 requests per replica at a router at once: raise `basal-router --max-requests`.
-4. Under a supervisor (systemd, a container's restart policy): `--stall-exit on`.
-5. Short requests must stay fastest next to concurrent long ones: `--long-lane eager`.
-6. Reproducible evaluations: one client or `--deterministic`; `--mode fp8` answers are new; a dual model's reading
+3. Clients on other machines: `--host 0.0.0.0` with `--api-keys`. From 3.0.5 basal-serve listens on 127.0.0.1 by
+   default (the Docker image is unchanged).
+4. More than 1,024 requests per replica at a router at once: raise `basal-router --max-requests`.
+5. Under a supervisor (systemd, a container's restart policy): `--stall-exit on`.
+6. Short requests must stay fastest next to concurrent long ones: `--long-lane eager`.
+7. Reproducible evaluations: one client or `--deterministic`; `--mode fp8` answers are new; a dual model's reading
    pinned with `--dual-reading`.
-7. `basal-prepare` again for prepared start-up.
+8. `basal-prepare` again for prepared start-up.
 
 **Integrator:**
 1. An application that only calls a server: `pip install basal-sdk` and `import basal_sdk` (`basal.client` keeps

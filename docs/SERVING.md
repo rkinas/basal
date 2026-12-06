@@ -860,8 +860,8 @@ With `--api-keys`, `/ui` itself is open (it holds no data; it asks for a key, wh
 telemetry and the traffic totals. The recent requests (route, status, time, questions and options) are listed to an
 admin key all of them, and to any other key only those made with it; with `--ui full` the request and answer texts
 follow the same rule. Give the UI to keys you would trust with the configuration and telemetry, or leave it off on a
-server shared with clients you do not. Without `--api-keys` the page is open to whoever reaches the port, as the API is: bind `--host 127.0.0.1` or put
-a gateway in front. `GET /ui/state` is one JSON snapshot that a script can read too; its fields may change between versions.
+server shared with clients you do not. Without `--api-keys` the page is open to whoever reaches the port, as the API is: keep the default `--host 127.0.0.1`
+(this machine only) or put a gateway in front. `GET /ui/state` is one JSON snapshot that a script can read too; its fields may change between versions.
 
 ### One page for basal-router and its replicas
 
@@ -949,7 +949,9 @@ basal-serve --model Remek/basal-3.0-max --mode fast --graph-memory-gb <GiB> \
 
 ## API access
 
-`basal-serve` is open by default. To require API keys, pass `--api-keys PATH` with a JSON file containing SHA-256
+`basal-serve` listens on 127.0.0.1 by default, so only this machine reaches it (the Docker image passes
+`--host 0.0.0.0`). To serve other machines, pass `--host 0.0.0.0` with `--api-keys`: without keys the server is open
+to whoever reaches its port. To require API keys, pass `--api-keys PATH` with a JSON file containing SHA-256
 digests (never plaintext secrets):
 
 ```json
@@ -974,16 +976,16 @@ Preflight requests may include `X-Request-Id`; the response echoes it as `x-requ
 basal-serve --model Remek/basal-2.0-mini --api-keys ./api-keys.json --cors-origins https://app.example
 ```
 
-Without `--api-keys` there is no authentication and `GET /v1/keys` is not served: bind `--host 127.0.0.1` or put a
-gateway in front.
+Without `--api-keys` there is no authentication and `GET /v1/keys` is not served: keep the default `--host 127.0.0.1`
+or put a gateway in front.
 
-A server bound to a loopback host (`--host 127.0.0.1`, `localhost`, `::1`) without `--api-keys` answers only requests
+A server bound to a loopback host (the default `--host 127.0.0.1`, `localhost`, `::1`) without `--api-keys` answers only requests
 whose `Host` names a loopback host and that no other site's web page sent (an `Origin` other than the server's own
 page, on its port, or one of `--cors-origins`); others answer 403 before they are read. A web page you open cannot then reach the server
 through DNS rebinding (its own name made to point at 127.0.0.1), nor read `/ui/request/<id>`. GET and HEAD of `/health`
 and `/health/` stay open, as with `--api-keys` (a load balancer or a proxy probes with a host of its own). A local
 reverse proxy that passes the public `Host` on needs `--allowed-hosts basal.example` (a comma-separated list; `*` turns
-the check off). A server bound to the network (`--host 0.0.0.0`, the default) or with `--api-keys` is not checked
+the check off). A server bound to the network (`--host 0.0.0.0`) or with `--api-keys` is not checked
 unless `--allowed-hosts` is given. basal-router, bound to 127.0.0.1 by default, checks the same way. A browser client
 served from another port, such as a web app on `http://localhost:3000`, goes in `--cors-origins`.
 

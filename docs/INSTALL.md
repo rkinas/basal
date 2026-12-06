@@ -358,7 +358,10 @@ yourself (no clone needed; the default branch's `Dockerfile` installs the latest
   with "unsatisfied condition: cuda>=12.8". DGX Spark and B300 need the cu130 build of torch, which this image does
   not have ([HARDWARE.md](HARDWARE.md)).
 - **What follows the image name are `basal-serve`'s flags**; without any, the image serves the 4.5B model as above.
-  The image itself adds `--host 0.0.0.0 --port 8000 --prepared auto --stall-exit on`. With `--stall-exit on`, a
+  The image itself adds `--host 0.0.0.0 --port 8000 --prepared auto --stall-exit on`: in a container the server
+  listens on every interface, where `-p` reaches it (basal-serve's own default is 127.0.0.1). `-p 8000:8000`
+  publishes the port on every interface of the host: without `--api-keys`, `-p 127.0.0.1:8000:8000` keeps it to
+  this machine. With `--stall-exit on`, a
   server whose engine call stalls fails its requests and exits (status 70): start the container with a restart
   policy (`--restart unless-stopped`) so that Docker starts it again
   ([a stalled engine call](SERVING.md#a-stalled-engine-call-30)). Pick another port on the host with `-p 9000:8000`,

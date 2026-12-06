@@ -75,6 +75,6 @@ fails with what happened ("the basal server at URL did not answer within 60.0 s 
 a `navigate` over a large tree may need more.
 
 The HTTP and MCP endpoints are open by default. To protect them with `basal-serve --api-keys PATH`, pass the same key
-to the stdio bridge as `basal-mcp --api-key KEY`; `GET /health` remains open (as do `HEAD /health` and `/health/`, for a load balancer's probe). Bind `--host 127.0.0.1` for agents on the
-same machine (the Host and Origin headers are then checked against DNS rebinding), or use the key file for remote
-access.
+to the stdio bridge as `basal-mcp --api-key KEY`; `GET /health` remains open (as do `HEAD /health` and `/health/`, for a load balancer's probe). basal-serve listens on 127.0.0.1 by
+default, for agents on the same machine (the Host and Origin headers are then checked against DNS rebinding); for
+remote access, pass `--host 0.0.0.0` with the key file.

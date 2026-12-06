@@ -244,7 +244,8 @@ For MCP, `basal-serve --mcp on` serves `/mcp`, and `basal-mcp` bridges to hosts 
 **Security.** The server is open by default:
 
 - `--api-keys keys.json` requires a key on every route but `/health` ([docs/SERVING.md](../../docs/SERVING.md#api-access));
-- bind `--host 127.0.0.1` when only `app.py` on the same machine calls basal;
+- basal-serve listens on 127.0.0.1 by default, enough when only `app.py` on the same machine calls basal; give
+  `--host 0.0.0.0`, with `--api-keys`, only when other machines call it;
 - tickets hold personal data, so keep basal and the webhook inside your network.
 
 ## 7. In production: close the loop
