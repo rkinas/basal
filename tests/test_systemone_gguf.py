@@ -193,6 +193,25 @@ def test_decisions_shapes_render_as_the_system_one_request():
     assert G.render_systemone(t, st, q) == basal_prompt(tok, st, q)
 
 
+def test_decisions_shapes_without_a_description_render_as_the_system_one_request():
+    """LM Studio's description is optional: a choice {"value": "approve"} or a level {"label": "low"} without one was
+    shown as its JSON. As the System One request {value: null} / {label: null} now, when every option of the question
+    has that shape and the choices are keyed "0", "1", ... (other questions keep their objects as JSON, as basal-serve
+    shows them)."""
+    tok, st = Tok(), "Klient: zapłaciłem dwa razy."
+    t = template(tok)
+    oa = {"type": "choice", "instructions": "Decyzja?", "criteria": {
+        "0": {"value": "approve"}, "1": {"value": "reject", "description": "odrzuć"}, "2": {"value": 7}}}
+    so = {"type": "choice", "instructions": "Decyzja?", "criteria": {"approve": None, "reject": "odrzuć", "7": None}}
+    assert G.render_systemone(t, st, oa) == basal_prompt(tok, st, so)
+    oa = {"type": "score", "instructions": "How urgent?", "criteria": [{"label": "low"}, {"label": "high"}]}
+    so = {"type": "score", "instructions": "How urgent?", "criteria": {"low": None, "high": None}}
+    assert G.render_systemone(t, st, oa) == basal_prompt(tok, st, so)
+    for crit in ({"a": {"value": 1}, "b": "B"}, {"a": {"value": 1}, "b": {"value": 2}}):
+        q = {"type": "choice", "instructions": "Which?", "criteria": crit}
+        assert G.render_systemone(t, st, q) == basal_prompt(tok, st, q)
+
+
 class TokWithSpecials(Tok):
     all_special_tokens = ["<|im_start|>", "<|im_end|>", "<bos>"]
     added_tokens_decoder = {}

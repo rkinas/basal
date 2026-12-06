@@ -152,7 +152,7 @@ def systemone_template(head, mid, tail, trims=False, specials=()):
         "{%- if options | length < 2 or options | length > " + str(SYSTEMONE_MAX_OPTIONS) + " -%}",
         "{{- raise_exception(" + _lit(f"basal: a question has 2 to {SYSTEMONE_MAX_OPTIONS} options here") + ") -}}",
         "{%- endif -%}",
-        "{%- set ns = namespace(pl=false, opts=\"\") -%}",
+        "{%- set ns = namespace(pl=false, opts=\"\", lm=true) -%}",
         f"{{%- set s = {text('state')} -%}}",
         f"{{%- set q = {text('instructions')} -%}}",
         # a request text cannot write a special token of the tokenizer (prompt.defang); Polish letters are not changed
@@ -164,21 +164,31 @@ def systemone_template(head, mid, tail, trims=False, specials=()):
         f"{{%- for c in [{pl}] -%}}{{%- if c in q -%}}{{%- set ns.pl = true -%}}{{%- endif -%}}{{%- endfor -%}}",
         "{%- endif -%}",
         f"{{%- set codes = [{codes}] -%}}",
-        "{%- for o in options -%}",
-        "{%- set d = o.description -%}{%- set k = o.key -%}{%- set keyed = type == \"choice\" -%}",
         # LM Studio's /v1/decisions passes OpenAI choices as {"value", "description"} and levels as {"label",
-        # "description"}: shown as the System One request {value: description} / {label: description} would be
-        "{%- if d is mapping and d | length == 2 and \"description\" in d and ((type == \"choice\" and \"value\" in d)"
-        " or (type == \"score\" and \"label\" in d)) -%}",
+        # "description"}: shown as the System One request {value: description} / {label: description} would be. Its
+        # description is optional: a lone {"value"} / {"label"} is taken as one when every option has that shape and
+        # the choices are keyed "0", "1", ... as LM Studio keys them (in a System One request, an object description
+        # stays JSON, as basal-serve shows it)
+        f"{{%- set idx = [{', '.join(_lit(str(i)) for i in range(SYSTEMONE_MAX_OPTIONS))}] -%}}",
+        "{%- for o in options -%}{%- set d = o.description -%}",
+        "{%- if not (d is mapping and ((type == \"choice\" and \"value\" in d and o.key == idx[loop.index0])"
+        " or (type == \"score\" and \"label\" in d)) and (d | length == 1 or (d | length == 2 and \"description\" in d)))"
+        " -%}{%- set ns.lm = false -%}{%- endif -%}",
+        "{%- endfor -%}",
+        "{%- for o in options -%}",
+        "{%- set d = o.description -%}{%- set k = o.key -%}{%- set keyed = type == \"choice\" -%}{%- set bare = false -%}",
+        "{%- if d is mapping and ((type == \"choice\" and \"value\" in d) or (type == \"score\" and \"label\" in d))"
+        " and ((d | length == 2 and \"description\" in d) or (d | length == 1 and ns.lm)) -%}",
         "{%- set k = (d.value if d.value is string else d.value | tojson) if type == \"choice\" else d.label -%}",
-        "{%- set d = d.description -%}{%- set keyed = true -%}",
+        "{%- if \"description\" in d -%}{%- set d = d.description -%}{%- else -%}{%- set bare = true -%}{%- endif -%}",
+        "{%- set keyed = true -%}",
         "{%- endif -%}",
         "{%- if type == \"noul\" -%}",
         "{%- if d -%}" f"{{%- set t = {text('d')} -%}}",
         "{%- elif k == \"true\" -%}{%- set t = \"Tak\" if ns.pl else \"Yes\" -%}",
         "{%- else -%}{%- set t = \"Nie\" if ns.pl else \"No\" -%}{%- endif -%}",
         f"{{%- elif not keyed -%}}{{%- set t = {text('d')} -%}}",
-        "{%- elif d is none -%}{%- set t = k -%}",
+        "{%- elif bare or d is none -%}{%- set t = k -%}",
         f"{{%- else -%}}{{%- set t = k ~ \": \" ~ {text('d')} -%}}",
         "{%- endif -%}",
         f"{{%- set t = {_fang(STRING_T, specials)} -%}}",
