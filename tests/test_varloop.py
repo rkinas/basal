@@ -718,6 +718,26 @@ def test_varloop_quantization_preserves_coda_and_gates(tmp_path):
     assert out_g.shape == (1, 1, 64) and torch.isfinite(out_g).all()
 
 
+def test_llama_rowfp8_with_no_bf16_layers_keeps_the_readout_layer_bf16(tmp_path):
+    """--mode fp8 --fp8-bf16-layers 0 on a looped Llama model: the last layer became row FP8, which the readout
+    functions shared with LlamaGraph cannot read ('str' object has no attribute 'float'). It stays bf16; every other
+    layer is row FP8, and --fp8-bf16-layers 1 quantises the same layers as before."""
+    md, model, _, _ = _save_varloop_llama(tmp_path, n_layers=4, hidden=128, inter=256, heads=4, kv_heads=2,
+                                          rank=16, awaken=True, bias=True, seed=31)
+    import copy
+    ids, ro = torch.tensor([[2, 3, 4, 5]]), torch.tensor([[3]])
+    g0 = VarLoopLlamaGraph(copy.deepcopy(model), md, num_passes=2, compile=False, merge=True, fp8="row",
+                           fp8_bf16_layers=0)
+    assert [type(layer.self_attn.o_proj).__name__ for layer in g0.layers] == ["RowFP8Linear"] * 3 + ["Linear"]
+    assert type(g0.layers[3].mlp.down_proj) is nn.Linear
+    out0 = g0.forward(ids, ro=ro, compiled=False)
+    assert out0.shape == (1, 1, 128) and torch.isfinite(out0).all()
+    g1 = VarLoopLlamaGraph(copy.deepcopy(model), md, num_passes=2, compile=False, merge=True, fp8="row",
+                           fp8_bf16_layers=1)
+    assert [type(layer.self_attn.o_proj).__name__ for layer in g1.layers] == ["Linear", "RowFP8Linear",
+                                                                               "RowFP8Linear", "Linear"]
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-End EagerBackend Auto-Detection on Saved VarLoop Checkpoint
 # ---------------------------------------------------------------------------

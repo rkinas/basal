@@ -298,7 +298,9 @@ class VarLoopLlamaGraph:
         # - INT8 / Block-FP8: ALL Coda layers (>= coda_start) & varloop_gates stay BF16.
         # - Rowwise-FP8: Coda stays BF16/FP8 (first & last `fp8_bf16_layers` + all varloop_gates stay BF16).
         coda_start = self.cfg_vl.n_prelude + self.cfg_vl.n_core
-        row_end = n - fp8_bf16_layers if fp8_bf16_layers > 0 else n
+        # (the last layer stays bf16 in Rowwise-FP8 even with --fp8-bf16-layers 0: its readout functions, shared with
+        # LlamaGraph, read bf16, static FP8 and block weights, and failed on row FP8 ones)
+        row_end = min(n - fp8_bf16_layers if fp8_bf16_layers > 0 else n, self.last_idx)
         self.qkv, self.kv_last, self.gu = {}, None, {}
         if stream is None:
             self.merged = self._merge() if merge else 0
@@ -457,8 +459,10 @@ class VarLoopLlamaGraph:
 
     @torch.no_grad()
     def _quant_rowfp8(self, keep_start, coda_start, layers=None):
-        """Quantize Prelude (>= keep_start) and Core body layers to cuBLAS Rowwise-FP8 (~1.85x BF16 speed);
-        keeps initial layers, ALL Coda layers (>= coda_start), and varloop_gates in BF16!"""
+        """Quantize layers keep_start .. coda_start - 1 to cuBLAS Rowwise-FP8 (~1.85x BF16 speed); the first keep_start
+        layers, the layers from coda_start on, and varloop_gates stay BF16. The caller passes the row end as
+        coda_start (n - fp8_bf16_layers, at most the last layer), so Coda layers before it are row FP8, as in
+        VarLoopGemma4Graph."""
         cls = vk.RowFP8Linear
         n = 0
 
