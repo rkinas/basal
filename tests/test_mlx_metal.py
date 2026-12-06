@@ -762,3 +762,29 @@ def test_metal_forward_unmerged_fallback_matches_torch(tmp_path, monkeypatch):
     for got in (be.run(toks, lids), be.run_shared([(toks, lids)])[0], be._group(toks, lids)):
         for r, g in zip(ref, got):
             assert max(abs(x - y) for x, y in zip(r, g)) < 1e-4
+
+
+def test_metal_past_kv_rows_of_up_to_8_tokens_take_the_zero_copy_kernel_in_any_batch(tmp_path):
+    """MLX's fused attention takes a vector kernel for up to 8 queries per row, which loses bf16 precision when the
+    queries times the query heads per KV head exceed 32. _hidden_past_kv chose its own zero-copy kernel by B * S <= 64,
+    so 9-16 suffix rows of up to 8 tokens over a shared prefix went to MLX's kernel: the same rows answered 0.02-0.05
+    apart in probability in a batch of 12 and in batches of 8. They now take the zero-copy kernel in any batch."""
+    pytest.importorskip("mlx.core")
+    import json
+    import random
+
+    m = _tiny_llama(tmp_path, H=16, Hkv=2, D=128, bias=True)
+    m.to(torch.bfloat16).save_pretrained(tmp_path)
+    cfg = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 2048}))
+    be = _stub(tmp_path, forward="metal")
+    rnd = random.Random(0)
+    prefix = [rnd.randrange(3, 64) for _ in range(300)]  # (served through _group above 1,024 tokens, or cut)
+    for rows, slen in ((12, 6), (16, 8)):
+        toks = [prefix + [rnd.randrange(3, 64) for _ in range(slen)] for _ in range(rows)]
+        lids = [[10, 11, 12]] * rows
+        be.max_rows = 16
+        whole = be._group(toks, lids)
+        be.max_rows = 8  # (batches of 8 rows: B * S <= 64, the zero-copy kernel before and after)
+        split = be._group(toks, lids)
+        assert max(abs(x - y) for a, b in zip(whole, split) for x, y in zip(a, b)) < 5e-3, f"{rows} x {slen}"

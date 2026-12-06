@@ -285,15 +285,19 @@ class MLXMetalForward:
     def _hidden_past_kv(self, ids: mx.array, ro_1d: mx.array, past):
         """B right-padded suffix rows [B, S] continuing shared `past` [1, Hkv, P, D].
 
-        Uses Zero-Copy `past_kv_attn` for small query counts (`B * S <= 64`: beats Steel SDPA by skipping
-        KV concat and fixes MLX's GQA-6/8 BF16 small-Q precision bug), and Steel FlashAttention for large
-        batched suffixes (`B * S > 64`) where Apple's `simdgroup_matrix` hardware dominates. Layer N-1
-        always uses Zero-Copy Split-KV FP32 `past_kv_readout_attn` on the B readout tokens only.
+        Uses Zero-Copy `past_kv_attn` for rows of up to 8 tokens, whatever their number, and for small query counts
+        (`B * S <= 64`): it skips the KV concat, and MLX's fused attention takes a vector kernel for up to 8 queries
+        per row, which loses bf16 precision when the queries times the query heads per KV head exceed 32 (GQA-6/8;
+        see MLXBackend.MIN_CONTINUE). Longer rows in large batches (`S > 8`, `B * S > 64`) use Steel FlashAttention,
+        where Apple's `simdgroup_matrix` hardware dominates. Layer N-1 always uses Zero-Copy Split-KV FP32
+        `past_kv_readout_attn` on the B readout tokens only.
         """
         B, S = int(ids.shape[0]), int(ids.shape[1])
         P = int(past[0][0].shape[2])
         T = B * S
-        use_zerocopy = (T <= 64)
+        # The vector kernel is chosen by the queries per row, not by B * S: with B * S > 64 alone, 9-16 rows of up to
+        # 8 tokens went to it and lost precision (up to 0.2 in one layer's output against float64).
+        use_zerocopy = S <= 8 or T <= 64
         pos_1row = mx.arange(P, P + S, dtype=mx.int32)
         pos_flat = mx.broadcast_to(pos_1row[None, :], (B, S)).reshape(T)
         h = self.m.embed_tokens(ids).reshape(T, -1)
