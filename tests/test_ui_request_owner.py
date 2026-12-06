@@ -45,3 +45,43 @@ def test_without_api_keys_the_kept_requests_stay_open():
         return await c.get("/ui/request/1")
     r = asyncio.run(on(srv, app, go))
     assert r.status_code == 200 and r.json()["request"] == BODY
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_a_client_key_sees_only_its_own_recent_requests(tmp_path, full):
+    """GET /ui/state listed every key's recent requests (endpoint, status, latency, sizes) to any client key. Now a key
+    that is not an admin key sees only the requests made with it; an admin key sees them all. The configuration
+    (secrets hidden) and the telemetry stay open to every key, as SERVING.md says."""
+    keys = keyfile(tmp_path)
+    srv, u, app = app_of(["--api-keys", str(keys)], keys=keys, full=full)
+
+    def auth(name):
+        return {"Authorization": f"Bearer {KEYS[name][0]}"}
+
+    async def go(c):
+        for name, n in (("alice", 2), ("bob", 1)):
+            for _ in range(n):
+                assert (await c.post("/v1/systemone", json=BODY, headers=auth(name))).status_code == 200
+        return {n: (await c.get("/ui/state", headers=auth(n))).json() for n in KEYS}
+    got = asyncio.run(on(srv, app, go))
+    assert [len(got[n]["recent"]) for n in ("alice", "bob", "ops")] == [2, 1, 3]
+    if full:  # (the request ids: alice's are 1 and 2, bob's 3)
+        assert [r[-1] for r in got["alice"]["recent"]] == [2, 1] and [r[-1] for r in got["bob"]["recent"]] == [3]
+    for n in KEYS:
+        assert got[n]["config"]["options"] and "telemetry" in got[n]
+        assert all(KEYS[k][0] not in json.dumps(got[n]) for k in KEYS)
+
+
+def test_two_keys_with_one_name_do_not_read_each_others_requests(tmp_path):
+    """--ui full checked a kept request's owner by its key's name: two keys under one name (a rotation, or "") read
+    each other's requests. The owner is now the key itself (its digest)."""
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps({"keys": [{"name": "prod", "sha256": hashlib.sha256(s.encode()).hexdigest()}
+                                         for s in ("bsl_old", "bsl_new")]}))
+    srv, u, app = app_of(["--api-keys", str(path)], keys=path, full=True)
+
+    async def go(c):
+        await c.post("/v1/systemone", json=BODY, headers={"Authorization": "Bearer bsl_old"})
+        return [await c.get("/ui/request/1", headers={"Authorization": f"Bearer {s}"}) for s in ("bsl_old", "bsl_new")]
+    old, new = asyncio.run(on(srv, app, go))
+    assert old.status_code == 200 and new.status_code == 403 and BODY["state"] not in new.text

@@ -390,7 +390,8 @@ def test_on_never_keeps_or_serves_request_bodies():
         return (await c.get("/ui/request/1")).status_code, (await c.get("/ui/state")).json()
     status, s = asyncio.run(on(srv, app, go))
     assert status == 404 and u.bodies is None and s["status"]["ui"] == "on"
-    assert all(len(row) == 6 for row in s["recent"]) and all(len(r) == 6 for r in u.ring)
+    assert all(len(row) == 6 for row in s["recent"]) and all(len(r) == 7 and r[-1] is None for r in u.ring)  # (and
+    # the key's digest, for the owner rule: none without --api-keys)
     assert all("request/" not in getattr(r, "path", "") for r in http_app(srv, "fast", ui=u).routes)
 
 

@@ -51,6 +51,12 @@ HEADERS = {  # the page: nothing from outside this server, never framed, no refe
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
 
 
+def owner(key):
+    """Who made a request, for the rule that only its key or an admin key sees it: the digest of its API key record
+    (None without --api-keys). Not the key's name, which two keys may share (during a rotation, or "")."""
+    return key["sha256"].lower() if key else None
+
+
 def page_headers(html):
     """HEADERS for the page html (its bytes): its own inline scripts run, named by their sha256, and no other (the
     policy had script-src 'unsafe-inline', under which a script injected into the page would run too)."""
@@ -363,15 +369,17 @@ class UI:
     def __init__(self, srv, a, mode, defaults=None, started=None, full=False):
         from . import __version__
         self.srv, self.a, self.mode, self.version = srv, a, mode, __version__
-        self.ring = deque(maxlen=RING)  # (end perf_counter, endpoint, status, seconds, questions, options[, id])
+        # (end perf_counter, endpoint, status, seconds, questions, options[, id], owner: the API key that made it, its
+        # owner(key), or None)
+        self.ring = deque(maxlen=RING)
         # --ui full: (id, the body's bytes as sent (parsed when GET /ui/request/<id> reads it), answer bytes, ring row,
-        # the name of the API key that made it or None, bytes of body and answer as sent) of the last RECENT,
-        # FULL_BYTES of them at most
+        # owner(the API key that made it) or None, bytes of body and answer as sent) of the last RECENT, FULL_BYTES of
+        # them at most
         self.bodies, self.ids = (deque(maxlen=RECENT), itertools.count(1)) if full else (None, None)
         self.kept_bytes = 0
         self.wall0, self.perf0 = time.time(), time.perf_counter()
         self.started = started or self.wall0
-        self.memo, self.memo_at = None, -math.inf
+        self.memo, self.memo_at, self.memo_d, self.memo_owners = None, -math.inf, None, []
         self.folded, self.seen = self.perf0, 0  # end time of the last request in the totals, and their count
         self.total, self.endpoints, self.codes = Hist(), {}, {}
         self.cache = None  # the last state-cache snapshot read
@@ -390,7 +398,8 @@ class UI:
             t = clock()
             response = await handler(request)
             t1 = clock()
-            ring.append((t1, endpoint, response.status_code, t1 - t, *size(getattr(request, "_json", None))))
+            key = (getattr(request, "scope", None) or {}).get("basal.api_key")  # (set by protect with --api-keys)
+            ring.append((t1, endpoint, response.status_code, t1 - t, *size(getattr(request, "_json", None)), owner(key)))
             return response
 
         async def recorded_full(request):
@@ -398,16 +407,16 @@ class UI:
             response = await handler(request)
             t1 = clock()
             body, rid = getattr(request, "_json", None), next(ids)
-            row = (t1, endpoint, response.status_code, t1 - t, *size(body), rid)
-            ring.append(row)
             key = (getattr(request, "scope", None) or {}).get("basal.api_key")  # (set by protect with --api-keys)
+            row = (t1, endpoint, response.status_code, t1 - t, *size(body), rid, owner(key))
+            ring.append(row)
             raw, answer = getattr(request, "_body", None), getattr(response, "body", None)
             n = len(raw or b"") + len(answer or b"")
             if len(bodies) == bodies.maxlen:
                 self.kept_bytes -= bodies[0][5]
             # the bytes the budget counts, not the parsed body: that one is many times larger in memory (an array of
             # empty objects: ~19x) and would hold several GB within the budget
-            bodies.append((rid, raw if raw is not None else body, answer, row, key.get("name") if key else None, n))
+            bodies.append((rid, raw if raw is not None else body, answer, row, owner(key), n))
             self.kept_bytes += n
             while self.kept_bytes > FULL_BYTES and len(bodies) > 1:  # (a large body pushes the older ones out)
                 self.kept_bytes -= bodies.popleft()[5]
@@ -422,8 +431,9 @@ class UI:
         from starlette.responses import JSONResponse, Response
         from starlette.routing import Route
 
-        async def state(_):
-            return Response(self.state(counts), media_type="application/json", headers={"Cache-Control": "no-store"})
+        async def state(request):
+            return Response(self.state(counts, request.scope.get("basal.api_key")), media_type="application/json",
+                            headers={"Cache-Control": "no-store"})
 
         async def one(request):
             data = self.request_json(request.path_params["rid"], request.scope.get("basal.api_key"))
@@ -447,8 +457,8 @@ class UI:
         kept = next((b for b in self.bodies if b[0] == rid), None)
         if kept is None:
             return None
-        _, body, answer, row, owner, _ = kept
-        if key is not None and not key.get("admin", False) and key.get("name") != owner:
+        _, body, answer, row, made_by, _ = kept
+        if key is not None and not key.get("admin", False) and owner(key) != made_by:
             return False
         if isinstance(body, (bytes, bytearray)):  # (as sent: parsed here, as the route parsed it; else as text)
             try:
@@ -492,8 +502,19 @@ class UI:
             e["hist"].add(ms, i)
             codes[status] = codes.get(status, 0) + 1
 
-    def state(self, counts):
-        """GET /ui/state: the JSON snapshot, built at most once per MEMO_S."""
+    def state(self, counts, key=None):
+        """GET /ui/state: the JSON snapshot, built at most once per MEMO_S. key: the caller's API key record
+        (--api-keys; None without): one that is not an admin key sees only the recent requests made with it (every
+        key's were open to any key), as GET /ui/request/<id> shows a request only to its key or an admin key. The
+        configuration (secrets hidden), the telemetry and the traffic totals stay open to any key: the page needs them."""
+        full = self._state(counts)
+        if key is None or key.get("admin", False):
+            return full
+        mine = owner(key)
+        recent = [row for row, made_by in zip(self.memo_d["recent"], self.memo_owners) if made_by == mine]
+        return json.dumps({**self.memo_d, "recent": recent}, separators=(",", ":")).encode()
+
+    def _state(self, counts):
         self.telemetry.view()
         now = time.perf_counter()
         if now - self.memo_at < MEMO_S:
@@ -537,8 +558,9 @@ class UI:
             "cache": self.cache,
             "telemetry": self.telemetry.sample,
             "config": self.config,
-            "recent": [[round(self.wall0 + r[0] - self.perf0, 3), r[1], r[2], _ms(r[3]), *r[4:]]
-                       for r in reversed(rows[-RECENT:])],  # (--ui full: and the request id)
+            "recent": [[round(self.wall0 + r[0] - self.perf0, 3), r[1], r[2], _ms(r[3]), *r[4:-1]]
+                       for r in reversed(rows[-RECENT:])],  # (--ui full: and the request id; never its key)
         }
         self.memo, self.memo_at = json.dumps(d, separators=(",", ":")).encode(), now
+        self.memo_d, self.memo_owners = d, [r[-1] for r in reversed(rows[-RECENT:])]
         return self.memo
