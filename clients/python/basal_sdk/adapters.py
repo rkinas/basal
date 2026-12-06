@@ -20,10 +20,10 @@ def decide_fn(url="http://127.0.0.1:8000", preset=None, lang=None, client=None):
     b = client or Basal(url)
 
     def basal_decide(state: str, questions: dict | None = None) -> dict:
+        if preset:  # (the questions an agent passes anyway are not read: text that is no JSON failed the call)
+            return b.preset(state, preset, lang)
         if isinstance(questions, str):  # agents often pass JSON text
             questions = json.loads(questions)
-        if preset:
-            return b.preset(state, preset, lang)
         if not questions:
             raise ValueError("questions are needed (or create the tool with a preset)")
         return b.decide(state, questions)

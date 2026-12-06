@@ -155,3 +155,14 @@ def test_preset_lines_are_summarised_by_their_answers():
     simple = summarise({"id": 2, "state": "s", "question": "q?", "options": ["a", "b"], "gold": 1},
                        {"answers": {"q": {"type": "choice", "probabilities": {"0": 0.2, "1": 0.8}, "confidence": 0.8}}})
     assert simple["prediction"] == 1 and simple["correct"] is True
+
+
+def test_a_preset_tool_does_not_read_the_questions_an_agent_passes_anyway():
+    """SF-L-05: a tool made with a preset parsed the agent's questions as JSON before it asked the preset, so an agent
+    that passed text that is no JSON ("triage") failed the call; the preset's questions are the ones asked."""
+    seen = []
+    fn = adapters.decide_fn(preset="triage", lang="en", client=fake_server(seen))
+    fn("The card terminal does not work", "triage")
+    assert seen[0]["questions"] == presets.questions("triage", "en")
+    with pytest.raises(json.JSONDecodeError):  # (without a preset the questions are read, and must be JSON)
+        adapters.decide_fn(client=fake_server(seen))("Doc", "triage")

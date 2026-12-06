@@ -70,6 +70,18 @@ describe("preset(), guard() and route() send the language of their wording", () 
     assert.deepEqual(body(sent[3]).questions, presetQuestions("moderation", "en", "", 0.05));
   });
 
+  test("a structured state is read as its JSON text, as basal_sdk reads it (it threw)", async () => {
+    const state = { ticket: POLISH, channel: "email" };
+    assert.equal(langOf(state), "pl");
+    assert.equal(langOf(["The card does not work"]), "en");
+    assert.equal(langOf(null), "en");
+    const { sent, client } = recording();
+    await client.preset(state, "triage");
+    await client.route(state);
+    assert.deepEqual(sent.map((s) => body(s).lang), ["pl", "pl"]);
+    assert.deepEqual(body(sent[0]).state, state);
+  });
+
   test("guard() and route() too", async () => {
     const { sent, client } = recording();
     await client.guard(POLISH, { kind: "input" });

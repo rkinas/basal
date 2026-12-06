@@ -102,9 +102,10 @@ const EN = [
 const signs = (patterns: RegExp[], text: string) => patterns.reduce((n, p) => n + [...text.matchAll(p)].length, 0);
 
 /** "pl" when the text has more signs of Polish (diacritics, common words, also typed without diacritics) than common
- *  English words, else "en": basal_sdk/presets.py's lang_of, checked on the cases of test/presets_fixture.json. */
-export function langOf(text: string): "pl" | "en" {
-  const t = text ?? "";
+ *  English words, else "en": basal_sdk/presets.py's lang_of, checked on the cases of test/presets_fixture.json. A state
+ *  that is not a string (an object or array: JSON) is read as the server reads it, as its JSON text (it threw). */
+export function langOf(text: unknown): "pl" | "en" {
+  const t = typeof text === "string" ? text : text == null ? "" : JSON.stringify(text) ?? "";
   return signs(PL, t) > signs(EN, t) ? "pl" : "en";
 }
 
@@ -114,7 +115,7 @@ export function presetNames(): string[] {
 }
 
 /** The questions of preset `name` in `lang` (default: the language of `state`), as a fresh object. */
-export function presetQuestions(name: string, lang?: "pl" | "en", state = "", maxError?: number): Questions {
+export function presetQuestions(name: string, lang?: "pl" | "en", state: unknown = "", maxError?: number): Questions {
   const preset = PRESETS[name];
   if (!preset) throw new Error(`unknown preset ${JSON.stringify(name)} (presets: ${presetNames().join(", ")})`);
   const l = lang ?? langOf(state);
@@ -509,7 +510,7 @@ export class Basal<C extends BasalOptions = {}> {
    *  `lang`, else the call's `options.lang`, else the language of the state, and the request says that language
    *  (`lang`), as basal_sdk's preset() does: the server then reads every question in it, whatever its own detection. */
   async preset(
-    state: string,
+    state: unknown,
     name: string,
     lang?: "pl" | "en",
     maxError?: number,
@@ -522,7 +523,7 @@ export class Basal<C extends BasalOptions = {}> {
   /** Runs the "guard_input" / "guard_output" battery on `state` and decides pass / review / block / support
    *  (see guard() in basal_sdk/presets.py). `maxError` takes the thresholds from the model's calibration. */
   async guard(
-    state: string,
+    state: unknown,
     opts: { kind?: "input" | "output"; policy?: string | GuardPolicy; lang?: "pl" | "en"; maxError?: number } &
       CallFlow = {},
   ): Promise<GuardDecision & { answers: Record<string, Answer | null> }> {
@@ -532,7 +533,7 @@ export class Basal<C extends BasalOptions = {}> {
 
   /** Runs "route_intent" on `state`: the intent, or "human" on low confidence or abstain. */
   async route(
-    state: string,
+    state: unknown,
     opts: { lang?: "pl" | "en"; minConfidence?: number; maxError?: number } & CallFlow = {},
   ): Promise<RouteDecision & { answers: Record<string, Answer | null> }> {
     const answers = await this.preset(state, "route_intent", opts.lang, opts.maxError, flow(opts));
