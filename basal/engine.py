@@ -4867,7 +4867,7 @@ class MLXBackend(Capable):
     KIND = "mlx"
 
     MAX_ROWS = 16      # suffix rows per forward
-    TOKEN_BUDGET = 8192  # rows x padded length per forward without a shared prefix
+    TOKEN_BUDGET = 8192  # rows x padded length per forward without a shared prefix (and per batch of a group's suffixes)
     PACK_TOKENS = 512  # longest packed row (prefix + all suffixes of a group); longer groups use the KV cache (above
     # about 600 tokens a forward is compute-bound and the packed row's dense mask makes it no faster, M5 Max)
     PACK_BUDGET = 2048  # packed rows x padded length per forward: on an M4 Pro 16 rows of ~250 tokens in one forward
@@ -5448,8 +5448,9 @@ class MLXBackend(Capable):
         return h[mx.array([b for b, r in enumerate(rows) for _ in r[3]]), mx.array([j for r in rows for j in r[3]])]
 
     def _group(self, toks, lids, cut=None):
-        """One group: shared prefix once, then the suffixes in batches of max_rows (with `alone`, Qwen3.5: sorted by
-        length, at most TOKEN_BUDGET padded tokens per batch). cut: the server's state-cache cut
+        """One group: shared prefix once, then the suffixes in batches of max_rows, a batch of more than TOKEN_BUDGET
+        padded tokens split by length (with `alone`, Qwen3.5: every batch sorted by length, at most TOKEN_BUDGET padded
+        tokens per batch). cut: the server's state-cache cut
         (tokens of the root, which every prompt of the group begins with): the root's keys / values come from the state
         cache (_state) and only the rest of the shared prefix is computed over them; a single prompt runs as
         _cut_single. The cold and the cached request run the same forwards, so a cached state gives bit-identical
@@ -5473,10 +5474,17 @@ class MLXBackend(Capable):
                 for j, p in zip(c, self._letters(self._forward([toks[j][P:] for j in c], prefix), [lids[j] for j in c])):
                     res[j] = p
             return res
-        out = []
+        out = [None] * len(toks)
         for i in range(0, len(toks), self.max_rows):
-            h = self._forward([t[P:] for t in toks[i: i + self.max_rows]], prefix)
-            out += self._letters(h, lids[i: i + self.max_rows])
+            batch = list(range(i, min(i + self.max_rows, len(toks))))
+            lens = [len(toks[j]) - P for j in batch]
+            # A batch over TOKEN_BUDGET padded tokens (long suffixes) is split by length, as _singles splits; one within
+            # it runs whole, as before (the same forward, so the same bits).
+            parts = [batch] if len(batch) * max(lens) <= self.TOKEN_BUDGET else \
+                [[batch[k] for k in c] for c in self._chunks(lens)]
+            for c in parts:
+                for j, p in zip(c, self._letters(self._forward([toks[j][P:] for j in c], prefix), [lids[j] for j in c])):
+                    out[j] = p
         return out
 
     def _cut_single(self, toks, lids, cut):

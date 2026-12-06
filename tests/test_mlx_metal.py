@@ -603,3 +603,28 @@ def test_metal_hidden_refuses_several_readouts_per_row(tmp_path):
     assert be.fwd.hidden(ids, mx.array([[4]])).shape[:2] == (1, 1)
     with pytest.raises(NotImplementedError, match="one readout per row"):
         be.fwd.hidden(ids, mx.array([[2, 4]]))
+
+
+@pytest.mark.parametrize("forward", ["metal", "basal"])
+def test_group_splits_a_suffix_batch_over_the_token_budget(tmp_path, monkeypatch, forward):
+    """MLXBackend._group runs a batch of a group's suffixes whose rows x padded length pass TOKEN_BUDGET in several
+    forwards (by length, as _singles); a batch within the budget runs in one forward, as before. The answers still
+    match the float32 reference prompt by prompt."""
+    pytest.importorskip("mlx.core")
+    m = _tiny_llama(tmp_path, H=12, Hkv=2, D=64, bias=True)
+    be = _stub(tmp_path, forward=forward)
+    be.TOKEN_BUDGET = 256
+    shapes = []
+    fwd = be._forward
+    monkeypatch.setattr(be, "_forward", lambda rows, prefix=None: shapes.append((len(rows), max(map(len, rows))))
+                        or fwd(rows, prefix))
+    state = list(range(10, 45)) * 2
+    sfx = [[(7 * i + j) % 50 + 5 for j in range(n)] for i, n in enumerate((20, 120, 30, 100))]
+    toks, lids = [state + s for s in sfx], [[10, 11], [10, 11, 12], [10, 11], [12, 13]]
+    got = be._group(toks, lids)
+    assert sorted(shapes) == [(2, 30), (2, 120)]  # 4 rows x 120 tokens > 256: [20, 30] and [100, 120]
+    for r, g in zip(_ref_probs(m, toks, lids), got):
+        assert max(abs(x - y) for x, y in zip(r, g)) < 1e-3
+    shapes.clear()
+    be._group(toks[:3:2], lids[:3:2])  # 2 rows x 30 tokens: one forward, in the request's order
+    assert shapes == [(2, 30)]
