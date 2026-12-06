@@ -64,6 +64,25 @@ def test_backend_passes_the_preset_to_vllm(tmp_path, fake_vllm):
     assert fake_vllm["enable_prefix_caching"] is False  # the preset's value wins over the backend's default
 
 
+def test_a_preset_environment_does_not_outlive_its_backend(tmp_path, fake_vllm, monkeypatch):
+    """--vllm-preset deterministic sets VLLM_BATCH_INVARIANT=1 for its engine's start. It stayed in os.environ, so the
+    next VLLMBackend of the process (basal-bench --modes vllm@deterministic vllm) started on batch-invariant kernels
+    too. The next backend starts from the environment as it was before; a value of the user's own is kept."""
+    import basal.engine as engine_module
+    monkeypatch.setattr(engine_module, "_VLLM_ENVIRON", {}, raising=False)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")  # (so that the test's environment is restored after it)
+    monkeypatch.delenv("VLLM_BATCH_INVARIANT")
+    (tmp_path / "config.json").write_text(json.dumps(TEXT), encoding="utf-8")
+    VLLMBackend(tmp_path, preset="deterministic")
+    assert fake_vllm["env"] == "1"
+    VLLMBackend(tmp_path)
+    assert fake_vllm["env"] is None and "VLLM_BATCH_INVARIANT" not in os.environ
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")  # the user's own: every engine runs batch-invariant
+    VLLMBackend(tmp_path, preset="deterministic")
+    VLLMBackend(tmp_path)
+    assert fake_vllm["env"] == "1" and os.environ["VLLM_BATCH_INVARIANT"] == "1"
+
+
 def test_bench_mode_with_a_preset(tmp_path, fake_vllm):
     from basal.bench import build
     (tmp_path / "config.json").write_text(json.dumps(TEXT), encoding="utf-8")

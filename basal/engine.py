@@ -5063,6 +5063,25 @@ def vllm_args(cfg, preset="default", media=False, fast_prefill=True):
     return kw, env
 
 
+_VLLM_ENVIRON = {}  # variables a VLLMBackend of this process set in os.environ -> each one's value before (None: unset)
+
+
+def vllm_environ(env):
+    """Put a --vllm-preset's environment (vllm_args) in os.environ for the vLLM engine about to start, which reads it
+    when it starts. What an earlier VLLMBackend of this process set goes back to its value from before that first: it
+    stayed, so basal-bench --modes vllm@deterministic vllm ran the second mode on batch-invariant kernels too. Each
+    value stays set while its engine runs (an engine in this process may read it after its start)."""
+    for k, old in _VLLM_ENVIRON.items():
+        if old is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = old
+    _VLLM_ENVIRON.clear()
+    for k, v in env.items():
+        _VLLM_ENVIRON[k] = os.environ.get(k)
+        os.environ[k] = v
+
+
 class _VLLMOverlap:
     """vLLM's AsyncLLM behind LLM.generate's interface (basal-serve --vllm-overlap on): the prompts of several engine
     calls at once go to one running engine, whose scheduler batches them together, so the GPU does not wait between
@@ -5160,7 +5179,7 @@ class VLLMBackend(Capable):
                                  "audio_config)")
             pc = Path(model_dir) / "processor_config.json"
             self.max_audio_s = audio_window(json.loads(pc.read_text(encoding="utf-8"))) if pc.exists() else None
-        os.environ.update(env)  # before vLLM starts its engine process, which reads it
+        vllm_environ(env)  # before vLLM starts its engine process, which reads it
         unified = self.unified = bool(media and kw.get("worker_extension_cls"))
         if unified:  # Gemma 4 Unified: patch the prompt processor here, the model in vLLM's worker (vllm_unified.py)
             from . import vllm_unified
