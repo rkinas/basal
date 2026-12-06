@@ -191,6 +191,27 @@ def test_a_timeout_without_a_deadline_answers_504():
     assert r.status_code == 504 and "timed out (ReadTimeout)" in r.json()["error"]
 
 
+@pytest.mark.parametrize("timeout", [None, 7.0])
+def test_a_relayed_stream_waits_for_its_next_bytes_as_long_as_replica_timeout_says(timeout):
+    """By design (SF-M-05.4: a default read timeout was asked for): without --replica-timeout a call has no deadline
+    ("default: no deadline" in its help), as a generation may stream for a long time and a long rank request may need;
+    connecting is bounded (CONNECT_S). With it, each wait of a relayed stream for its next bytes is bounded by it. A
+    client that leaves closes the relay either way (test_a_chat_stream_reaches_the_client_event_by_event)."""
+    seen = []
+
+    def handler(req):
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        seen.append(req.extensions["timeout"])
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, content=b"".join(EVENTS))
+    rt = R.Router(["http://r0"], transport=httpx.MockTransport(handler), timeout=timeout)
+    with TestClient(R.app(rt, poll_s=60)) as c:
+        asyncio.run(rt.poll())
+        assert c.post("/v1/chat/completions", content=CHAT, headers={"content-type": "application/json"}).status_code \
+            == 200
+    assert seen[0]["read"] == timeout and seen[0]["connect"] == (R.CONNECT_S if timeout is None else timeout)
+
+
 @pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
 def test_load_factor_must_be_a_number_above_zero(value):
     with pytest.raises(SystemExit, match="--load-factor must be a number above 0"):
