@@ -1533,6 +1533,7 @@ class VarLoopGemma4Graph:
         if bidir_layers is not None:
             bset = set(bidir_layers)
             self.bidir_layer = [i in bset for i in range(n)]
+            vl.refuse_sliding_bidir(model_dir, self.types, self.bidir_layer)
         else:
             self.bidir_layer = [t != "sliding_attention" for t in self.types]
 

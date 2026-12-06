@@ -545,6 +545,16 @@ def apply_loopcd_hidden(h_deep: torch.Tensor, h_pass1: torch.Tensor, omega: floa
     return out
 
 
+def refuse_sliding_bidir(model_dir, types: list[str], bidir_layer: list[bool]) -> None:
+    """Refuses a sliding-window layer listed in basal.json "bidir_layers": the looped forwards read such a layer
+    three ways (both ways over the whole prompt with dense masks, one way within its window with the mask-free kernels
+    and the working set)."""
+    slid = [i for i, (t, b) in enumerate(zip(types, bidir_layer)) if b and t == "sliding_attention"]
+    if slid:
+        raise ValueError(f"{model_dir}: basal.json \"bidir_layers\" lists layer {slid[0]}, a sliding-window layer, "
+                         "which the looped forwards do not read both ways; list full-attention layers only")
+
+
 class VarLoopForward:
     """Reference + SOAM + Two-Way + Coda-Lens VarLoop execution engine for EagerBackend (CPU / MPS / CUDA).
 
@@ -620,6 +630,7 @@ class VarLoopForward:
         if bidir_layers is not None:
             bset = set(bidir_layers)
             self.bidir_layer = [i in bset for i in range(len(self.layers))]
+            refuse_sliding_bidir(model_dir, self.types, self.bidir_layer)
         else:
             self.bidir_layer = [t != "sliding_attention" for t in self.types]
         self.softcap = getattr(self.tcfg, "final_logit_softcapping", None)
@@ -653,7 +664,9 @@ class VarLoopForward:
         m = (d >= 0) & (valid[:, None, :] | (d == 0))
         if sliding and self.window:
             m = m & (d < self.window)
-        if two_way and self.bidir_layer[layer_idx] and not sliding:
+        # (the two-way mask, built once for every layer _run_layer reads both ways: not gated on the flag of the layer
+        # that builds it)
+        if two_way and not sliding:
             m = valid[:, None, :] | (d == 0)
         if kc is not None:
             kq = kc[:, None, :]
