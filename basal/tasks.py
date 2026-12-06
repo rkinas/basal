@@ -530,6 +530,9 @@ def expand(body, max_options=255):
         if not is_task(q):
             questions[name] = q
             continue
+        if name.endswith(":"):  # ("X:" gives "X:::labels", which reads as X's part ":labels": its parts went to X)
+            raise ValueError(f"question {name!r}: a task question's name may not end with ':' (its parts are named "
+                             f"<name>{SEP}<part>): rename it")
         t = q["type"]
         lang = body.get("lang") or ("pl" if text_pl else lang_of(str(q.get("instructions") or "")))
         w = W[lang]

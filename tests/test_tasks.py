@@ -282,6 +282,29 @@ def test_task_name_separator_refused():
     assert list(out["answers"]) == ["a::b"]
 
 
+def test_a_task_name_ending_in_a_colon_is_refused():
+    """Task questions "X" and "X:" in that order: "X:"'s parts ("X:::labels") start with "X::", so "X" took them and
+    "X:" failed with KeyError 'labels', an HTTP 500. A task question's name ending in ":" is refused (422); then no
+    expanded name reads as another task question's part. A decision question may still end in ":"."""
+    import json
+
+    from test_calibrate import StubBackend
+    from test_http_status import AppServer, on_app
+    labels = {"type": "classify", "labels": ["invoice ~0.7", "letter ~0.3"]}
+    body = {"state": "Invoice 12.", "questions": {"X": labels, "X:": labels}}
+    with pytest.raises(ValueError, match="may not end with ':'.*rename it"):
+        tasks.expand(body)
+
+    async def go(c):
+        return await c.post("/v1/systemone", content=json.dumps(body).encode(),
+                            headers={"content-type": "application/json"})
+    r = asyncio.run(on_app(AppServer(StubBackend()), go))
+    assert r.status_code == 422 and "may not end with ':'" in r.json()["error"]
+    out = run(FakeServer([0.6, 0.4]), {"state": "x", "questions": {"X": {"type": "classify", "labels": ["p", "q"]},
+                                                                    "Y:": {"type": "noul", "instructions": "?"}}})
+    assert sorted(out["answers"]) == ["X", "Y:"] and out["answers"]["X"]["label"] == "p"
+
+
 def test_task_language_from_state_then_instructions():
     # a Polish state decides every task question; an English one leaves it to each question's instructions;
     # the request's lang overrides both
