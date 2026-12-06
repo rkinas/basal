@@ -52,14 +52,51 @@ def test_keys_authenticate_health_and_stream(tmp_path):
     assert client.get("/mcp", headers={"X-API-Key": key}).content == b"ab"
 
 
-def test_revocation_live_and_admin_usage(tmp_path):
+def test_revocation_live_and_admin_usage(tmp_path, monkeypatch):
+    import basal.auth as auth
+    now = [100.0]
+    monkeypatch.setattr(auth.time, "monotonic", lambda: now[0])
     client, path, key, admin = fixture(tmp_path)
     assert client.get("/v1/keys", headers={"X-API-Key": key}).status_code == 403
     assert client.get("/v1/keys", headers={"X-API-Key": key}).json()["code"] == "FORBIDDEN"
     usage = client.get("/v1/keys", headers={"X-API-Key": admin}).json()["keys"]
     assert next(item for item in usage if item["name"] == "user")["last_used"] is not None
     path.write_text('{"keys": []}')
+    now[0] += auth.STAT_S  # (the file is looked at once a second at most: the change takes effect within it)
     assert client.get("/data", headers={"X-API-Key": key}).status_code == 401
+
+
+def test_an_unchanged_key_file_is_neither_looked_at_on_every_request_nor_parsed_again(tmp_path, monkeypatch):
+    """Each key check stat'ed the key file, and an unchanged one was read and parsed again every 2 s. Now: one stat a
+    second at most, and the text is read again only while the file is within COARSE_S of its mtime (a filesystem
+    with coarse mtimes could hide a second write), parsed again only if it changed; once older, not read at all."""
+    import basal.auth as auth
+    now, wall = [100.0], [5000.0]
+    monkeypatch.setattr(auth.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(auth.time, "time", lambda: wall[0])
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps({"keys": [{"name": "user", "sha256": hashlib.sha256(b"k").hexdigest()}]}))
+    os.utime(path, (wall[0], wall[0]))
+    keys = ApiKeys(path)
+    import basal.textio as textio
+    stats, reads, parses = [], [], []
+    real_stat, real_read, real_loads = os.stat, textio.read_text, json.loads
+    monkeypatch.setattr(auth.os, "stat", lambda p, *a, **k: stats.append(1) or real_stat(p, *a, **k))
+    monkeypatch.setattr(textio, "read_text", lambda *a, **k: reads.append(1) or real_read(*a, **k))
+    monkeypatch.setattr(auth.json, "loads", lambda t, *a, **k: parses.append(1) or real_loads(t, *a, **k))
+    assert keys.check("k")["name"] == "user" and (len(stats), len(reads), len(parses)) == (1, 1, 1)
+    for _ in range(100):
+        assert keys.check("k")["name"] == "user"
+    assert (len(stats), len(reads), len(parses)) == (1, 1, 1)  # (within the second: not looked at)
+    now[0] += 1.0
+    assert keys.check("k")["name"] == "user" and (len(stats), len(reads), len(parses)) == (2, 2, 1)  # (still near its
+    wall[0] += 3.0  # mtime: read again, the same text, not parsed)
+    now[0] += 1.0
+    assert keys.check("k")["name"] == "user" and (len(stats), len(reads), len(parses)) == (3, 3, 1)
+    for _ in range(5):  # (read once older than COARSE_S: the signature now says it all)
+        now[0] += 3.0
+        assert keys.check("k")["name"] == "user"
+    assert (len(stats), len(reads), len(parses)) == (8, 3, 1)
 
 
 def test_key_file_reloads_after_two_seconds_even_with_same_signature(tmp_path, monkeypatch):

@@ -13,6 +13,10 @@ from .request import error_object
 
 
 GRACE_S = 2.0  # a key file that cannot be read keeps the keys last read from it this long (a rewrite in progress)
+STAT_S = 1.0  # the key file is looked at (one stat) at most once a second while its keys are read: a change takes
+#               effect within it (each request looked, and an unchanged file was read and parsed again every 2 s)
+COARSE_S = 2.0  # a file read within this of its mtime may change again under the same mtime (a filesystem that keeps
+#                 whole or even seconds): it is read again until it is older, and parsed again only if its text changed
 
 
 class ApiKeys:
@@ -20,20 +24,28 @@ class ApiKeys:
         self.path = os.fspath(path)
         self._lock = threading.Lock()
         self._signature = None
-        self._loaded_at = None
-        self._usage = {}
+        self._stat_at, self._text, self._racy = None, None, False  # (the last stat; the text last parsed; read near
+        self._usage = {}  # its mtime, so the same signature may still hide a change: COARSE_S)
         self._warned = False
         self._records, self._failing = [], None  # (the keys last read; since when the file cannot be read)
 
     def _load(self):
+        now = time.monotonic()
+        if self._failing is None and self._stat_at is not None and now - self._stat_at < STAT_S:
+            return self._records  # (a file that cannot be read is looked at on every request: back as soon as it is)
         try:
             stat = os.stat(self.path)
+            self._stat_at = now
             signature = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-            now = time.monotonic()
-            if signature == self._signature and now - self._loaded_at <= 2:
+            if signature == self._signature and not self._racy:
                 return self._records
             from .textio import read_text
-            data = json.loads(read_text(self.path))
+            text = read_text(self.path)
+            racy = time.time() - stat.st_mtime_ns / 1e9 < COARSE_S
+            if signature == self._signature and text == self._text:
+                self._racy = racy
+                return self._records
+            data = json.loads(text)
             records = data["keys"]
             if not isinstance(records, list) or any(not isinstance(k, dict) or
                     not isinstance(k.get("name"), str) or not isinstance(k.get("sha256"), str) or
@@ -41,7 +53,7 @@ class ApiKeys:
                     or not isinstance(k.get("admin", False), bool) for k in records):
                 raise ValueError("invalid API key file")
             self._signature, self._records, self._warned = signature, records, False
-            self._loaded_at, self._failing = now, None
+            self._text, self._racy, self._failing = text, racy, None
             return records
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
             # A file rewritten in place (truncated, then written) or replaced (removed, then written) cannot be read
