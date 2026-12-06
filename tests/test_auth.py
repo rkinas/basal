@@ -137,3 +137,20 @@ def test_a_key_file_being_rewritten_keeps_its_keys_for_two_seconds(tmp_path, mon
     assert capsys.readouterr().err.count("cannot read API key file") == 1
     path.write_text(json.dumps({"keys": [{"name": "user", "sha256": hashlib.sha256(b"bsl_k").hexdigest()}]}))
     assert keys.check("bsl_k")["name"] == "user"
+
+
+def test_a_key_beyond_ascii_authenticates_as_its_utf8_bytes(tmp_path):
+    """A key with a character beyond ASCII never authenticated: the header was decoded as latin-1, then hashed as
+    UTF-8, so its digest was never the file's (the sha256 of the key's UTF-8 bytes, as `printf %s KEY | sha256sum`
+    gives it). The header's bytes are now hashed as they came."""
+    secret = "zażółć-gęślą-jaźń"
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps({"keys": [{"name": "pl", "sha256": hashlib.sha256(secret.encode()).hexdigest()}]}))
+
+    async def endpoint(_):
+        return JSONResponse({"ok": True})
+    client = TestClient(protect(Starlette(routes=[Route("/data", endpoint)]), ApiKeys(path)))
+    assert client.get("/data", headers={"X-API-Key": secret.encode()}).status_code == 200
+    assert client.get("/data", headers={"Authorization": b"Bearer " + secret.encode()}).status_code == 200
+    assert client.get("/data", headers={"X-API-Key": secret.encode("latin-1", "replace")}).status_code == 401
+

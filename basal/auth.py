@@ -59,8 +59,9 @@ class ApiKeys:
             return []
 
     def check(self, secret):
+        """The key record whose sha256 is the secret's (bytes as they came in the header; a str as UTF-8), or None."""
         with self._lock:
-            digest = hashlib.sha256(secret.encode()).hexdigest()
+            digest = hashlib.sha256(secret if isinstance(secret, bytes) else secret.encode()).hexdigest()
             for record in self._load():
                 if hmac.compare_digest(digest, record["sha256"].lower()):
                     return record
@@ -93,10 +94,12 @@ def protect(app, keys, cors_origins=()):
         open_health = path in ("/health", "/health/") and method in ("GET", "HEAD")
         record = None
         if not open_health and keys is not None:
+            # the secrets as the header's bytes, hashed as they came: decoded as latin-1 and hashed as UTF-8, a key
+            # with a character beyond ASCII (its digest that of its UTF-8 bytes) never matched
             headers = dict(scope.get("headers", ()))
-            authorization = headers.get(b"authorization", b"").decode("latin1")
-            secret = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
-            x_key = headers.get(b"x-api-key", b"").decode("latin1")
+            authorization = headers.get(b"authorization", b"")
+            secret = authorization[7:].strip() if authorization[:7].lower() == b"bearer " else b""
+            x_key = headers.get(b"x-api-key", b"")
             record = next((r for r in (keys.check(s) for s in (x_key, secret) if s) if r is not None), None)
             if record is None:
                 body = error_object(path, 401, "missing or invalid API key", "UNAUTHORIZED")
