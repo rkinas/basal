@@ -78,3 +78,25 @@ def test_gpu_layer_by_layer_equals_all_at_once(kind):
     assert isinstance(m.model.layers[2].mlp.down_proj, fp8block.BlockFP8Linear)
     ids = torch.randint(0, 64, (2, 13), generator=torch.Generator().manual_seed(1)).cuda()
     assert torch.equal(g1.forward(ids), g0.forward(ids))
+
+
+def test_refused_where_the_engine_does_not_quantise_one_layer_at_a_time(tmp_path, monkeypatch):
+    """--quant-load cpu only where the engine brings one layer at a time to the GPU and quantises it there: a looped
+    Gemma 4 model (varloop.json) was moved to the GPU whole first (out of memory on the card --quant-load cpu is for),
+    and LlamaGraph's NVFP4 (torchao) quantised every layer at once in host memory. Both are refused before any weights
+    load (graph_options reads config.json and varloop.json); block FP8 and int8 with --llama-graph on still stream."""
+    import json
+    from basal import engine
+    assert "looped Gemma 4" in quant_load_refused("cpu", "fp8", "block", None, True, False, looped_gemma=True)
+    assert quant_load_refused("gpu", "fp8", "block", None, True, False, looped_gemma=True) is None
+    assert "--quant-load cpu" in quant_load_refused("cpu", "nvfp4", "row", {"0.q_proj": 1.0}, False, False, "on")
+    assert quant_load_refused("cpu", "fp8", "block", None, False, False, "on") is None
+    assert quant_load_refused("cpu", "int8", "row", None, False, False, "on") is None
+    monkeypatch.setattr(engine, "fp8_refused", lambda: None)  # (no FP8 GPU needed for the question)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": {"hidden_size": 5376,
+                                                                                      "num_hidden_layers": 60}}))
+    engine.graph_options(str(tmp_path), quant="fp8", fp8_scaling="block", quant_load="gpu")
+    (tmp_path / "varloop.json").write_text("{}")
+    engine.graph_options(str(tmp_path), quant="fp8", fp8_scaling="block", quant_load="gpu")
+    with pytest.raises(ValueError, match="looped Gemma 4"):
+        engine.graph_options(str(tmp_path), quant="fp8", fp8_scaling="block", quant_load="cpu")

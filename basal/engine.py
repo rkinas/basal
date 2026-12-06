@@ -883,18 +883,25 @@ def nvfp4_refused():
 FP8_BF16_LAYERS = 2
 
 
-def quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma4, fp8_checkpoint, llama_graph="off"):
+def quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma4, fp8_checkpoint, llama_graph="off",
+                       looped_gemma=False):
     """Why --quant-load cannot be used as given (None when it can): cpu keeps the bf16 weights in host memory and
     quantises one decoder layer at a time on the GPU, so it needs a quantisation made at load time (--mode fp8 with
-    block scaling, --mode nvfp4 with --nvfp4-amax, or --mode int8) of basal-omni (Gemma 4) or LlamaGraph."""
+    block scaling, --mode nvfp4 with --nvfp4-amax, or --mode int8) of basal-omni (Gemma 4), or block FP8 / int8 of
+    LlamaGraph (its NVFP4 is torchao's, which quantises every layer at once). A looped Gemma 4 model (looped_gemma)
+    is moved to the GPU whole before it is quantised, so it is refused."""
     if quant_load not in ("gpu", "cpu"):
         return f"--quant-load {quant_load!r}: gpu or cpu"
+    if quant_load == "cpu" and looped_gemma:
+        return ("--quant-load cpu: a looped Gemma 4 model (varloop.json) is loaded whole on the GPU before it is "
+                "quantised in this version; serve it with --quant-load gpu (the default) on a GPU that holds its "
+                "bf16 weights")
     ok_arch = gemma4 or llama_graph == "on"
     if quant_load == "cpu" and (fp8_checkpoint or not ok_arch or not (
-            quant == "fp8" and fp8_scaling == "block" or quant == "nvfp4" and nvfp4_amax is not None
+            quant == "fp8" and fp8_scaling == "block" or quant == "nvfp4" and nvfp4_amax is not None and gemma4
             or quant == "int8")):
-        return ("--quant-load cpu: basal-omni (Gemma 4) or --llama-graph on in --mode fp8 (block scaling), int8, or "
-                "nvfp4 with --nvfp4-amax, from its bf16 weights")
+        return ("--quant-load cpu: basal-omni (Gemma 4) in --mode fp8 (block scaling), int8 or nvfp4 with "
+                "--nvfp4-amax, or --llama-graph on in --mode fp8 (block scaling) or int8, from its bf16 weights")
     return None
 
 
@@ -1617,7 +1624,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
             raise ValueError(why)
     if quant == "int8" and not gemma and llama_graph != "on" and not varloop_m:
         raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4)")
-    why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma or varloop_m, ckpt, llama_graph)
+    why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma or varloop_m, ckpt, llama_graph,
+                             looped_gemma=gemma and varloop_m)
     if why:
         raise ValueError(why)
     # the kernel of the causal forwards (--attn; auto keeps FlashAttention 2 for FP8 GEMMs; Gemma 4 picks its own)
