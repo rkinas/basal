@@ -77,7 +77,8 @@ def _build():
         w = tl.load(W_ptr + offs, mask=mask, other=0.0)
         y = ((hf * inv).to(H_ptr.dtype.element_ty) * w).to(tl.float32)
         xs = tl.load(XS_ptr).to(tl.float32)
-        q = tl.minimum(tl.maximum(tl.math.div_rn(y, xs), -448.0), 448.0).to(tl.float8e4nv)
+        v = tl.math.div_rn(y, xs)  # (a NaN stays NaN, as the reference's clamp keeps it: tl.maximum returned -448)
+        q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + row * D + offs, q, mask=mask)
 
     @triton.jit
@@ -155,7 +156,8 @@ def _build():
         u = tl.load(GU_ptr + row * (2 * I) + I + offs, mask=mask, other=0.0).to(tl.float32)
         y = g * tl.sigmoid(g) * u
         xs = tl.load(XS_ptr).to(tl.float32)
-        q = tl.minimum(tl.maximum(tl.math.div_rn(y, xs), -448.0), 448.0).to(tl.float8e4nv)
+        v = tl.math.div_rn(y, xs)  # (a NaN stays NaN, as the reference's clamp keeps it: tl.maximum returned -448)
+        q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + row * I + offs, q, mask=mask)
 
     @triton.jit
@@ -167,8 +169,11 @@ def _build():
         u = tl.load(GU_ptr + row * (2 * I) + I + offs).to(tl.float32)
         y = g * tl.sigmoid(g) * u
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
-        s = amax / 448.0
-        q = tl.minimum(tl.maximum(tl.math.div_rn(y, s), -448.0), 448.0).to(tl.float8e4nv)
+        # a block with a NaN: a NaN scale and codes, as fp8block.act_quant's amax gives (tl.max skipped the NaN)
+        bad = tl.max((y != y).to(tl.int32), axis=0)
+        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        v = tl.math.div_rn(y, s)
+        q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(SO_ptr + row * NB + blk, s)
         tl.store(QO_ptr + row * I + offs, q)
 

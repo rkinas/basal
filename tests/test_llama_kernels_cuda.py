@@ -192,3 +192,26 @@ def test_row_chunked_fp8_gemm_equals_one_gemm():
         assert torch.equal(chunked, one)
     else:  # (other GPUs never take the chunks; cuBLAS may pick another kernel for fewer rows)
         assert (chunked.float() - one.float()).abs().max() <= 2e-2 * one.float().abs().max()
+
+
+def test_fp8_quantisers_keep_a_nan_activation_nan():
+    """A NaN activation: the fallbacks give a NaN code (their clamp keeps it; block FP8: the block's scale and codes are
+    NaN, as fp8block.act_quant's amax gives), while the kernels' tl.maximum / tl.minimum turned it into -448, a finite
+    code, and the answer stayed finite. Rows without a NaN keep their codes and scales."""
+    torch.manual_seed(5)
+    D, I = 1536, 8960
+    h, _, w = _rms_inputs(4, D, False)
+    h[0, 1, 7] = float("nan")
+    xs = torch.tensor(4.0 / 448, device=DEV)
+    _, q = lk.add_rmsnorm_fp8(h, None, w, 1e-5, xs)
+    _, q_ref = lk.add_rmsnorm_fp8(h.cpu(), None, w.cpu(), 1e-5, xs.cpu())
+    assert torch.isnan(q[0, 1].float()).all() and torch.isnan(q_ref[0, 1].float()).all()
+    _assert_fp8_close(q[0, [0, 2, 3]], q_ref[0, [0, 2, 3]])
+    gu = torch.randn(1, 4, 2 * I, device=DEV, dtype=BF16)
+    gu[0, 2, 300] = float("nan")  # (the gate of feature 300: its block is 256..383)
+    q = lk.swiglu_fp8(gu, torch.tensor(2.0 / 448, device=DEV))
+    assert torch.isnan(q[0, 2, 300].float()) and int(torch.isnan(q.float()).sum()) == 1
+    qb, sb = lk.swiglu_fp8_block(gu)
+    qr, sr = lk.swiglu_fp8_block(gu.float().cpu())
+    assert torch.isnan(sb[2, 2]) and torch.isnan(sr[2, 2]) and int(torch.isnan(sb).sum()) == 1
+    assert torch.isnan(qb[0, 2, 256:384].float()).all() and int(torch.isnan(qb.float()).sum()) == 128
