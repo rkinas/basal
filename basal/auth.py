@@ -162,13 +162,34 @@ def _host_of(value):
     return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
 
 
+SAFE_METHODS = ("GET", "HEAD", "OPTIONS")  # methods a page of another site may send without the Origin check (hosts None)
+
+
+def _same_origin(origin, host):
+    """Whether a page's Origin ("http://basal.lan:8000") names the host the request itself names (its Host header
+    "basal.lan:8000"; a default port may be left out of either): a page of the server's own site."""
+    from urllib.parse import urlsplit
+    try:
+        o, h = urlsplit(origin), urlsplit("//" + host.strip())
+        default = {"http": 80, "https": 443}.get(o.scheme.lower())
+        return o.hostname is not None and o.hostname == h.hostname and (o.port or default) == (h.port or default)
+    except ValueError:  # (a port that is no number)
+        return False
+
+
 def host_check(app, hosts, cors_origins=()):
-    """ASGI: a request whose Host header names a host outside `hosts`, or that comes from a web page of another origin
-    (an Origin header outside `hosts` and --cors-origins), answers 403 before the app reads it: a page cannot reach a
-    loopback server through DNS rebinding, nor send it requests from another site. GET and HEAD of /health and /health/
-    stay open, as protect leaves them (a load balancer or a proxy probes with a host of its own)."""
+    """ASGI: a request from a web page of another site (an Origin header that names neither the request's own host,
+    nor one of --cors-origins, nor one of `hosts`) answers 403 before the app reads it, so a page cannot send a
+    server requests from another site (a form's multipart POST needs no CORS preflight). hosts: the Host names a
+    request may give (auth.allowed_hosts), or None for no Host check: with them, a request whose Host header is empty
+    or names another host answers 403 too (a page cannot reach a loopback server through DNS rebinding), and the
+    Origin is checked on every method; without them only on the methods that act (not GET, HEAD, OPTIONS), as a page
+    of another site cannot read the answers without CORS. A request without an Origin (curl, an SDK, another server)
+    is not a page's and passes. GET and HEAD of /health and /health/ stay open, as protect leaves them (a load
+    balancer or a proxy probes with a host of its own)."""
     from urllib.parse import urlsplit
     origins = {o.rstrip("/").lower() for o in cors_origins}
+    any_origin = "*" in origins  # (--cors-origins "*": every site's pages may call it, as CORS lets them)
 
     async def checked(scope, receive, send):
         if scope["type"] != "http" or (scope["path"] in ("/health", "/health/") and scope["method"] in ("GET", "HEAD")):
@@ -178,15 +199,16 @@ def host_check(app, hosts, cors_origins=()):
         host = headers.get(b"host", b"").decode("latin1")
         origin = headers.get(b"origin", b"").decode("latin1").strip()
         why = None
-        if host and _host_of(host) not in hosts:
+        if hosts is not None and (not host.strip() or _host_of(host) not in hosts):
             why = f"Host {host!r} is not one this server answers (--allowed-hosts)"
-        elif origin and origin.rstrip("/").lower() not in origins:
+        elif origin and not any_origin and (hosts is not None or scope["method"] not in SAFE_METHODS) \
+                and origin.rstrip("/").lower() not in origins and not _same_origin(origin, host):
             try:
                 name = urlsplit(origin).hostname
             except ValueError:
                 name = None
-            if name is None or name.lower() not in hosts:
-                why = f"Origin {origin!r} is not allowed (--allowed-hosts, --cors-origins)"
+            if hosts is None or name is None or name.lower() not in hosts:
+                why = f"Origin {origin!r} is not allowed: a page of another site (--cors-origins, --allowed-hosts)"
         if why is not None:
             await _json(send, 403, error_object(scope["path"], 403, why, "FORBIDDEN"))
             return

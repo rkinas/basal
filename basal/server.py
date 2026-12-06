@@ -4899,7 +4899,8 @@ def parser():
                                       "the shared queue). Default %(default)s")
     ap.add_argument("--api-keys", default=None, metavar="PATH",
                     help="JSON API key file; when set, require a key for every endpoint except GET and HEAD /health")
-    ap.add_argument("--cors-origins", default="", help="comma-separated browser origins allowed by CORS")
+    ap.add_argument("--cors-origins", default="", help="comma-separated browser origins allowed by CORS (\"*\": any); "
+                    "a page of another site, not among them, is refused (403) a request that acts (not GET)")
     ap.add_argument("--allowed-hosts", dest="allowed_hosts", default=None, metavar="H[,H...]",
                     help="the Host names a request may give (and the hosts of web pages that may call it), besides "
                          "localhost / 127.0.0.1 / ::1; others answer 403. Default: checked only when bound to a "
@@ -5282,18 +5283,23 @@ def served_mode(srv, a):
 
 
 def served_app(srv, a, mcp=None, ui=None):
-    """The ASGI app basal-serve runs: http_app behind the API keys (protect), request ids, the UI page and, when
-    auth.allowed_hosts says so (a loopback --host without --api-keys, or --allowed-hosts), the Host / Origin check."""
-    from .auth import ApiKeys, allowed_hosts, host_check, protect, request_ids
+    """The ASGI app basal-serve runs: http_app behind the API keys (protect), request ids, the UI page and the Origin
+    check (a page of another site is refused); when auth.allowed_hosts says so (a loopback --host without --api-keys,
+    or --allowed-hosts), the Host check too. Bound to the network without --api-keys: a warning at start-up."""
+    from .auth import ApiKeys, allowed_hosts, host_check, loopback, protect, request_ids
     origins = [origin.strip() for origin in a.cors_origins.split(",") if origin.strip()]
     app = protect(http_app(srv, served_mode(srv, a), mcp, a.error_format, ui),
                   ApiKeys(a.api_keys) if a.api_keys else None, origins)
     app = request_ids(ui.page(app) if ui is not None else app)
     hosts = allowed_hosts(a.host, getattr(a, "allowed_hosts", None), a.api_keys)
-    if hosts is not None:  # (outermost: a request from a page of another site is refused before anything reads it)
-        app = host_check(app, hosts, origins)
+    app = host_check(app, hosts, origins)  # (outermost: a page of another site is refused before anything reads it)
+    if hosts is not None:
         print(f"basal: requests must name {', '.join(sorted(hosts))} as their host (--allowed-hosts to widen)",
               flush=True)
+    if not loopback(a.host) and not a.api_keys:
+        print(f"basal: warning: --host {a.host} without --api-keys: anyone who can reach port {a.port} can use this "
+              "server" + (", and a web page can reach it through DNS rebinding" if hosts is None else "")
+              + "; give --api-keys PATH, or --host 127.0.0.1 to serve this machine only", file=sys.stderr, flush=True)
     return app
 
 

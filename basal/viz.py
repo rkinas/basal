@@ -378,12 +378,17 @@ def main():
         yield
         task.cancel()
 
+    from .auth import allowed_hosts, host_check
+    from .request import MAX_BODY_BYTES, limit_body
     app = Starlette(routes=[
         Route("/", lambda _: FileResponse(HERE / "viz.html")),
         Route("/api/info", lambda _: JSONResponse(ex.info)),
         Route("/api/examples", lambda _: JSONResponse(exs)),
         Route("/api/explain", explain, methods=["POST"]),
     ], lifespan=lifespan)
+    # as basal-serve: a body over its default limit answers 413 before it is read whole, a page of another site is
+    # refused, and on a loopback --host (the default) so is a request that names another host (DNS rebinding)
+    app = host_check(limit_body(app, MAX_BODY_BYTES), allowed_hosts(a.host))
     print(f"basal-viz: {ex.name} on {ex.dev} ready in {time.time() - t0:.0f}s -> http://{a.host}:{a.port}", flush=True)
     uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
 

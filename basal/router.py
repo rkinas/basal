@@ -1123,8 +1123,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     """The router's app. procs: the replicas it started (--gpus); on_stop: called at shutdown (main: Replicas.stop);
     ui: the basal.router_ui.RouterUI of --ui on (its decision routes recorded, GET /ui/state, and the page at /ui);
     max_body: --max-body-mb in bytes (a larger body answers 413 before the router reads it whole, as basal-serve);
-    hosts: the Host names a request may give (auth.allowed_hosts; None: not checked); keys: the auth.ApiKeys of
-    --api-keys (None: the router checks no key, the replicas do)."""
+    hosts: the Host names a request may give (auth.allowed_hosts; None: not checked, a page of another site is still
+    refused); keys: the auth.ApiKeys of --api-keys (None: the router checks no key, the replicas do)."""
     from contextlib import asynccontextmanager
     poll_s = POLL_S if poll_s is None else poll_s
 
@@ -1233,8 +1233,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     ids = [Middleware(request_ids),  # x-request-id on every response, passed on to the replicas
            *([Middleware(protect, keys)] if keys is not None else []),  # (401 before anything reads the request)
            Middleware(limit_body, max_body)]  # (413 before a body is read whole)
-    if hosts is not None:  # (outermost: DNS rebinding and other sites' pages are refused first)
-        ids.insert(0, Middleware(host_check, hosts))
+    # (outermost: other sites' pages, and with hosts DNS rebinding, are refused first)
+    ids.insert(0, Middleware(host_check, hosts))
     routes = [Route("/v1/systemone", post, methods=["POST"]), Route("/v1/basal", post, methods=["POST"]),
               Route("/v1/decisions", post, methods=["POST"]), Route("/v1/chat/completions", post, methods=["POST"]),
               Route("/health", health), Route("/health/", health), Route("/v1/models", models),
