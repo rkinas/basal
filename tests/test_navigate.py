@@ -418,6 +418,10 @@ def test_search_errors_end_with_a_message(tmp_path, monkeypatch):
     _stub_basal(monkeypatch, seen)
     with pytest.raises(SystemExit, match="keep must be a whole number of at least 1, not -1"):
         navigate.main(["search", str(tree), "passport?", "--keep", "-1"])
+    with pytest.raises(SystemExit, match="keep must be a whole number of at least 1, not 0"):  # was run with 10
+        navigate.main(["search", str(tree), "passport?", "--keep", "0"])
+    with pytest.raises(SystemExit, match="the levels must be a list of objects"):  # was run with the default
+        navigate.main(["search", str(tree), "passport?", "--levels", "[]"])
     with pytest.raises(SystemExit, match="the tree file .*missing.jsonl"):
         navigate.main(["search", str(tmp_path / "missing.jsonl"), "passport?"])
     with pytest.raises(SystemExit, match="--queries .*nofile.jsonl"):

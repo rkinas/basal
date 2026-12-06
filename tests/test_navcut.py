@@ -266,6 +266,12 @@ def test_levels_from_a_file_of_levels_and_bad_files(tmp_path):
         navcut.load_levels(f"@{f}")
     with pytest.raises(CutoffError, match="No such file"):
         navcut.load_levels(f"@{tmp_path / 'missing.json'}")
+    for empty in ([], {"basal_navigate_cutoff": navcut.FORMAT, "levels": []}):  # no level at all: refused (IndexError
+        f.write_text(json.dumps(empty), encoding="utf-8")  # later, or the default budget)
+        with pytest.raises(CutoffError, match="the levels must be a list of objects"):
+            navcut.load_levels(f"@{f}")
+    with pytest.raises(CutoffError, match="--levels: the levels must be a list of objects"):
+        navcut.load_levels("[]")
 
 
 def test_a_levels_file_saved_on_windows_is_read(tmp_path):

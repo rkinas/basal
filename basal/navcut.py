@@ -226,9 +226,10 @@ LEVEL_KEYS = {"keep": 1, "chunk": 0, "min_p": None, "sure": None}  # a level's b
 
 
 def check_levels(levels, where):
-    """Levels given to --levels -> themselves, or CutoffError naming what is wrong: a list of objects whose keep and
-    chunk are whole numbers (keep at least 1) and min_p and sure numbers."""
-    if not isinstance(levels, list) or not all(isinstance(b, dict) for b in levels):
+    """Levels given to --levels -> themselves, or CutoffError naming what is wrong: a list of at least one object (an
+    empty list searched with the default budget, or failed later), whose keep and chunk are whole numbers (keep at
+    least 1) and min_p and sure numbers."""
+    if not isinstance(levels, list) or not levels or not all(isinstance(b, dict) for b in levels):
         raise CutoffError(f'{where}: the levels must be a list of objects, one per depth ([{{"keep": 10}}, ...])')
     for i, b in enumerate(levels):
         for k, low in LEVEL_KEYS.items():

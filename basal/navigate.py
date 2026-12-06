@@ -674,9 +674,9 @@ def _search(a):
             levels = load_levels(a.levels, client, a.tree, {"style": a.style, "lang": a.lang, "chunk": a.chunk,
                                                             "order": a.order}, a.force,
                                  warn=lambda m: print(m, file=sys.stderr)) if a.levels else \
-                [{"keep": a.keep or LEVEL["keep"]}]
+                [{"keep": LEVEL["keep"] if a.keep is None else a.keep}]
             nav = Navigator(client, tree, levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
-                            split_at=a.split_at)  # (a budget that is not one: --keep -1)
+                            split_at=a.split_at)  # (a budget that is not one: --keep 0 or -1)
         except (CutoffError, ValueError) as e:
             raise SystemExit(f"basal-navigate: {e}") from None
         if a.query is not None:
