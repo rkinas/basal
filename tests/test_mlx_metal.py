@@ -628,3 +628,57 @@ def test_group_splits_a_suffix_batch_over_the_token_budget(tmp_path, monkeypatch
     shapes.clear()
     be._group(toks[:3:2], lids[:3:2])  # 2 rows x 30 tokens: one forward, in the request's order
     assert shapes == [(2, 30)]
+
+
+@pytest.mark.parametrize("forward", ["mlx-lm", "basal", "metal"])
+def test_mlx_refuses_a_llama_whose_mlp_activation_it_does_not_compute(tmp_path, forward):
+    """Every MLX forward computes a Llama MLP with SiLU (mlx-lm reads no activation from the config): a checkpoint that
+    asks for ReLU was served with SwiGLU and answered up to 0.14 away from transformers in probability. It is refused
+    from its config.json before any weights are read, with the engines that compute it named; SiLU still serves."""
+    pytest.importorskip("mlx.core")
+    import json
+
+    toks = [list(range(10, 45)) * 2 + [5, 6, 10, 11], list(range(3, 40)), [9, 8, 7, 6, 5, 4]]
+    lids = [[10, 11, 12], [12, 13], [10, 15, 20, 21]]
+    m = _tiny_llama(tmp_path / "silu")
+    got = _stub(tmp_path / "silu", forward=forward).run(toks, lids)  # the positive control: SiLU, as transformers runs
+    for r, g in zip(_ref_probs(m, toks, lids), got):
+        assert max(abs(x - y) for x, y in zip(r, g)) < 1e-3
+    d = tmp_path / "relu"
+    _tiny_llama(d)
+    cfg = json.loads((d / "config.json").read_text())
+    cfg["hidden_act"] = "relu"
+    (d / "config.json").write_text(json.dumps(cfg))
+    (d / "model.safetensors").unlink()  # the refusal comes from config.json alone, before the weights are looked for
+    with pytest.raises(ValueError, match=r"hidden_act 'relu'.*--mode mlx computes .* with silu.*--mode eager"):
+        _stub(d, forward=forward)
+
+
+def test_mlx_activation_check_reads_the_text_config_of_each_architecture(tmp_path):
+    """The check reads a multimodal wrapper's text_config, matches each model type MLX serves by its family, and
+    passes the activations transformers computes the same way; an architecture it does not know is left to mlx-lm."""
+    import json
+
+    from basal.engine import mlx_activation_refused
+
+    def refused(cfg):
+        (tmp_path / "config.json").write_text(json.dumps(cfg))
+        return mlx_activation_refused(tmp_path)
+
+    assert refused({"model_type": "llama", "hidden_act": "silu"}) is None
+    assert refused({"model_type": "llama", "hidden_act": "swish"}) is None  # (transformers: the same nn.SiLU)
+    assert refused({"model_type": "llama"}) is None  # (LlamaConfig's default: silu)
+    assert "hidden_act 'gelu'" in refused({"model_type": "llama", "hidden_act": "gelu"})
+    assert "hidden_act 'relu'" in refused({"model_type": "mistral", "hidden_act": "relu"})
+    assert refused({"model_type": "qwen3_5_text", "hidden_act": "silu"}) is None
+    assert "qwen3_5 model" in refused({"model_type": "qwen3_5", "text_config": {"model_type": "qwen3_5_text",
+                                                                                "hidden_act": "gelu"}})
+    g4 = {"model_type": "gemma4", "text_config": {"model_type": "gemma4_text",
+                                                  "hidden_activation": "gelu_pytorch_tanh"}}
+    assert refused(g4) is None
+    assert refused({"model_type": "gemma4_unified", "text_config": {"model_type": "gemma4_unified_text"}}) is None
+    g4["text_config"]["hidden_activation"] = "gelu"  # (the exact GELU: mlx-lm computes the tanh approximation)
+    assert "hidden_activation 'gelu'" in refused(g4)
+    assert refused({"model_type": "phi3", "hidden_act": "gelu"}) is None
+    (tmp_path / "config.json").write_text("{")
+    assert mlx_activation_refused(tmp_path) is None  # (an unreadable config: mlx-lm's own loader reports it)

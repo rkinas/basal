@@ -5158,6 +5158,37 @@ def qwen35_norms(model_dir):
     return out if raw else {}
 
 
+# The MLP activation that mlx-lm's forward computes for each architecture the MLX backend serves, whatever the checkpoint's
+# config says (mlx-lm reads no activation from it; basal's MLX forwards run the same modules): the config key, the values
+# for which transformers computes the same function, and the key's default. A model type is matched whole or as its
+# prefix before "_" (qwen3_5_text, gemma4_text, gemma4_unified_text).
+MLX_ACTIVATIONS = {"llama": ("hidden_act", ("silu", "swish"), "silu"),
+                   "mistral": ("hidden_act", ("silu", "swish"), "silu"),
+                   "qwen3_5": ("hidden_act", ("silu", "swish"), "silu"),
+                   "gemma4": ("hidden_activation", ("gelu_pytorch_tanh",), "gelu_pytorch_tanh")}
+
+
+def mlx_activation_refused(model_dir):
+    """Why --mode mlx cannot serve the model at model_dir: its config.json (its text_config for a multimodal wrapper)
+    asks for an MLP activation other than the one MLX computes for its architecture (MLX_ACTIVATIONS). Read before any
+    weights are loaded; None when it matches, or for another architecture or an unreadable config."""
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    mt = str(text.get("model_type") or cfg.get("model_type") or "")
+    family = next((f for f in MLX_ACTIVATIONS if mt == f or mt.startswith(f + "_")), None)
+    if family is None:
+        return None
+    key, same, default = MLX_ACTIVATIONS[family]
+    act = text.get(key) or default
+    if act in same:
+        return None
+    return (f"its config.json sets {key} {act!r}, but --mode mlx computes the MLP of a {family} model with {same[0]} "
+            "whatever the config says; serve this model with --mode eager (or --mode mps on a Mac)")
+
+
 class _PackedRow:
     """mlx-lm's cache interface for the packed rows of MLXBackend._packed: one position per token (offset [B, L], read
     by the wrapped RoPE) and the block mask; nothing is stored (keys and values pass through)."""
@@ -5271,8 +5302,8 @@ class MLXBackend(Capable):
         forward: "mlx-lm" or "basal" (basal/mlx_forward.py where the architecture allows). adapter: a LoRA adapter
         merged into the loaded weights (bf16, or dequantised and re-quantised for an export), before q8."""
         from .gdn_graph import is_gdn
-        why = modelopt_refused(md, "mlx")  # (mlx-lm's loader: no ModelOpt scales)
-        if why:
+        why = modelopt_refused(md, "mlx") or mlx_activation_refused(md)  # (mlx-lm's loader: no ModelOpt scales, and
+        if why:  # one MLP activation per architecture)
             raise ValueError(f"{md}: {why}")
         what = recurrent_layers(md)
         if what and not is_gdn(md):  # before mlx is imported or any weights are read
