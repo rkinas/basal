@@ -236,3 +236,43 @@ def test_pass2_lora_gate_or_up_alone_applied_by_the_fused_projection(tmp_path):
     both = vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, {**sd, **sd_up}), "cpu", torch.float32)
     assert torch.allclose(both.apply_gu(2, x, gu), torch.cat([p2.apply_gu(2, x, gu)[..., :inter],
                                                               p2u.apply_gu(2, x, gu)[..., inter:]], -1), atol=1e-6)
+
+
+def _ref_attention(q, k, v, scale, window):
+    """fp32 reference: causal attention within the last `window` keys (grouped-query heads repeated)."""
+    g = q.shape[1] // k.shape[1]
+    k, v = k.repeat_interleave(g, 1).float(), v.repeat_interleave(g, 1).float()
+    s = (q.float() @ k.transpose(-1, -2)) * scale
+    i = torch.arange(q.shape[2], device=q.device)[:, None] + (k.shape[2] - q.shape[2])
+    d = i - torch.arange(k.shape[2], device=q.device)[None]
+    s = s.masked_fill(~((d >= 0) & (d < window)), float("-inf"))
+    return s.softmax(-1) @ v
+
+
+def test_attention_without_a_mask_keeps_the_sliding_window(tmp_path):
+    """A sliding layer given no mask (the CUDA fast path's FlashAttention-2 window) attended without its window where
+    FlashAttention-2 does not run (head size over 256, or no such op): causal on CUDA, every key elsewhere. The window
+    is now applied as a mask there (tests/test_varloop_cuda_triton.py checks the CUDA fallback)."""
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    gen = torch.Generator().manual_seed(2)
+    q, k, v = (torch.randn(2, h, 20, 32, generator=gen) for h in (4, 2, 2))
+    o = g._attend(q, k, v, None, 0.2, is_causal_plain=True, sliding_window=5)
+    assert torch.allclose(o, _ref_attention(q, k, v, 0.2, 5), atol=1e-5)
+    o = g._attend(q, k, v, None, 0.2, is_causal_plain=True, sliding_window=None)  # (global layers: causal, as before)
+    assert torch.allclose(o, _ref_attention(q, k, v, 0.2, 10 ** 6), atol=1e-5)
+
+
+def test_plain_masks_build_no_square_tensor_for_flash_attention(tmp_path, monkeypatch):
+    """On CUDA in bf16 / fp16 with the fast kernels off and no two-way limit, _plain_masks built [L, L] position
+    differences and a causal mask that nothing read (9 GiB at 32k tokens); it now returns before building them."""
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    assert not g.rt_cfg.fast_kernels
+    monkeypatch.setattr(g, "_dtype_fast_fa2", lambda: True)
+
+    class _NoTensors:  # a "cuda" device on which no tensor can be made
+        type = "cuda"
+    assert g._plain_masks(2, 32768, _NoTensors()) == {"sliding_attention": None, "twl": None, "full_attention": None}
+    m = g._plain_masks(2, 12, torch.device("cpu"), twl=torch.tensor([5, 7]))  # (a two-way limit: masks as before)
+    assert m["full_bidir"].shape == (2, 1, 12, 12)

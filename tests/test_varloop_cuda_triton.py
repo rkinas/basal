@@ -317,3 +317,22 @@ def test_workset_row_independent_of_padding_and_batch_mates_cuda(tmp_path, T):
             assert torch.allclose(got[1], ref[1], atol=1e-4, rtol=0), f"{subject} tokens, {name}"
     finally:
         v67.select_w_idx_from_sal = real
+
+
+@pytest.mark.parametrize("d", [512, 256])
+def test_varloop_attention_fallback_keeps_the_sliding_window(tmp_path, d):
+    """A sliding layer without a mask on CUDA: FlashAttention-2's window at head size 256; above it (no FlashAttention-2)
+    the window as a mask (it was plain causal attention there)."""
+    import copy
+
+    from basal import varloop_graph as vg
+    from tests import test_varloop as tv
+    from tests.test_varloop_config_checks import _ref_attention
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    gen = torch.Generator(device="cuda").manual_seed(d)
+    q, k, v = (torch.randn(2, h, 300, d, device="cuda", generator=gen, dtype=torch.bfloat16) for h in (8, 2, 2))
+    o = g._attend(q, k, v, None, d ** -0.5, is_causal_plain=True, sliding_window=64)
+    ref = _ref_attention(q, k, v, d ** -0.5, 64)
+    assert (o.float() - ref).abs().max().item() < 2e-2

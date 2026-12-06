@@ -1330,6 +1330,13 @@ def _taps_ws_damp(h_c_new, h_b2_new, h_c_prev, h_b2_prev, d_prev, pass_idx, eta3
     return hc_o, hb2_o, (hc_o.float() - h_c_prev.float())
 
 
+def _causal_window_mask(Sq, Lk, window, dev):
+    """[1, 1, Sq, Lk] causal attention within the last `window` keys, the queries at the last Sq of the Lk positions
+    (as FlashAttention-2's causal window aligns them)."""
+    d = torch.arange(Lk - Sq, Lk, device=dev)[:, None] - torch.arange(Lk, device=dev)[None, :]
+    return ((d >= 0) & (d < window))[None, None]
+
+
 def _select_workset_indices(
     q_last: torch.Tensor,
     k_last: torch.Tensor,
@@ -2001,12 +2008,16 @@ class VarLoopGemma4Graph:
                         cu_q, cu_k, Sq, Lk, 0.0, True, False, scale=scale,
                         window_size_left=w_left, window_size_right=0)[0]
                     return o.view(B, Sq, H, D).transpose(1, 2)
-                g = H // k.shape[1]
-                if g > 1:
-                    k = k.repeat_interleave(g, dim=1)
-                    v = v.repeat_interleave(g, dim=1)
-                with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.MATH]):
-                    return F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale)
+                if sliding_window is not None and k.shape[2] > sliding_window:
+                    # (no FlashAttention-2 here: the window as a mask, on the masked kernel below)
+                    mask = _causal_window_mask(Sq, k.shape[2], int(sliding_window), q.device)
+                else:
+                    g = H // k.shape[1]
+                    if g > 1:
+                        k = k.repeat_interleave(g, dim=1)
+                        v = v.repeat_interleave(g, dim=1)
+                    with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.MATH]):
+                        return F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale)
             g = H // k.shape[1]
             if g > 1:
                 k = k.repeat_interleave(g, dim=1)
@@ -2015,6 +2026,8 @@ class VarLoopGemma4Graph:
                 return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale)
         if mask is None and is_causal_plain and sliding_window is None:
             return F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale, enable_gqa=True)
+        if mask is None and is_causal_plain:
+            mask = _causal_window_mask(q.shape[2], k.shape[2], int(sliding_window), q.device)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale, enable_gqa=True)
 
     @staticmethod
@@ -2194,6 +2207,9 @@ class VarLoopGemma4Graph:
                 "twl": twl,
                 "fast_global": True,
             }
+        if twl is None and dev.type == "cuda" and self._dtype_fast_fa2():
+            # (FlashAttention-2's causal window and causal global layers: no [L, L] tensor to build)
+            return {"sliding_attention": None, "twl": None, "full_attention": None}
         i = torch.arange(L, device=dev)
         d = i[:, None] - i[None, :]
         causal = d >= 0
