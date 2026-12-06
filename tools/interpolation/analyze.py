@@ -146,6 +146,8 @@ def boot_diff(ids, cand, ref, fam_index, n_fam, reps, seed):
     resampled within each task, as the panels sample them per task: every replicate keeps each task's item count, so
     the task mix (and with it the macro weights) stays that of the panel."""
     common = [i for i in ids if i in cand and i in ref]
+    if not common:  # (no item both answered: the means of nothing were NaN, printed as "+nan [+nan, +nan]")
+        return None, None, None, 0
     a = np.array([cand[i] for i in common], float)
     b = np.array([ref[i] for i in common], float)
     fam = np.array([fam_index[i] for i in common])
@@ -244,7 +246,8 @@ def main(argv=None):
             delta = "(ref)"
         else:
             d, lo, hi, n = boot_diff(ids, c["correct"], ref["correct"], fam_index, len(fams), a.reps, a.seed)
-            delta = f"{100 * d:+.2f} [{100 * lo:+.2f}, {100 * hi:+.2f}]" + (f" (n={n})" if n != len(ids) else "")
+            delta = ("- (no item answered by both)" if d is None else
+                     f"{100 * d:+.2f} [{100 * lo:+.2f}, {100 * hi:+.2f}]" + (f" (n={n})" if n != len(ids) else ""))
         T = ", ".join(f"{t} {v:.2f}" for t, v in sorted(c["temps"].items()))
         B = "; ".join(f"{t} {b} {v:.2f}" for t, bs in sorted(c["buckets"].items()) for b, v in sorted(bs.items()))
         md.append(f"| {c['name']} | {c['n']} | {c['missing']} | {pct(c['acc'])} | {pct(c['macro'])} | {delta} | "
