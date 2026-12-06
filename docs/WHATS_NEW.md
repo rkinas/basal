@@ -767,7 +767,8 @@ Each refusal names what to use instead.
   ENTRYPOINT / CMD against the tree's basal-serve, and the image check fails rather than warns. Release dry runs and
   pull requests build the image with a read-only token. `check_release_text.py`, and a normal CI test, name a
   placeholder word left in the docs. uv.lock holds vLLM 0.31.0, the version the docs name. SECURITY.md says how to
-  report a vulnerability privately.
+  report a vulnerability privately. Dependabot proposes the workflows' actions and the TypeScript client's
+  dependencies weekly, and uv.lock security updates only.
 
 # What is new in basal 3.0.3
 

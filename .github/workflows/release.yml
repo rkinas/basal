@@ -13,6 +13,7 @@ name: Release
 #   - Private vulnerability reporting is on (Settings → Code security), as SECURITY.md says.
 #   - npm: basal-client's trusted publisher is set on npmjs.com (see the npm job); after the first tokenless publish,
 #     delete the NPM_TOKEN secret and the job's NODE_AUTH_TOKEN line.
+#   - Dependabot security updates are on (Settings → Code security), for .github/dependabot.yml.
 on:
   push:
     tags: ["v3.*"]

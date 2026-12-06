@@ -332,3 +332,23 @@ def test_the_security_policy_names_private_reporting_and_no_email_address():
     assert "(SECURITY.md)" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "Private vulnerability reporting is on (Settings → Code security)" in release
+
+
+def test_dependabot_updates_the_actions_and_the_typescript_client_and_uv_lock_for_security_only():
+    """.github/dependabot.yml: the workflows' actions (pinned by SHA with a version comment) and the TypeScript client's
+    dependencies weekly, each ecosystem in one group; uv.lock with open-pull-requests-limit 0, so only security updates
+    (their own limit) open pull requests. The release workflow lists the by-hand check that security updates are on."""
+    config = yaml.safe_load((ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8"))
+    assert config["version"] == 2
+    updates = {u["package-ecosystem"]: u for u in config["updates"]}
+    assert set(updates) == {"github-actions", "npm", "uv"} and len(config["updates"]) == 3
+    assert updates["github-actions"]["directory"] == "/" and updates["uv"]["directory"] == "/"
+    assert updates["npm"]["directory"] == "/clients/typescript"
+    assert (ROOT / "clients" / "typescript" / "package-lock.json").is_file() and (ROOT / "uv.lock").is_file()
+    for name in ("github-actions", "npm"):
+        u = updates[name]
+        assert u["schedule"]["interval"] == "weekly" and "open-pull-requests-limit" not in u, name
+        assert [g["patterns"] for g in u["groups"].values()] == [["*"]], name
+    assert updates["uv"]["open-pull-requests-limit"] == 0
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "Dependabot security updates are on (Settings → Code security)" in release
