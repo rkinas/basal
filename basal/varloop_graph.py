@@ -1771,26 +1771,44 @@ class VarLoopGemma4Graph:
                 )
                 return None
 
-        cached = None
-        cache_source = None
-        if not has_adapter and shipped_p.exists():
-            cached = _load_verified_cache(shipped_p)
-            if cached is not None:
-                cache_source = str(shipped_p)
-        if cached is None and user_cache_p.exists():
-            cached = _load_verified_cache(user_cache_p)
-            if cached is not None:
-                cache_source = str(user_cache_p)
-
-        def _cached(key, n_out, k_in):
-            """The cached (qweight, scales) of `key` when both are there in this weight's shapes, else None: it is
-            packed again (a cache cut short, or written for other shapes)."""
-            q, sc = (None, None) if cached is None else (cached.get(f"{key}.q"), cached.get(f"{key}.s"))
-            if q is None or sc is None or tuple(q.shape) != (n_out, k_in // 2) or tuple(sc.shape) != (n_out, k_in // 32):
+        def _entry(c, key, n_out, k_in):
+            """The (qweight, scales) of `key` in cache c when both are there in this weight's shapes and the packer's
+            dtypes, else None: it is packed again (a cache cut short, or written for other shapes)."""
+            q, sc = (None, None) if c is None else (c.get(f"{key}.q"), c.get(f"{key}.s"))
+            if (q is None or sc is None or tuple(q.shape) != (n_out, k_in // 2) or tuple(sc.shape) != (n_out, k_in // 32)
+                    or q.dtype != torch.uint8 or sc.dtype != torch.float16):
                 return None
             return q, sc
 
-        to_save = {} if cached is None else None
+        # every entry a complete pack holds (key -> the packed weight's [out, in]), so an incomplete cache is known
+        # before it is used: the shipped one gives way to a complete user cache, and a repaired pack is written
+        wanted = {}
+        for i in sorted(u1_set):
+            for holder, name in self._dense_projections(i):
+                if isinstance(getattr(holder, name, None), torch.nn.Linear):
+                    wanted[f"L{i}.{name}"] = tuple(getattr(holder, name).weight.shape)
+            if i in self.gu and isinstance(self.gu[i][0], torch.nn.Linear):
+                wanted[f"L{i}.gu"] = tuple(self.gu[i][0].weight.shape)
+        if pack_emb:
+            wanted["embed"] = tuple(self.lm.embed_tokens.weight.shape)
+
+        def _complete(c):
+            return all(_entry(c, key, *shape) is not None for key, shape in wanted.items())
+
+        cached = None
+        cache_source = None
+        for path in ([] if has_adapter else [shipped_p]) + [user_cache_p]:
+            found = _load_verified_cache(path) if path.exists() else None
+            if found is not None and (cached is None or _complete(found)):
+                cached, cache_source = found, str(path)
+            if found is not None and _complete(found):
+                break
+
+        def _cached(key, n_out, k_in):
+            return _entry(cached, key, n_out, k_in)
+
+        to_save = {}  # the complete pack, written to the user cache when anything had to be packed
+        repacked = False
         n_mod = 0
         for i in sorted(u1_set):
             if i >= len(self.layers):
@@ -1807,8 +1825,8 @@ class VarLoopGemma4Graph:
                     q_u8, sc_h = hit
                 else:
                     q_u8, sc_h = u1a.pack_u1_had16_a16(sub.weight.detach(), r_mat)
-                    if to_save is not None:
-                        to_save[f"{kp}.q"], to_save[f"{kp}.s"] = q_u8, sc_h
+                    repacked = True
+                to_save[f"{kp}.q"], to_save[f"{kp}.s"] = q_u8, sc_h
                 setattr(holder, name, u1a.PackedU1A16Linear(q_u8.to(dev), sc_h.to(dev), r_mat, bias).to(dev))
                 del sub
                 n_mod += 1
@@ -1820,8 +1838,8 @@ class VarLoopGemma4Graph:
                     q_u8, sc_h = hit
                 else:
                     q_u8, sc_h = u1a.pack_u1_had16_a16(gu_lin.weight.detach(), r_mat)
-                    if to_save is not None:
-                        to_save[f"{kp}.q"], to_save[f"{kp}.s"] = q_u8, sc_h
+                    repacked = True
+                to_save[f"{kp}.q"], to_save[f"{kp}.s"] = q_u8, sc_h
                 self.gu[i] = (u1a.PackedU1A16Linear(q_u8.to(dev), sc_h.to(dev), r_mat, None).to(dev), sizes)
                 m.gate_proj = None
                 m.up_proj = None
@@ -1835,14 +1853,14 @@ class VarLoopGemma4Graph:
                 q_e, s_e = hit
             else:
                 q_e, s_e = u1a.pack_u1_had16_a16(old_emb.weight.detach(), r_mat)
-                if to_save is not None:
-                    to_save["embed.q"], to_save["embed.s"] = q_e, s_e
+                repacked = True
+            to_save["embed.q"], to_save["embed.s"] = q_e, s_e
             self.lm.embed_tokens = u1a.PackedU1A16Embedding(q_e.to(dev), s_e.to(dev), r_mat, embed_scale=emb_scale,
                                                             out_dtype=old_emb.weight.dtype).to(dev)
             del old_emb
         if n_mod == 0 and not pack_emb:
             return None
-        if to_save is not None and len(to_save) > 0:
+        if repacked and len(to_save) > 0:
             tmp_p = None
             try:
                 cache_root.mkdir(parents=True, exist_ok=True)

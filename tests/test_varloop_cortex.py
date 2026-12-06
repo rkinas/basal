@@ -877,3 +877,45 @@ def test_merge_off_still_quantises_gate_and_up(tmp_path, monkeypatch):
     assert type(r_off.layers[0].mlp.gate_proj) is torch.nn.Linear  # (the boundary layers stay bf16)
     assert r_off.fp8 == r_on.fp8 + 6
     assert torch.allclose(r_off.forward(ids, ro=ro), r_on.forward(ids, ro=ro), atol=1e-5, rtol=1e-5)
+
+
+def test_u1_a16_incomplete_cache_is_repaired_once(tmp_path, monkeypatch):
+    """A W4A16 cache missing an entry (here one layer's scales) had that layer packed again at every start: finding any
+    cache set to_save to None, so the repair was never written. The complete pack is now written to the user cache
+    once and the next start packs nothing. An incomplete shipped cache (in the model folder) is repaired into the user
+    cache the same way, and the model folder is not written."""
+    import copy
+    from pathlib import Path
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    from tests import test_varloop as tv
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=61)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("VARLOOP_U1_A16_LAYERS", "1")
+    calls, real = [], u1a.pack_u1_had16_a16
+    monkeypatch.setattr(u1a, "pack_u1_had16_a16", lambda w, r: calls.append(1) or real(w, r))
+
+    def start():
+        calls.clear()
+        g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+        return len(calls), g.u1_a16_stats["cache_file"]
+
+    def cut(src, dst, drop):
+        with safe_open(str(src), framework="pt", device="cpu") as sf:
+            meta, kept = sf.metadata(), {k: sf.get_tensor(k) for k in sf.keys() if k != drop}
+        save_file(kept, str(dst), metadata=meta)
+
+    n_cold, cache_p = start()
+    assert n_cold == 5  # (q, k, o, down and the merged gate/up of layer 1, whose values are its keys)
+    cut(cache_p, cache_p, "L1.q_proj.s")
+    assert start() == (1, cache_p)  # the layer without its scales is packed again ...
+    assert start() == (0, cache_p)  # ... and written: the next start packs nothing
+
+    shipped = md / "u1_a16_cache_1_emb0.safetensors"
+    cut(cache_p, shipped, "L1.o_proj.q")
+    Path(cache_p).unlink()
+    in_model_dir = sorted(p.name for p in md.iterdir())
+    assert start() == (1, cache_p)
+    assert start() == (0, cache_p)  # (the shipped cache is incomplete: the complete user cache is read)
+    assert sorted(p.name for p in md.iterdir()) == in_model_dir
