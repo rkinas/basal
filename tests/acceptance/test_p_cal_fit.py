@@ -93,11 +93,8 @@ def test_p_h01__the_matching_weights_control_keeps_its_certificate(monkeypatch, 
     (entry(adapter="lora@sha256:" + "a" * 64), dict(SERVED)),
     # another revision of the same repo with other model files, from a file that records the revision and model files
     # but no content digest (an older basal-calibrate)
-    pytest.param(entry(revision="3" * 40, model_files="f3" * 8),
-                 dict(revision="1" * 40, model_files="f1" * 8, tool="basal-calibrate 2.9.0"),
-                 marks=pytest.mark.xfail(strict=True, reason="H01: not fixed: --url without --model compares the "
-                                         "content/weights digests and the adapter only, not the served revision and "
-                                         "model_files")),
+    (entry(revision="3" * 40, model_files="f3" * 8),
+     dict(revision="1" * 40, model_files="f1" * 8, tool="basal-calibrate 2.9.0")),
 ], ids=["digests", "weights", "adapter", "revision"])
 def test_p_h01__url_without_model_does_not_keep_a_foreign_certificate(monkeypatch, tmp_path, served, fitted):
     """basal-calibrate --url --calibration FILE (no --model): a compared file fitted on other weights, revision or
