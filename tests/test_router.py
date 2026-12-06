@@ -410,7 +410,7 @@ def _gone(pids, seconds=20):
 
 
 @pytest.mark.parametrize("args,host", [
-    (["--model", "m"], "127.0.0.1"),  # basal-serve's default 0.0.0.0 would expose the replicas past the router
+    (["--model", "m"], "127.0.0.1"),  # (passed whatever basal-serve's default: 0.0.0.0 would expose the replicas)
     (["--model", "m", "--host", "0.0.0.0"], "0.0.0.0"),  # the user's --host after --
     (["--host=10.0.0.5", "--model", "m"], "10.0.0.5"),
 ])

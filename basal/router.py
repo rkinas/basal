@@ -1638,8 +1638,9 @@ def spawn(gpus, port0, serve_args, max_body_mb=None):
     """One basal-serve per GPU of --gpus (devices: indexes of the user's CUDA_VISIBLE_DEVICES when it is set), on
     ports port0, port0 + 1, ... -> (processes, URLs). Each in its own process group (Replicas.stop ends the replica
     and whatever it started) that, on Linux, gets SIGTERM when the router dies. The replicas listen on 127.0.0.1 only
-    (the router reaches them there; basal-serve's own default, 0.0.0.0, would let the network bypass the router)
-    unless the arguments after -- give --host. max_body_mb: the router's --max-body-mb, theirs too unless the arguments
+    (the router reaches them there; one on every interface would let the network bypass the router; basal-serve's
+    own default is 127.0.0.1 too, and the router passes it whatever that default) unless the arguments after -- give
+    --host. max_body_mb: the router's --max-body-mb, theirs too unless the arguments
     give one (a replica with a smaller limit closed the connection on a body the router took, which answered 502)."""
     procs, urls, pre = [], [], _death_signal()
 
