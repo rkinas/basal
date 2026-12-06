@@ -107,6 +107,16 @@ def test_bits_need_a_state_cache():
         Server(parser().parse_args(["--mode", "fast", "--state-cache-bits", "8"]))
 
 
+def test_the_serving_docs_offer_the_bit_depths_the_cli_takes():
+    """basal-serve takes --state-cache-bits 16 or 8 (4 stays in StateCache for library use); docs/SERVING.md spoke of
+    a state continued from a 4-bit prefix."""
+    from pathlib import Path
+    choices = next(a.choices for a in parser()._actions if a.dest == "state_cache_bits")
+    assert choices == [16, 8]
+    doc = (Path(__file__).parents[1] / "docs" / "SERVING.md").read_text()
+    assert "4-bit" not in doc and "--state-cache-bits 4" not in doc
+
+
 def test_one_prompt_cut_at_its_state_is_cached_and_read_back():
     """A group of one prompt with a cut (one option order, as a readout of the calibration set) splits at the cut, so
     its state is stored by the first call and read from the cache by the second."""

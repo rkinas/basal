@@ -26,10 +26,11 @@ server will use. What the tier checks, and only that:
   or stricter.
 - The signature (state_signature): what the keys and values depend on. The model's files (config.json, basal.json,
   the shard indexes and a looped model's settings files whole; for each weight file, at the top of the folder or named
-  by a shard index, the blob a Hugging Face snapshot's symlink names, its content hash (a snapshot's files
-  are trusted to be immutable), else the file's size, modification time and inode; and its full content digest), the adapter's identity, the dtype, quantisation and kernel
-  options, the state cache's bit depth (a state continued from a quantised prefix holds its rounding), and the basal,
-  torch, CUDA, transformers and GPU versions. A file must name it in its metadata, and it salts the keys.
+  by a shard index, the SHA-256 of its whole content (file_identity.verified_file: read once per process), and the
+  blob a Hugging Face snapshot's symlink names, else the file's size, modification time and inode), the adapter's
+  identity, the dtype, quantisation and kernel options, the state cache's bit depth (a state continued from a
+  quantised prefix holds its rounding), and the basal, torch, CUDA, transformers and GPU versions. A file must name it
+  in its metadata, and it salts the keys.
 - Before use: the token ids are a list of integers, the key is their keyed hash (StateCache.key), the token ids are
   those the file was indexed with, every tensor's data has its digest, and every layer's keys / values the shape and
   dtype this engine computes for a state of that many tokens (check). A file failing one of these content checks is
@@ -77,7 +78,6 @@ BY_NAME = {v: k for k, v in DTYPES.items()}
 MAX_HEADER = 64 << 20  # a header holds the token ids as JSON: 64 MB is millions of tokens
 MAX_TOKEN = 1 << 31
 ALIGN = 64  # bytes: each tensor's copy in the arena starts on such a boundary
-SAMPLES, SAMPLE = 16, 1 << 16  # bytes of each weight file hashed for the signature: 16 slices of 64 KiB
 DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 READ_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
 WRITE_FLAGS = (os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))

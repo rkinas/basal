@@ -569,13 +569,13 @@ def test_a_file_and_its_directory_are_synced(model_dir, tmp_path, monkeypatch):
 
 
 def test_the_signature_follows_weights_rewritten_in_place(model_dir, tmp_path):
-    """Bytes rewritten in place at the same size, outside the sampled slices: the modification time differs. A
-    snapshot's symlink to another blob (another content hash): another signature."""
+    """Bytes rewritten in place at the same size (the whole file is hashed): another signature. A snapshot's symlink to
+    another blob (another content hash): another signature."""
     base = state_disk.state_signature(model_dir, {})
     w = model_dir / "model.safetensors"
     st = w.stat()
     with open(w, "r+b") as f:
-        f.seek(st.st_size // 16 + state_disk.SAMPLE + 7)  # (between two sampled slices)
+        f.seek(st.st_size // 16 + (1 << 16) + 7)  # (where no sample of 16 slices of 64 KiB, as before 3.0, reads)
         f.write(b"\xff")
     os.utime(w, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
     assert state_disk.state_signature(model_dir, {}) != base

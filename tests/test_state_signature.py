@@ -163,3 +163,24 @@ def test_a_restart_over_a_changed_nested_shard_computes_the_states(sharded_dir, 
     finally:
         for be in running:
             be.state_cache.close()
+
+
+def test_a_weight_file_edited_in_place_with_its_old_time_gets_a_new_signature(model_dir):
+    """The signature hashes every weight file whole (file_identity.verified_file), so a byte changed in place, the
+    modification time put back, is noticed at the next start. docs/SERVING.md said such edits went unnoticed and that
+    the weights were sampled, and state_disk kept the sampling's constants."""
+    from pathlib import Path
+    from basal import file_identity
+    f = model_dir / "model.safetensors"
+    before, st = state_disk.weights_identity(model_dir), f.stat()
+    data = bytearray(f.read_bytes())
+    data[len(data) // 3] ^= 1  # (a byte no sample of the first, middle or last MiB would read)
+    f.write_bytes(bytes(data))
+    os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+    file_identity._digest.cache_clear()
+    assert state_disk.weights_identity(model_dir) != before
+    doc = (Path(__file__).parents[1] / "docs" / "SERVING.md").read_text()
+    what = doc[doc.index("- **What is not read.**"):]
+    what = what[: what.index("\n- **", 1)]
+    assert "SHA-256 of its whole content" in what and "sampled" not in what and "not noticed" not in what
+    assert not hasattr(state_disk, "SAMPLES")
