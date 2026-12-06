@@ -136,6 +136,10 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
                     shutil.copy2(target, link)
     tok = AutoTokenizer.from_pretrained(out)
     template = None
+    if not chat_template and getattr(tok, "chat_template", None) and (out / "chat_template.jinja").is_file() \
+            and tok.chat_template != getattr(AutoTokenizer.from_pretrained(src), "chat_template", None):
+        raise SystemExit(f"--out {out}: its chat_template.jinja is not the base's (a file of your own, or of a base "
+                         "attached there before); remove it, or give --chat-template")
     if chat_template or not getattr(tok, "chat_template", None):
         template = Path(chat_template).read_text(encoding="utf-8") if chat_template else PLAIN_TEMPLATE
         (out / "chat_template.jinja").unlink(missing_ok=True)

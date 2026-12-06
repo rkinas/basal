@@ -237,3 +237,31 @@ def test_force_removes_the_copies_it_made_where_links_cannot_be_made(tmp_path, m
     assert not (out / "only_in_a.txt").exists() and (out / "NOTES.md").exists()
     assert meta["attached"]["chat_template"] == "chat_template.jinja (plain)"
     assert PreTrainedTokenizerFast.from_pretrained(out).chat_template == PLAIN_TEMPLATE
+
+
+def config_template(path, template):
+    """The base keeps its template in tokenizer_config.json (no chat_template.jinja)."""
+    j = path / "chat_template.jinja"
+    if j.exists():
+        j.unlink()
+    cfg = json.loads((path / "tokenizer_config.json").read_text(encoding="utf-8"))
+    cfg["chat_template"] = template
+    (path / "tokenizer_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    return path
+
+
+def test_force_onto_a_base_with_its_template_in_tokenizer_config(tmp_path):
+    """The second reviewer's case: A without a template (the plain one written), then B whose template is in
+    tokenizer_config.json, with --force: the plain chat_template.jinja written for A took precedence over B's
+    template, and basal.json said "the base's". A chat_template.jinja that basal-attach did not write, and that is not
+    the base's template, is refused instead of being recorded as the base's."""
+    a = qwen(tmp_path / "a", tokenizer(template=None))
+    b = config_template(qwen(tmp_path / "b", tokenizer(template=TEMPLATE)), TEMPLATE)
+    out = tmp_path / "out"
+    attach(a, out)
+    meta = attach(b, out, force=True)
+    assert meta["attached"]["chat_template"] == "the base's"
+    assert PreTrainedTokenizerFast.from_pretrained(out).chat_template == TEMPLATE
+    (out / "chat_template.jinja").write_text(OTHER, encoding="utf-8")  # (a file of the user's own)
+    with pytest.raises(SystemExit, match="its chat_template.jinja is not the base's"):
+        attach(b, out, force=True)
