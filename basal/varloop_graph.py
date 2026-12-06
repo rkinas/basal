@@ -1624,21 +1624,22 @@ class VarLoopGemma4Graph:
             return vk.gemma4_rms(x, w, eps)
         return _gemma4_rms_ref(x, w, eps)
 
-    def _count_guarded(self, passes, rows, keep, T):
+    def _count_guarded(self, passes, rows, keep, T, st):
         """Rows of `rows` the pass-1 guard kept (`keep`) answer with pass 1's output: they report 1 pass and count as
-        exited, not deep (they still ran the deep passes; "guarded" counts them). -> whether any row was kept, with
-        one host sync, as before."""
+        exited, not deep (they still ran the deep passes; "guarded" counts them), in this call's stats `st` and, under
+        the lock of _count_exits, in exit_totals (lanes share the graph). -> whether any row was kept, with one host
+        sync, as before."""
         kept = int(keep.sum().item())
         if kept:
             passes[rows[keep]] = 1
-            st = self.last_exit_stats
             st["exited"] += kept
             st["deep"] -= kept
             st["guarded"] = st.get("guarded", 0) + kept
             st["mean_passes"] = (st["exited"] + st["deep"] * T) / max(1, st["exited"] + st["deep"])
-            self.exit_totals["exited"] += kept
-            self.exit_totals["deep"] -= kept
-            self.exit_totals["guarded"] += kept
+            with _EXITS:
+                self.exit_totals["exited"] += kept
+                self.exit_totals["deep"] -= kept
+                self.exit_totals["guarded"] += kept
         return kept > 0
 
     def capture_blocker(self) -> str | None:
@@ -2766,7 +2767,7 @@ class VarLoopGemma4Graph:
             need_d = vl.needs_deep(pg, tau) if ws_use_gate else torch.ones(B_ws, dtype=torch.bool, device=ids.device)
             n_d = int(need_d.sum().item())
             p_used = torch.ones(B_ws, dtype=torch.long, device=ids.device)
-            self.last_exit_stats = {"exited": B_ws - n_d, "deep": n_d, "mean_passes": ((B_ws - n_d) + n_d * T) / max(1, B_ws), "mode": "core_gate_workset" if ws_use_gate else "workset_guard"}
+            self.last_exit_stats = st_call = {"exited": B_ws - n_d, "deep": n_d, "mean_passes": ((B_ws - n_d) + n_d * T) / max(1, B_ws), "mode": "core_gate_workset" if ws_use_gate else "workset_guard"}
             _count_exits(self.exit_totals, B_ws - n_d, n_d)
             if n_d == 0:
                 hc_out = hc1_ws
@@ -2883,7 +2884,7 @@ class VarLoopGemma4Graph:
                         rw_d, ci_d, pm_d = readout.rows(lids_d)
                         p1_d = CodeReadout.probs_of(readout.logits(h_ro_p1_d, rw_d), ci_d, pm_d)
                         keep_p1 = p1_d.max(dim=-1).values >= p1_guard
-                        if self._count_guarded(p_used, idx_d, keep_p1, T):
+                        if self._count_guarded(p_used, idx_d, keep_p1, T, st_call):
                             h_ro_d = torch.where(keep_p1[:, None], h_ro_p1_d, h_ro_d)
                 if n_d == B_ws:
                     h_ro = h_ro_d
@@ -2937,7 +2938,7 @@ class VarLoopGemma4Graph:
             need_deep = vl.needs_deep(p_gate, tau) if ws_use_gate else torch.ones(B, dtype=torch.bool, device=ids.device)
             n_deep = int(need_deep.sum().item())
             n_exit = B - n_deep
-            self.last_exit_stats = {
+            self.last_exit_stats = st_call = {
                 "exited": n_exit,
                 "deep": n_deep,
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
@@ -3020,7 +3021,7 @@ class VarLoopGemma4Graph:
                         rw_d, ci_d, pm_d = readout.rows(lids_d)
                         p1_d = CodeReadout.probs_of(readout.logits(h_out_p1_d, rw_d), ci_d, pm_d)
                         keep_p1 = p1_d.max(dim=-1).values >= p1_guard
-                        if self._count_guarded(passes_used, idx, keep_p1, T):
+                        if self._count_guarded(passes_used, idx, keep_p1, T, st_call):
                             h_out_d = torch.where(keep_p1[:, None], h_out_p1_d, h_out_d)
                 if n_deep == B:
                     h_out = h_out_d
@@ -3062,7 +3063,7 @@ class VarLoopGemma4Graph:
         # (no tau: every row takes every pass, as forward does)
         need_deep = vl.needs_deep(conf1, tau) if tau is not None else torch.ones_like(conf1, dtype=torch.bool)
         n_deep = int(need_deep.sum().item())
-        self.last_exit_stats = {
+        self.last_exit_stats = st_call = {
             "exited": B - n_deep,
             "deep": n_deep,
             "mean_passes": ((B - n_deep) * 1 + n_deep * T) / max(1, B),
@@ -3128,7 +3129,7 @@ class VarLoopGemma4Graph:
         passes_used[idx] = T
         if p1_guard > 0.0:
             keep_p1 = conf1[idx] >= p1_guard
-            if self._count_guarded(passes_used, idx, keep_p1, T):
+            if self._count_guarded(passes_used, idx, keep_p1, T, st_call):
                 h_deep = torch.where(keep_p1[:, None], h1[idx], h_deep)
         p_deep = CodeReadout.probs_of(readout.logits(h_deep, rows_w), col_idx[idx], pad_m[idx])
         out_h = h1.clone()

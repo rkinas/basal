@@ -8,12 +8,14 @@ to the second pass. Its rows of 540 and 632 tokens reproduced the defect: alone 
 from __future__ import annotations
 
 import copy
+import threading
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 from basal import v6v7_ext as v67
+from basal import varloop as vl
 from basal import varloop_graph as vg
 from basal.readout import CodeReadout
 from tests import test_varloop as tv
@@ -595,13 +597,9 @@ def test_a_repeated_prompt_with_other_codes_decides_its_own_early_exit(tmp_path)
             assert torch.allclose(torch.tensor(p), torch.tensor(alone[tuple(x)]), atol=1e-6, rtol=0), (lids, x, p)
 
 
-@pytest.mark.parametrize("mode", ["full_guard", "coda_lens", "workset_guard"])
-def test_rows_the_pass1_guard_keeps_report_one_pass_and_count_as_exited(tmp_path, monkeypatch, mode):
-    """A row the pass-1 confidence guard keeps answers with pass 1's output, yet it reported T passes and counted as
-    deep in last_exit_stats and exit_totals (VARLOOP_EXIT_STATS_FILE). It now reports 1 pass and counts as exited;
-    "guarded" counts such rows, which still run the deep passes. The answers are unchanged. All three places the guard
-    acts: every pass without a gate (full_guard), Coda-Lens with a tau above the guard, and the working set."""
-    T = 3
+def _guarded_graph(tmp_path, monkeypatch, mode, T=3):
+    """A looped Gemma 4 graph whose pass-1 guard keeps about half of 6 rows, in `mode` -> (graph, its batch, the kept
+    rows, pass 1's probabilities)."""
     md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
     for layer in model.model.language_model.layers:
         layer.enable_moe_block = False
@@ -623,13 +621,24 @@ def test_rows_the_pass1_guard_keeps_report_one_pass_and_count_as_exited(tmp_path
     assert 0 < int(kept.sum()) < len(rows)
     monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", repr(guard))
     g = _graph(md, model, T, exit_tau=1.0 if mode == "coda_lens" else None)  # (tau 1: every row continues)
+    return g, (ids, ro, readout, lids, twl), kept, p1
+
+
+@pytest.mark.parametrize("mode", ["full_guard", "coda_lens", "workset_guard"])
+def test_rows_the_pass1_guard_keeps_report_one_pass_and_count_as_exited(tmp_path, monkeypatch, mode):
+    """A row the pass-1 confidence guard keeps answers with pass 1's output, yet it reported T passes and counted as
+    deep in last_exit_stats and exit_totals (VARLOOP_EXIT_STATS_FILE). It now reports 1 pass and counts as exited;
+    "guarded" counts such rows, which still run the deep passes. The answers are unchanged. All three places the guard
+    acts: every pass without a gate (full_guard), Coda-Lens with a tau above the guard, and the working set."""
+    T = 3
+    g, (ids, ro, readout, lids, twl), kept, p1 = _guarded_graph(tmp_path, monkeypatch, mode, T)
     _, p, passes = g.forward_with_exit(ids, ro, readout, lids, twl=twl)
     st, n_kept = g.last_exit_stats, int(kept.sum())
     assert st["mode"] == mode
     assert passes.tolist() == [1 if k else T for k in kept.tolist()]
-    assert (st["exited"], st["deep"], st.get("guarded")) == (n_kept, len(rows) - n_kept, n_kept)
+    assert (st["exited"], st["deep"], st.get("guarded")) == (n_kept, len(ids) - n_kept, n_kept)
     assert st["mean_passes"] == pytest.approx(float(passes.float().mean()))
-    assert (g.exit_totals["exited"], g.exit_totals["deep"], g.exit_totals["guarded"]) == (n_kept, len(rows) - n_kept,
+    assert (g.exit_totals["exited"], g.exit_totals["deep"], g.exit_totals["guarded"]) == (n_kept, len(ids) - n_kept,
                                                                                          n_kept)
     assert torch.allclose(p[kept], p1[kept], atol=1e-5)
 
@@ -674,3 +683,100 @@ def test_coda_lens_early_exit_writes_the_exit_stats_file(tmp_path, monkeypatch):
         assert torch.equal(p, w)
         got = json.loads(sf.read_text())
         assert (got["exited"], got["deep"], got["guarded"], got["calls"]) == e, (tau, gd, got)
+
+
+class _ReadThenMeet(dict):
+    """exit_totals where reading "calls" waits (up to 0.5 s) for a second reader, as two threads running
+    `exit_totals["calls"] += 1` at once do: both then write back the same value."""
+
+    def __init__(self, *a, meet):
+        super().__init__(*a)
+        self.meet = meet
+
+    def __getitem__(self, k):
+        v = super().__getitem__(k)
+        if k == "calls":
+            try:
+                self.meet.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+        return v
+
+
+@pytest.mark.parametrize("gate", ["coda_lens", "core_gate"])
+def test_eager_exit_counts_from_two_threads_lose_none(tmp_path, gate):
+    """A library caller runs one eager VarLoopForward from two threads, 4 early-exit calls each (forward_batch and
+    the shared-prefix forward, Coda-Lens or core gate): exit_totals counts all 8 calls and every row, and each answer
+    is the one-thread answer. The four `exit_totals[k] += n` sites ran outside any lock and lost the increments that
+    overlapped (the graphs count under varloop_graph._count_exits)."""
+    md, model, _, _ = tv._save_varloop_llama(tmp_path, n_layers=4, awaken=True)
+    if gate == "core_gate":
+        _write_tiny_core_gate(md, D=64, bias_logit=-1.8, non_constant=True, seed=3)
+    vf = vl.VarLoopForward(model, md, num_passes=3)
+    assert (vf.core_gate is not None) == (gate == "core_gate")
+    prefix = [3, 8, 13, 21]
+    seqs = [prefix + [5, 6, 7], prefix + [99, 100, 101], prefix + [40, 41, 42, 43], prefix + [12, 13]]
+    lids = [[10, 20, 30, 40]] * len(seqs)
+    calls = [lambda tau: vf.forward_batch(seqs, lids, num_passes=3, exit_tau=tau)[1],
+             lambda tau: vf._run_soam_group(seqs, lids, num_passes=3, exit_tau=tau)]
+    conf1 = sorted(max(p) for p in vf.forward_batch(seqs, lids, num_passes=1)[1])
+    tau = (conf1[1] + conf1[2]) / 2 if gate == "coda_lens" else 0.5
+    want = [c(tau) for c in calls]
+    assert vf.last_exit_stats["mode"] == gate
+    vf.exit_totals = _ReadThenMeet({"exited": 0, "deep": 0, "calls": 0}, meet=threading.Barrier(2))
+    got, errors = [], []
+
+    def run():
+        try:
+            for k in range(4):
+                got.append((k % 2, calls[k % 2](tau)))
+        except BaseException as e:  # (reported below)
+            errors.append(e)
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors, errors
+    assert all(p == want[k] for k, p in got) and len(got) == 8
+    tot = dict(vf.exit_totals)
+    assert (tot["calls"], tot["exited"] + tot["deep"]) == (8, 8 * len(seqs)), tot
+
+
+class _ReadGuardedThenMeet(_ReadThenMeet):
+    def __getitem__(self, k):
+        v = dict.__getitem__(self, k)
+        if k == "guarded":
+            try:
+                self.meet.wait(timeout=0.5)
+            except threading.BrokenBarrierError:
+                pass
+        return v
+
+
+@pytest.mark.parametrize("mode", ["full_guard", "coda_lens", "workset_guard"])
+def test_guarded_rows_counted_from_two_lanes_lose_none(tmp_path, monkeypatch, mode):
+    """Lanes share one looped graph and count from their own threads: the rows the pass-1 guard keeps are added to
+    exit_totals["guarded"] (and moved from deep to exited) under the lock of _count_exits, so two lanes running 2 calls
+    each count all of them; outside it the overlapping additions were lost. The answers are the one-lane answers."""
+    g, (ids, ro, readout, lids, twl), kept, _ = _guarded_graph(tmp_path, monkeypatch, mode)
+    want = g.forward_with_exit(ids, ro, readout, lids, twl=twl)[1]
+    n, n_kept = len(ids), int(kept.sum())
+    g.exit_totals = _ReadGuardedThenMeet({"exited": 0, "deep": 0, "calls": 0, "guarded": 0}, meet=threading.Barrier(2))
+    got, errors = [], []
+
+    def run():
+        try:
+            for _ in range(2):
+                got.append(g.forward_with_exit(ids, ro, readout, lids, twl=twl)[1])
+        except BaseException as e:  # (reported below)
+            errors.append(e)
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors, errors
+    assert len(got) == 4 and all(torch.equal(p, want) for p in got)
+    tot = dict(g.exit_totals)
+    assert tot == {"exited": 4 * n_kept, "deep": 4 * (n - n_kept), "calls": 4, "guarded": 4 * n_kept}, tot

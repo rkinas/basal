@@ -26,6 +26,7 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import threading
 from pathlib import Path
 
 import torch
@@ -548,6 +549,18 @@ def needs_deep(p, tau: float) -> torch.Tensor:
     return ~(torch.as_tensor(p, dtype=torch.float32) >= tau)
 
 
+_EXITS = threading.Lock()
+
+
+def _count_exits(totals, exited, deep):
+    """exit_totals += one call's exits, under one lock (as varloop_graph._count_exits for the graphs): two threads
+    running the eager forward of one model, a library caller's, lost counts with `totals[k] += n`."""
+    with _EXITS:
+        totals["exited"] += exited
+        totals["deep"] += deep
+        totals["calls"] += 1
+
+
 def parse_cd_env() -> dict:
     """Parse and validate VARLOOP_CD_* env vars once at start-up."""
     raw_ref = os.environ.get("VARLOOP_CD_REF", "first").strip().lower()
@@ -1054,9 +1067,7 @@ class VarLoopForward:
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
                 "mode": "core_gate",
             }
-            self.exit_totals["exited"] += n_exit
-            self.exit_totals["deep"] += n_deep
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, n_exit, n_deep)
             if n_deep == 0:
                 h_final_core, coda_passes = h_core, 1
             elif n_deep == B:
@@ -1101,9 +1112,7 @@ class VarLoopForward:
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
                 "mode": "coda_lens",
             }
-            self.exit_totals["exited"] += n_exit
-            self.exit_totals["deep"] += n_deep
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, n_exit, n_deep)
             if not need_deep:
                 return h1, probs1
             idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
@@ -1241,9 +1250,7 @@ class VarLoopForward:
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
                 "mode": "core_gate",
             }
-            self.exit_totals["exited"] += n_exit
-            self.exit_totals["deep"] += n_deep
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, n_exit, n_deep)
             if n_deep == 0:
                 self._run_coda(p_hcore, 1, p_rope, p_masks, None, None, kv_pre, kv_only=True)
                 kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
@@ -1325,9 +1332,7 @@ class VarLoopForward:
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
                 "mode": "coda_lens",
             }
-            self.exit_totals["exited"] += n_exit
-            self.exit_totals["deep"] += n_deep
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, n_exit, n_deep)
             if not need_deep:
                 return probs1
             # Lazily compute Passes 2..T + Coda T prefix KV (starting directly from saved p_v1, p_hb2, p_hcore!)
