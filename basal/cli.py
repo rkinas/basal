@@ -50,6 +50,14 @@ def positive(s):
     return v
 
 
+def non_negative(s):
+    """An argparse type: an integer >= 0 (a negative count failed after the model had downloaded)."""
+    v = int(s)
+    if v < 0:
+        raise argparse.ArgumentTypeError(f"{s}: must be 0 or more")
+    return v
+
+
 def add_api_key(ap):
     ap.add_argument("--api-key", dest="api_key", default=os.environ.get(API_KEY_ENV),
                     help="the API key of a basal-serve started with --api-keys, sent as \"Authorization: Bearer <key>\" "

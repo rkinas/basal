@@ -41,6 +41,7 @@ import time
 import torch
 
 from . import derive
+from .cli import non_negative
 from .agree import QUESTIONS, build, compare, decisions, orders, own_questions  # noqa: F401 (shared with basal-agree)
 from .engine import ATTN, GraphBackend, resolve
 from .jsonl import finite, write_json
@@ -101,13 +102,13 @@ def main(argv=None):
     ap.add_argument("--nvfp4-amax", dest="nvfp4_amax", default=None,
                     help="--quant nvfp4: the calibrated input amax (as basal-serve; default: the model's NVFP4_AMAX.json)")
     ap.add_argument("--no-compile", dest="compile", action="store_false")
-    ap.add_argument("--n-single", dest="n_single", type=int, default=200)
-    ap.add_argument("--n-multi", dest="n_multi", type=int, default=60)
-    ap.add_argument("--n-long", dest="n_long", type=int, default=30)
+    ap.add_argument("--n-single", dest="n_single", type=non_negative, default=200)  # (checked before the download)
+    ap.add_argument("--n-multi", dest="n_multi", type=non_negative, default=60)
+    ap.add_argument("--n-long", dest="n_long", type=non_negative, default=30)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--questions", default=None,
                     help="JSONL of simple items {state, question, options} added to the single questions")
-    ap.add_argument("--n-questions", dest="n_questions", type=int, default=500)
+    ap.add_argument("--n-questions", dest="n_questions", type=non_negative, default=500)
     ap.add_argument("--reference", default="eager", choices=["eager", "plain"],
                     help="eager: every prompt in an eager forward (default); plain: every prompt alone through the "
                          "engine's plain graphs, so in bf16 the gate isolates what prefix reuse and batching change")

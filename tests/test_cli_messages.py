@@ -32,3 +32,26 @@ def test_order_check_with_no_item_the_format_shows():
     be = SimpleNamespace(tok=Tok(), run_shared=lambda units: pytest.fail("read"))
     with pytest.raises(SystemExit, match=r"none of the 8 items has 2 to 10 options"):
         ordercheck.run(be, qs, 1, [1, 2], 5)
+
+
+@pytest.mark.parametrize("prog, argv", [
+    ("agree", ["--model", "m", "--backends", "eager", "--n-single", "-1"]),
+    ("agree", ["--model", "m", "--backends", "eager", "--n-multi", "-1"]),
+    ("agree", ["--model", "m", "--backends", "eager", "--n-long", "-1"]),
+    ("agree", ["--model", "m", "--backends", "eager", "--n-questions", "-1"]),
+    ("identity", ["--model", "m", "--n-single", "-1"]),
+    ("identity", ["--model", "m", "--n-multi", "-1"]),
+    ("identity", ["--model", "m", "--n-long", "-1"]),
+    ("identity", ["--model", "m", "--n-questions", "-1"]),
+    ("ordercheck", ["--model", "m", "--n", "0"]),
+    ("ordercheck", ["--model", "m", "--lat-n", "-1"]),
+])
+def test_a_count_below_what_the_tool_can_use_is_refused_before_the_model_downloads(monkeypatch, capsys, prog, argv):
+    """basal-agree, the identity gate and the order check took negative counts (and the order check --n 0), and only
+    failed, or compared nothing, after the model had downloaded. argparse refuses them, naming the flag."""
+    import importlib
+    for name in ("basal.engine", "basal.identity", "basal.ordercheck", "basal.agree"):
+        monkeypatch.setattr(f"{name}.resolve", lambda *a, **k: pytest.fail("resolved"), raising=False)
+    with pytest.raises(SystemExit) as e:
+        importlib.import_module(f"basal.{prog}").main(argv)
+    assert e.value.code == 2 and argv[-2] in capsys.readouterr().err

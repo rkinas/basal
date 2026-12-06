@@ -25,6 +25,7 @@ import sys
 import time
 from pathlib import Path
 
+from .cli import non_negative, positive
 from .engine import resolve
 from .jsonl import finite, write_json
 from .prompt import letter_ids, max_options, model_format, render
@@ -143,10 +144,10 @@ def main(argv=None):
     ap.add_argument("--mode", default=None, help="a basal-bench mode (default: the serving default)")
     ap.add_argument("--questions", nargs="+", default=DEFAULT_QUESTIONS,
                     help="JSONL file(s) with simple items (default: the bundled examples)")
-    ap.add_argument("--n", type=int, default=1000)
+    ap.add_argument("--n", type=positive, default=1000)  # (checked before the download: --n 0 compared nothing)
     ap.add_argument("--average", nargs="+", type=int, default=[1, 2, 4],
                     help="K values of the mean over the first K option orders (as basal-serve --order-average K)")
-    ap.add_argument("--lat-n", dest="lat_n", type=int, default=50, help="questions timed per K (0: no timing)")
+    ap.add_argument("--lat-n", dest="lat_n", type=non_negative, default=50, help="questions timed per K (0: no timing)")
     ap.add_argument("--out", default=None, help="write the result as JSON")
     a = ap.parse_args(argv)
     if any(K < 1 for K in a.average):

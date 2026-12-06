@@ -40,7 +40,7 @@ import time
 from pathlib import Path
 
 from . import synth
-from .cli import positive
+from .cli import non_negative, positive
 from .jsonl import JSONLError, finite, records, write_json
 from .prompt import letter_ids, model_format, render
 
@@ -328,12 +328,12 @@ def main(argv=None):
     ap.add_argument("--model", required=True)
     ap.add_argument("--backends", nargs="+", required=True, help="basal-bench modes, or MODE=WEIGHTS")
     ap.add_argument("--reference", default="eager-fp32", help="the native engine's mode (default eager-fp32)")
-    ap.add_argument("--n-single", dest="n_single", type=int, default=100)
-    ap.add_argument("--n-multi", dest="n_multi", type=int, default=20)
-    ap.add_argument("--n-long", dest="n_long", type=int, default=10)
+    ap.add_argument("--n-single", dest="n_single", type=non_negative, default=100)  # (checked before the download)
+    ap.add_argument("--n-multi", dest="n_multi", type=non_negative, default=20)
+    ap.add_argument("--n-long", dest="n_long", type=non_negative, default=10)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--questions", default=None, help="JSONL of simple items {state, question, options, gold?}")
-    ap.add_argument("--n-questions", dest="n_questions", type=int, default=500)
+    ap.add_argument("--n-questions", dest="n_questions", type=non_negative, default=500)
     ap.add_argument("--per-call", dest="per_call", type=positive, default=8, help="requests per call of a backend")
     ap.add_argument("--independence", choices=["on", "off"], default="on")
     ap.add_argument("--gate", type=float, default=GATE)
