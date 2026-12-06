@@ -860,3 +860,27 @@ def test_mlx_refuses_an_empty_prompt(tmp_path, forward):
         with pytest.raises(ValueError, match="an empty prompt"):
             call()
     assert len(be.run([[5, 6, 7]], [[10, 11]])[0]) == 2
+
+
+def test_strict_calibration_refuses_an_unvalidated_file_on_the_metal_forward_as_on_llama_graph(tmp_path, monkeypatch):
+    """--mlx-forward metal with only a file fitted on another engine (CALIBRATION.json, not CALIBRATION.mlx.metal.json)
+    applies it unvalidated, as --llama-graph on does; with --strict-calibration --llama-graph on refused to start, the
+    Metal forward started anyway. Both refuse now; without the flag the Metal forward still starts with the warning."""
+    import json
+
+    import basal.server as server_module
+    from basal.server import Server, parser
+    from tests.test_calibrate import SHIPPED, StubBackend
+
+    class MetalStub(StubBackend):
+        _metal = True
+
+    md = tmp_path / "model"
+    md.mkdir()
+    (md / "CALIBRATION.json").write_text(json.dumps(SHIPPED), encoding="utf-8")
+    monkeypatch.setattr(server_module, "resolve", lambda *_, **__: md)
+    monkeypatch.setattr(server_module, "MLXBackend", MetalStub)
+    args = ["--mode", "mlx", "--mlx-forward", "metal", "--model", str(md)]
+    assert "fitted on another engine (not mlx.metal)" in Server(parser().parse_args(args)).cal_unvalidated
+    with pytest.raises(SystemExit, match=r"fitted on another engine \(not mlx.metal\).*--strict-calibration"):
+        Server(parser().parse_args(args + ["--strict-calibration"]))

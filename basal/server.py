@@ -2848,7 +2848,10 @@ class Server:
         self.cal_mismatch = calibration_mismatch(self.cal, a.model, md, self.adapter, kind) \
             if own and not a.no_calibration else None
         unvalidated = self.cal_unvalidated
-        if self.llama_graph and unvalidated and not a.calibration and getattr(a, "strict_calibration", False):
+        # both opt-in engines (LlamaGraph and MLX Metal) refuse a file they would apply unvalidated, as they report it
+        # (calibration_warning_of, load_calibration)
+        if (self.llama_graph or self.mlx_metal) and unvalidated and not a.calibration \
+                and getattr(a, "strict_calibration", False):
             raise SystemExit(f"{cal}: {unvalidated} (--strict-calibration)")
         if self.cal_mismatch:
             if getattr(a, "strict_calibration", False):
