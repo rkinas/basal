@@ -228,3 +228,8 @@ def test_a_serving_that_picks_its_reading_from_calibrated_probabilities_is_not_f
         else:
             with pytest.raises(BaseException, match="collected"):
                 main(args)
+
+
+def test_the_in_process_readouts_run_through_two_passes_only():
+    """calibrate.in_process was never called (two_passes reads in process): dead code, removed."""
+    assert not hasattr(calibrate, "in_process") and callable(calibrate.two_passes)

@@ -465,14 +465,6 @@ async def collect(decide, bodies, concurrency=32):
     return await asyncio.gather(*(one(b) for b in bodies))
 
 
-async def in_process(srv, bodies, concurrency):
-    worker = asyncio.get_running_loop().create_task(srv.worker())
-    try:
-        return await collect(srv.decide, bodies, concurrency)
-    finally:
-        worker.cancel()
-
-
 async def two_passes(srv, bodies, task_bodies, concurrency, settle):
     """In process: the decision requests without calibration, then settle(responses) -> the calibration to serve, and
     the task requests served with it (their thresholds are certified on the answers as served). One event loop for
