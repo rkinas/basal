@@ -183,11 +183,14 @@ def preflight(root):
 
 
 def weights_identity(model_dir):
-    """Bind disk entries to complete local weight contents and the configuration."""
+    """Bind disk entries to complete local weight contents and the configuration: config.json, basal.json and a looped
+    model's settings files (its weight files, gates, controllers and LoRA included, are among the safetensors)."""
     from .file_identity import verified_file
+    from .varloop import CORE_GATE_HEAD_CONFIG, PASS2_LORA_CONFIG, VARLOOP_CONFIG_FILE
     md = Path(model_dir)
     h = hashlib.sha256()
-    for name in ("config.json", "basal.json"):
+    for name in ("config.json", "basal.json", VARLOOP_CONFIG_FILE, PASS2_LORA_CONFIG, CORE_GATE_HEAD_CONFIG,
+                 "u1a16_gauge_meta.json"):
         f = md / name
         h.update(name.encode() + b"\0" + (f.read_bytes() if f.is_file() else b"-") + b"\0")
     for f in sorted(list(md.glob("*.safetensors")) + list(md.glob("*.bin"))):

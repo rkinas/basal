@@ -2184,7 +2184,8 @@ class GraphBackend(EagerBackend):
                            adapter=None if adapter is None else [adapter.identity, adapter.scale])
             if state_cache_match == "whole":
                 options["state_cache_match"] = "whole"  # isolate roots previously produced by partial continuation
-            self._state_disk(model_dir, state_cache_dir, state_cache_disk_gb, options, gb, state_cache_bits)
+            self._state_disk(model_dir, state_cache_dir, state_cache_disk_gb, self._state_options(options), gb,
+                             state_cache_bits)
         self._alloc_kv()
         self.template = []  # --template-prefix (with compact rows): [(start in template_kv, prefix token ids)]
         if self.compact and template in ("on", "auto") and self.gemma is None:  # (Gemma 4's template: 7 tokens)
@@ -2200,6 +2201,14 @@ class GraphBackend(EagerBackend):
         if not (warm and self.__dict__.get("one_forward")):
             self.one_forward = self._one_forward_tokens()
         self._shape_line()
+
+    def _state_options(self, options):
+        """The options of the disk tier's signature (state_signature) and what else decides the keys / values of a
+        state, resolved as server.engine_signature resolves it: the forward (--llama-graph), a looped model's settings
+        (passes, early exit, contrast, its runtime options) and the FP8 GEMMs' accumulation (--fp8-accum,
+        --deterministic). Without them a restart with another of these continued states of the other forward."""
+        return dict(options, llama_graph=self.llama is not None, varloop=self.varloop_resolved(),
+                    fp8_accum="fast" if FP8_FAST_ACCUM[0] else "full")
 
     def _state_disk(self, model_dir, root, disk_gb, options, gb, bits):
         """--state-cache-dir: the state cache with a disk tier (basal/state_disk.py) under root, disk_gb on disk, its
