@@ -67,18 +67,30 @@ class PackedPass2LoRA:
         c_start = int(meta["core_start"])
         c_end = int(meta["core_end"])
         self.layers: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
+        used = set()
         for phys_idx in range(c_start, c_end):
             d_layer: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
             for sub_name, proj_name, short in self._MAP:
                 ka = f"core.{phys_idx}.{sub_name}.{proj_name}.lora_A"
                 kb = f"core.{phys_idx}.{sub_name}.{proj_name}.lora_B"
+                if (ka in sd) != (kb in sd):
+                    raise ValueError(f"{PASS2_LORA_FILE}: {ka if ka in sd else kb} has no "
+                                     f"{'lora_B' if ka in sd else 'lora_A'}; re-export the pass-2 LoRA")
                 if ka in sd and kb in sd:
                     d_layer[short] = (
                         sd[ka].to(device=dev, dtype=dtype).contiguous(),
                         sd[kb].to(device=dev, dtype=dtype).contiguous(),
                     )
+                    used.update((ka, kb))
             if d_layer:
                 self.layers[phys_idx] = d_layer
+        # (a LoRA tensor no Core projection reads would be dropped: a file for another model or layer range)
+        left = sorted(k for k in sd if k.endswith((".lora_A", ".lora_B")) and k not in used)
+        if left or not self.layers:
+            what = f"{len(left)} LoRA tensors match no Core projection ({', '.join(left[:3])}" + (
+                ", ...)" if len(left) > 3 else ")") if left else "no LoRA tensor matches a Core projection"
+            raise ValueError(f"{PASS2_LORA_FILE}: {what} of layers {c_start}..{c_end - 1}; the pass-2 LoRA does not "
+                             f"fit this model: re-export it, or remove {PASS2_LORA_FILE} and {PASS2_LORA_CONFIG}")
 
     @classmethod
     def from_dir(cls, model_dir, device, dtype: torch.dtype) -> "PackedPass2LoRA | None":
@@ -86,7 +98,11 @@ class PackedPass2LoRA:
             return None
         p_st = Path(model_dir) / PASS2_LORA_FILE
         p_cf = Path(model_dir) / PASS2_LORA_CONFIG
-        if not (p_st.exists() and p_cf.exists()):
+        if p_st.exists() != p_cf.exists():
+            have, miss = (p_st, p_cf) if p_st.exists() else (p_cf, p_st)
+            raise ValueError(f"{model_dir}: {have.name} without {miss.name}: the pass-2 LoRA needs both files; add "
+                             f"{miss.name}, or remove {have.name}")
+        if not p_st.exists():
             return None
         from safetensors.torch import load_file
         meta = json.loads(p_cf.read_text(encoding="utf-8"))
@@ -107,8 +123,13 @@ class PackedPass2LoRA:
 
     def apply_gu(self, phys_idx: int, x: torch.Tensor, gu_out: torch.Tensor) -> torch.Tensor:
         d_layer = self.layers.get(phys_idx)
-        if not d_layer or "gate" not in d_layer or "up" not in d_layer:
+        if not d_layer or ("gate" not in d_layer and "up" not in d_layer):
             return gu_out
+        if "gate" not in d_layer or "up" not in d_layer:  # one of the two: [gate | up] halves, as apply reads them
+            half = gu_out.shape[-1] // 2
+            g_out = self.apply(phys_idx, "gate", x, gu_out[..., :half])
+            u_out = self.apply(phys_idx, "up", x, gu_out[..., half:])
+            return torch.cat([g_out, u_out], dim=-1)
         ga, gb = d_layer["gate"]
         ua, ub = d_layer["up"]
         xd = x if x.dtype == ga.dtype else x.to(ga.dtype)

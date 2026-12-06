@@ -170,3 +170,69 @@ def test_eager_looped_whole_rows_batched_within_the_eager_memory_bounds(tmp_path
     calls.clear()
     vf.run_groups([([toks[1]], [lids[1]])])  # one prompt longer than CHUNK: alone, as before
     assert calls == [(1, 30)]
+
+
+def _lora_dir(tmp_path, sd, meta=True, st=True):
+    import json
+
+    from safetensors.torch import save_file
+
+    from basal import varloop as vl
+
+    d = tmp_path / f"lora{len(list(tmp_path.iterdir()))}"
+    d.mkdir()
+    if meta:
+        (d / vl.PASS2_LORA_CONFIG).write_text(json.dumps({"rank": 4, "alpha": 16.0, "core_start": 2, "core_end": 4}))
+    if st:
+        save_file({k: v.clone() for k, v in sd.items()}, str(d / vl.PASS2_LORA_FILE))
+    return d
+
+
+def test_pass2_lora_incomplete_or_unmatched_is_refused(tmp_path):
+    """A pass-2 LoRA with one of its two files, a lora_A without its lora_B, or tensors no Core projection reads was
+    dropped (in part or whole) without a word: refused, naming what to do."""
+    from basal import varloop as vl
+
+    D, R = 16, 4
+    a, b = torch.full((R, D), 0.1), torch.full((D, R), 0.1)
+    ok = {"core.2.self_attn.q_proj.lora_A": a, "core.2.self_attn.q_proj.lora_B": b}
+    assert vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, ok), "cpu", torch.float32).has_layer(2)
+    assert vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, ok, meta=False, st=False), "cpu", torch.float32) is None
+    with pytest.raises(ValueError, match="pass2_lora.safetensors without pass2_lora.json"):
+        vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, ok, meta=False), "cpu", torch.float32)
+    with pytest.raises(ValueError, match="pass2_lora.json without pass2_lora.safetensors"):
+        vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, ok, st=False), "cpu", torch.float32)
+    with pytest.raises(ValueError, match="core.3.mlp.down_proj.lora_A has no lora_B"):
+        vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, {**ok, "core.3.mlp.down_proj.lora_A": a}), "cpu", torch.float32)
+    with pytest.raises(ValueError, match=r"2 LoRA tensors match no Core projection \(core.7.self_attn.q_proj"):
+        vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, {**ok, "core.7.self_attn.q_proj.lora_A": a,
+                                                         "core.7.self_attn.q_proj.lora_B": b}), "cpu", torch.float32)
+    with pytest.raises(ValueError, match=r"2 LoRA tensors match no Core projection \(model.layers.2.q"):
+        vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, {"model.layers.2.q.lora_A": a, "model.layers.2.q.lora_B": b}),
+                                    "cpu", torch.float32)
+    with pytest.raises(ValueError, match="no LoRA tensor matches a Core projection of layers 2..3"):
+        vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, {"scale": a}), "cpu", torch.float32)
+
+
+def test_pass2_lora_gate_or_up_alone_applied_by_the_fused_projection(tmp_path):
+    """The graph forwards apply the gate and up LoRA on the fused gate-up projection; with only one of the two, it was
+    skipped there (the eager forward applied it). Each half now gets its own."""
+    from basal import varloop as vl
+
+    D, R, inter = 16, 4, 24
+    g = torch.Generator().manual_seed(4)
+    sd = {"core.2.mlp.gate_proj.lora_A": torch.randn(R, D, generator=g),
+          "core.2.mlp.gate_proj.lora_B": torch.randn(inter, R, generator=g)}
+    p2 = vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, sd), "cpu", torch.float32)
+    x, gu = torch.randn(1, 3, D, generator=g), torch.randn(1, 3, 2 * inter, generator=g)
+    out = p2.apply_gu(2, x, gu)
+    assert torch.equal(out[..., :inter], p2.apply(2, "gate", x, gu[..., :inter]))
+    assert torch.equal(out[..., inter:], gu[..., inter:]) and not torch.equal(out, gu)
+    sd_up = {k.replace("gate_proj", "up_proj"): v.clone() for k, v in sd.items()}
+    p2u = vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, sd_up), "cpu", torch.float32)
+    out = p2u.apply_gu(2, x, gu)
+    assert torch.equal(out[..., :inter], gu[..., :inter])
+    assert torch.equal(out[..., inter:], p2u.apply(2, "up", x, gu[..., inter:]))
+    both = vl.PackedPass2LoRA.from_dir(_lora_dir(tmp_path, {**sd, **sd_up}), "cpu", torch.float32)
+    assert torch.allclose(both.apply_gu(2, x, gu), torch.cat([p2.apply_gu(2, x, gu)[..., :inter],
+                                                              p2u.apply_gu(2, x, gu)[..., inter:]], -1), atol=1e-6)
