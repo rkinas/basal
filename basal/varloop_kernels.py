@@ -1238,7 +1238,9 @@ def grouped_moe_forward(x, top_k_index, top_k_weights, gate_up_proj, down_proj):
         g, u = gu.chunk(2, dim=-1)
         mid = F.gelu(g, approximate="tanh") * u
         ye = F.linear(mid, down_proj[ei]) * w_sel[:, None]
-        out.index_add_(0, t_idx, ye.to(out.dtype))
+        # (a token picks an expert once, so t_idx has no repeats: read, add and write back rounds as index_add_ does,
+        # and runs under --deterministic on the Apple GPU, where index_add_ has no deterministic kernel)
+        out.index_copy_(0, t_idx, out.index_select(0, t_idx) + ye.to(out.dtype))
     return out
 
 

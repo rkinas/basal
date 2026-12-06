@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 from transformers import LlamaConfig, LlamaForCausalLM
 
+from basal import varloop_kernels as vk
 from basal.engine import EagerBackend
 from basal.lean import TreeMask
 from basal.llama_graph import flat_plan
@@ -874,6 +875,52 @@ def test_cuda_grouped_moe_128_experts_parity():
     got = vk.grouped_moe_forward(x, idx, w, gate_up, down)
     ref = vk.grouped_moe_forward(x.cpu(), idx.cpu(), w.cpu(), gate_up.cpu(), down.cpu())
     assert torch.allclose(got.cpu(), ref, atol=2e-2, rtol=2e-2), f"MoE max diff {(got.cpu() - ref).abs().max()}"
+
+
+def _moe_index_add_reference(x, top_k_index, top_k_weights, gate_up_proj, down_proj):
+    """The MoE fallback as it was, accumulating with index_add_."""
+    M, K = top_k_index.shape
+    out = torch.zeros_like(x)
+    flat_e, flat_w = top_k_index.reshape(-1), top_k_weights.reshape(-1)
+    tok_ids = torch.arange(M, device=x.device).repeat_interleave(K)
+    for e in torch.unique(flat_e):
+        sel = flat_e == e
+        t_idx = tok_ids[sel]
+        g, u = F.linear(x.index_select(0, t_idx), gate_up_proj[int(e)]).chunk(2, dim=-1)
+        ye = F.linear(F.gelu(g, approximate="tanh") * u, down_proj[int(e)]) * flat_w[sel][:, None]
+        out.index_add_(0, t_idx, ye.to(out.dtype))
+    return out
+
+
+def _moe_inputs(device, dtype, M=37, D=64, inter=48, E=16, K=4):
+    torch.manual_seed(3)
+    x = torch.randn(M, D).to(device, dtype)
+    idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)]).to(device)
+    w = torch.softmax(torch.randn(M, K), -1).to(device, dtype)
+    return x, idx, w, (torch.randn(E, 2 * inter, D) * 0.1).to(device, dtype), (torch.randn(E, D, inter) * 0.1).to(device, dtype)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_moe_fallback_answers_as_with_index_add(dtype):
+    """The MoE fallback adds each expert's rows by reading, adding and writing back (a token picks an expert once):
+    the same numbers, bit for bit, as index_add_."""
+    args = _moe_inputs("cpu", dtype)
+    assert torch.equal(vk.grouped_moe_forward(*args), _moe_index_add_reference(*args))
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Apple GPU (MPS) required")
+def test_moe_fallback_runs_deterministic_on_the_apple_gpu():
+    """--deterministic on the Apple GPU: index_add_ has no deterministic MPS kernel and raised in every MoE layer of a
+    looped Gemma 4 model in --mode eager. The fallback runs under use_deterministic_algorithms and gives the numbers
+    it gives without it."""
+    args = _moe_inputs("mps", torch.bfloat16)
+    free = vk.grouped_moe_forward(*args)
+    was = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        assert torch.equal(vk.grouped_moe_forward(*args), free)
+    finally:
+        torch.use_deterministic_algorithms(was)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
