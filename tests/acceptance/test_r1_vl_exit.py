@@ -84,8 +84,6 @@ def _controller(tmp_path, device="cpu", D=32):
     return v67.PackedV6V7Controller.from_dir(md, device)
 
 
-@pytest.mark.xfail(strict=True, reason="VL-12: for 3.1: phi(p >= 12) still builds a tensor at call time "
-                   "(performance; the fp16 part is fixed)")
 def test_r1_vl_12__phi_beyond_eleven_passes_needs_no_new_tensor_at_call_time(tmp_path, monkeypatch):
     """phi(p) for p >= 12 is served without building a tensor at call time (which a CUDA graph capture cannot do), and
     its value is still phi_causal(p)."""

@@ -351,11 +351,8 @@ class EagerBackend(Capable):
             torch_kernels_off_cuda(self.model)
         from .gemma4 import is_gemma4
         from .varloop import VarLoopForward, is_varloop_dir
+        self._is_gemma4_cuda = bool(torch.device(dev).type == "cuda" and is_gemma4(self.model))
         if is_varloop_dir(model_dir):
-            if is_gemma4(self.model):
-                torch.backends.cuda.enable_flash_sdp(False)
-                torch.backends.cuda.enable_mem_efficient_sdp(False)
-                torch.backends.cuda.enable_cudnn_sdp(False)
             from .llama_graph import bidir_layers_of
             self.varloop = VarLoopForward(self.model, model_dir, num_passes=varloop_passes,
                                           exit_tau=varloop_exit_tau, two_way=two_way, prefix=prefix,
@@ -365,10 +362,8 @@ class EagerBackend(Capable):
         elif is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni
             # kernel check 2026-10-07: expanded keys / values at query lengths = 1 mod 32, pytorch/pytorch#191937, as
-            # the transformers forward passes max's one global KV head); the math kernel equals eager attention there
-            torch.backends.cuda.enable_flash_sdp(False)
-            torch.backends.cuda.enable_mem_efficient_sdp(False)
-            torch.backends.cuda.enable_cudnn_sdp(False)
+            # the transformers forward passes max's one global KV head); the math kernel is pinned locally in _forward,
+            # run_media and Gemma4Forward (SDPA_KERNELS["sdpa"] = "MATH") without mutating process-wide CUDA SDP flags.
             # basal 2.3: the engine's own Gemma 4 forward (basal/gemma4.py) unless --eager-forward hf (or
             # BASAL_EAGER_FORWARD=hf), the transformers forward of 2.2.0
             forward = forward or os.environ.get("BASAL_EAGER_FORWARD") or "basal"
@@ -419,8 +414,14 @@ class EagerBackend(Capable):
     def _grab(self, module, inputs, output):
         self._head_in = inputs[0]
 
+    _is_gemma4_cuda = False
+
     def _forward(self, **kw):
-        """The transformers forward on the SDPA kernels of sdpa_kernels."""
+        """The transformers forward on the SDPA kernels of sdpa_kernels (or MATH locally for Gemma 4 on CUDA)."""
+        if self._is_gemma4_cuda:
+            from torch.nn.attention import SDPBackend, sdpa_kernel
+            with sdpa_kernel([SDPBackend.MATH]):
+                return self.model(**kw)
         if self.sdpa_kernels is None:
             return self.model(**kw)
         from torch.nn.attention import sdpa_kernel
@@ -430,6 +431,8 @@ class EagerBackend(Capable):
     def encode(self, prompts):
         """Strings -> token id lists (one batched tokenizer call); id lists pass through."""
         txt = [k for k, p in enumerate(prompts) if isinstance(p, str)]
+        if txt and getattr(self, "g4", None) is not None and self.g4.iso:
+            raise ValueError("option_isolation requires OptionIds prompts with blocks, not plain strings")
         out = list(prompts)
         if txt:
             for k, ids in zip(txt, self.tok([prompts[k] for k in txt], add_special_tokens=False).input_ids):
@@ -495,7 +498,12 @@ class EagerBackend(Capable):
             if self.g4 is not None:  # the towers once, the prompts' shared prefix (template, media, state) once
                 with self.lock:
                     try:  # (released also when a forward fails, an out-of-memory error, as run and run_shared do)
-                        feats = self.g4.media_features(encs[0][0])
+                        if self._is_gemma4_cuda:
+                            from torch.nn.attention import SDPBackend, sdpa_kernel
+                            with sdpa_kernel([SDPBackend.MATH]):
+                                feats = self.g4.media_features(encs[0][0])
+                        else:
+                            feats = self.g4.media_features(encs[0][0])
                         hid = self.g4.hidden([[e["input_ids"][0].tolist() for e, _, _ in encs]], media=feats)[0]
                         ps = self._codes(torch.stack(hid).float(), ids_list)
                     finally:
@@ -1825,6 +1833,9 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
     why = rope_length_refused(model_dir)
     if why:
         raise ValueError(f"{model_dir}: {why}")
+    if model_option_isolation(model_dir):
+        raise ValueError(f"{model_dir}: isolated options (basal.json \"option_isolation\") run in --mode eager "
+                         "(Gemma 4, --eager-forward basal) only")
     pb = model_prefix_bidir(model_dir)  # (a dual model: both keys; its prefix is cacheable as a whole)
     if pb:
         why = graph_prefix_refused(model_dir, prefix, batches, readout_layer, template, global_attn)
@@ -1971,19 +1982,53 @@ class StateCache:
             out.append(h)
         return out
 
+    @staticmethod
+    def _is_cuda_tensor(x):
+        return isinstance(x, torch.Tensor) and x.is_cuda
+
+    @classmethod
+    def _cuda_tensors(cls, obj):
+        if cls._is_cuda_tensor(obj):
+            yield obj
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                yield from cls._cuda_tensors(item)
+
+    @classmethod
+    def _record_event(cls, kv):
+        """Record a CUDA event on the producer's current stream when kv holds CUDA tensors, else None."""
+        for t in cls._cuda_tensors(kv):
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(t.device))
+            return ev
+        return None
+
+    @classmethod
+    def _sync_and_record_stream(cls, kv, ev):
+        """Wait for the producer's CUDA event on the consumer's current stream and mark every CUDA tensor
+        as used on that stream so eviction cannot reuse its storage while the consumer is still reading it."""
+        cur = None
+        for t in cls._cuda_tensors(kv):
+            if cur is None:
+                cur = torch.cuda.current_stream(t.device)
+                if ev is not None:
+                    cur.wait_event(ev)
+            t.record_stream(cur)
+
     DISK_TRIES = 4  # files longest() reads from the disk tier at most, the next shorter one after an unusable one
 
-    def longest(self, tokens, usable=None, use=None):
+    def longest(self, tokens, usable=None, use=None, accept=None):
         """The longest cached prefix -> (key, KV, matched length, state length), or None.
         usable(KV, matched length, state length) may reject a match whose KV cannot continue it. use(key): whether the
-        caller will continue the found entry (a prefix hit is counted only then; default: yes). With the disk tier, a
-        file that matches more than every entry in memory is read and stored here first (then used as an entry); one
-        usable rejects leaves the next shorter file to try (Gemma 4: a long state's sliding layers too short for the
-        match, beside a shorter state that can continue it), DISK_TRIES files at most."""
+        caller will continue the found entry (a prefix hit is counted only then; default: yes). accept(key): optional
+        key filter applied during candidate scanning so incompatible entries never shadow shorter compatible prefixes.
+        With the disk tier, a file that matches more than every entry in memory is read and stored here first (then
+        used as an entry); one usable rejects leaves the next shorter file to try (Gemma 4: a long state's sliding
+        layers too short for the match, beside a shorter state that can continue it), DISK_TRIES files at most."""
         t = np.asarray(tokens, dtype=np.int64)
         blocks = self._blocks(t)
         with self.lock:
-            best = self._scan(t, blocks, usable)
+            best = self._scan(t, blocks, usable, accept)
         read = False  # best is a state read from disk that the memory budget cannot hold (as computed)
         skip = set()  # files found unusable (or unreadable): the next best file is tried, a few at most
         while self.disk is not None and len(skip) < self.DISK_TRIES:
@@ -1991,6 +2036,8 @@ class StateCache:
             if d is None or not (best is None or d[1] > best[2]):
                 break
             skip.add(d[0])
+            if accept is not None and not accept(d[0]):
+                continue
             if self._in_memory(d[0]):  # (_scan weighed it already)
                 continue
             got = self._promote(d[0])
@@ -2004,7 +2051,7 @@ class StateCache:
             if e is not None:  # (stored: used as a memory entry, at 8 / 4 bits as quantised there)
                 kv = e[0]
             if usable is None or usable(kv if e is None else self._shapes(kv), d[1], len(own)):
-                best, read = (d[0], kv, d[1], len(own)), e is None
+                best, read = (d[0], kv, d[1], len(own), e[4] if e is not None else None), e is None
                 break
         if best is None:
             return None
@@ -2012,15 +2059,17 @@ class StateCache:
             if best[0] in self.entries:
                 self.entries.move_to_end(best[0])
             self.prefix_hits += use is None or bool(use(best[0]))
-        return (best[0], best[1] if read else self._unpack(best[1]), best[2], best[3])
+        self._sync_and_record_stream(best[1], best[4])
+        out_kv = best[1] if read else self._unpack(best[1])
+        return (best[0], out_kv, best[2], best[3])
 
     def prefix_hit(self):
         """Counts a prefix hit for an entry longest(..., use=) found and the caller continued after all."""
         with self.lock:
             self.prefix_hits += 1
 
-    def _scan(self, t, blocks, usable):
-        """longest()'s search of the entries in memory (lock held) -> (key, stored KV, matched, state length) or None."""
+    def _scan(self, t, blocks, usable, accept=None):
+        """longest()'s search of the entries in memory (lock held) -> (key, stored KV, matched, state length, ev) or None."""
         rejected = set() if usable is not None else ()
         best = None
         for i in range(len(blocks) - 1, -1, -1):
@@ -2033,9 +2082,9 @@ class StateCache:
             matched = start - 1
             # shortcut: scan this bucket only; consider a trie if large buckets dominate measured lookup time.
             for key in keys if isinstance(keys, dict) else (keys,):
-                if key in rejected:
+                if key in rejected or (accept is not None and not accept(key)):
                     continue
-                kv, _, own, _ = self.entries[key]
+                kv, _, own, _, ev = self.entries[key]
                 n = min(len(own), stop)
                 if n <= matched or (matched >= start and own[matched] != t[matched]):
                     continue
@@ -2047,7 +2096,7 @@ class StateCache:
                     if usable is not None and not usable(self._shapes(kv), m, len(own)):
                         rejected.add(key)
                         continue
-                    best, matched = (key, kv, m, len(own)), m
+                    best, matched = (key, kv, m, len(own), ev), m
                     if m == limit:
                         break
             if best is not None:
@@ -2070,7 +2119,7 @@ class StateCache:
 
     def _drop(self, key):
         """Removes an entry and its blocks from the index (lock held)."""
-        _, size, _, blocks = self.entries.pop(key)
+        _, size, _, blocks, _ = self.entries.pop(key)
         self.used -= size
         for h in blocks:
             keys = self.index[h]
@@ -2103,10 +2152,16 @@ class StateCache:
             if e is not None:
                 self.entries.move_to_end(key)
                 self.hits += 1
-                return self._unpack(e[0])
-            if self.disk is None:
-                self.misses += 1
-                return None
+                stored, ev = e[0], e[4]
+                hit = True
+            else:
+                hit = False
+                if self.disk is None:
+                    self.misses += 1
+                    return None
+        if hit:
+            self._sync_and_record_stream(stored, ev)
+            return self._unpack(stored)
         found = self._promote(key)  # (the file is read outside the lock)
         with self.lock:
             if not found:
@@ -2114,7 +2169,10 @@ class StateCache:
                 return None
             self.hits += 1
             e = self.entries.get(key)
-        return found[0] if e is None else self._unpack(e[0])  # (None: larger than the memory budget)
+        if e is None:
+            return found[0]  # (None: larger than the memory budget)
+        self._sync_and_record_stream(e[0], e[4])
+        return self._unpack(e[0])
 
     def has(self, key):
         """Whether a state is cached, in memory or on disk (no recency update, not counted as a hit or a miss)."""
@@ -2138,6 +2196,7 @@ class StateCache:
             with self.lock:
                 self.evictions += 1
             return
+        ev = self._record_event(kv)
         with self.lock:
             if replaces in self.entries:
                 self._drop(replaces)
@@ -2145,7 +2204,7 @@ class StateCache:
                 return
             own = None if tokens is None else np.asarray(tokens, dtype=np.int64)
             blocks = () if own is None else self._blocks(own)
-            self.entries[key] = (kv, size, own, blocks)
+            self.entries[key] = (kv, size, own, blocks, ev)
             self.used += size
             for h in blocks:
                 keys = self.index.get(h)
@@ -2181,8 +2240,9 @@ class StateCache:
     def close(self):
         """Writes the disk tier's queued states and stops its writer."""
         self.closed = True  # (a tier taken later, GraphBackend._attach_disk, is closed there)
-        if self.disk is not None:
-            self.disk.close()
+        disk, self.disk = self.disk, None
+        if disk is not None:
+            disk.close()
 
 
 def compiled_calls_beside_compiles():
@@ -2466,8 +2526,14 @@ class GraphBackend(EagerBackend):
             print(notice, flush=True)
         if state_cache_dir and used and self.state_cache is not None:  # --state-cache-dir: the disk tier (two-way,
             # dual and prefix-bidirectional models are refused by graph_options)
+            amax_id = None
+            if nvfp4_amax is not None:
+                from .gemma4_graph import load_nvfp4_amax
+                amax_id = hashlib.sha256(
+                    json.dumps(load_nvfp4_amax(nvfp4_amax), sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
             options = dict(dtype=dtype, quant=quant, fp8_checkpoint=self.fp8_checkpoint, fp8_scaling=fp8_scaling,
-                           fp8_bf16_layers=fp8_bf16_layers, nvfp4_amax=nvfp4_amax, nvfp4_scope=nvfp4_scope,
+                           fp8_bf16_layers=fp8_bf16_layers, nvfp4_amax=amax_id, nvfp4_scope=nvfp4_scope,
                            quant_load=quant_load, compile=compile, attn=self.attn, merge=merge, lean=lean, tree=tree,
                            batches=batches, readout_layer=readout_layer, template=template, prefix=self.prefix,
                            gemma=None if self.gemma is None else dict(self.gemma.kernels), global_attn=global_attn,
@@ -2500,22 +2566,41 @@ class GraphBackend(EagerBackend):
         return dict(options, llama_graph=self.llama is not None, varloop=self.varloop_resolved(),
                     fp8_accum="fast" if FP8_FAST_ACCUM[0] else "full")
 
+    def close(self):
+        """Flush and close the state cache (and its disk tier) and unregister its atexit hook."""
+        import atexit
+        cache = getattr(self, "state_cache", None)
+        if cache is not None:
+            atexit.unregister(cache.close)
+            cache.close()
+            cache.disk = None
+
     def _state_disk(self, model_dir, root, disk_gb, options, gb, bits):
         """--state-cache-dir: the state cache with a disk tier (basal/state_disk.py) under root, disk_gb on disk, its
         keys salted with the signature of this model and these options (so a state of any other is never found)."""
         import atexit
         import sys
+        import weakref
 
         from .state_disk import Busy, DiskTier, state_signature
         # (the bit depth too: a state continued from an 8- or 4-bit prefix holds that quantisation, whole as its file is)
         sig = state_signature(model_dir, dict(options, state_cache_bits=bits), self.dev)
         cache = StateCache(gb * 2 ** 30, salt=hashlib.sha256(sig.encode()).digest(), bits=bits)
+        check_ref = (weakref.WeakMethod(self._state_check) if hasattr(self._state_check, "__self__")
+                     else weakref.ref(self._state_check))
+
+        def _weak_check(n, kv):
+            fn = check_ref()
+            if fn is None:
+                raise RuntimeError("engine closed")
+            return fn(n, kv)
+
         try:
-            cache.disk = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, self._state_check, self.dev)
+            cache.disk = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, _weak_check, self.dev)
         except Busy as e:  # (another server holds DIR, past the wait: this one serves without the disk tier until the
             print(e, file=sys.stderr, flush=True)  # other one lets it go, _attach_disk)
-            threading.Thread(target=self._attach_disk, args=(cache, root, disk_gb, sig), daemon=True,
-                             name="basal-state-cache-disk-wait").start()
+            threading.Thread(target=self._attach_disk, args=(cache, root, disk_gb, sig, check_ref, self.dev),
+                             daemon=True, name="basal-state-cache-disk-wait").start()
         except (ValueError, OSError) as e:  # (DIR refused: what to fix in one line, no traceback; basal-serve checked
             # what it could before loading the model, state_disk.preflight)
             raise Refused(str(e) if isinstance(e, ValueError) else f"--state-cache-dir: {root}: {e}") from None
@@ -2523,18 +2608,27 @@ class GraphBackend(EagerBackend):
             atexit.register(cache.close)  # (the writes still queued at exit)
         self.state_cache = cache
 
-    def _attach_disk(self, cache, root, disk_gb, sig):
+    @staticmethod
+    def _attach_disk(cache, root, disk_gb, sig, check_ref, dev):
         """--state-cache-dir held by another server of this model and settings past DiskTier.LOCK_WAIT: the tier is
-        taken as soon as that server lets it go. In a rolling update on a shared volume the old server stops only after
-        the new one is up, so the new one ran without the tier until its next restart (which lost the same way)."""
+        taken as soon as that server lets it go. Uses a WeakMethod reference to _state_check so the waiting thread
+        does not pin the backend in memory."""
         import atexit
         import sys
 
         from .state_disk import Busy, DiskTier
+
+        def _weak_check(n, kv):
+            fn = check_ref()
+            if fn is None:
+                raise ValueError("backend closed")
+            return fn(n, kv)
+
         while not cache.closed:
+            if check_ref() is None:
+                return
             try:  # (each attempt waits up to LOCK_WAIT for the lock, its descriptors closed when it fails)
-                tier = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, self._state_check, self.dev,
-                                quiet=True)
+                tier = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, _weak_check, dev, quiet=True)
             except Busy:
                 continue
             except Exception as e:
@@ -2542,7 +2636,8 @@ class GraphBackend(EagerBackend):
                       f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
                 return
             cache.disk = tier
-            if cache.closed:  # (stopped meanwhile: close() saw no tier, or closes this one too, which is harmless)
+            if cache.closed or check_ref() is None:  # (stopped meanwhile: close() saw no tier, or closes this one too)
+                cache.disk = None
                 tier.close()
                 return
             atexit.register(cache.close)
@@ -2806,12 +2901,14 @@ class GraphBackend(EagerBackend):
 
     def _kv_buffers(self):
         """The key / value buffer for the grid as it is (_alloc_kv; a lane's own, the same size as its backend's)."""
+        if not self.shared or (getattr(self, "llama_flat", False) and self.state_cache is None):
+            self._kv = None
+            return
         n = self._kv_tokens()
         dt = self._dtype
         # zeros, not empty: below a cached root the masked tail of its rows is never written, and a masked NaN still
         # poisons the readout (0 x NaN)
-        self._kv = [tuple(torch.zeros(n * H * D, dtype=dt, device=self.dev) for _ in "kv") for H, D in self.kv_shapes] \
-            if self.shared else None
+        self._kv = [tuple(torch.zeros(n * H * D, dtype=dt, device=self.dev) for _ in "kv") for H, D in self.kv_shapes]
 
     PASS2_POOL = 1 << 30  # Gemma 4: the most the pass-2 graphs over roots longer than LENS may add to the GPU memory
     # pass-2 graphs are captured only while at least this much GPU memory stays free (_capture_deferred): the forwards
@@ -2987,10 +3084,11 @@ class GraphBackend(EagerBackend):
         self._deferred = {}  # key -> (function, static inputs), in warm-up order
         self._warmed, self._cold, self.cold_retries = {}, set(), 0
         if self.llama_flat:
-            for R in self.LLAMA_FLAT_READS:
-                for T in self.COMPACT_LENS:
-                    if T >= R:
-                        self._graph_llama_flat(T, R)
+            if self.varloop_graph is None or self.varloop_graph.exit_tau is None:
+                for R in self.LLAMA_FLAT_READS:
+                    for T in self.COMPACT_LENS:
+                        if T >= R:
+                            self._graph_llama_flat(T, R)
             if self.state_cache is not None and self.shared:
                 for b, L in self.grid(self.PLAIN_LENS):
                     if b <= self.TREE_ROWS[-1]:
@@ -3000,6 +3098,9 @@ class GraphBackend(EagerBackend):
                         for S in self.SUFFIX_LENS:
                             if b * S <= self.TOKEN_BUDGET and self._pass2_ok(b, L):
                                 self._graph_sfx(b, S, L)
+                if self.prefix:
+                    for b, S, L in self._prefix_graph_shapes():
+                        self._graph_sfx(b, S, L)
         else:
             if self.compact:  # plain graphs only for pass 1 of branched units (at most TREE_ROWS[-1] roots)
                 for T in self.COMPACT_LENS:
@@ -3916,17 +4017,31 @@ class GraphBackend(EagerBackend):
                         elif getattr(packs[idx[r]], "bidir", 0):
                             h_tw[r] = packs[idx[r]].bidir - 1
                     twl = self._to_dev(torch.from_numpy(h_tw))
-                try:
-                    out = self.varloop_graph.forward(self._to_dev(h_ids), ro=self._to_dev(torch.from_numpy(h_ro)),
-                                                     twl=twl)
-                except torch.OutOfMemoryError as e:  # a single prompt beyond what one forward holds: in chunks after
-                    # all (_continue runs the loop), as the other engines' long prompts; rows read two-way cannot
+                vg = self.varloop_graph
+                chunk_unsafe = (
+                    vg.num_passes > 1 and (
+                        getattr(self, "_v6v7_op", False)
+                        or vg.v6v7 is not None
+                        or (vg.rt_cfg.workset and not vg._has_moe)
+                        or vg.rt_cfg.postcoda_clean_cd > 0.0
+                    )
+                )
+                if not chunk_unsafe and len(idx) == 1 and not has_tw and n > getattr(self, "_vl_oom_limit", 1 << 30):
                     t, _, _, last, _ = packs[idx[0]]
-                    if len(idx) > 1 or has_tw or any(i != len(t) - 1 for i in last):
+                    if all(i == len(t) - 1 for i in last):
+                        return self._continue(list(t))[1][None].expand(len(last), -1).clone()
+                try:
+                    out = vg.forward(self._to_dev(h_ids), ro=self._to_dev(torch.from_numpy(h_ro)), twl=twl)
+                except torch.OutOfMemoryError as e:  # a single prompt beyond what one forward holds: in chunks after
+                    # all (_continue runs the loop), as the other engines' long prompts; rows read two-way or with
+                    # whole-prompt-only multi-pass features (V6/V7, WorkSet, PostCoda clean CD) cannot chunk
+                    t, _, _, last, _ = packs[idx[0]]
+                    if chunk_unsafe or len(idx) > 1 or has_tw or any(i != len(t) - 1 for i in last):
                         raise
                     traceback.clear_frames(e.__traceback__)  # (the failed forward's tensors, held by the error)
                     torch.cuda.empty_cache()
                     self.one_forward = min(self.one_forward, n - 1)
+                    self._vl_oom_limit = min(getattr(self, "_vl_oom_limit", 1 << 30), n - 1)
                     return self._continue(list(t))[1][None].expand(len(last), -1).clone()
                 return out[self._to_dev(torch.tensor(rows)), 0]
             assert len(idx) == 1
@@ -4488,6 +4603,13 @@ class GraphBackend(EagerBackend):
                         if k not in flat_set and len(pk[4]) > 1 and (k in cached) == (kind == "cached")]
                 if not tree:
                     continue
+                if kind == "cached" and self.prefix:  # short requests over a cached template prefix: by length below it
+                    short = [k for k in tree if packs[k][2].index(1) <= self.PREFIX_ROOT
+                             and len(packs[k][0]) - packs[k][2].index(1) <= self.PREFIX_SFX[-1]]
+                    rest = [len(packs[k][0]) - packs[k][2].index(1) for k in short]
+                    out += [([short[j] for j in idx], kind) for idx in self._chunks(rest, self.PREFIX_SFX, None,
+                                                                                    self._prefix_rows())]
+                    tree = [k for k in tree if k not in set(short)]
                 roots = [packs[k][2].index(1) for k in tree]
                 rest = [len(packs[k][0]) - r for k, r in zip(tree, roots)]
                 out += [([tree[j] for j in idx], kind) for idx in self._chunks(roots, self.PLAIN_LENS, rest,
@@ -4624,8 +4746,33 @@ class GraphBackend(EagerBackend):
                 elif getattr(packs[idx[r]], "bidir", 0):
                     h_tw[r] = packs[idx[r]].bidir - 1
             twl = self._to_dev(torch.from_numpy(h_tw))
-        h_out, _, _ = self.varloop_graph.forward_with_exit(
-            ids, ro, self._code_readout(), row_lids, twl=twl)
+        vg = self.varloop_graph
+        chunk_unsafe = (
+            vg.num_passes > 1 and (
+                getattr(self, "_v6v7_op", False)
+                or vg.v6v7 is not None
+                or (vg.rt_cfg.workset and not vg._has_moe)
+                or vg.rt_cfg.postcoda_clean_cd > 0.0
+                or vg.exit_tau is not None
+                or getattr(vg, "needs_readout_for_guard", False)
+            )
+        )
+        can_chunk = (not chunk_unsafe and b == 1 and not has_tw
+                     and all(i == len(packs[idx[0]][0]) - 1 for i in packs[idx[0]][3]))
+        if can_chunk and L > getattr(self, "_vl_oom_limit", 1 << 30):
+            h_out = self._continue(list(packs[idx[0]][0]))[1][None]
+        else:
+            try:
+                h_out, _, _ = vg.forward_with_exit(
+                    ids, ro, self._code_readout(), row_lids, twl=twl)
+            except torch.OutOfMemoryError as e:
+                if not can_chunk:
+                    raise
+                traceback.clear_frames(e.__traceback__)
+                torch.cuda.empty_cache()
+                self.one_forward = min(self.one_forward, L - 1)
+                self._vl_oom_limit = min(getattr(self, "_vl_oom_limit", 1 << 30), L - 1)
+                h_out = self._continue(list(packs[idx[0]][0]))[1][None]
         if prow != list(range(b)):
             h_out = h_out[self._to_dev(torch.tensor(prow, dtype=torch.long))]
         W, col_idx, pad_m = self._rows(lids)
@@ -5135,14 +5282,37 @@ class _VLLMOverlap:
         """-> the final RequestOutput of every prompt, in order (as LLM.generate)."""
         import asyncio
 
-        async def one(r, sp):
-            out = None
-            async for out in self.engine.generate(r, sp, request_id=f"basal-{next(self.ids)}"):
-                pass
-            return out
-
         async def every():
-            return await asyncio.gather(*(one(r, sp) for r, sp in zip(reqs, sps)))
+            rids = [f"basal-{next(self.ids)}" for _ in reqs]
+            done = set()
+
+            async def one(rid, r, sp):
+                out = None
+                async for out in self.engine.generate(r, sp, request_id=rid):
+                    pass
+                done.add(rid)
+                return out
+
+            tasks = [asyncio.create_task(one(rid, r, sp)) for rid, r, sp in zip(rids, reqs, sps)]
+            try:
+                return await asyncio.gather(*tasks)
+            except BaseException:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                abort = getattr(self.engine, "abort", None)
+                if abort is not None:
+                    for rid in rids:
+                        if rid not in done:
+                            try:
+                                res = abort(rid)
+                                if asyncio.iscoroutine(res):
+                                    await res
+                            except Exception:
+                                pass
+                raise
+
         return asyncio.run_coroutine_threadsafe(every(), self.loop).result()
 
     def collective_rpc(self, method, *args, **kw):
@@ -5181,6 +5351,8 @@ class VLLMBackend(Capable):
     def __init__(self, model_dir, dtype="bfloat16", mem=0.6, max_len=4096, max_options=10, preset="default",
                  fast_prefill=True, media=False, overlap=False, adapter=None):
         refuse_looped(model_dir, "vllm")
+        if why := one_way_refused(model_dir, "vllm"):
+            raise Refused(why)
         # --adapter: vLLM serves a copy of the checkpoint with the adapter merged (adapter.fused_copy), the weights
         # basal-fuse-adapter writes, so its answers are those of the fused checkpoint
         self.adapter_modules = len(adapter.deltas) if adapter else 0
@@ -5286,6 +5458,8 @@ class SGLangBackend(Capable):
 
     def __init__(self, model_dir, dtype="bfloat16", mem=0.6, max_len=4096, adapter=None):
         refuse_looped(model_dir, "sglang")
+        if why := one_way_refused(model_dir, "sglang"):
+            raise Refused(why)
         import sglang
         # --adapter: SGLang serves a copy of the checkpoint with the adapter merged, as vLLM (VLLMBackend)
         self.adapter_modules = len(adapter.deltas) if adapter else 0
@@ -5323,18 +5497,51 @@ def _split(flat, groups):
     return out
 
 
+def _qwen35_interval(cfg):
+    """For a Qwen3.5 config with explicit layer_types, return (interval, error):
+    - (None, None) if not a Qwen3.5 config or layer_types is absent;
+    - (k, None) if layer_types is periodic (every k-th layer is full_attention, others linear_attention);
+    - (None, reason) if layer_types is nonperiodic or incompatible with mlx-lm."""
+    mt = str(cfg.get("model_type") or "")
+    if not (mt == "qwen3_5" or mt.startswith("qwen3_5_")):
+        return None, None
+    types = cfg.get("layer_types")
+    if not types:
+        return None, None
+    if not isinstance(types, list) or not all(t in ("linear_attention", "full_attention") for t in types):
+        return None, f"unsupported Qwen3.5 layer_types {types!r} for --mode mlx; serve with --mode eager"
+    if "full_attention" not in types:
+        return None, "Qwen3.5 config has no full_attention layers, which mlx-lm does not support; serve with --mode eager"
+    k = types.index("full_attention") + 1
+    expected = ["full_attention" if (i + 1) % k == 0 else "linear_attention" for i in range(len(types))]
+    if types != expected:
+        return None, (f"Qwen3.5 config has nonperiodic layer_types ({types}), which mlx-lm's fixed "
+                      "full_attention_interval cannot represent; serve this model with --mode eager")
+    explicit = cfg.get("full_attention_interval")
+    if explicit is not None and explicit != k:
+        return None, (f"Qwen3.5 config has full_attention_interval={explicit} conflicting with layer_types "
+                      f"(periodic interval {k}); serve this model with --mode eager")
+    return k, None
+
+
 def mlx_config_overrides(cfg):
     """transformers 5 writes the rotary settings as `rope_parameters`; mlx-lm reads `rope_theta` / `rope_scaling` only
     (without this override it silently uses rope_theta = 10000). Gemma 4 (basal-omni): transformers 5 writes the global
     layers' head size (and KV heads) in `per_layer_config`; mlx-lm reads `global_head_dim` /
     `num_global_key_value_heads` only (without, it assumes 512). Qwen3.5 (basal-omni-pico): transformers writes the
     text-only decoder as model_type `qwen3_5_text`, which mlx-lm does not know; its `qwen3_5` reads a config without
-    `text_config` as that decoder. A multimodal config gets its `text_config` back whole."""
+    `text_config` as that decoder, and transformers omits `full_attention_interval` when `layer_types` is written.
+    A multimodal config gets its `text_config` back whole."""
     if isinstance(cfg.get("text_config"), dict):
         t = mlx_config_overrides(cfg["text_config"])
         return {"text_config": {**cfg["text_config"], **t}} if t else {}
     rp = cfg.get("rope_parameters") or {}
     out = {"model_type": "qwen3_5"} if cfg.get("model_type") == "qwen3_5_text" else {}
+    k, err = _qwen35_interval(cfg)
+    if err is not None:
+        raise Refused(err)
+    if k is not None and cfg.get("full_attention_interval") is None:
+        out["full_attention_interval"] = k
     if "rope_theta" not in cfg and "rope_theta" in rp:
         out["rope_theta"] = rp["rope_theta"]
     if not cfg.get("rope_scaling") and rp.get("rope_type", "default") != "default":
@@ -5357,18 +5564,53 @@ QWEN35_NORMS = (".input_layernorm.weight", ".post_attention_layernorm.weight", "
 
 def qwen35_norms(model_dir):
     """{checkpoint key: 1 + w in float32} of the (1 + w) RMSNorms of a Qwen3.5 checkpoint (QWEN35_NORMS), read from its
-    safetensors files; {} for a checkpoint that already holds 1 + w (mlx-lm's export, recognised as mlx-lm does: its
-    conv1d weights are moved, last dimension 1)."""
+    safetensors files; {} for a checkpoint that already holds 1 + w (mlx-lm's export, recognised by its transposed
+    conv1d weights or format='mlx' metadata when linear_conv_kernel_dim == 1)."""
     from safetensors import safe_open
-    out, raw = {}, False
+    out, raw, conv1d_shapes, formats = {}, False, set(), set()
     for f in sorted(Path(model_dir).glob("model*.safetensors")):
         with safe_open(str(f), framework="pt") as t:
+            meta = t.metadata() or {}
+            if "format" in meta:
+                formats.add(meta["format"])
             for k in t.keys():
-                if "conv1d.weight" in k and t.get_slice(k).get_shape()[-1] != 1:
-                    raw = True
+                if "conv1d.weight" in k:
+                    shape = tuple(t.get_slice(k).get_shape())
+                    conv1d_shapes.add(shape)
+                    if shape[-1] != 1:
+                        raw = True
                 elif k.endswith(QWEN35_NORMS) and "mtp." not in k:
                     out[k] = 1.0 + t.get_tensor(k).float()
+    if not raw and conv1d_shapes and all(len(s) == 3 and s[1] == 1 and s[2] == 1 for s in conv1d_shapes):
+        # linear_conv_kernel_dim == 1: HF [C, 1, 1] and MLX [C, 1, 1] share the same shape so mlx-lm skips (1 + w)
+        # on raw HF checkpoints too; check safetensors format metadata / quantization to apply (1 + w) exactly once.
+        if "mlx" not in formats:
+            cfg_p = Path(model_dir) / "config.json"
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8")) if cfg_p.exists() else {}
+            if "pt" in formats or not cfg.get("quantization"):
+                raw = True
     return out if raw else {}
+
+
+def mlx_sliding_mistral_refused(model_dir):
+    """Why --mode mlx cannot serve a sliding-window Mistral checkpoint: mlx-lm remaps mistral to llama, which
+    defaults layer_types to full_attention and ignores sliding_window."""
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    mt = str(text.get("model_type") or cfg.get("model_type") or "")
+    if mt != "mistral":
+        return None
+    sw = text.get("sliding_window")
+    if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
+        return None
+    lt = text.get("layer_types")
+    if lt is None or (isinstance(lt, list) and "sliding_attention" in lt):
+        return (f"its config.json sets sliding_window={sw} on a mistral model, which mlx-lm maps to Llama full "
+                "attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
+    return None
 
 
 # The MLP activation that mlx-lm's forward computes for each architecture the MLX backend serves, whatever the checkpoint's
@@ -5526,6 +5768,14 @@ class MLXBackend(Capable):
         forward: "mlx-lm" or "basal" (basal/mlx_forward.py where the architecture allows). adapter: a LoRA adapter
         merged into the loaded weights (bf16, or dequantised and re-quantised for an export), before q8."""
         from .gdn_graph import is_gdn
+        if model_prefix_bidir(md):
+            raise Refused(f"{md}: prefix-bidirectional / dual reading (basal.json \"prefix_bidir\") is not "
+                          "supported on --mode mlx in this version")
+        if model_option_isolation(md):
+            raise Refused(f"{md}: isolated options (basal.json \"option_isolation\") are not supported on "
+                          "--mode mlx; serve this model with --mode eager")
+        if why_sw := mlx_sliding_mistral_refused(md):
+            raise Refused(f"{md}: {why_sw}")
         why = modelopt_refused(md, "mlx") or mlx_activation_refused(md)  # (mlx-lm's loader: no ModelOpt scales, and
         if why:  # one MLP activation per architecture)
             raise ValueError(f"{md}: {why}")
@@ -5558,7 +5808,8 @@ class MLXBackend(Capable):
             raise ValueError(f"{md}: quantised MLX weights are not checked for Qwen3.5 (Gated DeltaNet) models; serve "
                              "its bf16 weights with --mode mlx")
         # lazy for q8: the weights are materialised once, after quantisation (never the full bf16 copy)
-        self.model, self.config = load_model(md, lazy=bool(quant), model_config=mlx_config_overrides(cfg))
+        overrides = mlx_config_overrides(cfg)
+        self.model, self.config = load_model(md, lazy=bool(quant), model_config=overrides)
         # --adapter: merged before q8 quantises the merged bf16 weights; merge_mlx evaluates only the adapter's layers,
         # so q8 still never materialises the full bf16 copy (keep this order)
         self.adapter_modules = adapter_module.merge_mlx(self.model, adapter) if adapter else 0
@@ -5616,9 +5867,6 @@ class MLXBackend(Capable):
         # one way (the server refuses it as well; basal-bench and library use reach this check only).
         self.two_way = model_two_way(md)
         if self.two_way:
-            if model_prefix_bidir(md):
-                raise Refused(f"{md}: prefix-bidirectional / dual reading (basal.json \"prefix_bidir\") is not "
-                                 "supported on --mode mlx in this version")
             from .llama_graph import bidir_layers_of
             bidir = bidir_layers_of(md)
             if bidir is not None and not set(range(len(self.lm.model.layers))) <= set(bidir):
@@ -5767,6 +6015,24 @@ class MLXBackend(Capable):
         p = mx.softmax(z, axis=-1).tolist()
         return [row[: len(ids)] for row, ids in zip(p, lids)]
 
+    def _trim_conv_state(self, layer, arr):
+        """Enforce exact (kernel_width - 1) convolution history rows at the cache boundary (mlx-lm slices [-0:] when
+        kernel_width == 1, which keeps the entire prefix instead of an empty time axis)."""
+        mx = self.mx
+        la = getattr(layer, "linear_attn", None)
+        kw = getattr(la, "conv_kernel_size", None)
+        if arr is None or kw is None:
+            return arr
+        n_keep = max(0, int(kw) - 1)
+        if n_keep == 0:
+            return mx.zeros((arr.shape[0], 0, arr.shape[2]), dtype=arr.dtype)
+        if arr.shape[1] > n_keep:
+            return mx.contiguous(arr[:, -n_keep:, :])
+        if arr.shape[1] < n_keep:
+            pad = mx.zeros((arr.shape[0], n_keep - arr.shape[1], arr.shape[2]), dtype=arr.dtype)
+            return mx.concatenate([pad, arr], axis=1)
+        return arr
+
     def _forward(self, rows, prefix=None):
         """Token rows (right-padded into one batch) -> hidden state at each row's last token. `prefix`: per-layer
         (keys, values) of a shared prefix that every row continues (positions start after it), or the ArraysCache of a
@@ -5783,10 +6049,15 @@ class MLXBackend(Capable):
         cache = None
         if prefix is not None:
             cache = []
-            for p in prefix:
+            layers = getattr(self.lm.model, "layers", ())
+            for idx_l, p in enumerate(prefix):
                 if isinstance(p, ArraysCache):
                     c = ArraysCache(len(p.cache))
-                    c.cache = [mx.repeat(x, B, axis=0) for x in p.cache]
+                    layer = layers[idx_l] if idx_l < len(layers) else None
+                    c.cache = [
+                        mx.repeat(self._trim_conv_state(layer, x) if j == 0 else x, B, axis=0)
+                        for j, x in enumerate(p.cache)
+                    ]
                 else:
                     k, v = p
                     c = KVCache()
@@ -5837,6 +6108,11 @@ class MLXBackend(Capable):
                 for c, (k, v) in zip(cache, initial):  # the forward writes into new buffers, never into these
                     c.keys, c.values, c.offset = k, v, m
             self.lm.model(mx.array([list(toks[m:])]), cache=cache)
+            layers = getattr(self.lm.model, "layers", ())
+            for idx_l, c in enumerate(cache):
+                if isinstance(c, ArraysCache) and c.cache:
+                    layer = layers[idx_l] if idx_l < len(layers) else None
+                    c.cache[0] = self._trim_conv_state(layer, c.cache[0])
             kv = [c if isinstance(c, ArraysCache) else (c.keys[..., : c.offset, :], c.values[..., : c.offset, :])
                   for c in cache]
             mx.eval([c.cache if isinstance(c, ArraysCache) else c for c in kv])
@@ -5975,20 +6251,30 @@ class MLXBackend(Capable):
 
         def same_bits(old):
             return self._kernels(refs.get(old)) == bits
-        key = cache.key(root)
-        if bits and cache.has(key) and not same_bits(key):
-            key = cache.key(list(root) + [-1, *bits])
+        key1 = cache.key(root)
+        key2 = cache.key(list(root) + [-1, *bits]) if bits else key1
+        if cache.has(key1) and (not bits or same_bits(key1)):
+            key = key1
+        elif key2 != key1 and cache.has(key2):
+            key = key2
+        else:
+            key = key2 if (bits and cache.has(key1)) else key1
         kv = cache.get(key)
         if kv is not None:
             return kv
         initial, replaces = None, None
-        found = cache.longest(root, use=same_bits)
+        found = cache.longest(root, accept=same_bits)
         if found is not None:
             old, pkv, m, n = found
             if cache.BLOCK <= m < len(root):
                 replaces = old if m == n else None
-                if same_bits(old):
-                    initial = [(k[..., :m, :], v[..., :m, :]) for k, v in pkv]
+                initial = [(k[..., :m, :], v[..., :m, :]) for k, v in pkv]
+        else:
+            ext = cache.longest(root, use=lambda _: False)
+            if ext is not None:
+                old, _, m, n = ext
+                if cache.BLOCK <= m < len(root) and m == n:
+                    replaces = old
         kv = [(mx.contiguous(k), mx.contiguous(v)) for k, v in self._prefix(root, initial, ref)]
         mx.eval(kv)
         cache.put(key, kv, tokens=root, replaces=replaces)
@@ -6291,6 +6577,8 @@ class GGUFBackend(GraphBackend):
         import logging
 
         refuse_looped(model_dir, "gguf")  # (a -GGUF repository of a looped model: llama.cpp has no loop either)
+        if why := one_way_refused(model_dir, "gguf"):
+            raise Refused(why)
         why = rope_length_refused(model_dir, "gguf")
         if why:
             raise ValueError(f"{model_dir}: {why}")
@@ -6355,16 +6643,22 @@ class GGUFBackend(GraphBackend):
         n = self.C.llama_model_meta_val_str(self.cmodel, key.encode(), buf, ctypes.sizeof(buf))
         return buf.value.decode() if n >= 0 else None
 
-    def __del__(self):
+    def close(self):
         C = getattr(self, "C", None)
         if C is None:
             return
-        if getattr(self, "batch", None) is not None:
-            C.llama_batch_free(self.batch)
-        if getattr(self, "ctx", None):
-            C.llama_free(self.ctx)
-        if getattr(self, "cmodel", None):
-            C.llama_model_free(self.cmodel)
+        batch, self.batch = getattr(self, "batch", None), None
+        ctx, self.ctx = getattr(self, "ctx", None), None
+        cmodel, self.cmodel = getattr(self, "cmodel", None), None
+        if batch is not None:
+            C.llama_batch_free(batch)
+        if ctx:
+            C.llama_free(ctx)
+        if cmodel:
+            C.llama_model_free(cmodel)
+
+    def __del__(self):
+        self.close()
 
     def _oversize(self, pack, n):
         return len(pack[0]) > self.N_CTX or n > self.N_SEQ
@@ -6446,6 +6740,8 @@ class _HTTPLetters(Capable):
     def __init__(self, model_dir, url, parallel=1, timeout=120.0):
         import httpx
         refuse_looped(model_dir, self.KIND)  # (the GGUF file it serves has no loop)
+        if why := one_way_refused(model_dir, self.KIND):
+            raise Refused(why)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.prefill = PREFILL
         from .auth import env_certs, proxied  # (an engine server on this machine: directly, never through a proxy)
@@ -6468,7 +6764,7 @@ class _HTTPLetters(Capable):
                 r = self.http.post(path, json=body)
                 r.raise_for_status()
                 return r.json()
-            except httpx.ReadTimeout:
+            except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout):
                 raise
             except httpx.TransportError:  # connection refused / reset, server disconnected
                 if k == self.RETRIES:
@@ -6484,6 +6780,9 @@ class _HTTPLetters(Capable):
         return _split(self.run([p for g in groups for p in g[0]], [x for g in groups for x in g[1]]), groups)
 
     def close(self):
+        pool, self.pool = getattr(self, "pool", None), None
+        if pool is not None:
+            pool.shutdown(wait=True)
         self.http.close()
 
 
@@ -6533,8 +6832,14 @@ class OllamaBackend(_HTTPLetters):
                                "needs an Ollama version that returns them; update Ollama, or serve the GGUF file with "
                                "--mode gguf or llamacpp")
         first = resp["logprobs"][0]
-        got = {x["token"]: float(x["logprob"]) for x in first.get("top_logprobs") or []}
-        got.setdefault(first["token"], float(first["logprob"]))
+        got = {}
+        for x in first.get("top_logprobs") or []:
+            tok, lp = x["token"], float(x["logprob"])
+            if tok not in got or lp > got[tok]:
+                got[tok] = lp
+        ftok, flp = first["token"], float(first["logprob"])
+        if ftok not in got or flp > got[ftok]:
+            got[ftok] = flp
         return code_logprobs(got, letters, "Ollama")
 
     def _one(self, prompt, ids):
@@ -6567,10 +6872,16 @@ class LlamaCppBackend(_HTTPLetters):
     def slot_context(self):
         """The context of one slot from GET /props (llama-server -c divided by -np), None for a server without it."""
         try:
-            props = self.http.get("/props").json()
+            r = self.http.get("/props")
+            if r.status_code != 200:
+                return None
+            props = r.json()
         except Exception:  # noqa: BLE001  (an older server, or one behind a proxy: the model's context applies)
             return None
-        n = (props.get("default_generation_settings") or {}).get("n_ctx") or props.get("n_ctx")
+        if not isinstance(props, dict):
+            return None
+        dgs = props.get("default_generation_settings")
+        n = (dgs.get("n_ctx") if isinstance(dgs, dict) else None) or props.get("n_ctx")
         return int(n) if n else None
 
     def body(self, ids, k=0):
@@ -6907,12 +7218,25 @@ def quantize(model, quant):
     nvfp4 -- NVFP4 activations + weights (Blackwell); for best FP4 speed prefer the ModelOpt NVFP4 checkpoint + vLLM"""
     from torchao.quantization import quantize_
     if quant == "fp8":
+        import inspect
         from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow
         # set_inductor_config=False: by default the transform calls torchao's recommended_inductor_config_setter,
         # which turns on Inductor's coordinate-descent tuning (and its check of all directions) for the whole process:
         # every kernel timed at its first launch, other picks and other answers per cold start (compile_llama). Its other
         # settings are torch 2.11's defaults already (FX graph cache, unique kernel names) or int8 only
-        cfg = Float8DynamicActivationFloat8WeightConfig(granularity=PerRow(), set_inductor_config=False)
+        kw = dict(granularity=PerRow(), set_inductor_config=False)
+        if "mm_config" in inspect.signature(Float8DynamicActivationFloat8WeightConfig).parameters:
+            mm_cls = None
+            for mod_name in ("torchao.quantization", "torchao.dtypes", "torchao.float8.config"):
+                try:
+                    mm_cls = getattr(__import__(mod_name, fromlist=["Float8MMConfig"]), "Float8MMConfig", None)
+                    if mm_cls is not None:
+                        break
+                except ImportError:
+                    continue
+            if mm_cls is not None:
+                kw["mm_config"] = mm_cls(use_fast_accum=FP8_FAST_ACCUM[0])
+        cfg = Float8DynamicActivationFloat8WeightConfig(**kw)
     elif quant == "nvfp4":
         from torchao.prototype.mx_formats import NVFP4DynamicActivationNVFP4WeightConfig
         cfg = NVFP4DynamicActivationNVFP4WeightConfig(use_triton_kernel=False)

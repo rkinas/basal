@@ -17,11 +17,11 @@ follows 3.0.3.
     tokens again; the first pass's keys and values serve the rest;
   - `v6_controller.safetensors` or `v7_controller.safetensors`, `pass2_lora.safetensors` and a `pass_embed` tensor in
     `varloop_gates.safetensors`: learned changes to the later passes (the first pass is unchanged);
-  - a contrast step after the last pass (strength 0.10), skipped when the first pass's answer has probability 0.95
-    or more.
+  - a contrast step after the last pass (strength 0.10), and a 0.95 pass-1 confidence guard that keeps the first
+    pass's answer (`passes=1`) when the first pass already has probability 0.95 or more.
 
   `--varloop-auto off` turns off the automatic settings (the 0.88 early exit, the shorter second pass, the contrast step
-  and its 0.95 guard, the faster paths and the 4.5-bit layers); the learned weights the checkpoint ships (the V6/V7
+  and the 0.95 pass-1 guard, the faster paths and the 4.5-bit layers); the learned weights the checkpoint ships (the V6/V7
   controller, `pass2_lora`, `pass_embed`) still apply. `--varloop-exit-tau off` turns off only the early exit; explicit
   flags and `VARLOOP_*` variables still take precedence. A checkpoint with a V6/V7 controller needs an NVIDIA GPU: the
   eager engine, Apple Silicon and the Llama engine refuse it at start-up. A V6/V7 checkpoint reads a question through

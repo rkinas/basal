@@ -71,11 +71,19 @@ def environment():
 
 
 def architecture(model_dir):
-    """sha256 of the model's config.json with its keys sorted (the architecture; the weights do not enter the key)."""
-    cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    """sha256 of the model's config.json (plus basal.json and varloop.json when present) with keys sorted
+    (the architecture; the weights do not enter the key)."""
+    md = Path(model_dir)
+    cfg = json.loads((md / "config.json").read_text(encoding="utf-8"))
     for k in ("_name_or_path", "transformers_version"):
         cfg.pop(k, None)
-    return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+    extra = {}
+    for name in ("basal.json", "varloop.json"):
+        p = md / name
+        if p.is_file():
+            extra[name] = json.loads(p.read_text(encoding="utf-8"))
+    payload = {"config": cfg, **extra} if extra else cfg
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def key_fields(model_dir, mode, dtype="bfloat16", attn="auto", env=None):
@@ -88,6 +96,20 @@ def key_fields(model_dir, mode, dtype="bfloat16", attn="auto", env=None):
 
 def key(fields):
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()[:20]
+
+
+def _manifest_files(man, default=None):
+    """Validated non-empty list of single-component filenames from manifest['files'], or None if invalid.
+    When 'files' is absent from manifest, returns `default`."""
+    if "files" not in man:
+        return default
+    files = man["files"]
+    if not isinstance(files, list) or not files:
+        return None
+    if not all(isinstance(f, str) and f and Path(f).name == f and "/" not in f and "\\" not in f
+               and f not in (".", "..") for f in files):
+        return None
+    return files
 
 
 def locate(model_dir, fields, spec="auto"):
@@ -108,7 +130,10 @@ def locate(model_dir, fields, spec="auto"):
             except (OSError, ValueError) as e:
                 print(f"basal: prepared start-up: {m} not read ({type(e).__name__}): not loaded", flush=True)
                 continue
-            if isinstance(man, dict) and man.get("fields") == fields and all((d / f).exists() for f in man.get("files", ())):
+            if not isinstance(man, dict) or man.get("fields") != fields:
+                continue
+            files = _manifest_files(man, default=["manifest.json"])
+            if files is not None and all((d / f).exists() for f in files):
                 return d
     return None
 
@@ -126,7 +151,10 @@ def fetch(repo, revision, fields):
         return None
     if not isinstance(man, dict) or man.get("fields") != fields:
         return None
-    for f in man.get("files", FILES):
+    files = _manifest_files(man, default=list(FILES))
+    if files is None:
+        return None
+    for f in files:
         if f != "manifest.json":
             try:
                 hf_hub_download(repo, f"prepared/{k}/{f}", revision=revision)
@@ -396,6 +424,8 @@ def main(argv=None):
                          "--prepared auto loads it from the model's Hugging Face repository for a trusted publisher, "
                          "and from this local folder with BASAL_PREPARED_LOCAL=1)")
     a, rest = ap.parse_known_args(argv)
+    from .engine import pin_basal_device
+    pin_basal_device()
     from .server import MODES, Server, add_engine_args, compiler_refused, default_mode, parser, refuse_lean_flex
     s = parser().parse_args(rest + ["--prepared", "off"])  # (this start compiles what a later one loads)
     if a.into_model and (a.out or not Path(s.model).is_dir()):

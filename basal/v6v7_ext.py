@@ -38,16 +38,40 @@ class PackedV6V7Controller:
     `AnchoredSkip`) or V7 (`MoLE` K=4 top-2 + 8% floor on p>=1 + Side-Branch `WrapUpExitBridge` + `CodaEntryLoRA` +
     `AnchoredSkip`). Strictly inactive on T=1 (bit-exact 0.000000 drift)."""
 
-    def __init__(self, kind: str, sd: dict[str, torch.Tensor], device, rms_eps: float = 1e-6):
+    def __init__(self, kind: str, sd: dict[str, torch.Tensor], device, rms_eps: float = 1e-6,
+                 hidden_size: int | None = None, layers=None, cfg_vl=None):
         self.kind = kind  # "v6" or "v7"
         self.dev = torch.device(device)
         self.rms_eps = float(rms_eps)
 
-        self.tau_anchor = sd["tau_anchor"].to(device=self.dev, dtype=torch.float32).contiguous()
-        self.hidden = int(self.tau_anchor.shape[-1])
+        req = ("tau_anchor", "coda_skip_norm.weight", "coda_skip_gate.weight",
+               "coda_skip_gate.bias", "coda_hist_query", "coda_hist_bias")
+        for key in req:
+            if key not in sd:
+                raise ValueError(f"V6/V7 controller missing required tensor {key!r}")
+        ta = sd["tau_anchor"]
+        if ta.ndim != 2 or ta.shape[0] != 4 or ta.shape[1] < 1:
+            raise ValueError(f"V6/V7 controller tau_anchor has shape {tuple(ta.shape)}, expected (4, D)")
+        D = int(ta.shape[-1])
+        if hidden_size is not None and D != int(hidden_size):
+            raise ValueError(f"V6/V7 controller tau_anchor hidden size {D} != model hidden_size {hidden_size}")
+        self.tau_anchor = ta.to(device=self.dev, dtype=torch.float32).contiguous()
+        self.hidden = D
+        if tuple(sd["coda_skip_norm.weight"].shape) != (D,):
+            raise ValueError(f"V6/V7 controller coda_skip_norm.weight has shape {tuple(sd['coda_skip_norm.weight'].shape)}, expected ({D},)")
+        sg_w = sd["coda_skip_gate.weight"]
+        sg_b = sd["coda_skip_gate.bias"]
+        if sg_w.ndim != 2 or sg_w.shape[1] != D or sg_w.shape[0] not in (1, D):
+            raise ValueError(f"V6/V7 controller coda_skip_gate.weight has shape {tuple(sg_w.shape)}, expected (1|{D}, {D})")
+        if tuple(sg_b.shape) != (sg_w.shape[0],):
+            raise ValueError(f"V6/V7 controller coda_skip_gate.bias has shape {tuple(sg_b.shape)}, expected ({sg_w.shape[0]},)")
+        if tuple(sd["coda_hist_query"].shape) != (D,):
+            raise ValueError(f"V6/V7 controller coda_hist_query has shape {tuple(sd['coda_hist_query'].shape)}, expected ({D},)")
+        if sd["coda_hist_bias"].ndim != 1 or sd["coda_hist_bias"].numel() < 1:
+            raise ValueError(f"V6/V7 controller coda_hist_bias has shape {tuple(sd['coda_hist_bias'].shape)}, expected non-empty 1D")
         self.coda_skip_norm_w = sd["coda_skip_norm.weight"].to(device=self.dev, dtype=torch.float32).contiguous()
-        self.coda_skip_gate_w = sd["coda_skip_gate.weight"].to(device=self.dev, dtype=torch.float32).contiguous()
-        self.coda_skip_gate_b = sd["coda_skip_gate.bias"].to(device=self.dev, dtype=torch.float32).contiguous()
+        self.coda_skip_gate_w = sg_w.to(device=self.dev, dtype=torch.float32).contiguous()
+        self.coda_skip_gate_b = sg_b.to(device=self.dev, dtype=torch.float32).contiguous()
         self.coda_hist_query = sd["coda_hist_query"].to(device=self.dev, dtype=torch.float32).contiguous()
         self.coda_hist_bias = sd["coda_hist_bias"].to(device=self.dev, dtype=torch.float32).contiguous()
         self.has_skip = bool(
@@ -58,24 +82,77 @@ class PackedV6V7Controller:
         # V7 WrapUpExitBridge
         self.wrapup = None
         if kind == "v7" and "wrapup_bridge.up.weight" in sd:
+            for wk in ("wrapup_bridge.norm.weight", "wrapup_bridge.down.weight",
+                       "wrapup_bridge.act_gate.weight", "wrapup_bridge.tau_mod", "wrapup_bridge.up.weight"):
+                if wk not in sd:
+                    raise ValueError(f"V7 controller missing wrapup tensor {wk!r}")
+            wn = sd["wrapup_bridge.norm.weight"]
+            wd = sd["wrapup_bridge.down.weight"]
+            wg = sd["wrapup_bridge.act_gate.weight"]
+            wt = sd["wrapup_bridge.tau_mod"]
+            wu = sd["wrapup_bridge.up.weight"]
+            if tuple(wn.shape) != (D,) or wd.ndim != 2 or wd.shape[1] != D or wd.shape[0] < 1:
+                raise ValueError("V7 controller wrapup_bridge norm/down shape mismatch")
+            R_w = int(wd.shape[0])
+            if tuple(wg.shape) != (R_w, D) or tuple(wt.shape) != (4, R_w) or tuple(wu.shape) != (D, R_w):
+                raise ValueError("V7 controller wrapup_bridge act_gate/tau_mod/up shape mismatch")
             self.wrapup = {
-                "norm_w": sd["wrapup_bridge.norm.weight"].to(device=self.dev, dtype=torch.float32).contiguous(),
-                "down_w": sd["wrapup_bridge.down.weight"].to(device=self.dev, dtype=torch.float32).contiguous(),
-                "gate_w": sd["wrapup_bridge.act_gate.weight"].to(device=self.dev, dtype=torch.float32).contiguous(),
-                "tau_mod": sd["wrapup_bridge.tau_mod"].to(device=self.dev, dtype=torch.float32).contiguous(),
-                "up_w": sd["wrapup_bridge.up.weight"].to(device=self.dev, dtype=torch.float32).contiguous(),
+                "norm_w": wn.to(device=self.dev, dtype=torch.float32).contiguous(),
+                "down_w": wd.to(device=self.dev, dtype=torch.float32).contiguous(),
+                "gate_w": wg.to(device=self.dev, dtype=torch.float32).contiguous(),
+                "tau_mod": wt.to(device=self.dev, dtype=torch.float32).contiguous(),
+                "up_w": wu.to(device=self.dev, dtype=torch.float32).contiguous(),
             }
+
+        def _check_proj(phys: int, sub_n: str, proj_n: str, in_d: int, out_d: int, tag: str, kind_range: str) -> None:
+            if layers is not None:
+                if not 0 <= phys < len(layers):
+                    raise ValueError(f"V6/V7 controller {tag}: layer index {phys} out of range 0..{len(layers) - 1}")
+                if cfg_vl is not None:
+                    coda_s = cfg_vl.n_prelude + cfg_vl.n_core
+                    if kind_range == "core" and not (cfg_vl.n_prelude <= phys < coda_s):
+                        raise ValueError(f"V6/V7 controller {tag}: layer {phys} outside Core range {cfg_vl.n_prelude}..{coda_s - 1}")
+                    if kind_range == "coda" and not (coda_s <= phys < cfg_vl.n_total):
+                        raise ValueError(f"V6/V7 controller {tag}: layer {phys} outside Coda range {coda_s}..{cfg_vl.n_total - 1}")
+                sub = getattr(layers[phys], sub_n, None)
+                proj = getattr(sub, proj_n, None)
+                if proj is None:
+                    raise ValueError(f"V6/V7 controller {tag}: layer {phys}.{sub_n}.{proj_n} is None")
+                if hasattr(proj, "in_features") and in_d != int(proj.in_features):
+                    raise ValueError(f"V6/V7 controller {tag}: lora_A in_features {in_d} != {proj.in_features}")
+                if hasattr(proj, "out_features") and out_d != int(proj.out_features):
+                    raise ValueError(f"V6/V7 controller {tag}: lora_B out_features {out_d} != {proj.out_features}")
+
+        # Collect all physical layer indices referenced in overlay keys (not capped at 128)
+        import re as _re
+        ref_phys = set()
+        for k in sd:
+            m = _re.match(r"^(?:coda_overlays\.coda|deep_overlays\.core|mole_overlays\.mole)_(-?\d+)_", k)
+            if m:
+                idx_p = int(m.group(1))
+                if idx_p < 0 or (layers is not None and idx_p >= len(layers)):
+                    raise ValueError(f"V6/V7 controller {k}: layer index {idx_p} out of range")
+                ref_phys.add(idx_p)
+        scan_phys = sorted(ref_phys)
 
         # Pack CodaEntryLoRA (shared by V6 & V7, alpha = 16.0)
         self.coda_layers: dict[int, dict[str, dict[str, torch.Tensor | float]]] = {}
-        for phys in range(128):
+        for phys in scan_phys:
             dl: dict[str, dict] = {}
             for sub_n, proj_n, short in _PROJ_MAP:
                 pref = f"coda_overlays.coda_{phys}_{sub_n}_{proj_n}"
-                if f"{pref}.lora_A" in sd:
+                if any(f"{pref}.{s}" in sd for s in ("lora_A", "lora_B", "tau_gate")):
+                    for s in ("lora_A", "lora_B", "tau_gate"):
+                        if f"{pref}.{s}" not in sd:
+                            raise ValueError(f"V6/V7 controller {pref}: missing {s}")
                     la = sd[f"{pref}.lora_A"].to(device=self.dev, dtype=torch.float32).contiguous()
                     lb = sd[f"{pref}.lora_B"].to(device=self.dev, dtype=torch.float32).contiguous()
                     tg = sd[f"{pref}.tau_gate"].to(device=self.dev, dtype=torch.float32).contiguous()
+                    if la.ndim != 2 or lb.ndim != 2 or la.shape[0] < 1 or lb.shape[1] != la.shape[0]:
+                        raise ValueError(f"V6/V7 controller {pref}: invalid LoRA shapes {tuple(la.shape)}, {tuple(lb.shape)}")
+                    if tuple(tg.shape) != (4, la.shape[0]):
+                        raise ValueError(f"V6/V7 controller {pref}: tau_gate shape {tuple(tg.shape)}, expected (4, {la.shape[0]})")
+                    _check_proj(phys, sub_n, proj_n, int(la.shape[1]), int(lb.shape[0]), pref, "coda")
                     dl[short] = {"A": la, "B": lb, "tg": tg, "scale": 16.0 / math.sqrt(float(la.shape[0]))}
             if dl:
                 self.coda_layers[phys] = dl
@@ -83,26 +160,42 @@ class PackedV6V7Controller:
         # Pack Core Overlays: supports V6 `deep_overlays` (p_idx >= 2), V7 `mole_overlays` (p_idx >= 1), or both
         self.deep_layers: dict[int, dict[str, dict]] = {}
         self.mole_layers: dict[int, dict[str, dict]] = {}
-        for phys in range(128):
+        for phys in scan_phys:
             dl_deep = {}
             dl_mole = {}
             for sub_n, proj_n, short in _PROJ_MAP:
                 pref_d = f"deep_overlays.core_{phys}_{sub_n}_{proj_n}"
-                if f"{pref_d}.lora_A" in sd:
+                if any(f"{pref_d}.{s}" in sd for s in ("lora_A", "lora_B", "tau_gate")):
+                    for s in ("lora_A", "lora_B", "tau_gate"):
+                        if f"{pref_d}.{s}" not in sd:
+                            raise ValueError(f"V6/V7 controller {pref_d}: missing {s}")
                     la = sd[f"{pref_d}.lora_A"].to(device=self.dev, dtype=torch.float32).contiguous()
                     lb = sd[f"{pref_d}.lora_B"].to(device=self.dev, dtype=torch.float32).contiguous()
                     tg = sd[f"{pref_d}.tau_gate"].to(device=self.dev, dtype=torch.float32).contiguous()
+                    if la.ndim != 2 or lb.ndim != 2 or la.shape[0] < 1 or lb.shape[1] != la.shape[0]:
+                        raise ValueError(f"V6/V7 controller {pref_d}: invalid LoRA shapes {tuple(la.shape)}, {tuple(lb.shape)}")
+                    if tuple(tg.shape) != (4, la.shape[0]):
+                        raise ValueError(f"V6/V7 controller {pref_d}: tau_gate shape {tuple(tg.shape)}, expected (4, {la.shape[0]})")
+                    _check_proj(phys, sub_n, proj_n, int(la.shape[1]), int(lb.shape[0]), pref_d, "core")
                     dl_deep[short] = {"A": la, "B": lb, "tg": tg, "scale": 16.0 / math.sqrt(float(la.shape[0]))}
                 pref_m = f"mole_overlays.mole_{phys}_{sub_n}_{proj_n}"
-                if f"{pref_m}.lora_A" in sd:
+                if any(f"{pref_m}.{s}" in sd for s in ("lora_A", "lora_B", "router_w", "router_phi")):
+                    for s in ("lora_A", "lora_B", "router_w", "router_phi"):
+                        if f"{pref_m}.{s}" not in sd:
+                            raise ValueError(f"V7 controller {pref_m}: missing {s}")
                     la = sd[f"{pref_m}.lora_A"].to(device=self.dev, dtype=torch.float32).contiguous()
                     lb = sd[f"{pref_m}.lora_B"].to(device=self.dev, dtype=torch.float32).contiguous()
                     rw = sd[f"{pref_m}.router_w"].to(device=self.dev, dtype=torch.float32).contiguous()
                     rp = sd[f"{pref_m}.router_phi"].to(device=self.dev, dtype=torch.float32).contiguous()
-                    rk = int(la.shape[1])
+                    if la.ndim != 3 or lb.ndim != 3 or la.shape[0] < 1 or la.shape[1] < 1:
+                        raise ValueError(f"V7 controller {pref_m}: invalid MoLE shapes {tuple(la.shape)}, {tuple(lb.shape)}")
+                    K_m, rk, in_m = int(la.shape[0]), int(la.shape[1]), int(la.shape[2])
+                    if lb.shape[0] != K_m or lb.shape[2] != rk or tuple(rw.shape) != (K_m, in_m) or tuple(rp.shape) != (4, K_m):
+                        raise ValueError(f"V7 controller {pref_m}: MoLE shape mismatch")
+                    _check_proj(phys, sub_n, proj_n, in_m, int(lb.shape[1]), pref_m, "core")
                     dl_mole[short] = {
                         "A": la, "B": lb, "rw": rw, "rp": rp,
-                        "top_k": min(2, int(la.shape[0])),
+                        "top_k": min(2, K_m),
                         "scale": 12.0 / math.sqrt(float(rk)),
                     }
             if dl_deep:
@@ -111,26 +204,26 @@ class PackedV6V7Controller:
                 self.mole_layers[phys] = dl_mole
 
         self._phi_cache: dict[int, torch.Tensor] = {
-            p: phi_causal(p, self.dev, torch.float32) for p in range(1, 12)
+            p: phi_causal(p, self.dev, torch.float32) for p in (1, 2, 3)
         }
 
     def phi(self, p_idx: int) -> torch.Tensor:
-        p = int(p_idx)
-        if p not in self._phi_cache:
-            self._phi_cache[p] = phi_causal(p, self.dev, torch.float32)
-        return self._phi_cache[p]
+        return self._phi_cache[min(max(int(p_idx), 1), 3)]
 
     @classmethod
-    def from_dir(cls, model_dir, device, rms_eps: float = 1e-6) -> "PackedV6V7Controller | None":
+    def from_dir(cls, model_dir, device, rms_eps: float = 1e-6,
+                 hidden_size: int | None = None, layers=None, cfg_vl=None) -> "PackedV6V7Controller | None":
         if model_dir is None:
             return None
         from safetensors.torch import load_file
         p7 = Path(model_dir) / V7_CTRL_FILE
         if p7.exists():
-            return cls("v7", load_file(str(p7), device="cpu"), device, rms_eps=rms_eps)
+            return cls("v7", load_file(str(p7), device="cpu"), device, rms_eps=rms_eps,
+                       hidden_size=hidden_size, layers=layers, cfg_vl=cfg_vl)
         p6 = Path(model_dir) / V6_CTRL_FILE
         if p6.exists():
-            return cls("v6", load_file(str(p6), device="cpu"), device, rms_eps=rms_eps)
+            return cls("v6", load_file(str(p6), device="cpu"), device, rms_eps=rms_eps,
+                       hidden_size=hidden_size, layers=layers, cfg_vl=cfg_vl)
         return None
 
     def mod_anchor(self, v1: torch.Tensor, pass_idx: int) -> torch.Tensor:

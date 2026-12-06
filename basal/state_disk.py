@@ -209,7 +209,7 @@ def weights_identity(model_dir):
     h = hashlib.sha256()
     indexes = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
     for name in ("config.json", "basal.json", *indexes, VARLOOP_CONFIG_FILE, PASS2_LORA_CONFIG,
-                 CORE_GATE_HEAD_CONFIG, "u1a16_gauge_meta.json"):
+                 CORE_GATE_HEAD_CONFIG, "u1a16_gauge_meta.json", "NVFP4_AMAX.json"):
         f = md / name
         h.update(name.encode() + b"\0" + (f.read_bytes() if f.is_file() else b"-") + b"\0")
     # The shards an index names are the files transformers loads, and they may sit in a subfolder: a tensor changed in
@@ -246,9 +246,19 @@ def state_signature(model_dir, options, device=None):
     gpu = None
     if device is not None and torch.device(device).type == "cuda":
         gpu = [torch.cuda.get_device_name(device), list(torch.cuda.get_device_capability(device))]
+    try:
+        import triton
+        triton_ver = getattr(triton, "__version__", None)
+    except ImportError:
+        triton_ver = None
+    try:
+        import torchao
+        torchao_ver = getattr(torchao, "__version__", None)
+    except ImportError:
+        torchao_ver = None
     payload = {"format": FORMAT, "weights": weights_identity(model_dir), "options": options, "basal": __version__,
                "torch": torch.__version__, "cuda": torch.version.cuda, "transformers": transformers.__version__,
-               "gpu": gpu}
+               "triton": triton_ver, "torchao": torchao_ver, "gpu": gpu}
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
 
 
@@ -703,11 +713,27 @@ class DiskTier:
                 ev.record(s)
         return list(zip(dst[0::2], dst[1::2])), ev
 
+    def _file_size(self, kv, tokens):
+        """Exact byte size on disk (8-byte length prefix + padded JSON header + raw tensor bytes)."""
+        header, offset = {}, 0
+        for i, (k, v) in enumerate(kv):
+            for x, t in ((f"k.{i}", k), (f"v.{i}", v)):
+                nbytes = t.numel() * t.element_size()
+                dt = DTYPES[t.dtype] if hasattr(t, "dtype") and t.dtype in DTYPES else "BF16"
+                shape = list(t.shape) if hasattr(t, "shape") else [t.numel()]
+                header[x] = {"dtype": dt, "shape": shape, "data_offsets": [offset, offset + nbytes]}
+                offset += nbytes
+        header["__metadata__"] = self._meta(len(kv), tokens, ["0" * 64] * (2 * len(kv)))
+        raw = json.dumps(header, separators=(",", ":")).encode()
+        raw_len = len(raw) + (-len(raw) % 8)
+        return 8 + raw_len + offset
+
     def save(self, key, kv, tokens, replaces=None):
         """Queues a state for writing (per layer (K, V) [kv heads, tokens, head size]) as host copies; False when the
         write is dropped (the arena or the queue full, or the tier closed): the file it would replace is kept.
         replaces: the key of a state this one extends; its file goes once this one is written."""
         size = sum(-(-t.numel() * t.element_size() // ALIGN) * ALIGN for k, v in kv for t in (k, v))
+        file_size = self._file_size(kv, tokens)
         with self.lock:
             if self.closed:
                 self.write_drops += 1
@@ -722,7 +748,7 @@ class DiskTier:
                 if replaces is not None and replaces != key:
                     self.also.setdefault(key, set()).add(replaces)
                 return True
-            if size > self.budget - self.others_fixed:
+            if file_size > self.budget - self.others_fixed:
                 # (written, it would be evicted at once, every time it is computed again: the budget less the other
                 # signatures' files no eviction removes)
                 self.write_drops += 1
@@ -941,6 +967,8 @@ class DiskTier:
         that fails a content check is removed by the writer, one gone or not this user's any more is forgotten, so
         that it is written again, one unreadable for another reason kept)."""
         with self.lock:
+            if self.closed:
+                return None
             e = self.entries.get(key)
             if e is None:
                 return None
@@ -974,6 +1002,8 @@ class DiskTier:
         skip are left out (ones the caller found unusable: the next best is then a shorter one)."""
         t = np.asarray(tokens, dtype=np.int64)
         with self.lock:
+            if self.closed:
+                return None
             for h in reversed(blocks):
                 keys = [k for k in self.index.get(h) or () if k not in skip]
                 if not keys:
@@ -1023,6 +1053,8 @@ class DiskTier:
         self.queue.put(None)
         self.thread.join()
         self._close_fds()
+        self.arena = None
+        self.keyfn = self.blocksfn = self.check = None
 
     def stats(self, blocking=True):
         """A snapshot of the counters; nonblocking readers get the last one while the index is busy."""

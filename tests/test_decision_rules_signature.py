@@ -493,12 +493,17 @@ def test_varloop_resolved_signature_tracks_auto_defaults_w4a16_and_env(tmp_path,
     assert "varloop_options" in dr.signature_diff(sig_zero, sig_auto_off)
     assert "quant" in dr.signature_diff(sig_zero, sig_auto_off)
 
-    # VARLOOP_WORKSET=0 changes varloop_options
+    # On MoE md_v6 WorkSet is inert (always False), while disabling a live V6 option changes varloop_options
     monkeypatch.setenv("VARLOOP_WORKSET", "0")
     sig_ws0 = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6)))
-    assert dr.signature_diff(sig_zero, sig_ws0) == ["varloop_options"]
     assert sig_ws0["varloop_options"]["workset"] is False
+    assert dr.signature_diff(sig_zero, sig_ws0) == []
     monkeypatch.delenv("VARLOOP_WORKSET")
+    monkeypatch.setenv("VARLOOP_POSTCODA_CLEAN_CD", "0")
+    sig_cd0 = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6)))
+    assert dr.signature_diff(sig_zero, sig_cd0) == ["varloop_options"]
+    assert sig_cd0["varloop_options"]["postcoda_clean_cd"] == 0.0
+    monkeypatch.delenv("VARLOOP_POSTCODA_CLEAN_CD")
 
     # #1006 no-op invariants:
     # (a) --varloop-auto off on non-VarLoop model leaves signature unchanged

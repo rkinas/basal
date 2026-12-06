@@ -67,8 +67,9 @@ def patch():
         cfg = self.get_hf_config()
         n = audio_tokens(audio_len, getattr(processor.feature_extractor, "audio_samples_per_token", 640),
                          processor.audio_seq_length)
+        boa = cfg.boa_token_id if hasattr(cfg, "boa_token_id") else cfg.boa_token_index
         eoa = cfg.eoa_token_id if hasattr(cfg, "eoa_token_id") else cfg.eoa_token_index
-        ids = [cfg.boa_token_id] + [processor.audio_token_id] * n + [eoa]
+        ids = [boa] + [processor.audio_token_id] * n + [eoa]
         return PromptUpdateDetails.select_token_id(ids, processor.audio_token_id)
 
     model.__init__, info.get_audio_repl = __init__, get_audio_repl

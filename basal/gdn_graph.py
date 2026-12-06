@@ -42,6 +42,7 @@ import json
 import os
 import re
 import sys
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -53,10 +54,10 @@ from . import adapter as adapter_module
 from . import fp8block
 from .blockquant import fuse
 from .fp8block import E4M3, FP8_MAX
-from .engine import (FP8_FAST_ACCUM, GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention,
+from .engine import (FP8_FAST_ACCUM, GraphBackend, MPSBackend, PREFILL, Refused, StateCache, _copy_same, _varlen_attention,
                      compact_refused, compile_set, compile_untimed, compiled_calls_beside_compiles, fix_dynamic_rope,
-                     fp8_refused, graph_memory_bytes, modelopt_refused, mps_host_tables, persist_compile_cache,
-                     rope_length_refused, set_attention, torch_varlen_available)
+                     fp8_refused, graph_memory_bytes, modelopt_refused, mps_host_tables, one_way_refused,
+                     persist_compile_cache, refuse_looped, rope_length_refused, set_attention, torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
@@ -502,23 +503,33 @@ def kept_fla_configs():
     return home / ".cache" / "basal" / "fla" / f"{gpu}-{fla.__version__}.json"
 
 
+_KEEP_LOCK = threading.Lock()
+
+
 def _keep(tuner, tuners, path):
     """After tuner times a new key, write every autotuner's picks to path (a temporary file renamed over it: never a
     half-written table), so the next start takes them (fla_pin). A failed write leaves the start as it is."""
     run = tuner.run
+    if getattr(run, "_basal_keep", False):
+        return
 
     def kept(*args, **kwargs):
         n = len(tuner.cache)
         out = run(*args, **kwargs)
         if len(tuner.cache) != n:
-            try:
-                path.parent.mkdir(parents=True, exist_ok=True)
-                tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-                tmp.write_text(json.dumps(_table(tuners), indent=1, sort_keys=True), encoding="utf-8")
-                os.replace(tmp, path)
-            except OSError:
-                pass
+            with _KEEP_LOCK:
+                tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp.write_text(json.dumps(_table(tuners), indent=1, sort_keys=True), encoding="utf-8")
+                    os.replace(tmp, path)
+                except OSError:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return out
+    kept._basal_keep = True
     tuner.run = kept
 
 
@@ -1117,8 +1128,15 @@ class GDNGraphBackend(GraphBackend):
                  fp8_experimental=False,
                  state_cache_match="prefix", llama_graph="off", varloop_passes=None, varloop_exit_tau=None,
                  varloop_contrast_omega=None, varloop_auto="auto"):
+        mode_name = "mps" if self.KIND == "mps" else "graph"
+        refuse_looped(model_dir, mode_name)
+        why_ow = one_way_refused(model_dir, mode_name)
+        if why_ow:
+            raise Refused(why_ow)
         if state_cache_match != "prefix":
             raise ValueError("--state-cache-match whole requires the attention graph backend")
+        self._superseded_lock = threading.Lock()
+        self._superseded = {}
         # (fp8_scaling .. quant_load: GraphBackend's quantisation options, which basal-serve passes to every graph
         # engine; of them FP8 (--mode fp8) runs here, with fp8_bf16_layers, the others are refused. fp8_experimental:
         # --fp8-experimental on, FP8 at a shape that has not passed its gate.
@@ -1209,7 +1227,6 @@ class GDNGraphBackend(GraphBackend):
             self.fwd_c = self.net.forward_compact
         self.merged, self.lean, self.flex = len(self.net.args), None, False
         self.shared = shared
-        import threading
         self._launch = threading.Lock()
         self._wrows = {}
         if batches == "fine":
@@ -1598,11 +1615,13 @@ class GDNGraphBackend(GraphBackend):
 
     CONTINUE_MAX = 8192  # most new tokens a cached state is continued by (beyond: the whole state runs again)
     _superseded = None  # key -> the cached entry its state extends, whose continuation ran out of memory
+    _superseded_lock = threading.Lock()
 
     def _replaced(self, key):
         """The cached entry the state of `key` replaces when stored: the one its continuation ran out of memory on
         (_extend_states), as a continued state replaces it; else None."""
-        return None if not self._superseded else self._superseded.pop(key, None)
+        with self._superseded_lock:
+            return None if not self._superseded else self._superseded.pop(key, None)
 
     def _extend_states(self, units, keys, hits):
         """A request state that begins with a whole cached one (a growing agent trace or chat history): its new tokens
@@ -1644,9 +1663,10 @@ class GDNGraphBackend(GraphBackend):
                 # request failing where it would pass without --state-cache-gb. Not a prefix hit (get counted the
                 # miss), and the state computed again replaces the entry it extends, as a continued one does
                 del kv, st
-                if self._superseded is None:
-                    self._superseded = {}
-                self._superseded[key] = old
+                with self._superseded_lock:
+                    if self._superseded is None:
+                        self._superseded = {}
+                    self._superseded[key] = old
                 continue
             self.state_cache.prefix_hit()
             new = ([(torch.cat([ke, kn[0]], 1), torch.cat([ve, vn[0]], 1)) for (ke, ve), (kn, vn) in zip(e[:na], kv)]
@@ -1821,16 +1841,24 @@ class GDNGraphBackend(GraphBackend):
                 self.state_cache.put(key, self._entry(kv, st, 0, P), tokens=t[:P], replaces=self._replaced(key))
             if last_root is not None:
                 last_root.update(root=rk, kv=kv, st=st, h1=h1)
-        S = max(map(len, rows))
-        ids = np.full((len(rows), S), self.tok.pad_token_id, dtype=np.int64)
-        pos = np.zeros((len(rows), S), dtype=np.int64)
-        for j, ix in enumerate(rows):
-            ids[j, : len(ix)] = [t[i] for i in ix]
-            pos[j, : len(ix)] = [pp[i] for i in ix]
-            pos[j, len(ix):] = pp[ix[-1]] + 1 + np.arange(S - len(ix))
-        unit, plen = torch.zeros(len(rows), dtype=torch.long), torch.full((len(rows),), P, dtype=torch.long)
-        h2 = net.forward_suffix(dev(torch.from_numpy(ids)), dev(torch.from_numpy(pos)), dev(unit), dev(plen), kv, st)
-        return torch.stack([h1[c] if q is None else h2[q, c] for q, c in reads])
+        step = max(1, self.PASS2_KEYS // max(P, 1))
+        h2_rows = [None] * len(rows)
+        for s0 in range(0, len(rows), step):
+            part = rows[s0: s0 + step]
+            m = len(part)
+            S = max(map(len, part))
+            ids = np.full((m, S), self.tok.pad_token_id, dtype=np.int64)
+            pos = np.zeros((m, S), dtype=np.int64)
+            for j, ix in enumerate(part):
+                ids[j, : len(ix)] = [t[i] for i in ix]
+                pos[j, : len(ix)] = [pp[i] for i in ix]
+                pos[j, len(ix):] = pp[ix[-1]] + 1 + np.arange(S - len(ix))
+            unit = torch.zeros(m, dtype=torch.long)
+            plen = torch.full((m,), P, dtype=torch.long)
+            out = net.forward_suffix(dev(torch.from_numpy(ids)), dev(torch.from_numpy(pos)), dev(unit), dev(plen), kv, st)
+            for j in range(m):
+                h2_rows[s0 + j] = out[j]
+        return torch.stack([h1[c] if q is None else h2_rows[q][c] for q, c in reads])
 
 
 class GDNMPSBackend(GDNGraphBackend, MPSBackend):

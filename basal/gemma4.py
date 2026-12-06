@@ -47,7 +47,11 @@ import torch.nn.functional as F
 # (the math kernel: EagerBackend turns the others off for Gemma 4), "efficient" / "cudnn" = that SDPA kernel with the
 # mask, "fa3" / "fa4" = a FlashAttention varlen kernel over the rows' real queries and keys (causal, aligned at each
 # row's end, the sliding window as its left window)
-SDPA_KERNELS = {"sdpa": None, "efficient": "EFFICIENT_ATTENTION", "cudnn": "CUDNN_ATTENTION"}
+SDPA_KERNELS = {"sdpa": "MATH", "efficient": "EFFICIENT_ATTENTION", "cudnn": "CUDNN_ATTENTION"}
+
+
+class _OptionBlocksError(ValueError, AssertionError):
+    """Raised when an option_isolation prompt lacks its OptionIds blocks (never stripped under -O)."""
 
 
 def _fa3(q, k, v, cu_q, cu_k, max_q, max_k, scale, window):
@@ -247,16 +251,21 @@ class Gemma4Forward:
         (segment ids, option tokens) [B, S] of whole prompts with isolated options: causal in token order, no option
         token sees another option's, the window over the shared positions."""
         sliding = t == "sliding_attention"
-        d = qpos[:, :, None] - pos[:, None, :]
         if iso is not None:
             seg, opt = iso
             i = torch.arange(pos.shape[1], device=pos.device)
             m = (i[:, None] >= i[None, :])[None] & valid[:, None, :]
             m = m & ~(opt[:, :, None] & opt[:, None, :] & (seg[:, :, None] != seg[:, None, :]))
             if sliding:
-                m = m & (d < self.window)
+                m = m & ((qpos[:, :, None] - pos[:, None, :]) < self.window)
             return (m | (i[:, None] == i[None, :])[None])[:, None]
-        m = d >= 0
+        if sliding:
+            d = qpos[:, :, None] - pos[:, None, :]
+            m = d >= 0
+            diag = d == 0
+        else:
+            m = qpos[:, :, None] >= pos[:, None, :]
+            diag = qpos[:, :, None] == pos[:, None, :]
         block = None
         if qblk is not None and t in self.block_types:
             block = (qblk[:, :, None] == qblk[:, None, :]) & (qblk[:, :, None] >= 0)
@@ -266,9 +275,9 @@ class Gemma4Forward:
             m = m & (d < self.window)
         if block is not None and self.unified_blocks:
             m = m | block  # unified: the whole image, past the window too
-        m = m & (valid[:, None, :] | (d == 0))
+        m = m & (valid[:, None, :] | diag)
         if two_way and not sliding:
-            m = valid[:, None, :] | (d == 0)
+            m = valid[:, None, :] | diag
         if kc is not None:  # (comparisons, not distances: over an 82k-token state those were 1.3 GB of int64)
             kq = kc[:, None, :]
             mc = (kq >= 0) & (kq <= qpos[:, :, None])
@@ -331,7 +340,7 @@ class Gemma4Forward:
             if split or B * Sq * Lk > self.ATTN_PAIRS or B * Lk * H * d * k.element_size() * 2 > self.KV_BYTES:
                 with sdpa_kernel([getattr(SDPBackend, name)]) if name else nullcontext():
                     return self._split(a, q, k, v, mask)
-            gqa = name is None
+            gqa = name in (None, "MATH")
             if not gqa:  # the memory-efficient and cuDNN kernels take no enable_gqa: keys and values per query head,
                 # copied (an expanded, zero-stride view gives the memory-efficient kernel wrong attention at query
                 # lengths = 1 mod 32: pytorch/pytorch#191937, the 7 Oct case)
@@ -560,7 +569,8 @@ class Gemma4Forward:
         seg, pos = [], []
         for p in prompts:
             bl = list(getattr(p, "blocks", ()))
-            assert len(bl) >= 4 and sum(bl) == len(p), "an OptionIds row without its blocks"
+            if len(bl) < 4 or sum(bl) != len(p):
+                raise _OptionBlocksError("an OptionIds row without its blocks")
             P, n, longest = bl[0], len(bl) - 2, max(bl[1:-1])
             s = [0] * P + [k + 1 for k in range(n) for _ in range(bl[k + 1])] + [n + 1] * bl[-1]
             q = list(range(P)) + [P + i for b in bl[1:-1] for i in range(b)] + [P + longest + i for i in range(bl[-1])]

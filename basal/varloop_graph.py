@@ -306,10 +306,11 @@ class VarLoopLlamaGraph:
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
         self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size,
                                                    has_adapter=has_adapter)  # (not read under --adapter)
-        self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt)
+        self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt, layers=self.layers, cfg_vl=self.cfg_vl)
         self.v6v7 = None
         self.uses_v6v7_operating_point = False
         self.resolved_quant = None
+        self.exit_stats_file = _os.environ.get("VARLOOP_EXIT_STATS_FILE", "").strip()
 
         # What stays bf16 when the body is quantised (the varloop_gates always do):
         # - INT8 / Block-FP8: the first `fp8_bf16_layers` layers and every Coda layer (>= coda_start).
@@ -700,6 +701,8 @@ class VarLoopLlamaGraph:
                               step, last_kv, last_ro, between, kv_only=kv_only)
 
     def signature_options(self) -> dict | None:
+        if self.contrast_omega <= 0.0 or self.num_passes <= 1:
+            return None
         opts = {}
         if self._cd_kw["cd_ref"] != "first":
             opts["cd_ref"] = self._cd_kw["cd_ref"]
@@ -818,6 +821,7 @@ class VarLoopLlamaGraph:
                                    step, last_kv, last_ro, None)[:, 0]
             rows_w, col_idx, pad_m = readout.rows(lids)
             p_out = CodeReadout.probs_of(readout.logits(h_out, rows_w), col_idx, pad_m)
+            _dump_exit_stats(self)
             return h_out, p_out, passes_used
 
         h1 = self._run_coda(h_core, 1, cos, sin, {}, {"splitk": True}, None, None, ro, tw,
@@ -827,6 +831,8 @@ class VarLoopLlamaGraph:
         p1 = CodeReadout.probs_of(readout.logits(h1, rows_w), col_idx, pad_m)
         if T <= 1:
             self.last_exit_stats = {"exited": B, "deep": 0, "mean_passes": 1.0, "mode": "coda_lens"}
+            _count_exits(self.exit_totals, B, 0)
+            _dump_exit_stats(self)
             return h1, p1, passes_used
 
         conf1 = p1.max(dim=-1).values
@@ -841,6 +847,7 @@ class VarLoopLlamaGraph:
         }
         _count_exits(self.exit_totals, B - n_deep, n_deep)
         if n_deep == 0:
+            _dump_exit_stats(self)
             return h1, p1, passes_used
 
         idx = need_deep.nonzero(as_tuple=False).squeeze(-1)
@@ -866,6 +873,7 @@ class VarLoopLlamaGraph:
         out_p = p1.clone()
         out_p[idx] = p_deep
         passes_used[idx] = T
+        _dump_exit_stats(self)
         return out_h, out_p, passes_used
 
     @torch.no_grad()
@@ -927,6 +935,7 @@ class VarLoopLlamaGraph:
                                       step, last_kv, last_ro, None)[0]
                 h_out = h_ro[slots_t]
                 p_out = CodeReadout.probs_of(readout.logits(h_out, rows_w), col_idx, pad_m)
+                _dump_exit_stats(self)
                 return h_out, p_out, passes_used
             all_disjoint = all(len(packs[k][4]) == 1 and len(set(packs[k][3])) == 1 for k in idx)
             if n_deep == N and (self.contrast_omega <= 0.0 or all_disjoint):
@@ -949,6 +958,7 @@ class VarLoopLlamaGraph:
                 h_out = h_ro[slots_t]
                 p_out = CodeReadout.probs_of(readout.logits(h_out, rows_w), col_idx, pad_m)
                 passes_used.fill_(T)
+                _dump_exit_stats(self)
                 return h_out, p_out, passes_used
             # Mixed flat batch (or shared-prefix SOAM with LoopCD omega > 0): compact hard units/branches for Passes 2..T!
             # When contrast_omega > 0 on shared-prefix units, split each hard branch into its own independent
@@ -988,7 +998,7 @@ class VarLoopLlamaGraph:
                                 [t_u[i] for i in local_keep], [pp_u[i] for i in local_keep],
                                 [0] * len(local_keep), [old_to_new[last_u[j]]], [-1],
                             ))
-                            sub_pk.two_way = bool(getattr(pk, "two_way", False))
+                            sub_pk.two_way = False if len(par_u) > 1 else bool(getattr(pk, "two_way", False))
                             sub_pk.bidir = int(getattr(pk, "bidir", 0))
                             sub_packs.append(sub_pk)
                             deep_pack_gates.append(p_gate[p_off + j])
@@ -1056,6 +1066,7 @@ class VarLoopLlamaGraph:
                                       step, last_kv, last_ro, None)[0]
                 h_out = h_ro[slots_t]
                 p_out = CodeReadout.probs_of(readout.logits(h_out, rows_w), col_idx, pad_m)
+                _dump_exit_stats(self)
                 return h_out, p_out, passes_used
             # Mixed SOAM trie (easy + hard branches share a prefix): run Coda 1 for easy (if any) & Coda T for hard!
             h_deep_ro = self._run_coda(sub_h, T, sub_cos, sub_sin, sub_meta_all, sub_meta_ro, None, None,
@@ -1070,6 +1081,7 @@ class VarLoopLlamaGraph:
                 out_h = h1_ro[slots_t].clone()
                 out_h[deep_idx_t] = h_deep_out
             out_p = CodeReadout.probs_of(readout.logits(out_h, rows_w), col_idx, pad_m)
+            _dump_exit_stats(self)
             return out_h, out_p, passes_used
 
         h1_ro = self._run_coda(h_core, 1, cos, sin, meta_all, meta_ro, None, None, ro[None], tw,
@@ -1079,6 +1091,8 @@ class VarLoopLlamaGraph:
         p1 = CodeReadout.probs_of(readout.logits(h1, rows_w), col_idx, pad_m)
         if T <= 1:
             self.last_exit_stats = {"exited": N, "deep": 0, "mean_passes": 1.0, "mode": "coda_lens"}
+            _count_exits(self.exit_totals, N, 0)
+            _dump_exit_stats(self)
             return h1, p1, passes_used
 
         conf1 = p1.max(dim=-1).values
@@ -1093,6 +1107,7 @@ class VarLoopLlamaGraph:
         }
         _count_exits(self.exit_totals, N - n_deep, n_deep)
         if n_deep == 0:
+            _dump_exit_stats(self)
             return h1, p1, passes_used
 
         # Compact flat tokens to ONLY blocks needed by hard prompts (exact ancestor closure per unit!)
@@ -1176,6 +1191,7 @@ class VarLoopLlamaGraph:
         out_p = p1.clone()
         out_p[deep_idx_t] = p_deep
         passes_used[deep_idx_t] = T
+        _dump_exit_stats(self)
         return out_h, out_p, passes_used
 
 
@@ -1283,6 +1299,7 @@ def _postcoda_clean_cd(h_deep, h_p1, omega: float, thresh: float = 8.0):
 
 
 _EXITS = _threading.Lock()
+_EXIT_STATS_WRITE = _threading.Lock()
 
 
 def _count_exits(totals, exited, deep):
@@ -1295,21 +1312,22 @@ def _count_exits(totals, exited, deep):
 
 
 def _dump_exit_stats(graph_obj):
-    sf = getattr(getattr(graph_obj, "rt_cfg", None), "exit_stats_file", "")
+    sf = getattr(graph_obj, "exit_stats_file", "") or getattr(getattr(graph_obj, "rt_cfg", None), "exit_stats_file", "")
     if not sf:
         return
     try:
         dev = graph_obj.lm.norm.weight.device
-        with _EXITS:
-            payload = dict(graph_obj.exit_totals)
-        payload["u1_a16_stats"] = getattr(graph_obj, "u1_a16_stats", None)
-        if dev.type == "cuda":
-            payload["gpu_alloc_bytes"] = int(torch.cuda.memory_allocated(dev))
-            payload["gpu_peak_bytes"] = int(torch.cuda.max_memory_allocated(dev))
-        # (a temporary file of this process and thread: two writers never replace each other's half-written file)
-        tmp = f"{sf}.{_os.getpid()}.{_threading.get_ident()}.tmp"
-        _Path(tmp).write_text(_json.dumps(payload, indent=2))
-        _os.replace(tmp, sf)
+        with _EXIT_STATS_WRITE:
+            with _EXITS:
+                payload = dict(graph_obj.exit_totals)
+            payload["u1_a16_stats"] = getattr(graph_obj, "u1_a16_stats", None)
+            if dev.type == "cuda":
+                payload["gpu_alloc_bytes"] = int(torch.cuda.memory_allocated(dev))
+                payload["gpu_peak_bytes"] = int(torch.cuda.max_memory_allocated(dev))
+            # (a temporary file of this process and thread: two writers never replace each other's half-written file)
+            tmp = f"{sf}.{_os.getpid()}.{_threading.get_ident()}.tmp"
+            _Path(tmp).write_text(_json.dumps(payload, indent=2))
+            _os.replace(tmp, sf)
     except Exception as exc:
         if not getattr(graph_obj, "_exit_stats_warned", False):
             graph_obj._exit_stats_warned = True
@@ -1519,8 +1537,10 @@ class VarLoopGemma4Graph:
 
         dev = self.lm.embed_tokens.weight.device
         dt = self.lm.embed_tokens.weight.dtype
+        self.dev = dev
         self.dtype = dt  # the activations' dtype, kept here: VARLOOP_U1_A16_EMBED replaces the embedding's weight
-        self.v6v7 = v67.PackedV6V7Controller.from_dir(model_dir, dev, rms_eps=self.cfg_vl.rms_eps)
+        self.v6v7 = v67.PackedV6V7Controller.from_dir(model_dir, dev, rms_eps=self.cfg_vl.rms_eps,
+                                                      hidden_size=cfg.hidden_size, layers=self.layers, cfg_vl=self.cfg_vl)
         self.rt_cfg = parse_varloop_runtime_config(default_v6=(self.v6v7 is not None), auto_mode=auto_mode)
         self.auto_mode = self.rt_cfg.auto_mode
         self._cd_kw = {
@@ -1568,7 +1588,7 @@ class VarLoopGemma4Graph:
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
         self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size,
                                                    has_adapter=has_adapter)  # (not read under --adapter)
-        self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt)
+        self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt, layers=self.layers, cfg_vl=self.cfg_vl)
         if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
                 and self.core_gate is not None and self.v6v7 is not None and self.num_passes > 1):
             self.exit_tau = 0.88
@@ -1597,12 +1617,15 @@ class VarLoopGemma4Graph:
         # the op's name is there in every build, so _attend asks this, and takes SDPA where it is False
         from .engine import torch_varlen_available
         self._fa2_ok = torch_varlen_available(torch.bfloat16) is None
-        # (WorkSet, PostCoda Clean CD and the pass-1 guard act from pass 2 on, WorkSet on dense models only: set where
-        # they do nothing, they turn neither the serving policy nor the signature)
+        # (WorkSet, PostCoda Clean CD and the pass-1 guard act from pass 2 on; WorkSet only on dense models when
+        # either exit_tau is None or core_gate is present: set where they do nothing, they turn neither policy nor sig)
+        self._workset_live = bool(
+            self.rt_cfg.workset and not self._has_moe and self.num_passes > 1
+            and (self.exit_tau is None or self.core_gate is not None)
+        )
         self.uses_v6v7_operating_point = bool(
-            self.v6v7 is not None or self.num_passes > 1 and (
-                (self.rt_cfg.workset and not self._has_moe)
-                or self.rt_cfg.postcoda_clean_cd > 0.0 or self.rt_cfg.p1_conf_guard > 0.0)
+            self.v6v7 is not None or self._workset_live or self.num_passes > 1 and (
+                self.rt_cfg.postcoda_clean_cd > 0.0 or self.rt_cfg.p1_conf_guard > 0.0)
         )
         self.needs_readout_for_guard = bool(self.rt_cfg.p1_conf_guard > 0.0 and self.num_passes > 1)
         if self.u1_a16_stats is not None:
@@ -1648,8 +1671,7 @@ class VarLoopGemma4Graph:
         without a graph then."""
         if not self._has_moe:
             return None
-        dev = self.lm.embed_tokens.weight.device
-        x = torch.empty((1, self.cfg.hidden_size), dtype=self.dtype, device=dev)
+        x = torch.empty((1, self.cfg.hidden_size), dtype=self.dtype, device=self.dev)
         for P, C in self.args:
             if not C.has_moe:
                 continue
@@ -1664,32 +1686,37 @@ class VarLoopGemma4Graph:
     def signature_options(self) -> dict | None:
         """Canonical sorted dict of active effective VarLoop settings for decision_rules signature, else None."""
         c = self.rt_cfg
+        ws_live = self._workset_live
+        post_cd_live = self.num_passes > 1 and c.postcoda_clean_cd > 0.0
+        p1_guard_live = self.num_passes > 1 and c.p1_conf_guard > 0.0
+        riccati_live = self.num_passes >= 3 and c.riccati_rho > 0.0
+        cd_live = self.contrast_omega > 0.0 and self.num_passes > 1
+        skip_pad_live = bool(c.skip_pad and self._has_moe)
+        fp8_exp_live = bool(c.fp8_experts and self.fp8_experts)
         active = (
             self.uses_v6v7_operating_point
             or self.u1_a16_stats is not None
             or c.taps
-            or c.riccati_rho > 0.0
+            or riccati_live
             or c.max_passes_override is not None
-            or c.fp8_experts
+            or fp8_exp_live
             or c.fast_kernels
-            or c.skip_pad
-            or c.cd_ref != "first"
-            or c.cd_outlier_thresh > 0.0
-            or c.cd_rms_match
+            or skip_pad_live
+            or (cd_live and (c.cd_ref != "first" or c.cd_outlier_thresh > 0.0 or c.cd_rms_match))
         )
         if not active:
             return None
         opts = {
-            "workset": c.workset,
-            "postcoda_clean_cd": c.postcoda_clean_cd,
-            "p1_conf_guard": c.p1_conf_guard,
+            "workset": ws_live,
+            "postcoda_clean_cd": c.postcoda_clean_cd if post_cd_live else 0.0,
+            "p1_conf_guard": c.p1_conf_guard if p1_guard_live else 0.0,
             "u1_a16_layers": self.u1_a16_stats["spec"] if self.u1_a16_stats else None,
             "u1_a16_embed": bool(self.u1_a16_stats["pack_emb"]) if self.u1_a16_stats else False,
-            "fp8_experts": c.fp8_experts,
+            "fp8_experts": fp8_exp_live,
             "fast_kernels": c.fast_kernels,
-            "skip_pad": c.skip_pad,
+            "skip_pad": skip_pad_live,
         }
-        if c.workset:
+        if ws_live:
             opts["workset_v2"] = c.workset_v2
             opts["workset_suffix"] = c.workset_suffix
             opts["workset_topk"] = c.workset_topk
@@ -1698,16 +1725,17 @@ class VarLoopGemma4Graph:
             opts["taps"] = True
             opts["taps_eta3"] = c.taps_eta3
             opts["taps_eta4"] = c.taps_eta4
-        if c.riccati_rho > 0.0:
+        if riccati_live:
             opts["riccati_rho"] = c.riccati_rho
         if c.max_passes_override is not None:
             opts["max_passes_override"] = c.max_passes_override
-        if c.cd_ref != "first":
-            opts["cd_ref"] = c.cd_ref
-        if c.cd_outlier_thresh > 0.0:
-            opts["cd_outlier_thresh"] = c.cd_outlier_thresh
-        if c.cd_rms_match:
-            opts["cd_rms_match"] = True
+        if cd_live:
+            if c.cd_ref != "first":
+                opts["cd_ref"] = c.cd_ref
+            if c.cd_outlier_thresh > 0.0:
+                opts["cd_outlier_thresh"] = c.cd_outlier_thresh
+            if c.cd_rms_match:
+                opts["cd_rms_match"] = True
         return opts
 
     @torch.no_grad()
@@ -1767,27 +1795,30 @@ class VarLoopGemma4Graph:
         _SLIDING37 = {1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 37, 38, 39, 40, 42, 43, 44, 45}
         mdir = _Path(model_dir)
         env_spec = self.rt_cfg.u1_a16_layers
+        pack_emb = self.rt_cfg.u1_a16_embed
+        spec = None
         if env_spec is not None:
-            spec = env_spec
-            if not spec or spec.lower() in ("off", "0", "none", "false"):
-                return None
+            if env_spec and env_spec.lower() not in ("off", "0", "none", "false"):
+                spec = env_spec
         else:
-            if self.rt_cfg.auto_mode == "off":
+            if self.rt_cfg.auto_mode != "off":
+                meta_p = mdir / "u1a16_gauge_meta.json"
+                if meta_p.exists():
+                    meta = _json.loads(meta_p.read_text(encoding="utf-8"))
+                    u1_from_meta = {int(x) for x in meta.get("u1_layers", ())}
+                    if u1_from_meta:
+                        if u1_from_meta == _OUTER17:
+                            spec = "outer17"
+                        elif u1_from_meta == _SLIDING37:
+                            spec = "sliding37"
+                        else:
+                            spec = ",".join(str(x) for x in sorted(u1_from_meta))
+        if spec is None:
+            if not pack_emb:
                 return None
-            meta_p = mdir / "u1a16_gauge_meta.json"
-            if not meta_p.exists():
-                return None
-            meta = _json.loads(meta_p.read_text(encoding="utf-8"))
-            u1_from_meta = {int(x) for x in meta.get("u1_layers", ())}
-            if not u1_from_meta:
-                return None
-            if u1_from_meta == _OUTER17:
-                spec = "outer17"
-            elif u1_from_meta == _SLIDING37:
-                spec = "sliding37"
-            else:
-                spec = ",".join(str(x) for x in sorted(u1_from_meta))
-        if spec == "outer17":
+            spec = "none"
+            u1_set = set()
+        elif spec == "outer17":
             u1_set = _OUTER17
         elif spec == "sliding37":
             u1_set = _SLIDING37
@@ -1801,7 +1832,6 @@ class VarLoopGemma4Graph:
             where = "VARLOOP_U1_A16_LAYERS" if env_spec is not None else str(mdir / "u1a16_gauge_meta.json")
             raise ValueError(f"{where}: W4A16 layers {bad} are not layers of this model (0..{len(self.layers) - 1}); "
                              "name layers it has, or set VARLOOP_U1_A16_LAYERS=off to serve them unpacked")
-        pack_emb = self.rt_cfg.u1_a16_embed
         dev = self.lm.norm.weight.device
         r_mat = u1a.get_had16_3_matrix(dev, torch.float32)
 
@@ -1942,7 +1972,7 @@ class VarLoopGemma4Graph:
             tmp_p = None
             try:
                 cache_root.mkdir(parents=True, exist_ok=True)
-                tmp_p = user_cache_p.with_name(f".{user_cache_p.name}.{_os.getpid()}.tmp")
+                tmp_p = user_cache_p.with_name(f".{user_cache_p.name}.{_os.getpid()}.{_threading.get_ident()}.tmp")
                 _st_save(to_save, str(tmp_p), metadata=expected_meta)
                 _os.chmod(tmp_p, _new_file_mode(cache_root))  # (safetensors writes 0o600)
                 _os.replace(tmp_p, user_cache_p)
@@ -3057,6 +3087,8 @@ class VarLoopGemma4Graph:
         p1 = CodeReadout.probs_of(readout.logits(h1, rows_w), col_idx, pad_m)
         if T <= 1:
             self.last_exit_stats = {"exited": B, "deep": 0, "mean_passes": 1.0, "mode": "coda_lens"}
+            _count_exits(self.exit_totals, B, 0)
+            _dump_exit_stats(self)
             return h1, p1, passes_used
 
         conf1 = p1.max(dim=-1).values

@@ -58,15 +58,33 @@ class PackedPass2LoRA:
         ("mlp", "down_proj", "down"),
     )
 
-    def __init__(self, meta: dict, sd: dict, device, dtype: torch.dtype):
+    def __init__(self, meta: dict, sd: dict, device, dtype: torch.dtype, layers=None, cfg_vl=None):
+        if not isinstance(meta, dict):
+            raise ValueError(f"{PASS2_LORA_CONFIG}: expected a JSON object")
+        for req_k in ("rank", "alpha", "core_start", "core_end"):
+            if req_k not in meta:
+                raise ValueError(f"{PASS2_LORA_CONFIG}: missing required key {req_k!r}")
         self.meta = dict(meta)
         self.rank = int(meta["rank"])
+        if self.rank < 1:
+            raise ValueError(f"{PASS2_LORA_CONFIG}: rank must be >= 1, got {self.rank}")
         self.alpha = float(meta["alpha"])
+        if not math.isfinite(self.alpha):
+            raise ValueError(f"{PASS2_LORA_CONFIG}: alpha must be finite, got {self.alpha!r}")
         self.rslora = bool(meta.get("rslora", True))
         self.scale = self.alpha / math.sqrt(float(self.rank)) if self.rslora else (self.alpha / float(self.rank))
         dev = torch.device(device)
         c_start = int(meta["core_start"])
         c_end = int(meta["core_end"])
+        if c_start < 0 or c_end <= c_start:
+            raise ValueError(f"{PASS2_LORA_CONFIG}: invalid core range {c_start}..{c_end}")
+        if cfg_vl is not None:
+            core_lo, core_hi = cfg_vl.n_prelude, cfg_vl.n_prelude + cfg_vl.n_core
+            if c_start < core_lo or c_end > core_hi:
+                raise ValueError(f"{PASS2_LORA_CONFIG}: core_start..core_end ({c_start}..{c_end}) outside model "
+                                 f"Core range {core_lo}..{core_hi}")
+        if layers is not None and c_end > len(layers):
+            raise ValueError(f"{PASS2_LORA_CONFIG}: core_end {c_end} exceeds model layer count {len(layers)}")
         self.layers: dict[int, dict[str, tuple[torch.Tensor, torch.Tensor]]] = {}
         used = set()
         for phys_idx in range(c_start, c_end):
@@ -78,9 +96,23 @@ class PackedPass2LoRA:
                     raise ValueError(f"{PASS2_LORA_FILE}: {ka if ka in sd else kb} has no "
                                      f"{'lora_B' if ka in sd else 'lora_A'}; re-export the pass-2 LoRA")
                 if ka in sd and kb in sd:
+                    la = sd[ka]
+                    lb = sd[kb]
+                    if la.ndim != 2 or lb.ndim != 2 or la.shape[0] != self.rank or lb.shape[1] != self.rank:
+                        raise ValueError(f"{PASS2_LORA_FILE}: {ka}/{kb} shapes {tuple(la.shape)}, {tuple(lb.shape)} "
+                                         f"do not match rank {self.rank}")
+                    if layers is not None:
+                        sub = getattr(layers[phys_idx], sub_name, None)
+                        proj = getattr(sub, proj_name, None)
+                        if proj is None:
+                            raise ValueError(f"{PASS2_LORA_FILE}: layer {phys_idx}.{sub_name}.{proj_name} is None")
+                        if hasattr(proj, "in_features") and int(la.shape[1]) != int(proj.in_features):
+                            raise ValueError(f"{PASS2_LORA_FILE}: {ka} in_features {la.shape[1]} != {proj.in_features}")
+                        if hasattr(proj, "out_features") and int(lb.shape[0]) != int(proj.out_features):
+                            raise ValueError(f"{PASS2_LORA_FILE}: {kb} out_features {lb.shape[0]} != {proj.out_features}")
                     d_layer[short] = (
-                        sd[ka].to(device=dev, dtype=dtype).contiguous(),
-                        sd[kb].to(device=dev, dtype=dtype).contiguous(),
+                        la.to(device=dev, dtype=dtype).contiguous(),
+                        lb.to(device=dev, dtype=dtype).contiguous(),
                     )
                     used.update((ka, kb))
             if d_layer:
@@ -94,7 +126,7 @@ class PackedPass2LoRA:
                              f"fit this model: re-export it, or remove {PASS2_LORA_FILE} and {PASS2_LORA_CONFIG}")
 
     @classmethod
-    def from_dir(cls, model_dir, device, dtype: torch.dtype) -> "PackedPass2LoRA | None":
+    def from_dir(cls, model_dir, device, dtype: torch.dtype, layers=None, cfg_vl=None) -> "PackedPass2LoRA | None":
         if model_dir is None:
             return None
         p_st = Path(model_dir) / PASS2_LORA_FILE
@@ -108,7 +140,7 @@ class PackedPass2LoRA:
         from safetensors.torch import load_file
         meta = json.loads(p_cf.read_text(encoding="utf-8"))
         sd = load_file(str(p_st), device="cpu")
-        return cls(meta, sd, device, dtype)
+        return cls(meta, sd, device, dtype, layers=layers, cfg_vl=cfg_vl)
 
     def has_layer(self, phys_idx: int) -> bool:
         return phys_idx in self.layers
@@ -732,7 +764,7 @@ class VarLoopForward:
         self.gates = PackedCoreGates.from_dir(model_dir, self.cfg, self.tcfg.hidden_size, self.dev, self.dtype)
         self.core_gate = CoreGateProbe.from_dir(model_dir, self.dev, hidden_size=self.tcfg.hidden_size,
                                                 has_adapter=has_adapter)  # (not read under --adapter)
-        self.pass2_lora = PackedPass2LoRA.from_dir(model_dir, self.dev, self.dtype)
+        self.pass2_lora = PackedPass2LoRA.from_dir(model_dir, self.dev, self.dtype, layers=self.layers, cfg_vl=self.cfg)
         self.head = model.get_output_embeddings()
         self._wrows = {}
         self._sliding_by_passes = {}  # pass count -> _sliding_lids
@@ -1209,9 +1241,7 @@ class VarLoopForward:
         omega = self.contrast_omega if contrast_omega is None else float(contrast_omega)
         P = min(len(os.path.commonprefix(toks)), min(map(len, toks)) - 1)
         if P <= 0:
-            _, probs = self.forward_batch(toks, ids_list, two_way=False, num_passes=T, exit_tau=tau,
-                                          contrast_omega=omega)
-            return probs
+            return self._whole_rows(toks, ids_list, False, num_passes=T, exit_tau=tau, contrast_omega=omega)
 
         sliding = self._sliding_lids(T)  # (the logical layers of sliding layers, for the Gemma 4 window trim)
 
@@ -1423,17 +1453,17 @@ class VarLoopForward:
         return [record <= self.two_way["max_record"] and len(t) <= self.two_way["max_prompt"] for t in toks]
 
     @torch.no_grad()
-    def _whole_rows(self, toks, ids_list, two_way):
+    def _whole_rows(self, toks, ids_list, two_way, **kw):
         """forward_batch's probabilities, in batches within CHUNK and MAX_BATCH_TOKENS (by length, as EagerBackend._run
         batches): prompts that fit run in one batch, as before."""
         if len(toks) == 1 or (max(map(len, toks)) <= self.CHUNK
                               and len(toks) * max(map(len, toks)) <= self.MAX_BATCH_TOKENS):
-            return self.forward_batch(toks, ids_list, two_way=two_way)[1]
+            return self.forward_batch(toks, ids_list, two_way=two_way, **kw)[1]
         out, cur = [None] * len(toks), []
 
         def run(rows):
             for j, p in zip(rows, self.forward_batch([toks[j] for j in rows], [ids_list[j] for j in rows],
-                                                     two_way=two_way)[1]):
+                                                     two_way=two_way, **kw)[1]):
                 out[j] = p
         for k in sorted(range(len(toks)), key=lambda k: len(toks[k])):
             if len(toks[k]) > self.CHUNK:
