@@ -1178,15 +1178,19 @@ def type_threshold(entry, q_type):
 
 
 def conformal_p_min(p_gold, level):
-    """Split conformal with the score 1 - p(gold): the k-th largest p(gold), k = ceil((n + 1) level); None when k > n
-    (too few decisions for the level: the set is every option)."""
-    k = math.ceil(round((len(p_gold) + 1) * level, 9))
+    """Split conformal with the score 1 - p(gold): the k-th largest p(gold), k = ceil((n + 1) level), at least the
+    first (a level so small that (n + 1) level rounds to 0 took k = 0, the smallest p(gold) through index -1, and an
+    IndexError with no decision); None when k > n (too few decisions for the level: the set is every option)."""
+    k = max(1, math.ceil(round((len(p_gold) + 1) * level, 9)))
     return sorted(p_gold, reverse=True)[k - 1] if k <= len(p_gold) else None
 
 
 def conformal_needed(level):
-    """The fewest decisions of a type that give a coverage level a p_min (ceil((n + 1) level) <= n)."""
-    n = 1
+    """The fewest decisions of a type that give a coverage level a p_min (ceil((n + 1) level) <= n). The search starts
+    a few below level / (1 - level), where (n + 1) level - n = level - n (1 - level) is still above 2 (1 - level) and
+    so the condition still fails: the same n as counting up from 1, without a loop of about 1 / (1 - level) steps
+    (a level of 1 - 1e-9 took minutes)."""
+    n = max(1, math.floor(level / (1 - level)) - 2)
     while math.ceil(round((n + 1) * level, 9)) > n:
         n += 1
     return n
@@ -1415,6 +1419,11 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
     report["kept"] = list(keep)
     multi = fit_fallback(sets, temps.get("noul", 1.0), min_per_set) if sets else {}
     report["multi"] = multi
+    report["kept_whole"] = not rows and bool(baseline.get("thresholds"))
+    if report["kept_whole"]:  # multi questions only: no choice / noul / score temperature is refitted (temps are the
+        # compared file's), so its thresholds still hold and are kept whole, as with task questions only (a fit wrote
+        # empty per_type thresholds at every target)
+        thresholds = json.loads(json.dumps(baseline["thresholds"]))
     extra = dict(gates=gates)
     if multi:
         extra["multi"] = {k: v for k, v in multi.items() if "reason" not in v}
@@ -1987,8 +1996,9 @@ def options(a):
         a.conformal = sorted({float(x) for x in (a.conformal or "").split(",") if x.strip()})
     except ValueError:
         raise SystemExit(f"--conformal {a.conformal!r}: give coverage levels such as 0.8,0.9,0.95") from None
-    if not all(0 < x < 1 for x in a.conformal):
-        raise SystemExit("--conformal levels must lie between 0 and 1")
+    if not all(1e-6 <= x <= 1 - 1e-6 for x in a.conformal):  # (as --targets: a level within 1e-9 of 0 or 1 took k = 0, or
+        # a search of 10^9 steps)
+        raise SystemExit("--conformal levels must lie between 1e-06 and 1 - 1e-06 (such as 0.8,0.9,0.95)")
     # (checked before any readout: --min-family 0 and --min-blend -1 failed with a traceback after the whole run)
     for flag, value, low in (("--min-family", a.min_family, 1), ("--min-blend", a.min_blend, 0),
                              ("--min-per-type", a.min_per_type, 0), ("--min-per-set", a.min_per_set, 0)):
@@ -2218,11 +2228,12 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
     if units and not trows:
         raise SystemExit("no task decisions to fit")
     shipped_tasks = c.baseline.get("task_thresholds") or {}
+    refit = any(r["prim"] != "multi" for r in clean_rows(rows)[0])  # (multi questions only: the temperatures stay)
     # the compared file's task thresholds are measured on your data when the answers were served with its temperatures
-    task_thr, task_report = fit_tasks(trows, targets, None if rows else shipped_tasks) if trows else ({}, {})
+    task_thr, task_report = fit_tasks(trows, targets, None if refit else shipped_tasks) if trows else ({}, {})
     # a shipped task threshold holds for the shipped temperatures: kept only when this file keeps them too
-    dropped = sorted(t for t in shipped_tasks if t not in task_report) if rows else []
-    kept = {} if rows else {t: v for t, v in shipped_tasks.items() if t not in task_report}
+    dropped = sorted(t for t in shipped_tasks if t not in task_report) if refit else []
+    kept = {} if refit else {t: v for t, v in shipped_tasks.items() if t not in task_report}
     if kept or task_thr:
         cal["task_thresholds"] = {**kept, **task_thr}
     if task_report:
@@ -2273,8 +2284,14 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
     if not rows:
         cal["decision_calibration"] = (f"kept from {cal['baseline']} (no decision questions in the input)" if c.baseline
                                        else "none (no decision questions in the input, no calibration to keep)")
+    elif report and report.get("kept_whole"):
+        cal["decision_calibration"] = (f"choice, noul and score kept from {cal['baseline']} (multi questions only in "
+                                       "the input)")
     if report:
         print(table(report))
+        if report.get("kept_whole"):
+            print(f"choice, noul and score questions: none; their temperatures and thresholds kept from "
+                  f"{cal['baseline']}")
     else:
         print(f"\ndecision questions: none; temperatures and thresholds kept from {cal['baseline']}")
     if task_report:

@@ -159,5 +159,39 @@ def test_calibrate_conformal_round_trips_through_the_server(tmp_path, engine, ca
                                  if k == ans["choice"] or p[k] >= p_min]
     main([str(tmp_path / "labelled.jsonl"), "--mode", "eager", "--model", "stub", "--out", str(out)])
     assert "conformal" not in json.loads(out.read_text(encoding="utf-8"))   # off unless asked for
-    with pytest.raises(SystemExit, match="--conformal levels must lie between 0 and 1"):
+    with pytest.raises(SystemExit, match="--conformal levels must lie between 1e-06 and 1 - 1e-06"):
         main([str(tmp_path / "labelled.jsonl"), "--mode", "eager", "--model", "stub", "--conformal", "0.9,1.2"])
+
+
+def test_a_level_too_small_for_the_count_takes_the_largest_p_gold_not_the_smallest():
+    """(n + 1) level rounding to 0 gave k = 0: index -1 took the smallest p(gold), and no decision an IndexError. k is at
+    least 1 (the largest); with no decision there is no p_min."""
+    assert conformal_p_min([0.9, 0.5, 0.1], 1e-12) == 0.9
+    assert conformal_p_min([], 1e-12) is None and conformal_p_min([], 0.9) is None
+    assert conformal_p_min([0.9, 0.5, 0.1], 0.5) == 0.5  # (k = 2: as before)
+
+
+def test_the_count_a_level_needs_is_found_without_a_loop_of_one_over_one_minus_level():
+    """conformal_needed counted n up from 1: a level of 1 - 1e-7 took 10^7 steps, 1 - 1e-9 minutes. The search starts
+    just below level / (1 - level), with the same result."""
+    import math
+    import time
+
+    def counted(level):
+        n = 1
+        while math.ceil(round((n + 1) * level, 9)) > n:
+            n += 1
+        return n
+    for level in (1e-6, 0.3333333, 0.5, 0.8, 0.9, 0.95, 0.99, 0.999, 0.9999, 0.123456, 0.987654):
+        assert conformal_needed(level) == counted(level), level
+    t = time.perf_counter()
+    assert conformal_needed(1 - 1e-6) == 999_999
+    assert time.perf_counter() - t < 0.1
+
+
+@pytest.mark.parametrize("levels", ["1e-9", "0.999999999", "0.9,1e-7"])
+def test_a_conformal_level_within_1e_6_of_0_or_1_is_refused_with_the_command_line(levels):
+    from basal import calibrate
+    with pytest.raises(SystemExit, match="--conformal levels must lie between 1e-06 and 1 - 1e-06"):
+        calibrate.options(calibrate.parser().parse_args(["x.jsonl", "--conformal", levels]))
+    calibrate.options(calibrate.parser().parse_args(["x.jsonl", "--conformal", "1e-6,0.9,0.999999"]))

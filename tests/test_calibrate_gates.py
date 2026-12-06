@@ -433,3 +433,43 @@ def test_fallback_fit_requires_independent_non_worsening_cert(adverse_cert):
     decision = fit_fallback(positive, 1.0)["ls"]
     assert decision["fit_candidate"] is not None
     assert decision["cert_accepted"] is False and decision["fallback_threshold"] is None
+
+
+def test_a_multi_only_fit_keeps_the_compared_files_thresholds_of_the_other_types():
+    """Labelled multi questions only: no choice / noul / score temperature is refitted (they stay the compared file's),
+    yet every target was written with an empty per_type, wiping the thresholds that still hold. They are kept whole, as
+    with task questions only; a fit with single decisions is unchanged."""
+    base = {"prompt": 1, "temperature_per_prim": {"choice": 1.3, "noul": 1.2, "score": 1.1},
+            "thresholds": {"0.05": {"confidence": 0.9, "per_type": {"choice": {"confidence": 0.9},
+                                                                   "noul": {"confidence": 0.8},
+                                                                   "score": {"confidence": 0.85}}},
+                           "0.01": {"confidence": None, "per_type": {"noul": {"confidence": 0.97}}}}}
+    cal, rep = fit(set_rows(400), base, [0.05], min_per_type=1)
+    assert cal["thresholds"] == base["thresholds"] and cal["temperature_per_prim"] == base["temperature_per_prim"]
+    assert rep["kept_whole"] and "ls" in cal["multi"]
+    mixed = set_rows(400) + rows(300, 3, 1.0, "f")
+    cal, rep = fit(mixed, base, [0.05], min_per_type=1)
+    assert not rep["kept_whole"] and set(cal["thresholds"]) == {"0.05"}
+
+
+def test_a_multi_only_run_writes_the_compared_files_thresholds_and_task_thresholds(tmp_path, engine, capsys):
+    """basal-calibrate on multi questions only: the written file keeps the compared file's temperatures, thresholds and
+    task thresholds (which hold for the unchanged temperatures), fits the label set, and says where they come from."""
+    full = tmp_path / "full.jsonl"
+    labelled(full, n=600)
+    only = tmp_path / "multi.jsonl"
+    only.write_text("".join(json.dumps(dict(r, questions={"tags": r["questions"]["tags"]})) + "\n"
+                            for r in map(json.loads, full.read_text(encoding="utf-8").splitlines())
+                            if "tags" in r["questions"]), encoding="utf-8")
+    base = {"prompt": 1, "temperature_per_prim": {"choice": 1.3, "noul": 1.2, "score": 1.1},
+            "thresholds": {"0.05": {"confidence": 0.9, "per_type": {"noul": {"confidence": 0.8}}}},
+            "task_thresholds": {"verify": {"0.05": 0.95}}}
+    compared = tmp_path / "compared.json"
+    compared.write_text(json.dumps(base), encoding="utf-8")
+    out = tmp_path / "cal.json"
+    main([str(only), "--mode", "eager", "--model", "stub", "--calibration", str(compared), "--out", str(out)])
+    cal = json.loads(out.read_text(encoding="utf-8"))
+    assert cal["thresholds"] == base["thresholds"] and cal["temperature_per_prim"] == base["temperature_per_prim"]
+    assert cal["task_thresholds"] == base["task_thresholds"] and cal["multi"]
+    assert cal["decision_calibration"].startswith("choice, noul and score kept from")
+    assert "their temperatures and thresholds kept from" in capsys.readouterr().out

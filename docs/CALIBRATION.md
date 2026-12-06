@@ -220,7 +220,8 @@ production.
 
 ## Answer sets (coverage)
 
-`--conformal 0.8,0.9,0.95` (off by default) also fits answer sets, by split conformal prediction:
+`--conformal 0.8,0.9,0.95` (off by default; each level from 1e-6 to 1 − 1e-6) also fits answer sets, by split
+conformal prediction:
 
 1. For each type and coverage level *L*, the CERT decisions (not used for the temperatures) are scored with the
    probabilities as served: the score of a decision is 1 − p(gold).
@@ -333,6 +334,9 @@ classify    ...
   thresholds, `multi`) and adds the task thresholds. It also keeps that file's thresholds of other tasks, which hold
   because the temperatures are unchanged; the report then measures that file's task thresholds on your CERT decisions,
   next to the fitted ones.
+- A file with **multi questions only** (no `choice`, `noul` or `score` question) fits the label sets and keeps the
+  compared file's temperatures and its thresholds whole, task thresholds included, as with task questions only: no
+  temperature is refitted, so they still hold.
 - A file that refits the temperatures (decision questions in the input) leaves out the compared file's thresholds of
   tasks without labelled questions, and warns: they were certified with other temperatures.
 - Not certified: `compress` (no `automated` flag), multi-label `classify` (it reports `set_confidence`), arrays of enum
