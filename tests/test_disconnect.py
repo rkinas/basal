@@ -590,11 +590,13 @@ def test_cancel_on_disconnect_passes_every_body_chunk_and_lets_its_own_cancellat
     assert asyncio.run(cancelled_within(True)) == ("returned", [499, None])
 
 
+@pytest.mark.parametrize("given", [True, False], ids=["discard", "default"])
 @pytest.mark.parametrize("ended", ["before", "after"])
-def test_a_result_the_cancelled_handler_will_not_read_is_closed(ended):
+def test_a_result_the_cancelled_handler_will_not_read_is_closed(ended, given):
     """SF-M-05: a handler cancelled (at shutdown) while its serve had already given a relayed stream (basal-router's
     Upstream, the chat server's response) dropped it unclosed: the replica's load count kept +1 and its connection
-    stayed open. until_disconnect's discard closes it, whether the serve had ended before the cancel or ends after."""
+    stayed open. until_disconnect's discard closes it, whether the serve had ended before the cancel or ends after;
+    without one, a result with an aclose is closed."""
     from basal.disconnect import until_disconnect
     closed = []
 
@@ -618,7 +620,8 @@ def test_a_result_the_cancelled_handler_will_not_read_is_closed(ended):
                     return result
             outer.cancel()
             return result
-        outer = asyncio.ensure_future(until_disconnect(request, serve(), discard=lambda s: s.aclose()))
+        kw = {"discard": lambda s: s.aclose()} if given else {}
+        outer = asyncio.ensure_future(until_disconnect(request, serve(), **kw))
         if ended == "after":
             await asyncio.sleep(0.01)
             outer.cancel()

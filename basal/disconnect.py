@@ -24,7 +24,14 @@ def _dropper(discard):
     return drop
 
 
-async def until_disconnect(request, coro, discard=None):
+def _aclose(result):
+    """until_disconnect's default discard: a result with an aclose (a stream: an httpx response, the router's relay)
+    is closed."""
+    close = getattr(result, "aclose", None)
+    return close() if callable(close) else None
+
+
+async def until_disconnect(request, coro, discard=_aclose):
     """The result of `coro` (the request's serve), or None when the HTTP client disconnects first. The serve task is
     then cancelled, so the request's entries still in the queue are dropped before they reach the engine (ask cancels
     their futures, the workers skip done futures); a batch already on the GPU finishes. Without it a client that timed
@@ -34,7 +41,8 @@ async def until_disconnect(request, coro, discard=None):
     polling is_disconnected() every 0.25 s cost 15% of a core with 1,024 requests waiting. A serve that has ended
     answers as it ended (its error raised, not lost); a cancelled handler cancels its serve too. discard: called with
     a result the serve gives that the cancelled handler will not read (it had ended, or ends despite the cancel), to
-    close it: a relayed stream held the replica's load count and connection for ever."""
+    close it: a relayed stream held the replica's load count and connection for ever. By default a result with an
+    aclose is closed; None leaves it."""
     task = asyncio.ensure_future(coro)
     gone = asyncio.ensure_future(_disconnected(request.receive))
     try:
