@@ -106,16 +106,16 @@ def test_sf_m_06_9_an_avif_or_heic_blob_is_known_by_its_bytes():
     assert got == ["image/avif", "image/heic", "image/heif", None]
 
 
-def test_sf_m_06_9_a_retry_after_that_is_no_date_is_ignored():
-    """SF-M-06.9: Date.parse read "foo 2099" as a date 73 years ahead, which ended the retries; basal_sdk reads it as
+def test_sf_m_06_10_a_retry_after_that_is_no_date_is_ignored():
+    """SF-M-06.10: Date.parse read "foo 2099" as a date 73 years ahead, which ended the retries; basal_sdk reads it as
     no Retry-After."""
     got = run('const later = new Date(Date.now() + 30000).toUTCString();\n'
               'out([E.retryAfterOf("foo 2099") ?? null, E.retryAfterOf("x 1") ?? null, E.retryAfterOf(later) > 25]);')
     assert got == [None, None, True]
 
 
-def test_sf_l_05_a_structured_state_is_read_as_its_json_text():
-    """SF-L-05 (the TypeScript half): langOf, preset(), guard() and route() threw on a state that is an object; the
+def test_sf_l_05_4_a_structured_state_is_read_as_its_json_text():
+    """SF-L-05.4: langOf, preset(), guard() and route() threw on a state that is an object; the
     Python client reads it as its JSON text."""
     got = run(recording() + 'const s = { ticket: "nie dziala logowanie do konta, prosze o pomoc" };\n'
               'await b.preset(s, "triage"); out([C.langOf(s), seen[0].body.lang]);')
