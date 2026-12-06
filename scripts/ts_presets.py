@@ -93,5 +93,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(ROOT))
+    sys.path.insert(0, str(ROOT / "clients" / "python"))  # basal_sdk of this tree (not an installed one, maybe another's)
     raise SystemExit(main())
