@@ -196,7 +196,11 @@ def main(argv=None):
     a = p.parse_args(argv)
     if a.concurrency < 1:
         p.error("--concurrency must be at least 1")
-    tickets = [json.loads(line) for line in Path(a.input).read_text(encoding="utf-8").splitlines() if line.strip()]
+    # split at "\n" only: splitlines() also cut a ticket at a U+2028 or U+0085 inside its text, which JSON keeps
+    # unescaped (and this script writes so, with ensure_ascii=False)
+    tickets = [json.loads(line) for line in Path(a.input).read_text(encoding="utf-8").split("\n") if line.strip()]
+    if not tickets:  # (the report read the first row's questions: an IndexError after the run)
+        p.error(f"--input {a.input}: no ticket in the file")
     if a.lang == "both" and not a.calibration_input:
         p.error("--lang both goes with --calibration-input: a run asks each ticket in one wording")
     if a.calibration_input:

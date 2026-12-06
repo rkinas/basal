@@ -214,3 +214,23 @@ def test_run_refuses_concurrency_zero_and_names_an_unreachable_server(tmp_path, 
     monkeypatch.setattr(run, "AsyncBasal", Unreachable)
     with pytest.raises(SystemExit, match="basal at http://127.0.0.1:1: ConnectError: connection refused"):
         run.main(["--url", "http://127.0.0.1:1"])
+
+
+def test_a_ticket_with_a_line_separator_in_its_text_is_read_and_an_empty_input_is_named(tmp_path, capsys):
+    """JSON keeps U+2028 unescaped (this script writes it so): splitlines() cut such a ticket in two and json.loads
+    failed. An input with no ticket ended in an IndexError in the report after the run; it is refused first."""
+    import json
+
+    import pytest
+    ticket = json.loads((ROOT / "examples/triage/tickets.jsonl").read_text(encoding="utf-8").split("\n")[0])
+    ticket["state"] = ticket["state"] + "\u2028second line\x85third"
+    tickets = tmp_path / "t.jsonl"
+    tickets.write_text(json.dumps(ticket, ensure_ascii=False) + "\n", encoding="utf-8")
+    out = tmp_path / "cal.jsonl"
+    run.main(["--input", str(tickets), "--calibration-input", str(out)])
+    assert "\u2028second line\x85third" in out.read_text(encoding="utf-8")
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("\n", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        run.main(["--input", str(empty)])
+    assert "no ticket in the file" in capsys.readouterr().err
