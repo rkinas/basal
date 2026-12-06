@@ -937,28 +937,32 @@ def _build():
 
 
 def prepare():
+    """Build the Triton ops on a CUDA machine; whether they are built. Without Triton (a CUDA build of torch that has
+    none) it returns False, and the wrappers run their PyTorch reference instead of failing on the import."""
     if torch.cuda.is_available() and not _OPS:
+        try:
+            import triton  # noqa: F401
+        except ImportError:
+            return False
         _OPS.extend(_build())
+    return bool(_OPS)
 
 
 def varloop_rms_unit(x, eps=1e-6):
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_rms_unit(x, float(eps))
     return _rms_unit_ref(x, eps)
 
 
 def varloop_delta_rms_unit(h, anchor, eps=1e-6):
-    if h.is_cuda:
-        prepare()
+    if h.is_cuda and prepare():
         return torch.ops.basal.varloop_delta_rms_unit(h, anchor, float(eps))
     return _rms_unit_ref(h - anchor, eps)
 
 
 def varloop_prep_qkv(x, v2_hat, v3_hat, beta_qkv, eps=1e-6):
     """Returns (x_hat [M, D], m_hat_qkv [3, M, D])."""
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_prep_qkv(x, v2_hat, v3_hat, beta_qkv, float(eps))
     D = x.shape[-1]
     x2 = x.reshape(-1, D)
@@ -975,8 +979,7 @@ def varloop_prep_qkv(x, v2_hat, v3_hat, beta_qkv, eps=1e-6):
 
 def varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps=1e-6, gemma_norm=False):
     """Returns stacked [3, M, D] = (h_q, h_k, h_v) after cross-loop gate + input_layernorm."""
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, float(eps),
                                                        bool(gemma_norm))
     D = x.shape[-1]
@@ -997,8 +1000,7 @@ def varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps=1e-6,
 
 def varloop_prep_mlp(x, v2_hat, v3_hat, beta_m, eps=1e-6):
     """Returns cat([x_hat, m_hat], -1) [M, 2*D]."""
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_prep_mlp(x, v2_hat, v3_hat, beta_m, float(eps))
     D = x.shape[-1]
     x2 = x.reshape(-1, D)
@@ -1010,8 +1012,7 @@ def varloop_prep_mlp(x, v2_hat, v3_hat, beta_m, eps=1e-6):
 
 
 def varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps=1e-6, gemma_norm=False):
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, float(eps),
                                                        bool(gemma_norm))
     shape, D = x.shape, x.shape[-1]
@@ -1029,8 +1030,7 @@ def varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps=1e-6, gem
 
 def varloop_mix_gemma_ff(x, v2_hat, v3_hat, beta_m, fg_m, ln1_w, ln2_w, eps=1e-6):
     """Gemma 4 MoE MLP gate -> (x_ff, pre_ff_ln1(x_ff), pre_ff_ln2(x_ff)) in one fused pass."""
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_mix_gemma_ff(x, v2_hat, v3_hat, beta_m, fg_m, ln1_w, ln2_w, float(eps))
     shape, D = x.shape, x.shape[-1]
     x2 = x.reshape(-1, D)
@@ -1046,8 +1046,7 @@ def varloop_mix_gemma_ff(x, v2_hat, v3_hat, beta_m, fg_m, ln1_w, ln2_w, eps=1e-6
 
 
 def gemma_gelu_mul(gu):
-    if gu.is_cuda:
-        prepare()
+    if gu.is_cuda and prepare():
         return torch.ops.basal.gemma_gelu_mul(gu)
     g, u = gu.chunk(2, dim=-1)
     return F.gelu(g, approximate="tanh") * u
@@ -1100,8 +1099,7 @@ class RowFP8Linear(torch.nn.Module):
 
 
 def quant_rowfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_quant_rowfp8(x)
     D = x.shape[-1]
     x2 = x.reshape(-1, D).float()
@@ -1116,8 +1114,7 @@ def quant_rowfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 def add_rmsnorm_rowfp8(h: torch.Tensor, res: torch.Tensor | None, w: torch.Tensor, eps: float):
     """Fused residual add + RMSNorm + per-row FP8 quant -> (h_out, q [Mp, D], s [Mp, 1])."""
-    if h.is_cuda:
-        prepare()
+    if h.is_cuda and prepare():
         if res is None:
             q, s = torch.ops.basal.varloop_rms_rowfp8(h, w, float(eps))
             return h, q, s
@@ -1129,8 +1126,7 @@ def add_rmsnorm_rowfp8(h: torch.Tensor, res: torch.Tensor | None, w: torch.Tenso
 
 
 def swiglu_rowfp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    if gu.is_cuda:
-        prepare()
+    if gu.is_cuda and prepare():
         return torch.ops.basal.varloop_swiglu_rowfp8(gu)
     g, u = gu.chunk(2, dim=-1)
     y = F.silu(g) * u
@@ -1138,8 +1134,7 @@ def swiglu_rowfp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def varloop_mix_rmsnorm_qkv_rowfp8(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps=1e-6, gemma_norm=False):
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_mix_rmsnorm_qkv_rowfp8(
             x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, float(eps), bool(gemma_norm))
     h_qkv = varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps, gemma_norm=gemma_norm)
@@ -1152,8 +1147,7 @@ def varloop_mix_rmsnorm_qkv_rowfp8(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, ep
 
 
 def varloop_mix_rmsnorm_mlp_rowfp8(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps=1e-6, gemma_norm=False):
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         return torch.ops.basal.varloop_mix_rmsnorm_mlp_rowfp8(
             x, v2_hat, v3_hat, beta_m, fg_m, ln_w, float(eps), bool(gemma_norm))
     y = varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps, gemma_norm=gemma_norm)
@@ -1252,8 +1246,7 @@ def grouped_moe_forward(x, top_k_index, top_k_weights, gate_up_proj, down_proj):
 # ---------------------------------------------------------------------------
 def gemma4_rms(x: torch.Tensor, w: torch.Tensor | None, eps: float) -> torch.Tensor:
     """Fused Gemma 4 RMSNorm (fp32 variance + optional fp32 weight) — replaces 6 eager ops per call."""
-    if x.is_cuda:
-        prepare()
+    if x.is_cuda and prepare():
         w_arg = w if w is not None else x.new_empty(1)
         return torch.ops.basal.varloop_gemma4_rms(x, w_arg, float(eps), w is not None)
     return _rmsnorm_ref(x, w, eps, gemma_norm=True)
@@ -1261,8 +1254,7 @@ def gemma4_rms(x: torch.Tensor, w: torch.Tensor | None, eps: float) -> torch.Ten
 
 def gemma_gelu_mul_rowfp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused gelu_pytorch_tanh(gate) * up + per-row FP8 E4M3 quantization -> (q [M, I], s [M])."""
-    if gu.is_cuda:
-        prepare()
+    if gu.is_cuda and prepare():
         return torch.ops.basal.varloop_gemma_gelu_mul_rowfp8(gu)
     g, u = gu.chunk(2, dim=-1)
     y = (F.gelu(g.float(), approximate="tanh") * u.float()).reshape(-1, g.shape[-1])
@@ -1319,8 +1311,7 @@ def grouped_moe_forward_fp8(x: torch.Tensor, top_k_index: torch.Tensor, top_k_we
         return torch.zeros_like(x)
     E = fp8_experts.num_experts
     K = top_k_index.shape[1]
-    if _can_grouped_fp8_mm(x, fp8_experts):
-        prepare()
+    if _can_grouped_fp8_mm(x, fp8_experts) and prepare():
         # Quantize [M, D] ONCE before K=8 gather (8x fewer quant ops & 2x smaller gather bytes!)
         xq_m, xs_m = quant_rowfp8(x)
         xq_m = xq_m[:M]
@@ -1379,8 +1370,8 @@ def attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: flo
     """Fused Triton FlashAttention for 512D (and 256D) global Gemma 4 heads with native GQA & exact Two-Way `twl`.
     Eliminates O(L^2) HBM SDPBackend.MATH materialization on Blackwell sm_120, Hopper sm_90, Ada sm_89, Ampere sm_80!"""
     B, Hq, L, D = q.shape
-    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512) and k.shape[2] == L:
-        prepare()
+    if (q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512) and k.shape[2] == L
+            and prepare()):
         same = v is k
         q_c = q if q.stride(-1) == 1 else q.contiguous()
         k_c = k if k.stride(-1) == 1 else k.contiguous()
@@ -1407,8 +1398,7 @@ def workset_gqa_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, qpos: to
     """Sparse Working-Set Query [B, Hq, M, D] attending to Full Shared KV [B, Hkv, L, D] at true positions `qpos`."""
     B, Hq, M_q, D = q.shape
     Lk = k.shape[2]
-    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512):
-        prepare()
+    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512) and prepare():
         q_c = q if q.stride(-1) == 1 else q.contiguous()
         k_c = k if k.stride(-1) == 1 else k.contiguous()
         v_c = v if v.stride(-1) == 1 else v.contiguous()

@@ -900,6 +900,29 @@ def _moe_inputs(device, dtype, M=37, D=64, inter=48, E=16, K=4):
     return x, idx, w, (torch.randn(E, 2 * inter, D) * 0.1).to(device, dtype), (torch.randn(E, D, inter) * 0.1).to(device, dtype)
 
 
+def test_kernels_without_triton_run_their_reference(monkeypatch):
+    """A CUDA build of torch without Triton: the VarLoop kernel wrappers imported Triton on their first CUDA call and
+    raised ImportError. prepare() now says the ops are not built, and the wrappers run their PyTorch reference. (A
+    tensor that reports is_cuda stands in for a CUDA one.)"""
+    import sys
+
+    class CudaLike(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "triton", None)
+    monkeypatch.setattr(vk, "_OPS", [])
+    assert vk.prepare() is False and vk._OPS == []
+    torch.manual_seed(5)
+    x = torch.randn(3, 64)
+    assert torch.equal(vk.varloop_rms_unit(x.as_subclass(CudaLike)).as_subclass(torch.Tensor), vk.varloop_rms_unit(x))
+    q, k = torch.randn(1, 2, 8, 64, dtype=torch.bfloat16), torch.randn(1, 1, 8, 64, dtype=torch.bfloat16)
+    got = vk.attn512_twoway(q.as_subclass(CudaLike), k.as_subclass(CudaLike), k.as_subclass(CudaLike), 0.125)
+    assert torch.equal(got.as_subclass(torch.Tensor), vk.attn512_twoway(q, k, k, 0.125))
+
+
 def test_rowfp8_mm_follows_fp8_accum(monkeypatch):
     """--fp8-accum full and --deterministic turn cuBLAS fast accumulation off (engine.FP8_FAST_ACCUM); the looped
     models' row FP8 GEMM passed use_fast_accum=True whatever they set. (A stand-in for the CUDA operand: the call
