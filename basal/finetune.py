@@ -11,7 +11,8 @@ LoRA sees the first only, basal-calibrate must fit on the second (a calibration 
 is over-confident). Training uses the prompt basal-serve builds, in the model's format, and the loss of the served
 readout: the softmax over the option codes at the answer position. Each example is shown in the given option order or
 the reversed one, the two orders basal-serve averages. choice, noul, score and act questions are trained; multi
-questions and task types are skipped (counted).
+questions and task questions are not (counted under "skipped"), nor a question with more options than the model's
+prompt format shows. A line with task questions only is in neither part (heldout.jsonl holds lines with decisions).
 
 The base is a basal model (a directory with basal.json) or a chat model attached with basal-attach. It is not
 changed: --out gets a full merged model (and the adapter in --out/lora)."""
@@ -29,11 +30,12 @@ import torch
 import torch.nn.functional as F
 
 from . import __version__, derive
-from .calibrate import InputError, load
+from .cli import positive
+from .calibrate import InputError, load, read
 from .engine import default_device, mps_host_tables, resolve
 from .facts import inject as inject_facts
 from .jsonl import read_lines
-from .prompt import letter_ids, max_options, model_format, model_layout, render
+from .prompt import RequestError, letter_ids, max_options, model_format, model_layout, render
 from .server import to_items
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".gguf")
@@ -46,10 +48,11 @@ def in_holdout(group, holdout, seed):
 
 
 def split(path, holdout=0.25, seed=0):
-    """Labelled JSONL -> (train decisions with their bodies, held-out line texts, skipped counts). Lines that share a
-    group on any of their decisions (a per-question "group") form one unit, so no group is on both sides; a unit goes
-    with the group of the first decision of its first line (a line that shares no group: its first decision's group)."""
-    bodies, decisions = load(path)
+    """Labelled JSONL -> (train decisions with their bodies, held-out line texts, skipped counts: multi questions on the
+    training side, task questions on either). Lines that share a group on any of their decisions (a per-question
+    "group") form one unit, so no group is on both sides; a unit goes with the group of the first decision of its first
+    line (a line that shares no group: its first decision's group)."""
+    bodies, decisions, task_bodies, _ = read(path)
     lines = read_lines(path)
     root, first, owner = {}, {}, {}  # line -> parent line (union-find), line -> its first group, group -> a line
 
@@ -67,6 +70,9 @@ def split(path, holdout=0.25, seed=0):
         root[max(a, b)] = min(a, b)  # the unit's root is its first line
     side = {n: in_holdout(first[find(n)], holdout, seed) for n in root}
     train, skipped = [], {}
+    tasks = sum(len(b["questions"]) for b in task_bodies)
+    if tasks:
+        skipped["task"] = tasks
     for d in decisions:
         if side[d["line"]]:
             continue
@@ -83,7 +89,12 @@ def example(tok, body, d, fmt, layout, max_len):
     state = body["state"]
     if body.get("facts") == "auto":
         state = inject_facts(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False))
-    item = to_items(state, {d["name"]: body["questions"][d["name"]]}, max_options(fmt), force_lang=body.get("lang"))[0]
+    try:
+        item = to_items(state, {d["name"]: body["questions"][d["name"]]}, max_options(fmt),
+                        force_lang=body.get("lang"))[0]
+    except RequestError as e:  # (more options than the format shows: a traceback after the weights loaded)
+        return None, ("more options than the model's prompt format shows" if "options (supported" in str(e)
+                      else f"not a request the model reads ({e})")
     opts, k = item["options"], len(item["options"])
     orders = []
     for perm in (list(range(k)), list(range(k))[::-1]):
@@ -111,8 +122,13 @@ def refused(src, given=None):
     if why:
         return why
     why = derive.reading_refused(src)
-    return why and (f"{src}: {why}: basal-finetune trains with the plain causal forward only; this model is served "
-                    "with other attention masks")
+    if why:
+        return (f"{src}: {why}: basal-finetune trains with the plain causal forward only; this model is served with "
+                "other attention masks")
+    if model_layout(src) == "header":
+        return (f"{src}: its prompts use the header layout (the request's questions listed before the state), and "
+                "basal-finetune trains each question alone: it would train another prompt than the served one")
+    return None
 
 
 def lora_targets(model):
@@ -162,6 +178,17 @@ def accuracy(model, examples, softcap, device):
     return hits / max(len(examples), 1)
 
 
+def above_zero(s):
+    """A number above 0 (--epochs 0 wrote an untrained model as a fine-tuned one; --lr 0 trained nothing)."""
+    try:
+        v = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{s}: not a number") from None
+    if not math.isfinite(v) or v <= 0:
+        raise argparse.ArgumentTypeError(f"{s}: must be above 0")
+    return v
+
+
 def pick_dtype(name, device):
     if name != "auto":
         return getattr(torch, name)
@@ -176,12 +203,13 @@ def main(argv=None):
     ap.add_argument("--model", required=True, help="a basal model: local directory or Hugging Face repo id")
     ap.add_argument("--out", required=True, help="directory to write: the merged model, heldout.jsonl, lora/")
     ap.add_argument("--holdout", type=float, default=0.25, help="share of the groups kept out of training (default 0.25)")
-    ap.add_argument("--epochs", type=float, default=2.0)
-    ap.add_argument("--max-steps", dest="max_steps", type=int, default=None, help="stop after this many optimizer steps")
-    ap.add_argument("--lr", type=float, default=1e-4)
-    ap.add_argument("--batch", type=int, default=16, help="examples per optimizer step (accumulated one by one)")
-    ap.add_argument("--rank", type=int, default=16)
-    ap.add_argument("--alpha", type=int, default=32)
+    ap.add_argument("--epochs", type=above_zero, default=2.0)
+    ap.add_argument("--max-steps", dest="max_steps", type=positive, default=None,
+                    help="stop after this many optimizer steps")
+    ap.add_argument("--lr", type=above_zero, default=1e-4)
+    ap.add_argument("--batch", type=positive, default=16, help="examples per optimizer step (accumulated one by one)")
+    ap.add_argument("--rank", type=positive, default=16)
+    ap.add_argument("--alpha", type=positive, default=32)
     ap.add_argument("--dropout", type=float, default=0.05)
     ap.add_argument("--max-len", dest="max_len", type=int, default=2048, help="examples with a longer prompt are skipped")
     ap.add_argument("--dtype", default="auto", choices=["auto", "float32", "float16", "bfloat16"],

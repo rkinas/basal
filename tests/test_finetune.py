@@ -182,3 +182,45 @@ def test_force_cannot_write_into_input_checkpoint(tmp_path, monkeypatch):
         with pytest.raises(SystemExit, match="overlap"):
             finetune.main([str(DATA), "--model", str(source), "--out", str(target), "--force"])
     assert list(source.iterdir()) == [source / "basal.json"]
+
+
+def test_a_question_over_the_option_limit_is_skipped_not_a_traceback():
+    """A labelled question with more options than the model's prompt format shows raised RequestError out of
+    example() after the weights had loaded; it is skipped and counted, as an over-long prompt is."""
+    body = {"state": "s", "questions": {"q": {"type": "choice", "instructions": "Which?",
+                                              "criteria": [f"opt{i}" for i in range(12)]}}}
+    orders, why = finetune.example(Tok(), body, {"name": "q", "prim": "choice", "gold": 0}, 1, "canonical", 100000)
+    assert orders is None and why == "more options than the model's prompt format shows"
+
+
+def test_a_header_layout_model_is_refused(tmp_path):
+    """The server renders a header-layout model's prompt with the request's questions listed before the state;
+    basal-finetune trains each question alone, so it trained another prompt than the served one."""
+    (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "header"}))
+    assert "header layout" in finetune.refused(tmp_path)
+    (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "state_twice"}))
+    assert finetune.refused(tmp_path) is None
+
+
+@pytest.mark.parametrize("flag, value", [("--batch", "0"), ("--epochs", "0"), ("--epochs", "-1"), ("--epochs", "nan"),
+                                         ("--max-steps", "0"), ("--lr", "0"), ("--rank", "0")])
+def test_counts_and_rates_below_one_step_are_refused_before_anything_loads(monkeypatch, capsys, flag, value):
+    """--batch 0 was a ZeroDivisionError after the model loaded; --epochs 0 wrote an untrained merged model as a
+    fine-tuned one."""
+    monkeypatch.setattr(finetune, "resolve", lambda *a, **k: pytest.fail("resolved"))
+    with pytest.raises(SystemExit) as e:
+        finetune.main([str(DATA), "--model", "m", "--out", "o", flag, value])
+    assert e.value.code == 2 and flag in capsys.readouterr().err
+
+
+def test_task_questions_are_counted_where_they_are_skipped(tmp_path):
+    """The docstring said task types are skipped (counted); a line with task questions only was in neither part and
+    counted nowhere."""
+    dec = {"type": "choice", "instructions": "Which?", "criteria": {"a": "Alpha", "b": "Beta"}, "gold": "a"}
+    task = {"type": "classify", "labels": ["x", "y"], "gold": "x"}
+    lines = [{"state": "s", "group": f"g{i}", "questions": {"d": dec, "t": task}} for i in range(20)]
+    lines += [{"state": "s", "group": f"t{i}", "questions": {"t": task}} for i in range(5)]
+    p = tmp_path / "data.jsonl"
+    p.write_text("\n".join(map(json.dumps, lines)) + "\n", encoding="utf-8")
+    train, held, skipped = finetune.split(p, 0.25, 0)
+    assert skipped == {"task": 25} and len(train) + len(held) == 20
