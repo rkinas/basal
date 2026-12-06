@@ -130,14 +130,19 @@ def _easter(y):
 
 
 def holidays(y):
-    """Statutory days off in Poland (ustawa z 18 stycznia 1951 r.; 24 December from 2025)."""
+    """Statutory days off in Poland (ustawa z 18 stycznia 1951 r.; 6 January from 2011, 12 November 2018 once by the act
+    of 9 November 2018, 24 December from 2025)."""
     e = _easter(y)
-    h = {date(y, 1, 1): "Nowy Rok", date(y, 1, 6): "Trzech Króli", e: "Wielkanoc",
+    h = {date(y, 1, 1): "Nowy Rok", e: "Wielkanoc",
          e + timedelta(days=1): "Poniedziałek Wielkanocny", date(y, 5, 1): "Święto Pracy",
          date(y, 5, 3): "Święto Konstytucji 3 Maja", e + timedelta(days=49): "Zielone Świątki",
          e + timedelta(days=60): "Boże Ciało", date(y, 8, 15): "Wniebowzięcie NMP",
          date(y, 11, 1): "Wszystkich Świętych", date(y, 11, 11): "Święto Niepodległości",
          date(y, 12, 25): "Boże Narodzenie", date(y, 12, 26): "drugi dzień Bożego Narodzenia"}
+    if y >= 2011:  # (a day off again from 2011; it was reported for every year)
+        h[date(y, 1, 6)] = "Trzech Króli"
+    if y == 2018:
+        h[date(2018, 11, 12)] = "setna rocznica odzyskania niepodległości"
     if y >= 2025:
         h[date(y, 12, 24)] = "Wigilia Bożego Narodzenia"
     return h

@@ -94,3 +94,25 @@ def test_a_negative_amount_keeps_its_minus_sign():
                          ids=["range", "name", "line-start-dash", "spaced-dash"])
 def test_a_dash_that_is_no_minus_sign_is_read_as_before(text):
     assert facts(text) == ["500,00 zł > 200,00 zł"]
+
+
+def test_6_january_is_a_day_off_from_2011_and_12_november_2018_once():
+    """6 January was reported as a statutory day off in every year (it is one from 2011), and 12 November 2018, a day
+    off by its own act, was not. The other holidays and their names are as before."""
+    from datetime import date
+
+    from basal.facts import holidays
+    assert facts("Spotkanie odbyło się 6 stycznia 2010 r.") == ["6 stycznia 2010 r. to środa"]
+    assert facts("Spotkanie odbyło się 6 stycznia 2011 r.") == [
+        "6 stycznia 2011 r. to czwartek; dzień ustawowo wolny od pracy (Trzech Króli)"]
+    assert facts("Termin mija 12 listopada 2018 r.") == [
+        "12 listopada 2018 r. to poniedziałek; dzień ustawowo wolny od pracy (setna rocznica odzyskania niepodległości)"]
+    assert date(2019, 11, 12) not in holidays(2019) and date(2017, 11, 12) not in holidays(2017)
+    assert dict(holidays(2025)) == {
+        date(2025, 1, 1): "Nowy Rok", date(2025, 1, 6): "Trzech Króli", date(2025, 4, 20): "Wielkanoc",
+        date(2025, 4, 21): "Poniedziałek Wielkanocny", date(2025, 5, 1): "Święto Pracy",
+        date(2025, 5, 3): "Święto Konstytucji 3 Maja", date(2025, 6, 8): "Zielone Świątki",
+        date(2025, 6, 19): "Boże Ciało", date(2025, 8, 15): "Wniebowzięcie NMP",
+        date(2025, 11, 1): "Wszystkich Świętych", date(2025, 11, 11): "Święto Niepodległości",
+        date(2025, 12, 24): "Wigilia Bożego Narodzenia", date(2025, 12, 25): "Boże Narodzenie",
+        date(2025, 12, 26): "drugi dzień Bożego Narodzenia"}
