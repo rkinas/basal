@@ -88,3 +88,37 @@ def test_concurrent_latency_is_reported_with_concurrent_throughput(monkeypatch, 
     assert 0 <= result["concurrent_p50_ms"] <= result["concurrent_p95_ms"] <= result["concurrent_p99_ms"]
     assert result["sequential_p95_ms"] == result["p95_ms"]
     assert result["requests_per_s"] == result["decisions_per_s"]
+
+
+def test_a_failed_sequential_request_is_counted_not_the_end_of_the_run(monkeypatch, questions, capsys):
+    """One 503 (or a timeout) among the --n-seq requests raised and ended the run without numbers; it is counted in
+    sequential_errors and left out of the latencies, as the concurrent phase counts its errors."""
+    calls = []
+
+    class Busy(Resp):
+        status_code = 503
+
+    base = client(calls)
+
+    class Client(base):
+        async def post(self, url, json=None):
+            r = await super().post(url, json=json)
+            if len(calls) == 10 + 2:
+                return Busy()
+            if len(calls) == 10 + 4:
+                raise httpx.ReadTimeout("read timeout")
+            return r
+    monkeypatch.setattr(loadtest.httpx, "AsyncClient", Client)
+    asyncio.run(loadtest.run(args()))
+    out = json.loads(capsys.readouterr().out)
+    assert out["sequential_errors"] == 2 and out["errors"] == 0 and len(calls) == 10 + 5 + 3
+
+
+def test_repeated_requests_are_named(monkeypatch, capsys):
+    """A question file smaller than the run was reused in silence, so a server that keeps states answered the repeats
+    from its cache and the throughput read higher; the run says how many requests are distinct."""
+    items = [dict(state=f"s{i}", question="q", options=["a", "b"]) for i in range(4)]
+    monkeypatch.setattr(loadtest, "questions_or_exit", lambda path, n: items)
+    monkeypatch.setattr(loadtest.httpx, "AsyncClient", client([]))
+    asyncio.run(loadtest.run(args()))
+    assert "warning: 4 distinct requests for the 18 of this run" in capsys.readouterr().err

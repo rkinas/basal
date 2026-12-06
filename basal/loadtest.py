@@ -70,18 +70,31 @@ async def run(a):
     # a prefix cache across requests (vLLM, SGLang, llama.cpp) cannot answer a timed request from an earlier phase
     n = 10 + a.n_seq + a.n_conc
     bodies = request_bodies(a, n)
+    distinct = len({json.dumps(b, sort_keys=True) for b in bodies[:n]})
+    if distinct < n:
+        print(f"warning: {distinct} distinct requests for the {n} of this run (10 to warm up, --n-seq, --n-conc): the "
+              "others repeat them, and a server that keeps states or prefixes answers a repeat faster (give more "
+              "questions or --synthetic)", file=sys.stderr)
     async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None))) as c:
         for b in bodies[:10]:  # warm-up
             r = await c.post(a.url, json=b)
             if refused(a.url, r.status_code, getattr(a, "api_key", None)):
                 raise SystemExit(f"basal-loadtest: {refused(a.url, r.status_code, a.api_key)}")
             r.raise_for_status()
-        lat = []
-        for b in bodies[10: 10 + a.n_seq]:
+        lat, seq_errors = [], 0
+        for b in bodies[10: 10 + a.n_seq]:  # (a failed request is counted, as in the concurrent phase)
             t0 = time.perf_counter()
-            r = await c.post(a.url, json=b)
+            try:
+                r = await c.post(a.url, json=b)
+            except httpx.HTTPError:
+                seq_errors += 1
+                continue
+            if r.status_code != 200:
+                seq_errors += 1
+                continue
             lat.append(time.perf_counter() - t0)
-            r.raise_for_status()
+        if not lat:
+            raise SystemExit(f"basal-loadtest: none of the {a.n_seq} sequential requests was answered")
         lat.sort()
         sem = asyncio.Semaphore(a.concurrency)
 
@@ -99,7 +112,8 @@ async def run(a):
         wall = time.perf_counter() - t0
     ok = sorted(x for x, s in res if s == 200)  # p95: the nearest rank, ceil(0.95 n)-th smallest (as basal-bench)
     out = dict(url=a.url, p50_ms=statistics.median(lat) * 1000, p95_ms=lat[math.ceil(0.95 * len(lat)) - 1] * 1000,
-               concurrency=a.concurrency, decisions_per_s=len(ok) / wall, errors=len(res) - len(ok))
+               concurrency=a.concurrency, decisions_per_s=len(ok) / wall, errors=len(res) - len(ok),
+               sequential_errors=seq_errors)
     out.update(sequential_p50_ms=out["p50_ms"], sequential_p95_ms=out["p95_ms"],
                concurrent_p50_ms=statistics.median(ok) * 1000 if ok else None,
                concurrent_p95_ms=ok[math.ceil(.95 * len(ok)) - 1] * 1000 if ok else None,
