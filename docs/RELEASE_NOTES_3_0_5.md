@@ -1,6 +1,6 @@
 # basal 3.0.5 release notes
 
-basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni on Apple Silicon and the state cache with `--llama-graph on`. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-305) lists every change. Nothing changes when upgrading from 3.0.3: `pip install -U "basal-engine[fp8]"`.
+basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni on Apple Silicon and the state cache with `--llama-graph on`. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3, apart from the fixes of the pre-release review: some of them change answers that were wrong, on the engine and in the case each one names. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-305) lists every change. To upgrade from 3.0.3: `pip install -U "basal-engine[fp8]"`; nothing else is needed, and a few things happen once ([below](#upgrading-from-303)).
 
 ## Looped models: basal-cortex 1.0
 
@@ -11,7 +11,7 @@ basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twi
 - **Learned controllers:** change the later passes; the first pass is unchanged.
 - **4.5-bit layers (edge):** basal-cortex-1.0-edge starts in 13.46 GiB of GPU memory with `--mode fp8`, against 16.90 GiB for basal-cortex-1.0-max.
 
-They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). `--varloop-auto off` turns the automatic settings off, and the inference signature records the settings in effect.
+They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). `--varloop-auto off` turns the automatic settings off (the learned controllers still apply), and the inference signature records the settings in effect.
 
 ## Chat beside the decisions (experimental)
 
@@ -28,6 +28,27 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 - **basal-router:** cascade fallback names the model that produced the replaced answer. Contributed by Paweł Kiszczak (@pawelkiszczak).
 - **Docs:** what `"facts": "auto"` reads, and where a rule with dates or amounts belongs. Contributed by Greg Brzezinka (@agentGreg).
 
+## Fixes from the pre-release review
+
+[WHATS_NEW](WHATS_NEW.md#fixes-from-the-pre-release-review) lists every one, with the engine and the case of each that changes answers. The main ones:
+
+- **The Metal forward's data race** (`--mlx-forward metal`, Apple Silicon): requests packed into one engine call of 1,025 to 2,048 tokens with two or more groups got wrong answers at random since 3.0.3. They now get the right ones.
+- **`--llama-graph on` groups on CUDA:** prompts of one group that begin with different tokens attended to each other. Their answers were wrong and now match the CPU's.
+- **Looped Gemma 4 long and chunked roots:** a looped Gemma 4 model without a V6/V7 controller, with prefix sharing or the state cache, read chunked roots, roots longer than the largest CUDA graph and continued cached states with its base model, without the loop (3.0.3 too). They now run the loop.
+- **External engines' empty replies:** a vLLM, SGLang, Ollama, llama.cpp or GGUF reply with none of the option codes, or with a NaN or infinite value, is an error naming the engine instead of a uniform or NaN answer.
+- **`--mode tpu` in bf16:** every RMSNorm rounds to bf16 as transformers does, so bf16 answers on TPU move by rounding; fp32 is unchanged.
+- **Security:** an Origin check on every bind refuses cross-site browser requests that change state (403), and basal-serve warns at start-up when it listens on a network address without `--api-keys`. The default `--host` is unchanged.
+- **`basal-run`:** it refuses to start when a file it would write is its input (also through a symlink or hard link), and takes a lock per output, so a second run on the same output stops before it writes anything.
+
+## Upgrading from 3.0.3
+
+`pip install -U "basal-engine[fp8]"`. Nothing else is needed; these happen once, or only where they apply:
+
+- **Caches are rebuilt once.** The W4A16 layers of a looped model are packed again at the first start (their cache fingerprint changed), and `--state-cache-dir` state files are computed again (their signature covers more settings). The old W4A16 files under `~/.cache/basal/u1_a16` (or `$XDG_CACHE_HOME/basal/u1_a16`) can be deleted.
+- **HTTP 500 bodies carry a request id** ("internal server error (request id …)") instead of the error's text. The server's log keeps the text and the traceback, with the request id.
+- **`basal-bench --modes mlx` on a two-way model** (such as basal-3.0-mini-MLX-8bit) needs `--mlx-forward metal`.
+- **Some configurations that ran wrongly are refused at start-up,** each with what to use instead ([WHATS_NEW](WHATS_NEW.md#refused-at-start-up)).
+
 ## Launch models
 
 **basal-cortex 1.0**, looped, built on basal-omni-2.0-max:
@@ -37,4 +58,4 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 | [basal-cortex-1.0-max](https://huggingface.co/Remek/basal-cortex-1.0-max) | [Remek/basal-omni-2.0-max](https://huggingface.co/Remek/basal-omni-2.0-max) (Gemma 4 12B) | BF16, served in FP8 | no ports |
 | [basal-cortex-1.0-edge](https://huggingface.co/Remek/basal-cortex-1.0-edge) | [Remek/basal-omni-2.0-max](https://huggingface.co/Remek/basal-omni-2.0-max) (Gemma 4 12B) | BF16 and packed 4.5-bit layers, served in FP8 + W4A16 | no ports |
 
-The basal-3.0 and basal-omni-2.0 models of [3.0.3](RELEASE_NOTES_3_0_3.md#launch-models) are served as before.
+The basal-3.0 and basal-omni-2.0 models of [3.0.3](RELEASE_NOTES_3_0_3.md#launch-models) are served as before, apart from the fixes above.
