@@ -4890,7 +4890,9 @@ def add_engine_args(ap):
                     help="VarLoop V6/V7 and W4A16 automatic checkpoint defaults (3.0.5): 'auto' (default) enables "
                          "checkpoint-calibrated defaults (CoreGateHead exit tau=0.88, WorkSet v2, PostCoda Clean CD, "
                          "Pass-1 confidence guard, and the W4A16 layers named in u1a16_gauge_meta.json); 'off' disables all "
-                         "automatic VarLoop defaults so only explicit flags / VARLOOP_* overrides apply")
+                         "automatic VarLoop defaults so only explicit flags / VARLOOP_* overrides apply. The learned "
+                         "weights the checkpoint ships (the V6/V7 controller, pass2_lora, pass_embed) still apply with "
+                         "'off'")
     ap.add_argument("--compile-scope", dest="compile_scope", choices=["model", "layer"], default="model",
                     help="CUDA graph engine, Llama models, compiled modes: torch.compile the transformers model as a "
                          "whole (model) or each decoder layer, one compiled layer function for all of them (layer: "

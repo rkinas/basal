@@ -33,3 +33,14 @@ def test_auto_off_keeps_the_learned_controller(tmp_path, monkeypatch):
     assert off.exit_tau is None and not getattr(off, "needs_readout_for_guard", False)
     ids, ro = torch.tensor([[5, 12, 23, 7, 9], [3, 8, 13, 21, 4]]), torch.tensor([[4], [4]])
     assert not torch.allclose(off.forward(ids, ro=ro), without.forward(ids, ro=ro))  # the controller changed the passes
+
+
+def test_the_varloop_auto_help_says_the_learned_weights_still_apply_with_off():
+    """The guide (docs/WHATS_NEW.md) says --varloop-auto off turns off the automatic settings while the learned weights
+    the checkpoint ships still apply; the CLI help said only that "off disables all automatic VarLoop defaults". It
+    names the weights that stay, as the guide does."""
+    import re
+
+    from basal.server import parser
+    text = re.sub(r"\s+", " ", next(a.help for a in parser()._actions if "--varloop-auto" in a.option_strings))
+    assert "learned weights the checkpoint ships (the V6/V7 controller, pass2_lora, pass_embed) still apply" in text
