@@ -460,6 +460,12 @@ def parse_int_env(name: str, default: int, *, lo: int | None = None) -> int:
     return v
 
 
+def needs_deep(p, tau: float) -> torch.Tensor:
+    """The rows to run past pass 1 [B] bool: p (the gate's P(pass 1 correct), or pass 1's top code probability) below
+    tau, compared in float32 in every engine; a NaN (no decision) runs every pass."""
+    return ~(torch.as_tensor(p, dtype=torch.float32) >= tau)
+
+
 def parse_cd_env() -> dict:
     """Parse and validate VARLOOP_CD_* env vars once at start-up."""
     raw_ref = os.environ.get("VARLOOP_CD_REF", "first").strip().lower()
@@ -926,7 +932,7 @@ class VarLoopForward:
             # Zero-Waste Pre-Coda CoreGateHead early exit: decide BEFORE Coda, run Coda strictly ONCE!
             h_dec = h_core[torch.arange(B, device=self.dev), read]
             p_gate = self.core_gate.prob(h_dec)
-            need_deep = [b for b, pg in enumerate(p_gate.tolist()) if pg < tau]
+            need_deep = needs_deep(p_gate, tau).nonzero().flatten().tolist()
             n_deep = len(need_deep)
             n_exit = B - n_deep
             self.last_exit_stats = {
@@ -973,7 +979,7 @@ class VarLoopForward:
             # Coda-Lens adaptive early exit after Pass 1
             h1 = self._run_coda(h_core, 1, rope_ctx, masks, None, None, None, read=read)
             probs1 = self._code_readout().probs_each(h1.float(), ids_list)
-            need_deep = [b for b, p in enumerate(probs1) if max(p) < tau]
+            need_deep = needs_deep([max(p) for p in probs1], tau).nonzero().flatten().tolist()
             n_deep = len(need_deep)
             n_exit = B - n_deep
             self.last_exit_stats = {
@@ -1120,7 +1126,7 @@ class VarLoopForward:
             s_v1 = self._run_prelude(s_h0, s_rope, s_masks, kv_use, grp, None)
             s_hcore, s_hb2 = self._run_core_pass(s_v1, None, None, 0, s_rope, s_masks, kv_use, grp, None)
             p_gate = self.core_gate.prob(s_hcore[torch.arange(B, device=self.dev), s_read])
-            need_deep = [b for b, pg in enumerate(p_gate.tolist()) if pg < tau]
+            need_deep = needs_deep(p_gate, tau).nonzero().flatten().tolist()
             easy_list = [b for b in range(B) if b not in set(need_deep)]
             n_deep = len(need_deep)
             n_exit = B - n_deep
@@ -1205,7 +1211,7 @@ class VarLoopForward:
             s_hcore, s_hb2 = self._run_core_pass(s_v1, None, None, 0, s_rope, s_masks, kv_use, grp, None)
             h1 = self._run_coda(s_hcore, 1, s_rope, s_masks, kv_use, grp, None, read=s_read)
             probs1 = self._code_readout().probs_each(h1.float(), ids_list)
-            need_deep = [b for b, p in enumerate(probs1) if max(p) < tau]
+            need_deep = needs_deep([max(p) for p in probs1], tau).nonzero().flatten().tolist()
             n_deep = len(need_deep)
             n_exit = B - n_deep
             self.last_exit_stats = {

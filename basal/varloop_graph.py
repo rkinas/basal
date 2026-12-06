@@ -736,7 +736,7 @@ class VarLoopLlamaGraph:
     def forward_with_exit(self, ids, ro, readout: CodeReadout, lids: list[list[int]],
                           tau: float | None = None, twl=None, num_passes=None, compiled=True):
         """Coda-Lens adaptive early exit for batched rows [B, L] (plain causal or two-way).
-        Runs Prelude + Pass 1 + Coda (sliced at ro [B, 1]); rows with max(p1) >= tau exit at T=1;
+        Runs Prelude + Pass 1 + Coda (sliced at ro [B, 1]); rows with max(p1) >= tau exit at T=1 (no tau: none);
         only hard rows (max(p1) < tau) are compacted and run Passes 2..T + Coda!
         Returns (final_h [B, D], probs_tensor [B, K], passes_used [B])."""
         T = self.num_passes if num_passes is None else int(num_passes)
@@ -761,7 +761,7 @@ class VarLoopLlamaGraph:
             # Zero-Waste Pre-Coda CoreGateHead: decide BEFORE Coda, run Coda strictly ONCE!
             h_dec = h_core[torch.arange(B, device=ids.device), ro[:, 0]]
             p_gate = self.core_gate.prob(h_dec)
-            need_deep = p_gate < tau
+            need_deep = vl.needs_deep(p_gate, tau)
             n_deep = int(need_deep.sum().item())
             n_exit = B - n_deep
             self.last_exit_stats = {
@@ -814,12 +814,13 @@ class VarLoopLlamaGraph:
 
         rows_w, col_idx, pad_m = readout.rows(lids)
         p1 = CodeReadout.probs_of(readout.logits(h1, rows_w), col_idx, pad_m)
-        if tau is None or T <= 1:
+        if T <= 1:
             self.last_exit_stats = {"exited": B, "deep": 0, "mean_passes": 1.0, "mode": "coda_lens"}
             return h1, p1, passes_used
 
         conf1 = p1.max(dim=-1).values
-        need_deep = conf1 < tau
+        # (no tau: every row takes every pass, as forward does)
+        need_deep = vl.needs_deep(conf1, tau) if tau is not None else torch.ones_like(conf1, dtype=torch.bool)
         n_deep = int(need_deep.sum().item())
         self.last_exit_stats = {
             "exited": B - n_deep,
@@ -902,7 +903,7 @@ class VarLoopLlamaGraph:
         if self.core_gate is not None and tau is not None and T > 1:
             # Zero-Waste Pre-Coda CoreGateHead on flat SOAM / two-way row [1, T_all]
             p_gate = self.core_gate.prob(h_core[0, ro[slots_t]])
-            need_deep = (p_gate < tau).tolist()
+            need_deep = vl.needs_deep(p_gate, tau).tolist()
             n_deep = sum(need_deep)
             n_exit = N - n_deep
             self.last_exit_stats = {
@@ -1069,12 +1070,13 @@ class VarLoopLlamaGraph:
         h1 = h1_ro[slots_t]  # [N_prompts, D]
 
         p1 = CodeReadout.probs_of(readout.logits(h1, rows_w), col_idx, pad_m)
-        if tau is None or T <= 1:
+        if T <= 1:
             self.last_exit_stats = {"exited": N, "deep": 0, "mean_passes": 1.0, "mode": "coda_lens"}
             return h1, p1, passes_used
 
         conf1 = p1.max(dim=-1).values
-        need_deep = (conf1 < tau).tolist()
+        # (no tau: every prompt takes every pass, as forward_flat does)
+        need_deep = (vl.needs_deep(conf1, tau) if tau is not None else torch.ones_like(conf1, dtype=torch.bool)).tolist()
         n_deep = sum(need_deep)
         self.last_exit_stats = {
             "exited": N - n_deep,
@@ -2698,7 +2700,7 @@ class VarLoopGemma4Graph:
             hc1_ws = hh
             h_dec = hc1_ws[torch.arange(B_ws, device=ids.device), ro[:, 0]]
             pg = self.core_gate.prob(h_dec) if self.core_gate is not None else None
-            need_d = (pg < tau) if ws_use_gate else torch.ones(B_ws, dtype=torch.bool, device=ids.device)
+            need_d = vl.needs_deep(pg, tau) if ws_use_gate else torch.ones(B_ws, dtype=torch.bool, device=ids.device)
             n_d = int(need_d.sum().item())
             p_used = torch.ones(B_ws, dtype=torch.long, device=ids.device)
             self.last_exit_stats = {"exited": B_ws - n_d, "deep": n_d, "mean_passes": ((B_ws - n_d) + n_d * T) / max(1, B_ws), "mode": "core_gate_workset" if ws_use_gate else "workset_guard"}
@@ -2867,7 +2869,7 @@ class VarLoopGemma4Graph:
             # Zero-Waste Pre-Coda CoreGateHead (or full-T with p1_conf_guard when tau is off)
             h_dec = h_core[torch.arange(B, device=ids.device), ro[:, 0]]
             p_gate = self.core_gate.prob(h_dec) if self.core_gate is not None else None
-            need_deep = (p_gate < tau) if ws_use_gate else torch.ones(B, dtype=torch.bool, device=ids.device)
+            need_deep = vl.needs_deep(p_gate, tau) if ws_use_gate else torch.ones(B, dtype=torch.bool, device=ids.device)
             n_deep = int(need_deep.sum().item())
             n_exit = B - n_deep
             self.last_exit_stats = {
@@ -2989,12 +2991,13 @@ class VarLoopGemma4Graph:
 
         rows_w, col_idx, pad_m = readout.rows(lids)
         p1 = CodeReadout.probs_of(readout.logits(h1, rows_w), col_idx, pad_m)
-        if tau is None or T <= 1:
+        if T <= 1:
             self.last_exit_stats = {"exited": B, "deep": 0, "mean_passes": 1.0, "mode": "coda_lens"}
             return h1, p1, passes_used
 
         conf1 = p1.max(dim=-1).values
-        need_deep = conf1 < tau
+        # (no tau: every row takes every pass, as forward does)
+        need_deep = vl.needs_deep(conf1, tau) if tau is not None else torch.ones_like(conf1, dtype=torch.bool)
         n_deep = int(need_deep.sum().item())
         self.last_exit_stats = {
             "exited": B - n_deep,

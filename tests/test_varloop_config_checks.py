@@ -305,3 +305,65 @@ def test_exit_stats_file_written_through_a_private_temporary_file_and_failures_r
     vg._dump_exit_stats(g)
     err = capsys.readouterr().err
     assert err.count("could not write VARLOOP_EXIT_STATS_FILE") == 1 and "answers are not affected" in err
+
+
+def test_exit_without_tau_runs_every_pass(tmp_path, monkeypatch):
+    """forward_with_exit without a tau (and without the pass-1 guard) returned pass 1's answer on a T-pass model,
+    where forward and the eager forward run every pass; every row now takes every pass."""
+    md, model, _, _ = tv._save_varloop_llama(tmp_path, n_layers=4, awaken=True)
+    seqs = [[5, 12, 23, 7, 9, 14, 3], [5, 12, 41, 8, 19, 0, 0]]
+    ids, ro = torch.tensor(seqs), torch.tensor([[6], [4]])
+    lids = [[10, 20, 30, 40]] * 2
+    readout = CodeReadout(model.get_output_embeddings())
+    g = vg.VarLoopLlamaGraph(model, md, num_passes=3, compile=False, merge=True)
+    assert g.exit_tau is None
+    h, _, passes = g.forward_with_exit(ids, ro, readout, lids, compiled=False)
+    assert passes.tolist() == [3, 3]
+    assert torch.allclose(h, g.forward(ids, ro=ro, compiled=False)[:, 0], atol=1e-5, rtol=0)
+    _, p_eager = VarLoopForward(model, md, num_passes=3).forward_batch([seqs[0], seqs[1][:5]], lids)
+    rw, ci, pm = readout.rows(lids)
+    assert torch.allclose(CodeReadout.probs_of(readout.logits(h, rw), ci, pm), torch.tensor(p_eager), atol=1e-5)
+
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0")
+    mdg, mg, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    gg = vg.VarLoopGemma4Graph(copy.deepcopy(mg), mdg, num_passes=3, merge=True)
+    assert gg.exit_tau is None and not gg.needs_readout_for_guard
+    hg, _, pg = gg.forward_with_exit(ids, ro, CodeReadout(mg.get_output_embeddings(), softcap=gg.softcap), lids)
+    assert pg.tolist() == [3, 3]
+    assert torch.allclose(hg, gg.forward(ids, ro=ro)[:, 0], atol=1e-5, rtol=0)
+
+
+def test_exit_decision_the_same_in_every_engine_and_a_nan_gate_runs_every_pass(tmp_path):
+    """The eager forward compared the gate's probability with tau in double precision, the graph forwards in float32
+    (a probability equal to tau in float32 went deep in one and exited in the other), and a NaN probability exited
+    after pass 1 in both. Every engine now compares in float32, and a NaN runs every pass."""
+    import math
+
+    from basal import varloop as vl
+
+    v = float(torch.tensor(0.88, dtype=torch.float32))  # 0.8799999952316284
+    tau = math.nextafter(v, 1.0)  # above v in double, v in float32
+    assert torch.tensor(tau, dtype=torch.float32).item() == v
+    assert vl.needs_deep([v, 0.5, float("nan"), 0.95], tau).tolist() == [False, True, True, False]
+
+    md, model, _, _ = tv._save_varloop_llama(tmp_path, n_layers=4, awaken=True)
+    seqs = [[5, 12, 23, 7, 9, 14, 3], [5, 12, 41, 8, 19]]
+    ids = torch.tensor([s + [0] * (7 - len(s)) for s in seqs])
+    ro = torch.tensor([[len(s) - 1] for s in seqs])
+    lids = [[10, 20, 30, 40]] * 2
+    readout = CodeReadout(model.get_output_embeddings())
+    for bias, want in ((math.log(v / (1 - v)), 1), (float("nan"), 3)):
+        wb._write_tiny_core_gate(md, D=64, bias_logit=0.0)
+        gate = vl.CoreGateProbe.from_dir(md, "cpu")
+        gate.fc1_w.zero_()
+        gate.fc2_w.zero_()
+        gate.fc2_b.fill_(bias)  # P(pass 1 correct) = v (float32) for every row, or NaN
+        if want == 1:
+            assert torch.equal(gate.prob(torch.randn(2, 64)), torch.full((2,), v))
+        vf = VarLoopForward(model, md, num_passes=3)
+        g = vg.VarLoopLlamaGraph(model, md, num_passes=3, compile=False, merge=True)
+        vf.core_gate = g.core_gate = gate
+        vf.forward_batch(seqs, lids, exit_tau=tau)
+        assert vf.last_exit_stats["deep"] == (0 if want == 1 else 2)
+        _, _, passes = g.forward_with_exit(ids, ro, readout, lids, tau=tau, compiled=False)
+        assert passes.tolist() == [want, want]
