@@ -115,3 +115,14 @@ def test_an_infinite_or_nan_activation_gives_nan_as_in_bf16():
     codes, scales = nvfp4._act_ops(x, f.inv_g)
     assert torch.isnan(scales.float()[1, 0]) and torch.isnan(scales.float()[2, 12])
     assert torch.isfinite(scales.float()[1, 1:]).all()
+
+
+def test_the_cuda_linear_skips_the_gemm_for_no_rows(monkeypatch):
+    """The CUDA op's body (run here on CPU tensors, its kernels replaced): no rows give an empty answer without the
+    quantiser or the block-scaled GEMM, which were launched with M = 0."""
+    called = []
+    monkeypatch.setattr(nvfp4, "act_quant", lambda *a: called.append("quant"))
+    monkeypatch.setattr(nvfp4, "_mm", lambda *a: called.append("gemm"))
+    body = nvfp4._linear_cuda._init_fn  # (the custom op's Python function)
+    y = body(torch.empty(0, 512, dtype=torch.bfloat16), torch.empty(256, 256, dtype=torch.uint8), None, None, None)
+    assert y.shape == (0, 256) and called == []

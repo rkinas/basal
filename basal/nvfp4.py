@@ -189,7 +189,10 @@ def _mm(q, s, w, ws, alpha, m, dtype):
 def _linear_cuda(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, alpha: torch.Tensor,
                  inv_g: torch.Tensor) -> torch.Tensor:
     """x [M, K] bf16 -> [M, N]: the quantiser and the GEMM as one opaque op (compiled layers keep it whole; a CUDA
-    graph captures its two kernels)."""
+    graph captures its two kernels). No rows: no GEMM (cuBLASLt's block-scaled GEMM with M = 0 is not a case its
+    callers rely on)."""
+    if not x.shape[0]:
+        return x.new_empty((0, w.shape[0]))
     q, s = act_quant(x, inv_g)
     return _mm(q, s, w, ws, alpha, x.shape[0], x.dtype)
 

@@ -129,3 +129,15 @@ def test_act_quant_gives_a_block_with_inf_or_nan_a_nan_scale():
     f = nvfp4.NVFP4Linear.of(lin, 4.0).to(DEV)
     y = f(x.to(DEV)).cpu()
     assert torch.isnan(y[[1, 64, 129]]).all() and torch.isfinite(y[0]).all()
+
+
+def test_a_linear_over_no_rows_gives_no_rows():
+    """No rows (an empty selection): no quantiser launch and no block-scaled GEMM with M = 0, an empty [0, N] answer,
+    and the rows around it unchanged."""
+    torch.manual_seed(3)
+    lin = torch.nn.Linear(512, 256, bias=False)
+    f = nvfp4.NVFP4Linear.of(lin, 4.0).to(DEV)
+    y = f(torch.empty(0, 512, device=DEV, dtype=BF16))
+    assert y.shape == (0, 256) and y.dtype == BF16
+    x = torch.randn(3, 512, device=DEV, dtype=BF16)
+    assert torch.equal(f(x[1:2]), f(x)[1:2])
