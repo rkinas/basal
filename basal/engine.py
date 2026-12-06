@@ -6626,11 +6626,20 @@ class FP8Linear(torch.nn.Module):
         return y.reshape(*shape[:-1], self.out_features)
 
 
+def _input_scales_differ(mods):
+    """Whether FP8 projections were calibrated with different static input scales: one GEMM reads its input at one
+    scale, so the projection of the smaller one would read it more coarsely (merge_projections keeps them apart)."""
+    return isinstance(mods[0], FP8Linear) and not all(torch.equal(m.input_scale, mods[0].input_scale) for m in mods)
+
+
 def merged_linear(mods):
     """One linear for several that read the same input (q / k / v, gate / up): bf16 weights and biases concatenated,
     the same products in one GEMM. FP8: the merged weight re-quantised with one per-tensor scale (its amax / 448) and
-    the largest of the input scales (they are equal when calibrated on the same activation)."""
+    the projections' common input scale; projections with different input scales are refused (ValueError)."""
     bias = None if mods[0].bias is None else torch.cat([m.bias.detach() for m in mods])
+    if _input_scales_differ(mods):
+        raise ValueError("FP8 projections with different input scales cannot share one GEMM: keep them unmerged "
+                         "(--merge off)")
     if isinstance(mods[0], FP8Linear):
         w = torch.cat([m.weight.float() * m.weight_scale for m in mods])
         s = (w.abs().amax() / 448.0).clamp_min(1e-12)
@@ -6673,8 +6682,8 @@ def _merged_mlp(self, x):
 
 def merge_projections(model):
     """Merge every Llama layer's q / k / v and gate / up projections into one linear each (merged_linear): five GEMMs per
-    layer instead of seven. Layers of another architecture, or whose projections differ in kind (FP8 and bf16), keep
-    theirs. -> the number of merged layers."""
+    layer instead of seven. Layers of another architecture, whose projections differ in kind (FP8 and bf16) or in
+    having a bias, or whose FP8 projections have different input scales, keep theirs. -> the number of merged layers."""
     import types
     n = 0
     for layer in model.model.layers:
@@ -6683,7 +6692,7 @@ def merge_projections(model):
             continue
         qkv, gu = [a.q_proj, a.k_proj, a.v_proj], [m.gate_proj, m.up_proj]
         if len({type(x) for x in qkv + gu}) != 1 or len({x.bias is None for x in qkv}) != 1 \
-                or len({x.bias is None for x in gu}) != 1:
+                or len({x.bias is None for x in gu}) != 1 or _input_scales_differ(qkv) or _input_scales_differ(gu):
             continue
         a.qkv_sizes = [x.out_features for x in qkv]
         a.qkv_proj = merged_linear(qkv)

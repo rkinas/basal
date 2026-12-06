@@ -51,3 +51,27 @@ def test_merge_argument():
     from basal.server import merge_arg, parser
     assert [merge_arg(x) for x in ("auto", "on", "off")] == ["auto", True, False]
     assert parser().parse_args([]).merge == "auto"
+
+
+def test_fp8_projections_with_different_input_scales_stay_unmerged():
+    """merged_linear took the largest of the FP8 input scales without checking that they are equal: a projection
+    calibrated on a smaller scale then read its input up to that many times more coarsely. Different scales are
+    refused, and merge_projections (--merge on with an FP8 checkpoint) keeps such a layer's projections unmerged;
+    equal scales merge as before, at that scale (--merge auto never merges FP8 checkpoints)."""
+    import pytest
+    torch.manual_seed(2)
+    lins = [torch.nn.Linear(32, n) for n in (32, 16, 16)]
+    f = [fp8(x) for x in lins]
+    assert torch.equal(merged_linear(f).input_scale, f[0].input_scale)  # (equal: their common scale, as before)
+    f[1].input_scale = torch.tensor(1.0)
+    with pytest.raises(ValueError, match="different input scales"):
+        merged_linear(f)
+    m = tiny()
+    layers = m.model.layers
+    for i, layer in enumerate(layers):
+        a, mlp = layer.self_attn, layer.mlp
+        for owner, name in [(a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (mlp, "gate_proj"), (mlp, "up_proj")]:
+            setattr(owner, name, fp8(getattr(owner, name)))
+    layers[1].self_attn.k_proj.input_scale = torch.tensor(1.0)  # (layer 1: k calibrated on another scale)
+    assert merge_projections(m) == 1
+    assert hasattr(layers[0].self_attn, "qkv_proj") and hasattr(layers[1].self_attn, "k_proj")
