@@ -76,3 +76,56 @@ def test_rows_that_cannot_enter_the_fit_are_left_out_and_reported():
     with pytest.raises(SystemExit, match="no decisions to fit"):
         fit(bad, {}, [0.05])
 
+
+
+def test_a_line_number_is_not_the_group_another_line_names(tmp_path):
+    """A line without group or id is grouped by its number; an explicit group or id of that name on another line made
+    them one group (one cluster, one side of the split). The line number becomes "line N" then, and only then (the
+    split of every other file is unchanged)."""
+    lines = [{"group": "3", "state": "s", "questions": {"q": dict(CHOICE, gold="a")}},
+             {"id": "x", "state": "s", "questions": {"q": dict(CHOICE, gold="a")}},
+             {"state": "s", "questions": {"q": dict(CHOICE, gold="a"),
+                                          "c": {"type": "classify", "labels": ["x", "y"], "gold": "x"}}},
+             {"state": "s", "questions": {"q": dict(CHOICE, gold="a")}}]
+    _, decisions, _, units = read(write(tmp_path / "l.jsonl", lines))
+    assert [d["group"] for d in decisions] == ["3", "x", "line 3", "4"]
+    assert {u["group"] for u in units} == {"line 3"}
+
+
+def test_from_rows_refuses_a_head_or_row_without_its_fields(tmp_path, capsys):
+    """A --save-rows file whose first line lacks a field refit reads, or whose rows lack their group (or a multi row
+    its label set), ended in a KeyError traceback; the head is refused with its missing fields and such a row is left
+    out and reported as any other bad row."""
+    from basal.calibrate import main, row_problem
+    path = tmp_path / "rows.jsonl"
+    write(path, [{"basal_calibrate_rows": 1}, {"prim": "noul", "p": [0.9, 0.1], "gold": 0, "group": "a"}])
+    with pytest.raises(SystemExit, match="its first line has no fmt, kind, quant, model, engine, data, requests, "
+                                         "orders: not a file written by basal-calibrate --save-rows"):
+        main([str(path), "--from-rows", "--no-calibration", "--out", str(tmp_path / "c.json")])
+    assert row_problem({"prim": "noul", "p": [0.9, 0.1], "gold": 0}) == "no group"
+    assert row_problem({"prim": "multi", "p": [0.9, 0.1], "gold": [0], "group": "a"}) == "no label set"
+    assert row_problem({"prim": "noul", "p": [0.9, 0.1], "gold": 0, "group": "a"}) is None
+
+
+def test_fitted_on_counts_the_requests_answered_not_the_questions_without_an_answer(tmp_path, monkeypatch):
+    """fitted_on.requests subtracted one per question without an answer, so a request with two such questions counted
+    as two failed requests; it counts the requests that failed."""
+    import httpx
+    from types import SimpleNamespace
+
+    import basal.calibrate as calibrate_module
+    labels = write(tmp_path / "l.jsonl", [{"state": f"s{i}", "group": f"g{i}", "questions": {
+        "a": {"type": "noul", "instructions": "?", "gold": "yes"},
+        "b": {"type": "noul", "instructions": "?", "gold": "no"}}} for i in range(40)])
+    reply = SimpleNamespace(status_code=200, json=lambda: {"models": [{"name": "m", "mode": "mlx"}]})
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: reply)
+
+    async def readouts(endpoint, bodies, *rest):
+        out = [{"answers": {q: {"probabilities": {"true": 0.8, "false": 0.2}} for q in ("a", "b")}} for _ in bodies]
+        out[0] = {"answers": {}}           # answered, without the two answers
+        out[1] = RuntimeError("HTTP 500")  # failed
+        return out
+    monkeypatch.setattr(calibrate_module, "over_http", readouts)
+    out = tmp_path / "cal.json"
+    calibrate_module.main([str(labels), "--url", "http://h", "--no-calibration", "--min-per-type", "1", "--out", str(out)])
+    assert json.loads(out.read_text(encoding="utf-8"))["fitted_on"]["requests"] == 39

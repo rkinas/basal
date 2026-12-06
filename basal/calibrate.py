@@ -325,8 +325,14 @@ CONDITIONAL = ("ask_if", "depends_on")
 
 def group_of(q, rec, n):
     """The split group of a labelled question: its own "group", else the line's "group", else the line's "id", else the
-    line number; null counts as not given (not one group "None" for every such line)."""
-    return str(next((x for x in (q.get("group"), rec.get("group"), rec.get("id")) if x is not None), n))
+    line number; null counts as not given (not one group "None" for every such line). read renames a line number that
+    is also a given group or id ("line N")."""
+    return str(next(iter(given_groups(q, rec)), n))
+
+
+def given_groups(q, rec):
+    """The groups a labelled question gives (its own "group", the line's "group" and "id"), null left out."""
+    return [x for x in (q.get("group"), rec.get("group"), rec.get("id")) if x is not None]
 
 
 def load(path):
@@ -340,6 +346,7 @@ def read(path):
     """Labelled JSONL -> (decision requests, decisions, task requests, labelled task decisions). Raises InputError
     listing every problem with its line."""
     errors, bodies, decisions, task_bodies, units = [], [], [], [], []
+    named, unnamed = set(), []  # the groups given; the decisions and units grouped by their line number
     for n, line in enumerate(read_lines(path), 1):
         if not line.strip():
             continue
@@ -382,8 +389,13 @@ def read(path):
                     continue
                 task_body["questions"][name] = clean
                 group = group_of(q, rec, n)
-                units += [dict(line=n, req=len(task_bodies), name=name, task=t, part=part, gold=g, group=group)
-                          for part, g in labelled]
+                new = [dict(line=n, req=len(task_bodies), name=name, task=t, part=part, gold=g, group=group)
+                       for part, g in labelled]
+                units += new
+                if given_groups(q, rec):
+                    named.add(group)
+                else:
+                    unnamed.extend(new)
                 continue
             if t == "multi" and q.get("fallback") is None:
                 errors.append(f'{at}: multi needs a "fallback" label (its fallback_threshold is fitted); to calibrate '
@@ -414,6 +426,10 @@ def read(path):
                     threshold=item["threshold"], min=item["min"], max=item["max"], exclusive=item["exclusive"],
                     fallback=item["fallback"]))
             decisions.append(d)
+            if given_groups(q, rec):
+                named.add(d["group"])
+            else:
+                unnamed.append(d)
         if body["questions"]:
             bodies.append(body)
         if task_body["questions"]:
@@ -423,6 +439,9 @@ def read(path):
         raise InputError(f"{path}: {len(errors)} problem(s)\n  " + "\n  ".join(errors[:20]) + more)
     if not decisions and not units:
         raise InputError(f"{path}: no labelled questions")
+    for x in unnamed:  # (line 5 without group or id is not group "5" of another line)
+        if x["group"] in named:
+            x["group"] = f"line {x['line']}"
     return bodies, decisions, task_bodies, units
 
 
@@ -1202,10 +1221,13 @@ def fit_conformal(fit_rows, cert_rows, temps, buckets, levels):
     return dict(method=CONFORMAL_METHOD, levels=out)
 
 
+SET_FIELDS = ("id", "objective", "threshold", "min", "max", "exclusive", "fallback")  # a multi row's "set" (read)
+
+
 def row_problem(r):
     """Why a row (an engine readout, or a line of a --save-rows file) cannot enter the fit, None when it can: its
     probabilities must be finite numbers in [0, 1], one per option (at least two; multi: one per label), and its gold
-    an option index (multi: a list of label indices)."""
+    an option index (multi: a list of label indices); its group a string (multi: its label set and keys too)."""
     if not isinstance(r, dict) or r.get("prim") not in PRIMS + ("multi",):
         return "not a row of a decision type"
     p, g = r.get("p"), r.get("gold")
@@ -1218,6 +1240,11 @@ def row_problem(r):
     if r["prim"] != "multi" and isinstance(g, list) or any(isinstance(x, bool) or not isinstance(x, int)
                                                            or not 0 <= x < len(p) for x in golds):
         return f"gold {g!r} is not an option index"
+    if not isinstance(r.get("group"), str):  # (the FIT / CERT split reads it: is_cert)
+        return "no group"
+    if r["prim"] == "multi" and (not isinstance(r.get("set"), dict) or not isinstance(r.get("keys"), list)
+                                 or any(k not in r["set"] for k in SET_FIELDS)):
+        return "no label set"
     return None
 
 
@@ -1788,6 +1815,9 @@ def write_out(path, cal):
         raise SystemExit(f"basal-calibrate: no calibration file written: {e}") from None
 
 
+ROWS_HEAD = ("fmt", "kind", "quant", "model", "engine", "data", "requests", "orders")  # read by refit
+
+
 def refit(a, targets, reference, reference_name):
     """--from-rows: the fit on the probabilities a --save-rows run recorded (no engine). The baseline is --calibration,
     else the file that run compared with."""
@@ -1812,6 +1842,10 @@ def refit(a, targets, reference, reference_name):
         if not isinstance(row, dict):
             raise SystemExit(f"{a.input}: line {i} is not a row written by basal-calibrate --save-rows")
         rows.append(row)
+    missing = [k for k in ROWS_HEAD if k not in head]
+    if missing:
+        raise SystemExit(f"{a.input}: its first line has no {', '.join(missing)}: not a file written by "
+                         "basal-calibrate --save-rows")
     good, _ = clean_rows(rows)  # what fit() keeps (it reports the others): the counts below
     small = sample_size(good, [], targets)
     for w in small:
@@ -2102,7 +2136,8 @@ def main(argv=None):
             cal["gates"]["ece_reference"] = reference_name
         else:  # task questions only: the temperatures and thresholds of the compared file stay as they are
             cal, report = {k: v for k, v in c.baseline.items() if k not in KEPT_OUT}, None
-        fitted.update(rows=rows, failed=failed, cal=cal, report=report)
+        fitted.update(rows=rows, failed=failed, cal=cal, report=report,
+                      requests=sum(not isinstance(r, Exception) for r in responses))  # (answered: not per question)
         return cal
 
     if a.url:
@@ -2118,7 +2153,7 @@ def main(argv=None):
 def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_responses):
     """After the readouts: the task thresholds, the saved rows, the file's provenance (fitted_on), the report and the
     file."""
-    rows, failed, cal, report = fitted["rows"], fitted["failed"], fitted["cal"], fitted["report"]
+    rows, cal, report = fitted["rows"], fitted["cal"], fitted["report"]
     trows, tfailed = task_rows(units, task_responses) if units else ([], [])
     if tfailed:
         print(f"warning: {len(tfailed)} task request(s) failed and are left out:\n  " + "\n  ".join(tfailed[:5]),
@@ -2138,7 +2173,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
     if a.save_rows and rows:
         head = dict(basal_calibrate_rows=1, fmt=c.fmt, kind=c.kind, quant=c.quant, vllm_preset=c.preset,
                     llama_graph=getattr(c, "llama_graph", False), mlx_metal=getattr(c, "mlx_metal", False),
-                    model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=n_bodies - len(failed),
+                    model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=fitted["requests"],
                     baseline=str(c.base_file) if c.baseline else None, orders=c.orders)
         head.update(layout=a.layout, adapter=c.adapter, revision=c.revision, model_files=c.files,
                     model_content=c.content, model_weights=c.weights,
@@ -2150,7 +2185,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
                                 getattr(c, "mlx_metal", False))
     good = clean_rows(rows)[0]
     cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in good),
-                            requests=n_bodies - len(failed),
+                            requests=fitted["requests"],
                             fit=report["n_fit"] if report else 0, cert=report["n_cert"] if report else 0,
                             per_type={t: r["n"] for t, r in report["types"].items()} if report else {},
                             multi=sum(r["prim"] == "multi" for r in good),
