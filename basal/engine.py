@@ -2767,8 +2767,10 @@ class GraphBackend(EagerBackend):
         basal-serve takes (a Llama model with a context below 8,192 tokens hit a device-side assert in the start-up
         captures). A context of 8,192 or more, and the forwards without a table (Gemma 4, transformers'), keep the grid
         as it is."""
+        if self.llama is None and self.lean is None:  # (the others read no table: their config is not needed)
+            return
         n = self._max_pos
-        if not n or (self.llama is None and self.lean is None):
+        if not n:
             return
         self.PLAIN_LENS = [x for x in self.PLAIN_LENS if x <= n] or [n]
         self.LENS = [x for x in self.LENS if x <= n] or [n]
