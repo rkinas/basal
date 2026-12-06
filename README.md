@@ -179,7 +179,7 @@ bf16 model ([files in detail](https://github.com/rkinas/basal/blob/main/docs/INS
 file reads its two-way model causally, at a cost its card measures, and `-one-way-GGUF` is a separately trained
 one-way model of the same size with its own scores. The basal-omni-2.0 models also read two-way, and their `-GGUF` and
 `-MLX` ports read them one way: their cards mark them experimental and not recommended, and measure the cost. All
-models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and basal-2.0, Gemma 4 for basal-omni; see
+models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and basal-2.0, Gemma 4 for basal-omni and basal-cortex; see
 [NOTICE](https://github.com/rkinas/basal/blob/main/NOTICE)) and released under Apache-2.0. Choose a size from the basal-3.0 and basal-omni-2.0 tables above;
 each model card gives its results, calibration and speed. For requests with images or audio, use basal-omni-1.0
 (below).
@@ -411,5 +411,5 @@ and `--mode strix` are community-maintained: their numbers in [HARDWARE](https:/
 ## License
 
 Apache-2.0. The models are derivatives of Apache-2.0 base models (Bielik v3, SpeakLeash and ACK Cyfronet AGH, for
-basal-3.0 and basal-2.0; Gemma 4, Google, for basal-omni); see [NOTICE](https://github.com/rkinas/basal/blob/main/NOTICE).
+basal-3.0 and basal-2.0; Gemma 4, Google, for basal-omni and basal-cortex); see [NOTICE](https://github.com/rkinas/basal/blob/main/NOTICE).
 Report a vulnerability privately, not in a public issue: [SECURITY.md](https://github.com/rkinas/basal/blob/main/SECURITY.md).
