@@ -339,3 +339,71 @@ def test_questions_gated_on_bad_ones_get_the_messages_they_got_before():
         want = _gated_as_before(qs, bad)
         assert {n for n, a in got.items() if "error" in a} == set(want)
         assert {n: got[n]["error"] for n in want if want[n]} == {n: m for n, m in want.items() if m}
+
+
+def test_a_prompt_no_tokenization_can_fit_is_refused_before_it_is_tokenized():
+    """A prompt of more characters than the context's tokens can stand for (token_chars: at most that many characters
+    a token) is over the context however it is tokenized. It is refused before tokenizing (32 MiB of state took
+    seconds of the preparation thread, ahead of every other long request, to be refused then); one under that bound
+    is tokenized and checked against the context as before."""
+    srv = server(context=(400, "the model's context"), token_chars=2)
+    seen, real = [], srv.tok
+
+    class Counting:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def __call__(self, texts, *a, **k):
+            seen.append(max(map(len, texts if isinstance(texts, list) else [texts])))
+            return real(texts, *a, **k)
+    srv.tok = Counting()
+    assert post(srv, {"state": STATE, "questions": {"urgent": NOUL}}).status_code == 200  # (the codes' ids, once)
+    seen.clear()
+    huge = {"state": "x" * 5000, "questions": {"urgent": NOUL}}
+    r = post(srv, huge)
+    assert r.status_code == 422 and "characters (state, question and options), more than the 400 tokens of the " \
+        "model's context can hold (2 characters a token at most)" in r.json()["error"], r.text
+    assert not [n for n in seen if n > 800], seen  # (never tokenized)
+    got = answers_of(post(srv, {"state": "x" * 5000, "questions": {"urgent": NOUL},
+                                "errors": "per_question"}))
+    assert got["urgent"] == {"error": r.json()["error"], "code": "INVALID_REQUEST"}
+    seen.clear()  # (between 400 and 800 characters: tokenized, and refused by its tokens, as before)
+    mid = post(srv, {"state": "x" * 300, "questions": {"urgent": NOUL}})  # (a prompt of about 600)
+    assert mid.status_code == 422 and "tokens (state, question and options), more than the 400" in mid.json()["error"]
+    assert seen
+
+
+def _fast(model, normalizer=None, pre=None):
+    from tokenizers import Tokenizer
+    from transformers import PreTrainedTokenizerFast
+    t = Tokenizer(model)
+    if normalizer is not None:
+        t.normalizer = normalizer
+    if pre is not None:
+        t.pre_tokenizer = pre
+    return PreTrainedTokenizerFast(tokenizer_object=t)
+
+
+def test_token_chars_is_a_bound_only_where_no_character_is_dropped_or_folded():
+    """token_chars: the longest vocabulary entry of a byte-level BPE or of a BPE with byte fallback, whose normalizer
+    and pre-tokenizer keep every character; None for a normalizer that can shorten the text (NFC composes "e" and an
+    accent into one character), a pre-tokenizer that drops whitespace, an unknown token that can stand for a whole
+    word (WordPiece), or a tokenizer that is not a fast one."""
+    from tokenizers import models, normalizers, pre_tokenizers
+
+    from basal.server import token_chars
+    vocab = {"a": 0, "b": 1, "ab": 2, "abab": 3, "<unk>": 4, **{f"<0x{i:02X}>": 5 + i for i in range(256)}}
+    merges = [("a", "b"), ("ab", "ab")]
+
+    def bpe(**kw):
+        return models.BPE(vocab, merges, unk_token="<unk>", **kw)
+    assert token_chars(_fast(bpe(byte_fallback=True))) == 6  # ("<0x00>": a byte, which is never more)
+    assert token_chars(_fast(bpe(byte_fallback=True), normalizers.Replace(" ", "▁"),
+                             pre_tokenizers.Metaspace())) == 6
+    assert token_chars(_fast(bpe(), pre=pre_tokenizers.ByteLevel())) == 6
+    for norm, pre in [(normalizers.NFC(), None), (normalizers.Strip(), None), (None, pre_tokenizers.Whitespace()),
+                      (None, pre_tokenizers.Split(" ", "removed"))]:
+        assert token_chars(_fast(bpe(byte_fallback=True), norm, pre)) is None, (norm, pre)
+    assert token_chars(_fast(bpe())) is None  # (no byte fallback: an unknown character is dropped or folded)
+    assert token_chars(_fast(models.WordPiece({"[UNK]": 0, "a": 1}, unk_token="[UNK]"))) is None
+    assert token_chars(object()) is None

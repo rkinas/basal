@@ -1236,6 +1236,43 @@ def state_disk_args(a):
     return dict(state_cache_dir=d, state_cache_disk_gb=getattr(a, "state_cache_disk_gb", 20.0)) if d else {}
 
 
+def _keeps_length(part, kinds):
+    """Whether a tokenizer.json normalizer / pre-tokenizer never makes the text shorter: None, or of the kinds given
+    (a Sequence of them; a Replace of a string by one at least as long; a Split that keeps what it splits on)."""
+    if part is None:
+        return True
+    t = part.get("type")
+    if t == "Sequence":
+        return all(_keeps_length(x, kinds) for x in part.get("normalizers") or part.get("pretokenizers") or ())
+    if t == "Replace":
+        pat = part.get("pattern") or {}
+        return "Replace" in kinds and isinstance(pat.get("String"), str) \
+            and len(part.get("content") or "") >= len(pat["String"])
+    if t == "Split":
+        return "Split" in kinds and part.get("behavior") != "Removed"
+    return t in kinds
+
+
+def token_chars(tok):
+    """The most characters of a text that one token can stand for: the tokenizer's longest vocabulary entry, whose
+    characters each stand for a byte or a character of the text (a byte-level BPE, or a BPE with byte fallback: no
+    character is dropped or folded into an unknown token). None where that bound does not hold or cannot be read: not
+    a fast tokenizer, another model, or a normalizer or pre-tokenizer that can make the text shorter (NFC, NFKC,
+    Strip, whitespace splits)."""
+    try:
+        cfg = json.loads(tok.backend_tokenizer.to_str())
+        vocab = tok.get_vocab()
+    except Exception:  # noqa: BLE001  (no bound: every prompt is tokenized, as before)
+        return None
+    model, pre = cfg.get("model") or {}, cfg.get("pre_tokenizer")
+    byte_level = "ByteLevel" in json.dumps(pre)
+    if model.get("type") != "BPE" or not (model.get("byte_fallback") or byte_level) or not vocab \
+            or not _keeps_length(cfg.get("normalizer"), ("Replace", "Prepend")) \
+            or not _keeps_length(pre, ("ByteLevel", "Metaspace", "Split", "Digits", "Punctuation")):
+        return None
+    return max(map(len, vocab))
+
+
 def states_cached(a, backend):
     """--state-cache-gb: requests are cut at their state, unless the engine leaves the cache off (block FP8: the
     request path is then the one without a cache)."""
@@ -2812,6 +2849,7 @@ class Server:
             self.mode_label = calibration_name(kind, quant, mlx_metal=True)
         self.engine_fields = engine_signature(a, kind, quant, comp, md, self.backend)  # (GET /v1/models)
         self.tok = self.backend.tok
+        self.token_chars = token_chars(self.tok)  # (a prompt longer than the context's tokens can hold: check_chars)
         self.once = once_ids(self.tok)  # the shared part of a request's prompts tokenized once (prompt.tokens_once)
         self.states_cached = states_cached(a, self.backend)
         model = getattr(self.backend, "model", None)  # evidence head: needs the in-process HF model
@@ -3028,14 +3066,25 @@ class Server:
         return state, {"state_tokens": len(ids), "head_tokens": head, "tail_tokens": tail,
                        "dropped_tokens": len(ids) - keep, "head_share": self.trunc_head}
 
-    def check_context(self, qs, branches, longest):
+    def check_chars(self, qs, branches):
+        """--context-overflow refuse: a prompt of more characters than the context's tokens can stand for (token_chars
+        each at most) is over the context however it is tokenized. It is refused as check_context refuses it, before
+        anything is tokenized: 32 MiB of state took seconds of the preparation thread, ahead of every other long
+        request, to be refused then."""
+        limit, most = getattr(self, "context", None), getattr(self, "token_chars", None)
+        if limit and most and getattr(self, "overflow", "refuse") == "refuse" and branches:
+            self.check_context(qs, branches, [max(map(len, b[3])) for b in branches], chars=most)
+
+    def check_context(self, qs, branches, longest, chars=None):
         """Every prompt must fit the context: one prompt is the state, one question (a branch) and its options, so
-        with SOAM the state counts once plus the longest question. Too long -> HTTP 422 with the count and the limit."""
+        with SOAM the state counts once plus the longest question. Too long -> HTTP 422 with the count and the limit.
+        chars: longest counts characters, each token standing for at most that many (check_chars)."""
         limit = getattr(self, "context", None)
         if not limit or not longest:
             return
+        cap = limit[0] if chars is None else limit[0] * chars
         i = max(range(len(longest)), key=longest.__getitem__)
-        if longest[i] <= limit[0]:
+        if longest[i] <= cap:
             return
 
         def message(j):
@@ -3044,6 +3093,10 @@ class Server:
             if q["type"] == "tool":
                 hint = ("lower description_chars, give fewer tools, or shortlist the tools first (an embedding or "
                         "keyword prefilter to about 30-50)")
+            if chars is not None:
+                return (f"question {q['name']!r}: the prompt is {longest[j]} characters (state, question and options), "
+                        f"more than the {limit[0]} tokens of {limit[1]} can hold ({chars} characters a token at most); "
+                        f"{hint}")
             return (f"question {q['name']!r}: the prompt is {longest[j]} tokens (state, question and options), more "
                     f"than the {limit[0]} tokens of {limit[1]}; {hint}")
         e = RequestError(message(i))
@@ -3051,7 +3104,7 @@ class Server:
         # the message of its longest prompt: "errors": "per_question" answers each with its own)
         e.questions = {}
         for j in sorted(range(len(longest)), key=longest.__getitem__, reverse=True):
-            if longest[j] > limit[0]:
+            if longest[j] > cap:
                 e.questions.setdefault(qs[branches[j][0]]["name"].split(tasks.SEP)[0], message(j))
         raise e
 
@@ -4385,6 +4438,7 @@ class Server:
         longest prompt of each branch, truncation, state cut, lane)."""
         if branches is None:
             branches = self.branches_of(qs)
+        self.check_chars(qs, branches)  # (a prompt no tokenization can fit: refused before it is tokenized)
         n_tok, longest = self.encode(branches)
         truncation, limit, orig, excess = None, getattr(self, "context", None), qs[0]["state"], 0
         for _ in range(2):  # --context-overflow truncate: the state's head and tail, the questions and options whole
