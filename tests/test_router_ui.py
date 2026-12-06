@@ -325,3 +325,16 @@ def test_new_keys_beyond_the_limit_lock_no_viewer_out(monkeypatch):
         assert asked == {n: RU.MEMO_KEYS + 1 for n in NAMES}
     page = (Path(RU.__file__).parent / "router_ui.html").read_text(encoding="utf-8")
     assert "busy: [" in page and "x.ui === 'busy'" in page
+
+
+def test_a_chat_completion_through_the_router_is_neither_counted_nor_missed_on_its_page():
+    """Not a bug (SF-M-05, the router's half): the router's page counts the requests it records itself
+    (RouterUI.record), so a chat completion it relays is in neither its totals nor its ring, and the page never says
+    it missed requests ("N of M requests seen")."""
+    rt, ui = ui_router()
+    with TestClient(R.app(rt, poll_s=3600, ui=ui)) as c:
+        asyncio.run(rt.poll())
+        c.post("/v1/systemone", json={"state": "Doc", "questions": {}})
+        assert c.post("/v1/chat/completions", json={"messages": [{"role": "user", "content": "hi"}]}).status_code == 200
+        t = c.get("/ui/state").json()["traffic"]
+    assert t["requests"] == t["seen"] == 1
