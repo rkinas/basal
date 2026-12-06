@@ -213,6 +213,10 @@ def _text_of(query):
     return query if isinstance(query, str) else " ".join(t if isinstance(t, str) else t.get("text", "") for t in query)
 
 
+class SplitError(ValueError):
+    """split_at: a last stage of more passages than split_at (it must fit one request)."""
+
+
 class Navigator:
     """Search a Tree through a basal-serve (client: basal_sdk.Basal, or any object with request(body) -> the
     response). levels: budgets per depth (the last one repeats); final: the last stage's settings; style "question" or
@@ -286,7 +290,7 @@ class Navigator:
         if n <= self.split_at:
             return [qs]
         if top or not chunk:
-            raise ValueError(f"the last stage has {n} passages, more than split_at ({self.split_at}): lower keep or "
+            raise SplitError(f"the last stage has {n} passages, more than split_at ({self.split_at}): lower keep or "
                              "per_page, or raise --split-at and basal-serve --rank-max-candidates")
         out, cur, size = [], {}, 0
         for name, q in qs.items():
@@ -669,7 +673,10 @@ def _search(a):
         except (CutoffError, ValueError) as e:
             raise SystemExit(f"basal-navigate: {e}") from None
         if a.query is not None:
-            r = nav.search(a.query, k=a.k)
+            try:
+                r = nav.search(a.query, k=a.k)
+            except SplitError as e:
+                raise SystemExit(f"basal-navigate: {e}") from None
             if a.json:
                 print(json.dumps(r, ensure_ascii=False, indent=1))
                 return
@@ -680,7 +687,10 @@ def _search(a):
         try:  # read as they go (a pipe too); a line that is not a JSON object stops it with its place
             for n, q in records(a.queries, objects=True):
                 query, pin, extra = _query_line(q, f"--queries {a.queries}:{n}")
-                r = nav.search(query, k=a.k, pin=pin, extra=extra)
+                try:
+                    r = nav.search(query, k=a.k, pin=pin, extra=extra)
+                except SplitError as e:
+                    raise SystemExit(f"basal-navigate: --queries {a.queries}:{n}: {e}") from None
                 print(json.dumps({"id": q.get("id"), "passages": [h["id"] for h in r["passages"]],
                                   "scores": [h["score"] for h in r["passages"]], "latency_ms": r["latency_ms"],
                                   "stages": [{k: v for k, v in s.items() if k != "kept"} for s in r["stages"]]},

@@ -269,6 +269,30 @@ def test_nodes_without_a_kind_and_of_kind_item_are_both_asked():
     assert sorted(len(q["candidates"]) for q in c.bodies[0]["questions"].values()) == [1, 2]
 
 
+def test_a_last_stage_over_split_at_ends_with_a_message(tmp_path, monkeypatch):
+    """search --split-at N with a last stage over N passages (the default last stage, a choice, takes this path) was a
+    ValueError traceback; it ends with the refusal's message, for one query and for --queries (naming the line)."""
+    import basal.client
+
+    class Stub(Client):
+        def __init__(self, *_, **__):
+            super().__init__(passport)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+    monkeypatch.setattr(basal.client, "Basal", Stub)
+    tree, queries = tmp_path / "tree.jsonl", tmp_path / "q.jsonl"
+    Tree(NODES).save(tree)
+    queries.write_text('{"id": "a", "query": "How do I renew my passport?"}\n', encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"basal-navigate: the last stage has \d+ passages, more than split_at \(1\)"):
+        navigate.main(["search", str(tree), "How do I renew my passport?", "--split-at", "1"])
+    with pytest.raises(SystemExit, match=r"--queries .*q.jsonl:1: the last stage has \d+ passages"):
+        navigate.main(["search", str(tree), "--queries", str(queries), "--split-at", "1"])
+
+
 @pytest.mark.parametrize("state_cache, order, warned", [
     ({"budget_bytes": 1, "disk": {"budget_bytes": 2}}, "state_first", True),
     ({"budget_bytes": 1, "disk": {"budget_bytes": 2}}, "candidates_first", False),
