@@ -298,9 +298,9 @@ class VarLoopLlamaGraph:
         self.uses_v6v7_operating_point = False
         self.resolved_quant = None
 
-        # Quantization safeguard (req #4): keep Coda & varloop_gates in BF16/FP8 when quantizing body!
-        # - INT8 / Block-FP8: ALL Coda layers (>= coda_start) & varloop_gates stay BF16.
-        # - Rowwise-FP8: Coda stays BF16/FP8 (first & last `fp8_bf16_layers` + all varloop_gates stay BF16).
+        # What stays bf16 when the body is quantised (the varloop_gates always do):
+        # - INT8 / Block-FP8: the first `fp8_bf16_layers` layers and every Coda layer (>= coda_start).
+        # - Rowwise-FP8: the first and the last `fp8_bf16_layers` layers; the Coda layers before those are quantised.
         coda_start = self.cfg_vl.n_prelude + self.cfg_vl.n_core
         # (the last layer stays bf16 in Rowwise-FP8 even with --fp8-bf16-layers 0: its readout functions, shared with
         # LlamaGraph, read bf16, static FP8 and block weights, and failed on row FP8 ones)
@@ -2254,8 +2254,8 @@ class VarLoopGemma4Graph:
         return {"full_attention": base, "sliding_attention": m_slide}
 
     def _layer_step_pass1_cache(self, phys_idx, h, rope_ctx, masks, core_kv_slot, capture_qk=False, active_idx=None):
-        """Pass-1 Core layer step that caches full-document (K_1, V_1) into `core_kv_slot` and optionally
-        returns `(h_out, q, k)` on the final global Core layer (`phys_idx == 35`) for <0.04ms salience scoring!"""
+        """Pass-1 Core layer step that caches full-document (K_1, V_1) into `core_kv_slot` and, with capture_qk,
+        returns `(h_out, q, k)`: WorkSet's salience reads them on the last global Core layer, in either block."""
         P, C = self.args[phys_idx]
         B, S, D = h.shape
         t = self.types[phys_idx]
