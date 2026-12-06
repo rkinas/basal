@@ -466,3 +466,78 @@ def test_metal_state_cache_equals_the_uncached_answers_to_rounding(tmp_path, cap
                 assert p == c
             else:
                 assert max(abs(x - y) for a, b in zip(p, c) for x, y in zip(a, b)) < tol
+
+
+def _flat_layout(groups, P, n_sfx, slen):
+    """grp / seg lists of a flat pack: per group a P-token prefix (segment 0), then n_sfx suffixes of slen tokens."""
+    grp, seg = [], []
+    for g in range(groups):
+        grp += [g] * P
+        seg += [0] * P
+        for s in range(1, n_sfx + 1):
+            grp += [g] * slen
+            seg += [s] * slen
+    return grp, seg
+
+
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize("two_way", [False, True])
+def test_flat_soam_attn_repeated_multi_group_parity(dtype, two_way):
+    """flat_soam_attn on the packs MLXBackend._packed sends it (1,025 to 2,048 tokens, two or three groups) with
+    suffixes long enough to fill whole 32-token key blocks, which the kernel skips: 30 calls on the same inputs all
+    equal the first bit for bit and a float32 masked reference. Without the barrier between reading a key block's
+    groups and skipping it, the threads that skipped first overwrote that metadata while others still read it, and
+    whole query blocks came out wrong (bfloat16: 25-80% of the calls, float32: 1-7%; errors above 30)."""
+    mx = pytest.importorskip("mlx.core")
+    from basal import mlx_attn_kernels as ma
+
+    dt = getattr(mx, dtype)
+    tol = 1e-4 if dtype == "float32" else 3e-2
+    H, Hkv, D = 12, 2, 128
+    for groups, P, n_sfx, slen in ((2, 500, 4, 72), (3, 300, 3, 96)):
+        grp_l, seg_l = _flat_layout(groups, P, n_sfx, slen)
+        T = len(grp_l)
+        assert 1024 < T <= 2048
+        key = mx.random.key(T)
+        q, k, v = (mx.random.normal((T, h, D), key=kk).astype(dt) for h, kk in zip((H, Hkv, Hkv), mx.random.split(key, 3)))
+        grp, seg = mx.array(grp_l, dtype=mx.int32), mx.array(seg_l, dtype=mx.int32)
+        gi, gj, si, sj = grp[:, None], grp[None, :], seg[:, None], seg[None, :]
+        causal = mx.tril(mx.ones((T, T), dtype=mx.bool_)) & ((sj == 0) | (sj == si))
+        vis = (gj == gi) & ((((si == 0) & (sj == 0)) | causal) if two_way else causal)
+        f32 = [x.astype(mx.float32).transpose(1, 0, 2)[None] for x in (q, k, v)]
+        ref = mx.fast.scaled_dot_product_attention(*f32, scale=D ** -0.5, mask=vis[None, None])[0].transpose(1, 0, 2)
+        bb = ma.compute_block_bounds(grp_l, seg_l, two_way=two_way)
+        first = ma.flat_soam_attn(q, k, v, grp, seg, bb, D ** -0.5, two_way=two_way)
+        assert mx.max(mx.abs(first.astype(mx.float32) - ref)).item() < tol
+        for _ in range(29):
+            o = ma.flat_soam_attn(q, k, v, grp, seg, bb, D ** -0.5, two_way=two_way)
+            assert mx.array_equal(o, first).item(), f"{groups} groups, T={T}: a repeated call differs"
+
+
+def test_metal_packed_rows_of_1025_to_2048_tokens_repeat_and_match_basal(tmp_path, monkeypatch):
+    """Engine level: groups packed into one forward of 1,025 to 2,048 tokens (the flat_soam_attn path of
+    --mlx-forward metal) give the same answers on every call and match --mlx-forward basal. Before the barrier fix,
+    7 to 14 of 30 calls of this bfloat16 head-size-128 model moved, by up to 0.15 in probability."""
+    pytest.importorskip("mlx.core")
+    import random
+
+    from basal import mlx_attn_kernels as ma
+    m = _tiny_llama(tmp_path, H=16, Hkv=2, D=128, bias=True)
+    m.to(torch.bfloat16).save_pretrained(tmp_path)
+    metal, basal = _stub(tmp_path, forward="metal"), _stub(tmp_path, forward="basal")
+    calls = []
+    flat = ma.flat_soam_attn
+    monkeypatch.setattr(ma, "flat_soam_attn", lambda q, *a, **kw: calls.append(q.shape[0]) or flat(q, *a, **kw))
+    rnd = random.Random(0)
+    for groups, P, n_sfx, slen in ((2, 500, 4, 72), (3, 300, 3, 96)):
+        req = []
+        for _ in range(groups):
+            state = [rnd.randrange(3, 64) for _ in range(P)]
+            req.append(([state + [rnd.randrange(3, 64) for _ in range(slen)] for _ in range(n_sfx)], [[10, 11, 12]] * n_sfx))
+        calls.clear()
+        first = metal.run_shared(req)
+        assert calls and all(1024 < t <= 2048 for t in calls)  # one pack, through flat_soam_attn
+        ref = basal.run_shared(req)
+        assert max(abs(x - y) for a, b in zip(ref, first) for pa, pb in zip(a, b) for x, y in zip(pa, pb)) < 0.05
+        for _ in range(29):
+            assert metal.run_shared(req) == first

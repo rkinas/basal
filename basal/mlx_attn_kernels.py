@@ -173,6 +173,10 @@ _FLAT_SOAM_ATTN_SRC = r"""
                 if (tg_sk[c] != k_seg0) k_uniform_seg = false;
             }
         }
+        // Every simdgroup has read this block's metadata before any thread may skip it: a skipped block sends
+        // simdgroup 0 straight to the next block's metadata writes, which would otherwise race with the other
+        // simdgroups' reads above (their classification, and so their barriers, would diverge).
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         // Fast skip: uniform Q & K groups that don't match, OR sibling suffix branches.
         if (q_uniform_grp && k_uniform_grp) {
