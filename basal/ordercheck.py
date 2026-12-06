@@ -121,6 +121,9 @@ def latencies(be, groups, averages, lat_n):
 def run(be, qs, fmt, averages, lat_n):
     m = max([3] + list(averages))
     groups = groups_for(be.tok, qs, m, fmt)
+    if not groups:  # (a StatisticsError of the timing, after the model loaded)
+        raise SystemExit(f"basal-bench --order-check: none of the {len(qs)} items has 2 to {max_options(fmt)} options "
+                         "(this model's prompt format)")
     probs = []
     for i in range(0, len(groups), 16):
         probs += be.run_shared([(g[2], g[3]) for g in groups[i: i + 16]])

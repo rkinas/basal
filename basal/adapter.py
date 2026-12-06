@@ -71,7 +71,12 @@ def validate(path):
     p = Path(path)
     if not (p / CONFIG).is_file():
         _fail(path, f"no {CONFIG} in {p} (an mlx-lm or PEFT LoRA adapter directory)")
-    cfg = json.loads((p / CONFIG).read_text(encoding="utf-8"))
+    try:
+        cfg = json.loads((p / CONFIG).read_text(encoding="utf-8"))
+    except (ValueError, UnicodeError) as e:  # (a JSONDecodeError or a UnicodeDecodeError: a traceback before)
+        _fail(path, f"{CONFIG} is not valid JSON ({e})")
+    if not isinstance(cfg, dict):
+        _fail(path, f"{CONFIG} is not a JSON object")
     if "peft_type" in cfg:
         if cfg["peft_type"] != "LORA":
             _fail(path, f"peft_type {cfg['peft_type']}: only LORA adapters can be merged")

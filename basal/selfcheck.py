@@ -94,7 +94,11 @@ def uncalibrated(entry):
 
 
 def server_info(url, key=None):
-    m = call(url, "/v1/models", key=key)["models"][0]
+    models = call(url, "/v1/models", key=key)
+    models = models.get("models") if isinstance(models, dict) else None
+    if not isinstance(models, list) or not models or not isinstance(models[0], dict):  # (a KeyError before)
+        raise SystemExit(f"{url}/v1/models: not the answer of a basal server (no \"models\" list): check --url")
+    m = models[0]
     return {"name": m.get("name"), "mode": m.get("mode"), "uncalibrated": uncalibrated(m)}
 
 
