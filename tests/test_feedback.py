@@ -104,6 +104,21 @@ def test_the_latest_or_the_most_frequent_configuration(tmp_path):
     assert [r["id"] for r in F.join(lp, bp, "most")[0]] == ["r1", "r2"]
 
 
+def test_a_decision_line_without_a_request_id_is_matched_by_its_body_id(tmp_path):
+    """A decision line without "request_id" (an older log, another writer) is matched by the body's id and the others
+    are joined as before (it raised KeyError and the join stopped); a line with neither id is named by its label."""
+    no_rid = line(None, "a", own_id="t-1")
+    del no_rid["request_id"]
+    neither = line(None, "b")
+    del neither["request_id"]
+    again = line("r9", "b", cache=True)  # (the same request, served again from the cache with a request id)
+    out, rep = F.join(*files(tmp_path, [no_rid, neither, again, line("r2", "c")],
+                             [{"id": "t-1", "gold": {"late": "yes"}}, {"id": "r9", "gold": {"late": "no"}},
+                              {"id": "r2", "gold": {"late": "no"}}]))
+    assert [r["id"] for r in out] == ["t-1", "r9", "r2"] and rep["unmatched"] == []
+    assert out[1]["state"] == "state b"
+
+
 def test_the_cli_writes_the_file_or_says_why_not(tmp_path, capsys):
     lp, bp = files(tmp_path, [line("r1", "a")], [{"id": "r1", "gold": {"late": "yes"}}])
     out = tmp_path / "labelled.jsonl"

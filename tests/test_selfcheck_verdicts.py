@@ -90,3 +90,13 @@ def test_an_answer_without_probabilities_is_a_missing_answer(monkeypatch, tmp_pa
     answers = lambda b: {"answers": {"u": GOOD, "t": GOOD, "c": answer}, "usage": {}}  # noqa: E731
     assert run_check(monkeypatch, tmp_path, lambda b: {"answers": {k: GOOD for k in NAMES}, "usage": {}}) == 0
     assert run_check(monkeypatch, tmp_path, answers) == 1
+
+
+@pytest.mark.parametrize("value", [None, "0.5", True])
+def test_a_probability_that_is_no_number_is_the_largest_change(value):
+    """A null probability (a reply that could not write NaN), text or a boolean, in the reply or the reference: the
+    largest change and no agreement, as NaN is (null raised TypeError and stopped the check)."""
+    from basal.selfcheck import compare
+    want = (False, False, 1.0, 2.0, 2)
+    assert compare({"a": 0.7, "b": 0.3}, {"a": value, "b": 0.3}) == want
+    assert compare({"a": value, "b": 0.3}, {"a": 0.7, "b": 0.3}) == want

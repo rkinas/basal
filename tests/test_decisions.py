@@ -77,6 +77,23 @@ def test_the_same_probabilities_as_systemone_to_the_bit():
     assert got["usage"]["output_tokens"] == 0 and got["usage"]["total_tokens"] == got["usage"]["input_tokens"]
 
 
+def test_a_null_description_is_no_description():
+    """"description": null on a choice or a level (as an OpenAI client writes an unset optional field) is read as no
+    description: the same answer as without it (it answered 400 "'description' must be a string")."""
+    import copy
+    nulls = copy.deepcopy(OPENAI)
+    nulls["questions"][1]["choices"][1]["description"] = None
+    nulls["questions"][2]["levels"][0]["description"] = None
+    srv = AppServer(Weights())
+    with_null, without = post_decisions(srv, nulls), post_decisions(srv, OPENAI)
+    assert with_null.status_code == without.status_code == 200, with_null.text
+    assert with_null.json()["answers"] == without.json()["answers"]
+    bad = copy.deepcopy(OPENAI)
+    bad["questions"][1]["choices"][1]["description"] = 3
+    r = post_decisions(srv, bad)
+    assert r.status_code == 400 and r.json()["error"]["param"] == "questions[1].choices[1].description"
+
+
 def test_a_boolean_choice_wins_as_a_boolean():
     body = {"input": "x", "questions": [{"type": "choice", "instructions": "Pay?",
                                          "choices": [{"value": True, "description": "yes ~9"}, {"value": False}]}]}

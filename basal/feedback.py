@@ -114,14 +114,15 @@ def read_labels(path):
     return labels, sorted(conflicts)
 
 
-def labelled(line, gold):
-    """The labelled request of a kept line: its request as sent, its id (the body's, else the request id), its group
-    as logged, only the labelled questions with their gold -> (request, the label's questions it has not)."""
+def labelled(line, gold, ident=None):
+    """The labelled request of a kept line: its request as sent, its id (the body's, else the request id, else ident:
+    the id of the label that named it), its group as logged, only the labelled questions with their gold -> (request,
+    the label's questions it has not)."""
     req = json.loads(json.dumps(line["request"]))  # (a copy)
     questions = req.get("questions") if isinstance(req.get("questions"), dict) else {}
     unknown = sorted(q for q in gold if q not in questions)
     req["questions"] = {q: {**questions[q], "gold": gold[q]} for q in questions if gold.get(q) is not None}
-    req["id"] = line.get("id") if line.get("id") is not None else line["request_id"]
+    req["id"] = next((x for x in (line.get("id"), line.get("request_id"), ident) if x is not None), None)
     if line.get("group") is not None:
         req["group"] = line["group"]
     return req, unknown
@@ -141,7 +142,8 @@ def join(log_path, labels_path, serving="latest"):
             continue
         if not (r.get("review_sample") or {}).get("in") and r.get("cache") != "hit":
             continue
-        for ident in {str(r["request_id"]), *((str(r["id"]),) if r.get("id") is not None else ())}:
+        # (a line without a request_id, as an older log or another writer has: matched by its body's id)
+        for ident in {str(x) for x in (r.get("request_id"), r.get("id")) if x is not None}:
             by_id.setdefault(ident, []).append(original)
     # each label resolved to the kept request it names (kept lines are one per request_sha256), by either of its ids,
     # so that the labels of one request are merged, and checked against each other, whichever id they used
@@ -156,7 +158,8 @@ def join(log_path, labels_path, serving="latest"):
             named.setdefault(hits[0]["request_sha256"], (hits[0], []))[1].append((ident, gold))
     out, unknown, clashes = [], [], set()
     for line, golds in named.values():
-        name = str(line["id"] if line.get("id") is not None else line["request_id"])  # as labelled() writes it
+        first = golds[0][0]  # (the id of a label that named it)
+        name = str(next(x for x in (line.get("id"), line.get("request_id"), first) if x is not None))  # (as labelled)
         gold, bad = {}, {q for ident, _ in golds for i, q in conflicts if i == ident}  # (two labels of one id)
         for _, g in golds:
             for q, v in g.items():
@@ -164,7 +167,7 @@ def join(log_path, labels_path, serving="latest"):
                     bad.add(q)
                 gold.setdefault(q, v)
         clashes |= {(name, q) for q in bad}
-        req, extra = labelled(line, {q: v for q, v in gold.items() if q not in bad})
+        req, extra = labelled(line, {q: v for q, v in gold.items() if q not in bad}, first)
         unknown += [(name, q) for q in extra]
         if req["questions"]:
             out.append(req)

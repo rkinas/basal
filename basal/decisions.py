@@ -100,7 +100,7 @@ def to_systemone(body):
                 at = f"{where}.choices[{j}]"
                 if not isinstance(c, dict) or not isinstance(c.get("value"), (str, bool)):
                     raise DecisionsError("a choice needs a string or boolean 'value'", at)
-                if not isinstance(c.get("description", ""), str):
+                if c.get("description") is not None and not isinstance(c["description"], str):  # (null: none)
                     raise DecisionsError("'description' must be a string", f"{at}.description")
                 key = _value_key(c["value"])
                 if key in crit:
@@ -115,7 +115,7 @@ def to_systemone(body):
                 raise DecisionsError("'levels' must be an array of 2 to 255 levels", f"{where}.levels")
             for j, lv in enumerate(levels):
                 if not isinstance(lv, dict) or not isinstance(lv.get("label"), str) \
-                        or not isinstance(lv.get("description", ""), str):
+                        or lv.get("description") is not None and not isinstance(lv["description"], str):
                     raise DecisionsError("a level needs a string 'label' (and an optional string 'description')",
                                          f"{where}.levels[{j}]")
             texts = [lv["label"] if lv.get("description") is None else f"{lv['label']}: {lv['description']}"
