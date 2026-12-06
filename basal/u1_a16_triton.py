@@ -289,7 +289,9 @@ if HAS_TRITON:
         BLOCK_N: tl.constexpr,
         BLOCK_KP: tl.constexpr,
     ):
-        """Bandwidth-optimal SIMD reduction kernel for skinny `M <= 8` (e.g. 1-token decision readout `lm_head`)."""
+        """Bandwidth-optimal SIMD reduction kernel for skinny `M <= 8` (e.g. 1-token decision readout `lm_head`).
+        Its weights are rounded to bf16 as the GEMM kernel's are for tl.dot, so a row's output does not depend on how
+        many rows the call has (only the order of the fp32 sums differs)."""
         pid_n = tl.program_id(0)
         pid_m = tl.program_id(1).to(tl.int64)
 
@@ -311,8 +313,8 @@ if HAS_TRITON:
             b_u8 = tl.load(Q_ptr + cols[:, None] * stride_qn + cur_kp[None, :] * stride_qkp, mask=q_mask, other=8)
             sc = tl.load(S_ptr + cols[:, None] * stride_sn + (cur_kp // 16)[None, :] * stride_sg, mask=q_mask, other=0.0).to(tl.float32)
 
-            w_lo = ((b_u8 & 0x0F).to(tl.float32) - 8.0) * sc
-            w_hi = ((b_u8 >> 4).to(tl.float32) - 8.0) * sc
+            w_lo = (((b_u8 & 0x0F).to(tl.float32) - 8.0) * sc).to(tl.bfloat16).to(tl.float32)
+            w_hi = (((b_u8 >> 4).to(tl.float32) - 8.0) * sc).to(tl.bfloat16).to(tl.float32)
             acc += tl.sum(w_lo * x_lo[None, :] + w_hi * x_hi[None, :], axis=1)
 
         tl.store(Out_ptr + pid_m * stride_om + cols * stride_on, acc.to(tl.bfloat16), mask=mask_n)

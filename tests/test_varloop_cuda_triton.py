@@ -133,6 +133,30 @@ def _gib_free(n):
         pytest.skip(f"needs {n} GiB of free GPU memory")
 
 
+def _close_in_bf16_ulps(a, b):
+    """Every element within one bf16 ulp of the larger magnitude (the fp32 sums of two kernels in another order)."""
+    a, b = a.float(), b.float()
+    return bool(((a - b).abs() <= torch.maximum(a.abs(), b.abs()) * 2.0**-7 + 1e-6).all())
+
+
+def test_u1_a16_skinny_and_gemm_kernels_agree_per_row():
+    """A row's W4A16 output does not depend on the call's row count: up to 8 rows run the skinny kernel, more the GEMM
+    kernel. The skinny kernel kept its weights in fp32 where the GEMM rounds them to bf16 for tl.dot (in a CPU
+    emulation 42% of the bf16 outputs differed, 1.7e-3 relative); now only the order of the fp32 sums differs."""
+    torch.manual_seed(11)
+    O, I = 2048, 3840
+    r_mat = u1a.get_had16_3_matrix("cuda", torch.float32)
+    q_u8, sc_h = (t.cuda() for t in u1a.pack_u1_had16_a16(torch.randn(O, I, device="cuda") * 0.02, r_mat))
+    x = torch.randn(24, I, device="cuda", dtype=torch.bfloat16)
+    many = u1a.u1_had16_w4a16_linear(x, q_u8, sc_h, r_mat)
+    for rows in (slice(0, 1), slice(0, 4), slice(16, 24)):
+        few = u1a.u1_had16_w4a16_linear(x[rows], q_u8, sc_h, r_mat)
+        assert _close_in_bf16_ulps(few, many[rows])
+        assert float((few != many[rows]).float().mean()) < 1e-2
+        rel = float((few.float() - many[rows].float()).norm() / many[rows].float().norm())
+        assert rel < 1e-4, rel
+
+
 def test_u1_a16_gemm_offsets_past_2_31():
     """Row offsets in int64: 8,200 rows of a 262,144-wide output (a Gemma vocabulary) pass 2^31 elements at row 8,192,
     where the int32 offsets wrapped and stored outside the output."""
