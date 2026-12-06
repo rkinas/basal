@@ -483,9 +483,16 @@ def facts(text):
         for r in rates:
             k = 1 + Decimal(r) / 100
             kk = str(k).replace(".", ",")
-            lines.append(f"{_pl_amount(x)} × {kk} = {_pl_amount(x * k)}; {_pl_amount(x)} ÷ {kk} = {_pl_amount(x / k)}")
+            try:
+                line = f"{_pl_amount(x)} × {kk} = {_pl_amount(x * k)}; {_pl_amount(x)} ÷ {kk} = {_pl_amount(x / k)}"
+            except ArithmeticError:  # an amount of about 58 digits or more cannot be written to the grosz: no fact
+                continue  # for it, rather than an HTTP 500
+            lines.append(line)
             covered.add(x)
-    calc, comps = _money(text, covered)
+    try:
+        calc, comps = _money(text, covered)
+    except ArithmeticError:  # (as above: no money fact for such a state, rather than an HTTP 500)
+        calc, comps = [], []
     room = max(0, MAX_TOTAL - len(lines))
     calc = calc[:room]
     return lines + calc + comps[:min(MAX_COMPARE, room - len(calc))]
