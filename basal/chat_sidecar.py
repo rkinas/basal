@@ -40,7 +40,7 @@ import httpx
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 
-from .auth import env_certs, proxied
+from .auth import env_certs, proxied, server_url
 from .disconnect import CLIENT_GONE, until_disconnect
 from .signals import end_group, on_hard_exit
 
@@ -74,7 +74,7 @@ def add_chat_args(ap):
                    help="the chat model's served name (default: --chat-model, or its directory's name)")
     g.add_argument("--chat-python", dest="chat_python", default=None,
                    help="Python with vLLM for the chat server (default: this one)")
-    g.add_argument("--chat-url", dest="chat_url", default=None,
+    g.add_argument("--chat-url", dest="chat_url", default=None, type=server_url,
                    help="a running OpenAI-compatible chat server instead of starting one (it serves --chat-name)")
     g.add_argument("--chat-gpu-memory", dest="chat_gpu_memory", type=float, default=0.3,
                    help="the chat server's share of the GPU's memory (vLLM --gpu-memory-utilization)")

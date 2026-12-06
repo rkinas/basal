@@ -35,7 +35,7 @@ import httpx
 import torch
 
 from . import decision_log, rank, server, tasks
-from .auth import env_certs, proxied
+from .auth import env_certs, proxied, server_url
 from .cli import positive
 from .engine import resolve
 from .jsonl import read_lines, write
@@ -348,7 +348,7 @@ def add_think_args(ap):
                    help="a LoRA adapter on the think weights (default: <model>/think/adapter when shipped)")
     g.add_argument("--think-python", dest="think_python", default=None,
                    help="Python with vLLM for the reasoning server (default: this one)")
-    g.add_argument("--think-url", dest="think_url", default=None,
+    g.add_argument("--think-url", dest="think_url", default=None, type=server_url,
                    help="a running vLLM OpenAI server instead of starting one (served as 'base', the adapter as 'think')")
     g.add_argument("--think-memory", dest="think_memory", type=float, default=0.3, help="vLLM GPU memory fraction")
     g.add_argument("--think-max-len", dest="think_max_len", type=int, default=8192, help="vLLM context")

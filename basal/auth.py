@@ -195,6 +195,24 @@ def proxied(url):
         return True
 
 
+def server_url(text):
+    """argparse type of a running server's URL (--chat-url, --think-url): http:// or https:// and a host. httpx refuses
+    a URL without them on every request (UnsupportedProtocol), which the readiness wait took for a server still
+    starting: it waited 20 minutes in silence."""
+    import argparse
+    from urllib.parse import urlsplit
+    try:
+        u = urlsplit(text)
+        ok = u.scheme in ("http", "https") and bool(u.hostname) and (u.port or 1) > 0
+    except ValueError:
+        ok = False
+    if not ok:
+        example = f"http://{text}" if "://" not in text and text else "http://127.0.0.1:8001"
+        raise argparse.ArgumentTypeError(f"{text!r} is not a server URL: give http:// or https:// and the host, e.g. "
+                                         f"{example}")
+    return text
+
+
 def env_certs(url=None):
     """{"verify": the certificates httpx reads from the environment when it trusts it (SSL_CERT_FILE, else
     SSL_CERT_DIR, else certifi's)} for a client that runs with trust_env=False so that no proxy is used for a server on

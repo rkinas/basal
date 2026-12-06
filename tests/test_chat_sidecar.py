@@ -788,3 +788,18 @@ def test_a_port_taken_each_time_ends_the_start_with_what_to_do(tmp_path, monkeyp
     with pytest.raises(SystemExit, match=r"took the port given to the vLLM server each of 3 times[\s\S]*--chat-url"):
         cs.ChatSidecar.start(a)
     assert given == [held_port] * 3
+
+
+@pytest.mark.parametrize("flag", ["--chat-url", "--think-url"])
+@pytest.mark.parametrize("url", ["localhost:8001", "127.0.0.1:8001", "ftp://127.0.0.1:8001", "http://", "http://h:x"])
+def test_a_server_url_without_http_and_a_host_is_refused_before_anything_loads(flag, url, capsys):
+    """--chat-url / --think-url localhost:8001: httpx refused every request (no scheme), which the readiness wait
+    took for a server still starting, and basal-serve waited 20 minutes in silence. Refused when parsed, with the URL
+    to give instead."""
+    from basal import server
+    with pytest.raises(SystemExit) as e:
+        server.parser().parse_args(["--model", "m", flag, url])
+    err = capsys.readouterr().err
+    assert e.value.code == 2 and "give http:// or https:// and the host" in err
+    if url == "localhost:8001":
+        assert "e.g. http://localhost:8001" in err
