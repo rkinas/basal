@@ -674,3 +674,21 @@ def test_graph_backend_runs_a_forward_it_cannot_capture_without_a_graph():
     x += 1
     g.replay()
     assert torch.equal(out, x * 2) and len(calls) == 2
+
+
+def test_unused_gemma4_graph_names_are_gone(tmp_path):
+    """Dead code in the Gemma 4 looped graph: `_gemma4_rms` (no caller; `_rms` picks the kernel or the reference) and
+    `VarLoopGemma4Graph.logical_types` (no reader) are gone."""
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    assert not hasattr(vg, "_gemma4_rms")
+    assert not hasattr(vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True), "logical_types")
+
+
+def test_unread_shared_kv_setting_is_gone(monkeypatch):
+    """VARLOOP_SHARED_KV was parsed into the runtime settings and never read; the field is gone, and setting it changes
+    nothing (the decision-rules signature is unchanged: tests/test_decision_rules_signature.py)."""
+    import dataclasses
+
+    monkeypatch.setenv("VARLOOP_SHARED_KV", "1")
+    assert "shared_kv" not in {f.name for f in dataclasses.fields(vg.VarLoopRuntimeConfig)}
+    assert len(vg._workset_cfg(default_v6=False)) == 5  # (workset, suffix, top-k, workset_coda, taps)
