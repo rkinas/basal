@@ -206,10 +206,9 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
                 # (max -1 dropped the last selected label, min 1.5 was read as 1)
                 if whole < 0 or isinstance(v, float) and v != whole:
                     raise ValueError(f"question {name!r}: {k} must be a non-negative integer, got {v!r}")
-        # min above max, or above the labels: min wins, the min most probable labels, as since 1.5 (API.md); exclusive
-        # and fallback labels came later (2.0), so a min only they would make up is refused, as under iou / f1 / exact
-        if together < n:
-            _min_within(name, min, n, together)
+        # min above max: min wins, the min most probable labels, as since 1.5 (API.md). min above the labels a set can
+        # hold together is refused, as under iou / f1 / exact: answered, it gave fewer labels than min (min 4 of 3: 3)
+        _min_within(name, min, n, together)
         return
     if threshold is not None:
         raise ValueError(f"question {name!r}: threshold applies only to objective \"threshold\"")

@@ -388,7 +388,9 @@ message, its state), as `/v1/decisions` is by its `input`, so `--prefix-affinity
 
 **`multi`**: each label is asked as a yes/no branch over the shared state ("does label X apply?"). `selected` holds
 the labels with probability ≥ `threshold` (default 0.5), at most `max` and at least `min` (with `min` above `max`,
-`min` wins: the `min` most probable labels, as since 1.5); `set_confidence` estimates that the whole set is exactly
+`min` wins: the `min` most probable labels, as since 1.5; a `min` above the number of labels a set can hold, those
+that are neither `exclusive` nor `fallback`, is refused with 422 under every objective, 3.0.5); `set_confidence`
+estimates that the whole set is exactly
 right. With `"objective": "iou"`, `"f1"` or `"exact"` the engine instead returns the set
 with the highest expected IoU, F1 or exact-match probability under the label probabilities (`min` / `max` bound its
 size) and its `expected_score`. An `exclusive` label is selected only alone; a `fallback` label ("none of these") is

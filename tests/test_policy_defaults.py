@@ -3,6 +3,7 @@ legacy coercion since 1.5, documented in API.md); the think pass's readout 2 rea
 its weights and calibration were made, whatever layout readout 1 serves."""
 import asyncio
 
+import pytest
 from test_server import FakeServer
 from test_think_requests import Probe
 
@@ -18,13 +19,17 @@ def test_min_above_max_returns_the_min_most_probable_labels():
 
 
 
-def test_min_above_the_labels_returns_every_label_under_the_threshold_objective():
-    """Under the threshold objective min wins over max and over the number of labels (docs/API.md, multi: "with min
-    above max, min wins: the min most probable labels, as since 1.5"): min 3 of 2 labels is accepted and returns both.
-    Only a min that exclusive or fallback labels would have to make up is refused (they are selected alone)."""
-    probs = {"a": 0.9, "b": 0.2}
-    validate("q", "threshold", list(probs), 0.5, 3, None)  # (accepted, as since 1.5)
-    assert sorted(select(probs, "threshold", 0.5, min=3)[0]) == ["a", "b"]
+def test_min_above_the_labels_is_refused_under_every_objective():
+    """Under the threshold objective, min above max still wins (the min most probable labels, docs/API.md, as since
+    1.5). min above the number of labels was answered with every label, fewer than min (min 4 of 3: 3), where f1, iou,
+    exact or an exclusive label refused it. It is now refused under every objective."""
+    labels = ["a", "b", "c"]
+    for objective in ("threshold", "f1", "iou", "exact"):
+        with pytest.raises(ValueError, match="min 4 is more than the 3 labels: lower min"):
+            validate("q", objective, labels, None, 4, None)
+    with pytest.raises(ValueError, match="min 4 is more than the 3 labels"):
+        validate("q", "threshold", labels, 0.5, 4, 1)
+    validate("q", "threshold", labels, 0.5, 3, 1)  # (min above max, within the labels: accepted)
 
 
 class Sidecar:
