@@ -10,7 +10,10 @@ is written); other decoders are refused (NORMS). One temperature is folded (a mo
 calibration has one), or --type / --bucket / --temperature. The folded model's CALIBRATION files keep every other
 temperature as its ratio to the folded one, so basal-serve serves the same probabilities from the folded model with one
 option order (with two orders the mean of the two orders' probabilities is taken after the folded temperature instead of
-before the type's). Thresholds carry forward for a known single order. Other policies need recertification.
+before the type's). Thresholds carry forward for a known single order, in a file that holds for the source checkpoint
+(basal-serve's identity check; the file is then bound to the folded files). Other policies, and a file fitted on other
+weights, need recertification. A --calibration file outside the model folder is written into the folded folder too,
+rescaled: serve the folded model with that copy (the original's temperatures would be applied twice).
 
     basal-fold-temperature --model Remek/basal-omni-1.0-mini --out mini-folded
     basal-fold-temperature --model ./model --out ./model-T --type noul
@@ -78,23 +81,30 @@ def pick(cal, q_type="choice", bucket=None):
     return float((cal.get("temperature_per_prim") or {}).get(q_type, 1.0))
 
 
-def rescaled(cal, T, out_dir=None, content=None, weights=None, foreign=None):
+def rescaled(cal, T, out_dir=None, content=None, weights=None, foreign=None, source=None):
     """A calibration file for the folded model: every temperature divided by T (the folded part), the rest kept. A
     type without a temperature took 1, so it gets 1 / T, named in temperature_defaulted (a temperature nobody fitted,
     which server.fitted_temperatures does not count). A basal-calibrate file names the folded model in fitted_on: its
     folder, and `content` / `weights`, the folded folder's own model_content and model_weights (server.model_content_id,
     model_weights_id), so the file holds for the folded files (--strict-calibration); the source's identity (revision,
-    model_files, model_content, model_weights) is kept apart as folded_from_identity, its name as folded_from.
+    model_files, model_content, model_weights) is kept apart as folded_from_identity, its name as folded_from. A file
+    whose fitted_on names no model (a shipped file) is bound the same way when it keeps certified parts (UNVALIDATED_OUT),
+    `source` named as folded_from: unbound, the server strips them in the folded (local) folder.
     foreign: why the file does not belong to the source checkpoint (server.foreign_calibration), None when it does: such
     a file keeps its own fitted_on (it held for other weights before folding and does not hold for the folded ones
-    either) and loses its certified parts (UNVALIDATED_OUT), named in recertification_required."""
+    either) and loses its certified parts, named in recertification_required."""
+    from .server import UNVALIDATED_OUT, calibration_orders
     out = json.loads(json.dumps(cal))
     fitted = cal.get("fitted_on")
-    if isinstance(fitted, dict) and fitted.get("model") and out_dir is not None and not foreign:
-        origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "")
+    named = isinstance(fitted, dict) and bool(fitted.get("model"))
+    keeps = not foreign and not (T != 1.0 and calibration_orders(cal) != 1) and any(cal.get(k) for k in UNVALIDATED_OUT)
+    if (named or keeps) and out_dir is not None and not foreign:
+        fitted = fitted if named else {}
+        origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "") if named else source
         ids = ("revision", "model_files", "model_content", "model_weights")
-        fo = dict({k: v for k, v in fitted.items() if k not in ids}, model=Path(out_dir).resolve().name,
-                  folded_from=f"{origin}/T={T:g}")
+        fo = dict({k: v for k, v in fitted.items() if k not in ids}, model=Path(out_dir).resolve().name)
+        if origin:
+            fo["folded_from"] = f"{origin}/T={T:g}"
         source = {k: fitted[k] for k in ids if fitted.get(k)}
         if source:
             fo["folded_from_identity"] = source
@@ -111,7 +121,6 @@ def rescaled(cal, T, out_dir=None, content=None, weights=None, foreign=None):
         out["temperature_defaulted"] = defaulted
     out["temperature_per_bucket"] = {t: {b: float(v) / T for b, v in bs.items()}
                                      for t, bs in (cal.get("temperature_per_bucket") or {}).items()}
-    from .server import UNVALIDATED_OUT, calibration_orders
     if foreign:
         removed = [key for key in UNVALIDATED_OUT if key in out]
         for key in removed:
@@ -205,7 +214,8 @@ def main(argv=None):
     ap.add_argument("--revision", default=None)
     ap.add_argument("--out", required=True, help="output directory (new or empty)")
     ap.add_argument("--calibration", default=None, help="the calibration file to fold from (default: the model's "
-                                                        "CALIBRATION.json)")
+                                                        "CALIBRATION.json); one outside the model folder is written "
+                                                        "into --out too, rescaled")
     ap.add_argument("--type", dest="q_type", default="choice", help="the question type whose temperature is folded")
     ap.add_argument("--bucket", default=None, help="its option-count bucket (default 2-10 where the file has one)")
     ap.add_argument("--temperature", type=float, default=None, help="fold this temperature instead")
@@ -219,11 +229,22 @@ def main(argv=None):
     if why:
         raise SystemExit(why)
     md = Path(resolve(a.model, a.revision))
-    from .server import foreign_calibration, read_calibration
+    from .server import UNVALIDATED_OUT, calibration_mismatch, foreign_calibration, read_calibration
     calp = Path(a.calibration) if a.calibration else md / "CALIBRATION.json"
     if a.calibration and not calp.is_file():  # (a misspelt path folded temperature 1 without a word)
         raise SystemExit(f"--calibration {calp}: no such file")
     cal = read_calibration(calp) if calp.exists() else {}
+    # a given file that is not one of the model's own CALIBRATION files is written into --out rescaled as well (served
+    # as it is with the folded model, its temperatures were applied twice), under its own name: refused when one of the
+    # model's files takes that name, unless it is a copy of that file
+    given = a.calibration and calp.resolve() not in {f.resolve() for f in md.glob(CALIBRATIONS)}
+    same = md / calp.name
+    if given and (calp.name in ("config.json", "basal.json") or same.exists() and same.resolve() != calp.resolve()):
+        if same.exists() and same.match(CALIBRATIONS) and read_calibration(same) == cal:
+            given = False
+        else:
+            raise SystemExit(f"--calibration {calp}: the folded folder gets the model's own {calp.name}; give the file "
+                             "another name to have it written there rescaled as well")
     T = a.temperature if a.temperature is not None else pick(cal, a.q_type, a.bucket)
     if not (T > 0 and math.isfinite(T)):
         raise SystemExit(f"temperature {T}: give a positive number")
@@ -232,18 +253,21 @@ def main(argv=None):
     from .server import model_content_id, model_weights_id
     content = model_content_id(out)  # (the folded folder's files; its CALIBRATION files are none of them)
     weights = model_weights_id(out)
-    for f in sorted(md.glob(CALIBRATIONS)):
-        c = read_calibration(f)
-        # a file rescaled() would bind to the folded folder (its fitted_on names a model) is checked against the source
-        # first: rebound, a file of other weights passed the server's identity check with its thresholds. (One that
-        # names no model is not rebound; the server judges the folded copy as it judges the source's.)
-        fitted = c.get("fitted_on")
-        foreign = foreign_calibration(c, a.model, md) if isinstance(fitted, dict) and fitted.get("model") else None
-        if foreign:
+    # each file is checked against the source as basal-serve checks it (the model's own files: foreign_calibration; the
+    # given one: calibration_mismatch) before rescaled() binds it to the folded folder: rebound, a file of other weights
+    # passed the server's identity check with its thresholds
+    todo = [(f, read_calibration(f), foreign_calibration) for f in sorted(md.glob(CALIBRATIONS))]
+    todo += [(calp, cal, calibration_mismatch)] if given else []
+    for f, c, check in todo:
+        foreign = check(c, a.model, md)
+        if foreign and any(c.get(k) for k in UNVALIDATED_OUT):
             print(f"basal-fold-temperature: warning: {f.name}: {foreign}; its certified parts are left out of the "
                   "folded file (refit it on the folded checkpoint with basal-calibrate)")
-        folded = rescaled(c, T, out, content, weights, foreign)
+        folded = rescaled(c, T, out, content, weights, foreign, a.model)
         (out / f.name).write_text(json.dumps(folded, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    if given:
+        print(f"basal-fold-temperature: {calp} rescaled to {out / calp.name}: serve the folded model with that file, "
+              f"not with {calp} (its temperatures would be applied twice)")
     form = f"{name} / T" if kind == "scale" else f"(1 + {name}) / T - 1"
     print(f"basal-fold-temperature: T = {T:g} folded into {out} ({form}"
           + (f", soft cap {cap:g} -> {cap / T:g}" if cap else ", no soft cap") + ")")

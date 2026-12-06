@@ -216,14 +216,69 @@ def test_a_foreign_certificate_is_not_rebound_to_the_folded_folder(tmp_path):
     main(["--model", str(src), "--out", str(out2)])
     cal = json.loads((out2 / "CALIBRATION.json").read_text())
     assert cal["thresholds"] == {"choice": 0.9} and foreign_calibration(cal, str(out2), out2) is None
-    # a file whose fitted_on names no model is not rebound: the server judges the folded copy as it judged the source
+    # a file without fitted_on in a local folder has no verified binding to its weights (the server strips its
+    # thresholds there): the folded copy says so instead of carrying them
     legacy = dict({k: v for k, v in foreign.items() if k != "fitted_on"}, orders=1)
     (src / "CALIBRATION.json").write_text(json.dumps(legacy))
+    assert foreign_calibration(legacy, str(src), src)
     out3 = tmp_path / "folded3"
     main(["--model", str(src), "--out", str(out3)])
     cal = json.loads((out3 / "CALIBRATION.json").read_text())
-    assert cal["thresholds"] == {"choice": 0.9} and "fitted_on" not in cal and "recertification_required" not in cal
-    assert bool(foreign_calibration(cal, str(out3), out3)) == bool(foreign_calibration(legacy, str(src), src))
+    assert "thresholds" not in cal and "fitted_on" not in cal and cal["recertification_required"]["removed"]
+
+
+def test_a_shipped_file_keeps_its_thresholds_in_the_folded_folder(tmp_path):
+    """A file shipped in a Hugging Face snapshot without fitted_on (as the shipped models' files are) holds for that
+    snapshot, but folded into a local folder it had no binding to the folded weights, so the server stripped its
+    thresholds there (the docstring says they carry forward for a known single order). It is now bound to the folded
+    folder's content like a basal-calibrate file."""
+    from basal.server import foreign_calibration
+
+    from test_interpolate import hub_layout
+    plain, out = tmp_path / "plain", tmp_path / "folded"
+    save(tiny_llama(), plain)
+    shipped = {k: v for k, v in CAL.items() if k != "fitted_on"}
+    shipped.update(orders=1, thresholds={"choice": 0.9})
+    (plain / "CALIBRATION.json").write_text(json.dumps(shipped))
+    snap = hub_layout(plain, tmp_path / "hub" / "models--org--tiny")
+    assert foreign_calibration(shipped, str(snap), snap) is None  # the server takes it for the snapshot
+    main(["--model", str(snap), "--out", str(out)])
+    cal = json.loads((out / "CALIBRATION.json").read_text())
+    assert cal["thresholds"] == {"choice": 0.9} and cal["fitted_on"]["model"] == "folded"
+    assert foreign_calibration(cal, str(out), out) is None
+
+
+def test_the_calibration_given_is_written_rescaled_too(tmp_path):
+    """--calibration picks the folded temperature from a file outside the model folder, but only the model's own files
+    were written rescaled: serving the folded model with the given file tempered twice. It is now written into the
+    folded folder under its own name, rescaled, so serving with it gives the original's probabilities; a name the
+    model's own files take is refused before anything is written, unless it is the same file."""
+    from basal.server import model_content_id, temper, temperature
+    src, out = tmp_path / "m", tmp_path / "folded"
+    save(tiny_llama(), src)
+    mine = dict(CAL, temperature_per_prim={"choice": 2.5, "noul": 1.1}, temperature_per_bucket={},
+                fitted_on=dict(CAL["fitted_on"], model_content=model_content_id(src)), thresholds={"choice": 0.8})
+    given = tmp_path / "fits" / "CALIBRATION.custom.json"
+    given.parent.mkdir()
+    given.write_text(json.dumps(mine))
+    main(["--model", str(src), "--out", str(out), "--calibration", str(given)])
+    folded = json.loads((out / "CALIBRATION.custom.json").read_text())
+    assert folded["temperature_folded"] == 2.5 and folded["thresholds"] == {"choice": 0.8}
+    z = torch.tensor([2.0, -1.0, 0.5, 3.1])
+    for t, k in (("choice", 4), ("noul", 2)):
+        a = temper(torch.softmax(z[:k], -1), temperature(mine, t, k))
+        b = temper(torch.softmax(z[:k] / 2.5, -1), temperature(folded, t, k))
+        assert torch.allclose(a, b, atol=1e-6), t
+    taken = tmp_path / "fits" / "CALIBRATION.json"
+    taken.write_text(json.dumps(mine))
+    with pytest.raises(SystemExit, match="CALIBRATION.json"):
+        main(["--model", str(src), "--out", str(tmp_path / "f2"), "--calibration", str(taken)])
+    assert not (tmp_path / "f2").exists()
+    (tmp_path / "fits" / "basal.json").write_text(json.dumps(mine))  # (the folded folder's own basal.json)
+    with pytest.raises(SystemExit, match="basal.json"):
+        main(["--model", str(src), "--out", str(tmp_path / "f2"), "--calibration", str(tmp_path / "fits" / "basal.json")])
+    taken.write_text((src / "CALIBRATION.json").read_text())  # a copy of the model's own file: it is that file
+    main(["--model", str(src), "--out", str(tmp_path / "f3"), "--calibration", str(taken)])
 
 
 def test_a_missing_calibration_file_given_is_refused_before_anything_is_written(tmp_path):
