@@ -45,10 +45,9 @@ follows 3.0.3.
     Otherwise (with `--adapter`, for example) they are packed at start-up, in about 12 s on an RTX PRO 6000, into
     `$XDG_CACHE_HOME/basal/u1_a16` (else `~/.cache/basal/u1_a16`): about 2 GB per variant of a 12B model, which
     nothing deletes. The model folder is never written to, so its calibration stays bound to it.
-  - The fingerprint (version 2) also covers the order of the weights, so a cache made for other weights is not taken
-    for these. A cache file with the old fingerprint (version 1, from earlier builds), in the cache folder or in a
-    model repository, is not reused: the first start packs those layers again, once, and writes a new file. The old
-    files under the cache folder can then be deleted.
+  - The fingerprint also covers the order of the weights, so a cache made for other weights is not taken for these.
+    A cache file whose fingerprint does not match, in the cache folder or in the model's repository, is not reused:
+    the first start packs those layers again, once, and writes a new file.
   - A cache folder that can't be written, or a cache file that can't be read, gives a warning, and the model is
     served all the same. `VARLOOP_U1_A16_LAYERS=off` serves those layers unpacked.
 - **Looped checkpoints from 3.0.3 answer as in 3.0.3, apart from fixes.** A checkpoint without `pass2_lora.safetensors`,
@@ -155,8 +154,9 @@ Each line names the engine and the condition: most of these answers were wrong, 
 - `--mlx-forward metal` (Apple Silicon, Llama / Bielik models): requests packed into one engine call of 1,025 to 2,048
   tokens with two or more groups got wrong answers at random, from a data race in the Metal attention kernel there
   since the Metal forward shipped in 3.0.3. They now get the right ones; answers that were right keep their bits.
-- `--llama-graph on` on CUDA: prompts of one group that begin with different tokens attended to each other. Their
-  answers were wrong and now match the CPU's; a group with one root is unchanged.
+- `--llama-graph on` on CUDA: prompts of one group that begin with different tokens could attend to each other. Such
+  a group now reads as the CPU does. The models' templates begin every prompt with the same tokens, so their groups
+  have one root and are unchanged.
 - Looped Gemma 4 models without a V6/V7 controller, with prefix sharing or the state cache (CUDA graph engine):
   chunked roots, roots longer than the largest graph and continued cached states now run the loop (above).
 - basal-cortex 1.0 with `--varloop-passes 3` or `4`, prompts over 512 tokens (CUDA graph engine): in a batch with
@@ -337,8 +337,11 @@ Each refusal names what to use instead.
 - basal-router `--ui on`: beyond 8 new sets of key headers per second, GET /ui/state answers 429 UI_BUSY with
   Retry-After: 1. Both UI pages escape the GPU temperature, and the router page says "1 replica".
 - `--chat sidecar`: the vLLM server gets its own key (VLLM_API_KEY, overriding the environment's) and runs in its own
-  session. Stopping basal-serve ends its whole process group, and on Linux it gets SIGTERM if basal-serve dies. The
-  refusal of `--chat-vllm-args --api-key` names `--api-keys`.
+  session. Stopping basal-serve ends its whole process group, and on Linux it gets SIGTERM if basal-serve dies. It
+  counts as ready only when it lists the chat model under its own key; if another process took its port, it starts
+  again on another port, up to 3 tries. The refusal of `--chat-vllm-args --api-key` names `--api-keys`.
+- `--think auto`: the think-mode vLLM server also runs in its own session, and stopping basal-serve, or `--stall-exit`,
+  ends its whole process group, so its engine processes do not outlive the server.
 - The chat route: a client that leaves before the answer of a non-streamed request cancels it (499), as does one that
   leaves mid-body; NaN, lone surrogates and deep nesting get 400.
 - `--chat-url`: "ready" follows the chat server down and back up (GET /health every 5 s at most).

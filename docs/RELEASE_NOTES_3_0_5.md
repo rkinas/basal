@@ -33,7 +33,6 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 [WHATS_NEW](WHATS_NEW.md#fixes-from-the-pre-release-review) lists every one, with the engine and the case of each that changes answers. The main ones:
 
 - **The Metal forward's data race** (`--mlx-forward metal`, Apple Silicon): requests packed into one engine call of 1,025 to 2,048 tokens with two or more groups got wrong answers at random since 3.0.3. They now get the right ones.
-- **`--llama-graph on` groups on CUDA:** prompts of one group that begin with different tokens attended to each other. Their answers were wrong and now match the CPU's.
 - **Looped Gemma 4 long and chunked roots:** a looped Gemma 4 model without a V6/V7 controller, with prefix sharing or the state cache, read chunked roots, roots longer than the largest CUDA graph and continued cached states with its base model, without the loop (3.0.3 too). They now run the loop.
 - **External engines' empty replies:** a vLLM, SGLang, Ollama, llama.cpp or GGUF reply with none of the option codes, or with a NaN or infinite value, is an error naming the engine instead of a uniform or NaN answer.
 - **`--mode tpu` in bf16:** every RMSNorm rounds to bf16 as transformers does, so bf16 answers on TPU move by rounding; fp32 is unchanged.
@@ -44,7 +43,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 
 `pip install -U "basal-engine[fp8]"`. Nothing else is needed; these happen once, or only where they apply:
 
-- **Caches are rebuilt once.** The W4A16 layers of a looped model are packed again at the first start (their cache fingerprint changed), and `--state-cache-dir` state files are computed again (their signature covers more settings). The old W4A16 files under `~/.cache/basal/u1_a16` (or `$XDG_CACHE_HOME/basal/u1_a16`) can be deleted.
+- **`--state-cache-dir` state files are computed again once:** their signature now covers more settings.
 - **HTTP 500 bodies carry a request id** ("internal server error (request id …)") instead of the error's text. The server's log keeps the text and the traceback, with the request id.
 - **`basal-bench --modes mlx` on a two-way model** (such as basal-3.0-mini-MLX-8bit) needs `--mlx-forward metal`.
 - **Some configurations that ran wrongly are refused at start-up,** each with what to use instead ([WHATS_NEW](WHATS_NEW.md#refused-at-start-up)).
