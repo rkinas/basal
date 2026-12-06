@@ -1012,3 +1012,46 @@ def test_metal_row_kernels_compute_global_offsets_in_64_bits():
 
     for name in ("_ADD_RMSNORM_SRC", "_SWIGLU_SRC", "_SWIGLU_SEP_SRC", "_QKV_ROPE_SRC", "_KV_ROPE_SRC", "_Q_ROPE_SRC"):
         assert "ulong" in getattr(mk, name), name
+
+
+def test_metal_attention_kernels_refuse_inputs_they_would_read_out_of_bounds():
+    """Each attention wrapper checks its kernel's preconditions before the launch: a head size of 64 or 128, query
+    heads a multiple of the KV heads, keys and values of one shape fitting the queries, past keys and values
+    [1, Hkv, P, D]. Before, a direct caller's other shapes ran the kernel and read out of bounds."""
+    mx = pytest.importorskip("mlx.core")
+    from basal import mlx_attn_kernels as ma
+
+    def r(*shape):
+        return mx.random.normal(shape, key=mx.random.key(len(shape))).astype(mx.bfloat16)
+
+    def calls(H, Hkv, D, P=40, v_rows=None, past_heads=None):
+        T, B, S = 24, 2, 3
+        grp, seg = mx.zeros((T,), mx.int32), mx.zeros((T,), mx.int32)
+        bb = ma.compute_block_bounds([0] * T, [0] * T)
+        pk, pv = r(1, past_heads or Hkv, P, D), r(1, past_heads or Hkv, P, D)
+        return {
+            "flat_soam_attn": lambda: ma.flat_soam_attn(r(T, H, D), r(T, Hkv, D), r(v_rows or T, Hkv, D), grp, seg, bb,
+                                                        D ** -0.5),
+            "readout_attn": lambda: ma.readout_attn(r(2, H, D), r(T, Hkv, D), r(v_rows or T, Hkv, D),
+                                                    mx.array([5, 23], mx.int32), grp, seg, D ** -0.5),
+            "suffix_soam_attn": lambda: ma.suffix_soam_attn(r(4, H, D), r(T, Hkv, D), r(v_rows or T, Hkv, D),
+                                                            mx.array([20, 20, 22, 22], mx.int32), 20, D ** -0.5),
+            "past_kv_attn": lambda: ma.past_kv_attn(r(B, S, H, D), r(B, S, Hkv, D), r(B, S, Hkv, D), pk, pv,
+                                                    D ** -0.5),
+            "past_kv_readout_attn": lambda: ma.past_kv_readout_attn(r(B, H, D), r(B, S, Hkv, D), r(B, S, Hkv, D), pk,
+                                                                    pv, mx.array([2, 1], mx.int32), D ** -0.5),
+        }
+
+    for name, call in calls(12, 2, 64).items():
+        mx.eval(call())  # the shapes the forward passes run
+    bad = [calls(12, 2, 96), calls(12, 5, 64), calls(12, 2, 64, v_rows=23)]
+    for case in bad:
+        for name, call in case.items():
+            if name.startswith("past") and case is bad[2]:
+                continue  # (the past-KV wrappers take v_cur of q's rows; their past shape is checked below)
+            with pytest.raises(ValueError, match=name):
+                call()
+    for name, call in calls(12, 2, 64, past_heads=3).items():
+        if name.startswith("past"):
+            with pytest.raises(ValueError, match=name):
+                call()

@@ -406,6 +406,28 @@ def compute_block_bounds(grp_list: list[int], seg_list: list[int], two_way: bool
     return mx.array(bounds, dtype=mx.int32)
 
 
+def _check(fn, q, k, v, past=None, rows=False):
+    """The attention kernels' preconditions, checked before a launch (a kernel would read out of bounds or skip
+    elements otherwise): a head size of 64 or 128 (D / 32 values per lane, D / 8 tiles), query heads a multiple of
+    the KV heads (query head h reads KV head h / (H / Hkv)), keys and values of one shape with heads of size D (rows:
+    with q's leading axes, as in flat_soam_attn and past_kv_attn), and past keys and values of one shape
+    [1, Hkv, P, D]. -> Hkv."""
+    H, D, Hkv = q.shape[-2], q.shape[-1], k.shape[-2]
+    why = None
+    if D not in (64, 128):
+        why = f"head size {D}; the kernels take 64 or 128"
+    elif Hkv < 1 or H % Hkv:
+        why = f"{H} query heads over {Hkv} KV heads; the query heads must be a multiple of the KV heads"
+    elif k.shape != v.shape or k.shape[-1] != D or (rows and tuple(k.shape[:-2]) != tuple(q.shape[:-2])):
+        why = f"keys {tuple(k.shape)} and values {tuple(v.shape)} do not fit queries {tuple(q.shape)}"
+    elif past is not None and (past[0].shape != past[1].shape or past[0].ndim != 4
+                               or (past[0].shape[0], past[0].shape[1], past[0].shape[3]) != (1, Hkv, D)):
+        why = f"past keys {tuple(past[0].shape)} and values {tuple(past[1].shape)}, not [1, {Hkv}, P, {D}]"
+    if why:
+        raise ValueError(f"{fn}: {why}")
+    return Hkv
+
+
 def flat_soam_attn(
     q: mx.array,
     k: mx.array,
@@ -418,7 +440,7 @@ def flat_soam_attn(
 ) -> mx.array:
     """Tiled `simdgroup_matrix` Flat SOAM FlashAttention in native NHD layout `[T, H, D]`."""
     T, H, D = q.shape
-    Hkv = k.shape[1]
+    Hkv = _check("flat_soam_attn", q, k, v, rows=True)
     n_qblk = (T + 31) // 32
     mat_t = _mat_dtype(q.dtype)
     (out,) = _flat_soam_kernel()(
@@ -607,6 +629,7 @@ def readout_attn(
 ) -> mx.array:
     """Split-KV FP32-accumulated readout attention: `q[R, H, D]` over `k,v[T, Hkv, D]` -> `[R, H, D]`."""
     R, H, D = q.shape
+    _check("readout_attn", q, k, v)
     T, Hkv, _ = k.shape
     # Choose splits so total threadgroups saturate Apple GPU cores without wasting reduction work.
     if T >= 1024:
@@ -774,7 +797,7 @@ def suffix_soam_attn(
 ) -> mx.array:
     """Single-group suffix attention over unmasked prefix `[0..p_len)` + own branch `[bstart..qi]` in NHD."""
     S, H, D = q_sfx.shape
-    Hkv = k_all.shape[1]
+    Hkv = _check("suffix_soam_attn", q_sfx, k_all, v_all)
     n_qblk = (S + 7) // 8
     (out,) = _suffix_soam_kernel()(
         inputs=[q_sfx, k_all, v_all, sfx_bstart.astype(mx.int32), _int_scalar(int(p_len)), _scale_scalar(scale)],
@@ -1011,7 +1034,7 @@ def past_kv_attn(
 ) -> mx.array:
     """Zero-copy shared-prefix attention: `q_cur[B,S,H,D]`, `k/v_cur[B,S,Hkv,D]`, `past_k/v[1,Hkv,P,D]` -> `[B,S,H,D]`."""
     B, S, H, D = q_cur.shape
-    Hkv = k_cur.shape[2]
+    Hkv = _check("past_kv_attn", q_cur, k_cur, v_cur, (past_k, past_v), rows=True)
     n_qblk = (B * S + 7) // 8
     (out,) = _past_kv_attn_kernel()(
         inputs=[q_cur, k_cur, v_cur, past_k, past_v, _scale_scalar(scale)],
@@ -1035,7 +1058,7 @@ def past_kv_readout_attn(
 ) -> mx.array:
     """Zero-copy Split-KV FP32 readout attention: `q_ro[B,H,D]` over `past_k/v[1,Hkv,P,D]` + `k/v_cur[B,S,Hkv,D]`."""
     B, H, D = q_ro.shape
-    Hkv = k_cur.shape[2]
+    Hkv = _check("past_kv_readout_attn", q_ro, k_cur, v_cur, (past_k, past_v))
     P = past_k.shape[2]
     total_k = P + k_cur.shape[1]
     if total_k >= 1024:
