@@ -285,8 +285,11 @@ class ChatSidecar:
         """Whether the server on the chat server's port is the one started here: its GET /v1/models, asked with this
         start's key, lists the chat model (a server another process runs on the port answers otherwise); None when it
         does not answer (asked again: a server that keeps the port without answering makes the one started here exit,
-        "address already in use")."""
+        "address already in use"). Asked first without the key, which the server started here answers 401: one that
+        answers otherwise is another (an open server listing the same name was taken for it, and was sent the key)."""
         try:
+            if httpx.get(self.url + "/v1/models", timeout=5, trust_env=False).status_code != 401:
+                return False
             r = httpx.get(self.url + "/v1/models", timeout=5, trust_env=False, headers=self.auth())
         except httpx.HTTPError:
             return None

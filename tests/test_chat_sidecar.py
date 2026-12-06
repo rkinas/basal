@@ -313,24 +313,34 @@ def test_the_chat_servers_command():
 
 FAKE_VLLM = '''#!/usr/bin/env python3
 """A stand-in for "python -m vllm.entrypoints.openai.api_server ...": /health, GET /v1/models listing its served name,
-and a chat completion naming its model; it binds its port after $FAKE_VLLM_DELAY seconds (vLLM's imports), and a port
-another process has makes it exit with Python's "Address already in use"."""
+and a chat completion naming its model, /v1/* only with the key of VLLM_API_KEY (as vLLM's); it binds its port after
+$FAKE_VLLM_DELAY seconds (vLLM's imports), and a port another process has makes it exit with Python's "Address already
+in use"."""
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 time.sleep(float(os.environ.get("FAKE_VLLM_DELAY", "0")))
 argv = sys.argv[1:]
 port, name = int(argv[argv.index("--port") + 1]), argv[argv.index("--served-model-name") + 1]
+key = os.environ.get("VLLM_API_KEY")
 class H(BaseHTTPRequestHandler):
     def reply(self, code, body):
         data = json.dumps(body).encode()
         self.send_response(code); self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def locked(self):
+        if self.path.startswith("/v1") and key and self.headers.get("authorization") != "Bearer " + key:
+            self.reply(401, {"error": "Unauthorized"})
+            return True
     def do_GET(self):
+        if self.locked():
+            return
         if self.path == "/v1/models":
             return self.reply(200, {"object": "list", "data": [{"id": name, "object": "model"}]})
         self.reply(200, {}) if self.path == "/health" else self.reply(404, {})
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if self.locked():
+            return
         self.reply(200, {"model": body["model"], "served": name, "argv": argv,
                          "path0": os.environ["PATH"].split(os.pathsep)[0]})
     def log_message(self, *a):
@@ -773,6 +783,45 @@ def test_a_server_on_the_port_that_does_not_list_the_chat_model_is_not_taken_for
             assert len(given) == 2 and chat.url == f"http://127.0.0.1:{given[1]}" and chat.alive()
             sent = [k for path, k in seen if path == "/v1/models"]
             assert sent and all(k != f"Bearer {chat.key}" for k in sent)
+        finally:
+            chat.close()
+    finally:
+        other.shutdown()
+        other.server_close()
+
+
+@posix
+def test_an_open_server_listing_the_chat_model_on_the_port_is_not_taken_for_it_nor_sent_the_key(tmp_path, monkeypatch):
+    """Another process's open OpenAI server on the port, listing the chat model's name (it is on vLLM's command line):
+    the check sent it the start's key and took it for the chat server, which then sent it every chat request. The
+    first ask is now without the key, which the server started here answers 401: this one answers 200, so the server
+    starts again on another port, and no request with a key ever went to the other server."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = []
+
+    class Open(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("authorization")))
+            data = json.dumps({"object": "list", "data": [{"id": "m"}]} if self.path == "/v1/models" else {}).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *a):
+            pass
+    other = ThreadingHTTPServer(("127.0.0.1", 0), Open)
+    threading.Thread(target=other.serve_forever, daemon=True).start()
+    py = fake_python(tmp_path, monkeypatch, delay=1.5)
+    given = ports(monkeypatch, other.server_address[1])
+    a = args("--chat", "sidecar", "--chat-model", "m", "--chat-python", str(py), "--chat-log", str(tmp_path / "c.log"))
+    try:
+        chat = cs.ChatSidecar.start(a)
+        try:
+            assert len(given) == 2 and chat.url == f"http://127.0.0.1:{given[1]}" and chat.alive()
+            assert ("/v1/models", None) in seen and all(k is None for _, k in seen)
         finally:
             chat.close()
     finally:

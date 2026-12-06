@@ -189,9 +189,10 @@ def test_rank_screening_never_thinks_and_the_other_questions_keep_the_requests_t
     assert alone.thought == [] and out["usage"]["output_tokens"] == 0 and out["usage"]["think_questions"] == 0
 
 
-def started_sidecar(tmp_path, monkeypatch, models):
+def started_sidecar(tmp_path, monkeypatch, models, open_server=False, seen=None):
     """A think Sidecar whose vLLM server is a stub on the port it was given, behaving as vLLM with VLLM_API_KEY: /health
-    open, /v1/* only with the key of the environment it was started with (401 otherwise); /v1/models lists models."""
+    open, /v1/* only with the key of the environment it was started with (401 otherwise); /v1/models lists models.
+    open_server: another process's server instead, which takes no key; seen: gets each request's Authorization."""
     import json
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     servers = []
@@ -200,12 +201,14 @@ def started_sidecar(tmp_path, monkeypatch, models):
         returncode = None
 
         def __init__(self, cmd, env=None, **_):
-            key = (env or {}).get("VLLM_API_KEY")
+            key = None if open_server else (env or {}).get("VLLM_API_KEY")
 
             class H(BaseHTTPRequestHandler):
                 def reply(self):
                     n = int(self.headers.get("content-length") or 0)
                     self.rfile.read(n)
+                    if seen is not None:
+                        seen.append((self.path, self.headers.get("authorization")))
                     if self.path.startswith("/v1/") and key and self.headers.get("authorization") != f"Bearer {key}":
                         status, out = 401, {"error": "Unauthorized"}
                     elif self.path == "/v1/models":
@@ -256,5 +259,20 @@ def test_another_server_on_the_think_servers_port_is_refused(tmp_path, monkeypat
     try:
         with pytest.raises(SystemExit, match="another process answers on the vLLM server's port"):
             car.wait_ready(timeout=10)
+    finally:
+        servers[0].shutdown()
+
+
+def test_an_open_server_listing_base_on_the_port_is_refused_and_never_sent_the_key(tmp_path, monkeypatch):
+    """The check that the server on the port is the one started here sent the start's key with its first request:
+    an open server there (any OpenAI server, "base" read from vLLM's command line) got the key, and answered the model
+    list, so it was taken for the think server and got every document. The first ask is now without the key: the
+    server started here answers it 401, and one that answers 200 is another's."""
+    seen = []
+    car, servers = started_sidecar(tmp_path, monkeypatch, ["base"], open_server=True, seen=seen)
+    try:
+        with pytest.raises(SystemExit, match="another process answers on the vLLM server's port"):
+            car.wait_ready(timeout=10)
+        assert ("/v1/models", None) in seen and all(k is None for _, k in seen)
     finally:
         servers[0].shutdown()
