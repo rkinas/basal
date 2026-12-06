@@ -31,7 +31,9 @@ calibration is only a starting point: fit one per merged model with basal-calibr
 import argparse
 import functools
 import json
+import os
 import shutil
+import uuid
 from pathlib import Path
 
 from . import derive
@@ -262,9 +264,11 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
     a, b, specs = check_pair(old, new, allow_tokenizer_difference)
     if meta_from.resolve() not in (old.resolve(), new.resolve()):
         check_meta(new, meta_from)
-    tmp = out.parent / f".{out.name}.partial"
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
+    # a staging folder of this run's own, created anew (never one that exists), next to out (the same file system, so
+    # the rename publishes it whole): a fixed name was removed before writing, and two runs to one --out mixed shards
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.parent / f".{out.name}.{os.getpid()}-{uuid.uuid4().hex[:8]}.partial"
+    tmp.mkdir()
     try:
         by_file = {}  # tensors grouped by the new checkpoint's shard (path relative to the model, as in the index)
         for k, f in b.items():
@@ -297,9 +301,16 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
                      "interpolation": {"old": str(old), "new": str(new), "alpha": alpha,
                                        "rule": "(1 - alpha) * old + alpha * new, fp32 accumulate"}})
         (tmp / "basal.json").write_text(json.dumps(info, indent=1) + "\n", encoding="utf-8")
-        if out.exists():
-            out.rmdir()  # empty, checked above
-        tmp.rename(out)
+        try:  # (out empty, checked above; another run may have published it meanwhile: the rename then fails)
+            out.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            raise SystemExit(f"{out}: another run wrote it meanwhile; this run's merge is not published") from None
+        try:
+            tmp.rename(out)
+        except OSError:  # (a directory renamed onto a non-empty one fails: ENOTEMPTY / EEXIST, on Windows any existing)
+            raise SystemExit(f"{out}: another run wrote it meanwhile; this run's merge is not published") from None
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise

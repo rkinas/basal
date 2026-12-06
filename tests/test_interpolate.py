@@ -315,3 +315,65 @@ def test_cli_alpha_refused(pair, tmp_path, alphas):
     with pytest.raises(SystemExit):
         main([str(old), str(new), "--alpha", *alphas, "--out", str(tmp_path / "m")])
     assert not list(tmp_path.glob("m-a*"))
+
+
+def test_a_sibling_folder_named_like_the_staging_one_is_left_alone(pair, tmp_path):
+    """The staging folder was <out>/../.<name>.partial, removed whole before writing and on an error: a folder of that
+    name that was there before lost its files."""
+    old, new, _, _ = pair
+    keep = tmp_path / ".o.partial"
+    keep.mkdir()
+    (keep / "marker").write_text("mine")
+    interpolate(old, new, 0.5, tmp_path / "o")
+    assert (keep / "marker").read_text() == "mine"
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith(".")) == [".o.partial"]
+
+
+def test_two_runs_to_the_same_output_do_not_mix_their_shards(tmp_path, monkeypatch):
+    """Two runs writing the same --out shared one staging folder: the second removed the first's shards and wrote into
+    the folder the first then published, so the output held shards of both alphas. Each run now stages in a folder of
+    its own: the first to publish wins whole, the other stops with a message and removes only its own folder."""
+    import threading
+
+    import basal.interpolate as im
+    old, _ = make_ckpt(tmp_path / "old", 1, sharded=True)
+    new, _ = make_ckpt(tmp_path / "new", 2, sharded=True)
+    ref = load_dir(interpolate(old, new, 0.25, tmp_path / "ref"))
+    real, events = im.save_streamed, {k: threading.Event() for k in ("a1", "b1", "a_done")}
+    staged = {}
+
+    def save(path, specs, produce, metadata):
+        run = threading.current_thread().name
+        staged.setdefault(run, set()).add(Path(path).parent)
+        second = Path(path).name.startswith("model-00002")
+        if run == "b" and not second:
+            events["a1"].wait(5)  # b starts once a has written its first shard
+        if run == "a" and second:
+            events["b1"].wait(5)  # a writes its second shard after b's first one
+        if run == "b" and second:
+            events["a_done"].wait(5)  # b's second shard after a has published
+        real(path, specs, produce, metadata)
+        if not second:
+            events["a1" if run == "a" else "b1"].set()
+
+    monkeypatch.setattr(im, "save_streamed", save)
+    errors = {}
+
+    def go(name, alpha):
+        try:
+            interpolate(old, new, alpha, tmp_path / "o")
+        except BaseException as e:  # noqa: BLE001 (the loser's error is part of the test)
+            errors[name] = e
+        finally:
+            if name == "a":
+                events["a_done"].set()
+    threads = [threading.Thread(target=go, args=(n, x), name=n) for n, x in (("a", 0.25), ("b", 0.75))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(20)
+    got = load_dir(tmp_path / "o")
+    assert set(got) == set(ref) and all(torch.equal(got[k], ref[k]) for k in ref), "the output mixes two runs"
+    assert "a" not in errors and isinstance(errors.get("b"), SystemExit) and "another run" in str(errors["b"])
+    assert staged["a"].isdisjoint(staged["b"])
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".partial")]
