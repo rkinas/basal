@@ -41,7 +41,7 @@ from .jsonl import read_lines, write
 from .prompt import PREFILL, RequestError, render
 from .server import (Server, act_answer, certified, check_calibration, plain_limits, refuse_lean_flex, temper,
                      temperature)
-from .signals import on_hard_exit
+from .signals import end_group, on_hard_exit
 from .tools import answer as tool_answer
 
 TYPES = ("choice", "noul", "score", "act", "tool")  # single-readout types
@@ -78,22 +78,38 @@ class Sidecar:
             cmd += ["--no-enable-prefix-caching"]
         self.log = log
         # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports);
-        # same process group as the server: stopping the server's group stops vLLM too
+        # a session of its own, whose process group close() ends: vLLM's engine processes outlived a kill of the server
+        # alone (on Linux it also gets SIGTERM when basal-serve dies however it dies, as the chat server)
+        from .router import _death_signal
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
-        self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env)
+        self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
+                                     start_new_session=hasattr(os, "killpg"), preexec_fn=_death_signal())
         atexit.register(self.close)
-        on_hard_exit(lambda: self.proc.kill())  # (a --stall-exit skips atexit: the vLLM server and its GPU memory go first)
+        on_hard_exit(self.kill)  # (a --stall-exit skips atexit: the vLLM server's group and its GPU memory go first)
 
     def close(self):
-        if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+        """The vLLM server's process group ends (SIGTERM, then SIGKILL after 30 s for whatever of it is left)."""
+        if self.proc:
+            if self.proc.poll() is None:
+                end_group(self.proc)
+                try:
+                    self.proc.wait(30)
+                except subprocess.TimeoutExpired:
+                    pass
+            end_group(self.proc, hard=True)
             try:
-                self.proc.wait(30)
+                self.proc.wait(5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                pass
         if self.log_file is not None:
             self.log_file.close()
+
+    def kill(self):
+        """SIGKILL to the vLLM server's process group, without waiting: before basal-serve ends without its exit
+        handlers (signals.hard_exit)."""
+        if self.proc:
+            end_group(self.proc, hard=True)
 
     def wait_ready(self, timeout=1200):
         t0 = time.time()

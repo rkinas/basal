@@ -92,3 +92,56 @@ def test_the_temp_dir_of_the_merged_adapter_is_removed_on_a_stall_exit(tmp_path)
                   "signals.hard_exit(70)\n")
     assert note.exists() and r.returncode == 70, r.stderr[-300:]
     assert not Path(note.read_text()).exists()
+
+
+# -- think mode's vLLM server: its own session, its whole process group ended on stop and on --stall-exit --------------
+def fake_think_vllm(tmp_path, monkeypatch):
+    """A script standing in for the think vLLM server's Python: test_chat_sidecar's fake, which starts an engine
+    process of its own and writes both pids to $FAKE_VLLM_PIDS."""
+    from test_chat_sidecar import FAKE_VLLM_GROUP
+    py = tmp_path / "python"
+    py.write_text(FAKE_VLLM_GROUP, encoding="utf-8")
+    py.chmod(0o755)
+    monkeypatch.setenv("FAKE_VLLM_PIDS", str(tmp_path / "pids.json"))
+    for k in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    return py
+
+
+@posix
+def test_stopping_think_mode_ends_the_vllm_servers_whole_group(tmp_path, monkeypatch):
+    """close() sent SIGTERM to the vLLM server alone: its engine processes, holding GPU memory, outlived it."""
+    import json
+
+    from test_chat_sidecar import gone
+    py = fake_think_vllm(tmp_path, monkeypatch)
+    car = think.Sidecar("model", python=str(py), log=str(tmp_path / "think.log"))
+    try:
+        car.wait_ready(timeout=60)
+        pids = json.loads((tmp_path / "pids.json").read_text())
+        assert os.getpgid(car.proc.pid) == car.proc.pid != os.getpgid(0)  # (a session of its own)
+    finally:
+        car.close()
+    assert gone(pids["server"]) and gone(pids["engine"])
+
+
+THINK_HARD_EXIT = """
+import sys
+from basal import signals, think
+car = think.Sidecar("model", python=sys.argv[1], log=sys.argv[2])
+car.wait_ready(timeout=60)
+signals.hard_exit(70)
+"""
+
+
+@posix
+def test_a_stall_exit_ends_the_think_vllm_servers_whole_group(tmp_path, monkeypatch):
+    """--stall-exit ends basal-serve with os._exit: the vLLM server got SIGKILL, and its engine processes outlived it."""
+    import json
+
+    from test_chat_sidecar import gone
+    py = fake_think_vllm(tmp_path, monkeypatch)
+    r = run_child(THINK_HARD_EXIT, str(py), str(tmp_path / "think.log"))
+    assert r.returncode == 70, r.stderr[-500:]
+    pids = json.loads((tmp_path / "pids.json").read_text())
+    assert gone(pids["server"]) and gone(pids["engine"])

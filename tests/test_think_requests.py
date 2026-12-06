@@ -47,23 +47,23 @@ def test_task_questions_do_not_think_and_plain_ones_still_do():
 
 def test_the_sidecar_closes_its_log(tmp_path, monkeypatch):
     class Proc:
-        returncode = 0
+        returncode = None
 
         def poll(self):
             return None
 
-        def terminate(self):
-            pass
-
         def wait(self, timeout=None):
             return 0
+    ended = []
     monkeypatch.setattr(T.subprocess, "Popen", lambda *a, **k: Proc())
     monkeypatch.setattr(T.atexit, "register", lambda f: None)
+    monkeypatch.setattr(T, "on_hard_exit", lambda f: None)
+    monkeypatch.setattr(T, "end_group", lambda p, hard=False: ended.append(hard))  # (no process behind Proc)
     car = T.Sidecar("model", log=str(tmp_path / "vllm.log"))
     f = car.log_file
     assert not f.closed
     car.close()
-    assert f.closed
+    assert f.closed and ended == [False, True]
 
 
 def test_facts_are_read_off_the_event_loop(monkeypatch):
