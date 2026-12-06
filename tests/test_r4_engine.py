@@ -983,7 +983,7 @@ def test_r4_eng_07__varloop_exit_probs_oom_and_limit_guard():
 
 
 def test_r4_eng_11__state_cache_close_clears_disk_and_non_busy_backend_is_gcable(tmp_path):
-    """StateCache.close() clears .disk and a non-Busy DiskTier holds only a WeakMethod ref to GraphBackend."""
+    """Non-Busy DiskTier holds only a WeakMethod ref to GraphBackend and GraphBackend.close() clears cache.disk."""
     md = _make_basal_dir(tmp_path, "m")
     be = GraphBackend.__new__(GraphBackend)
     be.dev = torch.device("cpu")
@@ -997,4 +997,11 @@ def test_r4_eng_11__state_cache_close_clears_disk_and_non_busy_backend_is_gcable
         gc.collect()
     assert ref() is None
     cache.close()
-    assert cache.disk is None
+    assert cache.disk.check is None and cache.closed is True
+
+    be2 = GraphBackend.__new__(GraphBackend)
+    be2.dev = torch.device("cpu")
+    be2._state_check = lambda n, kv: None
+    be2._state_disk(md, tmp_path / "disk2", 1.0, {}, 1.0, 16)
+    be2.close()
+    assert be2.state_cache.disk is None

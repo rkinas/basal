@@ -2240,9 +2240,8 @@ class StateCache:
     def close(self):
         """Writes the disk tier's queued states and stops its writer."""
         self.closed = True  # (a tier taken later, GraphBackend._attach_disk, is closed there)
-        disk, self.disk = self.disk, None
-        if disk is not None:
-            disk.close()
+        if self.disk is not None:
+            self.disk.close()
 
 
 def compiled_calls_beside_compiles():
