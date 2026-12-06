@@ -143,13 +143,20 @@ const SIGNATURES: [number, number[], string][] = [
   [0, [0xff, 0xf3], "audio/mpeg"], [0, [0xff, 0xf2], "audio/mpeg"],
 ];
 const RIFF = [0x52, 0x49, 0x46, 0x46];
+/** The major brand of an ISO base media file ("ftyp" box) that is an AVIF or HEIF image. */
+const FTYP: Record<string, string> = {
+  avif: "image/avif", avis: "image/avif", heic: "image/heic", heix: "image/heic", heim: "image/heic", heis: "image/heic",
+  hevc: "image/heic", hevx: "image/heic", mif1: "image/heif", msf1: "image/heif",
+};
 
-/** The content type of media bytes from their first bytes (PNG, JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3);
- *  undefined when they do not tell. */
+/** The content type of media bytes from their first bytes (PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIF, WAV, FLAC,
+ *  Ogg, MP3); undefined when they do not tell. */
 export function mediaTypeOf(bytes: Uint8Array): string | undefined {
   const at = (from: number, magic: number[]) => magic.every((b, i) => bytes[from + i] === b);
   for (const [from, magic, type] of SIGNATURES) if (at(from, magic) && (from !== 8 || at(0, RIFF))) return type;
-  return undefined;
+  if (!at(4, [0x66, 0x74, 0x79, 0x70])) return undefined;  // "ftyp"
+  const brand = String.fromCharCode(...Array.from(bytes.subarray(8, 12)));
+  return Object.prototype.hasOwnProperty.call(FTYP, brand) ? FTYP[brand] : undefined;
 }
 
 type MediaFile = { blob: Blob; name: string };

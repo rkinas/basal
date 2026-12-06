@@ -208,5 +208,11 @@ describe("files: media as multipart/form-data", () => {
     assert.equal(of(0x49, 0x44, 0x33), "audio/mpeg");
     assert.equal(of(0, 0, 0, 0, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50), undefined);  // (WEBP without RIFF)
     assert.equal(of(1, 2, 3), undefined);
+    const ftyp = (brand) => of(0, 0, 0, 0x1c, 0x66, 0x74, 0x79, 0x70, ...[...brand].map((c) => c.charCodeAt(0)));
+    assert.equal(ftyp("avif"), "image/avif");  // (AVIF and HEIF: the major brand of the "ftyp" box)
+    assert.equal(ftyp("heic"), "image/heic");
+    assert.equal(ftyp("mif1"), "image/heif");
+    assert.equal(ftyp("isom"), undefined);  // (an MP4 video)
+    assert.equal(ftyp("crx "), undefined);  // (another brand)
   });
 });
