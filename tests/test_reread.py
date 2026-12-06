@@ -138,3 +138,23 @@ def test_image_reread_refusals():
     assert "--media on" in reread_refused(0.9, 2, 1120, False)
     assert reread_refused(0.9, 2, 1120, True) is None
     assert parser().parse_args(["--model", "m", "--reread", "0.9", "--reread-image", "1120"]).reread_image == 1120
+
+
+def test_image_reread_reads_every_option_order_of_orders_auto():
+    """--orders auto with --reread-image: an uncertain question read in the reversed order too is read again at more
+    image tokens in both orders. The reversed order's code ids were not kept with its permutation, so the second pass
+    read the first order alone (zip over permutations and code ids), and --reread-combine second answered 0.2 / 0.8
+    where the two orders at 1120 tokens average to 0.5 / 0.5."""
+    srv = media_server()
+    srv.orders, srv.tau, srv.band, srv.reread_combine = "auto", 0.9, (0.2, 0.8), "second"
+    body = {"state": BODY["state"], "questions": {"x": BODY["questions"]["x"]}}
+    reads = []
+    run_media = srv.backend.run_media
+
+    def counted(msgs, ids, images, audio, soft, max_tokens=None):
+        reads.append((soft, len(msgs)))
+        return run_media(msgs, ids, images, audio, soft, max_tokens)
+    srv.backend.run_media = counted
+    a = run(srv, body)["answers"]["x"]
+    assert reads == [(280, 1), (280, 1), (1120, 2)]  # order 1, the reversed order, then both again at 1120 tokens
+    assert list(a["probabilities"].values()) == pytest.approx([0.5, 0.5], abs=1e-6)

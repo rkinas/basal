@@ -4155,7 +4155,9 @@ class Server:
                     n_tok += n2
                     o2 = await self.ask(second, pol, cut, lane)
                 for j, b2, o in zip(redo, second, o2):
-                    branches[j][2].extend(b2[2]); outs[j] = outs[j] + o
+                    for k in (2, 3, 4):  # its permutation with its prompt and code ids: --reread-image reads each order
+                        branches[j][k].extend(b2[k])
+                    outs[j] = outs[j] + o
         reread = None
         if getattr(self, "reread", None) is not None and m is None:  # a second read of the uncertain short answers
             reread, n2 = await self.reread_pass(qs, branches, outs, longest, pol, lane, big)
@@ -4234,7 +4236,7 @@ class Server:
         for j, b in enumerate(branches):
             q = qs[b[0]]
             question, options = q["branches"][b[1]]
-            for perm, lid in zip(b[2], b[4]):
+            for perm, lid in zip(b[2], b[4], strict=True):  # (a permutation without its code ids: refused, not dropped)
                 msgs.append(media_messages(q["state"], question, [options[c] for c in perm], m["kinds"], q["lang"],
                                            self.fmt, self.tok))
                 ids.append(lid)
