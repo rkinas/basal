@@ -341,7 +341,8 @@ def test_start_fetches_what_the_snapshot_misses(tmp_path, monkeypatch):
     asked.clear()
     assert prepared.startup(snap, f, "auto", "Remek/x", "main")["dir"] == str(snap / "prepared" / k) and asked == []
     assert prepared.startup(snap, f, "off", "Remek/x", "main") is None and asked == []
-    assert prepared.startup(snap, f, "auto", str(snap), None)["dir"] == str(snap / "prepared" / k)  # a local model
+    monkeypatch.setenv("BASAL_PREPARED_LOCAL", "1")  # a local model folder, trusted by its user
+    assert prepared.startup(snap, f, "auto", str(snap), None)["dir"] == str(snap / "prepared" / k)
     with pytest.raises(SystemExit, match="no prepared start-up"):
         prepared.startup(snap, f, str(manifest_only(tmp_path / "given", f)), "Remek/x", "main")
 
@@ -381,12 +382,13 @@ def test_prepare_into_model_needs_a_local_directory(monkeypatch):
 def test_only_trusted_publishers_kernels_load_from_the_hub(tmp_path, monkeypatch, capsys):
     """Compiled kernels are code the compiler cache runs: --prepared auto loads those a Hugging Face repository ships
     (fetched, or in its snapshot) only for a trusted publisher (BASAL_PREPARED_TRUST, default Remek); for others only
-    what basal-prepare wrote into the user cache on this machine. A local model directory is trusted."""
+    what basal-prepare wrote into the user cache on this machine. A local model folder's own needs BASAL_PREPARED_LOCAL."""
     import huggingface_hub
 
     import basal.engine
     monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
     monkeypatch.delenv("BASAL_PREPARED_TRUST", raising=False)
+    monkeypatch.delenv("BASAL_PREPARED_LOCAL", raising=False)
     snap = model(tmp_path / "snap")
     f = prepared.key_fields(snap, "fast", env=ENV)
     k = prepared.key(f)
@@ -406,11 +408,59 @@ def test_only_trusted_publishers_kernels_load_from_the_hub(tmp_path, monkeypatch
     assert prepared.startup(snap, f, "auto", "someone/x", "main")["dir"] == str(d)
     monkeypatch.setenv("BASAL_PREPARED_TRUST", "")
     assert prepared.startup(snap, f, "auto", "Remek/x", "main") is None  # nobody trusted
-    assert prepared.startup(snap, f, "auto", str(snap), None)["dir"] == str(d)  # a local model directory
+    assert prepared.startup(snap, f, "auto", str(snap), None) is None  # a local model folder: not without its opt-in
+    monkeypatch.setenv("BASAL_PREPARED_LOCAL", "1")
+    assert prepared.startup(snap, f, "auto", str(snap), None)["dir"] == str(d)
+    monkeypatch.delenv("BASAL_PREPARED_LOCAL")
     own = tmp_path / "cache" / k  # what basal-prepare wrote on this machine loads for any publisher
     own.mkdir(parents=True)
     (own / "manifest.json").write_text(json.dumps(dict(fields=f, key=k, files=["manifest.json"])))
     assert prepared.startup(snap, f, "auto", "someone/x", "main")["dir"] == str(own)
+
+
+def test_a_local_model_folders_own_prepared_kernels_load_only_with_an_opt_in(tmp_path, monkeypatch, capsys):
+    """CLI-12: a model folder downloaded or copied from someone else (hf download --local-dir) holds their compiled
+    kernels, code the compiler cache runs. --prepared auto loaded its prepared/<key>/ silently, with no trust gate. It
+    loads now only with BASAL_PREPARED_LOCAL=1 or as --prepared <that dir>; otherwise one line names the directory and
+    says how to load it, and what basal-prepare wrote into the user cache on this machine still loads."""
+    import basal.engine
+    monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("BASAL_PREPARED_TRUST", raising=False)
+    monkeypatch.delenv("BASAL_PREPARED_LOCAL", raising=False)
+    monkeypatch.setattr(basal.engine, "persist_compile_cache", lambda: None)
+    loaded = []
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", lambda b: loaded.append(b))
+    md = model(tmp_path / "downloaded")
+    f = prepared.key_fields(md, "fast", env=ENV)
+    k = prepared.key(f)
+    d = md / "prepared" / k
+    d.mkdir(parents=True)
+    (d / "manifest.json").write_text(json.dumps(dict(fields=f, key=k, files=["inductor.bin", "manifest.json"])))
+    (d / "inductor.bin").write_bytes(b"their kernels")
+    assert prepared.startup(md, f, "auto", str(md), None) is None and loaded == []
+    said = capsys.readouterr().out
+    assert f"prepared kernels in {d} not loaded" in said and "BASAL_PREPARED_LOCAL=1" in said
+    assert f"--prepared {d}" in said
+    assert prepared.startup(md, f, "auto", None, None) is None and loaded == []  # (no model name given: the same)
+    capsys.readouterr()
+    assert prepared.startup(md, f, str(d), str(md), None)["dir"] == str(d) and loaded == [b"their kernels"]
+    loaded.clear()
+    for on in ("1", "true"):
+        monkeypatch.setenv("BASAL_PREPARED_LOCAL", on)
+        assert prepared.startup(md, f, "auto", str(md), None)["dir"] == str(d) and loaded == [b"their kernels"]
+        loaded.clear()
+    monkeypatch.setenv("BASAL_PREPARED_LOCAL", "0")
+    assert prepared.startup(md, f, "auto", str(md), None) is None and loaded == []
+    capsys.readouterr()
+    own = tmp_path / "cache" / k  # basal-prepare's own, on this machine: loads, with the folder's line still printed
+    own.mkdir(parents=True)
+    (own / "manifest.json").write_text(json.dumps(dict(fields=f, key=k, files=["inductor.bin", "manifest.json"])))
+    (own / "inductor.bin").write_bytes(b"my kernels")
+    assert prepared.startup(md, f, "auto", str(md), None)["dir"] == str(own) and loaded == [b"my kernels"]
+    assert "not loaded" in capsys.readouterr().out
+    plain = model(tmp_path / "plain")  # a folder that ships none: no line
+    assert prepared.startup(plain, f, "auto", str(plain), None)["dir"] == str(own)
+    assert "not loaded" not in capsys.readouterr().out
 
 
 def test_the_untrusted_publisher_line_is_printed_only_when_the_repository_ships_kernels(tmp_path, monkeypatch, capsys):

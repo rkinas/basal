@@ -119,10 +119,10 @@ benchmarking a GPU.
   every start; CUDA graphs are still captured. `--prepared off` compiles as before;
   `--prepared <dir>` loads that directory or refuses to start. Compiled kernels are code the compiler cache runs, so
   the ones a Hugging Face repository ships load only for trusted publishers: `BASAL_PREPARED_TRUST` (comma-separated
-  owners, `*` for every one; default `Remek`). A local model directory, `--prepared <dir>` and what `basal-prepare`
-  wrote on this machine are trusted as they are. A repository downloaded into a folder (`hf download ... --local-dir
-  DIR`) is a local model directory: its `prepared/` loads whoever published it, so serve one you do not trust with
-  `--prepared off`.
+  owners, `*` for every one; default `Remek`). A local model directory's own `prepared/` has no publisher to check (a
+  repository downloaded into a folder with `hf download ... --local-dir DIR` is one), so `--prepared auto` loads it
+  only with `BASAL_PREPARED_LOCAL=1`; otherwise the start says which directory it left out and compiles. `--prepared
+  <dir>` and what `basal-prepare` wrote into the user cache on this machine are trusted as they are.
 - **Batching**: concurrent requests are batched into the same forward passes and every request is answered as soon as
   its passes are read out. Under load the server waits up to `--batch-window-ms` (default 3) for as many requests as
   the previous batch had; an idle server answers at once. `--max-batch` and `--wait-ms` control batching further.

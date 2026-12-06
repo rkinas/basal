@@ -4786,7 +4786,8 @@ def add_engine_args(ap):
     ap.add_argument("--exit-heads", dest="exit_heads", default=None, help="exit heads dir (default: <model>/exit_heads)")
     ap.add_argument("--prepared", default="auto",
                     help="compiled modes: load the kernels of an earlier start on this GPU class (basal-prepare) before "
-                         "the engine compiles. auto (default) = the model's prepared/<key> or the user cache when the key "
+                         "the engine compiles. auto (default) = the user cache, or the model's prepared/<key> (a trusted "
+                         "publisher's, BASAL_PREPARED_TRUST; a local folder's with BASAL_PREPARED_LOCAL=1), when the key "
                          "matches; off; or a directory")
     ap.add_argument("--soam", choices=["on", "off"], default=None,
                     help="on = the whole request (every question and option order) is one packed row over the state "

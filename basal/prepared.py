@@ -141,11 +141,18 @@ TRUSTED = ("Remek",)  # publishers whose repositories' prepared kernels --prepar
 def trusted(repo):
     """Whether --prepared auto loads the prepared kernels a Hugging Face repository ships: compiled kernels are code the
     compiler cache runs, a trust beyond reading tensor weights, so only for the publishers in BASAL_PREPARED_TRUST
-    (comma-separated owners, "*" = every one; default TRUSTED). A local model directory or --prepared <dir> is
-    trusted by whoever points to it; kernels basal-prepare wrote into the user cache are local too."""
+    (comma-separated owners, "*" = every one; default TRUSTED). A local model folder's own prepared/ needs its own
+    opt-in (local_trusted); --prepared <dir> is trusted by whoever points to it, and the kernels basal-prepare wrote
+    into the user cache on this machine are trusted as they are."""
     env = os.environ.get("BASAL_PREPARED_TRUST")
     owners = TRUSTED if env is None else tuple(o.strip() for o in env.split(",") if o.strip())
     return "*" in owners or str(repo).split("/")[0] in owners
+
+
+def local_trusted():
+    """Whether --prepared auto loads the prepared/<key>/ a local model folder ships (BASAL_PREPARED_LOCAL=1): a folder
+    downloaded or copied from someone else holds their compiled code, so it is not loaded unless asked for."""
+    return os.environ.get("BASAL_PREPARED_LOCAL", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def ships(repo, model_dir, revision, fields):
@@ -166,8 +173,19 @@ def startup(model_dir, fields, spec="auto", model=None, revision=None):
     """basal-serve's prepared start-up -> what was loaded (load), or None: the directory locate finds, else with spec
     "auto" and a Hugging Face model (`model` not a local path) the one fetched from its repository. A Hugging Face
     model of an untrusted publisher (trusted) loads neither: only the user cache, with one line when its kernels for
-    these fields are on this disk (ships; no Hub request). A given path that holds none for these fields stops the start."""
+    these fields are on this disk (ships; no Hub request). A local model folder's own prepared/<key>/ loads only with
+    BASAL_PREPARED_LOCAL=1 (local_trusted) or as --prepared <that dir>; otherwise the user cache, with one line naming
+    the folder's directory. A given path that holds none for these fields stops the start."""
     hub = spec == "auto" and model is not None and not Path(model).exists()
+    if spec == "auto" and not hub and not local_trusted():
+        k = key(fields)
+        shipped = locate(None, fields, str(Path(model_dir) / "prepared" / k)) if model_dir is not None else None
+        if shipped is not None:
+            print(f"basal: prepared kernels in {shipped} not loaded: compiled kernels run as code, and a model "
+                  f"folder's own load only when you trust it (BASAL_PREPARED_LOCAL=1, or --prepared {shipped})",
+                  flush=True)
+        d = locate(None, fields, str(cache_root() / k))  # (basal-prepare's own, on this machine)
+        return load(d) if d is not None else None
     if hub and not trusted(model):
         d = locate(None, fields, str(cache_root() / key(fields)))  # (basal-prepare's own, on this machine)
         if d is None and ships(model, model_dir, revision, fields):  # (not for every model of another publisher)
@@ -337,7 +355,8 @@ def main(argv=None):
                                                  "<key>, where basal-serve --prepared auto looks)")
     ap.add_argument("--into-model", dest="into_model", action="store_true",
                     help="write into the local model directory, as prepared/<key> (to ship with the model: basal-serve "
-                         "--prepared auto finds it there, also in the model's Hugging Face repository)")
+                         "--prepared auto loads it from the model's Hugging Face repository for a trusted publisher, "
+                         "and from this local folder with BASAL_PREPARED_LOCAL=1)")
     a, rest = ap.parse_known_args(argv)
     from .server import MODES, Server, add_engine_args, compiler_refused, default_mode, parser, refuse_lean_flex
     s = parser().parse_args(rest + ["--prepared", "off"])  # (this start compiles what a later one loads)
