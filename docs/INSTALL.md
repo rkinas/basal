@@ -209,10 +209,12 @@ asyncio.run(main())
 
 Errors are `InvalidRequest` (422), `OutOfMemory` (503), `NotReady` (an `OutOfMemory`: the 503 of a server still
 starting, with `--max-requests` in flight or a router with no replica ready), `AuthError` (a `ServerError`: 401 / 403)
-and `ServerError` (500 and any other status), all `BasalError` with `.status` and `.retry_after` (seconds, the reply's
-`Retry-After`; a `RuntimeError`, as before). No answer at all raises httpx's error (`httpx.ReadTimeout`,
-`httpx.ConnectError`, ...), as before. `http=` takes your own `httpx.Client` / `httpx.AsyncClient` (headers, proxies,
-transport).
+and `ServerError` (500 and any other status), all `BasalError` with `.status`, `.retry_after` (seconds, the reply's
+`Retry-After`; a `RuntimeError`, as before) and `.code`, the server's error code (`OVERLOADED`, `OUT_OF_MEMORY`,
+`ENGINE_STALLED`, ...: it tells the 503s apart; `None` without one). No answer at all raises httpx's error
+(`httpx.ReadTimeout`, `httpx.ConnectError`, ...), as before. `http=` takes your own `httpx.Client` /
+`httpx.AsyncClient` (headers, proxies, transport); `close()` / `aclose()` (and the end of a `with` block) leave it
+open, as it may serve other clients.
 
 Timeouts, retries and fail-open (`Basal` and `AsyncBasal` alike):
 
@@ -240,9 +242,9 @@ b.decide(state, questions, fail_open=False)   # this call raises instead
 - `fail_open(error, questions)` (default off) returns the answers by question name for `decide` and the methods built
   on it (one question is named `q`; `preset`, `guard` and `route` too); a question it leaves out answers `None`. It
   is called for failures of the server or the connection (HTTP 429 and 5xx, a reply without answers, a timeout, no
-  connection); a request the server refuses as it is (422, 401 / 403 and other 4xx) still raises, as do `request`,
-  `models`, `capabilities` and `health`. In `AsyncBasal` it may be a coroutine function. A call's own `fail_open=` replaces the
-  client's, and `False` turns it off for that call.
+  connection); a request the server refuses as it is (422, 401 / 403 and other 4xx) and a redirect (3xx: the URL is
+  not the server's) still raise, as do `request`, `models`, `capabilities` and `health`. In `AsyncBasal` it may be a
+  coroutine function. A call's own `fail_open=` replaces the client's, and `False` turns it off for that call.
 
 Trace, errors per question and media as files (basal 3.0 servers; `b.capabilities()` says whether a server takes
 them: `request` `trace`, `errors` and `media_upload`):

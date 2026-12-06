@@ -18,8 +18,9 @@ Errors follow the server's status codes, all a BasalError (a RuntimeError) with 
 request), OutOfMemory (503, the GPU ran out of memory), NotReady (an OutOfMemory: a 503 of a server still starting or
 with --max-requests in flight, or of a router with no replica ready), AuthError (a ServerError: 401 / 403, a missing,
 wrong or not permitted API key) and ServerError (500 and any other status). The message is the server's error text (an
-OpenAI-style error: "<type>: <message>"). No answer at all (a timeout, a connection refused or closed before the reply)
-raises httpx's error, as before.
+OpenAI-style error: "<type>: <message>"), and .code its error code (basal-serve's INVALID_REQUEST, OVERLOADED,
+OUT_OF_MEMORY, ENGINE_STALLED, TIMEOUT or INTERNAL_ERROR; None without one), which tells the 503s apart. No answer at
+all (a timeout, a connection refused or closed before the reply) raises httpx's error, as before.
 
 Timeouts, retries and fail-open: `timeout` (seconds, default 60) is what each attempt of a call may take in all,
 from connecting to the reply's last byte (httpx.ReadTimeout past it), as in the TypeScript client, and every method
@@ -31,8 +32,8 @@ Retry-After when it sends one (basal-serve does with 503 OVERLOADED and while it
 answers instead of raising: fail_open(error, questions) is called once the retries are spent and returns the answers
 by question name (a question it leaves out answers None, as a skipped one); it is called for failures of the server
 or the connection (HTTP 429 and 5xx, a reply without answers, a timeout, no connection), while a request the server
-refuses as it is (422, 401 / 403 and other 4xx) still raises. It applies to decide and the methods built on it;
-request, models, capabilities and health raise.
+refuses as it is (422, 401 / 403 and other 4xx) and a redirect (3xx: the URL is not the server's; httpx follows none)
+still raise. It applies to decide and the methods built on it; request, models, capabilities and health raise.
 
 What basal 3.0 servers add, per call (capabilities() says whether a server takes them): `trace=True` (every method)
 gives each answer its trace, why it got that answer, under "trace" (request returns the response's own "trace" by
@@ -216,13 +217,14 @@ def _multipart(body, files):
 
 class BasalError(RuntimeError):
     """A failed request: .status, the HTTP status; .retry_after, the seconds of the reply's Retry-After (None without
-    one)."""
+    one); .code, the server's error code (None without one)."""
 
-    def __init__(self, status, message, retry_after=None, decision_rules_code=None):
+    def __init__(self, status, message, retry_after=None, decision_rules_code=None, code=None):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
         self.decision_rules_code = decision_rules_code  # (a 422 refusing a question's decision_rule: why)
+        self.code = code
 
     @property
     def retryable(self):
@@ -261,9 +263,9 @@ def retryable(e):
 def fails_open(e):
     """True for a failure `fail_open` answers: the server's or the connection's (HTTP 429 and 5xx, a reply that is not
     JSON or has no answers, a timeout, no connection). A request the server refuses as it is (422, 401 / 403 and any
-    other 4xx) must change, so it still raises."""
+    other 4xx) must change, so it still raises, as does a redirect (3xx: the URL is not the server's)."""
     if isinstance(e, BasalError):
-        return not 400 <= e.status < 500 or e.status == 429
+        return not 300 <= e.status < 500 or e.status == 429
     return isinstance(e, RETRIED_ERRORS)
 
 
@@ -402,7 +404,9 @@ def _error(r):
     why = data.get("decision_rules_code") if isinstance(data, dict) else None
     if why is None and isinstance(err, dict):
         why = err.get("decision_rules_code")
-    return cls(r.status_code, message, _retry_after(r), why if isinstance(why, str) else None)
+    code = data.get("code") if isinstance(data, dict) else None  # (--error-format openai: the status, not a code)
+    return cls(r.status_code, message, _retry_after(r), why if isinstance(why, str) else None,
+               code if isinstance(code, str) else None)
 
 
 def _json(r):
@@ -418,6 +422,20 @@ def _answers(reply):
     if not isinstance(answers, dict):
         raise ServerError(200, f"the reply has no answers: {str(reply)[:200]!r}")
     return answers
+
+
+def _models(reply):
+    """GET /v1/models' list of models; a reply without one (a proxy's own JSON) is a ServerError, as one without
+    answers."""
+    models = reply.get("models") if isinstance(reply, dict) else None
+    if not isinstance(models, list):
+        raise ServerError(200, f"the reply has no models: {str(reply)[:200]!r}")
+    return models
+
+
+def _client_timeout(timeout):
+    """A client's timeout, checked as a call's (seconds > 0 or an httpx.Timeout), or None: no limit."""
+    return None if timeout is None else _timeout(timeout)
 
 
 # Questions, for decide with several of them; the keyword options are the question's own fields (API.md, TASKS.md).
@@ -582,13 +600,15 @@ class _Client:
 
 
 class Basal(_Client):
-    """A blocking client. http: an httpx.Client of your own (headers, transport, proxies); timeout and transport apply
-    otherwise. api_key: sent as "Authorization: Bearer <key>". timeout, retries, backoff and fail_open: the module's
-    docstring."""
+    """A blocking client. http: an httpx.Client of your own (headers, transport, proxies), which close() leaves open;
+    timeout and transport apply otherwise. api_key: sent as "Authorization: Bearer <key>". timeout, retries, backoff and
+    fail_open: the module's docstring."""
 
     def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
+        timeout = _client_timeout(timeout)  # (a timeout of -1 or NaN failed every call as a timeout)
+        self.owned = http is None  # (an http client of the caller's stays open: it may serve other clients)
         self.http = http or httpx.Client(timeout=timeout, transport=transport)
         self.timeout = None if http else _deadline(timeout)  # (an http client of your own: its timeouts)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
@@ -663,7 +683,7 @@ class Basal(_Client):
         return {**route(answers, min_confidence, max_error), "answers": answers}
 
     def models(self, *, timeout=None):
-        return self._send("GET", self.base + "/v1/models", timeout)["models"]
+        return _models(self._send("GET", self.base + "/v1/models", timeout))
 
     def capabilities(self, *, timeout=None):
         """GET /v1/capabilities (basal 3.0 servers): what the server takes, as a dict: "version", "model", "mode",
@@ -683,7 +703,9 @@ class Basal(_Client):
         return self._send("GET", self.base + "/health", timeout)
 
     def close(self):
-        self.http.close()
+        """Closes the client's own http client; an http client given to it stays open."""
+        if self.owned:
+            self.http.close()
 
     def __enter__(self):
         return self
@@ -693,11 +715,14 @@ class Basal(_Client):
 
 
 class AsyncBasal(_Client):
-    """The asyncio client: the methods of Basal as coroutines. http: an httpx.AsyncClient of your own."""
+    """The asyncio client: the methods of Basal as coroutines. http: an httpx.AsyncClient of your own, which aclose()
+    leaves open."""
 
     def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
+        timeout = _client_timeout(timeout)
+        self.owned = http is None
         self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport)
         self.timeout = None if http else _deadline(timeout)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
@@ -727,7 +752,9 @@ class AsyncBasal(_Client):
             await _apause(wait)
 
     async def request(self, body, *, timeout=None, files=None):
-        return await self._send("POST", self.url, timeout, **_multipart(body, files))
+        # files are read in a worker thread: a slow disk or file object would otherwise hold the event loop
+        kw = await asyncio.to_thread(_multipart, body, files) if files else _multipart(body, files)
+        return await self._send("POST", self.url, timeout, **kw)
 
     async def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
         """As Basal.decide; fail_open may be a coroutine function."""
@@ -771,7 +798,7 @@ class AsyncBasal(_Client):
         return {**route(answers, min_confidence, max_error), "answers": answers}
 
     async def models(self, *, timeout=None):
-        return (await self._send("GET", self.base + "/v1/models", timeout))["models"]
+        return _models(await self._send("GET", self.base + "/v1/models", timeout))
 
     async def capabilities(self, *, timeout=None):
         """As Basal.capabilities."""
@@ -781,7 +808,9 @@ class AsyncBasal(_Client):
         return await self._send("GET", self.base + "/health", timeout)
 
     async def aclose(self):
-        await self.http.aclose()
+        """Closes the client's own http client; an http client given to it stays open."""
+        if self.owned:
+            await self.http.aclose()
 
     async def __aenter__(self):
         return self

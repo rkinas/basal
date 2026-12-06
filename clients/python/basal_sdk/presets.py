@@ -9,6 +9,7 @@ and edit it for your own rules.
 The guard_input / guard_output / route_intent presets also come with a decision step: `guard(answers, policy)` and
 `route(answers)` turn the answers into pass / review / block / support or an intent route (docs/SERVING.md)."""
 import copy
+import json
 import math
 import re
 
@@ -142,8 +143,11 @@ def names():
 
 def lang_of(text):
     """pl when the text has more signs of Polish (diacritics, common words) than common English words, else en. A
-    short ticket typed without diacritics ("nie dziala logowanie") is Polish; a text with no sign of either is en."""
+    short ticket typed without diacritics ("nie dziala logowanie") is Polish; a text with no sign of either is en. A
+    state that is not a string (a dict or list: JSON) is read as the server reads it, as JSON text."""
     text = text or ""
+    if not isinstance(text, str):
+        text = json.dumps(text, ensure_ascii=False)
     return "pl" if len(_PL.findall(text)) > len(_EN.findall(text)) else "en"
 
 
