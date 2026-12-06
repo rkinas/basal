@@ -69,27 +69,16 @@ def config(kind, d, group, smem, fp32=False, major=12):
     return cf
 
 
-def available():
-    if not torch.cuda.is_available():
-        return "needs a CUDA GPU"
-    if torch.cuda.get_device_capability() < (8, 0):
-        return "needs an Ampere or newer GPU (sm_80+)"
-    try:
-        import triton  # noqa: F401
-    except ImportError:
-        return "needs Triton"
-    return None
-
-
 def visible(B, Mq, Lk, qi=None, pr=None, start=None, sb=None, anc=None, nr=None, se=None, tw=None, device="cpu"):
     """Boolean [B, Mq, Lk]: key j visible from query i of row b (exact reference for all Llama row kinds)."""
     nr = Lk if nr is None else nr
     i = torch.arange(Mq, device=device)[None].expand(B, Mq) if qi is None else qi
     if se is not None:
         j = torch.arange(Lk, device=device)
-        vis = (j >= start[i][..., None]) & (j <= i[..., None]) & (i[..., None] < se[j][None, None])
+        lo = start[i][..., None] if start is not None else 0  # (no starts: every row from key 0, as the kernel reads)
+        vis = (j >= lo) & (j <= i[..., None]) & (i[..., None] < se[j][None, None])
         if tw is not None:
-            vis = vis | ((j >= start[i][..., None]) & (j < tw[i][..., None]))
+            vis = vis | ((j >= lo) & (j < tw[i][..., None]))
         return vis
     r = torch.arange(nr, device=device)
     if sb is not None:  # Pass 2: every branch token comes after the root and sees all pr[b] root keys
@@ -246,7 +235,8 @@ def attention(q, k, v, scale=1.0, qi=None, pr=None, start=None, sb=None, anc=Non
 
     return torch.ops.basal.llama_attn(
         q, k, v, as_long(qi), as_long(pr), as_long(start), as_long(sb),
-        None if anc is None else anc.to(torch.uint8) if anc.dtype == torch.bool else anc,
+        None if anc is None else (anc.to(torch.uint8) if anc.dtype == torch.bool else anc).contiguous(),  # (the
+        # kernel reads its rows by stride, their entries one byte apart)
         int(nr) if not isinstance(nr, torch.SymInt) else nr, float(scale),
         cfg["BLOCK_M"], cfg["BLOCK_N"], cfg["num_warps"], cfg["num_stages"], cfg["HP"],
         **({} if se is None else {"se": as_long(se)}),

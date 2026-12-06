@@ -670,3 +670,36 @@ def test_fp8_row_chunks_leave_a_per_tensor_scale_to_torchao(monkeypatch):
     f8.addmm_float8_unwrapped_inference(a, torch.ones(1, 1), b, torch.ones(1, 1), torch.bfloat16)
     f8.addmm_float8_unwrapped_inference(a, torch.ones(M, 1), b, torch.ones(1, N), torch.bfloat16)
     assert calls == ["torchao", "rows"]
+
+
+def test_flat_visibility_without_starts_reads_from_key_0():
+    """llama_attn.visible (attention()'s CPU reference) for flat rows without starts failed on start[i] (None); the
+    kernel reads such rows from key 0. The rows with starts are as before."""
+    from basal.llama_attn import visible
+    se = torch.tensor([4, 4, 3, 4])
+    got = visible(1, 4, 4, se=se)[0]
+    want = torch.tensor([[1, 0, 0, 0], [1, 1, 0, 0], [1, 1, 1, 0], [1, 1, 0, 1]], dtype=torch.bool)
+    assert torch.equal(got, want)
+    assert torch.equal(visible(1, 4, 4, start=torch.zeros(4, dtype=torch.long), se=se)[0], want)
+
+
+def test_the_attention_op_gets_its_ancestor_matrix_contiguous(monkeypatch):
+    """The kernel reads the ancestor matrix's rows by stride with their entries one byte apart: a uint8 matrix (or a
+    bool one, whose cast keeps its strides) that was not contiguous was passed as it was."""
+    import types
+
+    from basal import llama_attn
+    seen = {}
+
+    def op(q, k, v, qi, pr, start, sb, anc, *a, **kw):
+        seen["anc"] = anc
+        return q
+    monkeypatch.setattr(llama_attn, "prepare", lambda: None)
+    monkeypatch.setattr(llama_attn, "device_properties", lambda d: (232448, 9))
+    monkeypatch.setattr(torch.ops, "basal", types.SimpleNamespace(llama_attn=op), raising=False)
+    q = torch.zeros(1, 2, 3, 16)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))  # (else the CPU reference runs)
+    for dt in (torch.uint8, torch.bool):
+        anc = torch.ones(1, 4, 4, dtype=dt).transpose(1, 2)
+        llama_attn.attention(q, q, q, sb=torch.zeros(1, 3, dtype=torch.long), anc=anc, nr=0)
+        assert seen["anc"].is_contiguous() and seen["anc"].dtype == torch.uint8
