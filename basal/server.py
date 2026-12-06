@@ -3141,19 +3141,21 @@ class Server:
             j += len(b[3])
         return sum(map(len, toks)), longest
 
-    def truncate_state(self, text, excess):
+    def truncate_state(self, text, excess, ids=None):
         """--context-overflow truncate: the state without its middle, `excess` tokens (plus TRUNC_MARGIN for the marker
         and merges at the cuts) shorter: its first --truncate-head share of the kept tokens, TRUNC_MARK, the rest from
-        its end. -> (state, what was cut) or (None, None) when too little of the state would be left."""
-        ids = self.tok(text, add_special_tokens=False).input_ids
+        its end. ids: the text's token ids, when an earlier round read them. -> (state, what was cut, the text's token
+        ids, for the next round), state and cut None when too little of the state would be left."""
+        if ids is None:
+            ids = self.tok(text, add_special_tokens=False).input_ids
         keep = len(ids) - excess - self.TRUNC_MARGIN
         if keep < self.TRUNC_MARGIN:
-            return None, None
+            return None, None, ids
         head = int(round(keep * self.trunc_head))
         tail = keep - head
         state = self.tok.decode(ids[:head]) + self.TRUNC_MARK + (self.tok.decode(ids[-tail:]) if tail else "")
         return state, {"state_tokens": len(ids), "head_tokens": head, "tail_tokens": tail,
-                       "dropped_tokens": len(ids) - keep, "head_share": self.trunc_head}
+                       "dropped_tokens": len(ids) - keep, "head_share": self.trunc_head}, ids
 
     def check_chars(self, qs, branches):
         """--context-overflow refuse: a prompt of more characters than the context's tokens can stand for (token_chars
@@ -4551,12 +4553,12 @@ class Server:
             branches = self.branches_of(qs)
         self.check_chars(qs, branches)  # (a prompt no tokenization can fit: refused before it is tokenized)
         n_tok, longest = self.encode(branches)
-        truncation, limit, orig, excess = None, getattr(self, "context", None), qs[0]["state"], 0
+        truncation, limit, orig, excess, ids = None, getattr(self, "context", None), qs[0]["state"], 0, None
         for _ in range(2):  # --context-overflow truncate: the state's head and tail, the questions and options whole
             if getattr(self, "overflow", "refuse") != "truncate" or not limit or max(longest, default=0) <= limit[0]:
                 break
             excess += max(longest) - limit[0]
-            state, t = self.truncate_state(orig, excess)
+            state, t, ids = self.truncate_state(orig, excess, ids)  # (the state's tokens: read once for both rounds)
             if t is None:
                 break
             truncation = t
