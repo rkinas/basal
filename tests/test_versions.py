@@ -124,3 +124,10 @@ def test_the_clients_ship_the_repository_s_license_and_notice():
     assert re.search(r'^license-files = \["LICENSE", "NOTICE"\]', sdk, re.M)
     files = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))["files"]
     assert {"LICENSE", "NOTICE"} <= set(files)
+
+
+def test_npm_pack_builds_the_typescript_client_first():
+    """basal-client's package is its dist/ folder, which is not in the repository: npm pack and npm publish build it
+    first (prepack), so a package packed from a fresh clone is not empty (the release workflow builds it too)."""
+    package = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))
+    assert package["scripts"]["prepack"] == "npm run build" and "dist" in package["files"]

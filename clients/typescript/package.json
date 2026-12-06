@@ -12,6 +12,7 @@
   "engines": {"node": ">=18.17"},
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
     "test": "npm run build && tsc -p test/tsconfig.json && node --test \"test/*.test.mjs\""
   },
   "devDependencies": {
