@@ -277,7 +277,7 @@ class VarLoopLlamaGraph:
             self.bidir_layer = [i in bset for i in range(n)]
 
         dev = self.lm.embed_tokens.weight.device
-        dt = self.lm.embed_tokens.weight.dtype
+        dt = self.dtype = self.lm.embed_tokens.weight.dtype  # (GraphBackend._dtype reads it)
         rope = self.lm.rotary_emb
         max_pos = getattr(cfg, "max_position_embeddings", 32768)
         f = torch.outer(torch.arange(max_pos, device=dev, dtype=torch.float32), rope.inv_freq.float().to(dev))
@@ -1448,6 +1448,7 @@ class VarLoopGemma4Graph:
 
         dev = self.lm.embed_tokens.weight.device
         dt = self.lm.embed_tokens.weight.dtype
+        self.dtype = dt  # the activations' dtype, kept here: VARLOOP_U1_A16_EMBED replaces the embedding's weight
         self.v6v7 = v67.PackedV6V7Controller.from_dir(model_dir, dev, rms_eps=self.cfg_vl.rms_eps)
         self.rt_cfg = parse_varloop_runtime_config(default_v6=(self.v6v7 is not None), auto_mode=auto_mode)
         self.auto_mode = self.rt_cfg.auto_mode
@@ -1766,7 +1767,8 @@ class VarLoopGemma4Graph:
                 q_e, s_e = u1a.pack_u1_had16_a16(old_emb.weight.detach(), r_mat)
                 if to_save is not None:
                     to_save["embed.q"], to_save["embed.s"] = q_e, s_e
-            self.lm.embed_tokens = u1a.PackedU1A16Embedding(q_e.to(dev), s_e.to(dev), r_mat, embed_scale=emb_scale).to(dev)
+            self.lm.embed_tokens = u1a.PackedU1A16Embedding(q_e.to(dev), s_e.to(dev), r_mat, embed_scale=emb_scale,
+                                                            out_dtype=old_emb.weight.dtype).to(dev)
             del old_emb
         if n_mod == 0 and not pack_emb:
             return None
@@ -2149,7 +2151,7 @@ class VarLoopGemma4Graph:
         return masks
 
     def _dtype_fast_fa2(self):
-        return self.lm.embed_tokens.weight.dtype in (torch.bfloat16, torch.float16)
+        return self.dtype in (torch.bfloat16, torch.float16)
 
     def _suffix_masks(self, pos, mask_4d, nr):
         """Build full & sliding boolean masks for Pass-2 suffix over prefix of length nr."""

@@ -397,24 +397,29 @@ class PackedU1A16Linear(nn.Module):
 
 
 class PackedU1A16Embedding(nn.Module):
-    """Drop-in `nn.Embedding` + tied `lm_head` projection sharing one 4.50-bpw buffer."""
+    """Drop-in `nn.Embedding` + tied `lm_head` projection sharing one 4.50-bpw buffer. Its rows come back in `out_dtype`,
+    the dtype of the embedding it replaces, and `embed_scale` is rounded to that dtype before it multiplies them, as
+    Gemma 4's scaled embedding does (`embed_scale.to(weight.dtype)`)."""
 
-    def __init__(self, qweight_u8: torch.Tensor, scales_fp16: torch.Tensor, r_mat: torch.Tensor, embed_scale: float = 1.0):
+    def __init__(self, qweight_u8: torch.Tensor, scales_fp16: torch.Tensor, r_mat: torch.Tensor, embed_scale: float = 1.0,
+                 out_dtype: torch.dtype = torch.bfloat16):
         super().__init__()
         self.num_embeddings = int(qweight_u8.shape[0])
         self.embedding_dim = int(qweight_u8.shape[1] * 2)
         self.embed_scale = float(embed_scale)
+        self.out_dtype = out_dtype
         self.register_buffer("qweight", qweight_u8.contiguous())
         self.register_buffer("scales", scales_fp16.contiguous())
         self.register_buffer("r_mat", r_mat.to(torch.bfloat16).contiguous())
+        self.register_buffer("scale_t", torch.tensor(self.embed_scale).to(out_dtype), persistent=False)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         flat = input_ids.reshape(-1)
         q_sel = self.qweight.index_select(0, flat)
         s_sel = self.scales.index_select(0, flat)
-        emb = dequant_u1_had16_a16_rows(q_sel, s_sel, self.r_mat, out_dtype=torch.bfloat16)
+        emb = dequant_u1_had16_a16_rows(q_sel, s_sel, self.r_mat, out_dtype=self.out_dtype)
         if self.embed_scale != 1.0:
-            emb = emb * self.embed_scale
+            emb = emb * self.scale_t
         return emb.reshape(*input_ids.shape, self.embedding_dim)
 
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:

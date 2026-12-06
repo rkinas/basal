@@ -725,3 +725,53 @@ def test_u1_a16_exact_bit_summary_order_independent_and_bit_sensitive():
         # If CUDA is available, CPU and CUDA must be bit-identical
         if torch.cuda.is_available():
             assert vg._tensor_exact_bit_summary(t.cuda()) == (sums_a, samp_a)
+
+
+def test_u1_a16_packed_embedding_keeps_the_model_dtype_and_starts_the_graph(tmp_path, monkeypatch):
+    """VARLOOP_U1_A16_EMBED=1: the packed embedding has no .weight, so both dtype accessors (GraphBackend._dtype for the
+    KV buffers, _dtype_fast_fa2) raised AttributeError, and its bf16 rows broke an fp32 forward. Its rows now come back
+    in the replaced embedding's dtype, scaled as Gemma 4's scaled embedding scales them."""
+    import copy
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextScaledWordEmbedding
+    from tests import test_varloop as tv
+    from basal.engine import GraphBackend
+
+    # the packed embedding alone: its dtype, and the scale rounded to it (sqrt(3840) is not a bf16 number)
+    r_mat = u1a.get_had16_3_matrix("cpu", torch.float32)
+    q_u8, sc = u1a.pack_u1_had16_a16(torch.randn(32, 64) * 0.05, r_mat)
+    ids = torch.tensor([[0, 5, 31, 5]])
+    scale = 3840 ** 0.5
+    for dt in (torch.float32, torch.bfloat16):
+        e = u1a.PackedU1A16Embedding(q_u8, sc, r_mat, embed_scale=scale, out_dtype=dt)(ids)
+        rows = u1a.dequant_u1_had16_a16_rows(q_u8[ids], sc[ids], r_mat.to(torch.bfloat16), out_dtype=dt)
+        assert e.dtype == dt
+        assert torch.equal(e, rows * torch.tensor(scale).to(dt))
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=47)
+    lm = model.model.language_model
+    emb = Gemma4TextScaledWordEmbedding(128, 64, 0, embed_scale=64 ** 0.5)
+    emb.weight.data.copy_(lm.embed_tokens.weight.data)
+    lm.embed_tokens = emb
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("VARLOOP_U1_A16_LAYERS", "1")
+    monkeypatch.setenv("VARLOOP_U1_A16_EMBED", "1")
+    dense = copy.deepcopy(model)
+    g = vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True)
+    assert isinstance(g.lm.embed_tokens, u1a.PackedU1A16Embedding)
+    assert g.resolved_quant == "u1a16:1+emb"
+    assert g.dtype == torch.float32 and g._dtype_fast_fa2() is False
+    backend = object.__new__(GraphBackend)
+    backend.gemma, backend.varloop_graph = None, g
+    assert backend._dtype == torch.float32
+
+    # the same graph with the packed rows in a dense embedding answers the same (fp32 end to end)
+    monkeypatch.setenv("VARLOOP_U1_A16_EMBED", "0")
+    p = g.lm.embed_tokens
+    w_deq = u1a.dequant_u1_had16_a16_rows(p.qweight, p.scales, p.r_mat, out_dtype=torch.float32)
+    dense.model.language_model.embed_tokens.weight.data.copy_(w_deq)
+    g_dense = vg.VarLoopGemma4Graph(dense, md, num_passes=2, merge=True)
+    tok = torch.tensor([[5, 12, 23, 7, 9]])
+    ro = torch.tensor([[4]])
+    out, out_dense = g.forward(tok, ro=ro), g_dense.forward(tok, ro=ro)
+    assert out.dtype == torch.float32
+    assert torch.allclose(out, out_dense, atol=1e-5, rtol=1e-5), float((out - out_dense).abs().max())

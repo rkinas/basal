@@ -2401,7 +2401,7 @@ class GraphBackend(EagerBackend):
         if self.gemma is not None:
             m = self.gemma.lm
         elif self.varloop_graph is not None:
-            m = self.varloop_graph.lm
+            return self.varloop_graph.dtype  # (VARLOOP_U1_A16_EMBED packs the embedding: it has no weight then)
         else:
             m = self.model.model
         return m.embed_tokens.weight.dtype
