@@ -109,6 +109,12 @@ class MLXForward:
                 return None
         elif not isinstance(lm, gemma4_text.Model):
             return None
+        else:
+            # the forward runs every layer up to the last with its own keys as one that has them: mlx-lm's Gemma 4 shares
+            # keys in its last layers only (has_kv = layer_idx < N - num_kv_shared_layers); another layout keeps mlx-lm's
+            own = [layer.self_attn.has_kv for layer in lm.model.layers]
+            if not all(own[: max(i for i, o in enumerate(own) if o) + 1]):
+                return None
         if not all(type(layer.self_attn.rope) in STATIC_ROPES for layer in lm.model.layers):
             return None
         return cls(lm, merge)
@@ -193,6 +199,10 @@ class MLXForward:
         row. past: per own-key layer (keys, values) [1, H, P, D] of a prefix every row continues (positions from P).
         pos / mask: packed rows (no past): positions [B, L] and the boolean block mask [B, 1, L, L]. full: every
         layer at every position and the rows taken after the final norm, as mlx-lm's forward (for checks)."""
+        if mask is not None and "sliding_attention" in self.types:
+            # (the packed rows' block mask would replace a sliding-window layer's window; MLXBackend packs rows of models
+            # without sliding windows only, _position_rope)
+            raise ValueError("MLXForward.hidden: an explicit mask on a model with sliding-window layers is not supported")
         return self._run(ids, ro, past, pos, mask, None, full)
 
     def _run(self, ids, ro, past, pos, mask, kv_out, full=False):

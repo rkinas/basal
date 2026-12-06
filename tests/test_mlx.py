@@ -611,3 +611,34 @@ def test_mlx_state_cache_refused_for_qwen35_before_loading(tmp_path, monkeypatch
     be.state_cache = object()
     with pytest.raises(ValueError, match="--state-cache-gb / --prefix-cache on --mode mlx"):
         be._load(tmp_path)
+
+
+def test_mlx_forward_refuses_an_explicit_mask_on_sliding_window_layers(tmp_path):
+    """MLXForward.hidden applied an explicit (packed rows') mask to every layer, so a Gemma 4 sliding-window layer saw
+    past its window. No serving path passes one (MLXBackend packs rows of models without sliding windows only,
+    _position_rope); the call is refused now, and the forward without a mask is unchanged."""
+    mx = pytest.importorskip("mlx.core")
+    from basal.mlx_forward import MLXForward
+    tiny_gemma4(tmp_path)
+    _, lm = mlx_decoder(tmp_path)
+    fwd = MLXForward(lm, merge=False)
+    L = 40  # (more than the window of 16)
+    ids = mx.array([[(11 * i) % 60 + 2 for i in range(L)]])
+    ro = mx.array([[L - 1]])
+    mx.eval(fwd.hidden(ids, ro))
+    with pytest.raises(ValueError, match="sliding-window"):
+        fwd.hidden(ids, ro, pos=mx.arange(L)[None], mask=mx.tril(mx.ones((L, L), dtype=mx.bool_))[None, None])
+
+
+def test_mlx_forward_is_not_built_for_a_key_sharing_layer_before_an_own_key_layer(tmp_path):
+    """MLXForward runs every layer up to the last one with its own keys as one that has them (mlx-lm's Gemma 4 shares
+    keys in its last layers only). A layout with a key-sharing layer before that was built, and its prefix then failed;
+    such a model keeps mlx-lm's forward now."""
+    pytest.importorskip("mlx.core")
+    from basal.mlx_forward import MLXForward
+    tiny_gemma4(tmp_path)
+    _, lm = mlx_decoder(tmp_path)
+    assert MLXForward.build(lm) is not None
+    lm.model.layers[1].self_attn.has_kv = False  # layer 1 reuses layer 0's keys, as the last layers do
+    lm.model.previous_kvs[1] = 0
+    assert MLXForward.build(lm) is None
