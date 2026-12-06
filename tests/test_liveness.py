@@ -407,3 +407,54 @@ def test_a_main_lane_call_counts_every_prompts_own_tokens_for_its_stall_limit():
     assert sixty > 3 * one  # (the state once, then 60 questions' own tokens in both option orders)
     entry = ([[1] * 10, [1] * 12, [1] * 11], None, None, None, 8)
     assert S.entry_tokens(entry) == 8 + 2 + 4 + 3 and S.entry_tokens(entry[:4]) == 33
+
+
+def test_a_long_lane_call_past_a_stall_s_number_keeps_the_main_lane_serving_until_its_own_limit():
+    """By design (the --stall-s help: "S: /health answers 503 while a call (main lane) has run longer than S seconds";
+    docs/SERVING.md: basal_engine_call_running_seconds is the main lane's): a long-lane call reads a long state for as
+    long as it takes, and the long lane exists so that the main lane keeps serving meanwhile. A 503 past S would make a
+    router send this server nothing, short requests included. The long call is watched with its own limit (the larger
+    of S and its expected time, Server.stall_limit) and, past that, /health answers 503 "stalled"."""
+    import threading
+
+    class HeldLong(Engine):
+        def __init__(self):
+            super().__init__()
+            self.long_entered, self.long_go = threading.Event(), threading.Event()
+
+        def run_long(self, groups, policy=None, between=None):
+            self.long_entered.set()
+            self.long_go.wait(5)
+            return [[[1 / len(x)] * len(x) for x in g[1]] for g in groups]
+    eng = HeldLong()
+    srv = AppServer(eng)
+    srv.long_lane(600, 0.0, cuda=False)
+    srv.stall_s = 0.2
+    long = {"state": "Long state. " * 80, "questions": {"q": {"type": "choice", "instructions": "Which?",
+                                                               "criteria": {"a": "Alpha", "b": "Beta"}}}}
+
+    async def go():
+        loop = asyncio.get_running_loop()
+        workers = [loop.create_task(srv.worker()), loop.create_task(srv.long_worker())]
+        try:
+            req = loop.create_task(srv.serve(long))
+            while not eng.long_entered.is_set():
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.4)  # (past S)
+            during = srv.health(), srv.liveness()[0], dict(srv.watched)
+            call = next(iter(srv.watched))
+            srv.on_stall(call, srv.watched[call], 400.0)  # (past its own limit, as stall_watch finds it)
+            stalled = srv.health()
+            failed = (await asyncio.gather(req, return_exceptions=True))[0]  # (its requests get ENGINE_STALLED)
+            eng.long_go.set()
+            while srv.watched:
+                await asyncio.sleep(0.01)
+            return during, stalled, failed, srv.health()
+        finally:
+            for w in workers:
+                w.cancel()
+    (health, call, watched), stalled, failed, after = asyncio.run(go())
+    assert health[1] == 200 and call == 0.0  # (the main lane: idle, serving)
+    assert [w[3] for w in watched.values()] == ["long"] and list(watched.values())[0][1] >= srv.STALL_FLOOR_S
+    assert stalled[1] == 503 and stalled[0]["status"] == "stalled" and type(failed).__name__ == "EngineStalled"
+    assert after[1] == 200  # (the call ended: serving again)
