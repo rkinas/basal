@@ -79,6 +79,25 @@ def check_out(src, out):
                          f"{src}; give a directory outside it")
 
 
+def forget_previous(out, names):
+    """--force onto a directory basal-attach wrote for another base: its links to files the new base does not have
+    (they would stay and be read: the tokenizer, a chat template), and the chat template it wrote (plain or
+    --chat-template), are removed before the new base's files are linked; files of the user's own stay. basal.json's
+    "attached.files" names what it linked or copied (a directory written before 3.0.5: its links only)."""
+    try:
+        before = json.loads((out / "basal.json").read_text(encoding="utf-8")).get("attached") or {}
+    except (OSError, ValueError, AttributeError):
+        before = {}
+    linked = set(before.get("files") or ()) if isinstance(before.get("files"), list) else set()
+    for f in out.iterdir():  # (a link; or a hard link or copy it made where links cannot be made: "files")
+        if (f.is_symlink() or f.name in linked) and f.name not in names and f.name not in OWN:
+            shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
+    template = out / "chat_template.jinja"
+    if str(before.get("chat_template", "")).startswith("chat_template.jinja (") and template.is_file() \
+            and not template.is_symlink():
+        template.unlink()
+
+
 def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
     """Write the basal model directory `out` for the base model `base` (a directory or a Hugging Face repo id) ->
     the basal.json written."""
@@ -94,9 +113,13 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
     if out.exists() and any(out.iterdir()) and not force:
         raise SystemExit(f"--out {out}: not empty (--force replaces the links and files basal-attach writes)")
     out.mkdir(parents=True, exist_ok=True)
+    if force:
+        forget_previous(out, {f.name for f in src.iterdir()})
+    files = []
     for f in sorted(src.iterdir()):
         if f.name in OWN or f.name == "chat_template.jinja" and chat_template:
             continue
+        files.append(f.name)
         link = out / f.name
         if link.is_symlink() or link.exists():
             shutil.rmtree(link) if link.is_dir() and not link.is_symlink() else link.unlink()
@@ -128,7 +151,8 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
             "attached": {"base": name, "revision": rev, "model_type": config.get("model_type"),
                          "chat_template": "chat_template.jinja (plain)" if template == PLAIN_TEMPLATE
                          else "chat_template.jinja (--chat-template)" if template else "the base's",
-                         "date": datetime.date.today().isoformat(), "tool": f"basal-attach {__version__}"},
+                         "date": datetime.date.today().isoformat(), "tool": f"basal-attach {__version__}",
+                         "files": files},
             "readout": {"codes": "".join(FORMATS[fmt]["codes"]) if fmt == 1 else list(FORMATS[fmt]["codes"]),
                         "ids": ids["en"] if ids["en"] == ids["pl"] else ids}}
     (out / "basal.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")

@@ -188,3 +188,52 @@ def test_out_that_overlaps_the_base_is_refused_before_any_write(tmp_path, where)
     for name, data in files.items():
         assert not (base / name).is_symlink() and (base / name).read_bytes() == data
     assert not (base / "attached").exists()
+
+
+OTHER = ("{% for m in messages %}[{{ m['role'] }}] {{ m['content'] }}\n{% endfor %}"
+         "{% if add_generation_prompt %}[assistant] {% endif %}")
+
+
+@pytest.mark.parametrize("second", ["no template", "another template", "--chat-template"])
+def test_force_onto_another_base_keeps_nothing_of_the_first(tmp_path, second):
+    """--force onto a directory attached to base A linked base B's files over A's, but left A's links that B has no
+    file of: from a template-free B, the tokenizer read A's chat_template.jinja and basal.json called it "the base's".
+    The links to A's files go first, and a template basal-attach wrote for A too; a file of the user's own stays."""
+    a = qwen(tmp_path / "a", tokenizer(template=TEMPLATE))
+    b = qwen(tmp_path / "b", tokenizer(template=OTHER if second == "another template" else None))
+    out = tmp_path / "out"
+    attach(a, out)
+    assert (out / "chat_template.jinja").is_symlink()  # (A's, linked)
+    (out / "NOTES.md").write_text("mine", encoding="utf-8")
+    extra = tmp_path / "t.jinja"
+    extra.write_text(OTHER, encoding="utf-8")
+    meta = attach(b, out, force=True, chat_template=str(extra) if second == "--chat-template" else None)
+    want = {"no template": (PLAIN_TEMPLATE, "chat_template.jinja (plain)"), "another template": (OTHER, "the base's"),
+            "--chat-template": (OTHER, "chat_template.jinja (--chat-template)")}[second]
+    assert (PreTrainedTokenizerFast.from_pretrained(out).chat_template, meta["attached"]["chat_template"]) == want
+    assert not [f.name for f in out.iterdir() if f.is_symlink() and f.resolve().parent == a.resolve()]
+    assert (out / "NOTES.md").read_text(encoding="utf-8") == "mine"
+    if second == "no template":  # and back onto A: its template again, not the plain one written for B
+        meta = attach(a, out, force=True)
+        assert PreTrainedTokenizerFast.from_pretrained(out).chat_template == TEMPLATE
+        assert meta["attached"]["chat_template"] == "the base's"
+
+
+def test_force_removes_the_copies_it_made_where_links_cannot_be_made(tmp_path, monkeypatch):
+    """Where a link cannot be made (Windows without the right), basal-attach hard-links or copies the base's files; a
+    forced attach onto another base removes those it made (basal.json "attached.files") that the new base has not."""
+    a = qwen(tmp_path / "a", tokenizer(template=TEMPLATE))
+    b = qwen(tmp_path / "b", tokenizer(template=None))
+    (a / "only_in_a.txt").write_text("a", encoding="utf-8")
+    out = tmp_path / "out"
+
+    def no_links(self, *args, **kwargs):
+        raise OSError("symbolic links are not available")
+    monkeypatch.setattr(type(out), "symlink_to", no_links)
+    meta = attach(a, out)
+    assert "only_in_a.txt" in meta["attached"]["files"] and not (out / "only_in_a.txt").is_symlink()
+    (out / "NOTES.md").write_text("mine", encoding="utf-8")
+    meta = attach(b, out, force=True)
+    assert not (out / "only_in_a.txt").exists() and (out / "NOTES.md").exists()
+    assert meta["attached"]["chat_template"] == "chat_template.jinja (plain)"
+    assert PreTrainedTokenizerFast.from_pretrained(out).chat_template == PLAIN_TEMPLATE
