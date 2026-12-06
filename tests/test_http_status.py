@@ -147,6 +147,27 @@ def test_server_errors_answer_500_and_out_of_memory_503(error, status, code):
     assert srv.load() == {"running": 0, "queued": 0}
 
 
+def test_an_error_before_the_engine_call_fails_its_request_and_frees_the_slot():
+    """An error in an engine call's bookkeeping before the call (Server.started) left the call's requests waiting
+    forever and its engine slot taken: the request now gets the error and the next request is answered."""
+    srv = AppServer(Engine())
+    real, failed = srv.started, []
+
+    def started(entries):
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("bookkeeping failed")
+        return real(entries)
+    srv.started = started
+
+    async def go(c):
+        first = await asyncio.wait_for(c.post("/v1/systemone", json=BODY), 10)
+        return first, await asyncio.wait_for(c.post("/v1/systemone", json=BODY), 10)
+    first, second = asyncio.run(on_app(srv, go))
+    assert first.status_code == 500 and second.status_code == 200
+    assert srv.load() == {"running": 0, "queued": 0}
+
+
 class Faulty(Engine):
     """An engine bug deep in run_shared: a TypeError, as a server error that showed only its one line was."""
 

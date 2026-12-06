@@ -3703,13 +3703,16 @@ class Server:
     async def _work(self, loop, slots):
         last = 1  # queue entries in the previous call
         gate = getattr(self, "gate", None)
+        running = set()  # (the engine calls' tasks: the event loop keeps only a weak reference to a task)
         while True:
             await slots.acquire()
             if gate is not None:  # (--long-lane: a long request that has waited MAX_WAIT_S has the GPU first; checked
                 await gate.main_turn()  # after the slot, since the hold may begin while this lane waits for one)
             if getattr(self, "one_request", False):  # (no --scheduler backlog with it: one_request_refused)
                 first = await self.queue.get()
-                loop.create_task(self.forward([first] + self.same_request(first), slots))
+                task = loop.create_task(self.forward([first] + self.same_request(first), slots))
+                running.add(task)
+                task.add_done_callback(running.discard)
                 continue
             # with the scheduler and long requests waiting, the call starts without waiting for a new request
             batch = [] if getattr(self, "backlog", None) else [await self.queue.get()]
@@ -3732,7 +3735,9 @@ class Server:
             if getattr(self, "backlog", None) is not None:
                 batch = self.schedule(batch)
             last = max(1, len(batch))
-            loop.create_task(self.forward(batch, slots))
+            task = loop.create_task(self.forward(batch, slots))
+            running.add(task)
+            task.add_done_callback(running.discard)
 
     def same_request(self, first):
         """The queued entries of first's request, at most --max-batch with it (one_request: ask() queues a request's
@@ -3926,11 +3931,12 @@ class Server:
         if not batch:
             slots.release()
             return
-        self.started(batch)
-        live = [b for b in batch if not b[2].done()]  # (a cancelled request's entries cost the engine nothing)
-        lanes = getattr(self, "lanes", None)
-        backend = self.free_lanes.pop() if lanes else self.backend  # (slots: never more calls than lanes)
+        # (inside the try: an error before the engine call failed no request, and they waited forever)
+        live, lanes, backend = list(batch), getattr(self, "lanes", None), None
         try:
+            self.started(batch)
+            live = [b for b in batch if not b[2].done()]  # (a cancelled request's entries cost the engine nothing)
+            backend = self.free_lanes.pop() if lanes else self.backend  # (slots: never more calls than lanes)
             for pol in {b[3] for b in live}:  # requests with the same early-exit policy run together
                 ix = [i for i, b in enumerate(live) if b[3] == pol]
                 kw = {}
@@ -3953,7 +3959,7 @@ class Server:
         except Exception as e:  # noqa: BLE001
             _fail([b[2] for b in live], e)
         finally:
-            if lanes:
+            if lanes and backend is not None:
                 self.free_lanes.append(backend)
             slots.release()
             if getattr(self, "gate", None) is not None:
