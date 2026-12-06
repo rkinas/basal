@@ -42,3 +42,17 @@ def _restore_sdpa_backends():
     yield
     for k, on in before.items():
         getattr(torch.backends.cuda, f"enable_{k}_sdp")(on)
+
+
+@pytest.fixture(autouse=True)
+def _restore_fp8_accumulation_and_deterministic_algorithms():
+    """A server built with --fp8-accum full or --deterministic turns FP8 fast accumulation off for the whole process
+    (engine.FP8_FAST_ACCUM), and --deterministic turns on torch's deterministic algorithms. Both are restored after
+    each test, so a later test in the same worker does not inherit them: under pytest-xdist, which tests follow it
+    depends on how the files are split between the workers."""
+    from basal import engine
+    fast, det = engine.FP8_FAST_ACCUM[0], torch.are_deterministic_algorithms_enabled()
+    warn = torch.is_deterministic_algorithms_warn_only_enabled()
+    yield
+    engine.FP8_FAST_ACCUM[0] = fast
+    torch.use_deterministic_algorithms(det, warn_only=warn)

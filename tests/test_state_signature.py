@@ -40,6 +40,7 @@ def options(be):
 def test_the_signature_follows_the_forward_the_loop_settings_and_fp8_accumulation(model_dir, monkeypatch):
     """--llama-graph, a looped model's resolved settings (passes, exit, its runtime options) and --fp8-accum full (or
     --deterministic) each give another signature; the same engine gives the same one."""
+    monkeypatch.setattr(engine_mod, "FP8_FAST_ACCUM", [True])  # (the default, whatever an earlier test left)
     be = Stub(tiny())
     base = state_disk.state_signature(model_dir, options(be))
     assert base == state_disk.state_signature(model_dir, options(Stub(tiny())))
