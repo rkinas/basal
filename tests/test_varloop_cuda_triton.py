@@ -154,6 +154,19 @@ def test_triton_u1_a16_linear_vs_fp32_fallback():
     assert math.isfinite(float(y_triton.float().abs().max().item()))
 
 
+
+@pytest.mark.parametrize("shape", [(0, 512), (2, 0, 512), (0, 3, 512)])
+def test_u1_a16_linear_with_no_rows_returns_an_empty_output(shape):
+    """M == 0 (an empty slice): the skinny kernel's grid had a 0 dimension (CUDA_ERROR_INVALID_VALUE where the launcher
+    does not skip it); no kernel runs now, and the output is empty in the input's dtype and leading shape."""
+    r_mat = u1a.get_had16_3_matrix("cuda", torch.float32)
+    q_u8, sc_h = u1a.pack_u1_had16_a16(torch.randn(256, 512, device="cuda", dtype=torch.bfloat16) * 0.05, r_mat)
+    x = torch.empty(shape, device="cuda", dtype=torch.bfloat16)
+    y = u1a.u1_had16_w4a16_linear(x, q_u8.cuda(), sc_h.cuda(), r_mat, bias=torch.zeros(256, device="cuda"))
+    torch.cuda.synchronize()
+    assert y.shape == (*shape[:-1], 256) and y.dtype == x.dtype and y.device == x.device
+
+
 def _gib_free(n):
     free, _ = torch.cuda.mem_get_info()
     if free < n * 2**30:

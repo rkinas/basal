@@ -338,6 +338,8 @@ def u1_had16_w4a16_linear(
         w_hat = dequant_u1_had16_a16_rows(qweight_u8, scales_fp16, r_mat, out_dtype=torch.float32)
         out = F.linear(x.reshape(m, k).float(), w_hat, bias.float() if bias is not None else None)
         return out.to(x.dtype).reshape(*orig_shape[:-1], n)
+    if m == 0:  # (no rows: no launch; a grid with a 0 dimension is not a valid CUDA launch)
+        return x.new_empty((*orig_shape[:-1], n))
 
     # Rotate activation `x` in 16-channel blocks (`R` cached in BF16 on device)
     rm_t = r_mat.t() if r_mat.dtype == torch.bfloat16 else r_mat.to(torch.bfloat16).t()
