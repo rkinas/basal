@@ -499,6 +499,36 @@ def test_working_set_keeps_room_for_every_readout(cortex_dense, monkeypatch):
     assert out.shape == (2, 3, 64) and torch.isfinite(out).all()
 
 
+def test_first_working_set_selector_keeps_room_for_every_readout(cortex_dense, monkeypatch):
+    """The first working-set selector (VARLOOP_WORKSET_V2=0), as the second one above: with more readouts per row than
+    VARLOOP_WORKSET_SUFFIX + VARLOOP_WORKSET_TOPK, it dropped some, and their index into the set pointed at another
+    token or past its end. In the graph's forward a dropped readout skipped passes 2..T (its Coda read its pass-1
+    state). The set now grows to hold every readout; with fewer readouts it is as before."""
+    g = torch.Generator().manual_seed(4)
+    q, k = torch.randn(2, 4, 32, 8, generator=g), torch.randn(2, 2, 32, 8, generator=g)
+    ro = torch.tensor([[3, 8, 13, 18, 23, 28], [1, 2, 9, 17, 20, 31]])  # six readouts, a set of four
+    w_idx, new_ro = vg._select_workset_indices(q, k, 32, 2, 2, ro=ro)
+    assert bool((new_ro < w_idx.shape[1]).all()) and torch.equal(w_idx.gather(1, new_ro), ro)
+    w1, r1 = vg._select_workset_indices(q, k, 32, 2, 2, ro=ro[:, -1:])
+    assert w1.shape[1] == 4 and torch.equal(w1.gather(1, r1), ro[:, -1:])
+    monkeypatch.setenv("VARLOOP_WORKSET_V2", "0")
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "1")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "1")
+    md, model = cortex_dense
+    graph = _graph(md, model, 2)
+    assert not graph.rt_cfg.workset_v2
+    sets, real = [], vg._select_workset_indices
+
+    def spy(*a, **kw):
+        sets.append(real(*a, **kw)[0])
+        return sets[-1], None
+    monkeypatch.setattr(vg, "_select_workset_indices", spy)
+    ids, ro3 = torch.randint(1, 100, (2, 12), generator=g), torch.tensor([[3, 7, 11], [2, 6, 10]])
+    out = graph.forward(ids, ro=ro3)
+    assert out.shape == (2, 3, 64) and torch.isfinite(out).all()
+    assert len(sets) == 1 and torch.isin(ro3[0], sets[0][0]).all() and torch.isin(ro3[1], sets[0][1]).all(), sets
+
+
 def test_a_repeated_prompt_with_other_codes_decides_its_own_early_exit(tmp_path):
     """With prefix sharing on, GraphBackend packs a request's identical prompts into one plain unit. Under an early exit
     that reads the option codes (Coda-Lens here; the pass-1 guard alike), the unit's one row decided the exit on the

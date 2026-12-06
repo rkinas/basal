@@ -1370,19 +1370,21 @@ def _select_workset_indices(
     ro: torch.Tensor | None = None,
     twl: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Select sorted Working-Set token indices W_idx [B, M] (M = w_suffix + k_topk < L) using
-    Pass-1's last global-attention Core layer Q-K dot-product salience (< 0.04 ms!).
+    """Select sorted Working-Set token indices W_idx [B, M] (M = w_suffix + k_topk < L, or more to hold every readout)
+    using Pass-1's last global-attention Core layer Q-K dot-product salience (< 0.04 ms!).
     Guarantees every readout index in `ro` + `w_suffix` context around `ro` is preserved verbatim!"""
     B, Hq, _, D = q_last.shape
     Hkv = k_last.shape[1]
     grp = Hq // Hkv
     dev = q_last.device
-    M_target = w_suffix + k_topk
 
     if ro is not None:
         ro_q = ro.clamp(0, L - 1)  # [B, R]
     else:
         ro_q = torch.full((B, 1), L - 1, dtype=torch.long, device=dev)
+    # (room for every readout: with more readouts than w_suffix + k_topk, a smaller set left some out, and searchsorted
+    # then gave a readout another token's index, or one past the set; as select_w_idx_from_sal)
+    M_target = min(L, max(w_suffix + k_topk, ro_q.shape[1]))
 
     # Extract readout queries [B, Hkv, grp, R, D]
     q_ro = q_last.gather(2, ro_q[:, None, :, None].expand(B, Hq, ro_q.shape[1], D))
