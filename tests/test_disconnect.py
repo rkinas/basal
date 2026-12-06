@@ -503,3 +503,58 @@ def test_an_mcp_tool_call_whose_client_stays_is_answered():
     status, out, cancelled = mcp_call(Tools(quick=True), leave=False)
     assert status == 200 and cancelled is False
     assert out["result"]["structuredContent"]["noul"] == 0.9
+
+
+def test_cancel_on_disconnect_passes_every_body_chunk_and_lets_its_own_cancellation_through():
+    """The MCP endpoint's wrapper: a body sent in several chunks reaches the app whole, and a handler cancelled from
+    outside (a server shutting down) ends with that cancellation, not with the 499 of a client that left."""
+    from basal.disconnect import CancelOnDisconnect
+
+    async def chunks():
+        got, sent = [], []
+
+        async def app(scope, receive, send):
+            body = b""
+            while True:
+                m = await receive()
+                body += m.get("body", b"")
+                if not m.get("more_body"):
+                    break
+            got.append(body)
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": body})
+        msgs = [{"type": "http.request", "body": b"ab", "more_body": True},
+                {"type": "http.request", "body": b"cd", "more_body": True},
+                {"type": "http.request", "body": b"ef", "more_body": False}]
+
+        async def receive():
+            if msgs:
+                await asyncio.sleep(0.01)
+                return msgs.pop(0)
+            await asyncio.get_running_loop().create_future()
+
+        async def send(m):
+            sent.append(m)
+        await CancelOnDisconnect(app)({"type": "http"}, receive, send)
+        return got, [m.get("status") for m in sent]
+    assert asyncio.run(chunks()) == ([b"abcdef"], [200, None])
+
+    async def shutdown():
+        started, sent = asyncio.Event(), []
+
+        async def app(scope, receive, send):
+            started.set()
+            await asyncio.get_running_loop().create_future()
+
+        async def receive():
+            await asyncio.get_running_loop().create_future()
+
+        async def send(m):
+            sent.append(m)
+        t = asyncio.ensure_future(CancelOnDisconnect(app)({"type": "http"}, receive, send))
+        await started.wait()
+        t.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t
+        return sent
+    assert asyncio.run(shutdown()) == []
