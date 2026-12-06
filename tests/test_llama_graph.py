@@ -716,3 +716,15 @@ def test_the_llama_modules_name_their_files_ops_and_rounding():
     assert "attn_meta" not in src["llama_graph"] and "add_rmsnorm_fp8_block" not in src["llama_kernels"]
     rowfp8 = src["varloop_graph"].split("def _quant_rowfp8", 1)[1].split('"""')[1]  # (its docstring)
     assert "exact PyTorch fallback" not in src["llama_kernels"] and "ALL Coda layers" not in rowfp8
+
+
+def test_an_unreadable_basal_json_is_refused_not_read_as_every_layer_two_way(tmp_path):
+    """bidir_layers_of read an unreadable basal.json as None, which means every layer two-way. It names the file now
+    (the serving path refused it earlier, in graph_options); a missing file is still None."""
+    from basal.llama_graph import bidir_layers_of
+    assert bidir_layers_of(tmp_path) is None
+    (tmp_path / "basal.json").write_text('{"two_way": {"max_prompt": 64}, "bidir_layers": [1')
+    with pytest.raises(ValueError, match="basal.json cannot be read"):
+        bidir_layers_of(tmp_path)
+    (tmp_path / "basal.json").write_text('{"bidir_layers": [0, 2]}')
+    assert bidir_layers_of(tmp_path) == [0, 2]

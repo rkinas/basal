@@ -30,7 +30,8 @@ LlamaLayerC = namedtuple("LlamaLayerC", "heads kv_heads d eps scale bidir")
 
 
 def bidir_layers_of(model_dir):
-    """Optional `bidir_layers` list from basal.json (None = all layers bidirectional when two_way / prefix_bidir)."""
+    """Optional `bidir_layers` list from basal.json (None = all layers bidirectional when two_way / prefix_bidir). An
+    unreadable basal.json is a ValueError naming it: read as None it meant every layer two-way."""
     import json
     from pathlib import Path
     p = Path(model_dir) / "basal.json"
@@ -38,8 +39,10 @@ def bidir_layers_of(model_dir):
         return None
     try:
         meta = json.loads(p.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{p} cannot be read ({type(e).__name__}: {e}): fix or remove it") from e
+    if not isinstance(meta, dict):
+        raise ValueError(f"{p} must hold a JSON object, not {type(meta).__name__}")
     bl = meta.get("bidir_layers")
     if bl is None and isinstance(meta.get("dual"), dict):
         bl = ((meta["dual"].get("modes") or {}).get("prefix_header") or {}).get("bidir_layers")
