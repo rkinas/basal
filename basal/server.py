@@ -5276,7 +5276,9 @@ def parser():
                          "localhost / 127.0.0.1 / ::1; others answer 403. Default: checked only when bound to a "
                          "loopback --host without --api-keys (a web page cannot reach the server through DNS "
                          "rebinding); \"*\": never checked")
-    ap.add_argument("--host", default="0.0.0.0")
+    ap.add_argument("--host", default="127.0.0.1",
+                    help="the address to listen on (default %(default)s: this machine only; 0.0.0.0: every "
+                         "interface, to serve other machines, with --api-keys)")
     ap.add_argument("--port", type=_port, default=8000)
     ap.add_argument("--error-format", dest="error_format", choices=["basal", "openai"], default="basal",
                     help="body of a failed request: {\"error\": message} (basal) or {\"error\": {\"message\", \"type\", "

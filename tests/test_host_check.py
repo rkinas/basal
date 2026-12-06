@@ -104,7 +104,7 @@ def test_the_router_checks_the_host_too():
     assert ok.status_code == 200 and bad.status_code == 403 and "--allowed-hosts" in bad.json()["error"]
 
 
-# -- every bind: a page of another site cannot make the server act (--host 0.0.0.0, the default, included) ----------
+# -- every bind: a page of another site cannot make the server act (--host 0.0.0.0, the Docker image's, included) ----
 @pytest.mark.parametrize("headers,status", [
     ({}, 200),                                                               # curl, an SDK, another server: no Origin
     ({"origin": "http://127.0.0.1:8000"}, 200),                              # a page of the server's own site
@@ -336,3 +336,66 @@ def test_a_plain_http_page_of_the_host_is_not_the_site_of_a_server_on_https():
             worker.cancel()
     assert [asyncio.run(go(o)) for o in ("http://basal.example", "https://basal.example")] == [403, 200]
     assert len(calls) == 1
+
+
+# -- the default --host: 127.0.0.1 (3.0.5; it was 0.0.0.0, every interface) -------------------------------------------
+def serve_main(monkeypatch, argv):
+    """basal-serve's main() with these arguments, the engine stubbed and uvicorn left out -> (the app it would serve,
+    uvicorn's keyword arguments, the server)."""
+    import gc
+    import sys
+    import types
+
+    import uvicorn
+
+    from basal import server as S
+    srv = AppServer(Engine())
+    srv.adapter, srv.cal_file = None, None  # (the ready line reads them)
+    got = {}
+    monkeypatch.setattr(sys, "argv", ["basal-serve", "--mode", "eager", *argv])
+    monkeypatch.setattr(S, "exit_on_sigterm", lambda: None)
+    monkeypatch.setattr(S, "Starting", lambda *a, **k: types.SimpleNamespace(stop=lambda: None))
+    monkeypatch.setattr(S, "Server", lambda a: srv)
+    monkeypatch.setattr(gc, "freeze", lambda: None)
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: got.update(app=app, kw=kw))
+    S.main()
+    return got["app"], got["kw"], srv
+
+
+def post(app, srv, headers):
+    async def go():
+        worker = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000") as c:
+                return (await c.post("/v1/systemone", json=BODY, headers=headers)).status_code
+        finally:
+            worker.cancel()
+    return asyncio.run(go())
+
+
+def test_basal_serve_listens_on_this_machine_only_by_default(monkeypatch, capsys):
+    """Without --host, basal-serve listens on 127.0.0.1: no network-bind warning, and as a loopback bind without keys
+    it answers only requests naming a loopback host (a DNS-rebound page's request is refused)."""
+    assert parser().parse_args([]).host == "127.0.0.1"
+    app, kw, srv = serve_main(monkeypatch, [])
+    out, err = capsys.readouterr()
+    assert kw["host"] == "127.0.0.1" and kw["port"] == 8000
+    assert "warning" not in err and "requests must name" in out
+    assert post(app, srv, {"host": "attacker.example:8000", "origin": "http://attacker.example:8000"}) == 403
+    assert post(app, srv, {"host": "localhost:8000"}) == 200
+
+
+@pytest.mark.parametrize("keys", [False, True])
+def test_an_explicit_host_0_0_0_0_still_listens_on_every_interface_and_warns_without_keys(monkeypatch, capsys, tmp_path,
+                                                                                         keys):
+    argv = ["--host", "0.0.0.0"]
+    if keys:
+        (tmp_path / "keys.json").write_text(json.dumps({"keys": []}), encoding="utf-8")
+        argv += ["--api-keys", str(tmp_path / "keys.json")]
+    app, kw, srv = serve_main(monkeypatch, argv)
+    err = capsys.readouterr().err
+    assert kw["host"] == "0.0.0.0"
+    assert ("warning: --host 0.0.0.0 without --api-keys: anyone who can reach port 8000 can use this server"
+            in err) == (not keys)
+    if not keys:  # (a network bind: reached by its LAN name or address, so no Host check)
+        assert post(app, srv, {"host": "192.168.1.20:8000"}) == 200
