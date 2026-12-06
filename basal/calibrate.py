@@ -114,8 +114,8 @@ from .cli import add_api_key, headers, positive, refused
 from .engine import resolve
 from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
-from .server import (MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
-                     calibration_file, calibration_name, certified, check_calibration, default_mode, identity_mismatch,
+from .server import (ENGINE_FILES, MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
+                     calibration_file, calibration_name, certified, check_calibration, default_mode, engine_family, identity_mismatch,
                      load_calibration, model_content_id, model_files_id, model_identity, model_weights_id,
                      refuse_lean_flex, temper, temperature, to_items, validate_baseline)
 from .sets import label_set_id
@@ -1302,24 +1302,6 @@ def check_keep(keep, baseline):
 
 # the engines with a calibration file of their own, CALIBRATION.<engine>.json (server.calibration_name); the others
 # (fast, eager, mps, strix: the bf16 path) share CALIBRATION.json
-ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
-
-
-def engine_family(engine):
-    """The calibration file an engine name (calibration_name, or a file's "engine" field) stands for: its
-    CALIBRATION.<engine>.json engine (a vLLM preset: vllm; llamagraph.<quant> and mlx.metal[.q8]: kept distinct),
-    "bf16" for the engines of CALIBRATION.json, None when unknown."""
-    if not engine or engine == "unknown":
-        return None
-    s = str(engine)
-    head = s.split(".")[0]
-    if head == "llamagraph" and "." in s:
-        return s
-    if s == "mlx.metal" or s.startswith("mlx.metal."):
-        return s
-    return head if head in ENGINE_FILES else "bf16"
-
-
 def file_engine(data, path):
     """The engine a compared calibration holds for (engine_family): its "engine" field (basal-calibrate writes it),
     else its file name (CALIBRATION.json and its .o<N> / .<layout> variants: bf16; CALIBRATION.<engine>...json: that

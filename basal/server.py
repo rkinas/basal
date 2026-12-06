@@ -2271,6 +2271,34 @@ def foreign_calibration(cal, name, md, kind=None):
 # the parts of a file fitted on other option orders, another layout or another model that do not hold for the served
 # ones
 UNVALIDATED_OUT = ("thresholds", "multi", "task_thresholds", "conformal")
+ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
+
+
+def engine_family(engine):
+    """The calibration file an engine name (calibration_name, or a file's "engine" field) stands for: its
+    CALIBRATION.<engine>.json engine (a vLLM preset: vllm; llamagraph.<quant> and mlx.metal[.q8]: kept distinct),
+    "bf16" for the engines of CALIBRATION.json, None when unknown."""
+    if not engine or engine == "unknown":
+        return None
+    s = str(engine)
+    head = s.split(".")[0]
+    if head == "llamagraph" and "." in s:
+        return s
+    if s == "mlx.metal" or s.startswith("mlx.metal."):
+        return s
+    return head if head in ENGINE_FILES else "bf16"
+
+
+def engine_mismatch(cal, kind, quant, preset=None, llama_graph=False, mlx_metal=False):
+    """Why a calibration file whose "engine" field (basal-calibrate writes it) names another engine than the served
+    one holds no thresholds here, None when it names this engine or none (a file without it is served as before): its
+    thresholds were certified on that engine's probabilities (basal-calibrate --keep-shipped's rule, check_keep_engine)."""
+    have = engine_family(cal.get("engine")) if isinstance(cal, dict) else None
+    want = engine_family(calibration_name(kind, quant, preset, llama_graph, mlx_metal) or "fast")
+    if have is None or have == want:
+        return None
+    return (f"it was fitted on the {cal['engine']} engine ({have}), served on the {want} one, whose probabilities "
+            "differ")
 
 
 def unvalidated_reason(data, name, orders, layout="canonical"):
@@ -2913,7 +2941,9 @@ class Server:
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
-        self.cal_mismatch = calibration_mismatch(self.cal, a.model, md, self.adapter, kind) \
+        # (and on another engine: the file's "engine", as basal-calibrate --keep-shipped checks it)
+        self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind) or engine_mismatch(
+            self.cal, kind, quant, getattr(a, "vllm_preset", None), self.llama_graph, self.mlx_metal)) \
             if own and not a.no_calibration else None
         unvalidated = self.cal_unvalidated
         # both opt-in engines (LlamaGraph and MLX Metal) refuse a file they would apply unvalidated, as they report it
@@ -2927,8 +2957,8 @@ class Server:
             # its thresholds were certified on that model: kept for the temperatures only, as a file of other orders
             self.cal = {k: v for k, v in self.cal.items() if k not in UNVALIDATED_OUT}
             self.cal_unvalidated = unvalidated or f"{cal.name}: {self.cal_mismatch}"
-            print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model, so "
-                  "they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
+            print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model "
+                  "and engine, so they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
                   "(refit with basal-calibrate, or --strict-calibration to refuse such a file)", flush=True)
         elif own and not a.no_calibration and (note := matched_by_name(self.cal)):
             print(f"basal: warning: {cal.name}: {note}", flush=True)

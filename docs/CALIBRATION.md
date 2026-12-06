@@ -465,7 +465,9 @@ basal-calibrate labelled.jsonl --model ... --mode ... --out CALIBRATION.json
 `CALIBRATION.custom.json` has the shipped schema (`temperature_per_prim`, `thresholds[<target>].per_type`, and the
 informational pooled `thresholds[<target>].confidence`) plus
 `temperature_source`, the FIT and CERT figures of each threshold, `engine` (the engine it was fitted on: `fast`,
-`fp8`, `vllm`, ...; serve it with that engine, or ship it as `CALIBRATION.<engine>.json`) and `fitted_on` (file,
+`fp8`, `vllm`, ...; serve it with that engine, or ship it as `CALIBRATION.<engine>.json`: basal-serve applies only the
+temperatures of a `--calibration` file whose `engine` is another one, marks its answers unvalidated, and
+`--strict-calibration` refuses it) and `fitted_on` (file,
 number of decisions and requests, FIT / CERT sizes, date, model, its revision and model files, engine; with task
 questions the task decisions per task). It also has `gates` (`ece_lofo`, `automated_at`, `ece_reference`), from
 labelled `multi` questions `multi`, and from task questions `task_thresholds` (what basal-serve applies) and

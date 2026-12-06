@@ -242,3 +242,37 @@ def test_the_models_entry_names_no_local_folder(tmp_path, engine, monkeypatch): 
     assert "/home" not in warning and str(tmp_path) not in warning and "My Models" not in warning
     hub = "it was fitted on Remek/basal-omni-1.0-max, the served model is Remek/basal-omni-1.1-max"
     assert server.without_local_paths(hub) == hub
+
+
+@pytest.mark.parametrize("fitted, served, kept", [
+    ("fast", ("graph", "nvfp4"), False), ("fast", ("graph", "fp8"), False), ("fast", ("gguf", None), False),
+    ("fast", ("mlx", None), False), ("fp8", ("graph", None), False), ("eager", ("graph", None), True),
+    ("fast", ("eager", None), True), ("fp8", ("graph", "fp8"), True), ("vllm.deterministic", ("vllm", None), True),
+    (None, ("graph", "nvfp4"), True)])
+def test_engine_mismatch_follows_the_keep_shipped_rule(fitted, served, kept):
+    cal = dict(CAL, **({"engine": fitted} if fitted else {}))
+    assert (server.engine_mismatch(cal, *served) is None) is kept
+
+
+@pytest.mark.parametrize("fitted", ["nvfp4", "gguf", "fast", None])
+def test_a_file_fitted_on_another_engine_certifies_nothing(tmp_path, engine, capsys, fitted):  # noqa: F811
+    """basal-serve never read a --calibration file's "engine": a file certified on NVFP4 or GGUF probabilities (or a
+    bf16 one served on NVFP4) applied its thresholds to another engine's probabilities, with no "unvalidated" mark and
+    --strict-calibration silent. Now as a file of another model: temperatures only, answers unvalidated, refused under
+    --strict-calibration; a file without "engine", or of this engine (eager and fast read as bf16), as before."""
+    f = tmp_path / "C.json"
+    f.write_text(json.dumps(dict(CAL, **({"engine": fitted} if fitted else {}))), encoding="utf-8")
+    srv = serve(f, str(engine))
+    if fitted in ("fast", None):
+        assert srv.cal_mismatch is None and srv.cal_unvalidated is None and "thresholds" in srv.cal
+        assert ask(srv, {"state": "x", "questions": {"q": NOUL}})["q"]["abstain"] is False
+        return
+    assert f"fitted on the {fitted} engine ({fitted}), served on the bf16 one" in srv.cal_mismatch
+    assert "they are not applied" in capsys.readouterr().out
+    assert srv.cal["temperature_per_prim"] == CAL["temperature_per_prim"]
+    assert not {"thresholds", "task_thresholds", "conformal", "multi"} & set(srv.cal)
+    a = ask(srv, {"state": "x", "questions": {"q": NOUL}})["q"]
+    assert a["abstain"] is True and a["calibration"] == "unvalidated"
+    with pytest.raises(SystemExit, match=rf"fitted on the {fitted} engine .*\(--strict-calibration\)"):
+        Server(parser().parse_args(["--mode", "eager", "--model", str(engine), "--calibration", str(f),
+                                    "--strict-calibration"]))
