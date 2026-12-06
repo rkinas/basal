@@ -2518,15 +2518,12 @@ class VarLoopGemma4Graph:
                     sp_n = v67.zscore_rows(sal_p, act_hi)
                     w_idx, sub_ro = v67.select_w_idx_from_sal(0.45 * s1_n + 0.55 * sp_n, L, w_suf, k_top, ro=ro, twl=twl)
 
-        w_exp_fin = w_idx[:, :, None].expand(B, M_q, D)
         if self.contrast_omega > 0.0:
-            sub_hcore_1_fin = h_core_1.gather(1, w_exp_fin)
-            sub_hc_prev_fin = hist_full[-1].gather(1, w_exp_fin)
-            sub_hcore_fin = full_hcore.gather(1, w_exp_fin)
-            sub_hcore_fin = vl.apply_loopcd_hidden(
-                sub_hcore_fin, sub_hcore_1_fin, self.contrast_omega, h_prev=sub_hc_prev_fin, **self._cd_kw,
-            )
-            full_hcore.scatter_(1, w_exp_fin, sub_hcore_fin)
+            # (over every token, as the early-exit forward and the every-token passes: from the third pass, a token of
+            # an earlier working set that left the last one has moved from pass 1 too; a token never selected has not,
+            # and the step leaves it as it is)
+            full_hcore = vl.apply_loopcd_hidden(full_hcore, h_core_1, self.contrast_omega, h_prev=hist_full[-1],
+                                                **self._cd_kw)
 
         hc = self.v6v7.format_for_coda(full_hcore, hist_full, coda_p) if self.v6v7 is not None else full_hcore
         for i in range(lc.n_coda):
@@ -2794,10 +2791,12 @@ class VarLoopGemma4Graph:
                             s1n = v67.zscore_rows(sal_1d, hi_d)
                             spn = v67.zscore_rows(sp, hi_d)
                             w_idx, s_ro = v67.select_w_idx_from_sal(0.45 * s1n + 0.55 * spn, L_ws, w_suf, k_top, ro=ro[idx_d], twl=tw_d)
+                # (the gate's probability scales the step only where the gate decides who exits, as
+                # --varloop-contrast-omega says: with --varloop-exit-tau off, as in the fixed-pass forward)
                 if self.contrast_omega > 0.0:
                     f_hc = vl.apply_loopcd_hidden(
                         f_hc, hc1_ws[idx_d], self.contrast_omega,
-                        p_gate=(pg[idx_d] if pg is not None else None), h_prev=hist_d[-1], **self._cd_kw,
+                        p_gate=(pg[idx_d] if ws_use_gate else None), h_prev=hist_d[-1], **self._cd_kw,
                     )
                 p_used[idx_d] = T
                 d_rope = {t: (c[idx_d], s[idx_d]) for t, (c, s) in rope_ws.items()}
@@ -2938,7 +2937,7 @@ class VarLoopGemma4Graph:
                 if self.contrast_omega > 0.0:
                     sub_h = vl.apply_loopcd_hidden(
                         sub_h, h_core_1[idx], self.contrast_omega,
-                        p_gate=(p_gate[idx] if p_gate is not None else None), h_prev=hist_sub[-1], **self._cd_kw,
+                        p_gate=(p_gate[idx] if ws_use_gate else None), h_prev=hist_sub[-1], **self._cd_kw,
                     )
                 passes_used[idx] = T
                 h_cd_d = self.v6v7.format_for_coda(sub_h, hist_sub, T - 1) if self.v6v7 is not None else sub_h

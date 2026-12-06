@@ -407,3 +407,37 @@ def test_workset_passes_copy_the_pass1_kv_at_most_once(tmp_path, monkeypatch, ca
             assert kv.shape[0] == 1 and all(kv.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
                                             for t in pass1_kv)
     assert torch.isfinite(p).all()
+
+
+# -- the LoopCD step (--varloop-contrast-omega) alike in the fixed-pass and the early-exit forward ----------------------
+
+@pytest.mark.parametrize("T", [2, 3])
+@pytest.mark.parametrize("gate", [False, True])
+@pytest.mark.parametrize("lens", [(40, 33), (6, 5)])
+def test_loopcd_step_alike_in_the_fixed_pass_and_early_exit_forwards(tmp_path, monkeypatch, lens, gate, T):
+    """With --varloop-exit-tau off, every row takes every pass in both forwards: the fixed-pass forward (no pass-1
+    guard) and the early-exit forward (the guard on, at a level no row reaches) answer alike. The fixed-pass working set
+    applied the step to the last working set only, so from the third pass a token of an earlier working set kept its
+    state without it (0.083 on this model at 3 passes); and with a core gate, the early-exit forward scaled the step by
+    the gate's probability although the gate decided nothing (0.051 at 2 passes). (40 and 33 tokens take the working
+    set of 4 + 4 tokens; 6 and 5, every token.)"""
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    _write_tiny_v6_controller(md, D=64)
+    if gate:
+        _write_tiny_core_gate(md, D=64, bias_logit=-3.0)
+    gen = torch.Generator().manual_seed(9)
+    ids, ro, twl = _batch([torch.randint(1, 100, (n,), generator=gen).tolist() for n in lens])
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0")
+    g_fixed = _graph(md, model, T, exit_tau="off", contrast_omega=0.5)
+    fixed = g_fixed.forward(ids, ro=ro, twl=twl)[:, 0]
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0.99999")
+    g_exit = _graph(md, model, T, exit_tau="off", contrast_omega=0.5)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g_exit.softcap)
+    h, _, passes = g_exit.forward_with_exit(ids, ro, readout, [LIDS] * 2, twl=twl)
+    assert passes.tolist() == [T, T]
+    assert g_exit.last_exit_stats["mode"] == ("workset_guard" if lens[0] > 8 else "full_guard")
+    assert torch.allclose(h, fixed, atol=1e-5, rtol=0), f"{(h - fixed).abs().max()}"
