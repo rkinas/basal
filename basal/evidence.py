@@ -108,7 +108,9 @@ class Evidence:
         self.model, self.tok, self.fmt, self.lock = model, tok, fmt, lock or threading.Lock()
         if self.available:
             dev = next(model.parameters()).device
-            ck = torch.load(p, map_location=dev)
+            # (tensors and plain values only, whatever the torch default or TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD says: a
+            # pickle could run code from the model directory)
+            ck = torch.load(p, map_location=dev, weights_only=True)
             self.head = EvidenceHead(ck["d"], ck["k"]).to(dev).float().eval()
             self.head.load_state_dict(ck["state_dict"])
 

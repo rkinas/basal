@@ -137,3 +137,33 @@ def test_evidence_waits_for_the_engine_and_matches_the_serial_result(tmp_path):
             assert shared.requested.wait(2)
             assert not model.entered.is_set()
         assert future.result(timeout=2) == expected
+
+
+class _Touch:
+    """A pickle that creates a file when it is loaded (code run from the model directory)."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def __reduce__(self):
+        from pathlib import Path
+        return Path.touch, (self.path,)
+
+
+@pytest.mark.parametrize("force_unsafe", [False, True])
+def test_an_evidence_head_is_read_as_weights_only(tmp_path, monkeypatch, force_unsafe):
+    """evidence_head.pt was read with torch's default: TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD (or a torch before 2.6) made a
+    model directory run code at start-up. A real head (tensors and plain values) still loads."""
+    from basal.evidence import Evidence, EvidenceHead
+    if force_unsafe:
+        monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    ran = tmp_path / "ran"
+    torch.save(_Touch(ran), tmp_path / "evidence_head.pt")
+    with pytest.raises(Exception, match="[Ww]eights only load failed"):
+        Evidence(tmp_path, torch.nn.Linear(2, 2), None)
+    assert not ran.exists()
+    head = EvidenceHead(8, 4)
+    torch.save(dict(d=8, k=4, max_span=40, n_train=10, template="t", state_dict=head.state_dict()),
+               tmp_path / "evidence_head.pt")
+    ev = Evidence(tmp_path, torch.nn.Linear(2, 2), None)
+    assert ev.available and torch.equal(ev.head.ws.weight, head.ws.weight)
