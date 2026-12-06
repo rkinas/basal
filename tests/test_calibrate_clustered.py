@@ -1,6 +1,7 @@
 """The bound of a threshold counts decisions as independent: basal-calibrate warns when a type or task has more FIT
 decisions than groups (claims or fields of one document share their errors), and stays quiet with one per group."""
 import numpy as np
+import pytest
 
 from basal import calibrate
 from basal.calibrate import fit, fit_tasks, is_cert, task_warnings, threshold, warnings
@@ -70,8 +71,42 @@ def test_the_report_names_the_correlation_and_the_independent_count():
     v = rep["verify"]
     assert v["icc"] > 0.2
     w = [x for x in task_warnings(rep) if "per group" in x][0]
-    assert "go together within a group (ICC" in w and "fewer independent decisions" in w
-    assert 1 + 19 * 0.2 < v["design_effect"] == 1 + 19 * v["icc"]          # groups of 20
+    assert "20.00 times fewer independent decisions" in w and f"ICC {v['icc']:.2f})" in w
+    assert v["design_effect"] == 20.0          # groups of 20: the groups' count, whatever the errors (rho 1)
+
+
+def certified(cs, groups, risk):
+    t = threshold(cs, risk, deff=calibrate.design_effect(cs, groups)[1])
+    return 0 if t is None else sum(c >= t for c, _ in cs)
+
+
+def test_a_second_error_no_longer_certifies_what_none_did_not():
+    """700 decisions in groups of 5, a 1% target, errors at the lowest confidences, each in its own group: no error or
+    one certified nothing (the groups count as 140 independent decisions), two errors all 700 (the ICC estimated from
+    them fell from 1 to 0). The discount now depends on the groups alone."""
+    groups = [f"d{i // 5}" for i in range(700)]
+    conf = [round(1 - i / 700, 6) for i in range(700)]
+    got = []
+    for errors in range(6):
+        wrong = {699 - 5 * j for j in range(errors)}
+        got.append(certified([(c, i not in wrong) for i, c in enumerate(conf)], groups, 0.01))
+    assert got == [0] * 6
+
+
+@pytest.mark.parametrize("n, m", [(700, 5), (2000, 10), (3000, 3), (600, 2)])
+def test_one_more_error_never_certifies_more(n, m):
+    """For given confidences, adding an error never raises the count of certified decisions (one error at a time in
+    another group, at a random confidence, up to 24)."""
+    rng = np.random.default_rng(n + m)
+    groups = [f"d{i // m}" for i in range(n)]
+    conf = rng.uniform(0.5, 1.0, n).round(6).tolist()
+    for risk in (0.01, 0.02, 0.05):
+        ok, prev = [True] * n, None
+        for g in rng.permutation(n // m)[:24].tolist():
+            ok[g * m + int(rng.integers(m))] = False
+            got = certified(list(zip(conf, ok)), groups, risk)
+            assert prev is None or got <= prev, (risk, sum(not x for x in ok), prev, got)
+            prev = got
 
 
 def test_one_error_cannot_show_that_errors_go_apart():

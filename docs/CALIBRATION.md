@@ -80,7 +80,7 @@ One `/v1/systemone` request per line; every question carries its correct answer 
 | `gold` (score) | the level index (0 = first level), its key, or its text; an integer is always the index, and is refused when a numeric key names another level (`{"1": ..., "2": ..., "3": ...}` with `"gold": 2`: give `"2"`) |
 | `gold` (act) | an outcome, as for choice (`"yes"` / `"no"` for `true` / `false` outcomes); `act` counts as its base type |
 | `gold` (multi) | the list of labels that apply: keys or descriptions, with `[]` for none (see [below](#multi-the-fallback-threshold-of-a-label-set)) |
-| `group` | optional, on the line or on a question: decisions of one group (twins, duplicates, one customer) stay on the same side of the split; default: one group per line, since the questions of a request share its state (`null` counts as not given, as for `id`). When the errors of a group's decisions go together (the claims of one document, the fields of one form), the bound counts them as fewer independent decisions (see step 3 below), and the report names the decisions per group, the correlation of their errors and the design effect |
+| `group` | optional, on the line or on a question: decisions of one group (twins, duplicates, one customer) stay on the same side of the split; default: one group per line, since the questions of a request share its state (`null` counts as not given, as for `id`). Since the errors of a group's decisions can go together (the claims of one document, the fields of one form), the bound counts them as fewer independent decisions (see step 3 below), and the report names the decisions per group, the correlation of their errors and the design effect |
 | `family` | optional, on the line or on a question: the task family of the leave-one-family-out ECE (one kind of decision: a routing question, a document check); default: the question name |
 | `id` | optional, used in messages |
 
@@ -129,16 +129,20 @@ The shipped files were fitted with the same steps:
    type has enough decisions); label more data, or check the CERT report, when a type you expected to certify does
    not (the reason names the first level and its errors).
    **Decisions that share a group** (several claims of one document, fields of one form, questions about one state)
-   are not independent when a wrong one makes the others likelier wrong. The bound then counts them as fewer
-   independent decisions: the intraclass correlation *ρ* of their errors within groups is estimated on the type's
-   (or task's) FIT decisions, and every level's accepted decisions and errors are divided by the design effect
-   1 + (*m* − 1) *ρ*, *m* the mean size of the group a FIT decision is in (the same *m* for every level, which keeps the
-   bound on the safe side when *ρ* is underestimated, as it is with rare errors). With one decision per group, or
-   errors that do not go together (*ρ* = 0), nothing changes. This is an approximation, not an exact bound: *ρ* is
-   estimated from the same decisions. In simulations of 70 FIT documents × 30 claims whose error rate varies strongly
-   by document (a 1% target), counting the claims as independent certified a mean error of 1.2% in 15% of runs and of
-   1.05% in 20%; with the design effect, 5% and 7%. Certifying such a task takes more labelled documents, not more
-   claims per document. The report gives `icc` and `design_effect` per type and task.
+   are not independent when a wrong one makes the others likelier wrong. The bound therefore counts them as fewer
+   independent decisions: every level's accepted decisions and errors are divided by the design effect *m*, the mean
+   size of the group a FIT decision is in (the same *m* for every level), as if a group's decisions were right or
+   wrong together. The design effect depends on the groups alone, not on the errors, so one more error never
+   certifies more. Before 3.0.5 it was 1 + (*m* − 1) *ρ*, with *ρ* the intraclass correlation of the errors estimated
+   from the same decisions, and an added error could move it down: 700 decisions in groups of 5 certified nothing at
+   a 1% target with no error, and all 700 with one error at the lowest confidence. With one decision per group
+   nothing changes. In simulations of 70 FIT documents × 30 claims whose error rate varies strongly by document (a 1%
+   target, 1,000 runs), counting the claims as independent certified a mean error of 1.2% in 17% of runs and of 1.05% in 20%; with the design effect, in none
+   (70 documents are worth 70 independent decisions, fewer than the 299 a 1% target needs). The cost falls on
+   decisions that share groups but whose errors do not go together: 1,000 documents × 10 fields with independent
+   errors at 0.3% certified a 1% target in 69% of 200 runs with the estimated *ρ*, and in none now. Certifying such a
+   task takes more labelled documents, not more claims per document. The report gives `design_effect` and, for
+   information, the estimated `icc` per type and task.
    Each certificate is one test of one question type at one target error: its 95% holds for that type and target,
    which is what a request's `max_error` on a question of that type relies on. It is not a joint statement over all
    types and targets at once (with three types and two targets, the chance that at least one of the six is wrong can

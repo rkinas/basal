@@ -199,8 +199,9 @@ def test_calibrate_end_to_end_round_trips_through_the_server(tmp_path, engine, c
     for t in ("choice", "noul", "score"):
         assert cal["temperature_source"][t].startswith("fitted")
         assert 1.5 < cal["temperature_per_prim"][t] < 2.7    # true 2.0 (shipped 1.04-1.56), ~200 FIT decisions
-    pooled = cal["thresholds"]["0.05"]["confidence"]  # informational, never applied
-    assert pooled is not None and cal["thresholds"]["0.05"]["fit_upper95"] <= 0.05
+    pooled = cal["thresholds"]["0.05"]  # informational, never applied: two lines share a group, so the pooled
+    # decisions count as half as many independent ones (design effect 2); each type has one decision per group
+    assert pooled["confidence"] is None and "independent ones" in pooled["reason"]
     thr = certified(cal, 0.05, "noul")                 # the threshold basal-serve applies: the type's own, or none
 
     srv = Server(parser().parse_args(["--mode", "eager", "--model", "stub", "--calibration", str(out)]))  # as served

@@ -18,9 +18,9 @@ Input (JSONL): one /v1/systemone request per line, every question with its corre
           (0 = first level; an integer is always the index), key or text; act: an outcome, as for choice (yes / no for true / false outcomes);
           multi: the list of labels that apply (keys or descriptions; [] = none)
   group   optional, on the line or on a question: decisions of one group (twins, duplicates, one customer) stay on
-          the same side of the FIT / CERT split; default: one group per line (its questions share the state). When the
-          errors of a group's decisions go together (claims or fields of one document), the bound counts them as
-          fewer independent decisions (design effect 1 + (m - 1) ICC)
+          the same side of the FIT / CERT split; default: one group per line (its questions share the state). As the
+          errors of a group's decisions can go together (claims or fields of one document), the bound counts them as
+          fewer independent decisions (design effect m, the mean group size)
   family  optional, on the line or on a question: the task family of the leave-one-family-out ECE gate (default: the
           question name)
   id      optional, used in messages.
@@ -681,8 +681,9 @@ def levels(cs):
 def icc(cs, groups):
     """The intraclass correlation of the errors of decisions (confidence, correct) within their groups (one-way ANOVA
     estimator, clipped to [0, 1]): 0 for singleton groups; maximal dependence (1) when it cannot be estimated: one
-    group, or fewer than two errors. When one claim or field of a document is wrong the others are likelier wrong too;
-    the bound then counts fewer independent decisions (design_effect).
+    group, or fewer than two errors. When one claim or field of a document is wrong the others are likelier wrong too.
+    Reported with the design effect, not used by it (design_effect: an estimate from the same errors let one more
+    error certify more).
 
     Fewer than two errors (3.0.5): whether errors go together cannot be seen without two of them. With none the
     estimator is 0 / 0; with one it gives a number that depends only on the size of the group the error fell in (0 in
@@ -709,17 +710,23 @@ def icc(cs, groups):
 
 
 def design_effect(cs, groups):
-    """(rho, deff) of decisions in groups: rho = icc, deff = 1 + (m - 1) rho with m = the sum of the squared group
-    sizes over the decisions (Kish; the mean group size a decision is in). Every accepted set is discounted by the
-    deff of all the decisions: as if a group's decisions were always accepted together, which overstates it for the
-    most confident levels (where a group has few accepted decisions) and keeps the bound on the safe side when rho is
-    underestimated (rare errors). One decision per group, or rho 0: deff 1."""
-    rho = icc(cs, groups)
-    return rho, design_effect_of(groups, rho)
+    """(rho, deff) of decisions in groups: rho = icc (reported), deff = m, the sum of the squared group sizes over the
+    decisions (Kish; the mean group size a decision is in): the design effect 1 + (m - 1) rho at rho = 1, as if a
+    group's decisions were right or wrong together. Every accepted set is discounted by the deff of all the decisions,
+    as if a group's decisions were always accepted together. One decision per group: deff 1.
+
+    rho = 1 whatever the errors (3.0.5): the discount depends on the groups alone, so for given confidences one more
+    error never certifies more (the bound only tightens as e grows; threshold). An estimate from the same errors did
+    not: it is 1 with fewer than two errors (whether errors go together cannot be seen without two), and the second
+    error, in another group, brought it to 0, so that 700 decisions in groups of 5 certified nothing at a 1% target
+    with no error or one, and all 700 with two (in 3.0.3, with one: its estimate for one error was set by the size of
+    the error's group). Any estimate that can fall when an error is added has such steps. The cost: decisions that share groups certify as
+    the groups' count, even when their errors do not go together; one decision per group changes nothing."""
+    return icc(cs, groups), design_effect_of(groups)
 
 
-def design_effect_of(groups, rho):
-    """deff of decisions in these groups at a given rho (CERT's group sizes with FIT's rho)."""
+def design_effect_of(groups, rho=1.0):
+    """deff of decisions in these groups at a given rho (design_effect: 1)."""
     if not rho or not groups:
         return 1.0
     size = defaultdict(int)
@@ -796,8 +803,8 @@ def threshold(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0):
     fails. Testing in a fixed order and stopping at the first failure keeps the chance of certifying a threshold whose
     accepted decisions are above `risk` at <= alpha; scanning on past failures until one level passes does not. A
     level that adds no error to a passing one passes too (more decisions, the same errors: a lower bound), so the
-    bound is computed only where errors are added. deff (design_effect, > 1 when errors go together within groups)
-    counts every level's decisions and errors as fewer independent ones."""
+    bound is computed only where errors are added. deff (design_effect, > 1 when decisions share groups) counts every
+    level's decisions and errors as fewer independent ones."""
     lv = [(c, *effective(n, e, deff)) for c, n, e in levels(cs)]
     k = start_level(lv, risk, alpha, min_n)
     thr, passed = None, None  # passed: the errors of the last level that passed
@@ -889,7 +896,7 @@ def cert_notes(report, task_report, targets):
 
 def no_threshold_reason(cs, risk, alpha=ALPHA, min_n=MIN_ACCEPTED, deff=1.0):
     need = accepted_needed(risk, 0, alpha, min_n)  # accepted decisions without an error
-    worth = "" if deff <= 1 else f" (worth {deff:.2f} times fewer independent ones: errors go together within groups)"
+    worth = "" if deff <= 1 else f" (worth {deff:.2f} times fewer independent ones: they share groups)"
     if effective(len(cs), 0, deff)[0] < need:
         return (f"a {risk:g} bound needs at least {need} accepted FIT decisions without an error; FIT has {len(cs)}"
                 + worth)
@@ -1089,7 +1096,7 @@ def per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk, tempered=None
     swap two decisions (logits [0, -3, -3] and [0, -2, -20]: 0.909 > 0.881 at T = 1, 0.403 < 0.512 at T = 10), and
     format-2 choice buckets have temperatures of their own. The levels are therefore ordered as served, with the
     temperatures fitted on the same FIT decisions. Decisions that share a group are counted as fewer independent ones
-    when their errors correlate (icc on FIT). `tempered`: a Tempered of temps / buckets to reuse. A type in `keep`
+    (design_effect: the mean group size). `tempered`: a Tempered of temps / buckets to reuse. A type in `keep`
     takes the threshold `baseline` certified for it (with the shipped temperature `temps` holds for it), measured on
     FIT and CERT."""
     tempered = tempered or Tempered(temps, buckets)
@@ -1100,14 +1107,14 @@ def per_type_thresholds(fit_rows, cert_rows, temps, buckets, risk, tempered=None
             continue
         rc = [r for r in cert_rows if r["prim"] == t]
         cf, cc = tempered.cs(rf), tempered.cs(rc)
-        rho, deff = design_effect(cf, [r["group"] for r in rf])  # FIT's rho, each side's own group sizes
-        deff_c = design_effect_of([r["group"] for r in rc], rho)
+        rho, deff = design_effect(cf, [r["group"] for r in rf])  # each side's own group sizes
+        deff_c = design_effect_of([r["group"] for r in rc])
         if t in keep:  # FIT and CERT together test it (neither certified it), with their own design effect
             _, deff_all = design_effect(cf + cc, [r["group"] for r in rf + rc])
             out[t] = kept_entry(cf, cc, shipped_threshold(baseline, risk, t), risk, deff, deff_c, deff_all)
         else:
             out[t], _ = certify(cf, cc, risk, deff, deff_c)
-        if rho:
+        if deff > 1:
             out[t].update(icc=rho, design_effect=deff)
     return out
 
@@ -1551,7 +1558,7 @@ def fit_tasks(rows, targets, shipped=None):
         cf = [(r["c"], r["ok"]) for r in rs if not is_cert(r["group"])]
         cc = [(r["c"], r["ok"]) for r in rs if is_cert(r["group"])]
         rho, deff = design_effect(cf, [r["group"] for r in rs if not is_cert(r["group"])])
-        deff_c = design_effect_of([r["group"] for r in rs if is_cert(r["group"])], rho)
+        deff_c = design_effect_of([r["group"] for r in rs if is_cert(r["group"])])
         e = dict(n=len(rs), n_fit=len(cf), n_cert=len(cc), accuracy=float(np.mean([r["ok"] for r in rs])),
                  fit_groups=len({r["group"] for r in rs if not is_cert(r["group"])}), icc=rho, design_effect=deff,
                  method=METHOD, targets={})
@@ -1697,15 +1704,13 @@ def task_table(report):
 
 def clustered(name, n_fit, groups, rho=None, deff=None):
     """The note of a type or task with more FIT decisions than groups (None when each group has one): how strongly
-    their errors go together within a group, and so how much the bound discounts them."""
+    how much the bound discounts them, and how strongly their errors go together within a group."""
     if not groups or n_fit <= groups:
         return None
     head = f"{name}: {n_fit} FIT decisions in {groups} groups ({n_fit / groups:.1f} per group)"
-    if not rho:
-        return head + ": their errors do not go together within a group (ICC 0), so the bound counts them as they are"
-    return (head + f": their errors go together within a group (ICC {rho:.2f}), so the bound counts them as "
-            f"{deff:.2f} times fewer independent decisions; certifying a target takes more labelled groups, not more "
-            "decisions per group")
+    return (head + f": the bound counts them as {deff or n_fit / groups:.2f} times fewer independent decisions, as if a "
+            f"group's were right or wrong together (the correlation of their errors within a group: ICC "
+            f"{rho or 0:.2f}); certifying a target takes more labelled groups, not more decisions per group")
 
 
 def task_warnings(report, dropped=()):
