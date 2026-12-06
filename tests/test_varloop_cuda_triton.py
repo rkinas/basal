@@ -180,8 +180,13 @@ def test_u1_a16_skinny_and_gemm_kernels_agree_per_row():
         few = u1a.u1_had16_w4a16_linear(x[rows], q_u8, sc_h, r_mat)
         assert _close_in_bf16_ulps(few, many[rows])
         assert float((few != many[rows]).float().mean()) < 1e-2
+        # The relative L2 bound that follows from the two checks above: under 1% of the elements differ, each by at
+        # most one bf16 ulp (2^-8 to 2^-7 of its value, _close_in_bf16_ulps allows 2^-7). With the differing elements
+        # of typical size (summation-order ties do not favour large outputs), that is sqrt(0.01) * 2^-7 = 7.8e-4.
+        # (1e-4 was too tight: a Blackwell GPU gave 1.5e-4 with 0.35% of the elements one ulp apart.) The skinny
+        # kernel with fp32 weights gave 1.7e-3 in the CPU emulation, so the bound still tells the two apart.
         rel = float((few.float() - many[rows].float()).norm() / many[rows].float().norm())
-        assert rel < 1e-4, rel
+        assert rel < 0.1 * 2.0**-7, rel
 
 
 def test_u1_a16_gemm_offsets_past_2_31():
