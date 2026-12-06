@@ -126,3 +126,12 @@ def test_the_cuda_linear_skips_the_gemm_for_no_rows(monkeypatch):
     body = nvfp4._linear_cuda._init_fn  # (the custom op's Python function)
     y = body(torch.empty(0, 512, dtype=torch.bfloat16), torch.empty(256, 256, dtype=torch.uint8), None, None, None)
     assert y.shape == (0, 256) and called == []
+
+
+def test_a_linear_over_no_rows_gives_no_rows_on_the_cpu():
+    """The NVFP4 linear's reference maths (off CUDA) viewed an empty input as [-1, K / 16, 16] and raised; no rows now
+    give an empty [0, N] answer, as on CUDA."""
+    w = torch.randn(128, 64, generator=torch.Generator().manual_seed(3))
+    codes, scales, gw = nvfp4.quantize(w)
+    y = nvfp4.linear(torch.zeros(0, 64), codes, scales, gw, torch.tensor(1.0), bias=torch.ones(128))
+    assert y.shape == (0, 128)

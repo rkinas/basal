@@ -223,6 +223,11 @@ class BlockLinear(torch.nn.Module):
         return cls(q, s, None if lin.bias is None else lin.bias.detach())
 
     def part(self, o, n):
+        """A view of output rows o .. o + n (a merged weight's projection): whole 128-row blocks only, since each
+        block of rows has its own scales (a part off the blocks would read another block's)."""
+        if o % BLOCK or n % BLOCK:
+            raise ValueError(f"a part of a block-quantised weight starts and ends on its {BLOCK}-row blocks, got "
+                             f"rows {o} .. {o + n}")
         return type(self)(self.weight[o: o + n], self.weight_scale[o // BLOCK: (o + n) // BLOCK],
                           None if self.bias is None else self.bias[o: o + n])
 

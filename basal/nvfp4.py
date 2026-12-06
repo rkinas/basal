@@ -208,7 +208,9 @@ def linear(x, w, ws, alpha, inv_g, bias=None):
     shape = x.shape
     x2 = x.reshape(-1, shape[-1])
     N = w.shape[0]
-    if x.is_cuda:
+    if not x2.shape[0]:  # no rows: no GEMM (the reference maths' views and the CUDA op take none)
+        y = x2.new_zeros((0, N))
+    elif x.is_cuda:
         y = torch.ops.basal.nvfp4_linear(x2.contiguous(), w, ws, alpha, inv_g)
     else:  # the reference maths: both operands dequantised, fp32 products
         K = x2.shape[1]

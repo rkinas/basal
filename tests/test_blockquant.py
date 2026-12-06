@@ -135,3 +135,17 @@ def test_the_gemm_reads_transposed_operands_as_row_major_ones_cuda(mod):
     assert torch.equal(f.gemm(transposed(qc), sc, wc, wsc, torch.float32), control)
     assert torch.equal(f.gemm(qc, sc, transposed(wc), wsc, torch.float32), control)
     assert torch.equal(f.gemm(transposed(qc), transposed(sc), transposed(wc), transposed(wsc), torch.float32), control)
+
+
+@pytest.mark.parametrize("fmt", ["int8block", "fp8block"])
+def test_a_part_off_the_128_row_blocks_is_refused(fmt):
+    """BlockLinear.part(o, n) takes the scale rows o // 128 .. (o + n) // 128: a part that does not start and end on a
+    block read another block's scales. It is refused by name; parts on the blocks are views as before."""
+    import importlib
+    mod = importlib.import_module(f"basal.{fmt}")
+    cls = mod.Int8BlockLinear if fmt == "int8block" else mod.BlockFP8Linear
+    blk = cls.of(torch.nn.Linear(128, 256, bias=False))
+    with pytest.raises(ValueError, match="128-row blocks"):
+        blk.part(64, 128)
+    p = blk.part(128, 128)
+    assert p.weight.data_ptr() == blk.weight[128:].data_ptr() and p.weight_scale.shape[0] == 1
