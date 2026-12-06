@@ -16,6 +16,12 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --thi
 basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --port 8000                                 # off (the default: --think off)
 ```
 
+The vLLM server starts first and takes its share of the GPU's memory, `--think-memory` (default 0.3, vLLM's
+`--gpu-memory-utilization`); the engine loads once it is ready. The CUDA graph engine sizes its graph shapes from the
+GPU memory free at its own start, so without `--graph-memory-gb` it runs the shapes of a GPU whose vLLM share is already
+taken (the first readout can then differ in the last bits from a start without `--think` on the same GPU); with
+`--graph-memory-gb N` it runs the shapes of N, as any start given the same N.
+
 On a server started without `--think auto` there is no think path, and the server is exactly the one-pass server.
 Per request, on a `--think auto` server:
 
