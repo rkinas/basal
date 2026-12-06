@@ -1597,6 +1597,12 @@ class GDNGraphBackend(GraphBackend):
         return rows, reads
 
     CONTINUE_MAX = 8192  # most new tokens a cached state is continued by (beyond: the whole state runs again)
+    _superseded = None  # key -> the cached entry its state extends, whose continuation ran out of memory
+
+    def _replaced(self, key):
+        """The cached entry the state of `key` replaces when stored: the one its continuation ran out of memory on
+        (_extend_states), as a continued state replaces it; else None."""
+        return None if not self._superseded else self._superseded.pop(key, None)
 
     def _extend_states(self, units, keys, hits):
         """A request state that begins with a whole cached one (a growing agent trace or chat history): its new tokens
@@ -1623,7 +1629,6 @@ class GDNGraphBackend(GraphBackend):
                 continue
             if m != n or n >= len(root) or len(root) - n > self.CONTINUE_MAX:
                 continue
-            self.state_cache.prefix_hit()
             T, dt, dev = len(root) - n, self._dtype, self.dev
             kv = [tuple(torch.empty((1, H, T, D), dtype=dt, device=dev) for _ in "kv") for H, D in self.kv_shapes]
             st = [(torch.empty((1, *self.net.state_shape), dtype=torch.float32, device=dev),
@@ -1636,9 +1641,14 @@ class GDNGraphBackend(GraphBackend):
             except torch.OutOfMemoryError:
                 # its attention reads the cached keys through a dense mask (up to CONTINUE_MAX x the whole state): out
                 # of memory, the state runs again as without the cache (causal attention, no mask), instead of the
-                # request failing where it would pass without --state-cache-gb
+                # request failing where it would pass without --state-cache-gb. Not a prefix hit (get counted the
+                # miss), and the state computed again replaces the entry it extends, as a continued one does
                 del kv, st
+                if self._superseded is None:
+                    self._superseded = {}
+                self._superseded[key] = old
                 continue
+            self.state_cache.prefix_hit()
             new = ([(torch.cat([ke, kn[0]], 1), torch.cat([ve, vn[0]], 1)) for (ke, ve), (kn, vn) in zip(e[:na], kv)]
                    + [(s[0], c[0]) for s, c in st])
             self.state_cache.put(key, new, tokens=root, replaces=old)
@@ -1713,7 +1723,8 @@ class GDNGraphBackend(GraphBackend):
         if self.state_cache is not None and not cached:  # the roots computed here, as full-state checkpoints
             for r, key in enumerate(keys):
                 if key is not None and hits[r] is None:
-                    self.state_cache.put(key, self._entry(kv, st, r, P[r]), tokens=roots[r])
+                    self.state_cache.put(key, self._entry(kv, st, r, P[r]), tokens=roots[r],
+                                         replaces=self._replaced(key))
         rows, sel = [], []  # rows: (unit, token indices); sel: per readout (pass, row, column), in unit order
         for r, (leaf, reads) in enumerate(leaves):
             sel += [(1, r, c) if q is None else (2, len(rows) + q, c) for q, c in reads]
@@ -1807,7 +1818,7 @@ class GDNGraphBackend(GraphBackend):
             kv, st = self._fresh(1, P)
             h1 = net.forward(dev(torch.tensor([t[:P]])), dev(torch.tensor([P])), kv, st)[0]
             if key is not None and self.state_cache is not None:
-                self.state_cache.put(key, self._entry(kv, st, 0, P), tokens=t[:P])
+                self.state_cache.put(key, self._entry(kv, st, 0, P), tokens=t[:P], replaces=self._replaced(key))
             if last_root is not None:
                 last_root.update(root=rk, kv=kv, st=st, h1=h1)
         S = max(map(len, rows))

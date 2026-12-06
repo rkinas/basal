@@ -1144,3 +1144,26 @@ def test_the_qwen35_graph_engine_refuses_a_lane_by_name():
     be.dev = torch.device("cuda")
     with pytest.raises(ValueError, match="Qwen3.5 .Gated DeltaNet."):
         be.lane()
+
+
+def test_a_continuation_out_of_memory_counts_no_prefix_hit_and_replaces_the_entry_it_extends(monkeypatch, tmp_path):
+    """After the continuation's out-of-memory fallback the state runs again, but prefix_hits still counted a hit, and
+    the cached entry the new state extends stayed beside it. The fallback now counts no prefix hit (the lookup counted
+    the miss), and the state computed again replaces that entry, as a continued state does. Answers are unchanged."""
+    tiny_qwen35(tmp_path / "tiny")
+    plain = gdn_backend(monkeypatch, tmp_path / "tiny")
+    be = gdn_backend(monkeypatch, tmp_path / "tiny", state_cache_gb=0.01)
+    be.state_cache.BLOCK = 16
+    qs = lambda root: ([root + [20 + q, 30, 31] for q in range(3)], [[40, 41, 42]] * 3, len(root))  # noqa: E731
+    be.run_shared([qs(ROOT)])
+    before = be.state_cache.stats()
+
+    def oom(*a, **k):
+        raise torch.OutOfMemoryError("CUDA out of memory (test)")
+    monkeypatch.setattr(be.net, "forward_continue", oom)
+    longer = ROOT + [14, 15]
+    assert max_dp(be.run_shared([qs(longer)]), plain.run_shared([qs(longer)[:2]])) < 1e-5
+    after = be.state_cache.stats()
+    assert after["prefix_hits"] == before["prefix_hits"] and after["misses"] == before["misses"] + 1
+    assert list(be.state_cache.entries) == [be.state_cache.key(longer)]
+    assert not be._superseded
