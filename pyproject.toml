@@ -53,8 +53,9 @@ mlx = [  # Apple Silicon: --mode mlx / mlx-q8 (-MLX-8bit / -MLX-fp4 exports or b
 ]
 # --media on (basal-omni): images and audio. Gemma 4 image processing needs torchvision of the installed torch's build
 # (its CUDA); a version here cannot name a build, so install it with torch from the same index (docs/INSTALL.md) and this
-# extra keeps it
-media = ["pillow", "soundfile", "scipy", "torchvision"]
+# extra keeps it. Pillow 12.2 or later: it turns a TIFF by its orientation tag as it loads it, which basal/media.py
+# relies on (a palette, LA, 16-bit or float TIFF is converted before it is turned; checked on 12.2, 12.3 and 13.0)
+media = ["pillow>=12.2", "soundfile", "scipy", "torchvision"]
 gguf = ["llama-cpp-python>=0.3.36"]  # --mode gguf: a GGUF file in process (Metal, CUDA or CPU); 0.3.36: Gemma 4 (basal-omni) checked
 gguf-export = ["gguf>=0.19"]  # basal-export-gguf: GGUF with the Hugging Face tokenization (docs/GGUF.md)
 mcp = ["mcp>=2.3,<3"]  # basal-serve --mcp on (MCP at /mcp) and the basal-mcp stdio bridge, for agents
@@ -68,7 +69,7 @@ test = [
   "pytest", "pytest-xdist", "jsonschema", "mcp>=2.3,<3",
   "gguf>=0.19",  # tests/test_gguf_export.py (the gguf-export extra)
   "pypdf==6.21.2",  # tests/test_navtree_pdf.py (the pdf extra)
-  "pillow", "soundfile", "scipy",  # tests/test_media*.py: image and audio decoding (the media extra, without torchvision)
+  "pillow>=12.2", "soundfile", "scipy",  # tests/test_media*.py: image and audio decoding (the media extra, without torchvision)
   "mlx>=0.32; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
   "mlx-lm>=0.32; sys_platform == 'darwin' and platform_machine == 'arm64' and python_version >= '3.11'",
 ]

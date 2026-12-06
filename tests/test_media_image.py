@@ -259,6 +259,20 @@ def test_a_tiffs_orientation_is_applied_in_every_mode(mode):
     assert out.convert("L").getpixel((out.size[0] - 2, 2)) < 80 and out.convert("L").getpixel((2, 2)) > 150
 
 
+
+def test_the_media_extra_needs_a_pillow_that_turns_a_tiff_as_it_loads():
+    """basal/media.py converts a palette, LA, 16-bit or float TIFF before it reads the orientation; the orientation
+    survives because Pillow turns a TIFF as it loads it (TiffImageFile.load_end). The test above passes on Pillow 12.2,
+    12.3 and 13.0, so the media and test extras require 12.2 or later."""
+    import re
+    from pathlib import Path
+
+    import PIL
+    text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+    for extra in ("media", "test"):
+        assert '"pillow>=12.2"' in re.search(rf"^{extra} = \[(.*?)\]", text, re.S | re.M).group(1), extra
+    assert tuple(int(v) for v in PIL.__version__.split(".")[:2]) >= (12, 2)
+
 def test_a_damaged_exif_is_not_a_server_error():
     """exif_transpose rewrote the EXIF after turning the image, and a tag of the wrong type raised struct.error (not a
     ValueError: no 422). The image is turned without rewriting it."""
