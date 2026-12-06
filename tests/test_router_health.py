@@ -92,3 +92,31 @@ def test_models_asks_the_next_ready_replica_after_a_5xx():
         down = c.get("/v1/models")
     assert ok.status_code == 200 and ok.json() == {"models": [{"name": "m"}]}
     assert down.status_code == 503 and down.json() == {"error": "stalled"}  # (none answers: the last 5xx)
+
+
+def test_a_replica_given_with_a_trailing_slash_becomes_ready():
+    """--replicas http://host:8000/ was asked for its health at "//health" (404), and was never ready."""
+    asked = []
+
+    def handler(req):
+        asked.append(req.url.path)
+        return httpx.Response(200 if req.url.path == "/health" else 404, json={"status": "ok"})
+    rt = R.Router(["http://r0:8000/"], transport=httpx.MockTransport(handler), escalate=["http://big/"], below=0.5,
+                  routes={"cyrillic": ["http://ru/"]})
+    asyncio.run(rt.poll())
+    assert rt.ready == {"http://r0:8000", "http://big", "http://ru"} and set(asked) == {"/health"}
+
+
+def test_replica_credentials_stay_out_of_metrics_and_error_bodies():
+    def handler(req):
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        raise httpx.ReadTimeout("", request=req)
+    url = "http://user:s3cret@r0:8000"
+    rt = R.Router([url], transport=httpx.MockTransport(handler), timeout=1.0)
+    with TestClient(R.app(rt, poll_s=60)) as c:
+        asyncio.run(rt.poll())
+        r = c.post("/v1/systemone", json={"state": "s", "questions": {"q": {}}})
+        metrics = c.get("/metrics").text
+    assert r.status_code == 504 and "s3cret" not in r.text and "user" not in r.text and "http://r0:8000" in r.text
+    assert "s3cret" not in metrics and 'replica="http://r0:8000"' in metrics

@@ -440,7 +440,8 @@ def main(argv=None):
                                              "hosts that start MCP servers as local processes")
     ap.add_argument("--url", default="http://127.0.0.1:8000", help="the basal server (basal-serve)")
     ap.add_argument("--model", help="the model id to ask on a server with several models")
-    ap.add_argument("--api-key", default=None, help="Bearer API key")
+    from .cli import add_api_key
+    add_api_key(ap)  # (--api-key, default $BASAL_API_KEY as every other client: it was only the flag)
     ap.add_argument("--timeout", type=float, default=60.0, help="seconds per request")
     ap.add_argument("--tree", default=None, metavar="TREE.jsonl",
                     help="also the tools navigate and read_page over this basal-navigate tree (basal-navigate build)")

@@ -375,3 +375,25 @@ def test_the_stdio_bridge_answers_every_line_it_cannot_read():
     errors = [(m["id"], m["error"]["code"]) for m in got if "error" in m]
     assert errors == [(7, -32700), (None, -32700), (8, -32600)], got
     assert got[0]["id"] == 1 and "result" in got[0] and got[-1] == {"jsonrpc": "2.0", "id": 9, "result": {}}
+
+
+def test_bridge_takes_the_api_key_from_basal_api_key(monkeypatch):
+    """Every other basal client reads $BASAL_API_KEY (which keeps the key out of the process list); basal-mcp took
+    only --api-key, so a bridge to a server with --api-keys got 401 without it."""
+    seen = {}
+
+    def remote(url, timeout, model=None, api_key=None):
+        seen["remote"] = api_key
+
+    def model_name(url, api_key=None):
+        seen["model_name"] = api_key
+        return "m"
+    monkeypatch.setenv("BASAL_API_KEY", "from-env")
+    monkeypatch.setattr(sys, "argv", ["basal-mcp"])
+    monkeypatch.setattr(mcp_server, "available", lambda: None)
+    monkeypatch.setattr(mcp_server, "remote", remote)
+    monkeypatch.setattr(mcp_server, "model_name", model_name)
+    monkeypatch.setattr(mcp_server, "build", lambda decide, model, **kw: None)
+    monkeypatch.setattr(mcp_server, "serve_stdio", lambda server: None)
+    mcp_server.main()
+    assert seen == {"remote": "from-env", "model_name": "from-env"}

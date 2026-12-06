@@ -1225,3 +1225,24 @@ def test_invalid_escalation_keeps_first_answer(content):
         asyncio.run(rt.poll())
         r = client.post("/v1/systemone", json={"state": "doc", "questions": {"q": {"type": "choice"}}})
     assert r.status_code == 200 and r.json()["answers"]["q"]["answered_by"] == "first"
+
+
+@posix
+def test_stopping_does_not_signal_a_process_that_took_a_reaped_replicas_pid():
+    """A replica reaped before stop() (it died; the router saw it end): its pid may be another process's by then, whose
+    own group got the SIGTERM and the SIGKILL."""
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True)
+    try:
+        class Reaped:  # (the replica's Popen after its exit was reaped, its pid now the other process's)
+            pid, returncode = other.pid, 0
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+        R.Replicas([Reaped()]).stop(timeout=0)
+        assert other.poll() is None
+    finally:
+        other.kill()
+        other.wait()

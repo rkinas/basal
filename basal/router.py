@@ -124,6 +124,7 @@ import time
 from .metrics import prometheus
 from .request import (MAX_BODY_BYTES, RequestError, error_object, is_multipart, limit_body, named_options, parse_body,
                       read_multipart, text_of)
+from .signals import end_group
 from .trace import _f as fmt, routed, skipped as skip_trace
 
 LOAD_FACTOR = 1.25
@@ -587,13 +588,16 @@ class Router:
         per replica of replicas); max_per_key: one API key's (--max-requests-per-key; None: no cap of its own);
         prefix_affinity, state_holders: --prefix-affinity, --state-holders (off: routed as before 3.0)."""
         import httpx
+        # (a URL given with a trailing "/": its /health was asked at "//health", and the replica was never ready)
+        replicas = [u.rstrip("/") for u in replicas]
         self.max_requests = MAX_REQUESTS * max(1, len(replicas)) if max_requests is None else max_requests
         self.max_per_key = max_per_key
         self.in_flight, self.by_key = 0, {}  # decision requests the router holds, and per API key name
         self.overloaded = dict.fromkeys(LIMITS, 0)
-        levels = [(list(u), b) for u, b in (levels if levels is not None else [(escalate, below)]) if u]
+        levels = [([x.rstrip("/") for x in u], b) for u, b in (levels if levels is not None else [(escalate, below)])
+                  if u]
         self.levels = [(f"level:{k}", b) for k, (_, b) in enumerate(levels, start=2)]  # (level k's pool, k - 1's threshold)
-        blend = [(list(u), w) for u, w in (blend or []) if u]
+        blend = [([x.rstrip("/") for x in u], w) for u, w in (blend or []) if u]
         self.blends = [(f"blend:{k}", w) for k, (_, w) in enumerate(blend, start=2)]
         self.blend_weight = blend_weight
         self.blended = {}
@@ -601,7 +605,7 @@ class Router:
         self.fallback_counts = {k: 0 for k in FALLBACK_RESULTS}
         self.pools = {"main": list(replicas), **{f"level:{k}": u for k, (u, _) in enumerate(levels, start=2)},
                       **{f"blend:{k}": u for k, (u, _) in enumerate(blend, start=2)},
-                      **{f"script:{k}": list(v) for k, v in (routes or {}).items()}}
+                      **{f"script:{k}": [x.rstrip("/") for x in v] for k, v in (routes or {}).items()}}
         self.replicas = list(dict.fromkeys(u for urls in self.pools.values() for u in urls))
         self.rings = {name: Ring(urls) for name, urls in self.pools.items() if urls}
         self.ring = self.rings.get("main")
@@ -1108,7 +1112,7 @@ class Router:
             if isinstance(block, Denied):  # (the key the request came with: its answer is the replica's 401 / 403)
                 return block, None
             if block is UNREAD:
-                return ("rules_mismatch", f"replica {r} does not report its decision rules (GET /v1/models): every "
+                return ("rules_mismatch", f"replica {shown(r)} does not report its decision rules (GET /v1/models): every "
                                           "replica must be basal-serve 3.0 or later for a request that selects a "
                                           "rule"), None
             seen.add(None if not isinstance(block, dict) else (block.get("id"), block.get("sha256")))
@@ -1172,12 +1176,12 @@ class Router:
                 self.set_unready(r)  # deadline was slow (a large rank request): the replica stays in rotation
             what = "connecting" if isinstance(e, httpx.ConnectTimeout) else \
                 f"after {self.timeout:g} s" if self.timeout is not None else f"({type(e).__name__})"
-            body = error_object(path, 504, f"replica {r}: timed out {what}")
+            body = error_object(path, 504, f"replica {shown(r)}: timed out {what}")
             return 504, json.dumps(body).encode(), "application/json"
         except Exception as e:  # noqa: BLE001
             self.failed[r] += 1
             self.set_unready(r)
-            return 502, json.dumps(error_object(path, 502, f"replica {r}: {type(e).__name__}")).encode(), \
+            return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}")).encode(), \
                 "application/json"
         finally:
             if not handed:
@@ -1190,15 +1194,15 @@ class Router:
     def metrics(self):
         return prometheus([
             ("basal_router_replica_ready", "1 when the replica answers /health with 200", "gauge",
-             [({"replica": r}, int(r in self.ready)) for r in self.replicas]),
+             [({"replica": shown(r)}, int(r in self.ready)) for r in self.replicas]),
             ("basal_router_in_flight", "requests the router has in flight at the replica", "gauge",
-             [({"replica": r}, self.load[r]) for r in self.replicas]),
+             [({"replica": shown(r)}, self.load[r]) for r in self.replicas]),
             ("basal_router_routed_total", "requests routed, by the state's hash or by load (held: to a replica that "
              "answered the same state, --state-holders; prefix: to the one that answered its beginning, "
              "--prefix-affinity)", "counter",
-             [({"replica": r, "by": how}, n) for (r, how), n in self.routed.items()]),
+             [({"replica": shown(r), "by": how}, n) for (r, how), n in self.routed.items()]),
             ("basal_router_failed_total", "requests the replica answered with 5xx or not at all", "counter",
-             [({"replica": r}, n) for r, n in self.failed.items()]),
+             [({"replica": shown(r)}, n) for r, n in self.failed.items()]),
             ("basal_router_requests_in_flight", "decision requests the router holds, from before their body is read to "
              f"their answer (--max-requests {self.max_requests})", "gauge", [({}, self.in_flight)]),
             ("basal_router_overloaded_total", "requests answered 503 OVERLOADED, by the limit that refused them "
@@ -1220,6 +1224,13 @@ class Router:
                  "counter", [({"models": str(k)}, n) for k, n in sorted(self.blended.items())])] if self.blends else [])
             + ([("basal_router_script_total", "requests by the script of their state (--route)", "counter",
                  [({"script": k}, n) for k, n in sorted(self.scripts.items())])] if self.scripts else []))
+
+
+def shown(url):
+    """A replica's URL as GET /metrics and the clients' error bodies show it: without a user, password, query or
+    fragment (a replica's credentials in its URL were in both)."""
+    from .ui import redact
+    return redact("url", url)
 
 
 def overloaded_body(path, e):
@@ -1416,14 +1427,10 @@ class Replicas:
 
 
 def _end_group(p, hard=False):
-    """SIGTERM (hard: SIGKILL) to a replica's process group; without process groups (Windows) to the replica."""
-    try:
-        if hasattr(os, "killpg"):
-            os.killpg(p.pid, signal.SIGKILL if hard else signal.SIGTERM)
-        elif p.poll() is None:
-            p.kill() if hard else p.terminate()
-    except (ProcessLookupError, PermissionError):
-        pass
+    """SIGTERM (hard: SIGKILL) to a replica's process group; without process groups (Windows) to the replica. For a
+    replica already reaped, not when another process has taken its pid since (signals.end_group): the group of the
+    pid's new owner got the signal."""
+    end_group(p, hard)
 
 
 def _death_signal():
