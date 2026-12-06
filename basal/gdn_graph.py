@@ -413,7 +413,12 @@ def _varlen_sdpa(q, k, v, cu, scale, layer=0, impl=None):
 # (On the RTX PRO 6000 Blackwell the three configs of chunk_fwd_kernel_o timed within 0.4% of each other, and its BK
 # 64 and 128 give other probabilities: before its table, pico's cold starts there landed in one of three answer sets.)
 FLA_CONFIGS = Path(__file__).parent / "fla_configs.json"
-FLA_PINNED = None  # what fla_pin did in this process: "pinned" (a recorded table), "kept" (an earlier start's), "timed"
+# what fla_pin did in this process (the ready line, /ui): "pinned" (every fla kernel from a recorded table), "kept"
+# (every one from an earlier start's picks), "timed" (none). When the table holds only some of fla's kernels: "pinned 7
+# of 30, the others timed if launched" (a kernel outside a recorded table is timed at its first launch, in every
+# start) or "kept 7 of 30, the others timed and kept if launched" (kept for the next start). Most of fla's kernels are
+# never launched by basal's passes, so "the others" are timed only if one of them is.
+FLA_PINNED = None
 
 
 def _fla_autotuners():
@@ -528,7 +533,8 @@ def fla_pin(path=None):
     """Give fla's autotuners the recorded configs of this GPU (see FLA_CONFIGS; a prepared start-up's own table replaces
     it, prepared.load) -> the number of kernels pinned (FLA_PINNED says from where). Only the kernels in the table are
     pinned: a kernel the recording never launched has no measured config (its first candidate may not even fit the
-    GPU), so it autotunes as without a table. A GPU without a recorded table takes the picks an earlier start on this
+    GPU), so it autotunes as without a table, at its first launch in every start (FLA_PINNED then says how many of
+    fla's kernels were pinned, not "pinned"). A GPU without a recorded table takes the picks an earlier start on this
     machine kept (kept_fla_configs); the kernels still timed keep theirs there for the next start, so a restart answers
     as the first start did (they were timed anew at every start: another restart could round differently). Triton's
     own autotune cache could not do this: its directory followed TRITON_CACHE_DIR, which Inductor set only in a start
@@ -560,7 +566,9 @@ def fla_pin(path=None):
             n += 1
         elif keep is not None:
             _keep(t, tuners, keep)
-    FLA_PINNED = "timed" if not n else "kept" if keep is not None else "pinned"
+    FLA_PINNED = ("timed" if not n else ("kept" if keep is not None else "pinned") if n == len(tuners) else
+                  f"kept {n} of {len(tuners)}, the others timed and kept if launched" if keep is not None else
+                  f"pinned {n} of {len(tuners)}, the others timed if launched")
     return n
 
 

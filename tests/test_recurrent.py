@@ -723,6 +723,8 @@ def test_fla_pin_pins_only_the_recorded_kernels(monkeypatch, tmp_path):
         default=dict(kwargs={"BT": 64}, **launch), keys=[[[64, "torch.bfloat16"], dict(kwargs={"BT": 32}, **launch)]])})
     (tmp_path / "fla.json").write_text(json.dumps(table), encoding="utf-8")
     assert gdn_module.fla_pin(tmp_path / "fla.json") == 1
+    # (the ready line said "pinned" while the other kernel is timed anew at every start)
+    assert gdn_module.FLA_PINNED == "pinned 1 of 2, the others timed if launched"
     assert recorded.cache[(64, "torch.bfloat16")].kwargs == {"BT": 32}
     assert recorded.cache[(128, "torch.float32")].kwargs == {"BT": 64}  # (any other key: the kernel's default)
     assert other.cache == {} and (64, "torch.bfloat16") not in other.cache  # timed at its first launch, as fla does
@@ -800,7 +802,8 @@ def test_a_gpu_without_a_table_keeps_its_first_start(monkeypatch, tmp_path):
         [[256, "torch.bfloat16"], dict(kwargs={"BT": 64}, num_warps=4, num_stages=2, num_ctas=1, maxnreg=None)]]
     again = fake_fla(monkeypatch, "GPU Z", ["fla.ops.k", "fla.ops.j"], home=home)  # (the restart)
     again["fla.ops.k"].picks[(128, "torch.bfloat16")] = 32  # (what timing would pick this time)
-    assert gdn_module.fla_pin(tmp_path / "none.json") == 1 and gdn_module.FLA_PINNED == "kept"
+    assert gdn_module.fla_pin(tmp_path / "none.json") == 1  # (fla.ops.j was never launched: timed now, then kept)
+    assert gdn_module.FLA_PINNED == "kept 1 of 2, the others timed and kept if launched"
     assert again["fla.ops.k"].run((128, "torch.bfloat16")).kwargs == {"BT": 16}  # the first start's, not timed again
     again["fla.ops.j"].run((8, "torch.float32"))  # a kernel the first start never launched: timed, and kept too
     table = json.loads(kept.read_text())["kernels"]
@@ -949,7 +952,8 @@ def test_shipped_fla_configs_pin_the_gated_gpus(monkeypatch, tmp_path, gpu):
     H100 80 GB, and the RTX PRO 6000 Blackwell, where pico's cold starts had landed in one of three answer sets):
     nothing is timed, so every start has the same configs. A kernel outside the table is timed as fla does."""
     tuners = fake_fla(monkeypatch, gpu, PASS_KERNELS + ["fla.ops.other_kernel"], home=tmp_path)
-    assert gdn_module.fla_pin() == len(PASS_KERNELS) and gdn_module.FLA_PINNED == "pinned"
+    assert gdn_module.fla_pin() == len(PASS_KERNELS)  # (every kernel the passes launch; the other one only if launched)
+    assert gdn_module.FLA_PINNED == f"pinned {len(PASS_KERNELS)} of {len(PASS_KERNELS) + 1}, the others timed if launched"
     assert all(isinstance(tuners[n].cache, gdn_module._PinnedCache) for n in PASS_KERNELS)
     assert tuners["fla.ops.other_kernel"].cache == {}
 
