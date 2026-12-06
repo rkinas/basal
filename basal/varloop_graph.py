@@ -1366,7 +1366,8 @@ def _select_workset_indices(
     sal_boost = sal_boost.masked_fill(in_suf, 1e30)
     sal_boost.scatter_(1, ro_q, 1e31)
 
-    w_idx = sal_boost.topk(M_target, dim=-1).indices.sort(dim=-1).values  # [B, M_target]
+    # [B, M_target]; equal scores go to the lower position, so a row selects the same tokens whatever its padding
+    w_idx = v67.top_positions(sal_boost, M_target)
     new_ro = torch.searchsorted(w_idx, ro_q) if ro is not None else None
     return w_idx, new_ro
 
@@ -2366,9 +2367,10 @@ class VarLoopGemma4Graph:
                 )
         h_core_1 = h
 
-        # 3. Select Working Set W_idx [B, M]
+        # 3. Select Working Set W_idx [B, M] (each row among its own positions: the padding after them is left out)
+        act_hi = v67.active_end(L, ro, twl)
         if ws_v2:
-            sal_1 = v67.score_salience_v2(q_sal, k_sal, ro=ro, span_dilate=True)
+            sal_1 = v67.score_salience_v2(q_sal, k_sal, ro=ro, span_dilate=True, act_hi=act_hi)
             w_idx, sub_ro = v67.select_w_idx_from_sal(sal_1, L, w_suf, k_top, ro=ro, twl=twl)
         else:
             sal_1 = None
@@ -2441,9 +2443,10 @@ class VarLoopGemma4Graph:
             if pass_idx < T - 1:
                 hist_full.append(full_hcore.clone())
                 if ws_v2 and q_sub_last is not None and sal_1 is not None:
-                    sal_p = v67.score_salience_v2(q_sub_last, core_kv[last_global_cj][0], ro=sub_ro, span_dilate=True)
-                    s1_n = (sal_1 - sal_1.mean(dim=-1, keepdim=True)) / sal_1.std(dim=-1, keepdim=True).clamp_min(1e-5)
-                    sp_n = (sal_p - sal_p.mean(dim=-1, keepdim=True)) / sal_p.std(dim=-1, keepdim=True).clamp_min(1e-5)
+                    sal_p = v67.score_salience_v2(q_sub_last, core_kv[last_global_cj][0], ro=sub_ro, span_dilate=True,
+                                                  act_hi=act_hi)
+                    s1_n = v67.zscore_rows(sal_1, act_hi)
+                    sp_n = v67.zscore_rows(sal_p, act_hi)
                     w_idx, sub_ro = v67.select_w_idx_from_sal(0.45 * s1_n + 0.55 * sp_n, L, w_suf, k_top, ro=ro, twl=twl)
 
         w_exp_fin = w_idx[:, :, None].expand(B, M_q, D)
@@ -2668,8 +2671,11 @@ class VarLoopGemma4Graph:
             else:
                 idx_d = need_d.nonzero(as_tuple=False).squeeze(-1)
                 tw_d = twl[idx_d] if twl is not None else None
+                # (each row selects among its own positions: the padding after them is left out)
+                hi_d = v67.active_end(L_ws, ro[idx_d], tw_d)
                 if ws_v2:
-                    sal_1d = v67.score_salience_v2(q_sal[idx_d], k_sal[idx_d], ro=ro[idx_d], span_dilate=True)
+                    sal_1d = v67.score_salience_v2(q_sal[idx_d], k_sal[idx_d], ro=ro[idx_d], span_dilate=True,
+                                                   act_hi=hi_d)
                     w_idx, s_ro = v67.select_w_idx_from_sal(sal_1d, L_ws, w_suf, k_top, ro=ro[idx_d], twl=tw_d)
                 else:
                     sal_1d = None
@@ -2727,9 +2733,9 @@ class VarLoopGemma4Graph:
                     if p_i < T - 1:
                         hist_d.append(f_hc.clone())
                         if ws_v2 and q_sl is not None and sal_1d is not None:
-                            sp = v67.score_salience_v2(q_sl, ckv_d[last_g][0], ro=s_ro, span_dilate=True)
-                            s1n = (sal_1d - sal_1d.mean(-1, keepdim=True)) / sal_1d.std(-1, keepdim=True).clamp_min(1e-5)
-                            spn = (sp - sp.mean(-1, keepdim=True)) / sp.std(-1, keepdim=True).clamp_min(1e-5)
+                            sp = v67.score_salience_v2(q_sl, ckv_d[last_g][0], ro=s_ro, span_dilate=True, act_hi=hi_d)
+                            s1n = v67.zscore_rows(sal_1d, hi_d)
+                            spn = v67.zscore_rows(sp, hi_d)
                             w_idx, s_ro = v67.select_w_idx_from_sal(0.45 * s1n + 0.55 * spn, L_ws, w_suf, k_top, ro=ro[idx_d], twl=tw_d)
                 if self.contrast_omega > 0.0:
                     f_hc = vl.apply_loopcd_hidden(

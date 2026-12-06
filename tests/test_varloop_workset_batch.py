@@ -1,0 +1,287 @@
+"""WorkSet v2 (basal-cortex 1.0's second pass over a prompt of more than 512 tokens) selects the same tokens for a row
+alone, right-padded, and batched with rows of other lengths, so its pass count and its answer do not depend on the
+padding or on its batch mates; an unpadded row selects what it selected before.
+
+The fixture is a dense, two-way tiny Gemma 4 looped model with a V6 controller and a core gate that sends every row
+to the second pass. Its rows of 540 and 632 tokens reproduced the defect: alone the first row's answer was code 20
+(0.504552), beside the 632-token row code 121 (code 20 at 0.499159), one selected token exchanged."""
+from __future__ import annotations
+
+import copy
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from basal import v6v7_ext as v67
+from basal import varloop_graph as vg
+from basal.readout import CodeReadout
+from tests import test_varloop as tv
+from tests.test_varloop_cortex import _write_tiny_core_gate, _write_tiny_v6_controller
+
+LIDS = [20, 121]
+
+
+@pytest.fixture(scope="module")
+def cortex_dense(tmp_path_factory):
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path_factory.mktemp("ws"), n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False  # (WorkSet runs on dense models only)
+    _write_tiny_v6_controller(md, D=64)
+    _write_tiny_core_gate(md, D=64, bias_logit=-3.0)  # P(pass 1 correct) = 0.047 < 0.88: every row takes pass 2
+    return md, model
+
+
+def _rows():
+    g = torch.Generator().manual_seed(411)
+    return [torch.randint(1, 100, (n,), generator=g).tolist() for n in (540, 632, 600, 900, 1400)]
+
+
+def _batch(rows, width=None):
+    """Right-padded ids, readouts at each row's last token and two-way limits there (as GraphBackend sends them)."""
+    L = width or max(map(len, rows))
+    ids = torch.tensor([r + [0] * (L - len(r)) for r in rows])
+    last = torch.tensor([len(r) - 1 for r in rows])
+    return ids, last[:, None], last
+
+
+def _graph(md, model, T, **kw):
+    return vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=T, merge=True, **kw)
+
+
+class _Spy:
+    """Records every working set selected (the indices of each row, per selection)."""
+
+    def __init__(self, monkeypatch):
+        self.calls = []
+        real = v67.select_w_idx_from_sal
+
+        def spy(*a, **k):
+            out = real(*a, **k)
+            self.calls.append(out[0].clone())
+            return out
+        monkeypatch.setattr(v67, "select_w_idx_from_sal", spy)
+
+    def take(self):
+        out, self.calls = self.calls, []
+        return out
+
+
+def _cases():
+    """(subject, name, rows, width, the subject's row) for two subjects, each alone first: right-padded alone, beside a
+    longer row (either order), and in a batch of three lengths. The 540-token row has equal scores across the cut of
+    its first selection; the 900-token row, padded far, shows the normalisation of the later selection (three passes)."""
+    r1, r2, r3, r4, r5 = _rows()
+    return [
+        (540, "alone", [r1], None, 0),
+        (540, "right-padded", [r1], 632, 0),
+        (540, "beside a longer row", [r1, r2], None, 0),
+        (540, "after a longer row", [r2, r1], None, 1),
+        (540, "three lengths", [r3, r1, r2], None, 1),
+        (900, "alone", [r4], None, 0),
+        (900, "right-padded", [r4], 1400, 0),
+        (900, "beside a longer row", [r4, r5], None, 0),
+        (900, "three lengths", [r5, r1, r4], None, 2),
+    ]
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_workset_row_independent_of_padding_and_batch_mates_with_exit(cortex_dense, monkeypatch, T):
+    """forward_with_exit (the serving path: core gate, WorkSet, contrast step, pass-1 guard)."""
+    md, model = cortex_dense
+    g = _graph(md, model, T)
+    assert g.rt_cfg.workset and g.exit_tau == 0.88 and not g._has_moe
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    spy = _Spy(monkeypatch)
+    refs = {}
+    for subject, name, rows, width, k in _cases():
+        ids, ro, twl = _batch(rows, width)
+        _, p, passes = g.forward_with_exit(ids, ro, readout, [LIDS] * len(rows), twl=twl)
+        sel = [w[k] for w in spy.take()]  # all rows go deep, in order
+        assert len(sel) == T - 1  # one selection per pass after the first
+        got = (sel, p[k], int(passes[k]))
+        ref = refs.setdefault(subject, got)
+        name = f"{subject} tokens, {name}"
+        for a, b in zip(ref[0], got[0]):
+            assert torch.equal(a, b), f"{name}: {sorted(set(a.tolist()) ^ set(b.tolist()))} exchanged"
+        assert got[2] == ref[2] == T, name
+        assert int(got[1].argmax()) == int(ref[1].argmax()), name
+        assert torch.allclose(got[1], ref[1], atol=1e-5, rtol=0), f"{name}: {got[1].tolist()} vs {ref[1].tolist()}"
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_workset_row_independent_of_padding_and_batch_mates_fixed_passes(cortex_dense, monkeypatch, T):
+    """forward (every row takes every pass: --varloop-exit-tau off without the pass-1 guard)."""
+    md, model = cortex_dense
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0")
+    g = _graph(md, model, T, exit_tau="off")
+    assert g.exit_tau is None and not g.needs_readout_for_guard
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    spy = _Spy(monkeypatch)
+    refs = {}
+    for subject, name, rows, width, k in _cases():
+        ids, ro, twl = _batch(rows, width)
+        h = g.forward(ids, ro=ro, twl=twl)[:, 0]
+        sel = [w[k] for w in spy.take()]
+        assert len(sel) == T - 1
+        rw, ci, pm = readout.rows([LIDS] * len(rows))
+        p = CodeReadout.probs_of(readout.logits(h, rw), ci, pm)[k]
+        ref = refs.setdefault(subject, (sel, p))
+        name = f"{subject} tokens, {name}"
+        for a, b in zip(ref[0], sel):
+            assert torch.equal(a, b), f"{name}: {sorted(set(a.tolist()) ^ set(b.tolist()))} exchanged"
+        assert int(p.argmax()) == int(ref[1].argmax()), name
+        assert torch.allclose(p, ref[1], atol=1e-5, rtol=0), f"{name}: {p.tolist()} vs {ref[1].tolist()}"
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_short_row_beside_a_long_row_takes_all_its_tokens(cortex_dense, T):
+    """A row of 512 tokens or fewer reads every token again alone (no working set). Beside a longer row, or padded past
+    512, it takes the WorkSet path with all its tokens selected: the same maths through other kernels, so its answer
+    agrees to rounding."""
+    md, model = cortex_dense
+    g = _graph(md, model, T)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    r1, r2 = _rows()[:2]
+    short = r1[:300]
+    ids, ro, twl = _batch([short])
+    _, alone, passes = g.forward_with_exit(ids, ro, readout, [LIDS], twl=twl)
+    assert g.last_exit_stats["mode"] == "core_gate" and int(passes[0]) == T
+    for rows, width, k in (([short, r2], None, 0), ([short], 632, 0), ([r2, short], None, 1)):
+        ids, ro, twl = _batch(rows, width)
+        _, p, passes = g.forward_with_exit(ids, ro, readout, [LIDS] * len(rows), twl=twl)
+        assert g.last_exit_stats["mode"] == "core_gate_workset" and int(passes[k]) == T
+        assert torch.allclose(p[k], alone[0], atol=1e-5, rtol=0), f"{p[k].tolist()} vs {alone[0].tolist()}"
+
+
+def test_workset_row_independent_of_batch_mates_in_graph_backend(cortex_dense):
+    """The served answer of GraphBackend.run_shared, alone and in a request with a longer question."""
+    from basal.engine import GraphBackend
+
+    md, model = cortex_dense
+    g = _graph(md, model, 2)
+    be = object.__new__(GraphBackend)
+    be._init_packing(torch.device("cpu"), shared=False)
+    be.model, be.varloop_graph, be.llama, be.gemma, be.llama_flat = model, g, None, None, False
+    be.pb, be.stream, be.softcap, be.head = None, None, g.softcap, model.get_output_embeddings().weight.detach()
+    be._v6v7_op, be.state_cache = True, None
+    be.PLAIN_LENS, be.BATCHES, be.TOKEN_BUDGET, be.SHARE_SPLIT_ROOTS = (1024, 2048), (1, 2, 4), 1 << 20, False
+    be.two_way = {"max_record": 1 << 20, "max_prompt": 1 << 20}
+    be.encode = lambda ps: [list(p) for p in ps]
+    be.tok = type("T", (), {"pad_token_id": 0})()
+    r1, r2 = _rows()[:2]
+    alone = torch.tensor(be.run_shared([([r1], [LIDS])])[0][0])
+    batched = torch.tensor(be.run_shared([([r1, r2], [LIDS, LIDS])])[0][0])
+    assert int(alone.argmax()) == int(batched.argmax()) == 0  # code 20 (0.504552 alone)
+    assert torch.allclose(alone, batched, atol=1e-5, rtol=0), f"{alone.tolist()} vs {batched.tolist()}"
+
+
+# -- an unpadded row selects what it selected before -----------------------------------------------------------------
+# The code before the fix, verbatim except for topk: CUDA's topk (the device WorkSet serves on) takes, among the
+# scores equal to the k-th value, the first in index order (aten/src/ATen/native/cuda/TensorTopK.cu, gatherTopK and the
+# multi-block gather: "we have to choose the first seen set"); _cuda_topk is that rule, written independently of the
+# fix. CPU topk settles such ties arbitrarily, so on the CPU an unpadded row's selection changes where the k-th value
+# is shared by tokens on both sides of the cut, and only there.
+
+def _cuda_topk(x, k):
+    kth = torch.sort(x, dim=-1, descending=True).values[:, k - 1: k]
+    gt, eq = x > kth, x == kth
+    take = gt | (eq & (eq.cumsum(-1) <= k - gt.sum(-1, keepdim=True)))
+    return take.nonzero()[:, 1].view(x.shape[0], k)
+
+
+def _prefix_score(q_last, k_last, ro=None, span_dilate=True, act_hi=None):
+    B, Hq, Lq, D = q_last.shape
+    Hkv = k_last.shape[1]
+    grp = Hq // Hkv
+    if ro is not None:
+        ro_q = ro.clamp(0, Lq - 1)
+        q_ro = q_last.gather(2, ro_q[:, None, :, None].expand(B, Hq, ro_q.shape[1], D))
+    else:
+        q_ro = q_last[:, :, -1:, :]
+    q_grp = q_ro.view(B, Hkv, grp, q_ro.shape[2], D).float()
+    sal = torch.einsum("bhgrd,bhld->bhgrl", q_grp, k_last.float()).amax(dim=(1, 2, 3))
+    if span_dilate and sal.shape[1] >= 3:
+        sal = F.max_pool1d(sal[:, None, :], kernel_size=3, stride=1, padding=1)[:, 0, :]
+    return sal
+
+
+def _prefix_zscore(sal, act_hi=None):
+    return (sal - sal.mean(dim=-1, keepdim=True)) / sal.std(dim=-1, keepdim=True).clamp_min(1e-5)
+
+
+def _prefix_select(sal, L, w_suffix, k_topk, ro=None, twl=None):
+    B = sal.shape[0]
+    dev = sal.device
+    M_target = min(L, w_suffix + k_topk)
+    ro_q = ro.clamp(0, L - 1) if ro is not None else torch.full((B, 1), L - 1, dtype=torch.long, device=dev)
+    pos_all = torch.arange(L, device=dev)[None].expand(B, L)
+    r_max = ro_q.amax(dim=1, keepdim=True)
+    suf_lo = (r_max - w_suffix + 1).clamp(min=0)
+    sal_boost = sal.clone()
+    act_hi = r_max
+    if twl is not None:
+        act_hi = torch.maximum(act_hi, twl[:, None].clamp(max=L - 1))
+    sal_boost = sal_boost.masked_fill(pos_all > act_hi, -1e30)
+    sal_boost = sal_boost.masked_fill((pos_all >= suf_lo) & (pos_all <= r_max), 1e30)
+    sal_boost.scatter_(1, ro_q, 1e31)
+    w_idx = _cuda_topk(sal_boost, M_target).sort(dim=-1).values
+    new_ro = torch.searchsorted(w_idx, ro_q) if ro is not None else None
+    return w_idx, new_ro
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_workset_unpadded_rows_bit_exact_with_the_code_before_the_fix(cortex_dense, monkeypatch, T):
+    md, model = cortex_dense
+    g = _graph(md, model, T)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    for row in _rows()[:4]:
+        ids, ro, twl = _batch([row])
+        new = g.forward_with_exit(ids, ro, readout, [LIDS], twl=twl)
+        new_fixed = g.forward(ids, ro=ro, twl=twl)
+        with monkeypatch.context() as m:
+            m.setattr(v67, "score_salience_v2", _prefix_score)
+            m.setattr(v67, "zscore_rows", _prefix_zscore)
+            m.setattr(v67, "select_w_idx_from_sal", _prefix_select)
+            old = g.forward_with_exit(ids, ro, readout, [LIDS], twl=twl)
+            old_fixed = g.forward(ids, ro=ro, twl=twl)
+        for a, b in zip(new, old):
+            assert torch.equal(a, b), f"{len(row)} tokens: {a} vs {b}"
+        assert torch.equal(new_fixed, old_fixed)
+
+
+def test_top_positions_settles_ties_by_position_as_cuda_topk():
+    g = torch.Generator().manual_seed(5)
+    for _ in range(50):
+        L = int(torch.randint(520, 3000, (1,), generator=g))
+        x = torch.randn(3, L, generator=g)
+        x = F.max_pool1d(x[:, None], 3, 1, 1)[:, 0]  # (pooling makes runs of equal scores)
+        k = int(torch.randint(1, L, (1,), generator=g))
+        assert torch.equal(v67.top_positions(x, k), _cuda_topk(x, k))
+    x = torch.tensor([[1.0, 3.0, 2.0, 3.0, 3.0, 0.0]])
+    assert v67.top_positions(x, 2).tolist() == [[1, 3]]  # the two first of the three 3.0s
+
+
+def test_salience_and_zscore_of_a_padded_row_equal_the_row_alone():
+    torch.manual_seed(7)
+    B, Hq, Hkv, L, D, n = 2, 4, 2, 50, 16, 37
+    q, k = torch.randn(B, Hq, L, D), torch.randn(B, Hkv, L, D)
+    k[0, :, n:] *= 100.0  # padding keys that would outscore every real token
+    ro = torch.tensor([[n - 1], [L - 1]])
+    hi = v67.active_end(L, ro, torch.tensor([n - 1, L - 1]))
+    assert hi.tolist() == [n - 1, L - 1]
+    sal = v67.score_salience_v2(q, k, ro=ro, act_hi=hi)
+    alone = v67.score_salience_v2(q[:1, :, :n].contiguous(), k[:1, :, :n].contiguous(), ro=ro[:1])
+    # the last real token is pooled over its real neighbours only (the einsum's last bits depend on the width)
+    assert torch.allclose(sal[0, :n], alone[0], atol=1e-5, rtol=0)
+    assert float(v67.score_salience_v2(q, k, ro=ro)[0, n - 1]) > 10 * float(alone[0].max())  # (before)
+    assert torch.isinf(sal[0, n + 1:]).all()
+    assert torch.equal(sal[1], v67.score_salience_v2(q, k, ro=ro)[1])  # an unpadded row: as before
+    # the normalisation of a padded row is that of its slice alone, bit for bit; unpadded rows are as before
+    s = torch.randn(3, L)
+    hi = torch.tensor([n - 1, L - 1, 20])
+    z = v67.zscore_rows(s, hi)
+    for b, h in enumerate(hi.tolist()):
+        assert torch.equal(z[b, : h + 1], _prefix_zscore(s[b: b + 1, : h + 1].clone())[0])
+        assert torch.isinf(z[b, h + 1:]).all()
+    assert torch.equal(v67.zscore_rows(s, torch.full((3,), L - 1)), _prefix_zscore(s))

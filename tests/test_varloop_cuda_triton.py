@@ -251,3 +251,69 @@ def test_u1_a16_weight_fingerprint_identical_cpu_and_cuda(tmp_path, monkeypatch)
     g_cpu = vg.VarLoopGemma4Graph(model_cpu, md, num_passes=2, merge=True)
     g_gpu = vg.VarLoopGemma4Graph(model_gpu, md, num_passes=2, merge=True)
     assert g_cpu.u1_a16_stats["weight_fingerprint"] == g_gpu.u1_a16_stats["weight_fingerprint"]
+
+
+@pytest.mark.parametrize("L", [600, 4096, 20480])
+@pytest.mark.parametrize("B", [1, 3])
+def test_workset_top_positions_select_what_cuda_topk_selected(L, B):
+    """WorkSet's working set settles equal scores by position (v6v7_ext.top_positions); on CUDA that is the set topk
+    returned before the fix, ties included (the single-block gather below 20k tokens, the multi-block one above), so an
+    unpadded row's working set, and its answer, are unchanged on the GPU."""
+    from basal import v6v7_ext as v67
+
+    g = torch.Generator(device="cuda").manual_seed(L + B)
+    x = torch.randn(B, L, device="cuda", generator=g)
+    x = F.max_pool1d(x[:, None], 3, 1, 1)[:, 0]  # (runs of equal scores, as the span dilation makes)
+    x[:, L - 256:] = 1e30
+    x[:, L - 1] = 1e31
+    for k in (512, min(L - 1, 2048)):
+        y = x.clone()
+        kth = y.topk(k, dim=-1).values[:, -1:]
+        below = y < kth
+        pick = below & (below.cumsum(-1) % 2 == 1)  # every other unselected position of each row
+        y = torch.where(pick, kth, y)  # more copies of the k-th value than places left
+        old = y.topk(k, dim=-1).indices.sort(dim=-1).values
+        assert torch.equal(v67.top_positions(y, k), old)
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_workset_row_independent_of_padding_and_batch_mates_cuda(tmp_path, T):
+    """tests/test_varloop_workset_batch.py's check on the GPU (fp32): a row selects the same tokens and takes the same
+    passes alone, right-padded and beside longer rows; its answer agrees to rounding."""
+    import copy
+
+    from basal import v6v7_ext as v67
+    from basal import varloop_graph as vg
+    from basal.readout import CodeReadout
+    from tests import test_varloop as tv
+    from tests import test_varloop_workset_batch as wb
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    wb._write_tiny_v6_controller(md, D=64)
+    wb._write_tiny_core_gate(md, D=64, bias_logit=-3.0)
+    model = copy.deepcopy(model).cuda()
+    g = vg.VarLoopGemma4Graph(model, md, num_passes=T, merge=True)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    calls, real = [], v67.select_w_idx_from_sal
+
+    def spy(*a, **k):
+        out = real(*a, **k)
+        calls.append(out[0].clone())
+        return out
+    v67.select_w_idx_from_sal = spy
+    try:
+        refs = {}
+        for subject, name, rows, width, k in wb._cases():
+            ids, ro, twl = (t.cuda() for t in wb._batch(rows, width))
+            _, p, passes = g.forward_with_exit(ids, ro, readout, [wb.LIDS] * len(rows), twl=twl)
+            sel, calls[:] = [w[k] for w in calls], []
+            got = (sel, p[k], int(passes[k]))
+            ref = refs.setdefault(subject, got)
+            for a, b in zip(ref[0], got[0]):
+                assert torch.equal(a, b), f"{subject} tokens, {name}: {sorted(set(a.tolist()) ^ set(b.tolist()))}"
+            assert got[2] == ref[2] == T
+            assert torch.allclose(got[1], ref[1], atol=1e-4, rtol=0), f"{subject} tokens, {name}"
+    finally:
+        v67.select_w_idx_from_sal = real

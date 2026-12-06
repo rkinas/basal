@@ -239,13 +239,53 @@ class PackedV6V7Controller:
         return (mixed * (r_ref / r_mix)).to(h_core_p.dtype)
 
 
+def active_end(L: int, ro: torch.Tensor | None, twl: torch.Tensor | None = None) -> torch.Tensor | None:
+    """Each row's last real position `[B]`: its last readout, or its two-way limit when that is later. The engine pads
+    rows on the right to the batch's longest, so the positions after it are padding. None without readouts (every
+    position counts)."""
+    if ro is None:
+        return None
+    hi = ro.clamp(0, L - 1).amax(dim=1)
+    if twl is not None:
+        hi = torch.maximum(hi, twl.clamp(max=L - 1))
+    return hi
+
+
+def top_positions(scores: torch.Tensor, k: int) -> torch.Tensor:
+    """The `k` highest-scoring positions of each row of `scores [B, L]`, in ascending order. Equal scores are settled by
+    position, the lower first: every score above the k-th value, then the first positions holding the k-th value. This
+    is the set CUDA's topk returns (its gather kernel takes the k-th value's copies in index order), so on CUDA it
+    selects what topk selected before; CPU topk settles such ties arbitrarily, differently as the row's length
+    changes."""
+    order = torch.sort(scores, dim=-1, descending=True, stable=True).indices
+    return order[:, :k].sort(dim=-1).values
+
+
+def zscore_rows(sal: torch.Tensor, act_hi: torch.Tensor | None = None) -> torch.Tensor:
+    """(sal - mean) / std of each row, over the row's own positions 0..act_hi: the padding after them is left out of
+    the mean and the standard deviation (and set to -inf). A batch without padding is normalised as before, bit for
+    bit; a padded row is normalised exactly as its unpadded slice alone (one host sync for the lengths)."""
+    L = sal.shape[-1]
+    hi = None if act_hi is None else act_hi.tolist()
+    if hi is None or all(h >= L - 1 for h in hi):
+        return (sal - sal.mean(dim=-1, keepdim=True)) / sal.std(dim=-1, keepdim=True).clamp_min(1e-5)
+    out = torch.full_like(sal, float("-inf"))
+    for b, h in enumerate(hi):
+        x = sal[b, : h + 1].clone()[None]  # (a fresh tensor: the reduction runs as on the row alone)
+        out[b, : h + 1] = ((x - x.mean(dim=-1, keepdim=True)) / x.std(dim=-1, keepdim=True).clamp_min(1e-5))[0]
+    return out
+
+
 def score_salience_v2(
     q_last: torch.Tensor,
     k_last: torch.Tensor,
     ro: torch.Tensor | None = None,
     span_dilate: bool = True,
+    act_hi: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Compute `[B, L]` salience wrt readout queries `ro` with optional 3-token span max-pooling."""
+    """Compute `[B, L]` salience wrt readout queries `ro` with optional 3-token span max-pooling. With `act_hi`
+    (active_end) the padding after each row's last real position scores -inf before the pooling, so a row's last real
+    token is pooled over its real neighbours only, as when the row is alone (unpadded rows are unchanged)."""
     B, Hq, Lq, D = q_last.shape
     Hkv = k_last.shape[1]
     grp = Hq // Hkv
@@ -256,6 +296,9 @@ def score_salience_v2(
         q_ro = q_last[:, :, -1:, :]
     q_grp = q_ro.view(B, Hkv, grp, q_ro.shape[2], D).float()
     sal = torch.einsum("bhgrd,bhld->bhgrl", q_grp, k_last.float()).amax(dim=(1, 2, 3))
+    if act_hi is not None:
+        pos = torch.arange(sal.shape[1], device=sal.device)[None]
+        sal = sal.masked_fill(pos > act_hi[:, None], float("-inf"))
     if span_dilate and sal.shape[1] >= 3:
         sal = F.max_pool1d(sal[:, None, :], kernel_size=3, stride=1, padding=1)[:, 0, :]
     return sal
@@ -269,6 +312,10 @@ def select_w_idx_from_sal(
     ro: torch.Tensor | None = None,
     twl: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The working set of each row: its readouts, the `w_suffix` tokens up to them and the `k_topk` most salient of
+    the rest, among the row's own positions (active_end); equal scores go to the lower position (top_positions), so a
+    row selects the same tokens alone, right-padded or beside longer rows. A row shorter than the working set takes
+    all its tokens and, after them, padding that no real token attends to."""
     B = sal.shape[0]
     dev = sal.device
     M_target = min(L, w_suffix + k_topk)
@@ -283,6 +330,6 @@ def select_w_idx_from_sal(
     sal_boost = sal_boost.masked_fill(pos_all > act_hi, -1e30)
     sal_boost = sal_boost.masked_fill((pos_all >= suf_lo) & (pos_all <= r_max), 1e30)
     sal_boost.scatter_(1, ro_q, 1e31)
-    w_idx = sal_boost.topk(M_target, dim=-1).indices.sort(dim=-1).values
+    w_idx = top_positions(sal_boost, M_target)
     new_ro = torch.searchsorted(w_idx, ro_q) if ro is not None else None
     return w_idx, new_ro
