@@ -200,3 +200,23 @@ def test_a_rank_questions_requests_keep_the_client_requests_ids_and_name_their_p
     assert len(lines) == 3 and len({x["request_id"] for x in lines}) == 1 and {x["id"] for x in lines} == {"client-7"}
     assert sorted((x["rank"]["step"], x["rank"]["chunk"]) for x in lines if "rank" in x) == [("screen", 0),
                                                                                             ("screen", 1)]
+
+
+def test_a_think_log_write_that_fails_leaves_no_log_set_for_the_next_requests():
+    """The think server writes its line by setting self.log to its think log for the write. A write that raised left
+    it set, and every later request was logged twice (once by the base server, once by the think pass)."""
+    srv = Thinking([0.2, 0.8])
+
+    class Failing(Log):
+        def write(self, text):
+            if not self.lines and not getattr(self, "failed", False):
+                self.failed = True
+                raise OSError("disk full")
+            super().write(text)
+    srv.think_log = Failing()
+    body = {"state": "The invoice was paid twice.", "questions": {"parent": PARENT}}
+    with pytest.raises(OSError):
+        asyncio.run(srv._run(body))
+    assert srv.log is None
+    asyncio.run(srv._run(body))
+    assert len(srv.think_log.lines) == 1
