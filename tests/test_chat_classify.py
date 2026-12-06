@@ -399,3 +399,30 @@ def test_a_chat_body_is_converted_off_the_event_loop(monkeypatch):
     r = post(server(), chat_body())
     assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "1", r.text
     assert names and all(n.startswith("basal-read") for n in names), names
+
+
+def test_the_ui_counts_a_chat_classification_among_the_requests_it_has_seen():
+    """SF-M-05: --chat-classify on with --ui on: each chat completion was counted in the page's totals but never
+    recorded, so the page said "N of M requests seen" as if its ring had overflowed. It is recorded now."""
+    import json
+
+    import httpx
+
+    from basal.server import http_app, parser
+    from basal.ui import UI
+    srv = server()
+    a = parser().parse_args(["--ui", "on", "--chat-classify", "on"])
+    u = UI(srv, a, "fast", vars(parser().parse_args([])))
+    app = u.page(http_app(srv, "fast", ui=u))
+
+    async def go():
+        worker = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://basal") as c:
+                assert (await c.post("/v1/chat/completions", json=chat_body())).status_code == 200
+                return json.loads((await c.get("/ui/state")).content)["traffic"]
+        finally:
+            worker.cancel()
+    traffic = asyncio.run(go())
+    assert traffic["requests"] == traffic["seen"] == 1
+    assert [e["endpoint"] for e in traffic["endpoints"]] == ["/v1/chat/completions"]

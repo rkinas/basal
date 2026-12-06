@@ -462,8 +462,11 @@ class UI:
                                               f"({FULL_BYTES // 2**20} MiB of bodies and answers at most)",
                                      "code": "NOT_FOUND"}, status_code=404)
             return Response(data, media_type="application/json", headers={"Cache-Control": "no-store"})
+        # (--chat-classify on: its chat completions are decisions, counted in the totals, so recorded too: the page
+        # said "N of M requests seen" for each one; the chat server's of --chat are neither)
+        recorded = DECISIONS + (("/v1/chat/completions",) if getattr(self.srv, "chat_classify", False) else ())
         out = [Route(r.path, self.record(r.endpoint, r.path), methods=sorted(r.methods))
-               if isinstance(r, Route) and r.path in DECISIONS else r for r in routes]
+               if isinstance(r, Route) and r.path in recorded else r for r in routes]
         return out + [Route("/ui/state", state)] + ([Route("/ui/request/{rid:int}", one)] if self.bodies is not None else [])
 
     def request_json(self, rid, key=None):
