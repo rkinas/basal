@@ -282,3 +282,18 @@ def test_a_model_replaced_in_its_folder_starts_another_serving_configuration(tmp
     start(["c1"], "--dtype", "float32")
     out, rep = labelled_by_id(tmp_path, log, ["b1", "c1"], {"late": "yes"})
     assert sorted(out) == ["c1"] and len(rep["servings"]) == 3
+
+
+def test_a_null_gold_is_not_labelled_and_conflicts_with_no_label(tmp_path):
+    """A reviewer who leaves a question null has not labelled it (the labelled request leaves it out), yet the null
+    disagreed with another reviewer's label of the question: a conflict, so the label was dropped. By one id or the
+    request's two ids, the label is kept now; a label with only nulls labels nothing."""
+    log = [line("http-1", "a", own_id="body-1"), line("r2", "b")]
+    labels = [{"id": "http-1", "gold": {"late": None, "dept": "tech"}}, {"id": "body-1", "gold": {"late": "yes"}},
+              {"id": "r2", "gold": {"late": "no"}}, {"id": "r2", "gold": {"late": None, "dept": None}}]
+    out, rep = F.join(*files(tmp_path, log, labels))
+    assert rep["conflicts"] == []
+    assert [(r["id"], {q: v["gold"] for q, v in r["questions"].items()}) for r in out] == [
+        ("body-1", {"late": "yes", "dept": "tech"}), ("r2", {"late": "no"})]
+    out, rep = F.join(*files(tmp_path, log, [{"id": "r2", "gold": {"late": None}}]))
+    assert out == [] and rep["labels"] == 1 and rep["conflicts"] == []

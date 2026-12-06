@@ -102,8 +102,9 @@ def kept_lines(lines, serving):
 
 
 def read_labels(path):
-    """{id: (line, gold)}; a label with no id or no gold object is an error with its line; two labels of one id are
-    merged when they agree, and a question they disagree on is left out (returned in the conflicts)."""
+    """{id: (line, gold)}; a label with no id or no gold object is an error with its line; a question whose gold is
+    null is not labelled; two labels of one id are merged when they agree, and a question they disagree on is left
+    out (returned in the conflicts)."""
     labels, conflicts = OrderedDict(), set()
     for n, rec in records(path, objects=True):
         ident, gold = rec.get("id"), rec.get("gold")
@@ -112,8 +113,10 @@ def read_labels(path):
         if not isinstance(gold, dict) or not gold:
             raise JSONLError(f"{path}:{n}: a label needs \"gold\": {{question: answer, ...}}")
         key = str(ident)
+        gold = {q: v for q, v in gold.items() if v is not None}  # null: not labelled (labelled() leaves it out), so
+        # it neither conflicts with another label of the question nor takes its place
         if key not in labels:
-            labels[key] = (n, dict(gold))
+            labels[key] = (n, gold)
             continue
         first = labels[key][1]
         for q, v in gold.items():
