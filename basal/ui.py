@@ -20,6 +20,7 @@ import itertools
 import json
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -119,10 +120,13 @@ def redact(name, value):
     if "://" in value:
         try:
             u = urlsplit(value)
-            return urlunsplit((u.scheme, u.hostname + (f":{u.port}" if u.port else "") if u.hostname else "", u.path,
-                               "", ""))
+            if u.scheme and u.netloc:  # (the host as written: an IPv6 address keeps its brackets; no user, password,
+                return urlunsplit((u.scheme, u.netloc.rpartition("@")[2], u.path, "", ""))  # query or fragment)
         except ValueError:
             return "(set)"
+        # a URL inside another value (a=http://u:p@h/x): each URL's user, password, query and fragment go
+        value = re.sub(r"(://)[^/?#@\s]*@", r"\1", value)
+        return re.sub(r"(://[^?#\s,;]*)[?#][^\s,;]*", r"\1", value)
     return value
 
 

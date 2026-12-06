@@ -260,6 +260,9 @@ def test_redact():
     assert redact("long_tokens", 2048) == 2048 and redact("reread_max_tokens", 2048) == 2048
     assert redact("auto_band", [0.2, 0.8]) == [0.2, 0.8] and redact("x", float("nan")) == "nan"
     assert redact("think_url", "https://u:p@h/v1#frag") == "https://h/v1"
+    # an IPv6 host kept its port but lost its brackets; a URL inside another value kept its password
+    assert redact("think_url", "http://u:p@[::1]:8000/v1?k=1") == "http://[::1]:8000/v1"
+    assert redact("extra", "a=http://u:p@h/x?token=t,b=https://g/y") == "a=http://h/x,b=https://g/y"
     m = redact("model", Path("/models/m"))
     assert isinstance(m, str) and Path(m).as_posix() == "/models/m" and redact("calibration", None) is None
 
