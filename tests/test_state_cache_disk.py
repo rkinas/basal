@@ -10,6 +10,7 @@ import os
 import random
 import stat
 import struct
+import time
 
 import pytest
 import torch
@@ -724,19 +725,69 @@ def other_signature(model_dir, root):
 
 def test_the_budget_covers_the_other_signature_directories(model_dir, tmp_path, capsys):
     """Directories of another signature that no server holds are counted at start-up, and while DIR is over the
-    budget their files unused for OTHERS_AGE (7 days) are removed, oldest first; recent ones stay, and so do the
-    directory and its lock file. One line totals them."""
+    budget their files are removed, oldest first, however recent (an upgrade or another option set left them: this
+    server never reads them); the directory and its lock file stay. One line totals them."""
     root = tmp_path / "states"
     old_dir, files = other_signature(model_dir, root)
-    week = state_disk.DiskTier.OTHERS_AGE
-    for i, f in enumerate(files[:2]):  # (the two oldest unused for more than a week)
-        os.utime(f, (f.stat().st_atime, f.stat().st_mtime - week - 100 + i))
+    now = time.time()
+    for i, f in enumerate(files):  # (distinct times, the oldest first; all recent)
+        os.utime(f, (now - 100 + i, now - 100 + i))
+    sizes = [f.stat().st_size for f in files]
     capsys.readouterr()
-    engine(model_dir, root, disk_gb=1e-9)  # (no room at all: everything old enough goes)
+    engine(model_dir, root, disk_gb=(sum(sizes) - sizes[0] // 2) / 2 ** 30)  # (room for all but half the oldest)
     err = capsys.readouterr().err
-    assert "1 other signature directory" in err and "unused for 7 days removed" in err
-    assert [f.exists() for f in files] == [False, False, True]
+    assert "1 other signature directory" in err and "counted in --state-cache-disk-gb" in err
+    assert [f.exists() for f in files] == [False, True, True]
     assert old_dir.is_dir() and (old_dir / state_disk.LOCK).exists()
+
+
+def _filled(root, signature, sizes, keyfn):
+    """A tier of `signature` under root with one state per entry of sizes (tokens), each written in turn."""
+    d = state_disk.DiskTier(root, 1 << 30, signature, keyfn, lambda t: [], lambda n, kv: None)
+    for n in sizes:
+        t = list(range(1, n + 1))
+        assert d.save(keyfn(t), [(torch.ones(1, n, 4), torch.ones(1, n, 4))], t)
+        d.flush()
+    return d
+
+
+def test_other_signatures_files_go_before_this_servers_own_and_dir_stays_within_the_budget(tmp_path, small_arena):
+    """--state-cache-disk-gb bounds all of DIR. A stopped server's files of another signature counted at start-up
+    (here recent ones) were never removed, so DIR stayed over the budget: they now go first, oldest first, whenever
+    this server stores a state, and its own files stay while those last."""
+    keyfn, root = StateCache(1 << 20).key, tmp_path / "states"
+    a = _filled(root, "sig-a", (30, 31, 32), keyfn)
+    one = a.used // 3
+    old = sorted(a.root.glob("*/*" + state_disk.SUFFIX), key=lambda f: f.stat().st_mtime_ns)
+    a.close()
+    other = sum(f.stat().st_size for f in old)
+    b = state_disk.DiskTier(root, other + int(1.5 * one), "sig-b", keyfn, lambda t: [], lambda n, kv: None)
+    for n in (40, 41, 42):
+        t = list(range(1, n + 1))
+        assert b.save(keyfn(t), [(torch.ones(1, 30, 4), torch.ones(1, 30, 4))], t)
+        b.flush()
+    assert len(b.entries) == 3 and b.evictions == 0  # (its own states all kept)
+    assert [f.exists() for f in old] == [False, False, True]  # (the other signature's two oldest went)
+    b.close()
+    total = sum(f.stat().st_size for f in root.glob("*/*/*" + state_disk.SUFFIX))
+    assert total <= other + int(1.5 * one)
+
+
+def test_a_directory_another_server_holds_is_counted_and_never_touched(tmp_path, small_arena):
+    """Another server's directory (its lock held) counts in the budget as found at start-up and is never touched:
+    this server's own least recently used files go instead."""
+    keyfn, root = StateCache(1 << 20).key, tmp_path / "states"
+    a = _filled(root, "sig-a", (30, 31), keyfn)
+    one = a.used // 2
+    held = sorted(a.root.glob("*/*" + state_disk.SUFFIX))
+    b = state_disk.DiskTier(root, a.used + int(1.5 * one), "sig-b", keyfn, lambda t: [], lambda n, kv: None)
+    for n in (40, 41, 42):
+        t = list(range(1, n + 1))
+        b.save(keyfn(t), [(torch.ones(1, 30, 4), torch.ones(1, 30, 4))], t)
+        b.flush()
+    assert all(f.exists() for f in held) and len(b.entries) == 1 and b.evictions == 2
+    b.close()
+    a.close()
 
 
 def test_only_signature_directories_are_counted(model_dir, tmp_path):

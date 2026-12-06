@@ -512,13 +512,13 @@ the files, least recently used out first.
   (they go as other signatures' files do, below). To hash them, start-up reads every weight file once more, which
   takes about as long as reading the model from disk. A model copied again from a snapshot keeps its signature, so
   its states; a local model directory copied again gets a new one.
-- **The budget counts all of DIR, but other signatures' files go only when old.** At start-up a server counts the
-  files of other signatures (another model's files, version or setting: directories of 16 hex digits with a
-  `.basal-state-cache.lock` file; nothing else under DIR is looked at) and prints one line with their total. While
-  DIR is over `--state-cache-disk-gb`, it removes those of directories no running server holds that were not used
-  for 7 days (reading a file counts as a use), oldest first; a model stopped for a while keeps its recent states.
-  Recent files of other signatures, and those of directories another server holds, stay, so DIR can stay over the
-  budget. Directories and lock files are never removed.
+- **The budget counts all of DIR, other signatures' files first.** At start-up a server counts the files of other
+  signatures (another model's files, version or setting: directories of 16 hex digits with a
+  `.basal-state-cache.lock` file; nothing else under DIR is looked at) and prints one line with their total. Whenever
+  DIR is over `--state-cache-disk-gb`, the files of those no running server held at start-up go first, oldest first
+  (an upgrade or another option set left them; this server never reads them), and only then its own least recently
+  used states. A directory another server holds is counted as found at start-up and never touched, so two servers
+  sharing DIR should leave each other room. Directories and lock files are never removed.
 - **Clearing it.** Stop the server and delete DIR (or the one subdirectory of a signature); a server started with an
   empty DIR computes every state again.
 - **A full disk.** A write that fails (no space left, DIR removed), or would leave less than 1 GiB free on DIR's

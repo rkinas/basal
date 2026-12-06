@@ -19,8 +19,10 @@ server will use. What the tier checks, and only that:
   (a rolling restart: the old server writing what it queued), then starts without the tier, prints one line, and
   takes the tier once the other one stops (a rolling update that stops the old server only after the new one is up).
 - The budget covers all of DIR: at start-up, the other signature directories (16 hex digits, with a lock file) are
-  counted, and while DIR is over budget_bytes, files of those no server holds (their lock free) that were not used for
-  OTHERS_AGE are removed, oldest first; one line totals them. No directory or lock file is ever removed.
+  counted, and whenever DIR is over budget_bytes, files of those no server held at start-up (their lock free) go
+  first, oldest first, each removed only while its directory's lock is still free; then this tier's least recently
+  used files. A directory another server holds is counted as found at start-up, never touched; one line totals them.
+  No directory or lock file is ever removed.
 - Files: created 0600 (O_EXCL, no symlink followed), synced before they replace their name, the directory synced
   after (a filesystem that cannot sync a directory: one warning, the file kept); read only when opened without
   following a symlink and without blocking (a FIFO), and when the descriptor shows a regular file of this user, 0600
@@ -304,7 +306,6 @@ class DiskTier:
     QUEUE_BYTES = 2 << 30  # the pinned host arena of the states queued for writing
     RESERVE_BYTES = 1 << 30  # free space a write must leave on DIR's filesystem
     LOCK_WAIT = 60.0  # seconds a server waits for DIR's lock (a rolling restart) before starting without the tier
-    OTHERS_AGE = 7 * 86400  # seconds: files of another signature unused for longer may go for the budget of all of DIR
     SUBDIRS = "0123456789abcdef"
 
     def __init__(self, root, budget_bytes, signature, key, blocks, check, device="cpu", quiet=False):
@@ -351,6 +352,10 @@ class DiskTier:
             self.dirs[s] = private_dir(s, self.fd, str(self.root / s))
             self.fds.append(self.dirs[s])
         self.budget, self.used = int(budget_bytes), 0
+        # other signatures' files counted in the budget of all of DIR (_scan_others): their bytes, the part no
+        # eviction removes (directories a server holds), the files of the directories no server held (size,
+        # directory, subdirectory, name; oldest first) and those due for removal
+        self.others_bytes, self.others_fixed, self.others_free, self.others_trash = 0, 0, deque(), []
         self.entries, self.index, self.lock = OrderedDict(), {}, threading.Lock()  # key -> (size, tokens, blocks)
         self.loads = self.prefix_loads = self.writes = self.write_drops = self.errors = self.evictions = 0
         self.closed, self.pending, self.cancelled, self.oversize = False, set(), set(), False
@@ -366,7 +371,7 @@ class DiskTier:
         self.scan()
         try:
             self._scan_others()
-        except Exception as e:  # (housekeeping never fails start-up)
+        except Exception as e:  # (housekeeping never fails start-up; what was counted stays in the budget)
             print(f"basal: --state-cache-dir: the other signature directories under {self.base} were not counted "
                   f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
 
@@ -489,32 +494,32 @@ class DiskTier:
 
     def _scan_others(self):
         """The budget over all of DIR: the other signature directories (16 hex digits, with a lock file: another model's
-        files, version or setting) are counted, and, while DIR is over budget_bytes, files of those no server holds
-        (their lock free) that were not used for OTHERS_AGE (a read touches a file) are removed, oldest first. A
-        directory another server holds is counted, never touched; no lock file and no directory is ever removed.
-        One line totals them. A file or directory that cannot be read is skipped."""
-        others, held, files = 0, [], []
-        now = time.time()
-        try:
-            for entry in os.scandir(self.base_fd):
-                name = entry.name
-                try:
-                    if name == self.digest or len(name) != 16 or any(c not in "0123456789abcdef" for c in name) \
-                            or not entry.is_dir(follow_symlinks=False):
-                        continue
-                    fd = os.open(name, DIR_FLAGS, dir_fd=self.base_fd)
-                except OSError:
+        files, version or setting) are counted, and the files of those no server holds (their lock free) go first,
+        oldest first, whenever DIR is over budget_bytes (_evict; at once here, later by the writer). A directory
+        another server holds is counted, never touched; no lock file and no directory is ever removed. One line totals
+        them. A file or directory that cannot be read is skipped."""
+        others, files = 0, []
+        for entry in os.scandir(self.base_fd):
+            name = entry.name
+            try:
+                if name == self.digest or len(name) != 16 or any(c not in "0123456789abcdef" for c in name) \
+                        or not entry.is_dir(follow_symlinks=False):
                     continue
+                fd = os.open(name, DIR_FLAGS, dir_fd=self.base_fd)
+            except OSError:
+                continue
+            try:
                 try:
                     _owned(os.fstat(fd), name, stat.S_ISDIR)
                     lock = os.open(LOCK, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
                                    dir_fd=fd)  # (no lock file: not a signature directory)
                 except (OSError, Foreign):
-                    os.close(fd)
                     continue
+                try:
+                    free = _lock(lock, 0)
+                finally:
+                    os.close(lock)  # (released: a server may take it before a file of it goes, see _remove_other)
                 others += 1
-                free = _lock(lock, 0)
-                held.append((name, fd, lock, free))
                 for sub in self.SUBDIRS:
                     try:
                         sd = os.open(sub, DIR_FLAGS, dir_fd=fd)
@@ -532,37 +537,45 @@ class DiskTier:
                         pass
                     finally:
                         os.close(sd)
-            total = sum(x[1] for x in files)
-            over, removed = self.used + total - self.budget, 0
-            for mtime, size, name, sub, fname, free in sorted(files):
-                if over <= 0:
-                    break
-                if not free or now - mtime < self.OTHERS_AGE:
-                    continue
-                fd = next(h[1] for h in held if h[0] == name)
+            finally:
+                os.close(fd)
+        total = sum(x[1] for x in files)
+        with self.lock:
+            self.others_bytes = total
+            self.others_free = deque((size, name, sub, f) for _, size, name, sub, f, free in sorted(files) if free)
+            self.others_fixed = total - sum(e[0] for e in self.others_free)
+            self._evict()
+        self._empty_trash()
+        if others:
+            with self.lock:
+                removed = total - self.others_bytes
+            print(f"basal: --state-cache-dir: {others} other signature director{'y' if others == 1 else 'ies'} "
+                  f"(other model files, versions or settings) under {self.base} held {total / 2 ** 30:.2f} GB in "
+                  f"{len(files)} files, counted in --state-cache-disk-gb; {removed / 2 ** 30:.2f} GB of them removed, "
+                  "oldest first, to keep DIR within it", file=sys.stderr, flush=True)
+
+    def _remove_other(self, name, sub, fname):
+        """Removes a file of another signature directory while its lock is free (no server took it since start-up;
+        held for the unlink) -> whether the file is gone."""
+        fd = os.open(name, DIR_FLAGS, dir_fd=self.base_fd)
+        try:
+            _owned(os.fstat(fd), name, stat.S_ISDIR)
+            lock = os.open(LOCK, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), dir_fd=fd)
+            try:
+                if not _lock(lock, 0):
+                    return False
+                sd = os.open(sub, DIR_FLAGS, dir_fd=fd)
                 try:
-                    sd = os.open(sub, DIR_FLAGS, dir_fd=fd)
-                    try:
-                        os.unlink(fname, dir_fd=sd)
-                    finally:
-                        os.close(sd)
-                    over -= size
-                    removed += size
-                except OSError:
+                    os.unlink(fname, dir_fd=sd)
+                except FileNotFoundError:
                     pass
-            if others:
-                print(f"basal: --state-cache-dir: {others} other signature director{'y' if others == 1 else 'ies'} "
-                      f"(other model files, versions or settings) under {self.base} held {total / 2 ** 30:.2f} GB in "
-                      f"{len(files)} files; {removed / 2 ** 30:.2f} GB of files unused for "
-                      f"{self.OTHERS_AGE / 86400:.0f} days removed to keep DIR within --state-cache-disk-gb",
-                      file=sys.stderr, flush=True)
+                finally:
+                    os.close(sd)
+                return True
+            finally:
+                os.close(lock)
         finally:
-            for _, fd, lock, _ in held:
-                for x in (lock, fd):
-                    try:
-                        os.close(x)
-                    except OSError:
-                        pass
+            os.close(fd)
 
     def _add(self, key, size, tokens, blocks):
         """Indexes a file (lock held)."""
@@ -574,11 +587,18 @@ class DiskTier:
             self.index.setdefault(h, {})[key] = None
 
     def _evict(self):
-        """Least recently used files out of the index until the tier fits its budget (lock held; removed by the
-        writer)."""
-        while self.used > self.budget and self.entries:
-            self._forget(next(iter(self.entries)))
-            self.evictions += 1
+        """Files out until all of DIR fits the budget (lock held; removed by the writer): first the other signatures'
+        files of directories no server held at start-up, oldest first, then this tier's least recently used ones."""
+        while self.used + self.others_bytes > self.budget:
+            if self.others_free:
+                e = self.others_free.popleft()
+                self.others_bytes -= e[0]
+                self.others_trash.append(e)
+            elif self.entries:
+                self._forget(next(iter(self.entries)))
+                self.evictions += 1
+            else:
+                break
 
     def _forget(self, key, trash=True):
         """Takes an entry off the index, and (trash) its file onto the writer's trash (lock held: no I/O)."""
@@ -601,6 +621,7 @@ class DiskTier:
         with self.lock:
             keys, self.trash = self.trash, []
             touch, self.touch = self.touch, []
+            others, self.others_trash = self.others_trash, []
         for key in keys:
             try:
                 os.unlink(self._name(key), dir_fd=self._dir(key))
@@ -608,6 +629,15 @@ class DiskTier:
                 pass
             except OSError as e:
                 self.warn("removed", e)
+        for e in others:
+            try:
+                gone = self._remove_other(*e[1:])
+            except (OSError, Foreign):
+                gone = False
+            if not gone:  # (its directory taken by a server since start-up, or not removable: still counted)
+                with self.lock:
+                    self.others_bytes += e[0]
+                    self.others_fixed += e[0]
         for key in touch:
             try:
                 os.utime(self._name(key), dir_fd=self._dir(key), follow_symlinks=False)
@@ -681,7 +711,9 @@ class DiskTier:
                 if replaces is not None and replaces != key:
                     self.also.setdefault(key, set()).add(replaces)
                 return True
-            if size > self.budget:  # (written, it would be evicted at once: every time it is computed again)
+            if size > self.budget - self.others_fixed:
+                # (written, it would be evicted at once, every time it is computed again: the budget less the other
+                # signatures' files no eviction removes)
                 self.write_drops += 1
                 return False
             if self.queue.full():
