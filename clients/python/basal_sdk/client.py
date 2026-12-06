@@ -161,18 +161,21 @@ SIGNATURES = ((0, b"\x89PNG\r\n\x1a\n", "image/png"), (0, b"\xff\xd8\xff", "imag
               (0, b"MM\x00*", "image/tiff"), (8, b"WAVE", "audio/wav"), (0, b"fLaC", "audio/flac"),
               (0, b"OggS", "audio/ogg"), (0, b"ID3", "audio/mpeg"), (0, b"\xff\xfb", "audio/mpeg"),
               (0, b"\xff\xf3", "audio/mpeg"), (0, b"\xff\xf2", "audio/mpeg"))
+FTYP = {b"avif": "image/avif", b"avis": "image/avif", b"heic": "image/heic", b"heix": "image/heic", b"heim": "image/heic",
+        b"heis": "image/heic", b"hevc": "image/heic", b"hevx": "image/heic", b"mif1": "image/heif",
+        b"msf1": "image/heif"}  # the major brand of an ISO base media file ("ftyp" box) that is an AVIF or HEIF image
 
 
 def media_type(name, data):
     """The content type of a media file: image/... or audio/... from its file name, else from its first bytes (PNG,
-    JPEG, GIF, WebP, BMP, TIFF, WAV, FLAC, Ogg, MP3); None when neither tells."""
+    JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIF, WAV, FLAC, Ogg, MP3); None when neither tells."""
     guess = mimetypes.guess_type(name)[0] if name else None
     if guess and guess.split("/")[0] in ("image", "audio"):
         return guess
     for at, magic, ctype in SIGNATURES:
         if data[at:at + len(magic)] == magic and (at != 8 or data[:4] == b"RIFF"):
             return ctype
-    return None
+    return FTYP.get(data[8:12]) if data[4:8] == b"ftyp" else None
 
 
 def _media_part(n, item):
