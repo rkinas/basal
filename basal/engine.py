@@ -6390,7 +6390,14 @@ class LlamaCppBackend(_HTTPLetters):
 
     @staticmethod
     def parse(resp, ids):
-        first = resp["completion_probabilities"][0]
+        """/completion response -> log-probability of each code id at the first generated position."""
+        probs = resp.get("completion_probabilities") if isinstance(resp, dict) else None
+        if not probs or not isinstance(probs[0], dict) or "logprob" not in probs[0] or "id" not in probs[0]:
+            # (a llama-server without log-probabilities, or one of the older "probs" format: a bare KeyError before)
+            raise RuntimeError("llama-server returned no log-probabilities (\"completion_probabilities\" with \"id\" and "
+                               "\"logprob\" of /completion with n_probs): --mode llamacpp needs a llama-server version "
+                               "that returns them; update llama.cpp, or serve the GGUF file with --mode gguf")
+        first = probs[0]
         got = {int(x["id"]): float(x["logprob"]) for x in first.get("top_logprobs") or []}
         got.setdefault(int(first["id"]), float(first["logprob"]))
         return code_logprobs(got, [int(i) for i in ids], "llama.cpp")

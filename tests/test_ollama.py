@@ -104,6 +104,16 @@ def test_ollama_without_logprobs_says_what_to_do():
         OllamaBackend.parse({"response": "A", "done": True}, ["A", "B"])
 
 
+@pytest.mark.parametrize("resp", [{"content": "A", "stop": True},  # (no n_probs read: no probabilities)
+                                  {"completion_probabilities": []},
+                                  {"completion_probabilities": [{"content": "A", "probs": [{"tok_str": "A", "prob": 1.0}]}]}])
+def test_llama_server_without_logprobs_says_what_to_do(resp):
+    """A llama-server that returns no log-probabilities, or them in its older "probs" format, raised a bare KeyError
+    (or IndexError); now an error naming the cure, as for Ollama."""
+    with pytest.raises(RuntimeError, match="update llama.cpp"):
+        LlamaCppBackend.parse(resp, [10, 11])
+
+
 @pytest.mark.parametrize("parse, codes", [(OllamaBackend.parse, ["A", "B"]), (LlamaCppBackend.parse, [10, 11])])
 def test_a_reply_without_any_option_code_is_an_error_not_a_uniform_answer(parse, codes):
     """No option code among the engine's top tokens: every code got -1e9 and the softmax gave every option the same
