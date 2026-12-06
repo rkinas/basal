@@ -1162,12 +1162,15 @@ def varloop_mix_rmsnorm_mlp_rowfp8(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps=1e
 
 def rowfp8_mm(q: torch.Tensor, s: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor,
               bias: torch.Tensor | None, out_dtype: torch.dtype, m_orig: int, out_shape) -> torch.Tensor:
-    """Fast cuBLAS FP8 GEMM: q [Mp, K] e4m3, s [Mp, 1] fp32, w_q [N, K] e4m3, w_s [1, N] fp32 -> out_shape."""
+    """Fast cuBLAS FP8 GEMM: q [Mp, K] e4m3, s [Mp, 1] fp32, w_q [N, K] e4m3, w_s [1, N] fp32 -> out_shape.
+    Fast accumulation unless --fp8-accum full or --deterministic turned it off (engine.FP8_FAST_ACCUM), as in the
+    other engines' FP8 GEMMs."""
     if q.is_cuda:
+        from .engine import FP8_FAST_ACCUM
         y = torch._scaled_mm(
             q, w_q.t(), scale_a=s, scale_b=w_s,
             bias=None if bias is None else bias.to(out_dtype),
-            out_dtype=out_dtype, use_fast_accum=True)[:m_orig]
+            out_dtype=out_dtype, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig]
         return y.reshape(out_shape)
     y = (q[:m_orig].float() * s[:m_orig]) @ (w_q.float() * w_s.t()).t()
     if bias is not None:

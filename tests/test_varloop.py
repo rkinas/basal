@@ -900,6 +900,31 @@ def _moe_inputs(device, dtype, M=37, D=64, inter=48, E=16, K=4):
     return x, idx, w, (torch.randn(E, 2 * inter, D) * 0.1).to(device, dtype), (torch.randn(E, D, inter) * 0.1).to(device, dtype)
 
 
+def test_rowfp8_mm_follows_fp8_accum(monkeypatch):
+    """--fp8-accum full and --deterministic turn cuBLAS fast accumulation off (engine.FP8_FAST_ACCUM); the looped
+    models' row FP8 GEMM passed use_fast_accum=True whatever they set. (A stand-in for the CUDA operand: the call
+    is recorded on the CPU.)"""
+    from types import SimpleNamespace
+    from basal import engine
+    seen = []
+
+    def fake_scaled_mm(a, b, **kw):
+        seen.append(kw["use_fast_accum"])
+        return torch.zeros(4, 3, dtype=kw["out_dtype"])
+
+    monkeypatch.setattr(torch, "_scaled_mm", fake_scaled_mm)
+    q, s = SimpleNamespace(is_cuda=True), torch.ones(4, 1)
+    w_q, w_s = torch.zeros(3, 16), torch.ones(1, 3)
+    was = engine.FP8_FAST_ACCUM[0]
+    try:
+        for on in (True, False):
+            engine.set_fp8_fast_accum(on)
+            vk.rowfp8_mm(q, s, w_q, w_s, None, torch.bfloat16, 2, (2, 3))
+    finally:
+        engine.set_fp8_fast_accum(was)
+    assert seen == [True, False]
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_moe_fallback_answers_as_with_index_add(dtype):
     """The MoE fallback adds each expert's rows by reading, adding and writing back (a token picks an expert once):
