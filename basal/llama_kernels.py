@@ -15,12 +15,46 @@ Every op is registered via torch.library.triton_op on CUDA (zero torch.compile g
 deterministic fixed tiles) and has a PyTorch fallback on CPU / non-CUDA devices: the same maths, not the same bits
 everywhere (the RoPE and fused FP8 SwiGLU kernels keep fp32 where the fallback computes in the input dtype).
 """
+import threading
+
 import torch
 import torch.nn.functional as F
 
 E4M3 = torch.float8_e4m3fn
 FP8_MAX = 448.0
 _OPS = []
+_BUILD = threading.Lock()
+_BUILD_ERROR = []
+
+
+def _validate_rms(h, res, w, xs=None, name="add_rmsnorm"):
+    if h.ndim < 1:
+        raise ValueError(f"{name}: expected at least 1D tensor, got shape {tuple(h.shape)}")
+    D = h.shape[-1]
+    if w.numel() != D:
+        raise ValueError(f"{name}: weight numel {w.numel()} does not match hidden size {D}")
+    if res is not None and res.shape != h.shape:
+        raise ValueError(f"{name}: residual shape {tuple(res.shape)} does not match input shape {tuple(h.shape)}")
+    if xs is not None and xs.numel() != 1:
+        raise ValueError(f"{name}: expected scalar input scale (numel == 1), got shape {tuple(xs.shape)}")
+
+
+def _validate_rope(x, cos, sin, expected_width, D, name):
+    if x.ndim != 3:
+        raise ValueError(f"{name}: expected 3D tensor [B, L, {expected_width}], got shape {tuple(x.shape)}")
+    if D < 2 or D % 2 != 0:
+        raise ValueError(f"{name}: head_dim D must be even and >= 2, got {D}")
+    if x.shape[2] != expected_width:
+        raise ValueError(f"{name}: expected width {expected_width}, got {x.shape[2]}")
+    if cos.shape[-1] != D or sin.shape[-1] != D:
+        raise ValueError(f"{name}: expected cos/sin last dim {D}, got {cos.shape[-1]} and {sin.shape[-1]}")
+
+
+def _validate_swiglu(gu, xs=None, name="swiglu"):
+    if gu.ndim < 1 or gu.shape[-1] % 2 != 0:
+        raise ValueError(f"{name}: expected even last dimension 2*I, got shape {tuple(gu.shape)}")
+    if xs is not None and xs.numel() != 1:
+        raise ValueError(f"{name}: expected scalar input scale (numel == 1), got shape {tuple(xs.shape)}")
 
 
 def _rms_ref(x, w, eps):
@@ -92,24 +126,28 @@ def _build():
         tot_h = (H + 2 * HKV) if HAS_Q else (2 * HKV)
         base = row * tot_h * D + hi.to(tl.int64) * D
         if HAS_Q and hi < H:
-            c = tl.load(COS_ptr + row * D + offs).to(tl.float32)
-            s = tl.load(SIN_ptr + row * D + offs).to(tl.float32)
+            c1 = tl.load(COS_ptr + row * D + offs).to(tl.float32)
+            c2 = tl.load(COS_ptr + row * D + HALF + offs).to(tl.float32)
+            s1 = tl.load(SIN_ptr + row * D + offs).to(tl.float32)
+            s2 = tl.load(SIN_ptr + row * D + HALF + offs).to(tl.float32)
             x1 = tl.load(QKV_ptr + base + offs).to(tl.float32)
             x2 = tl.load(QKV_ptr + base + HALF + offs).to(tl.float32)
-            y1 = (x1 * c - x2 * s).to(Q_ptr.dtype.element_ty)
-            y2 = (x2 * c + x1 * s).to(Q_ptr.dtype.element_ty)
+            y1 = (x1 * c1 - x2 * s1).to(Q_ptr.dtype.element_ty)
+            y2 = (x2 * c2 + x1 * s2).to(Q_ptr.dtype.element_ty)
             qbase = row * H * D + hi.to(tl.int64) * D
             tl.store(Q_ptr + qbase + offs, y1)
             tl.store(Q_ptr + qbase + HALF + offs, y2)
         else:
             kh = (hi - H) if HAS_Q else hi
             if kh < HKV:
-                c = tl.load(COS_ptr + row * D + offs).to(tl.float32)
-                s = tl.load(SIN_ptr + row * D + offs).to(tl.float32)
+                c1 = tl.load(COS_ptr + row * D + offs).to(tl.float32)
+                c2 = tl.load(COS_ptr + row * D + HALF + offs).to(tl.float32)
+                s1 = tl.load(SIN_ptr + row * D + offs).to(tl.float32)
+                s2 = tl.load(SIN_ptr + row * D + HALF + offs).to(tl.float32)
                 x1 = tl.load(QKV_ptr + base + offs).to(tl.float32)
                 x2 = tl.load(QKV_ptr + base + HALF + offs).to(tl.float32)
-                y1 = (x1 * c - x2 * s).to(K_ptr.dtype.element_ty)
-                y2 = (x2 * c + x1 * s).to(K_ptr.dtype.element_ty)
+                y1 = (x1 * c1 - x2 * s1).to(K_ptr.dtype.element_ty)
+                y2 = (x2 * c2 + x1 * s2).to(K_ptr.dtype.element_ty)
                 kbase = row * HKV * D + kh.to(tl.int64) * D
                 tl.store(K_ptr + kbase + offs, y1)
                 tl.store(K_ptr + kbase + HALF + offs, y2)
@@ -127,12 +165,14 @@ def _build():
         hi = tl.program_id(1)
         offs = tl.arange(0, HALF)
         base = row * H * D + hi.to(tl.int64) * D
-        c = tl.load(COS_ptr + row * D + offs).to(tl.float32)
-        s = tl.load(SIN_ptr + row * D + offs).to(tl.float32)
+        c1 = tl.load(COS_ptr + row * D + offs).to(tl.float32)
+        c2 = tl.load(COS_ptr + row * D + HALF + offs).to(tl.float32)
+        s1 = tl.load(SIN_ptr + row * D + offs).to(tl.float32)
+        s2 = tl.load(SIN_ptr + row * D + HALF + offs).to(tl.float32)
         x1 = tl.load(Q_ptr + base + offs).to(tl.float32)
         x2 = tl.load(Q_ptr + base + HALF + offs).to(tl.float32)
-        tl.store(QO_ptr + base + offs, (x1 * c - x2 * s).to(QO_ptr.dtype.element_ty))
-        tl.store(QO_ptr + base + HALF + offs, (x2 * c + x1 * s).to(QO_ptr.dtype.element_ty))
+        tl.store(QO_ptr + base + offs, (x1 * c1 - x2 * s1).to(QO_ptr.dtype.element_ty))
+        tl.store(QO_ptr + base + HALF + offs, (x2 * c2 + x1 * s2).to(QO_ptr.dtype.element_ty))
 
     @triton.jit
     def _swiglu_k(GU_ptr, Y_ptr, M, I, BLOCK: tl.constexpr):
@@ -179,12 +219,13 @@ def _build():
 
     @triton_op("basal::llama_rmsnorm", mutates_args=())
     def op_rms(h: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+        _validate_rms(h, None, w, name="basal::llama_rmsnorm")
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
         M = h2.shape[0]
         xo = torch.empty_like(h2)
-        if M:
+        if M and D:
             bd = triton.next_power_of_2(D)
             wrap_triton(_add_rms_k)[(M,)](h2, h2, w.contiguous(), h2, xo, M, D, eps,
                                           HAS_RES=False, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
@@ -193,6 +234,7 @@ def _build():
     @triton_op("basal::llama_add_rmsnorm", mutates_args=())
     def op_add_rms(h: torch.Tensor, res: torch.Tensor, w: torch.Tensor,
                    eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+        _validate_rms(h, res, w, name="basal::llama_add_rmsnorm")
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
@@ -200,7 +242,7 @@ def _build():
         r2 = res.reshape(-1, D).contiguous()
         ho = torch.empty_like(h2)
         xo = torch.empty_like(h2)
-        if M:
+        if M and D:
             bd = triton.next_power_of_2(D)
             wrap_triton(_add_rms_k)[(M,)](h2, r2, w.contiguous(), ho, xo, M, D, eps,
                                           HAS_RES=True, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
@@ -208,12 +250,13 @@ def _build():
 
     @triton_op("basal::llama_rmsnorm_fp8", mutates_args=())
     def op_rms_fp8(h: torch.Tensor, w: torch.Tensor, eps: float, xs: torch.Tensor) -> torch.Tensor:
+        _validate_rms(h, None, w, xs, name="basal::llama_rmsnorm_fp8")
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
         M = h2.shape[0]
         qo = torch.empty((M, D), dtype=E4M3, device=h.device)
-        if M:
+        if M and D:
             bd = triton.next_power_of_2(D)
             wrap_triton(_add_rms_fp8_k)[(M,)](h2, h2, w.contiguous(), h2, qo, xs, M, D, eps,
                                               HAS_RES=False, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
@@ -222,6 +265,7 @@ def _build():
     @triton_op("basal::llama_add_rmsnorm_fp8", mutates_args=())
     def op_add_rms_fp8(h: torch.Tensor, res: torch.Tensor, w: torch.Tensor,
                        eps: float, xs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        _validate_rms(h, res, w, xs, name="basal::llama_add_rmsnorm_fp8")
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
@@ -229,7 +273,7 @@ def _build():
         r2 = res.reshape(-1, D).contiguous()
         ho = torch.empty_like(h2)
         qo = torch.empty((M, D), dtype=E4M3, device=h.device)
-        if M:
+        if M and D:
             bd = triton.next_power_of_2(D)
             wrap_triton(_add_rms_fp8_k)[(M,)](h2, r2, w.contiguous(), ho, qo, xs, M, D, eps,
                                               HAS_RES=True, BLOCK_D=bd, num_warps=4 if bd <= 2048 else 8)
@@ -238,12 +282,15 @@ def _build():
     @triton_op("basal::llama_qkv_rope", mutates_args=())
     def op_qkv_rope(qkv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                     H: int, Hkv: int, D: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if D < 2 or (D & (D - 1)) != 0:
+            raise ValueError(f"basal::llama_qkv_rope: D must be a power of two >= 2, got {D}")
+        _validate_rope(qkv, cos, sin, (H + 2 * Hkv) * D, D, "basal::llama_qkv_rope")
         B, L, _ = qkv.shape
         M = B * L
         q = torch.empty((B, L, H, D), dtype=qkv.dtype, device=qkv.device)
         k = torch.empty((B, L, Hkv, D), dtype=qkv.dtype, device=qkv.device)
         v = torch.empty((B, L, Hkv, D), dtype=qkv.dtype, device=qkv.device)
-        if M:
+        if M and (H + 2 * Hkv):
             wrap_triton(_qkv_rope_k)[(M, H + 2 * Hkv)](
                 qkv.contiguous(), cos.contiguous(), sin.contiguous(), q, k, v,
                 M, H=H, HKV=Hkv, D=D, HALF=D // 2, HAS_Q=True, num_warps=2)
@@ -252,11 +299,14 @@ def _build():
     @triton_op("basal::llama_kv_rope", mutates_args=())
     def op_kv_rope(kv: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                    Hkv: int, D: int) -> tuple[torch.Tensor, torch.Tensor]:
+        if D < 2 or (D & (D - 1)) != 0:
+            raise ValueError(f"basal::llama_kv_rope: D must be a power of two >= 2, got {D}")
+        _validate_rope(kv, cos, sin, 2 * Hkv * D, D, "basal::llama_kv_rope")
         B, L, _ = kv.shape
         M = B * L
         k = torch.empty((B, L, Hkv, D), dtype=kv.dtype, device=kv.device)
         v = torch.empty((B, L, Hkv, D), dtype=kv.dtype, device=kv.device)
-        if M:
+        if M and Hkv:
             wrap_triton(_qkv_rope_k)[(M, 2 * Hkv)](
                 kv.contiguous(), cos.contiguous(), sin.contiguous(), k, k, v,
                 M, H=0, HKV=Hkv, D=D, HALF=D // 2, HAS_Q=False, num_warps=2)
@@ -265,10 +315,13 @@ def _build():
     @triton_op("basal::llama_q_rope", mutates_args=())
     def op_q_rope(q: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
                   H: int, D: int) -> torch.Tensor:
+        if D < 2 or (D & (D - 1)) != 0:
+            raise ValueError(f"basal::llama_q_rope: D must be a power of two >= 2, got {D}")
+        _validate_rope(q, cos, sin, H * D, D, "basal::llama_q_rope")
         B, L, _ = q.shape
         M = B * L
         qo = torch.empty((B, L, H, D), dtype=q.dtype, device=q.device)
-        if M:
+        if M and H:
             wrap_triton(_q_rope_k)[(M, H)](
                 q.contiguous(), cos.contiguous(), sin.contiguous(), qo,
                 M, H=H, D=D, HALF=D // 2, num_warps=2)
@@ -276,38 +329,43 @@ def _build():
 
     @triton_op("basal::llama_swiglu", mutates_args=())
     def op_swiglu(gu: torch.Tensor) -> torch.Tensor:
+        _validate_swiglu(gu, name="basal::llama_swiglu")
         shape = gu.shape
         I = shape[-1] // 2
         g2 = gu.reshape(-1, 2 * I).contiguous()
         M = g2.shape[0]
         y = torch.empty((M, I), dtype=gu.dtype, device=gu.device)
-        if M:
+        if M and I:
             blk = 256
             wrap_triton(_swiglu_k)[(M, triton.cdiv(I, blk))](g2, y, M, I, BLOCK=blk, num_warps=4)
         return y.reshape(*shape[:-1], I)
 
     @triton_op("basal::llama_swiglu_fp8", mutates_args=())
     def op_swiglu_fp8(gu: torch.Tensor, xs: torch.Tensor) -> torch.Tensor:
+        _validate_swiglu(gu, xs, name="basal::llama_swiglu_fp8")
         shape = gu.shape
         I = shape[-1] // 2
         g2 = gu.reshape(-1, 2 * I).contiguous()
         M = g2.shape[0]
         qo = torch.empty((M, I), dtype=E4M3, device=gu.device)
-        if M:
+        if M and I:
             blk = 256
             wrap_triton(_swiglu_fp8_k)[(M, triton.cdiv(I, blk))](g2, qo, xs, M, I, BLOCK=blk, num_warps=4)
         return qo.reshape(*shape[:-1], I)
 
     @triton_op("basal::llama_swiglu_fp8_block", mutates_args=())
     def op_swiglu_fp8_blk(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        _validate_swiglu(gu, name="basal::llama_swiglu_fp8_block")
         shape = gu.shape
         I = shape[-1] // 2
+        if I % 128 != 0:
+            raise ValueError(f"basal::llama_swiglu_fp8_block: intermediate size {I} must be a multiple of 128")
         g2 = gu.reshape(-1, 2 * I).contiguous()
         M = g2.shape[0]
         nb = I // 128
         qo = torch.empty((M, I), dtype=E4M3, device=gu.device)
         so = torch.empty((M, nb), dtype=torch.float32, device=gu.device)
-        if M:
+        if M and I:
             wrap_triton(_swiglu_fp8_blk_k)[(M, nb)](g2, qo, so, M, I, nb, num_warps=4)
         return qo.reshape(*shape[:-1], I), so
 
@@ -317,11 +375,22 @@ def _build():
 
 def prepare():
     if torch.cuda.is_available() and not _OPS:
-        _OPS.extend(_build())
+        with _BUILD:
+            if _BUILD_ERROR:
+                raise RuntimeError(
+                    f"the llama Triton kernels failed to build: {_BUILD_ERROR[0]!r} (restart the server once the "
+                    "cause is fixed)") from _BUILD_ERROR[0]
+            if not _OPS:
+                try:
+                    _OPS.extend(_build())
+                except Exception as exc:
+                    _BUILD_ERROR.append(exc)
+                    raise
 
 
 def add_rmsnorm(h, res, w, eps):
     """Fused residual add + RMSNorm -> (h_out, x_norm)."""
+    _validate_rms(h, res, w, name="add_rmsnorm")
     if h.is_cuda:
         prepare()
         if res is None:
@@ -333,6 +402,7 @@ def add_rmsnorm(h, res, w, eps):
 
 def add_rmsnorm_fp8(h, res, w, eps, xs):
     """Fused residual add + RMSNorm + static FP8 quantization -> (h_out, q_fp8)."""
+    _validate_rms(h, res, w, xs, name="add_rmsnorm_fp8")
     if h.is_cuda:
         prepare()
         if res is None:
@@ -353,7 +423,8 @@ def _rows(cos, sin, x):
 
 def qkv_rope(qkv, cos, sin, H, Hkv, D):
     """Merged QKV [B, L, (H + 2*Hkv)*D] -> rotated (q [B,L,H,D], k [B,L,Hkv,D], v [B,L,Hkv,D]) in NHD layout."""
-    if qkv.is_cuda and D % 2 == 0 and (D & (D - 1)) == 0:
+    _validate_rope(qkv, cos, sin, (H + 2 * Hkv) * D, D, "qkv_rope")
+    if qkv.is_cuda and D >= 2 and (D & (D - 1)) == 0:
         prepare()
         return torch.ops.basal.llama_qkv_rope(qkv, *_rows(cos, sin, qkv), H, Hkv, D)
     B, L, _ = qkv.shape
@@ -366,7 +437,8 @@ def qkv_rope(qkv, cos, sin, H, Hkv, D):
 
 def kv_rope(kv, cos, sin, Hkv, D):
     """Merged KV [B, L, 2*Hkv*D] -> rotated (k [B,L,Hkv,D], v [B,L,Hkv,D]) in NHD layout."""
-    if kv.is_cuda and D % 2 == 0 and (D & (D - 1)) == 0:
+    _validate_rope(kv, cos, sin, 2 * Hkv * D, D, "kv_rope")
+    if kv.is_cuda and D >= 2 and (D & (D - 1)) == 0:
         prepare()
         return torch.ops.basal.llama_kv_rope(kv, *_rows(cos, sin, kv), Hkv, D)
     B, L, _ = kv.shape
@@ -378,7 +450,8 @@ def kv_rope(kv, cos, sin, Hkv, D):
 
 def q_rope(q, cos, sin, H, D):
     """Q [B, L, H*D] -> rotated q [B, L, H, D] in NHD layout."""
-    if q.is_cuda and D % 2 == 0 and (D & (D - 1)) == 0:
+    _validate_rope(q, cos, sin, H * D, D, "q_rope")
+    if q.is_cuda and D >= 2 and (D & (D - 1)) == 0:
         prepare()
         return torch.ops.basal.llama_q_rope(q, *_rows(cos, sin, q), H, D)
     B, L, _ = q.shape
@@ -387,6 +460,7 @@ def q_rope(q, cos, sin, H, D):
 
 def swiglu(gu):
     """Merged gate_up [..., 2*I] -> silu(gate) * up [..., I]."""
+    _validate_swiglu(gu, name="swiglu")
     if gu.is_cuda:
         prepare()
         return torch.ops.basal.llama_swiglu(gu)
@@ -396,6 +470,7 @@ def swiglu(gu):
 
 def swiglu_fp8(gu, xs):
     """Merged gate_up [..., 2*I] -> static FP8 silu(gate) * up [..., I]."""
+    _validate_swiglu(gu, xs, name="swiglu_fp8")
     if gu.is_cuda:
         prepare()
         return torch.ops.basal.llama_swiglu_fp8(gu, xs)
@@ -406,6 +481,7 @@ def swiglu_fp8(gu, xs):
 
 def swiglu_fp8_block(gu):
     """Merged gate_up [..., 2*I] -> 1x128 block FP8 (q [..., I], scales [M, I/128])."""
+    _validate_swiglu(gu, name="swiglu_fp8_block")
     if gu.is_cuda and (gu.shape[-1] // 2) % 128 == 0:
         prepare()
         return torch.ops.basal.llama_swiglu_fp8_block(gu)
@@ -462,14 +538,22 @@ class LosslessMergedFP8Linear(torch.nn.Module):
         from .engine import FP8_FAST_ACCUM
         shape = q.shape
         q2 = q.reshape(-1, self.in_features)
+        m = q2.shape[0]
+        if m == 0:
+            return q.new_empty((*shape[:-1], self.out_features), dtype=out_dtype)
         if q2.is_cuda:
-            m = q2.shape[0]
             if m % 16:
                 q2 = F.pad(q2.view(torch.uint8), (0, 0, 0, -m % 16)).view(E4M3)
             sa = self.input_scale.reshape(1, 1).expand(q2.shape[0], 1).contiguous()
-            y = torch._scaled_mm(q2, self.weight.t(), scale_a=sa, scale_b=self.weight_scale_col,
-                                 bias=None if self.bias is None else self.bias.to(out_dtype), out_dtype=out_dtype,
-                                 use_fast_accum=FP8_FAST_ACCUM[0])[:m]
+            if out_dtype == torch.bfloat16:
+                y = torch._scaled_mm(q2, self.weight.t(), scale_a=sa, scale_b=self.weight_scale_col,
+                                     bias=None if self.bias is None else self.bias.to(out_dtype), out_dtype=out_dtype,
+                                     use_fast_accum=FP8_FAST_ACCUM[0])[:m]
+            else:
+                y = torch._scaled_mm(q2, self.weight.t(), scale_a=sa, scale_b=self.weight_scale_col,
+                                     out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m].to(out_dtype)
+                if self.bias is not None:
+                    y = y + self.bias.to(out_dtype)
         else:
             y = (q2.float() * self.input_scale) @ (self.weight.float() * self.weight_scale_col.t()).t()
             y = (y if self.bias is None else y + self.bias.float()).to(out_dtype)

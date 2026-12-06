@@ -35,11 +35,8 @@ def _step(acc, m_i, l_i, q, kb, vb, sk_l, sv_l, keys, kin, vis, offs_d, qk_scale
     s = _mm(q, k, IEEE) * qk_scale
     if MASKED:
         s = tl.where(vis, s, float("-inf"))
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
-    else:
-        m_new = tl.maximum(m_i, tl.max(s, 1))
-        m_use = m_new
+    m_new = tl.maximum(m_i, tl.max(s, 1))
+    m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
     p = tl.math.exp2(s - m_use[:, None])
     alpha = tl.math.exp2(m_i - m_use)
     l_i = l_i * alpha + tl.sum(p, 1)
@@ -147,14 +144,16 @@ def llama_attn_kernel(Q, K, V, O, QI, PR, ST, SB, ANC, SE, TW,
             acc, m_i, l_i = _step(acc, m_i, l_i, q, kb, vb, sk_l, sv_l, (NR + j).to(tl.int64), jin, vis,
                                   offs_d, qk_scale, True, D, BLOCK_M, BLOCK_N, IEEE)
     if FLAT:  # Flat SOAM branch keys past root prefix hi up to qi, filtered by subtree-end SE
-        br = qv & (qi >= hi)
-        f0 = tl.min(tl.where(br, hi, big), 0)
-        f1 = tl.max(tl.where(br, qi + 1, 0), 0)
+        blo = tl.maximum(hi, lo)
+        bhi = tl.minimum(qi + 1, NR)
+        br = qv & (blo < bhi)
+        f0 = tl.min(tl.where(br, blo, big), 0)
+        f1 = tl.max(tl.where(br, bhi, 0), 0)
         for s0 in tl.range(f0, f1, BLOCK_N):
             keys = s0 + offs_n
             kin = keys < f1
             se = tl.load(SE + keys, mask=kin, other=0)
-            vis = (keys[None, :] >= hi[:, None]) & (keys[None, :] <= qi[:, None]) & (qi[:, None] < se[None, :]) & kin[None, :]
+            vis = (keys[None, :] >= blo[:, None]) & (keys[None, :] < bhi[:, None]) & (qi[:, None] < se[None, :]) & kin[None, :]
             acc, m_i, l_i = _step(acc, m_i, l_i, q, kb, vb, sk_l, sv_l, keys.to(tl.int64), kin, vis,
                                   offs_d, qk_scale, True, D, BLOCK_M, BLOCK_N, IEEE)
     out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
@@ -223,14 +222,16 @@ def readout_splitk_kernel(Q, K, V, OP, LP, QI, PR, ST, SE, TW,
                               offs_d, qk_scale, True, D, BLOCK_M, BLOCK_N, IEEE)
     if FLAT:
         if sp == NSPLITS - 1:
-            br = qv & (qi >= hi)
-            f0 = tl.min(tl.where(br, hi, big), 0)
-            f1 = tl.max(tl.where(br, qi + 1, 0), 0)
+            blo = tl.maximum(hi, lo)
+            bhi = tl.minimum(qi + 1, NR)
+            br = qv & (blo < bhi)
+            f0 = tl.min(tl.where(br, blo, big), 0)
+            f1 = tl.max(tl.where(br, bhi, 0), 0)
             for s0 in tl.range(f0, f1, BLOCK_N):
                 keys = s0 + offs_n
                 kin = keys < f1
                 se = tl.load(SE + keys, mask=kin, other=0)
-                vis = (keys[None, :] >= hi[:, None]) & (keys[None, :] <= qi[:, None]) & (qi[:, None] < se[None, :]) & kin[None, :]
+                vis = (keys[None, :] >= blo[:, None]) & (keys[None, :] < bhi[:, None]) & (qi[:, None] < se[None, :]) & kin[None, :]
                 acc, m_i, l_i = _step(acc, m_i, l_i, q, kb, vb, sk_l, sv_l, keys.to(tl.int64), kin, vis,
                                       offs_d, qk_scale, True, D, BLOCK_M, BLOCK_N, IEEE)
     has_l = l_i > 0

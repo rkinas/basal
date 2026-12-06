@@ -153,14 +153,22 @@ def _linear(x, p):
 
 
 def _linear_mfp8_q(q2, w, ws_col, xs, b, dt, shape, fast_accum):
+    m = q2.shape[0]
+    if m == 0:
+        return q2.new_empty((*shape[:-1], w.shape[0]), dtype=dt)
     if q2.is_cuda:
-        m = q2.shape[0]
         if m % 16:
             q2 = F.pad(q2.view(torch.uint8), (0, 0, 0, -m % 16)).view(torch.float8_e4m3fn)
         sa = xs.reshape(1, 1).expand(q2.shape[0], 1).contiguous()
-        y = torch._scaled_mm(q2, w.t(), scale_a=sa, scale_b=ws_col,
-                             bias=None if b is None else b.to(dt), out_dtype=dt,
-                             use_fast_accum=fast_accum)[:m]
+        if dt == torch.bfloat16:
+            y = torch._scaled_mm(q2, w.t(), scale_a=sa, scale_b=ws_col,
+                                 bias=None if b is None else b.to(dt), out_dtype=dt,
+                                 use_fast_accum=fast_accum)[:m]
+        else:
+            y = torch._scaled_mm(q2, w.t(), scale_a=sa, scale_b=ws_col,
+                                 out_dtype=torch.bfloat16, use_fast_accum=fast_accum)[:m].to(dt)
+            if b is not None:
+                y = y + b.to(dt)
     else:
         y = (q2.float() * xs) @ (w.float() * ws_col.t()).t()
         y = (y if b is None else y + b.float()).to(dt)
@@ -176,13 +184,19 @@ def _linear_q_fp8(q_fp8, p, dt):
         _, w, ws_col, xs, b = p
         return _linear_mfp8_q(q2, w, ws_col, xs, b, dt, shape, FP8_FAST_ACCUM[0])
     w, ws, xs, b = p
+    m = q2.shape[0]
+    if m == 0:
+        return q2.new_empty((*shape[:-1], w.shape[0]), dtype=dt)
     if q2.is_cuda:
-        m = q2.shape[0]
         if m % 16:
             q2 = F.pad(q2.view(torch.uint8), (0, 0, 0, -m % 16)).view(torch.float8_e4m3fn)
-        y = torch._scaled_mm(q2, w.t(), scale_a=xs, scale_b=ws,
-                             bias=None if b is None else b.to(dt), out_dtype=dt,
-                             use_fast_accum=FP8_FAST_ACCUM[0])[:m]
+        if dt == torch.float32 and b is not None:
+            y = torch._scaled_mm(q2, w.t(), scale_a=xs, scale_b=ws, out_dtype=torch.float32,
+                                 use_fast_accum=FP8_FAST_ACCUM[0])[:m] + b.float()
+        else:
+            y = torch._scaled_mm(q2, w.t(), scale_a=xs, scale_b=ws,
+                                 bias=None if b is None else b.to(dt), out_dtype=dt,
+                                 use_fast_accum=FP8_FAST_ACCUM[0])[:m]
     else:
         y = (q2.float() * xs) @ (w.float() * ws).t()
         y = (y if b is None else y + b.float()).to(dt)
@@ -462,6 +476,11 @@ class LlamaGraph:
                     self.kv_last = (quant_merged(self.kv_last[0], self.kv_last[1], a, ["k_proj", "v_proj"]),
                                     self.kv_last[1])
                     n += 1
+                elif self.kv_last is None:
+                    for name in ("k_proj", "v_proj"):
+                        if blockquant.fits(getattr(a, name)):
+                            setattr(a, name, cls.of(getattr(a, name)))
+                            n += 1
                 if blockquant.fits(a.q_proj):
                     a.q_proj = cls.of(a.q_proj)
                     n += 1
@@ -561,6 +580,8 @@ class LlamaGraph:
         kv_only=True (Pass 1 root): fills kv[0..N-1] and skips layer N-1 Q/Attn/O/MLP/norm!
         ro [B, R]: readout positions -> [B, R, D] (None -> [B, L, D])."""
         B, L = ids.shape
+        if L > self.cos.shape[0]:
+            raise ValueError(f"LlamaGraph.forward: sequence length {L} exceeds RoPE table size {self.cos.shape[0]}")
         pos = torch.arange(L, device=ids.device)[None].expand(B, L)
         tw = (twl + 1).clamp(min=0) if twl is not None else None
         meta_all = {}

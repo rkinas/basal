@@ -161,7 +161,8 @@ def quantize_a16_int_gpu(x: torch.Tensor) -> torch.Tensor:
 def pack_u1_had16_a16(w: torch.Tensor, r_mat: torch.Tensor, row_chunk: int = 16384) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize `[N, K]` weight (`K % 32 == 0`) into physical `(qweight_u8 [N, K//2], scales_fp16 [N, K//32])`."""
     n, k = w.shape
-    assert k % 32 == 0, f"K={k} must be divisible by 32"
+    if k <= 0 or k % 32 != 0:
+        raise ValueError(f"K={k} must be a positive multiple of 32")
     dev = r_mat.device
     rm = r_mat.float()
     q_chunks, s_chunks = [], []
@@ -330,9 +331,12 @@ def u1_had16_w4a16_linear(
     """Execute `x @ W_hat^T + bias` directly from packed 4.50-bpw `(qweight_u8, scales_fp16)`."""
     orig_shape = x.shape
     k = orig_shape[-1]
+    if k <= 0 or k % 32 != 0:
+        raise ValueError(f"K={k} must be a positive multiple of 32")
     m = x.numel() // k
     n, kp = qweight_u8.shape
-    assert kp * 2 == k
+    if kp * 2 != k:
+        raise ValueError(f"packed weight width {kp} * 2 does not match input width {k}")
 
     if not (HAS_TRITON and x.is_cuda):
         w_hat = dequant_u1_had16_a16_rows(qweight_u8, scales_fp16, r_mat, out_dtype=torch.float32)

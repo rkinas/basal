@@ -31,7 +31,7 @@ import triton.language as tl
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from . import adapter as adapter_module
-from .engine import GraphBackend, modelopt_refused, one_way_refused, refuse_looped
+from .engine import GraphBackend, _one_call, modelopt_refused, one_way_refused, refuse_looped
 from .prompt import PREFILL
 
 # Every kernel here computes element offsets in 32 bits (Triton's int32 program ids, aranges and integer arguments), so
@@ -41,15 +41,18 @@ from .prompt import PREFILL
 OFFSET_LIMIT = 2 ** 31
 
 
-def _offsets_fit(what, **tensors):
+def _offsets_fit(what, bm=1, **tensors):
     """Refuse a kernel launch that would compute an element offset of OFFSET_LIMIT or more. tensors: name ->
-    (rows, row stride, columns) of each activation the launch indexes."""
+    (rows, row stride, columns) of each activation the launch indexes; bm: row tile size (rows rounded up to
+    multiples of bm because Triton computes masked lane addresses in 32 bits before masking)."""
     for name, (rows, stride, cols) in tensors.items():
-        top = (rows - 1) * stride + cols - 1
-        if rows > 0 and top >= OFFSET_LIMIT:
-            raise ValueError(f"--mode strix cannot run {what}: its {name} of {rows} rows x {cols} would need element "
-                             f"offset {top}, and its kernels compute offsets in 32 bits (up to 2^31 - 1). Send fewer "
-                             f"or shorter prompts per request")
+        if rows > 0:
+            tiled = ((rows + bm - 1) // bm) * bm
+            top = (tiled - 1) * stride + cols - 1
+            if top >= OFFSET_LIMIT:
+                raise ValueError(f"--mode strix cannot run {what}: its {name} of {rows} rows x {cols} would need "
+                                 f"element offset {top}, and its kernels compute offsets in 32 bits (up to 2^31 - 1). "
+                                 f"Send fewer or shorter prompts per request")
 
 
 # -- kernels -------------------------------------------------------------------------------------------------------
@@ -101,7 +104,7 @@ def _attn_fwd(Q, K, V, O, SUB, KMIN, KMAX, TOK, L, NQ, som, scale,
             v = tl.load(V + (kvh * L + rn[:, None]) * D + rd[None, :], mask=rn[:, None] < L, other=0.0)
             acc += tl.dot(p.to(v.dtype), v)
             m_i = m_new
-    acc = acc / l_i[:, None]
+    acc = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
     tl.store(O + qi[:, None] * som + head[:, None] * D + rd[None, :], acc.to(O.dtype.element_ty), mask=live[:, None])
 
 
@@ -241,8 +244,6 @@ class StrixHaloFastBackend(GraphBackend):
         D = getattr(cfg, "head_dim", None) or cfg.hidden_size // H
         hidden, inter = cfg.hidden_size, cfg.intermediate_size
         pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
-        rope = getattr(cfg, "rope_parameters", None) or getattr(cfg, "rope_scaling", None) or {}
-        rope = rope.get("rope_type", "default")
         out = []
         if cfg.hidden_act != "silu":
             out.append(f"activation {cfg.hidden_act} (silu only)")
@@ -252,8 +253,12 @@ class StrixHaloFastBackend(GraphBackend):
             out.append(f"head size {D} (a power of two, at least 16)")
         if H % KV or not pow2(H // KV):
             out.append(f"{H} query heads over {KV} kv heads (a power-of-two ratio)")
-        if "dynamic" in rope or rope == "longrope":
-            out.append(f"RoPE type {rope} (its frequencies depend on the sequence length)")
+        for rcfg in (getattr(cfg, "rope_parameters", None), getattr(cfg, "rope_scaling", None)):
+            if isinstance(rcfg, dict):
+                rope = rcfg.get("rope_type") or rcfg.get("type") or "default"
+                if "dynamic" in rope or rope in ("longrope", "su"):
+                    out.append(f"RoPE type {rope} (its frequencies depend on the sequence length)")
+                    break
         for name, n, k, cfgs in (("qkv", (H + 2 * KV) * D, hidden, cls.LINEAR["qkv"]),
                                  ("o", hidden, H * D, cls.LINEAR["o"]), ("down", hidden, inter, cls.LINEAR["down"]),
                                  ("gate / up", inter, hidden, cls.FFN)):
@@ -294,16 +299,16 @@ class StrixHaloFastBackend(GraphBackend):
         self.layers = []
         for layer in m.layers:
             a, f = layer.self_attn, layer.mlp
+            zeros = lambda n: torch.zeros(n, device=self.dev, dtype=torch.bfloat16)  # noqa: E731 (no bias)
+            bias = lambda mod: mod.bias if mod.bias is not None else zeros(mod.weight.shape[0])  # noqa: E731
             w = torch.cat([a.q_proj.weight, a.k_proj.weight, a.v_proj.weight]).contiguous()
-            b = torch.cat([a.q_proj.bias, a.k_proj.bias, a.v_proj.bias]).contiguous() \
-                if a.q_proj.bias is not None else None
+            projs = (a.q_proj, a.k_proj, a.v_proj)
+            b = torch.cat([bias(mod) for mod in projs]).contiguous() if any(mod.bias is not None for mod in projs) else None
             nq, nk = a.q_proj.weight.shape[0], a.k_proj.weight.shape[0]
             for mod, lo, hi in ((a.q_proj, 0, nq), (a.k_proj, nq, nq + nk), (a.v_proj, nq + nk, w.shape[0])):
                 mod.weight.data = w[lo:hi]  # views: the stock modules (evidence head) share the fused weights
-                if b is not None:
+                if b is not None and mod.bias is not None:
                     mod.bias.data = b[lo:hi]
-            zeros = lambda n: torch.zeros(n, device=self.dev, dtype=torch.bfloat16)  # noqa: E731 (no bias)
-            bias = lambda mod: mod.bias if mod.bias is not None else zeros(mod.weight.shape[0])  # noqa: E731
             self.layers.append((layer.input_layernorm.weight, w, b if b is not None else zeros(w.shape[0]),
                                 a.o_proj.weight, bias(a.o_proj), layer.post_attention_layernorm.weight,
                                 f.gate_proj.weight.contiguous(), bias(f.gate_proj), f.up_proj.weight.contiguous(),
@@ -427,13 +432,13 @@ class StrixHaloFastBackend(GraphBackend):
         """Attention of every token (tok None) or of the query tokens tok (ascending) -> [n, H * D]."""
         H, L, D = q.shape
         n = L if tok is None else tok.shape[0]
-        _offsets_fit("attention", q=(H * L, D, D), output=(n, H * D, H * D))
-        o = torch.empty(n, H * D, device=q.device, dtype=q.dtype)
         c = self.ATTN
         # a program's rows are BT tokens x the query heads of one kv head: at least 16, the smallest tl.dot tile on
         # every backend (one query head per kv head, plain multi-head attention, gave 8); each row's sums are those of
         # the smaller tile, its extra key tiles all masked for it
         bt = max(c["BT"], 16 // (H // self.KV))
+        _offsets_fit("attention", bm=bt, q=(H * L, D, D), output=(n, H * D, H * D))
+        o = torch.empty(n, H * D, device=q.device, dtype=q.dtype)
         _attn_fwd[(triton.cdiv(n, bt), self.KV)](q, k, v, o, sub, kmin, kmax, tok if tok is not None else sub,
                                                  L, n, o.stride(0), 1.0 / math.sqrt(D), HPG=H // self.KV, D=D,
                                                  BT=bt, BN=c["BN"], GATHER=tok is not None,
@@ -443,9 +448,9 @@ class StrixHaloFastBackend(GraphBackend):
     def _ffn_in(self, x, wg, bg, wu, bu):
         M, K = x.shape
         N = wg.shape[0]
-        _offsets_fit("the gate / up projection", input=(M, x.stride(0), K), output=(M, N, N))
-        o = torch.empty(M, N, device=x.device, dtype=x.dtype)
         c = next(c for lim, c in self.FFN if lim is None or M <= lim)
+        _offsets_fit("the gate / up projection", bm=c["BM"], input=(M, x.stride(0), K), output=(M, N, N))
+        o = torch.empty(M, N, device=x.device, dtype=x.dtype)
         grid = (triton.cdiv(M, c["BM"]) * (N // c["BN"]),)
         _swiglu_mm[grid](x, wg, wu, bg, bu, o, M, N, K, x.stride(0), wg.stride(0), o.stride(0), **c)
         return o
@@ -457,11 +462,15 @@ class StrixHaloFastBackend(GraphBackend):
         o = r if r is not None else torch.empty(M, N, device=x.device, dtype=x.dtype)
         step = M if kind == "down" else self.LINEAR_ROWS
         rows = min(M, step)  # (rows of one launch: a row chunk starts at its own pointer)
-        _offsets_fit(f"the {kind} projection", input=(rows, x.stride(0), K), output=(rows, o.stride(0), N))
+        c0 = next(c for lim, c in self.LINEAR[kind] if lim is None or rows <= lim)
+        _offsets_fit(f"the {kind} projection", bm=c0["BM"], input=(rows, x.stride(0), K), output=(rows, o.stride(0), N))
         for a in range(0, M, step):
             xa, oa = x[a: a + step], o[a: a + step]
             m = xa.shape[0]
             c = next(c for lim, c in self.LINEAR[kind] if lim is None or m <= lim)
+            if m != rows:
+                _offsets_fit(f"the {kind} projection", bm=c["BM"], input=(m, xa.stride(0), K),
+                             output=(m, oa.stride(0), N))
             _linear[(triton.cdiv(m, c["BM"]) * (N // c["BN"]),)](xa, w, b, oa, oa, m, N, K, xa.stride(0), w.stride(0),
                                                                  oa.stride(0), RES=r is not None, **c)
         return o
@@ -511,13 +520,21 @@ class StrixHaloFastBackend(GraphBackend):
                 time.sleep(0.0005)
 
     @torch.no_grad()
-    def run(self, prompts, ids_list):
-        return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
+    def run(self, prompts, ids_list, policy=None):
+        return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)], policy=policy)]
 
+    @_one_call
     @torch.no_grad()
-    def run_shared(self, groups, policy=None):
+    def run_shared(self, groups, policy=None, done=None):
+        if not groups:
+            return []
         units = self._units(groups)
         probs = [None] * len(units)
+        res = [[None] * len(g[0]) for g in groups] if done is not None else None
+        left = [0] * len(groups) if done is not None else None
+        if left is not None:
+            for u in units:
+                left[u[2]] += 1
         for idx in self._chunks_tok(units):
             ids, pos, sub, reads, off = [], [], [], [], 0
             for k in idx:
@@ -534,5 +551,11 @@ class StrixHaloFastBackend(GraphBackend):
             pr = self._readout(h, [x for k in idx for x in units[k][1]])
             j = 0
             for k in idx:
-                n = len(units[k][1]); probs[k] = pr[j: j + n]; j += n
-        return self._assemble(groups, units, probs)
+                _, lids, g, a = units[k]
+                n = len(lids); probs[k] = pr[j: j + n]; j += n
+                if done is not None:
+                    res[g][a: a + n] = probs[k]
+                    left[g] -= 1
+                    if left[g] == 0:
+                        done(g, res[g])
+        return res if done is not None else self._assemble(groups, units, probs)

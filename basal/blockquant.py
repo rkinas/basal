@@ -16,6 +16,8 @@ tiles (128 x 128 x 128, no split of the reduction: a row's output does not depen
 torch op basal::<op> (triton_op: Inductor keeps it inside a compiled layer, a CUDA graph captures it like any kernel).
 On the CPU the GEMM is the same maths dequantised (tests).
 """
+import threading
+
 import torch
 
 BLOCK = 128
@@ -51,12 +53,30 @@ def fuse(mods):
     return w, sizes
 
 
+def _check_gemm(q, s, w, ws):
+    if q.ndim != 2 or w.ndim != 2:
+        raise ValueError(f"block GEMM: expected 2D q and w, got {tuple(q.shape)} and {tuple(w.shape)}")
+    M, K = q.shape
+    N, Kw = w.shape
+    if K % BLOCK != 0 or N % BLOCK != 0:
+        raise ValueError(f"block GEMM: K={K} and N={N} must be multiples of {BLOCK}")
+    if Kw != K:
+        raise ValueError(f"block GEMM: w shape {tuple(w.shape)} does not match K={K}")
+    want_s = (M, K // BLOCK)
+    if tuple(s.shape) != want_s:
+        raise ValueError(f"block GEMM: activation scale shape {tuple(s.shape)} != expected {want_s}")
+    want_ws = (N // BLOCK, K // BLOCK)
+    if tuple(ws.shape) != want_ws:
+        raise ValueError(f"block GEMM: weight scale shape {tuple(ws.shape)} != expected {want_ws}")
+
+
 def reference(q, s, w, ws, dtype):
     """The GEMM's maths without the kernel (CPU, tests): both operands dequantised, fp32 products."""
+    _check_gemm(q, s, w, ws)
     M, K = q.shape
     N = w.shape[0]
-    x = (q.float().view(M, K // BLOCK, BLOCK) * s[..., None]).view(M, K)
-    y = (w.float().view(N // BLOCK, BLOCK, K // BLOCK, BLOCK) * ws[:, None, :, None]).view(N, K)
+    x = (q.float().reshape(M, K // BLOCK, BLOCK) * s[..., None]).reshape(M, K)
+    y = (w.float().reshape(N // BLOCK, BLOCK, K // BLOCK, BLOCK) * ws[:, None, :, None]).reshape(N, K)
     return (x @ y.t()).to(dtype)
 
 
@@ -129,6 +149,8 @@ class BlockFormat:
     def __init__(self, op, dtype, qmax, rounded, stages):
         self.op, self.dtype, self.qmax, self.rounded, self.stages = op, dtype, qmax, rounded, stages
         self.kernel, self._act = [], []
+        self._build_lock = threading.Lock()
+        self._build_error = []
 
         def act_quant_ops(x):
             M, K = x.shape
@@ -187,10 +209,21 @@ class BlockFormat:
     def build(self):
         """The Triton kernel as the op basal::<op>, built once (before any layer is compiled; CUDA only)."""
         if torch.cuda.is_available() and not self.kernel:
-            self.kernel.append(self._build())
+            with self._build_lock:
+                if self._build_error:
+                    raise RuntimeError(
+                        f"the {self.op} Triton kernel failed to build: {self._build_error[0]!r} (restart the server "
+                        "once the cause is fixed)") from self._build_error[0]
+                if not self.kernel:
+                    try:
+                        self.kernel.append(self._build())
+                    except Exception as exc:
+                        self._build_error.append(exc)
+                        raise
 
     def gemm(self, q, s, w, ws, dtype):
         """(q, s) [M, K] x (w, ws) [N, K]^T -> [M, N] in dtype."""
+        _check_gemm(q, s, w, ws)
         if not q.is_cuda:
             return reference(q, s, w, ws, dtype)
         self.build()
@@ -220,7 +253,7 @@ class BlockLinear(torch.nn.Module):
         super().__init__()
         self.weight = torch.nn.Parameter(weight, requires_grad=False)
         self.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
-        self.bias = bias
+        self.register_buffer("bias", None if bias is None else bias.detach())
         self.out_features, self.in_features = weight.shape
 
     @classmethod
@@ -235,6 +268,8 @@ class BlockLinear(torch.nn.Module):
         if o % BLOCK or n % BLOCK:
             raise ValueError(f"a part of a block-quantised weight starts and ends on its {BLOCK}-row blocks, got "
                              f"rows {o} .. {o + n}")
+        if o < 0 or n < 0 or o + n > self.out_features:
+            raise ValueError(f"BlockLinear.part rows {o} .. {o + n} out of range for out_features={self.out_features}")
         return type(self)(self.weight[o: o + n], self.weight_scale[o // BLOCK: (o + n) // BLOCK],
                           None if self.bias is None else self.bias[o: o + n])
 

@@ -153,12 +153,15 @@ def _build():
 def act_quant(x, inv_g):
     """[M, K] bf16 -> (codes [Mp, K / 2] uint8, swizzled scales uint8 [Mp * K / 16]), Mp = M rounded up to 128; rows
     past M are zeros."""
-    build()
+    x = x.contiguous()
     M, K = x.shape
+    if K % 64 != 0:
+        raise ValueError(f"NVFP4 act_quant: K={K} must be a multiple of 64")
+    build()
     Mp = (M + 127) // 128 * 128
     q = torch.empty((Mp, K // 2), dtype=torch.uint8, device=x.device)
     s = torch.empty((Mp * (K // BLOCK),), dtype=torch.uint8, device=x.device)
-    if M:
+    if M and K:
         _KERNEL[0][(Mp // 128, K // 64)](x, q, s, inv_g, M, K, K // 64, BM=128)
     return q, s
 
@@ -245,7 +248,10 @@ class NVFP4Linear(torch.nn.Module):
         return cls(q, s, wg, xg, None if lin.bias is None else lin.bias.detach())
 
     def part(self, o, n):
-        assert o % 128 == 0 and n % 128 == 0, "parts of whole scale tiles"
+        if o % 128 != 0 or n % 128 != 0:
+            raise ValueError(f"NVFP4Linear.part requires multiples of 128, got rows {o} .. {o + n}")
+        if o < 0 or n < 0 or o + n > self.out_features:
+            raise ValueError(f"NVFP4Linear.part rows {o} .. {o + n} out of range for out_features={self.out_features}")
         cols = self.in_features // BLOCK
         C = -(-cols // 4) * 4
         return NVFP4Linear(self.weight[o: o + n], self.weight_scale[o * C: (o + n) * C], self.wg, self.xg,

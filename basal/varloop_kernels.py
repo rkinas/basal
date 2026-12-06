@@ -220,8 +220,10 @@ def _build():
             return
         x = tl.load(X_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-12)
-        s = amax / 448.0
-        q = tl.minimum(tl.maximum(tl.math.div_rn(x, s), -448.0), 448.0).to(tl.float8e4nv)
+        bad = tl.max((x != x).to(tl.int32), axis=0)
+        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        v = tl.math.div_rn(x, s)
+        q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(Q_ptr + row * D + offs, q, mask=mask)
         tl.store(S_ptr + row, s)
 
@@ -247,8 +249,10 @@ def _build():
         w = tl.load(W_ptr + offs, mask=mask, other=0.0)
         y = ((hf * inv).to(H_ptr.dtype.element_ty) * w).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
-        s = amax / 448.0
-        q = tl.minimum(tl.maximum(tl.math.div_rn(y, s), -448.0), 448.0).to(tl.float8e4nv)
+        bad = tl.max((y != y).to(tl.int32), axis=0)
+        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        v = tl.math.div_rn(y, s)
+        q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + row * D + offs, q, mask=mask)
         tl.store(SO_ptr + row, s)
 
@@ -263,6 +267,7 @@ def _build():
                 tl.store(QO_ptr + row * I + offs, tl.zeros([BLOCK], dtype=tl.float8e4nv), mask=offs < I)
             return
         amax = 1e-12
+        bad = 0
         for start in tl.range(0, I, BLOCK):
             offs = start + tl.arange(0, BLOCK)
             mask = offs < I
@@ -270,7 +275,8 @@ def _build():
             u = tl.load(GU_ptr + row * (2 * I) + I + offs, mask=mask, other=0.0).to(tl.float32)
             y = g * tl.sigmoid(g) * u
             amax = tl.maximum(amax, tl.max(tl.abs(y), axis=0))
-        s = amax / 448.0
+            bad = tl.maximum(bad, tl.max((y != y).to(tl.int32), axis=0))
+        s = tl.where(bad > 0, float("nan"), amax / 448.0)
         tl.store(SO_ptr + row, s)
         for start in tl.range(0, I, BLOCK):
             offs = start + tl.arange(0, BLOCK)
@@ -278,7 +284,8 @@ def _build():
             g = tl.load(GU_ptr + row * (2 * I) + offs, mask=mask, other=0.0).to(tl.float32)
             u = tl.load(GU_ptr + row * (2 * I) + I + offs, mask=mask, other=0.0).to(tl.float32)
             y = g * tl.sigmoid(g) * u
-            q = tl.minimum(tl.maximum(tl.math.div_rn(y, s), -448.0), 448.0).to(tl.float8e4nv)
+            v = tl.math.div_rn(y, s)
+            q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
             tl.store(QO_ptr + row * I + offs, q, mask=mask)
 
     @triton.jit
@@ -319,8 +326,10 @@ def _build():
         else:
             y = ((mixed * inv).to(dt) * w).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
-        s = amax / 448.0
-        q = tl.minimum(tl.maximum(tl.math.div_rn(y, s), -448.0), 448.0).to(tl.float8e4nv)
+        bad = tl.max((y != y).to(tl.int32), axis=0)
+        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        v = tl.math.div_rn(y, s)
+        q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + q_base, q, mask=mask)
         tl.store(SO_ptr + s_idx, s)
 
@@ -359,8 +368,10 @@ def _build():
         else:
             y = ((mixed * inv).to(dt) * w).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
-        s = amax / 448.0
-        q = tl.minimum(tl.maximum(tl.math.div_rn(y, s), -448.0), 448.0).to(tl.float8e4nv)
+        bad = tl.max((y != y).to(tl.int32), axis=0)
+        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        v = tl.math.div_rn(y, s)
+        q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + base, q, mask=mask)
         tl.store(SO_ptr + row, s)
 
@@ -619,6 +630,7 @@ def _build():
         row = tl.program_id(0).to(tl.int64)
         base = row * (2 * I)
         amax = 0.0
+        bad = 0
         for off in range(0, I, BLOCK):
             idx = off + tl.arange(0, BLOCK)
             mask = idx < I
@@ -628,8 +640,8 @@ def _build():
             th = 2.0 * tl.sigmoid(2.0 * inner) - 1.0
             y = 0.5 * g * (1.0 + th) * u
             amax = tl.maximum(amax, tl.max(tl.abs(y), axis=0))
-        scale = tl.maximum(amax, 1e-12) / 448.0
-        inv_s = 1.0 / scale
+            bad = tl.maximum(bad, tl.max((y != y).to(tl.int32), axis=0))
+        scale = tl.where(bad > 0, float("nan"), tl.maximum(amax, 1e-12) / 448.0)
         tl.store(S_ptr + row, scale)
         for off in range(0, I, BLOCK):
             idx = off + tl.arange(0, BLOCK)
@@ -639,12 +651,14 @@ def _build():
             inner = 0.7978845608028654 * (g + 0.044715 * g * g * g)
             th = 2.0 * tl.sigmoid(2.0 * inner) - 1.0
             y = 0.5 * g * (1.0 + th) * u
-            q = tl.minimum(tl.maximum(y * inv_s, -448.0), 448.0).to(tl.float8e4nv)
+            v = tl.math.div_rn(y, scale)
+            q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
             tl.store(Q_ptr + row * I + idx, q, mask=mask)
 
     @triton.jit
     def _grouped_fp8_mm_k(XQ_ptr, XS_ptr, WQ_ptr, WS_ptr, OFFS_ptr, TILE_OFFS_ptr, OUT_ptr,
-                          E, N, nk, LOG2_E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr):
+                          E, N, nk, LOG2_E: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+                          FAST: tl.constexpr):
         """Zero-sync FP8 E4M3 Tensor Core Grouped GEMM across E experts (Blackwell sm_120 / Hopper sm_90 / Ada sm_89).
         Uses K-major 16-byte aligned vectorized loads (no in-register transpose, no per-expert M%16 padding waste)."""
         pid_t = tl.program_id(0)
@@ -689,7 +703,7 @@ def _build():
         for _ in range(nk):
             a = tl.load(ap)
             b = tl.load(bp)
-            acc = tl.dot(a, b, acc=acc)
+            acc = tl.dot(a, b, acc=acc, max_num_imprecise_acc=None if FAST else BK)
             ap += BK
             bp += BK
 
@@ -749,14 +763,15 @@ def _build():
                 valid = (offs_k[None, :] < L) & (offs_m[:, None] >= offs_k[None, :])
             s = tl.where(valid, s, float("-inf"))
             m_new = tl.maximum(m_i, tl.max(s, 1))
-            p = tl.math.exp2(s - m_new[:, None])
-            alpha = tl.math.exp2(m_i - m_new)
+            m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
+            p = tl.math.exp2(s - m_use[:, None])
+            alpha = tl.math.exp2(m_i - m_use)
             l_i = l_i * alpha + tl.sum(p, 1)
             v = tl.load(v_base + keys[:, None] * sv_l + offs_v[None, :], mask=offs_k[:, None] < L, other=0.0)
             acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
             m_i = m_new
 
-        acc = acc / l_i[:, None]
+        acc = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
         tl.store(O + b.to(tl.int64) * so_b + h * so_h + rows[:, None] * so_l + offs_v[None, :],
                  acc.to(O.dtype.element_ty), mask=offs_m[:, None] < L)
 
@@ -867,7 +882,7 @@ def _build():
     @triton_op("basal::varloop_grouped_fp8_mm", mutates_args=())
     def op_grouped_fp8_mm(xq: torch.Tensor, xs: torch.Tensor, wq: torch.Tensor, ws: torch.Tensor,
                           offs: torch.Tensor, tile_offs: torch.Tensor, bm: int,
-                          out_bf16: bool) -> torch.Tensor:
+                          out_bf16: bool, fast_accum: bool = True) -> torch.Tensor:
         T, K = xq.shape
         E, N, _ = wq.shape
         out_dt = torch.bfloat16 if out_bf16 else torch.float16
@@ -882,7 +897,7 @@ def _build():
         grid = (max_tiles, triton.cdiv(N, bn))
         wrap_triton(_grouped_fp8_mm_k)[grid](
             xq, xs, wq, ws, offs, tile_offs, out, E, N, nk,
-            LOG2_E=log2_e, BM=bm, BN=bn, BK=bk,
+            LOG2_E=log2_e, BM=bm, BN=bn, BK=bk, FAST=fast_accum,
             num_warps=4, num_stages=2 if bk >= 64 else 1)
         return out
 
@@ -966,7 +981,7 @@ def _same_rows(x, rows=(), vecs=()):
     broadcasting (the PyTorch reference broadcasts): a smaller operand would be read past its end. Raises instead."""
     D = x.shape[-1]
     for t in rows:
-        if t is not None and t.numel() != x.numel():
+        if t is not None and (t.ndim < 1 or t.shape[-1] != D or t.numel() != x.numel()):
             raise ValueError(f"VarLoop row kernel: an operand of shape {tuple(t.shape)} for rows of shape "
                              f"{tuple(x.shape)}; expand it to the rows' shape (the CUDA kernels do not broadcast)")
     for t in vecs:
@@ -1266,9 +1281,9 @@ def grouped_moe_forward(x, top_k_index, top_k_weights, gate_up_proj, down_proj):
         mid = gemma_gelu_mul(gu)
         y = torch._grouped_mm(mid, down_proj.transpose(1, 2), offs=offs)
         y = (y * sorted_w[:, None]).to(x.dtype)
-        out = torch.zeros_like(x)
-        out.index_add_(0, tok_idx, y)
-        return out
+        out_mk = torch.empty((M * K, D), device=x.device, dtype=x.dtype)
+        out_mk.index_copy_(0, order, y)
+        return out_mk.view(M, K, D).sum(dim=1)
 
     # Exact fallback (CPU / fp32 / pre-Hopper CUDA)
     out = torch.zeros_like(x)
@@ -1385,23 +1400,27 @@ def grouped_moe_forward_fp8(x: torch.Tensor, top_k_index: torch.Tensor, top_k_we
         tile_offs = ((counts + bm - 1) // bm).cumsum(0, dtype=torch.int32)
         out_bf16 = x.dtype == torch.bfloat16
 
+        from .engine import FP8_FAST_ACCUM
+        fast_accum = bool(FP8_FAST_ACCUM[0])
         gu = torch.ops.basal.varloop_grouped_fp8_mm(
-            sorted_xq, sorted_xs, fp8_experts.gate_up_q, fp8_experts.gate_up_s, offs, tile_offs, bm, out_bf16)
+            sorted_xq, sorted_xs, fp8_experts.gate_up_q, fp8_experts.gate_up_s, offs, tile_offs, bm, out_bf16,
+            fast_accum)
         mid_q, mid_s = gemma_gelu_mul_rowfp8(gu)
         y = torch.ops.basal.varloop_grouped_fp8_mm(
-            mid_q, mid_s, fp8_experts.down_q, fp8_experts.down_s, offs, tile_offs, bm, out_bf16)
+            mid_q, mid_s, fp8_experts.down_q, fp8_experts.down_s, offs, tile_offs, bm, out_bf16, fast_accum)
         y = (y * sorted_w[:, None]).to(x.dtype)
-        out = torch.zeros_like(x)
-        out.index_add_(0, tok_idx, y)
-        return out
+        out_mk = torch.empty((M * K, D), device=x.device, dtype=x.dtype)
+        out_mk.index_copy_(0, order, y)
+        return out_mk.view(M, K, D).sum(dim=1)
 
     # Exact dequantized FP8 reference fallback (CPU / fp32 / pre-Ada CUDA)
     xq_m, xs_m = quant_rowfp8(x)
     x_deq = (xq_m[:M].float() * xs_m[:M]).to(torch.float32)
-    out = torch.zeros((M, D), dtype=torch.float32, device=x.device)
+    out_mk = torch.zeros((M * K, D), dtype=torch.float32, device=x.device)
     flat_e = top_k_index.reshape(-1)
     flat_w = top_k_weights.reshape(-1).float()
     tok_ids = torch.arange(M, device=x.device).repeat_interleave(K)
+    slot_ids = torch.arange(M * K, device=x.device)
     for e in torch.unique(flat_e):
         ei = int(e.item())
         sel = flat_e == e
@@ -1413,8 +1432,8 @@ def grouped_moe_forward_fp8(x: torch.Tensor, top_k_index: torch.Tensor, top_k_we
         mid_deq = mid_q.float() * mid_s[:, None]
         w_dn = fp8_experts.down_q[ei].float() * fp8_experts.down_s[ei][:, None]
         ye = F.linear(mid_deq, w_dn) * w_sel[:, None]
-        out.index_add_(0, t_idx, ye)
-    return out.to(x.dtype)
+        out_mk.index_copy_(0, slot_ids[sel], ye)
+    return out_mk.view(M, K, D).sum(dim=1).to(x.dtype)
 
 
 def attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float,

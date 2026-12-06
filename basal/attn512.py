@@ -33,6 +33,15 @@ def available(device=None):
     return None
 
 
+def _check_cuda_inputs(q, k, v):
+    if q.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"attn512 requires bfloat16 or float16, got {q.dtype}")
+    if q.shape[-1] != 512:
+        raise ValueError(f"attn512 requires head_dim 512, got {q.shape[-1]}")
+    if k.shape[2] < q.shape[2] or v.shape[2] < q.shape[2]:
+        raise ValueError(f"attn512: key/value length ({k.shape[2]}, {v.shape[2]}) < query length {q.shape[2]}")
+
+
 def reference(q, k, v, scale=1.0):
     """The kernel's maths without the kernel (CPU, tests): causal softmax attention in fp32 (or wider), grouped heads."""
     g, dt = q.shape[1] // k.shape[1], torch.promote_types(q.dtype, torch.float32)
@@ -77,8 +86,9 @@ def _build():
             k = tl.load(k_base + keys[None, :] * sk_l + offs_d[:, None])
             s = tl.dot(q, k) * qk_scale
             m_new = tl.maximum(m_i, tl.max(s, 1))
-            p = tl.math.exp2(s - m_new[:, None])
-            alpha = tl.math.exp2(m_i - m_new)
+            m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
+            p = tl.math.exp2(s - m_use[:, None])
+            alpha = tl.math.exp2(m_i - m_use)
             l_i = l_i * alpha + tl.sum(p, 1)
             v = tl.load(v_base + keys[:, None] * sv_l + offs_v[None, :])
             acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
@@ -90,23 +100,25 @@ def _build():
             s = tl.dot(q, k) * qk_scale
             s = tl.where((offs_m[:, None] >= offs_k[None, :]) & (offs_k[None, :] < L), s, float("-inf"))
             m_new = tl.maximum(m_i, tl.max(s, 1))
-            p = tl.math.exp2(s - m_new[:, None])
-            alpha = tl.math.exp2(m_i - m_new)
+            m_use = tl.where(m_new == float("-inf"), 0.0, m_new)
+            p = tl.math.exp2(s - m_use[:, None])
+            alpha = tl.math.exp2(m_i - m_use)
             l_i = l_i * alpha + tl.sum(p, 1)
             v = tl.load(v_base + keys[:, None] * sv_l + offs_v[None, :], mask=offs_k[:, None] < L, other=0.0)
             acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
             m_i = m_new
-        acc = acc / l_i[:, None]
+        acc = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
         tl.store(O + b.to(tl.int64) * so_b + h * so_h + rows[:, None] * so_l + offs_v[None, :],
                  acc.to(O.dtype.element_ty), mask=offs_m[:, None] < L)
 
     @triton_op("basal::attn512_causal", mutates_args=())
     def op(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float) -> torch.Tensor:
+        _check_cuda_inputs(q, k, v)
         B, Hq, L, D = q.shape
         o = torch.empty_like(q)
         cf = CONFIG
         n_m = (L + cf["BLOCK_M"] - 1) // cf["BLOCK_M"]
-        if L:
+        if B and Hq and L:
             wrap_triton(kernel)[(n_m, B * Hq, cf["DSPLIT"])](
                 q, k, v, o, q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2),
                 v.stride(0), v.stride(1), v.stride(2), o.stride(0), o.stride(1), o.stride(2), L, n_m,
@@ -136,8 +148,11 @@ def prepare():
 def attention(q, k, v, scale=1.0):
     """Causal attention of plain rows: q [b, Hq, L, 512], k / v [b, Hkv, L, 512] (Hq a multiple of Hkv; v may be k)
     -> [b, Hq, L, 512] in q's dtype."""
+    if k.shape[2] < q.shape[2] or v.shape[2] < q.shape[2]:
+        raise ValueError(f"attn512: key/value length ({k.shape[2]}, {v.shape[2]}) < query length {q.shape[2]}")
     if not q.is_cuda:
         return reference(q, k, v, scale)
+    _check_cuda_inputs(q, k, v)
     prepare()
     same = v is k  # (keys = values: 1.1-max's and ultra's global layers)
     q, k = (x if x.stride(-1) == 1 else x.contiguous() for x in (q, k))

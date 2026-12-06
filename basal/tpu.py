@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from transformers import AutoTokenizer
 
-from .engine import GraphBackend, modelopt_refused, one_way_refused, refuse_looped
+from .engine import GraphBackend, _one_call, modelopt_refused, one_way_refused, refuse_looped
 from .prompt import PREFILL
 
 _ST_DTYPES = {"F32": np.float32, "F16": np.float16, "I64": np.int64, "I32": np.int32}
@@ -22,8 +22,12 @@ def load_safetensors(path):
     header and every tensor's bytes are checked against the file's size first (a truncated or damaged file failed with
     a JSON or reshape error, or read a tensor its header did not describe)."""
     from ml_dtypes import bfloat16
+    fsize = os.path.getsize(path)
+    if fsize < 8:
+        raise ValueError(f"{path}: file is only {fsize} bytes (smaller than the 8-byte safetensors header): the file "
+                         "is truncated or not a safetensors file; download it again")
     mm = np.memmap(path, dtype=np.uint8, mode="r")
-    n = struct.unpack("<Q", mm[:8].tobytes())[0] if len(mm) >= 8 else len(mm)
+    n = struct.unpack("<Q", mm[:8].tobytes())[0]
     if 8 + n > len(mm):
         raise ValueError(f"{path}: a safetensors header of {n} bytes does not fit in the file of {len(mm)} bytes: the "
                          "file is truncated or not a safetensors file; download it again")
@@ -54,12 +58,19 @@ def model_config(model_dir):
         raise ValueError(f"TPU backend implements the SiLU-gated MLP (hidden_act 'silu'), got hidden_act {act!r}: "
                          "serve this checkpoint with --mode eager")
     rope = cfg.get("rope_parameters") or {}
-    if rope.get("rope_type", "default") != "default" or cfg.get("rope_scaling"):
-        raise ValueError(f"TPU backend supports default RoPE only, got {rope or cfg.get('rope_scaling')}")
+    scaling = cfg.get("rope_scaling") or {}
+    for r in (rope, scaling):
+        if r:
+            if not isinstance(r, dict):
+                raise ValueError(f"TPU backend supports default RoPE only, got {r!r}")
+            rt = r.get("rope_type") or r.get("type") or "default"
+            if rt != "default":
+                raise ValueError(f"TPU backend supports default RoPE only, got {r}")
     nh = cfg["num_attention_heads"]
     return dict(layers=cfg["num_hidden_layers"], hidden=cfg["hidden_size"], ffn=cfg["intermediate_size"], heads=nh,
                 kv_heads=cfg.get("num_key_value_heads", nh), head_dim=cfg.get("head_dim") or cfg["hidden_size"] // nh,
-                eps=cfg.get("rms_norm_eps", 1e-6), theta=float(rope.get("rope_theta", cfg.get("rope_theta", 10000.0))),
+                eps=cfg.get("rms_norm_eps", 1e-6),
+                theta=float(rope.get("rope_theta", scaling.get("rope_theta", cfg.get("rope_theta", 10000.0)))),
                 max_pos=cfg.get("max_position_embeddings"))
 
 
@@ -162,7 +173,7 @@ def forward(params, ids, pos, end, *, c, q_block=None, kv_block=None):
     b, L = ids.shape
     nh, nkv, hd, H = c["heads"], c["kv_heads"], c["head_dim"], c["hidden"]
     Q, KV = nh * hd, nkv * hd
-    cos, sin = K.rope_cache(L, hd, c["theta"])  # positions never exceed the row length
+    cos, sin = K.rope_cache(max(L, c["max_pos"] or L), hd, c["theta"])
     scale = 1.0 / math.sqrt(hd)
 
     def layer(h, lp):
@@ -355,6 +366,7 @@ class TPUBackend(GraphBackend):
     def run(self, prompts, ids_list, policy=None):
         return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
 
+    @_one_call
     def run_shared(self, groups, policy=None, done=None):
         """GraphBackend.run_shared's contract: the option probabilities of every prompt of every group; done(k, res)
         (optional) is called for group k as soon as all its units are read out. Without `shared` every prompt is a

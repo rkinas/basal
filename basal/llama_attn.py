@@ -8,10 +8,14 @@ Tile tuning targets:
 - Non-power-of-2 GQA (Bielik-1.5B: 12 Q / 2 KV = GQA 6): HP="group" resolves to largest pow2 divisor (`group & -group`)
   so MQT = BLOCK_M // HP is exact and every head in a tile shares one KV head.
 """
+import threading
+
 import torch
 
 _KERNEL = []
 _SPLITK = []
+_BUILD = threading.Lock()
+_BUILD_ERROR = []
 
 CONFIGS = {
     "small": {  # ~99 KB: sm_120 / sm_121 (RTX PRO 6000 Blackwell, RTX 5090, GB10)
@@ -63,9 +67,7 @@ def config(kind, d, group, smem, fp32=False, major=12):
     d_key = 128 if d > 64 else 64
     cf = dict(CONFIGS["fp32" if fp32 else gpu_class(smem, major)][(kind, d_key)])
     if cf["HP"] == "group":
-        hp = _pow2_divisor(group)
-        cf["HP"] = hp
-        cf["BLOCK_M"] = max(cf["BLOCK_M"], hp)
+        cf["HP"] = min(_pow2_divisor(group), cf["BLOCK_M"])
     return cf
 
 
@@ -75,10 +77,21 @@ def visible(B, Mq, Lk, qi=None, pr=None, start=None, sb=None, anc=None, nr=None,
     i = torch.arange(Mq, device=device)[None].expand(B, Mq) if qi is None else qi
     if se is not None:
         j = torch.arange(Lk, device=device)
-        lo = start[i][..., None] if start is not None else 0  # (no starts: every row from key 0, as the kernel reads)
-        vis = (j >= lo) & (j <= i[..., None]) & (i[..., None] < se[j][None, None])
+        lo = start[i] if start is not None else torch.zeros_like(i)
+        bhi = torch.minimum(i + 1, torch.full_like(i, nr))
+        se_vals = se[j.clamp(max=se.shape[0] - 1)][None, None]
+        if pr is not None:
+            hi = bhi
+            if tw is not None:
+                hi = torch.maximum(hi, torch.minimum(tw[i], torch.full_like(i, nr)))
+            hi = torch.minimum(hi, pr[i])
+            blo = torch.maximum(hi, lo)
+            root = (j >= lo[..., None]) & (j < hi[..., None])
+            branch = (j >= blo[..., None]) & (j < bhi[..., None]) & (i[..., None] < se_vals)
+            return root | branch
+        vis = (j >= lo[..., None]) & (j < bhi[..., None]) & (i[..., None] < se_vals)
         if tw is not None:
-            vis = vis | ((j >= lo) & (j < tw[i][..., None]))
+            vis = vis | ((j >= lo[..., None]) & (j < torch.minimum(tw[i], torch.full_like(i, nr))[..., None]))
         return vis
     r = torch.arange(nr, device=device)
     if sb is not None:  # Pass 2: every branch token comes after the root and sees all pr[b] root keys
@@ -104,6 +117,8 @@ def visible(B, Mq, Lk, qi=None, pr=None, start=None, sb=None, anc=None, nr=None,
 def reference(q, k, v, scale=1.0, **meta):
     """Exact fp32/fp64 softmax attention reference on CPU/tests -> [B, Mq, H, D]."""
     B, H, Mq, _ = q.shape
+    if k.shape[1] <= 0 or H % k.shape[1] != 0:
+        raise ValueError(f"basal::llama_attn: query heads ({H}) must be a multiple of key/value heads ({k.shape[1]})")
     g, dt = H // k.shape[1], torch.promote_types(q.dtype, torch.float32)
     m = visible(B, Mq, k.shape[2], device=q.device, **meta)
     kk, vv = k.to(dt).repeat_interleave(g, 1), v.to(dt).repeat_interleave(g, 1)
@@ -186,10 +201,20 @@ def _build_splitk():
 
 
 def prepare():
-    if not _KERNEL:
-        _KERNEL.append(_build())
-    if not _SPLITK:
-        _SPLITK.append(_build_splitk())
+    if not _KERNEL or not _SPLITK:
+        with _BUILD:
+            if _BUILD_ERROR:
+                raise RuntimeError(
+                    f"the llama_attn Triton kernels failed to build: {_BUILD_ERROR[0]!r} (restart the server once "
+                    "the cause is fixed)") from _BUILD_ERROR[0]
+            try:
+                if not _KERNEL:
+                    _KERNEL.append(_build())
+                if not _SPLITK:
+                    _SPLITK.append(_build_splitk())
+            except Exception as exc:
+                _BUILD_ERROR.append(exc)
+                raise
 
 
 _GPU = {}
@@ -206,9 +231,12 @@ def device_properties(device):
 def attention(q, k, v, scale=1.0, qi=None, pr=None, start=None, sb=None, anc=None, nr=None, se=None,
               tw=None, cfg=None, splitk=False):
     """q [B, H, Mq, d], k / v [B, Hkv, Lk, d] -> [B, Mq, H, d]. Zero-copy on 16-aligned NHD views."""
+    if k.shape[1] <= 0 or q.shape[1] % k.shape[1] != 0:
+        raise ValueError(
+            f"basal::llama_attn: query heads ({q.shape[1]}) must be a multiple of key/value heads ({k.shape[1]})")
     nr = k.shape[2] if nr is None else nr
     if not q.is_cuda:
-        meta = dict(qi=qi, start=start, se=se, tw=tw) if se is not None else dict(
+        meta = dict(qi=qi, pr=pr, start=start, se=se, nr=nr, tw=tw) if se is not None else dict(
             qi=qi, pr=pr, start=start, sb=sb, anc=anc, nr=nr, tw=tw)
         return reference(q, k, v, scale, **meta)
     prepare()
