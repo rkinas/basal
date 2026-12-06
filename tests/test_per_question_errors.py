@@ -174,3 +174,100 @@ def test_the_router_keeps_the_error_answers_through_its_cascade_and_gates():
     out = asyncio.run(go()).json()
     assert out["answers"]["x"] == err and out["answers"]["g"] == gated
     assert "skipped" not in out["usage"] and out["usage"]["errors"] == ["x", "g"]
+
+
+def test_the_per_question_checks_read_the_whole_state_a_fixed_number_of_times(monkeypatch):
+    """After the request fails, each question is checked without the engine; a question that reads no text of the state
+    (not a task, not rank) is checked over an empty one. Each check walked the whole state on the event loop before:
+    a 1 MB body of 40 000 small objects and 560 questions, one invalid, held it for over 9 s."""
+    import basal.server as server_module
+    state = [{"k": i, "v": "x"} for i in range(200)]
+    walks = []
+    real = server_module.check_json
+
+    def counting(body, *a, **kw):
+        if isinstance(body, dict) and body.get("state") == state:  # (the request's state, as the server parsed it)
+            walks.append(1)
+        return real(body, *a, **kw)
+    monkeypatch.setattr(server_module, "check_json", counting)
+    counts = []
+    for n in (4, 40):
+        walks.clear()
+        qs = dict({f"q{i}": dict(NOUL, instructions=f"Is it urgent {i}?") for i in range(n)}, bad=BAD["unknown_type"],
+                  gated=dict(NOUL, ask_if={"q0": ["yes"]}))
+        got = answers_of(post(server(), {"state": state, "questions": qs, "errors": "per_question"}))
+        assert got["bad"]["code"] == "INVALID_REQUEST" and got["q0"]["type"] == "noul"
+        counts.append(len(walks))
+    assert counts[0] == counts[1], counts
+
+
+def test_a_task_question_is_still_checked_over_the_state():
+    """A task question reads the state's text (compress splits it), so its check keeps the state: over a blank state
+    it fails as that state makes it fail (over an empty one it would say that compress needs a text state)."""
+    qs = {"team": CHOICE, "x": BAD["unknown_type"], "short": {"type": "compress", "instructions": "Keep the facts."}}
+    body = {"state": "   ", "questions": qs}
+    today = post(server(), dict(body, questions={"team": CHOICE, "short": qs["short"]}))
+    assert today.status_code == 422 and today.json()["error"] == "question 'short': the state has no text to compress"
+    got = answers_of(post(server(), dict(body, errors="per_question")))
+    assert got["short"] == {"error": today.json()["error"], "code": "INVALID_REQUEST"}
+    assert got["x"]["code"] == "INVALID_REQUEST" and got["team"]["type"] == "choice"
+
+
+def _each(srv, body):
+    """srv.respond(body) with FakeServer's stand-in worker on the text queue."""
+    async def go():
+        srv.queue = asyncio.Queue()
+
+        async def worker():
+            while True:
+                prompts, ids, fut, *_ = await srv.queue.get()
+                fut.set_result([srv.probs_for(p, i) for p, i in zip(prompts, ids)])
+        w = asyncio.get_running_loop().create_task(worker())
+        try:
+            return await srv.respond(body)
+        finally:
+            w.cancel()
+    return asyncio.run(go())
+
+
+@pytest.mark.parametrize("name,q,said", [
+    ("ev", {"type": "noul", "instructions": "Is it a receipt?", "evidence": True}, "evidence is not available with media"),
+    ("best", {"type": "rank", "instructions": "Does {candidate} fit?", "candidates": ["a", "b"]},
+     "rank questions do not take media"),
+])
+def test_a_question_that_takes_no_media_fails_alone_in_a_request_with_media(name, q, said):
+    """A request with media and one question that cannot read it (evidence, rank): that question gets the request's
+    error, and the others are answered over the media (the whole request failed before)."""
+    from test_media import MediaServer, png
+    from basal.prompt import RequestError
+    srv = MediaServer([0.8, 0.2])
+    noul = {"type": "noul", "instructions": "Is there a receipt in the picture?"}
+    body = {"state": "", "lang": "en", "media": [{"type": "image", "data": png()}], "questions": {"q": noul, name: q}}
+    with pytest.raises(RequestError, match=said):
+        _each(srv, body)
+    out = _each(srv, dict(body, errors="per_question"))
+    assert out["answers"][name] == {"error": said, "code": "INVALID_REQUEST"} and out["usage"]["errors"] == [name]
+    alone = _each(srv, dict(body, questions={"q": noul}))
+    assert out["answers"]["q"] == alone["answers"]["q"]
+
+
+def test_evidence_over_a_truncated_state_fails_only_its_question():
+    """--context-overflow truncate cut the state, and one question asks for evidence: it gets the error, the others are
+    answered over the cut state (the whole request failed before); without "errors" the request fails as before."""
+    from types import SimpleNamespace
+
+    from basal.prompt import RequestError
+    from test_server import FakeServer
+    from test_server_truncate import _DecTok
+    srv = FakeServer([0.7, 0.3])
+    srv.tok, srv.overflow, srv.trunc_head = _DecTok(), "truncate", 0.5
+    srv.context, srv.evidence = (400, "the test's context"), SimpleNamespace(available=True)
+    noul = {"type": "noul", "instructions": "Is it urgent?"}
+    body = {"state": "The customer writes about a card. " * 40, "questions": {"q": noul, "ev": dict(noul, evidence=True)}}
+    with pytest.raises(RequestError, match="^evidence is not available for a state truncated"):
+        _each(srv, body)
+    out = _each(srv, dict(body, errors="per_question"))
+    assert out["answers"]["ev"] == {"error": "question 'ev': evidence is not available for a state truncated to the "
+                                             "context (shorten the state)", "code": "INVALID_REQUEST"}
+    alone = _each(srv, dict(body, questions={"q": noul}))
+    assert alone["usage"]["truncated"] and out["answers"]["q"] == alone["answers"]["q"]

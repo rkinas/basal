@@ -3091,9 +3091,20 @@ class Server:
                     or len(questions) * len(_text(rest["state"])) > getattr(self, "max_prompt", MAX_PROMPT_MB * 2**20):
                 raise first  # (over --max-branches, or a state per question over --max-prompt-mb: as a whole)
             small = {k: v for k, v in rest.items() if k not in ("questions", "media", "images")}
+            if rest.get("media") is not None or rest.get("images") is not None:
+                # The request's media passed its own checks above. An empty list stands for it, so that a question
+                # that does not take media (evidence, rank) fails on its own, as in a request without the others.
+                small["media"] = []
+            # The request's own checks above read the state. A question that reads no text of it (not a task, not
+            # rank) is checked over an empty state, which fails it exactly where the state does: walking the whole
+            # state once per question held the event loop for seconds.
+            bare = dict(small, state="")
+
+            def fields_for(qs):
+                return small if any(tasks.is_task(x) or rank.is_rank(x) for x in qs.values()) else bare
             for name, q in questions.items():  # each question on its own fields (without its gates), over the state
                 try:
-                    self.admit(dict(small, questions={name: ungated(q)}))
+                    self.admit(dict(fields_for({name: q}), questions={name: ungated(q)}))
                 except RequestError as e:
                     bad[name] = str(e)
                     if getattr(e, "decision_rules_code", None):
@@ -3103,7 +3114,7 @@ class Server:
                 if name not in bad and ("ask_if" in q or "depends_on" in q):
                     named = {x: ungated(questions[x]) for x in gate_names(q) if x in questions and x != name}
                     try:
-                        self.admit(dict(small, questions={name: q, **named}))
+                        self.admit(dict(fields_for({name: q, **named}), questions={name: q, **named}))
                     except RequestError as e:
                         bad[name] = str(e)
             gated_on_bad()
@@ -4270,7 +4281,12 @@ class Server:
             branches = [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
             n_tok, longest = self.encode(branches)
         if truncation and any(body["questions"][q["name"]].get("evidence") for q in qs):
-            raise RequestError("evidence is not available for a state truncated to the context (shorten the state)")
+            e = RequestError("evidence is not available for a state truncated to the context (shorten the state)")
+            # (each question that asks for evidence, by its name: "errors": "per_question" answers each with this
+            # error and decides the others, as for a prompt over the context)
+            e.questions = {q["name"]: f"question {q['name']!r}: {e}" for q in qs
+                           if body["questions"][q["name"]].get("evidence")}
+            raise e
         self.check_context(qs, branches, longest)
         cut = self.header_cuts(qs, branches)  # (header groups: {group: cut})
         return qs, branches, n_tok, longest, truncation, cut
