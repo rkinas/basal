@@ -142,6 +142,15 @@ def test_cors_preflight_only_allowed_origin(tmp_path):
     assert "access-control-allow-origin" not in response.headers
 
 
+def test_cors_preflight_allows_delete_for_an_mcp_session(tmp_path):
+    """An MCP client ends its session with DELETE /mcp (with Mcp-Session-Id): the preflight allowed GET, POST and
+    OPTIONS only, so a browser client of an allowed origin could not even send it."""
+    client, _, _, _ = fixture(tmp_path, cors=("https://allowed.example",))
+    r = client.options("/mcp", headers={"Origin": "https://allowed.example", "Access-Control-Request-Method": "DELETE",
+                                        "Access-Control-Request-Headers": "mcp-session-id"})
+    assert r.status_code == 200 and "DELETE" in r.headers["access-control-allow-methods"]
+
+
 def test_a_browser_client_may_read_retry_after_and_the_cache_header(tmp_path):
     """A browser's fetch hides every response header CORS does not expose: the TypeScript client could not read the
     Retry-After of a 429 / 503 or x-basal-cache cross-origin."""

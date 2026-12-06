@@ -129,7 +129,10 @@ def protect(app, keys, cors_origins=()):
 
     if cors_origins:
         from starlette.middleware.cors import CORSMiddleware
-        return CORSMiddleware(auth_app, allow_origins=list(cors_origins), allow_methods=["GET", "POST", "OPTIONS"],
+        # (DELETE: an MCP client ends its session with one at /mcp; a stateless /mcp answers it 405, which a browser
+        # client can then read, where the preflight failed)
+        return CORSMiddleware(auth_app, allow_origins=list(cors_origins),
+                              allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
                               allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-Id", "Mcp-Session-Id",
                                              "Mcp-Protocol-Version"],
                               # (a browser client reads when to retry a 429 / 503 and whether the answer was cached)

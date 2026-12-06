@@ -962,7 +962,7 @@ take `--api-key`.
 
 `--cors-origins` accepts a comma-separated list of browser origins, for example
 `--cors-origins https://app.example,https://admin.example`. CORS is disabled by default; use `*` to allow all origins.
-Allowed preflight methods are GET, POST and OPTIONS.
+Allowed preflight methods are GET, POST, DELETE (an MCP client's end of session at `/mcp`) and OPTIONS.
 Preflight requests may include `X-Request-Id`; the response echoes it as `x-request-id`.
 
 ```bash
