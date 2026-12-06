@@ -159,6 +159,9 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
              fallback_threshold=None):
     """Request checks (the threshold objective keeps the 1.5 handling of min / max)."""
     n = len(keys)
+    # min counts the labels selected together: an exclusive or fallback label is only ever selected alone, so a min
+    # above the others was answered with fewer labels (two labels, one exclusive, min 2: one label)
+    together = n - len(set(exclusive or ()) | ({fallback} if fallback is not None else set()))
     if objective not in OBJECTIVES:
         raise ValueError(f"question {name!r}: objective must be one of {list(OBJECTIVES)}, got {objective!r}")
     if objective in ("iou", "f1") and n > 256:  # (expected_scores; refused after the engine's run before)
@@ -200,16 +203,27 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
                 # (max -1 dropped the last selected label, min 1.5 was read as 1)
                 if whole < 0 or isinstance(v, float) and v != whole:
                     raise ValueError(f"question {name!r}: {k} must be a non-negative integer, got {v!r}")
+        # min above max, or above the labels: min wins, the min most probable labels, as since 1.5 (API.md); exclusive
+        # and fallback labels came later (2.0), so a min only they would make up is refused, as under iou / f1 / exact
+        if together < n:
+            _min_within(name, min, n, together)
         return
     if threshold is not None:
         raise ValueError(f"question {name!r}: threshold applies only to objective \"threshold\"")
     for k, v in (("min", min), ("max", max)):
         if v is not None and (isinstance(v, bool) or not isinstance(v, int) or v < 0):
             raise ValueError(f"question {name!r}: {k} must be a non-negative integer, got {v!r}")
-    if min is not None and min > n:
-        raise ValueError(f"question {name!r}: min {min} is more than the {n} labels")
+    _min_within(name, min, n, together)
     if min is not None and max is not None and min > max:
         raise ValueError(f"question {name!r}: min {min} > max {max}")
+
+
+def _min_within(name, min, n, together):
+    """Refuse a min above the labels a set can hold together (n without exclusive and fallback labels)."""
+    if min is not None and int(min) > together:
+        what = f"the {n} labels" if together == n else \
+            f"the {together} labels selected together (exclusive and fallback labels are selected alone)"
+        raise ValueError(f"question {name!r}: min {min} is more than {what}: lower min")
 
 
 def label_set_id(keys, labels, fallback):

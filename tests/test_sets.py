@@ -256,3 +256,48 @@ def test_server_multi_constraints_and_long_descriptions():
     assert ans["selected"] == ["g"] and ans["constraints_applied"]["chosen"] == "fallback" and "threshold" in ans
     del body["questions"]["t"]["fallback"]
     assert "constraints_applied" not in asyncio.run(FakeServer(probs)._run(body))["answers"]["t"]
+
+
+@pytest.mark.parametrize("q, msg", [
+    (dict(objective="f1", exclusive=["b"], min=2), "more than the 1 labels selected together"),  # (gave ['a'])
+    (dict(objective="iou", fallback="b", min=2), "selected together"),
+    (dict(objective="exact", exclusive=["a", "b"], min=1), "more than the 0 labels selected together"),
+    (dict(exclusive=["b"], min=2), "more than the 1 labels selected together"),  # (threshold: gave ['a'])
+    (dict(fallback="b", min="2"), "selected together"),  # (the legacy form, read as its number)
+])
+def test_min_counts_the_labels_selected_together(q, msg):
+    """min was checked against every label (under threshold, not at all), but an exclusive or fallback label is only
+    ever selected alone: two labels, one exclusive, min 2 was answered with one label. It is refused before the engine
+    runs, through the request parser, as a min above the labels already was under iou / f1 / exact."""
+    from basal.server import to_items
+    question = {"type": "multi", "instructions": "Which?", "criteria": {"a": "A", "b": "B"}, **q}
+    with pytest.raises(ValueError, match=msg):
+        to_items("x", {"q": question})
+
+
+def test_every_accepted_set_meets_its_bounds():
+    """Random label sets, constraints, bounds and probabilities: a request validate accepts gets a set within its
+    bounds under iou, f1 and exact; under threshold (the 1.5 handling, API.md), at least min labels as far as the
+    labels go, and at most max unless min is above it (min wins)."""
+    import random
+    rnd = random.Random(0)
+    for _ in range(3000):
+        n = rnd.randint(1, 6)
+        keys = [f"l{i}" for i in range(n)]
+        excl = [k for k in keys if rnd.random() < 0.2]
+        fallback = rnd.choice([None, None, *keys])
+        objective = rnd.choice(["threshold", "iou", "f1", "exact"])
+        lo, hi = rnd.choice([None, 0, 1, 2, 3, 4]), rnd.choice([None, 0, 1, 2, 3, 5])
+        kw = dict(min=lo, max=hi, exclusive=excl or None, fallback=fallback)
+        try:
+            validate("q", objective, keys, **kw)
+        except ValueError:
+            continue
+        probs = {k: rnd.random() for k in keys}
+        sel = select(probs, objective, **({"threshold": 0.5} if objective == "threshold" else {}), **kw)[0]
+        together = n - len(set(excl) | ({fallback} if fallback else set()))
+        want_lo = lo if objective != "threshold" or lo is None else min(lo, n)
+        assert want_lo is None or want_lo <= together
+        over = objective == "threshold" and lo is not None and hi is not None and lo > hi
+        assert (want_lo is None or len(sel) >= want_lo) and (hi is None or over or len(sel) <= hi), \
+            (objective, kw, probs, sel)
