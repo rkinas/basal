@@ -4117,7 +4117,8 @@ class Server:
         body, plans = self.admit(body)  # (every check that needs no engine work, before any)
         media_selectors(body)  # (decision rules: refused per question with media, before it is decoded)
         rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
-        if review is None and log and (self.log or rate):
+        # (the think server's log is its think_log: its rank requests take this draw and these ids too)
+        if review is None and log and (self.log or getattr(self, "think_log", None) or rate):
             review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
                                             self.request_sha256(orig) if rate else None)
         if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
@@ -4191,15 +4192,28 @@ class Server:
         if plans:  # the task answers from their decision answers
             out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None) if m is None else {}, a2)
             out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
-        if self.log and log:  # (a task's decisions take the review probability of its task answer)
-            self.log_decision(body, {"answers": decisions}, review, orig, part, final=out["answers"])
         out = await self.second_readout(orig, out, qs, log)
         if gates:  # (after a second readout: the gates read the answers the request gets)
             skipped = skip_answers(out["answers"], gates, qs)
             if skipped:
                 out["usage"]["skipped"] = skipped
+        if log:  # (after ask_if: a question the client gets as null is logged null)
+            self.log_served(body, orig, decisions, out, review, part, bool(plans))
         self.mark_review(out, review, orig["questions"])
         return decisions_last(out)
+
+    def log_served(self, body, request, decisions, out, review, part, tasks_in=False):
+        """--log-decisions: the request's line, once its answers are final (ask_if decided): its decisions (a task's
+        decisions take the review probability of its task answer), those of a question ask_if skipped null, with the
+        client request's draw and ids (review) and, for a request of a rank question, its part. The think server
+        logs its served answers instead (ThinkServer.log_served)."""
+        if not self.log:
+            return
+        skipped = set(out["usage"].get("skipped") or ())
+        if skipped:  # (a task question's decisions are <question>::<part>)
+            decisions = {k: None if k in skipped or tasks_in and k.split(tasks.SEP, 1)[0] in skipped else a
+                         for k, a in decisions.items()}
+        self.log_decision(body, {"answers": decisions}, review, request, part, final=out["answers"])
 
     @staticmethod
     def mark_review(out, review, questions):
@@ -4212,7 +4226,7 @@ class Server:
 
     async def second_readout(self, body, out, qs, log=True):
         """The answers of a request after its readout, before ask_if decides which are skipped: as they are here; the
-        think server (basal/think.py) reads its routed questions again (and writes the request's log line when log).
+        think server (basal/think.py) reads its routed questions again (its log line: log_served, after ask_if).
         qs: the questions as the readout read them (to_items over the state it saw: facts appended, task questions
         expanded)."""
         return out
@@ -4489,9 +4503,10 @@ class Server:
                 return decision_log.review_p(final[task], review)
             return decision_log.review_p(a, review, questions.get(k))
         rec = {"ts": time.time(), "model": self.name, "request_sha256": h, "reviewed": None,
-               "answers": {k: {**{f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
-                                                                      "tools", "probabilities", "confidence")},
-                               "review_p": review_p(k, a)}
+               "answers": {k: None if a is None else  # (null: skipped by ask_if, as the client got it)
+                           {**{f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
+                                                                   "tools", "probabilities", "confidence")},
+                            "review_p": review_p(k, a)}
                            for k, a in out["answers"].items()},
                "request_id": review["request_id"], "id": review["id"], "group": review["group"],
                "request_key": decision_log.request_key(stored),

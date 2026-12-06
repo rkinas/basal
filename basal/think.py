@@ -318,11 +318,20 @@ class ThinkServer(Server):
             th = a.get("think") or {}
             a.setdefault("meta", {})["think"] = {"used": "tokens" in th, "tokens": th.get("tokens", 0)}
         out["usage"]["latency_ms"] = round(out["usage"]["latency_ms"] + (time.perf_counter() - t0) * 1000, 2)
-        if self.think_log and log:  # (not a task's second round: its request has the line)
-            self.log = self.think_log
-            self.log_decision(body, out)
-            self.log = None
         return out
+
+    def log_served(self, body, request, decisions, out, review, part, tasks_in=False):
+        """The propensity log of a think server: the served answers of the request as it came (after readout 2 and
+        ask_if: a skipped question null), with the client request's draw and ids and, for a request of a rank
+        question, its part (Server.decide calls it once per request: not for a task's second round)."""
+        if self.think == "off":
+            return super().log_served(body, request, decisions, out, review, part, tasks_in)
+        if self.think_log:
+            self.log = self.think_log
+            try:
+                self.log_decision(request, out, review, request, part)
+            finally:
+                self.log = None
 
 
 def add_think_args(ap):

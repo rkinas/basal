@@ -5,6 +5,8 @@ import json
 import math
 import re
 
+import pytest
+
 from basal import think as T
 from basal.server import Server, parser
 from tests.test_calibrate import engine  # noqa: F401 (fixture)
@@ -146,3 +148,55 @@ def test_a_think_server_logs_a_task_request_once():
     out = asyncio.run(srv._run({"state": STATE, "questions": EXTRACT}))
     assert out["answers"]["x"]["data"] == {"seller": "ACME Ltd"} and len(srv.think_log.lines) == 1
     assert list(json.loads(srv.think_log.lines[0], parse_constant=refuse)["answers"]) == ["x"]
+
+
+PARENT = {"type": "noul", "instructions": "Urgent?"}
+CHILD = {"type": "choice", "instructions": "Which team?", "criteria": ["billing", "tech"], "ask_if": {"parent": ["yes"]}}
+RANKED = {"type": "rank", "instructions": "Is {candidate} relevant?", "candidates": ["apple", "banana", "cherry"],
+          "top": 0, "chunk": 2}
+
+
+class Thinking(T.ThinkServer, FakeServer):
+    """--think auto over FakeServer's engine (readout 2 skips every question: readout 1's answers stay)."""
+
+    def __init__(self, probs):
+        FakeServer.__init__(self, probs)
+        self.think, self.think_cal, self.think_cal_name, self.think_log = "auto", {}, "off", Log()
+        self.in_flight, self.orders = 0, 1
+
+    async def think_one(self, q):
+        return None, "context"
+
+
+def _lines(srv):
+    return [json.loads(x, parse_constant=refuse) for x in (srv.think_log or srv.log).lines]
+
+
+def _plain():
+    srv = FakeServer([0.2, 0.8])  # (one order, P(true) 0.2: the parent is "no", so the child is skipped)
+    srv.log, srv.in_flight, srv.think_log, srv.orders = Log(), 0, None, 1
+    return srv
+
+
+@pytest.mark.parametrize("make", [_plain, lambda: Thinking([0.2, 0.8])], ids=["plain", "think"])
+def test_a_question_skipped_by_ask_if_is_logged_null_as_the_client_got_it(make):
+    """The log was written before ask_if decided, so a child the client got as null was logged with its choice and
+    probabilities; it is logged null, as served."""
+    srv = make()
+    out = asyncio.run(srv._run({"state": "The invoice was paid twice.", "questions": {"parent": PARENT,
+                                                                                    "child": CHILD}}))
+    assert out["answers"]["child"] is None and out["usage"]["skipped"] == ["child"]
+    (line,) = _lines(srv)
+    assert line["answers"]["child"] is None and line["answers"]["parent"]["probabilities"]
+
+
+@pytest.mark.parametrize("make", [_plain, lambda: Thinking([0.2, 0.8])], ids=["plain", "think"])
+def test_a_rank_questions_requests_keep_the_client_requests_ids_and_name_their_part(make):
+    """The think server logged a rank question's requests without the client request's draw and ids, and without the
+    marker that names their part of the rank question: as basal-serve without --think, they keep both."""
+    srv = make()
+    asyncio.run(srv._run({"state": "Find the fruit.", "id": "client-7", "questions": {"r": RANKED, "parent": PARENT}}))
+    lines = _lines(srv)
+    assert len(lines) == 3 and len({x["request_id"] for x in lines}) == 1 and {x["id"] for x in lines} == {"client-7"}
+    assert sorted((x["rank"]["step"], x["rank"]["chunk"]) for x in lines if "rank" in x) == [("screen", 0),
+                                                                                            ("screen", 1)]
