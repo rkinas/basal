@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from transformers import AutoTokenizer
 
-from .engine import GraphBackend, modelopt_refused
+from .engine import GraphBackend, modelopt_refused, one_way_refused, refuse_looped
 from .prompt import PREFILL
 
 _ST_DTYPES = {"F32": np.float32, "F16": np.float16, "I64": np.int64, "I32": np.int32}
@@ -207,6 +207,10 @@ class TPUBackend(GraphBackend):
 
     def __init__(self, model_dir, dtype="bfloat16", shared=True, warm=True, max_len=4096, platform="tpu",
                  adapter=None):
+        refuse_looped(model_dir, "tpu")  # (the server refuses both from the model's metadata; basal-bench builds it
+        why = one_way_refused(model_dir, "tpu")  # directly)
+        if why:
+            raise ValueError(why)
         import jax
         self.jax = jax
         if dtype not in DTYPES:

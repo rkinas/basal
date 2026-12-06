@@ -114,3 +114,46 @@ def test_nvfp4_is_refused_for_a_looped_checkpoint_before_download(monkeypatch, l
     with pytest.raises(ValueError) as e:
         graph_options(str(looped), quant="nvfp4")
     assert str(e.value) == varloop_nvfp4_refused(str(looped))
+
+
+@pytest.mark.parametrize("cls, mode, args", [
+    ("VLLMBackend", "vllm", ()), ("SGLangBackend", "sglang", ()), ("GGUFBackend", "gguf", ("model.gguf",)),
+    ("OllamaBackend", "ollama", ()), ("LlamaCppBackend", "llamacpp", ()), ("ExitGraphBackend", "fast-exit", ())])
+def test_engines_built_directly_refuse_a_looped_checkpoint(looped, cls, mode, args):
+    """basal-bench, basal-agree and library callers build the engines without the server's check: each engine without a
+    looped forward refuses a looped model itself, before it imports its engine, connects or loads anything (they served
+    its base model without the loop, or failed on the missing engine package)."""
+    import basal.engine as eng
+    with pytest.raises(ValueError) as e:
+        getattr(eng, cls)(str(looped), *args)
+    assert str(e.value) == varloop_refused(str(looped), mode)
+
+
+def test_tpu_built_directly_refuses_a_looped_or_two_way_checkpoint(looped, tmp_path):
+    """TPUBackend (basal-bench --engine tpu) refuses a looped model and one read two-way before it imports JAX."""
+    from basal.tpu import TPUBackend
+    with pytest.raises(ValueError) as e:
+        TPUBackend(str(looped))
+    assert str(e.value) == varloop_refused(str(looped), "tpu")
+    tw = tmp_path / "two-way"
+    tw.mkdir()
+    (tw / "config.json").write_text(json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}))
+    (tw / "basal.json").write_text(json.dumps({"two_way": True}))
+    with pytest.raises(ValueError, match=r"read two-way .*--mode tpu reads every prompt one way"):
+        TPUBackend(str(tw))
+
+
+def test_strix_built_directly_refuses_a_looped_checkpoint(looped):
+    pytest.importorskip("triton")  # (basal/strix.py imports Triton at load)
+    from basal.strix import StrixHaloFastBackend
+    with pytest.raises(ValueError) as e:
+        StrixHaloFastBackend(str(looped))
+    assert str(e.value) == varloop_refused(str(looped), "strix")
+
+
+def test_eager_refuses_media_requests_of_a_looped_checkpoint(looped):
+    """--mode eager --media on: run_media runs the transformers forward, the base model without the loop; a looped model
+    is refused with media on before it is loaded (its text requests are read looped, with media off)."""
+    from basal.engine import EagerBackend
+    with pytest.raises(ValueError, match=r"--media on: a looped model .* Serve it with --media off"):
+        EagerBackend(str(looped), device="cpu", media=True)

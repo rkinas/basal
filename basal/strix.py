@@ -31,7 +31,7 @@ import triton.language as tl
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from . import adapter as adapter_module
-from .engine import GraphBackend, modelopt_refused
+from .engine import GraphBackend, modelopt_refused, one_way_refused, refuse_looped
 from .prompt import PREFILL
 
 
@@ -246,6 +246,10 @@ class StrixHaloFastBackend(GraphBackend):
         return out
 
     def __init__(self, model_dir, dtype="bfloat16", warm=True, adapter=None):
+        refuse_looped(model_dir, "strix")  # (the server refuses both from the model's metadata; basal-bench builds it
+        why = one_way_refused(model_dir, "strix")  # directly)
+        if why:
+            raise ValueError(why)
         if dtype != "bfloat16":
             raise ValueError("--mode strix runs bf16 only")
         if not torch.version.hip:

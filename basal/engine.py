@@ -229,6 +229,11 @@ class EagerBackend(Capable):
         why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
         if why:
             raise ValueError(f"{model_dir}: {why}")
+        from .varloop import is_varloop_dir
+        if media and is_varloop_dir(model_dir):  # (run_media runs the transformers forward: no loop)
+            raise ValueError(f"{model_dir}: --media on: a looped model (varloop.json) reads text requests only in this "
+                             "version; its media requests would run its base model without the loop. Serve it with "
+                             "--media off")
         two_way = model_two_way(model_dir)  # basal.json "two_way": read as the model was trained (here: Gemma 4 only)
         iso = model_option_isolation(model_dir)  # basal.json "option_isolation": isolated option blocks (Gemma 4 only)
         prefix = model_prefix_bidir(model_dir)  # basal.json "prefix_bidir": the state prefix read both ways
@@ -799,11 +804,30 @@ def varloop_refused(model, mode):
 
 def varloop_nvfp4_refused(model):
     """The refusal of --mode nvfp4 (--quant nvfp4) for a VarLoop checkpoint: the looped graph engines quantise row FP8,
-    block FP8, int8 and W4A16 layers, and have no NVFP4 quantiser, so 3.0.5 served such a model with its bf16 weights
-    while GET /v1/models, the inference signature and the state-cache identity named it nvfp4."""
+    block FP8, int8 and W4A16 layers, and have no NVFP4 quantiser: without this check such a model was served with its
+    bf16 weights while GET /v1/models, the inference signature and the state-cache identity named it nvfp4."""
     return (f"{model}: a looped model (varloop.json) has no NVFP4 quantiser for its looped layers; --mode nvfp4 would "
             "serve its bf16 weights and report them as nvfp4. Serve it with --mode fp8 (row FP8, plus the W4A16 "
             "layers a checkpoint names in u1a16_gauge_meta.json) or --mode fast (bf16)")
+
+
+def refuse_looped(model_dir, mode):
+    """ValueError(varloop_refused) for a looped model (varloop.json) in an engine without a looped forward, before
+    anything is loaded or started. The server refuses it from its metadata files; basal-bench, basal-agree and library
+    callers build the engines directly (vLLM, SGLang, llama.cpp, Ollama, strix, tpu and fast-exit had no check)."""
+    from .varloop import is_varloop_dir
+    if is_varloop_dir(model_dir):
+        raise ValueError(varloop_refused(model_dir, mode))
+
+
+def one_way_refused(model_dir, mode):
+    """Why an engine that reads every prompt one way with the plain causal forward (tpu, strix) cannot serve the model
+    at model_dir (derive.reading_refused: read two-way, with isolated options or its state prefix both ways), or None.
+    The server refuses such a model for them (two_way_refused); basal-bench builds the engines directly."""
+    from .derive import reading_refused
+    how = reading_refused(model_dir)
+    return how and (f"{model_dir}: {how}; --mode {mode} reads every prompt one way (causally) and would serve another "
+                    "reading than the model's. Serve it with --mode eager, which reads every such model as trained")
 
 
 def fp8_refused():
@@ -4323,6 +4347,7 @@ class ExitGraphBackend(GraphBackend):
     def __init__(self, model_dir, dtype="bfloat16", quant=None, compile=False, heads_dir=None, default_policy="off",
                  attn="auto", merge="auto"):
         # no --adapter: the exit heads and their thresholds were trained on the base model's hidden states
+        refuse_looped(model_dir, "fast-exit")  # (its segments run the plain layers: no loop)
         super().__init__(model_dir, dtype, quant, compile=False, shared=True, warm=False, attn=attn, merge=merge)
         hd = Path(heads_dir) if heads_dir else Path(model_dir) / "exit_heads"
         ck = torch.load(hd / "heads.pt", map_location="cpu")
@@ -4640,6 +4665,7 @@ class VLLMBackend(Capable):
 
     def __init__(self, model_dir, dtype="bfloat16", mem=0.6, max_len=4096, max_options=10, preset="default",
                  fast_prefill=True, media=False, overlap=False, adapter=None):
+        refuse_looped(model_dir, "vllm")
         # --adapter: vLLM serves a copy of the checkpoint with the adapter merged (adapter.fused_copy), the weights
         # basal-fuse-adapter writes, so its answers are those of the fused checkpoint
         self.adapter_modules = len(adapter.deltas) if adapter else 0
@@ -4743,6 +4769,7 @@ class SGLangBackend(Capable):
     KIND = "sglang"
 
     def __init__(self, model_dir, dtype="bfloat16", mem=0.6, max_len=4096, adapter=None):
+        refuse_looped(model_dir, "sglang")
         import sglang
         # --adapter: SGLang serves a copy of the checkpoint with the adapter merged, as vLLM (VLLMBackend)
         self.adapter_modules = len(adapter.deltas) if adapter else 0
@@ -5664,6 +5691,7 @@ class GGUFBackend(GraphBackend):
     def __init__(self, model_dir, gguf, n_gpu_layers=-1):
         import logging
 
+        refuse_looped(model_dir, "gguf")  # (a -GGUF repository of a looped model: llama.cpp has no loop either)
         import llama_cpp as C
         logging.getLogger("llama-cpp-python").setLevel(logging.ERROR)  # llama.cpp load / Metal info lines
         self.C = C
@@ -5811,6 +5839,7 @@ class _HTTPLetters(Capable):
 
     def __init__(self, model_dir, url, parallel=1, timeout=120.0):
         import httpx
+        refuse_looped(model_dir, self.KIND)  # (the GGUF file it serves has no loop)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.prefill = PREFILL
         self.http = httpx.Client(base_url=url.rstrip("/"), timeout=timeout)
