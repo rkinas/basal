@@ -632,3 +632,45 @@ def test_rows_the_pass1_guard_keeps_report_one_pass_and_count_as_exited(tmp_path
     assert (g.exit_totals["exited"], g.exit_totals["deep"], g.exit_totals["guarded"]) == (n_kept, len(rows) - n_kept,
                                                                                          n_kept)
     assert torch.allclose(p[kept], p1[kept], atol=1e-5)
+
+
+def test_coda_lens_early_exit_writes_the_exit_stats_file(tmp_path, monkeypatch):
+    """VARLOOP_EXIT_STATS_FILE was written by the working-set and gate branches of the early exit only: a Coda-Lens
+    call (no core gate) counted its rows in exit_totals but left the file as it was, until another branch wrote it.
+    Each Coda-Lens call now writes it, with every row exited (tau below every confidence), every row deep (tau 1) or
+    the pass-1 guard's rows counted; the answers are those of the same graph without the file."""
+    import json
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    gen = torch.Generator().manual_seed(12)
+    rows = [torch.randint(1, 100, (n,), generator=gen).tolist() for n in (20, 18, 15, 12)]
+    ids, ro, twl = _batch(rows)
+    lids = [[4, 14, 24]] * len(rows)
+    monkeypatch.delenv("VARLOOP_EXIT_STATS_FILE", raising=False)
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0")
+    g0 = _graph(md, model, 3)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g0.softcap)
+    conf1 = g0.forward_with_exit(ids, ro, readout, lids, twl=twl, num_passes=1)[1].max(dim=-1).values
+    guard = repr(float(conf1.median()))
+    kept = int((conf1 >= float(guard)).sum())
+    assert 0 < kept < len(rows)
+    cases = ((1e-6, "0"), (1.0, "0"), (1.0, guard))
+    want = []
+    for tau, gd in cases:
+        monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", gd)
+        want.append(_graph(md, model, 3).forward_with_exit(ids, ro, readout, lids, tau=tau, twl=twl)[1])
+    sf = tmp_path / "exit_stats.json"
+    monkeypatch.setenv("VARLOOP_EXIT_STATS_FILE", str(sf))
+    expect = ((4, 0, 0, 1), (4, 4, 0, 2), (kept, 4 - kept, kept, 1))
+    g = None
+    for (tau, gd), w, e in zip(cases, want, expect):
+        monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", gd)
+        if g is None or gd != "0":
+            g = _graph(md, model, 3)
+        _, p, _ = g.forward_with_exit(ids, ro, readout, lids, tau=tau, twl=twl)
+        assert g.last_exit_stats["mode"] == "coda_lens"
+        assert torch.equal(p, w)
+        got = json.loads(sf.read_text())
+        assert (got["exited"], got["deep"], got["guarded"], got["calls"]) == e, (tau, gd, got)

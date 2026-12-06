@@ -3069,6 +3069,7 @@ class VarLoopGemma4Graph:
         self.exit_totals["deep"] += n_deep
         self.exit_totals["calls"] += 1
         if n_deep == 0:
+            _dump_exit_stats(self)
             return h1, p1, passes_used
 
         idx = need_deep.nonzero(as_tuple=False).squeeze(-1)
@@ -3133,4 +3134,5 @@ class VarLoopGemma4Graph:
         out_h[idx] = h_deep
         out_p = p1.clone()
         out_p[idx] = p_deep
+        _dump_exit_stats(self)  # (after the pass-1 guard has moved its rows to exited, as the other branches)
         return out_h, out_p, passes_used
