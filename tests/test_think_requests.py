@@ -187,3 +187,74 @@ def test_rank_screening_never_thinks_and_the_other_questions_keep_the_requests_t
     alone.in_flight = 0
     out = asyncio.run(alone._run({"state": "Find the fruit.", "think": "force", "questions": {"r": RANK}}))
     assert alone.thought == [] and out["usage"]["output_tokens"] == 0 and out["usage"]["think_questions"] == 0
+
+
+def started_sidecar(tmp_path, monkeypatch, models):
+    """A think Sidecar whose vLLM server is a stub on the port it was given, behaving as vLLM with VLLM_API_KEY: /health
+    open, /v1/* only with the key of the environment it was started with (401 otherwise); /v1/models lists models."""
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    servers = []
+
+    class Proc:
+        returncode = None
+
+        def __init__(self, cmd, env=None, **_):
+            key = (env or {}).get("VLLM_API_KEY")
+
+            class H(BaseHTTPRequestHandler):
+                def reply(self):
+                    n = int(self.headers.get("content-length") or 0)
+                    self.rfile.read(n)
+                    if self.path.startswith("/v1/") and key and self.headers.get("authorization") != f"Bearer {key}":
+                        status, out = 401, {"error": "Unauthorized"}
+                    elif self.path == "/v1/models":
+                        status, out = 200, {"data": [{"id": m} for m in models]}
+                    elif self.path == "/v1/completions":
+                        status, out = 200, {"choices": [{"text": "x"}], "usage": {"completion_tokens": 1}}
+                    else:
+                        status, out = 200, {}
+                    data = json.dumps(out).encode()
+                    self.send_response(status)
+                    self.send_header("content-length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                do_GET = do_POST = reply
+
+                def log_message(self, *a):
+                    pass
+            srv = ThreadingHTTPServer(("127.0.0.1", int(cmd[cmd.index("--port") + 1])), H)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+
+        def poll(self):
+            return None
+    monkeypatch.setattr(T.subprocess, "Popen", Proc)
+    monkeypatch.setattr(T.atexit, "register", lambda f: None)
+    monkeypatch.setattr(T, "on_hard_exit", lambda f: None)
+    monkeypatch.setenv("VLLM_API_KEY", "the-environments-key")
+    return T.Sidecar("model", log=str(tmp_path / "vllm.log")), servers
+
+
+def test_the_think_server_answers_only_its_own_key_and_basal_sends_it(tmp_path, monkeypatch):
+    """The vLLM server of --think inherited VLLM_API_KEY and basal never sent it, so every question answered
+    "skipped": "error"; without one, any local process could use it past --api-keys. It now gets a key of its own,
+    which every request sends."""
+    car, servers = started_sidecar(tmp_path, monkeypatch, ["base"])
+    try:
+        car.wait_ready(timeout=10)
+        assert car.key and car.key != "the-environments-key"
+        assert asyncio.run(car.complete({"prompt": [1], "max_tokens": 1}))[0] == {"text": "x"}
+    finally:
+        servers[0].shutdown()
+
+
+def test_another_server_on_the_think_servers_port_is_refused(tmp_path, monkeypatch):
+    """A process that took the port between basal's check and vLLM's bind answered /health 200, and got every
+    document. The server started here is now recognised by its key and its model "base"."""
+    car, servers = started_sidecar(tmp_path, monkeypatch, ["someone-elses-model"])
+    try:
+        with pytest.raises(SystemExit, match="another process answers on the vLLM server's port"):
+            car.wait_ready(timeout=10)
+    finally:
+        servers[0].shutdown()

@@ -25,6 +25,7 @@ import asyncio
 import atexit
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -59,6 +60,7 @@ class Sidecar:
                  url=None, log="basal-think-vllm.log"):
         self.name = "think" if adapter else "base"
         self.max_len, self.proc, self.http, self.log_file, self.log = max_len, None, None, None, log
+        self.key = None  # (the started server's key: sent with every request made to it)
         self.lock = asyncio.Lock() if deterministic else None  # --deterministic: one vLLM request at a time
         # the proxy of HTTP_PROXY / ALL_PROXY only for a running server on another host: the one started here is on
         # 127.0.0.1, which a proxy cannot reach (think mode never started) and where it would see every document
@@ -81,10 +83,15 @@ class Sidecar:
         if deterministic:
             cmd += ["--no-enable-prefix-caching"]
         # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports);
-        # a session of its own, whose process group close() ends: vLLM's engine processes outlived a kill of the server
-        # alone (on Linux it also gets SIGTERM when basal-serve dies however it dies, as the chat server)
+        # a key of its own, as the chat server's, so that no other local process can use it past basal-serve's
+        # --api-keys (also over a VLLM_API_KEY of the environment, which was inherited and never sent: every question
+        # then answered "skipped": "error"); a session of its own, whose process group close() ends: vLLM's engine
+        # processes outlived a kill of the server alone (on Linux it also gets SIGTERM when basal-serve dies however it
+        # dies, as the chat server)
         from .router import _death_signal
+        self.key = secrets.token_urlsafe(32)
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env["VLLM_API_KEY"] = self.key
         self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
         self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
                                      start_new_session=hasattr(os, "killpg"), preexec_fn=_death_signal())
@@ -123,16 +130,40 @@ class Sidecar:
             try:
                 if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
                              **env_certs(self.url)).status_code == 200:
-                    return
+                    mine = True if self.proc is None else self.ours()
+                    if mine:
+                        return
+                    if mine is False:
+                        raise SystemExit(f"basal think: another process answers on the vLLM server's port ({self.url}),"
+                                         " not the one started here: start basal-serve again (it takes another free "
+                                         "port), or start the vLLM server yourself and give --think-url (log: "
+                                         f"{self.log})")
             except httpx.HTTPError:
                 pass
             time.sleep(2)
         raise SystemExit(f"basal think: the vLLM server at {self.url} was not ready in {timeout}s (log: {self.log})")
 
+    def ours(self):
+        """Whether the server on the vLLM server's port is the one started here: its GET /v1/models, asked with this
+        start's key, lists "base" (a server another process runs on the port answers otherwise, and would get every
+        document); None when it does not answer."""
+        try:
+            r = httpx.get(self.url + "/v1/models", timeout=5, trust_env=False, headers=self.auth())
+        except httpx.HTTPError:
+            return None
+        try:
+            return r.status_code == 200 and any(isinstance(m, dict) and m.get("id") == "base" for m in r.json()["data"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return False
+
+    def auth(self):
+        """The headers of the requests to the vLLM server: its key, for a server started here."""
+        return {"authorization": f"Bearer {self.key}"} if self.key else {}
+
     async def complete(self, body):
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=600, limits=httpx.Limits(max_connections=512),
-                                          trust_env=self.trust_env, **env_certs(self.url))
+                                          trust_env=self.trust_env, headers=self.auth(), **env_certs(self.url))
         body = dict(body, model=self.name, temperature=0.0, seed=0)
         if self.lock:
             async with self.lock:
