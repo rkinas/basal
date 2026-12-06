@@ -293,3 +293,34 @@ def test_longrope_is_refused_before_the_weights(tmp_path, rope, refused):
             graph_options(str(tmp_path))
     else:
         graph_options(str(tmp_path))
+
+
+@pytest.mark.parametrize("context, capped", [(256, True), (8192, False)])
+def test_a_short_context_keeps_the_start_up_graphs_inside_the_rope_table(monkeypatch, context, capped):
+    """LlamaGraph reads a RoPE table of max_position_embeddings rows. With --state-cache-gb its start-up captures the
+    padded plain graphs (positions 0 .. L - 1, L up to 8,192) and the pass-2 graphs (positions L .. L + S - 1): a
+    Llama model with a context of 2,048 or 4,096 hit a device-side assert in them. The grid now ends at the context and
+    a pass-2 capture's positions stay below it (the real ones are written before every replay); a context of 8,192
+    keeps the grid and the capture's positions as they were."""
+    m = make_bielik("mini")
+    m.config.max_position_embeddings = context
+    eng = LlamaGraph(m, compile=False, merge=False)
+    be = GraphBackend.__new__(GraphBackend)
+    be.model, be.tok, be.dev = m, SimpleNamespace(pad_token_id=0), torch.device("cpu")
+    be.llama, be.lean, be.gemma, be.varloop_graph, be.graph_memory = eng, None, None, None, None
+    be.graphs, be.flex, be.fwd_sfx = {}, True, eng.forward_suffix
+    monkeypatch.setattr(be, "_kv_buffers", lambda: None, raising=False)
+    be._alloc_kv()
+    if capped:
+        assert be.PLAIN_LENS == [x for x in GraphBackend.PLAIN_LENS if x <= context] and be.PLAIN_LENS[-1] == context
+        assert be.LENS == [x for x in GraphBackend.LENS if x <= context]
+    else:
+        assert be.PLAIN_LENS == GraphBackend.PLAIN_LENS and be.LENS == GraphBackend.LENS
+    captured = {}
+    monkeypatch.setattr(be, "_capture", lambda key, fn, *static: captured.setdefault(key, static), raising=False)
+    monkeypatch.setattr(be, "_kv_views", lambda b, L: None, raising=False)
+    for S in GraphBackend.SUFFIX_LENS:
+        be._graph_sfx(2, S, be.LENS[-1])
+    for (_, b, S, L), (ids, mask, pos, kv) in captured.items():
+        assert int(pos.max()) <= context - 1
+        assert torch.equal(pos[0], torch.arange(L, L + S).clamp(max=context - 1))

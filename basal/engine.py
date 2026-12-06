@@ -2653,6 +2653,7 @@ class GraphBackend(EagerBackend):
         with its own keys and values (Gemma 4: per layer type; its KV-shared layers read those of an earlier layer;
         VarLoop: independent per-pass logical KV slots L_pre + T * L_core + L_coda)."""
         self._pin_memory()
+        self._fit_context()
         if self.gemma is not None:
             self.kv_shapes = list(self.gemma.kv_shapes)
             self._fit_grid()
@@ -2681,6 +2682,18 @@ class GraphBackend(EagerBackend):
     # without a graph (states beyond the grid, pass 2 of other shapes) need room at run time
     PASS2_RESERVE = 3 << 29  # 1.5 GiB
     KV_SHARE = 0.15  # Gemma 4: the most of the free GPU memory (after the weights) its key / value buffers may take
+
+    def _fit_context(self):
+        """LlamaGraph, the lean layer and the looped Llama graph read RoPE tables of _max_pos rows: their plain graphs
+        (positions 0 .. L - 1) and the roots of their pass-2 graphs stay within the model's context, the longest prompt
+        basal-serve takes (a Llama model with a context below 8,192 tokens hit a device-side assert in the start-up
+        captures). A context of 8,192 or more, and the forwards without a table (Gemma 4, transformers'), keep the grid
+        as it is."""
+        n = self._max_pos
+        if not n or (self.llama is None and self.lean is None):
+            return
+        self.PLAIN_LENS = [x for x in self.PLAIN_LENS if x <= n] or [n]
+        self.LENS = [x for x in self.LENS if x <= n] or [n]
 
     def _fit_grid(self):
         """Gemma 4: every layer with its own keys and values keeps them for every token (31B: 0.9 MB per token in
@@ -3543,6 +3556,8 @@ class GraphBackend(EagerBackend):
             return self.graphs[key]
         ids = torch.full((b, S), self.tok.pad_token_id, dtype=torch.long, device=self.dev)
         pos = torch.arange(L, L + S, device=self.dev)[None].expand(b, S).contiguous()
+        if self._max_pos:  # (the capture's positions, replaced before every replay: within the RoPE tables' rows, as
+            pos = pos.clamp(max=self._max_pos - 1)  # _tree_hidden keeps the padding's)
         dt = self._dtype
         if self.flex:
             from .lean import TreeMask
