@@ -20,18 +20,28 @@ again: its answers are kept and only the lines after them are sent (a line cut s
 after the last answer, are sent again). <output>.part.json records the run: the --input file's size and sha256, the
 options that make the requests (--preset, --lang, --early-exit) and the server's GET /v1/models. A .part of another
 input, other options or another server is refused, as is one without that record; --restart replaces it.
---concurrency may differ.
+--concurrency may differ. The server is compared by the decision models it names (3.0.5): the chat sidecar's requests
+in flight and the graphs captured so far do not count.
+
+One run per --output (3.0.5): a run holds <output>.lock from the check of <output>.part to the final rename, and a
+second run on the same --output is refused before it writes anything. None of the files a run writes (<output>, its
+.part, .part.json, .part.json.tmp and .lock) may be the --input file, by name or by a symbolic or hard link: the run is
+refused before it writes anything.
 
 A server that stops answering (2.8): after --stop-after (16) lines in a row that it did not answer (a connection
 error, or HTTP 502, 503 or 504), the run stops instead of failing every line after them. Those lines are not written,
 so <output>.part ends with the last answer, and the same command, run again once the server is back, goes on from
-there. Fewer such lines between answers are each an "error" line, as any other failed line.
+there. Fewer such lines between answers are each an "error" line, as any other failed line. A line answered HTTP 429
+or 503 with a Retry-After in seconds (an overloaded server) is sent again after it, up to 3 times, waiting at most
+30 s each time (3.0.5).
 """
 import argparse
 import asyncio
+import codecs
 import collections
 import hashlib
 import json
+import math
 import os
 import statistics
 import sys
@@ -40,6 +50,13 @@ from pathlib import Path
 
 import httpx
 
+try:
+    import fcntl
+    msvcrt = None
+except ImportError:  # (Windows)
+    fcntl = None
+    import msvcrt
+
 from .cli import add_api_key, headers, positive, refused
 from .jsonl import dumps, finite
 from .textio import open_text
@@ -47,6 +64,9 @@ from .textio import open_text
 LOCAL = ("id", "gold", "group", "family")  # a line's own fields (as basal-calibrate reads them), never sent
 GONE = (502, 503, 504)  # no answer from the server now: a proxy without its server, starting / overloaded, timed out
 STOP_AFTER = 16  # --stop-after: lines in a row the server did not answer, after which the run stops
+RETRY = (429, 503)  # busy for now: with a Retry-After in seconds, the line is sent again after it
+RETRIES = 3  # times a line is sent again after a Retry-After (then its answer is kept as it is, as before)
+RETRY_MAX_S = 30.0  # the longest Retry-After waited for
 
 
 def to_request(item, early_exit=None, preset=None, lang=None):
@@ -100,6 +120,23 @@ def failed(i, error, answers=None):
     return {"id": i, "answers": answers, "latency_ms": None, "error": str(error)}
 
 
+def error_text(error):
+    """An answer's "error" as text: the message of an error object (basal-serve --error-format openai), else itself."""
+    return str(error.get("message", error) if isinstance(error, dict) else error)
+
+
+def retry_after(r):
+    """The seconds to wait before sending a line again: a 429 or 503 with a Retry-After in seconds (at most
+    RETRY_MAX_S), else None (an HTTP date is not read: the answer is kept as it is)."""
+    if r.status_code not in RETRY:
+        return None
+    try:
+        s = float(r.headers.get("retry-after", ""))
+    except ValueError:
+        return None
+    return min(max(s, 0.0), RETRY_MAX_S) if math.isfinite(s) else None
+
+
 def same_file(a, b):
     a, b = Path(a), Path(b)
     try:
@@ -108,19 +145,115 @@ def same_file(a, b):
         return False
 
 
+def run_files(output):
+    """Every file a run with this --output writes, by what it is: the output, <output>.part (the answers so far),
+    <output>.part.json (the record of the run), its temporary file and <output>.lock (held by the run)."""
+    part = Path(str(output) + ".part")
+    record = Path(str(part) + ".json")
+    return {"--output": Path(output), "the partial output": part, "the record of the run": record,
+            "the temporary file of the record": Path(str(record) + ".tmp"), "the lock": Path(str(output) + ".lock")}
+
+
+def check_files(inp, files):
+    """SystemExit before anything is written when one of the files the run writes is the --input file: the same path,
+    a symbolic link to it, or a hard link (the same file by device and inode). It would replace the requests, and the
+    run would then delete it."""
+    for what, path in files.items():
+        if same_file(inp, path):
+            if what == "--output":
+                raise SystemExit(f"--output {path} is the --input file: give another file (the answers would replace "
+                                 "the requests)")
+            raise SystemExit(f"--input {inp} is {path}, {what} of this --output: give another --output (the run "
+                             "would replace the requests)")
+
+
+class Busy(Exception):
+    """Another basal-run holds the lock of the same --output."""
+
+
+def lock(path):
+    """Take <output>.lock for this run (flock on POSIX, msvcrt.locking on Windows) -> its descriptor; Busy when another
+    run holds it. Held from the check of <output>.part to the final rename, so two runs never write the same files."""
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            if fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            raise Busy(f"another basal-run is writing this --output (it holds {path}): wait until it ends, or give "
+                       "another --output") from None
+        if fcntl is None:  # (Windows: an open file cannot be removed, so the one locked is the one at the path)
+            return fd
+        try:  # the run that held it may have removed it just before: take the file now at the path then
+            if os.path.samestat(os.fstat(fd), os.stat(path)):
+                return fd
+        except FileNotFoundError:
+            pass
+        os.close(fd)
+
+
+def unlock(fd, path):
+    """Release and remove <output>.lock. On POSIX it is removed while still held (a run that opened it meanwhile sees
+    it gone and takes a new one); on Windows after it is closed, and left when another run has it open."""
+    if fcntl is not None:
+        Path(path).unlink(missing_ok=True)
+        os.close(fd)
+        return
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def write_new(path, text):
+    """Write text to a file that this call creates (never through a file or link already at the path)."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(text.encode("utf-8"))
+
+
 def lines(path):
     """The item of every non-blank line (or the error of a line that is not a JSON object), read as they go and split
     at "\n" only (U+2028 inside a string stays in its line); UTF-8 with or without a BOM, or UTF-16 with its BOM."""
     with open_text(path, newline="\n") as f:
-        for n, line in enumerate(f, 1):
-            if not line.strip():
-                continue
-            try:
-                item = json.loads(line)
-            except ValueError as e:
-                yield ValueError(f"line {n}: not JSON ({e})")
-                continue
-            yield item if isinstance(item, dict) else ValueError(f"line {n}: not a JSON object")
+        n = 0
+        try:
+            for n, line in enumerate(f, 1) if f.encoding == "utf-16" else utf8_lines(f.buffer):
+                if isinstance(line, UnicodeDecodeError):
+                    yield ValueError(f"line {n}: not UTF-8 ({line.reason}): save the file as UTF-8")
+                    continue
+                if not line.strip():
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError as e:
+                    yield ValueError(f"line {n}: not JSON ({e})")
+                    continue
+                yield item if isinstance(item, dict) else ValueError(f"line {n}: not a JSON object")
+        except UnicodeDecodeError as e:  # (UTF-16 read on from here cannot be: this run, and a resumed one, stop)
+            raise SystemExit(f"basal-run: --input {path}: not UTF-16 text after line {n} ({e.reason}): save it as "
+                             "UTF-8 or UTF-16") from None
+
+
+def utf8_lines(raw):
+    """The lines of a UTF-8 file read as bytes, split at b"\n" only (a BOM first is dropped), each decoded on its own
+    -> (line number, its text, or the UnicodeDecodeError of a line that is not UTF-8: its own error, and the lines
+    after it are read on)."""
+    for n, b in enumerate(raw, 1):
+        if n == 1 and b.startswith(codecs.BOM_UTF8):
+            b = b[len(codecs.BOM_UTF8):]
+        try:
+            yield n, b.decode("utf-8")
+        except UnicodeDecodeError as e:
+            yield n, e
 
 
 def fingerprint(path):
@@ -152,6 +285,19 @@ async def served_models(c, url):
         return None
 
 
+VOLATILE = ("serving_numerics",)  # GET /v1/models entry fields that change while the same server serves
+
+
+def served_identity(models):
+    """The decision models a GET /v1/models body names (its "models" entries: name, weights, adapter, mode, reading,
+    calibration, ...), without what changes while the same server serves: the chat sidecar's status ("chat": its
+    requests in flight, whether it answers) and the graph shapes captured so far ("serving_numerics"). The record of an
+    earlier basal-run (the whole body) reads the same way."""
+    if not isinstance(models, dict) or not isinstance(models.get("models"), list):
+        return models
+    return [{k: v for k, v in e.items() if k not in VOLATILE} if isinstance(e, dict) else e for e in models["models"]]
+
+
 def resume_refused(record, want, part):
     """Why <output>.part cannot be continued by this run (its record against this run's), or None."""
     if record is None:
@@ -163,7 +309,8 @@ def resume_refused(record, want, part):
     other = [k for k in want["options"] if record.get("options", {}).get(k) != want["options"][k]]
     if other:
         return "other options: " + ", ".join(f"--{k.replace('_', '-')}" for k in other)
-    if record.get("models") is not None and want["models"] is not None and record["models"] != want["models"]:
+    if record.get("models") is not None and want["models"] is not None and \
+            served_identity(record["models"]) != served_identity(want["models"]):
         return "another server (its GET /v1/models differs: another model, mode or calibration)"
     return None
 
@@ -193,11 +340,18 @@ def kept(part, items):
 
 
 async def run(a, transport=None):
-    if same_file(a.input, a.output):
-        raise SystemExit(f"--output {a.output} is the --input file: give another file (the answers would replace "
-                         "the requests)")
-    part = Path(str(a.output) + ".part")
-    record_path = Path(str(part) + ".json")
+    files = run_files(a.output)
+    check_files(a.input, files)  # (before anything is written, --restart or not)
+    fd = lock(files["the lock"])
+    try:
+        await locked_run(a, transport, files)
+    finally:
+        unlock(fd, files["the lock"])
+
+
+async def locked_run(a, transport, files):
+    """run() with <output>.lock held: from the check of <output>.part to the final rename."""
+    part, record_path = files["the partial output"], files["the record of the run"]
     sem = asyncio.Semaphore(a.concurrency)
     window = collections.deque()  # the lines in flight, in input order (a bounded reorder buffer)
     n_items = n_err = 0
@@ -215,7 +369,12 @@ async def run(a, transport=None):
                     return failed(it["id"], f"not a valid line: {type(e).__name__}: {e}")
                 gone = False  # the server did not answer this line (ServerGone after a run of them)
                 try:
-                    r = await c.post(a.url, json=body)
+                    for attempt in range(RETRIES + 1):  # (a server busy for now names when to send it again)
+                        r = await c.post(a.url, json=body)
+                        wait = retry_after(r)
+                        if wait is None or attempt == RETRIES:
+                            break
+                        await asyncio.sleep(wait)
                     if refused(a.url, r.status_code, key):
                         raise KeyRefused(refused(a.url, r.status_code, key))
                     gone = r.status_code in GONE
@@ -223,6 +382,8 @@ async def run(a, transport=None):
                         resp = r.json()
                     except ValueError as e:
                         resp = {"error": f"HTTP {r.status_code}" if gone else str(e) or type(e).__name__}
+                    if not r.is_success and not (isinstance(resp, dict) and "error" in resp):  # (a failed line,
+                        resp = {"error": f"HTTP {r.status_code}: {r.text[:200]}"}  # not an answer)
                 except httpx.TransportError as e:  # (connection refused or reset, a timeout)
                     gone, resp = True, {"error": str(e) or type(e).__name__}
                 except httpx.HTTPError as e:
@@ -264,7 +425,7 @@ async def run(a, transport=None):
                 held.append(r)
                 if len(held) >= stop_after:
                     raise ServerGone(f"the server answered none of the last {len(held)} lines (the last: "
-                                     f"{r['error'][:200]}): it stopped or cannot be reached")
+                                     f"{error_text(r['error'])[:200]}): it stopped or cannot be reached")
                 return
             for h in held:
                 write(f, h)
@@ -293,8 +454,9 @@ async def run(a, transport=None):
             print(f"basal-run: resuming {part}: {skip} answers kept, going on from line {skip + 1}{unchecked}",
                   file=sys.stderr)
         else:
-            tmp = Path(str(record_path) + ".tmp")
-            tmp.write_text(json.dumps(want, ensure_ascii=False), encoding="utf-8")
+            tmp = files["the temporary file of the record"]
+            tmp.unlink(missing_ok=True)  # (left by a run that died: this run holds the lock, and it is not the input)
+            write_new(tmp, json.dumps(want, ensure_ascii=False))
             os.replace(tmp, record_path)
 
         done = False
@@ -326,7 +488,7 @@ async def run(a, transport=None):
     os.replace(part, a.output)
     record_path.unlink(missing_ok=True)
     s = {"items": n_items, "errors": n_err, "seconds": round(wall, 2),
-         "items_per_s": round(n_items / wall, 1) if wall else None,
+         "items_per_s": round((n_items - skip) / wall, 1) if wall else None,  # (the lines this run sent)
          "server_latency_p50_ms": round(statistics.median(lat), 2) if lat else None}
     if graded:
         s["accuracy"] = round(sum(graded) / len(graded), 4)
@@ -368,7 +530,7 @@ def main():
         ap.error("--stop-after: 0 (never) or more lines")
     try:
         asyncio.run(run(a))
-    except (KeyRefused, ServerGone) as e:
+    except (KeyRefused, ServerGone, Busy) as e:
         raise SystemExit(f"basal-run: {e}") from None
 
 

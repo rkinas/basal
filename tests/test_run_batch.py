@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import json
 import sys
+import types
 
 import httpx
 import pytest
@@ -310,3 +311,278 @@ def test_basal_run_exits_with_the_reason_when_the_server_went_away(tmp_path, mon
     with pytest.raises(SystemExit, match="basal-run: the server answered none of the last 5 lines"):
         run_module.main()
     assert (tmp_path / "out.jsonl.part").read_text() == "" and not (tmp_path / "out.jsonl").exists()
+
+
+# -- the files a run writes are never the input, and one run at a time writes them (3.0.5) ----------------------------
+WRITTEN = ["out.jsonl", "out.jsonl.part", "out.jsonl.part.json", "out.jsonl.part.json.tmp", "out.jsonl.lock"]
+
+
+def _link(kind, target, at):
+    try:
+        (at.symlink_to if kind == "symlink" else at.hardlink_to)(target)
+    except (OSError, NotImplementedError) as e:  # (Windows without the right to make symbolic links)
+        pytest.skip(f"cannot make a {kind} here: {e}")
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("kind", ["name", "symlink", "hardlink"])
+@pytest.mark.parametrize("name", WRITTEN)
+def test_a_file_the_run_writes_that_is_the_input_is_refused_before_anything_is_written(tmp_path, name, kind,
+                                                                                      restart):
+    """--input named as one of the files a run with this --output writes (the partial output, its record, the
+    record's temporary file, the lock), or a symbolic or hard link between them, is refused before anything is
+    written: the record used to overwrite the input, the run then read it as a request and deleted it at the end."""
+    server = Server()
+    if kind == "name":
+        inp = tmp_path / name
+        write(inp, [SIMPLE])
+    else:
+        inp = tmp_path / "in.jsonl"
+        write(inp, [SIMPLE])
+        _link(kind, inp, tmp_path / name)
+    before, listing = inp.read_bytes(), sorted(p.name for p in tmp_path.iterdir())
+    a = args(tmp_path, restart=restart)
+    a.input = str(inp)
+    with pytest.raises(SystemExit, match="is the --input file|give another --output"):
+        asyncio.run(run_module.run(a, transport=httpx.MockTransport(server)))
+    assert inp.read_bytes() == before and sorted(p.name for p in tmp_path.iterdir()) == listing
+    assert server.posts == []
+
+
+def test_the_input_named_as_the_record_survives(tmp_path):
+    """The case that lost the input: out.jsonl.part.json as --input and out.jsonl as --output, without --restart."""
+    inp = tmp_path / "out.jsonl.part.json"
+    write(inp, [SIMPLE])
+    before = inp.read_bytes()
+    a = args(tmp_path)
+    a.input = str(inp)
+    with pytest.raises(SystemExit, match="the record of the run"):
+        asyncio.run(run_module.run(a, transport=httpx.MockTransport(Server())))
+    assert inp.read_bytes() == before and not (tmp_path / "out.jsonl").exists()
+
+
+def test_a_temporary_record_left_by_a_run_that_died_is_replaced(tmp_path):
+    write(tmp_path / "in.jsonl", ITEMS)
+    (tmp_path / "out.jsonl.part.json.tmp").write_text("half a record", encoding="utf-8")
+    go(tmp_path, Server())
+    assert [r["id"] for r in read(tmp_path / "out.jsonl")] == list(range(20))
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["in.jsonl", "out.jsonl"]
+
+
+class Held(Server):
+    """A fake server whose POST `hold_at` waits until `release` is set (the run stays in the middle)."""
+
+    def __init__(self, hold_at):
+        super().__init__()
+        self.hold_at, self.release, self.holding = hold_at, asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, r):
+        if r.method == "POST" and len(self.posts) + 1 == self.hold_at:
+            self.holding.set()
+            await self.release.wait()
+        return super().__call__(r)
+
+
+def test_a_second_run_on_the_same_output_is_refused_before_it_writes(tmp_path):
+    """Two runs on one --output: the second, started while the first is in the middle, gets a busy error before it
+    sends or writes anything (it used to resume the first one's .part and change the published output); the first
+    ends as if alone, and once it has ended the same command runs."""
+    write(tmp_path / "in.jsonl", ITEMS)
+    want = reference(tmp_path)
+
+    async def both():
+        first = Held(hold_at=8)
+        job = asyncio.ensure_future(run_module.run(args(tmp_path, 1), transport=httpx.MockTransport(first)))
+        await first.holding.wait()
+        files = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+        second = Server()
+        with pytest.raises(run_module.Busy, match="another basal-run is writing this --output"):
+            await run_module.run(args(tmp_path, 4, restart=True), transport=httpx.MockTransport(second))
+        assert second.posts == [] and {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == files
+        first.release.set()
+        await job
+    asyncio.run(both())
+    assert read(tmp_path / "out.jsonl") == want
+    assert not (tmp_path / "out.jsonl.lock").exists()
+    again = Server()
+    go(tmp_path, again)
+    assert len(again.posts) == 20
+
+
+def test_basal_run_exits_with_the_busy_reason(tmp_path, monkeypatch):
+    write(tmp_path / "in.jsonl", ITEMS)
+    fd = run_module.lock(tmp_path / "out.jsonl.lock")
+    try:
+        monkeypatch.setattr(sys, "argv", ["basal-run", "--input", str(tmp_path / "in.jsonl"), "--output",
+                                          str(tmp_path / "out.jsonl"), "--url", URL])
+        with pytest.raises(SystemExit, match="basal-run: another basal-run is writing this --output"):
+            run_module.main()
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["in.jsonl", "out.jsonl.lock"]
+    finally:
+        run_module.unlock(fd, tmp_path / "out.jsonl.lock")
+    assert not (tmp_path / "out.jsonl.lock").exists()
+
+
+def test_a_lock_file_left_by_a_run_that_died_does_not_stop_the_next(tmp_path):
+    """The lock is held while the run lives (flock, msvcrt.locking): the file a killed run leaves is taken again; and
+    a run that stops (refused, or the client died) removes it."""
+    write(tmp_path / "in.jsonl", ITEMS)
+    (tmp_path / "out.jsonl.lock").write_bytes(b"")
+    interrupted(tmp_path)
+    assert not (tmp_path / "out.jsonl.lock").exists()
+    with pytest.raises(SystemExit, match="another server"):
+        go(tmp_path, Server(model="another"))
+    assert not (tmp_path / "out.jsonl.lock").exists()
+    go(tmp_path, Server())
+    assert [r["id"] for r in read(tmp_path / "out.jsonl")] == list(range(20))
+
+
+# -- resuming against the same server while its chat sidecar works (3.0.5) ---------------------------------------------
+class Sidecar(Server):
+    """A fake basal server with a chat sidecar: GET /v1/models adds "chat" (its requests in flight) and the entry's
+    "serving_numerics" (graphs captured so far), both changing while it serves."""
+
+    def __init__(self, cal="a" * 64, **kw):
+        super().__init__(**kw)
+        self.cal, self.gets = cal, 0
+
+    def __call__(self, r):
+        if r.method == "GET":
+            self.gets += 1
+            return httpx.Response(200, json={
+                "models": [{"name": self.model, "mode": "fast", "calibration_sha256": self.cal,
+                            "serving_numerics": {"gpu": None, "graph_shapes": {"graphs": {"p": self.gets}}}}],
+                "chat": {"model": "chat", "ready": self.gets % 2 == 0, "requests": self.gets, "max_requests": 8}})
+        return super().__call__(r)
+
+
+def test_chat_traffic_and_captured_graphs_do_not_stop_a_resume(tmp_path, capsys):
+    want = reference(tmp_path)
+    write(tmp_path / "in.jsonl", ITEMS)
+    with pytest.raises(RuntimeError, match="the client died"):
+        go(tmp_path, Sidecar(die_at=6))
+    again = Sidecar()
+    again.gets = 5  # (other requests in flight, the sidecar not ready, more graphs)
+    go(tmp_path, again)
+    assert again.posts == REST and read(tmp_path / "out.jsonl") == want
+    assert "5 answers kept" in capsys.readouterr().err
+
+
+def test_another_calibration_still_stops_a_resume(tmp_path):
+    write(tmp_path / "in.jsonl", ITEMS)
+    with pytest.raises(RuntimeError, match="the client died"):
+        go(tmp_path, Sidecar(die_at=6))
+    with pytest.raises(SystemExit, match="another server"):
+        go(tmp_path, Sidecar(cal="b" * 64))
+
+
+def test_a_record_of_the_whole_models_body_is_read_as_its_identity(tmp_path):
+    """A record written by 3.0.4 holds the whole GET /v1/models body (with "chat"): read as its identity, it resumes
+    on the same server and refuses another."""
+    body = {"models": [{"name": "m", "mode": "fast", "serving_numerics": {"graph_shapes": 1}}],
+            "chat": {"requests": 3, "ready": True}}
+    record = {"input": {"x": 1}, "options": {}, "models": body}
+    same = {"input": {"x": 1}, "options": {}, "models": dict(body, chat={"requests": 0, "ready": False})}
+    assert run_module.resume_refused(record, same, "p") is None
+    other = {"input": {"x": 1}, "options": {}, "models": {"models": [{"name": "n", "mode": "fast"}]}}
+    assert "another server" in run_module.resume_refused(record, other, "p")
+
+
+# -- what the server answers, and an input that is not UTF-8 (3.0.5) ---------------------------------------------------
+def test_an_input_line_that_is_not_utf8_is_its_own_error_and_a_resume_reads_past_it(tmp_path):
+    """A line in Latin-1 used to stop the run with a traceback (UnicodeDecodeError), and every resume at the same
+    place: it is its own error line, and the lines after it are answered."""
+    good = [json.dumps(dict(SIMPLE, id=i)).encode() + b"\n" for i in range(6)]
+    (tmp_path / "in.jsonl").write_bytes(b"".join(good[:2]) + b'{"state": "caf\xe9", "question": "?"}\n' +
+                                        b"".join(good[3:]))
+    go(tmp_path, Server())
+    out = read(tmp_path / "out.jsonl")
+    assert [r["id"] for r in out] == [0, 1, 2, 3, 4, 5]
+    assert out[2]["error"].startswith("line 3: not UTF-8") and all("error" not in r for r in out[:2] + out[3:])
+    (tmp_path / "in.jsonl").write_bytes(b"\xef\xbb\xbf" + (tmp_path / "in.jsonl").read_bytes())  # (and a BOM)
+    with pytest.raises(RuntimeError, match="the client died"):
+        go(tmp_path, Server(die_at=4))
+    again = Server()
+    go(tmp_path, again)
+    assert len(again.posts) == 2 and [r["id"] for r in read(tmp_path / "out.jsonl")] == [0, 1, 2, 3, 4, 5]
+
+
+class Busy503(Server):
+    """A fake server that answers the first `n` POSTs 503 with Retry-After: 0 (overloaded for now), then answers."""
+
+    def __init__(self, n, header="0"):
+        super().__init__()
+        self.n, self.header, self.busy = n, header, 0
+
+    def __call__(self, r):
+        if r.method == "POST" and self.busy < self.n:
+            self.busy += 1
+            return httpx.Response(503, json={"error": "overloaded", "code": "OVERLOADED"},
+                                  headers={"Retry-After": self.header})
+        return super().__call__(r)
+
+
+def test_a_503_with_retry_after_is_sent_again(tmp_path):
+    """An overloaded server (503 with Retry-After) answers the line when it is sent again: no error line in the
+    middle of the output, which a resume would never send again."""
+    write(tmp_path / "in.jsonl", ITEMS)
+    server = Busy503(3)
+    go(tmp_path, server)
+    out = read(tmp_path / "out.jsonl")
+    assert server.busy == 3 and [r["id"] for r in out] == list(range(20)) and not any("error" in r for r in out)
+
+
+def test_a_line_still_busy_after_the_retries_is_an_error_line(tmp_path):
+    write(tmp_path / "in.jsonl", ITEMS[:3])
+    go(tmp_path, Busy503(run_module.RETRIES + 1), stop_after=0)
+    out = read(tmp_path / "out.jsonl")
+    assert out[0]["error"] == "overloaded" and "error" not in out[1]
+
+
+def test_retry_after_is_read_in_seconds_and_bounded():
+    def resp(status, value):
+        return httpx.Response(status, headers={} if value is None else {"Retry-After": value})
+    assert run_module.retry_after(resp(503, "2")) == 2.0 and run_module.retry_after(resp(429, "0.5")) == 0.5
+    assert run_module.retry_after(resp(503, "3600")) == run_module.RETRY_MAX_S
+    assert run_module.retry_after(resp(503, "-1")) == 0.0
+    for status, value in ((503, None), (503, "Wed, 21 Oct 2026 07:28:00 GMT"), (503, "nan"), (500, "1"), (502, "1")):
+        assert run_module.retry_after(resp(status, value)) is None
+
+
+def test_a_failed_reply_without_an_error_field_is_an_error_line(tmp_path):
+    """HTTP 500 / 404 with a JSON body without "error" (a proxy's, a framework's) used to be written as an answer
+    with null answers (a resume never sent it again); it is an error line."""
+    write(tmp_path / "in.jsonl", ITEMS[:4])
+
+    def handler(r):
+        if r.method == "POST" and json.loads(r.content)["state"].startswith("Order 3"):
+            return httpx.Response(500, json={"detail": "Internal Server Error"})
+        return Server()(r)
+    go(tmp_path, handler)
+    out = read(tmp_path / "out.jsonl")
+    assert out[3]["error"].startswith("HTTP 500") and "Internal Server Error" in out[3]["error"]
+    assert all("error" not in r for r in out[:3])
+
+
+def test_server_gone_names_an_error_object(tmp_path):
+    """basal-serve --error-format openai answers {"error": {"message", "type", "code"}}: the stop message names the
+    message (it raised TypeError on the object)."""
+    write(tmp_path / "in.jsonl", ITEMS)
+
+    def handler(r):
+        if r.method == "POST":
+            return httpx.Response(503, json={"error": {"message": "the engine stalled", "type": "server_error",
+                                                       "code": 503}})
+        return Server()(r)
+    with pytest.raises(run_module.ServerGone, match="the last: the engine stalled"):
+        go(tmp_path, handler, stop_after=3)
+
+
+def test_items_per_second_after_a_resume_counts_the_lines_sent(tmp_path, capsys, monkeypatch):
+    interrupted(tmp_path, at=11)
+    capsys.readouterr()
+    clock = iter([100.0, 102.0])
+    monkeypatch.setattr(run_module, "time", types.SimpleNamespace(perf_counter=lambda: next(clock)))
+    go(tmp_path, Server())
+    s = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert s["items"] == 20 and s["seconds"] == 2.0 and s["items_per_s"] == 5.0  # (10 lines sent in 2 s)
