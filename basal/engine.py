@@ -2453,10 +2453,14 @@ class GraphBackend(EagerBackend):
         or (Gemma 4's sliding layers of a long state) its last kv_lens (_kv_new), or fewer of them down to a window (a
         state continued from a cached one, _continue: the tokens of the prefix it read and its own)."""
         keep = self.gemma.kv_lens(n) if self.gemma is not None else [n] * len(self.kv_shapes)
+        sliding = [self.gemma is not None and x == "sliding_attention" for x in
+                   (self.gemma.types if self.gemma is not None else [None] * len(keep))]
         if len(kv) != len(self.kv_shapes):
             raise ValueError(f"{len(kv)} layers, not {len(self.kv_shapes)}")
-        for i, ((k, v), (H, D), t) in enumerate(zip(kv, self.kv_shapes, keep)):
-            lo = n if t >= n else min(n, self.gemma.window)
+        for i, ((k, v), (H, D), t, sw) in enumerate(zip(kv, self.kv_shapes, keep, sliding)):
+            # (a sliding layer: a window back at least, also in a state no longer than kv_lens keeps, continued from a
+            # longer one whose sliding layers held its last tokens only)
+            lo = min(n, self.gemma.window) if sw else n
             for x in (k, v):
                 if x.dtype != self._dtype or x.dim() != 3 or x.shape[0] != H or x.shape[2] != D \
                         or not (x.shape[1] == n or lo <= x.shape[1] <= t):
@@ -3237,9 +3241,10 @@ class GraphBackend(EagerBackend):
                 cur[i] = c
         if self.dev.type == "cuda" and L - m > self.CHUNK:  # the allocator's blocks of a long state back to the GPU
             torch.cuda.empty_cache()  # (after one 32k-token ultra request the next ones ran out of memory)
-        # (sliding layers copied out of their room of window + MARGIN + CHUNK: what the state cache holds is what it counts)
-        return [(kb[0, :, :c], vb[0, :, :c]) if f else (kb[0, :, :c].clone(), vb[0, :, :c].clone())
-                for (kb, vb), c, f in zip(bufs, cur, full)], h
+        # (layers that hold less than their room copied out of it, sliding layers: what the state cache holds is what
+        # it counts)
+        return [(kb[0, :, :c], vb[0, :, :c]) if c == kb.shape[2] else (kb[0, :, :c].clone(), vb[0, :, :c].clone())
+                for (kb, vb), c in zip(bufs, cur)], h
 
     def _usable(self, kv, m, n):
         """The common prefix m of a cached state of n tokens that its keys / values can continue (0: none): Gemma 4's

@@ -962,6 +962,51 @@ def test_a_gemma_state_continued_from_a_prefix_is_read_back(model_dir, tmp_path,
     again.state_cache.close()
 
 
+def test_a_short_gemma_state_continued_from_a_prefix_is_read_back(model_dir, tmp_path, monkeypatch):
+    """Gemma 4: a state no longer than window + MARGIN, continued from a cached state whose sliding layers keep its
+    last tokens only, holds fewer tokens in those layers than its length (the prefix it read and its own). On a
+    restart its file was refused as of a wrong shape (_state_check asked every token of a state that short) and
+    deleted, so it was computed again. It is read back now, answers as a state computed from scratch, and its sliding
+    layers are copies of their own size (they were views of a buffer of the whole length, which the cache did not
+    count)."""
+    from basal.gemma4_graph import Gemma4Graph
+    from tests.test_gemma4_graph import Stub as GemmaStub
+    from tests.test_gemma4_graph import tiny as gemma_tiny
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    monkeypatch.setattr(Gemma4Graph, "MARGIN", 3)  # sliding layers keep window 5 + 3 = 8 tokens of a longer state
+    rnd, root = random.Random(22), tmp_path / "states"
+    s1 = [1] + [rnd.randrange(3, 50) for _ in range(9)]  # 10 tokens: its sliding layers keep positions 2..9
+    s2 = s1[:7] + [50]  # 8 tokens (= window + MARGIN): continues s1's first 7, of which its sliding layers hold 5
+    g1, g2 = [([s1 + [10, 11]], [[7, 8]], len(s1))], [([s2 + [10, 11]], [[7, 8]], len(s2))]
+
+    def gemma(cache=True):
+        be = GemmaStub(gemma_tiny("e4b", torch.float32))
+        if cache:
+            be._state_disk(model_dir, root, 1.0, {"dtype": "float32"}, 1, 16)
+        return be
+
+    first = gemma()
+    first.run_shared(g1)
+    first.run_shared(g2)
+    assert first.state_cache.stats()["prefix_hits"] == 1
+    kv = first.state_cache.get(first.state_cache.key(s2))
+    short = [k for k, _ in kv if k.shape[1] < len(s2)]
+    assert short and all(k.shape[1] == 6 for k in short)
+    assert all(k.untyped_storage().nbytes() == k.numel() * k.element_size() for k in short)
+    hit = first.run_shared(g2)
+    first.state_cache.close()
+    again = gemma()
+    assert again.run_shared(g2) == hit
+    st = again.state_cache.stats()
+    assert st["disk_loads"] == 1 and st["disk_errors"] == 0 and st["misses"] == 0
+    assert torch.allclose(torch.tensor(hit[0]), torch.tensor(gemma(cache=False).run_shared(g2)[0]), atol=1e-5)
+    with pytest.raises(ValueError, match=r"not \[2, 8 or 5\.\.8, 8\]"):  # less than a window: not this engine's
+        again._state_check(len(s2), [(k[:, -4:], v[:, -4:]) if k.shape[1] < len(s2) else (k, v) for k, v in kv])
+    with pytest.raises(ValueError, match=r"layer \d+: \(2, 6, 16\).*not \[2, 8, 16\]"):  # a global layer: every token
+        again._state_check(len(s2), [(k[:, -6:], v[:, -6:]) for k, v in kv])
+    again.state_cache.close()
+
+
 def test_states_of_another_cache_bit_depth_are_not_read(model_dir, tmp_path, monkeypatch):
     """A state continued from a cached prefix at --state-cache-bits 8 holds that prefix's quantisation, though its file
     keeps full tensors: a server at 16 bits over the same DIR has another signature, reads none of those files and
