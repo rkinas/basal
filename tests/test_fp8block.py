@@ -252,3 +252,18 @@ def test_sm90_kernel_equals_the_triton_kernel():
     qa, sa = fp8block.act_quant(x)
     ref = fp8block._reference(qa, sa, q, s, torch.float32)
     assert (y - ref).abs().max() <= 2e-2 * ref.abs().max()
+
+
+def test_block_fp8_keeps_its_four_stages_on_every_gpu_it_serves(monkeypatch):
+    """The block FP8 GEMM's 4 pipeline stages are fixed, unlike int8's, which take the GPU's shared memory. FP8 is
+    served on compute capability 8.9 or newer only (fp8_refused), and its 4-stage kernel runs on the 99 KB per-block
+    GPUs of that range (the RTX PRO 6000 Blackwell in the module docstring); int8 derives its stages because it also
+    runs on sm_80 / sm_86. Deriving FP8's stages the int8 way would give 2 stages there: slower, with the same bits."""
+    from basal import engine, fp8block
+    assert fp8block.FORMAT.stages == fp8block.CONFIG["num_stages"] == 4
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda *a: "GPU")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 6))
+    assert "8.9 or newer" in engine.fp8_refused()
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a: (8, 9))
+    assert engine.fp8_refused() is None

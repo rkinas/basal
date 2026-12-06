@@ -412,3 +412,21 @@ def test_run_media_gives_the_mps_cache_back_also_when_a_forward_fails(g4, monkey
     with pytest.raises(RuntimeError, match="out of memory"):
         be.run_media(msgs, lids, ["img"], ["aud"], 280)
     assert calls == [1, 1]
+
+
+def test_a_long_prompts_chunk_cut_never_moves_back_to_its_first_token():
+    """Gemma4Forward._one_way runs a prompt longer than CHUNK in parts, cut at _run_start, which moves a cut out of an
+    image to the image's start; it would run the prompt whole (unsplit) only if that start were token 0. Unreachable:
+    an image is at most DETAIL["high"] soft tokens, fewer than CHUNK, and a prompt starts with its template's tokens,
+    so the cut stays after token 0 even with the largest image across it."""
+    from basal.gemma4 import Gemma4Forward
+    from basal.media import DETAIL
+    g = Gemma4Forward.__new__(Gemma4Forward)
+    g.bidir, g.media_ids = True, {"image": 9, "video": 8}
+    big = max(DETAIL.values())
+    assert big < g.CHUNK
+    ids = [2, 5, 6] + [9] * big + [5] * 3000
+    assert g._run_start(ids, g.CHUNK) == g.CHUNK  # (the image ends before the cut)
+    ids = [2] + [5] * (g.CHUNK - big // 2) + [9] * big + [5] * 3000
+    assert g._run_start(ids, g.CHUNK) == 1 + g.CHUNK - big // 2 > 0  # moved back to the image's start
+    assert all(e - s <= g.CHUNK for s, e in g._parts(ids, len(ids)))
