@@ -343,7 +343,9 @@ def select_w_idx_from_sal(
     pos_all = torch.arange(L, device=dev)[None].expand(B, L)
     r_max = ro_q.amax(dim=1, keepdim=True)
     suf_lo = (r_max - w_suffix + 1).clamp(min=0)
-    sal_boost = sal.clone()
+    # (in float32: the -1e30 / 1e30 / 1e31 marks do not fit in float16. Every caller passes float32 salience, whatever
+    # the model's dtype, so this changes nothing for them)
+    sal_boost = sal.float().clone()
     act_hi = r_max
     if twl is not None:
         act_hi = torch.maximum(act_hi, twl[:, None].clamp(max=L - 1))

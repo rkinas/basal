@@ -529,6 +529,37 @@ def test_first_working_set_selector_keeps_room_for_every_readout(cortex_dense, m
     assert len(sets) == 1 and torch.isin(ro3[0], sets[0][0]).all() and torch.isin(ro3[1], sets[0][1]).all(), sets
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_working_set_salience_reaches_the_selector_in_float32(cortex_dense, monkeypatch, dtype):
+    """The working-set selector marks the readouts and their suffix with 1e30 / 1e31, which do not fit in float16. Every
+    caller scores salience in float32 (score_salience_v2 and the first selector multiply in float32), so even a float16
+    model hands it float32: in the fixed-pass forward and in the early exit, first pass and later passes alike. Given
+    float16 salience directly, it now selects as with the same values in float32, instead of failing."""
+    seen, real = [], v67.select_w_idx_from_sal
+
+    def spy(sal, *a, **kw):
+        seen.append(sal.dtype)
+        return real(sal, *a, **kw)
+    monkeypatch.setattr(v67, "select_w_idx_from_sal", spy)
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    md, model = cortex_dense
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model).to(dtype), md, num_passes=3, merge=True, exit_tau=0.5)
+    ids = torch.randint(1, 100, (2, 20), generator=torch.Generator().manual_seed(1))
+    ro, twl = torch.tensor([[19], [15]]), torch.tensor([19, 15])
+    g.forward(ids, ro=ro, twl=twl)
+    g.forward_with_exit(ids, ro, CodeReadout(model.get_output_embeddings(), softcap=g.softcap), [[4, 14, 24]] * 2,
+                        twl=twl)
+    assert g.last_exit_stats["mode"] == "core_gate_workset" and g.dtype == dtype
+    assert len(seen) == 4 and set(seen) == {torch.float32}, seen
+    monkeypatch.undo()
+    sal16 = torch.randn(2, 40, generator=torch.Generator().manual_seed(3)).half()
+    ro2, twl2 = torch.tensor([[30], [35]]), torch.tensor([33, 36])
+    got = v67.select_w_idx_from_sal(sal16, 40, 4, 4, ro=ro2, twl=twl2)
+    want = v67.select_w_idx_from_sal(sal16.float(), 40, 4, 4, ro=ro2, twl=twl2)
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+
+
 def test_a_repeated_prompt_with_other_codes_decides_its_own_early_exit(tmp_path):
     """With prefix sharing on, GraphBackend packs a request's identical prompts into one plain unit. Under an early exit
     that reads the option codes (Coda-Lens here; the pass-1 guard alike), the unit's one row decided the exit on the
