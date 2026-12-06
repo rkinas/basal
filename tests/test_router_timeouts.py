@@ -97,3 +97,33 @@ def test_replica_timeout_from_the_command_line(monkeypatch):
     for bad in ("0", "-1", "nan", "inf"):
         with pytest.raises(SystemExit, match="--replica-timeout"):
             R.main(["--replicas", GOOD, "--replica-timeout", bad])
+
+
+@pytest.mark.parametrize("argv, why", [
+    (["--replicas", "127.0.0.1:8001"], r"'127.0.0.1:8001' is no replica URL"),
+    (["--replicas", GOOD, "--route", "cyrillic=localhost:9"], r"'localhost:9' is no replica URL"),
+    (["--replicas", GOOD, "--escalate", "ftp://h:1"], r"'ftp://h:1' is no replica URL"),
+    (["--replicas", "http://h:port"], r"'http://h:port' is no replica URL"),
+    (["--replicas", GOOD, "--route", f"cyrillic={GOOD}", "--route", f"cyrillic={GOOD}"],
+     r"--route cyrillic= is given twice"),
+    (["--gpus", "0,1", "--replica-port", "8000", "--port", "8001"], r"--port 8001 is one of the replicas' ports \(8000 "
+                                                                    r"to 8001")])
+def test_router_flags_that_cannot_work_are_refused_before_any_replica_starts(monkeypatch, argv, why):
+    """A replica URL without a scheme started the router and failed every request; a repeated --route SCRIPT= dropped
+    the earlier one without a word; --port inside the --replica-port range collided with a replica it started."""
+    monkeypatch.setattr(R, "spawn", lambda *a, **k: pytest.fail("a replica was started"))
+    monkeypatch.setattr(R, "Router", lambda *a, **k: pytest.fail("the router was built"))
+    with pytest.raises(SystemExit, match=why):
+        R.main(argv)
+
+
+def test_router_flags_that_work_are_taken(monkeypatch):
+    got = []
+    monkeypatch.setattr(R, "Router", lambda urls, **kw: got.append((urls, kw["routes"])) or
+                        type("F", (), {"dead": False})())
+    monkeypatch.setattr(R, "app", lambda *a, **k: None)
+    monkeypatch.setattr(R.signal, "signal", lambda *a: None)
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    R.main(["--replicas", GOOD, "https://h.example/basal", "--route", f"cyrillic={GOOD},http://[::1]:9"])
+    assert got == [([GOOD, "https://h.example/basal"], {"cyrillic": [GOOD, "http://[::1]:9"]})]

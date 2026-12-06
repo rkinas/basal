@@ -1501,6 +1501,35 @@ def devices(gpus, mask=None):
     return [seen[int(g)] for g in gpus]
 
 
+def route_options(given):
+    """--route SCRIPT=URL[,URL] options -> {script: [URL]}; a script named twice is refused (the later one replaced the
+    earlier without a word)."""
+    routes = {}
+    for x in given:
+        k, _, v = x.partition("=")
+        if k not in SCRIPTS + ("other",) or not v:
+            raise SystemExit(f"basal-router: --route {x!r}: SCRIPT=URL[,URL], SCRIPT one of {', '.join(SCRIPTS)}, other")
+        if k in routes:
+            raise SystemExit(f"basal-router: --route {k}= is given twice; list every URL of {k} in one --route "
+                             f"{k}=URL,URL")
+        routes[k] = v.split(",")
+    return routes
+
+
+def check_urls(*groups):
+    """Every replica URL (--replicas, --route, --escalate, --blend) is http(s)://host[:port][/path]: one without a
+    scheme (127.0.0.1:8001) started the router and failed every request sent to it."""
+    from urllib.parse import urlsplit
+    for url in (u for g in groups for u in g):
+        try:
+            parts = urlsplit(url)
+            parts.port  # noqa: B018 (raises on a port that is no number)
+        except ValueError:
+            parts = None
+        if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
+            raise SystemExit(f"basal-router: {url!r} is no replica URL: give http://host:port (or https://)")
+
+
 def spawn(gpus, port0, serve_args, max_body_mb=None):
     """One basal-serve per GPU of --gpus (devices: indexes of the user's CUDA_VISIBLE_DEVICES when it is set), on
     ports port0, port0 + 1, ... -> (processes, URLs). Each in its own process group (Replicas.stop ends the replica
@@ -1690,6 +1719,11 @@ def main(argv=None):
     cascade = levels(a.escalate, a.escalate_below)
     first, blend = blends(a.blend, a.blend_weights, cascade)
     fallback = fallback_config(a, blend)
+    routes = route_options(a.route)  # (before any replica starts)
+    check_urls(a.replicas, *routes.values(), *(u for u, _ in cascade), *(u for u, _ in blend))
+    if a.gpus and not (a.port < a.replica_port or a.port >= a.replica_port + len(a.gpus.split(","))):
+        raise SystemExit(f"basal-router: --port {a.port} is one of the replicas' ports ({a.replica_port} to "
+                         f"{a.replica_port + len(a.gpus.split(',')) - 1}, from --replica-port); give another")
     procs, urls = ([], list(a.replicas))
     if a.gpus:
         procs, more = spawn(a.gpus.split(","), a.replica_port, serve_args, a.max_body_mb)
@@ -1700,12 +1734,6 @@ def main(argv=None):
         raise SystemExit("basal-router: no replicas (--replicas URL ... or --gpus 0,1 -- <basal-serve arguments>)")
     import uvicorn
     print(f"basal-router: {len(urls)} replicas, port {a.port}", flush=True)
-    routes = {}
-    for x in a.route:
-        k, _, v = x.partition("=")
-        if k not in SCRIPTS + ("other",) or not v:
-            raise SystemExit(f"basal-router: --route {x!r}: SCRIPT=URL[,URL], SCRIPT one of {', '.join(SCRIPTS)}, other")
-        routes[k] = v.split(",")
     router = Router(urls, factor=a.load_factor, levels=cascade, routes=routes, blend=blend, blend_weight=first,
                     fallback=fallback, timeout=a.replica_timeout, max_requests=a.max_requests,
                     max_per_key=a.max_requests_per_key, prefix_affinity=a.prefix_affinity == "on",
