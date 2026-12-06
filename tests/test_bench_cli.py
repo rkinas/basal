@@ -85,3 +85,53 @@ def test_python_m_identity_exits_with_the_gate(monkeypatch, gate, status):
     with pytest.raises(SystemExit) as e:
         runpy.run_module("basal.bench", run_name="__main__")
     assert e.value.code == status
+
+
+READINGS = {"two_way": {"prompt": 1, "two_way": True}, "prefix_bidir": {"prompt": 2, "prefix_bidir": True},
+            "option_isolation": {"prompt": 2, "option_isolation": True}, "ordinary": {"prompt": 1}}
+SERVED = {"two_way": {"eager", "eager-fp32", "fast", "fast-nocompile", "fp8", "mlx+metal"},  # (the graph engine's own
+          "prefix_bidir": {"eager", "eager-fp32", "fast", "fast-nocompile", "fp8"},             # checks come after)
+          "option_isolation": {"eager", "eager-fp32"}}
+MODES = ["eager", "eager-fp32", "fast", "fast-nocompile", "fast-exit@off", "fp8", "mlx", "mlx+metal", "mps", "gguf",
+         "ollama", "llamacpp", "vllm", "vllm@deterministic", "sglang", "strix", "tpu"]
+
+
+@pytest.mark.parametrize("reading", sorted(READINGS))
+def test_build_refuses_an_engine_the_server_refuses_for_the_models_reading(tmp_path, monkeypatch, reading):
+    """basal-bench built an Ollama (or llama.cpp, GGUF, vLLM, ...) engine for a model basal.json marks two-way: those
+    read every prompt one way, so the benchmark measured another reading than the one basal-serve serves (it refuses
+    the engine). build() runs the server's checks: the engines it serves the model on are built, the others refused
+    with its reason; an ordinary model is built on every engine."""
+    (tmp_path / "basal.json").write_text(json.dumps(READINGS[reading]), encoding="utf-8")
+    built = []
+
+    class Recorder:
+        def __init__(self, *args, **kwargs):
+            built.append(type(self).__name__)
+    for name in ("EagerBackend", "ExitGraphBackend", "GGUFBackend", "GraphBackend", "LlamaCppBackend", "MLXBackend",
+                 "MPSBackend", "OllamaBackend", "SGLangBackend", "VLLMBackend"):
+        monkeypatch.setattr(bench_module, name, type(name, (Recorder,), {}))
+    from types import ModuleType
+    for module, name in (("basal.strix", "StrixHaloFastBackend"), ("basal.tpu", "TPUBackend")):  # (no triton, jax here)
+        fake_module = ModuleType(module)
+        setattr(fake_module, name, type(name, (Recorder,), {}))
+        monkeypatch.setitem(sys.modules, module, fake_module)
+    for spec in MODES:
+        mode, _, metal = spec.partition("+")
+        kw = dict(gguf="m.gguf", mlx_forward="metal" if metal else "mlx-lm")
+        if reading == "ordinary" or spec in SERVED[reading]:
+            n = len(built)
+            bench_module.build(mode, tmp_path, **kw)
+            assert len(built) == n + 1, spec
+        else:
+            with pytest.raises(SystemExit, match=rf"--modes {mode}: .*basal-serve refuses it") as e:
+                bench_module.build(mode, tmp_path, **kw)
+            assert reading.split("_")[0] in str(e.value) or "isolated options" in str(e.value), (spec, e.value)
+    assert len(built) == len(SERVED.get(reading, MODES))
+
+
+def test_main_refuses_a_two_way_model_on_ollama_before_any_engine_is_loaded(fake, tmp_path, monkeypatch):
+    (tmp_path / "basal.json").write_text(json.dumps(READINGS["two_way"]), encoding="utf-8")
+    monkeypatch.setattr(bench_module, "build", lambda *a, **k: pytest.fail("an engine was built"))
+    with pytest.raises(SystemExit, match=r"basal-bench --modes ollama: .*two-way model .* is served with --mode eager"):
+        bench(monkeypatch, "--questions", fake(8), "--modes", "eager", "ollama")

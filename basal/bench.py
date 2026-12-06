@@ -37,10 +37,48 @@ GGUF_KINDS = ("gguf", "ollama", "llamacpp")  # the engine serves GGUF weights: -
 MIN_ITEMS = 6  # the latency runs warm up on the first 5 items and time the ones after them
 
 
+def mode_kind(mode):
+    """The engine kind (server.MODES) a basal-bench mode builds."""
+    if mode == "eager-fp32":
+        return "eager"
+    if mode.startswith("fast-exit@"):
+        return "exit"
+    if mode == "gguf" or mode.startswith("gguf@"):
+        return "gguf"
+    if mode in ("tpu", "tpu-fp32"):
+        return "tpu"
+    if mode.startswith("vllm@"):
+        return "vllm"
+    return MODES.get(mode, ("",))[0]
+
+
+def mode_refused(md, mode, mlx_forward="mlx-lm"):
+    """Why basal-serve refuses the model at md on this mode's engine for how the model reads a prompt (basal.json
+    "two_way", "prefix_bidir", "option_isolation"), or None: the server's own checks with its default options. A
+    benchmark of an engine the server refuses would measure another reading than the model's (an Ollama or llama.cpp
+    server reads every prompt one way)."""
+    from .prompt import model_option_isolation, model_prefix_bidir, model_two_way
+    from .server import option_isolation_refused, parser, prefix_refused, two_way_refused
+    prefix, two_way, iso = model_prefix_bidir(md), model_two_way(md), model_option_isolation(md)
+    if not (prefix or two_way or iso):
+        return None
+    kind, a = mode_kind(mode), parser().parse_args([])
+    a.mlx_forward = mlx_forward
+    why = prefix_refused(kind, a, bool(prefix and two_way)) if prefix else two_way_refused(kind, a) if two_way else None
+    if not why and iso:
+        why = ("isolated options need prompt format 2 and one-way reading" if two_way or model_format(md) != 2
+               else option_isolation_refused(kind, a))
+    return why and (f"--modes {mode}: {md}: {why}; basal-serve refuses it, and a benchmark would measure another "
+                    "reading than the model's")
+
+
 def build(mode, md, vllm_model=None, gguf=None, ollama_model=None, ollama_url="http://127.0.0.1:11434",
           llamacpp_url="http://127.0.0.1:8080", fmt=1, mlx_packed=False, mlx_forward="mlx-lm", adapter=None):
     """adapter: a LoRA adapter (basal.adapter.read) merged at load / served natively (main refuses it for the
-    ADAPTER_REFUSED kinds)."""
+    ADAPTER_REFUSED kinds). A mode whose engine basal-serve refuses for the model's reading is refused (mode_refused)."""
+    why = mode_refused(md, mode, mlx_forward)
+    if why:
+        raise SystemExit(f"basal-bench {why}")
     ad = dict(adapter=adapter)
     if mode == "eager-fp32":
         return EagerBackend(md, "float32", **ad)
@@ -320,6 +358,10 @@ def main():
         if why:
             raise SystemExit(adapter_refused(adapter.name, f"--modes {m}", why))
     md = resolve(a.model, metadata_only=all(MODES.get(m.split("@")[0], ("",))[0] in GGUF_KINDS for m in a.modes))
+    for m in a.modes:  # before anything is loaded: an engine basal-serve refuses for the model's reading
+        why = mode_refused(md, m, a.mlx_forward)
+        if why:
+            raise SystemExit(f"basal-bench {why}")
     vm = resolve(a.vllm_model) if a.vllm_model else None
     located = questions_or_exit(a.questions, a.n, located=True)
     check_gold(located)
