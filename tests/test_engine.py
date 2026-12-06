@@ -1,4 +1,5 @@
 """Shared-prefix packing is exactly equivalent to separate forward passes (tiny random model, CPU)."""
+import pytest
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -487,3 +488,22 @@ def test_eager_run_shared_of_no_groups_is_no_answers():
     assert be.run_shared([]) == []
     be.model, be.g4 = tiny(), None
     assert be.run_shared([]) == []
+
+
+def test_a_media_prompt_tokenised_with_special_tokens_has_one_bos_on_gemma4():
+    """run_media gives the processor the rendered chat template, which already starts with <bos>, and the processor
+    tokenises it with the tokenizer's special tokens: the Gemma 4 tokenizer adds none, so there is one BOS, not two
+    (read offline from the local Hugging Face cache, else skipped)."""
+    from transformers import AutoTokenizer
+    for repo in ("google/gemma-4-E4B-it", "google/gemma-4-26B-A4B-it", "google/gemma-4-12b-it"):
+        try:
+            tok = AutoTokenizer.from_pretrained(repo, local_files_only=True)
+            break
+        except (OSError, ValueError):  # not in the cache (CI), or only part of it
+            continue
+    else:
+        pytest.skip("no Gemma 4 tokenizer in the local Hugging Face cache")
+    text = tok.apply_chat_template([{"role": "user", "content": "Czy to pilne?"}], tokenize=False,
+                                   add_generation_prompt=True, enable_thinking=False)
+    ids = tok(text)["input_ids"]
+    assert text.startswith(tok.bos_token) and ids[0] == tok.bos_token_id and ids.count(tok.bos_token_id) == 1
