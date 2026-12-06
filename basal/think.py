@@ -41,6 +41,7 @@ from .jsonl import read_lines, write
 from .prompt import PREFILL, RequestError, render
 from .server import (Server, act_answer, certified, check_calibration, plain_limits, refuse_lean_flex, temper,
                      temperature)
+from .signals import on_hard_exit
 from .textio import read_text
 from .tools import answer as tool_answer
 
@@ -82,6 +83,7 @@ class Sidecar:
         self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
         self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env)
         atexit.register(self.close)
+        on_hard_exit(lambda: self.proc.kill())  # (a --stall-exit skips atexit: the vLLM server and its GPU memory go first)
 
     def close(self):
         if self.proc and self.proc.poll() is None:

@@ -49,7 +49,7 @@ from pathlib import Path
 import torch
 
 from . import adapter as adapter_module
-from .signals import exit_on_sigterm
+from .signals import exit_on_sigterm, hard_exit
 from .disconnect import CLIENT_GONE, until_disconnect  # (torch-free: basal-router uses it too)
 from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend,
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
@@ -1201,8 +1201,8 @@ def start_worker(srv, run, lane):
         _fail(list(getattr(srv, "media_futs", None) or ()), failure)
         for watch in (getattr(srv, "watched", None) or {}).values():
             _fail(watch[2], failure)
-        if getattr(srv, "stall_exit", False):
-            os._exit(srv.STALL_EXIT)
+        if getattr(srv, "stall_exit", False):  # (hard_exit: the vLLM chat server's process group killed first)
+            hard_exit(srv.STALL_EXIT)
     return asyncio.create_task(supervise())
 
 
@@ -3360,7 +3360,7 @@ class Server:
         if self.stall_exit:
             sys.stdout.flush()
             sys.stderr.flush()
-            os._exit(self.STALL_EXIT)
+            hard_exit(self.STALL_EXIT)  # (os._exit, after the vLLM chat server's process group is killed: signals.py)
 
     def liveness(self):
         """-> (seconds the oldest engine call now running has run, seconds the oldest request queued now has waited);

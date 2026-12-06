@@ -55,7 +55,10 @@ class Upstream:
                                  "choices": [{"index": 0, "message": {"role": "assistant", "content": "Dzień dobry",
                                                                       "reasoning_content": "krótko"},
                                               "finish_reason": "stop"}]})
-        self.app = Starlette(routes=[Route("/v1/chat/completions", chat, methods=["POST"])])
+        async def health(_):  # (a --chat-url must answer it: start() waits for it, status() reads it again)
+            return JSONResponse({}) if self.up else JSONResponse({}, status_code=503)
+        self.up = True
+        self.app = Starlette(routes=[Route("/v1/chat/completions", chat, methods=["POST"]), Route("/health", health)])
 
 
 def sidecar(upstream=None, transport=None, max_requests=8):
@@ -259,7 +262,7 @@ def test_join_values_rewrites_only_the_spaced_form():
     (["--chat", "sidecar", "--chat-vllm-args", "--enable-auto-tool-choice --host 0.0.0.0"], "eager",
      "--host: basal-serve binds the chat server to 127.0.0.1"),
     (["--chat", "sidecar", "--chat-vllm-args=--port=9000"], "eager", "--port: basal-serve binds"),
-    (["--chat", "sidecar", "--chat-vllm-args", "--api-key k"], "eager", "--api-key on basal-serve guards"),
+    (["--chat", "sidecar", "--chat-vllm-args", "--api-key k"], "eager", "--api-keys on basal-serve guards"),
     (["--chat", "sidecar", "--chat-vllm-args", "--max_model_len 4096"], "eager", "--max-model-len: use --chat-max-len"),
     (["--chat", "sidecar", "--chat-vllm-args", "--chat-template 'a b"], "eager", "--chat-vllm-args: No closing"),
 ])
@@ -365,3 +368,290 @@ def test_a_chat_server_that_exits_at_start_names_its_log(tmp_path):
     a = args("--chat", "sidecar", "--chat-model", "m", "--chat-python", str(py), "--chat-log", str(tmp_path / "c.log"))
     with pytest.raises(SystemExit, match="exited \\(1\\)[\\s\\S]*Free memory on device"):
         cs.ChatSidecar.start(a)
+
+
+# -- the started chat server: its own key, its own process group, gone with basal-serve (also on --stall-exit) -------
+FAKE_VLLM_GROUP = '''#!/usr/bin/env python3
+"""A stand-in for vLLM's OpenAI server with an engine process of its own: /health open, /v1/* only with the key of
+VLLM_API_KEY (as vLLM's), an engine child that lives until it is killed; both pids and the key to $FAKE_VLLM_PIDS."""
+import json, os, subprocess, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+argv = sys.argv[1:]
+port, key = int(argv[argv.index("--port") + 1]), os.environ.get("VLLM_API_KEY")
+engine = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+class H(BaseHTTPRequestHandler):
+    def reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code); self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_GET(self):
+        self.reply(200, {}) if self.path == "/health" else self.reply(404, {})
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        if key and self.headers.get("authorization") != "Bearer " + key:
+            return self.reply(401, {"error": {"message": "Unauthorized", "type": "Unauthorized", "code": 401}})
+        self.reply(200, {"model": body["model"]})
+    def log_message(self, *a):
+        pass
+srv = HTTPServer(("127.0.0.1", port), H)
+with open(os.environ["FAKE_VLLM_PIDS"], "w") as f:
+    json.dump({"server": os.getpid(), "engine": engine.pid, "key": key}, f)
+srv.serve_forever()
+'''
+
+
+def fake_vllm(tmp_path, monkeypatch):
+    py = tmp_path / "python"
+    py.write_text(FAKE_VLLM_GROUP, encoding="utf-8")
+    py.chmod(0o755)
+    monkeypatch.setenv("FAKE_VLLM_PIDS", str(tmp_path / "pids.json"))
+    for k in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.delenv(k, raising=False)
+    return py
+
+
+def gone(pid, wait=5.0):
+    """Whether no process has pid (within wait seconds: a killed process is reaped by its new parent)."""
+    import os
+    import time
+    end = time.monotonic() + wait
+    while True:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.05)
+
+
+posix = pytest.mark.skipif(sys.platform == "win32", reason="process groups, a script as the chat server's Python")
+
+
+@posix
+def test_the_chat_server_takes_only_its_own_key_and_its_whole_group_ends(tmp_path, monkeypatch):
+    """A key made for the started server (VLLM_API_KEY, over the environment's), sent by basal-serve only: no other
+    local process uses the chat server past --api-keys, and a VLLM_API_KEY of the environment no longer made every
+    chat request 401. Its session's process group ends with it: vLLM's engine processes outlived the server's kill."""
+    monkeypatch.setenv("VLLM_API_KEY", "from-the-environment")
+    py = fake_vllm(tmp_path, monkeypatch)
+    a = args("--chat", "sidecar", "--chat-model", "m", "--chat-python", str(py), "--chat-log", str(tmp_path / "c.log"))
+    chat = cs.ChatSidecar.start(a)
+    try:
+        pids = json.loads((tmp_path / "pids.json").read_text())
+        assert pids["key"] == chat.key and len(chat.key) >= 32 and chat.key != "from-the-environment"
+
+        async def go(c):
+            r = await c.post(cs.ROUTE, json={"messages": []})
+            return r.status_code, r.json()
+        assert run(server(chat), go) == (200, {"model": "m"})
+        for headers in ({}, {"authorization": "Bearer from-the-environment"}):  # (another local process)
+            assert httpx.post(chat.url + cs.ROUTE, json={"model": "m"}, headers=headers,
+                              trust_env=False).status_code == 401
+    finally:
+        chat.close()
+    assert gone(pids["server"]) and gone(pids["engine"])
+
+
+HARD_EXIT = """
+import sys
+from basal import chat_sidecar as cs, signals
+chat = cs.ChatSidecar("m", "m", python=sys.argv[1], log=sys.argv[2])
+chat.wait_ready(timeout=60)
+signals.hard_exit(70)
+"""
+
+
+@posix
+def test_a_stall_exit_kills_the_chat_servers_group(tmp_path, monkeypatch):
+    """--stall-exit ends basal-serve with os._exit, which skips the exit handlers: the vLLM server and its engine
+    (holding GPU memory the restarted server needs) outlived it. hard_exit kills the group first."""
+    import os
+    import subprocess
+    from pathlib import Path
+    py = fake_vllm(tmp_path, monkeypatch)
+    repo = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(x for x in (repo, os.environ.get("PYTHONPATH")) if x))
+    r = subprocess.run([sys.executable, "-c", HARD_EXIT, str(py), str(tmp_path / "c.log")], env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert r.returncode == 70, r.stderr[-500:]
+    pids = json.loads((tmp_path / "pids.json").read_text())
+    assert gone(pids["server"]) and gone(pids["engine"])
+
+
+SECOND_SIGTERM = """
+import atexit, sys, time
+from basal import signals
+signals.exit_on_sigterm()
+mark = sys.argv[1]
+signals.on_hard_exit(lambda: open(mark, "a").write("hard\\n"))
+def close():  # (a child's close, waiting for it to stop)
+    open(mark, "a").write("close\\n")
+    print("closing", flush=True)
+    time.sleep(30)
+atexit.register(close)
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+@posix
+def test_a_second_sigterm_ends_the_process_at_once_after_the_hard_exit_hooks(tmp_path):
+    """A second SIGTERM while the exit handlers run (a chat server's close waiting for it) ran every exit handler again
+    inside the first; now the children are killed (on_hard_exit) and the process ends as a SIGTERM."""
+    import os
+    import signal
+    import subprocess
+    import time
+    from pathlib import Path
+    repo = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(x for x in (repo, os.environ.get("PYTHONPATH")) if x))
+    mark = tmp_path / "mark"
+    p = subprocess.Popen([sys.executable, "-c", SECOND_SIGTERM, str(mark)], env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "ready"
+        p.send_signal(signal.SIGTERM)
+        assert p.stdout.readline().strip() == "closing"
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=10) == -signal.SIGTERM and time.monotonic() - t0 < 10
+    finally:
+        p.kill()
+    assert mark.read_text() == "close\nhard\n"
+
+
+# -- the route: a client that leaves, bodies that cannot go on, a relay that fails to close ---------------------------
+def test_a_client_that_leaves_before_the_answer_cancels_it_at_the_chat_server():
+    """A generation that is not streamed: its response starts only when it ends. A client that left meanwhile left the
+    chat server generating for nobody, holding a --chat-max-requests place."""
+    from test_disconnect import raw_post
+
+    from basal.server import http_app
+    up = Upstream()
+    cancelled = []
+    inner = up.app
+
+    async def watched(scope, receive, send):  # (the stub chat server, noting a request cancelled under it)
+        try:
+            await inner(scope, receive, send)
+        except asyncio.CancelledError:
+            cancelled.append(scope["path"])
+            raise
+    chat = sidecar(transport=httpx.ASGITransport(app=watched))
+
+    async def go():
+        app = http_app(server(chat), "fast")
+        left = asyncio.Event()
+        call = asyncio.ensure_future(raw_post(app, cs.ROUTE, {"messages": [], "hold": True}, left))
+        try:
+            while not up.sent:
+                await asyncio.sleep(0.01)
+            held = chat.inflight
+            left.set()
+            status, out = await asyncio.wait_for(call, 3)
+        finally:
+            up.release.set()
+        return held, status, out
+    held, status, out = asyncio.run(go())
+    assert held == 1 and (status, out["code"]) == (499, "CLIENT_DISCONNECTED")
+    assert chat.inflight == 0 and cancelled == [cs.ROUTE]
+
+
+@pytest.mark.parametrize("body", [b"[" * 100_000 + b"]" * 100_000, b'{"messages": [], "temperature": NaN}',
+                                  b'{"messages": [{"role": "user", "content": "\\ud800"}]}'],
+                         ids=["nested", "nan", "surrogate"])
+def test_a_body_that_cannot_go_on_is_the_clients_400(body):
+    """Nested too deeply to read, NaN, a lone surrogate: JSON that Python reads but cannot send on gave 500."""
+    async def go(c):
+        r = await c.post(cs.ROUTE, content=body, headers={"content-type": "application/json"})
+        return r.status_code, r.json()["error"]["type"]
+    up = Upstream()
+    chat = sidecar(up)
+    assert run(server(chat), go) == (400, "invalid_request_error")
+    assert chat.inflight == 0 and up.sent == []
+
+
+def test_a_client_that_leaves_while_sending_the_body_is_not_a_500():
+    from basal.server import http_app
+    chat = sidecar(Upstream())
+
+    async def go():
+        msgs = [{"type": "http.request", "body": b'{"messages": [', "more_body": True}, {"type": "http.disconnect"}]
+        sent = []
+
+        async def receive():
+            return msgs.pop(0)
+
+        async def send(m):
+            sent.append(m)
+        scope = {"type": "http", "method": "POST", "path": cs.ROUTE, "raw_path": cs.ROUTE.encode(), "query_string": b"",
+                 "headers": [(b"content-type", b"application/json")], "http_version": "1.1", "scheme": "http",
+                 "server": ("basal", 80), "client": ("test", 1), "root_path": ""}
+        await http_app(server(chat), "fast")(scope, receive, send)
+        return next(m["status"] for m in sent if m["type"] == "http.response.start")
+    assert asyncio.run(go()) == 499 and chat.inflight == 0
+
+
+def test_a_relay_whose_close_fails_still_gives_its_place_back():
+    """The relay closed the chat server's response before it gave the place back: a close that failed (a broken
+    connection, a cancellation) kept the place for ever, and --chat-max-requests of them held the route at 503."""
+    class Up:
+        status_code, headers = 200, httpx.Headers({"content-type": "text/event-stream"})
+
+        async def aiter_raw(self):
+            yield b"data: x\n\n"
+
+        async def aclose(self):
+            raise RuntimeError("the connection broke")
+    done = []
+
+    async def go():
+        async def receive():
+            await asyncio.get_running_loop().create_future()
+
+        async def send(m):
+            pass
+        with pytest.raises(RuntimeError):
+            await cs._Relay(Up(), lambda: done.append(1))({"type": "http", "asgi": {"spec_version": "2.4"}}, receive,
+                                                           send)
+    asyncio.run(go())
+    assert done == [1]
+
+
+# -- --chat-url: its readiness follows the server down and back up ----------------------------------------------------
+class Switch(httpx.AsyncBaseTransport):
+    """A --chat-url server that can be taken down (its connections refused) and brought back."""
+
+    def __init__(self, app):
+        self.inner, self.down = httpx.ASGITransport(app=app), False
+
+    async def handle_async_request(self, request):
+        if self.down:
+            raise httpx.ConnectError("refused", request=request)
+        return await self.inner.handle_async_request(request)
+
+
+def test_an_external_chat_server_is_reported_down_and_back_up(monkeypatch):
+    monkeypatch.setattr(cs, "PROBE_S", 0.05)
+    up = Upstream()
+    switch = Switch(up.app)
+    chat = sidecar(transport=switch)
+
+    async def go(c):
+        async def ready_becomes(value):
+            for _ in range(100):
+                if (await c.get("/health")).json()["chat"]["ready"] is value:
+                    return True
+                await asyncio.sleep(0.05)
+            return False
+        out = [await ready_becomes(True)]
+        switch.down = True
+        out.append((await c.post(cs.ROUTE, json={"messages": []})).status_code)
+        out.append((await c.get("/health")).json()["chat"]["ready"])        # (the failed request said so at once)
+        switch.down = False
+        out.append(await ready_becomes(True))                                # (its /health answers again)
+        out.append((await c.post(cs.ROUTE, json={"messages": []})).status_code)
+        switch.down = True
+        out.append(await ready_becomes(False))                               # (no request needed to see it down)
+        return out
+    assert run(server(chat), go) == [True, 502, False, True, 200, True]

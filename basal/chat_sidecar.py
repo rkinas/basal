@@ -5,9 +5,13 @@ The chat runs on vLLM's OpenAI server in its own process (its own Python, --chat
 memory, --chat-gpu-memory) on the chat weights: --chat-model, else the "chat_model" the model's basal.json names. There
 is no default: the decision weights are not served as chat unless they are named. This module starts that server
 before the decision engine loads (so vLLM's memory profile does not see the engine's allocations), waits until it is
-ready, and stops it with basal-serve; --chat-url names one already running instead, and nothing is started. A chat
+ready, and stops it with basal-serve; --chat-url names one already running instead, and nothing is started. The server
+it starts listens on 127.0.0.1 and answers only a key made for it at start-up (VLLM_API_KEY, whatever the environment
+holds), which only basal-serve sends; it runs in a session of its own, whose whole process group (vLLM's engine and
+GPU workers too) basal-serve ends when it stops, also when it exits without its exit handlers (--stall-exit). A chat
 request goes to it as sent, with "model" set to the chat model's served name; the response comes back as the chat
-server gave it, streamed when the request asks for "stream". Tool calls and reasoning are vLLM's, with the parsers
+server gave it, streamed when the request asks for "stream". A client that leaves before the answer is complete
+cancels its request at the chat server, streamed or not. Tool calls and reasoning are vLLM's, with the parsers
 --chat-vllm-args gives it (e.g. --tool-call-parser, --reasoning-parser). The GPU holds two copies of weights, the
 decision engine's and the chat server's.
 
@@ -17,9 +21,11 @@ which the chat server takes part of, so --chat sidecar there needs --graph-memor
 the same start without --chat. --chat-max-requests bounds the chat requests in flight on their own, so long
 generations never take the decision routes' --max-requests.
 """
+import asyncio
 import atexit
 import json
 import os
+import secrets
 import shlex
 import socket
 import subprocess
@@ -29,17 +35,24 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
+
+from .disconnect import CLIENT_GONE, until_disconnect
+from .signals import end_group, on_hard_exit
 
 ROUTE = "/v1/chat/completions"
 READ_TIMEOUT_S = 600.0  # the longest wait for the chat server's next bytes (a generation's next chunk)
+PROBE_S = 5.0  # --chat-url: its GET /health read again at most this often (status(), a request that finds it down)
+PROBE_TIMEOUT_S = 2.0
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
-# vllm serve options basal-serve sets itself: the address (only basal-serve reaches the chat server, without a key), and
-# those with a --chat-* flag of their own
+# vllm serve options basal-serve sets itself: the address and the key (only basal-serve reaches the chat server, with a
+# key made for it), and those with a --chat-* flag of their own
 OWN_OPTIONS = {"--host": "basal-serve binds the chat server to 127.0.0.1 itself: only basal-serve reaches it",
                "--port": "basal-serve binds the chat server to 127.0.0.1 itself: only basal-serve reaches it",
                "--uds": "basal-serve binds the chat server to 127.0.0.1 itself: only basal-serve reaches it",
-               "--api-key": "basal-serve sends the chat server no key: --api-key on basal-serve guards the chat route",
+               "--api-key": "basal-serve gives the chat server a key of its own: --api-keys on basal-serve guards the chat "
+                            "route",
                "--model": "use --chat-model", "--served-model-name": "use --chat-name",
                "--gpu-memory-utilization": "use --chat-gpu-memory", "--max-model-len": "use --chat-max-len"}
 
@@ -173,28 +186,40 @@ class ChatSidecar:
         self.model, self.name, self.max_requests, self.log = model, name, max_requests, log
         self.proc, self.log_file, self.ready, self.inflight = None, None, False, 0
         self.http = http  # (an httpx.AsyncClient; made on the first request, in the server's event loop)
+        self.key = None  # (the started server's key: sent with every request basal-serve makes to it)
+        self.probe, self.probed = None, -PROBE_S  # (--chat-url: the GET /health being read, and when it was last asked)
         # the proxy environment variables (HTTP_PROXY, ALL_PROXY) only for a --chat-url on another host: requests to
         # 127.0.0.1 never go through a proxy, which would see the prompts
         self.trust_env = bool(url) and urlsplit(url).hostname not in LOOPBACK
         if url:
             self.url = url.rstrip("/")
             return
+        # (a free port, given up again for vLLM to take: another local process that took it first would get only
+        # requests with the key, which it cannot use against the chat server, and vLLM, failing to bind, exits, which
+        # alive() sees)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
         # its own Python: none of the server's PYTHONPATH (an overlay built for another Python breaks vLLM's imports),
         # and that Python's directory first on PATH, as in its activated environment (vLLM's kernel builds run the
-        # tools installed next to it: flashinfer's JIT runs ninja, H100 job 67507671); same process group as the
-        # server: stopping the server's group stops vLLM too
+        # tools installed next to it: flashinfer's JIT runs ninja, H100 job 67507671); a key of its own, so that no
+        # other local process can use it past basal-serve's --api-keys (also over a VLLM_API_KEY of the environment,
+        # which basal-serve would not have sent); a session of its own, whose process group close() ends (out of the
+        # terminal's group, so on Linux it gets SIGTERM when basal-serve dies however it dies, as a router's replica)
+        from .router import _death_signal
+        self.key = secrets.token_urlsafe(32)
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        env["VLLM_API_KEY"] = self.key
         bin_dir = os.path.dirname(python or sys.executable)
         if bin_dir:
             env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
         self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
         self.proc = subprocess.Popen(command(model, name, port, python, mem, max_len, extra), stdout=self.log_file,
-                                     stderr=subprocess.STDOUT, env=env)
+                                     stderr=subprocess.STDOUT, env=env, start_new_session=hasattr(os, "killpg"),
+                                     preexec_fn=_death_signal())
         atexit.register(self.close)
+        on_hard_exit(self.kill)
 
     @classmethod
     def start(cls, a, model_dir=None):
@@ -215,7 +240,8 @@ class ChatSidecar:
                 tail = Path(self.log).read_text(errors="replace", encoding="utf-8").splitlines()[-15:]
                 raise SystemExit(f"basal chat: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
             try:
-                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env).status_code == 200:
+                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
+                             headers=self.auth()).status_code == 200:
                     self.ready = True
                     return
             except httpx.HTTPError:
@@ -223,30 +249,84 @@ class ChatSidecar:
             time.sleep(2)
         raise SystemExit(f"basal chat: the chat server at {self.url} was not ready in {timeout}s (log: {self.log})")
 
+    def auth(self):
+        """The headers of basal-serve's requests to the chat server: its key, for a server started here."""
+        return {"authorization": f"Bearer {self.key}"} if self.key else {}
+
     def close(self):
-        if self.proc is not None and self.proc.poll() is None:
-            self.proc.terminate()
+        """The chat server's process group ends (SIGTERM, then SIGKILL after 30 s for whatever of it is left: vLLM's
+        engine and GPU workers outlived a SIGKILL of the server alone)."""
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                end_group(self.proc)
+                try:
+                    self.proc.wait(30)
+                except subprocess.TimeoutExpired:
+                    pass
+            end_group(self.proc, hard=True)
             try:
-                self.proc.wait(30)
+                self.proc.wait(5)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                pass
         if self.log_file is not None:
             self.log_file.close()
             self.log_file = None
+
+    def kill(self):
+        """SIGKILL to the chat server's process group, without waiting: before basal-serve ends without its exit
+        handlers (signals.hard_exit), so that a restarted server finds the GPU memory free."""
+        if self.proc is not None:
+            end_group(self.proc, hard=True)
 
     def alive(self):
         return self.ready and (self.proc is None or self.proc.poll() is None)
 
     def status(self):
-        """GET /v1/models' and /health's "chat": the served name, whether it answers requests, the requests in flight."""
+        """GET /v1/models' and /health's "chat": the served name, whether it answers requests, the requests in flight.
+        For a --chat-url, whether it answered its last GET /health (read again in the background, check)."""
+        self.check()
         return {"model": self.name, "ready": self.alive(), "requests": self.inflight,
                 "max_requests": self.max_requests}
+
+    def check(self):
+        """--chat-url: its GET /health read again in the background, one read at a time and at most once per PROBE_S,
+        so that "ready" follows the server down and back up (it was set once at start-up). A server started here is
+        followed through its process."""
+        if self.proc is not None or time.monotonic() - self.probed < PROBE_S or \
+                (self.probe is not None and not self.probe.done()):  # (done: also one whose event loop ended)
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # (not in the server's event loop)
+            return
+        self.probed = time.monotonic()
+        self.probe = loop.create_task(self._read_health())
+
+    async def _read_health(self):
+        try:
+            r = await self.client().get(self.url + "/health", timeout=PROBE_TIMEOUT_S, headers=self.auth())
+            self.ready = r.status_code == 200
+        except httpx.HTTPError:
+            self.ready = False
+        finally:
+            self.probe = None
+
+    def client(self):
+        """The httpx.AsyncClient of the requests to the chat server, made at the first one (in the server's loop)."""
+        if self.http is None:
+            self.http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=READ_TIMEOUT_S),
+                                          limits=httpx.Limits(max_connections=self.max_requests + 8),
+                                          trust_env=self.trust_env)
+        return self.http
 
     async def proxy(self, request):
         """POST /v1/chat/completions: the request to the chat server with "model" set to its served name, and its
         response back as it gave it (status, content type, body; streamed). 503 while the server is not running or
-        when --chat-max-requests are in flight, 502 when it does not answer, 400 for a body that is not a JSON object."""
+        when --chat-max-requests are in flight, 502 when it does not answer, 400 for a body that is not a JSON object
+        (or that holds what JSON cannot send on: NaN, a lone surrogate; or is nested too deeply to read). A client
+        that leaves before the chat server answers (a generation that is not streamed) cancels the request there."""
         if not self.alive():
+            self.check()  # (--chat-url: read its /health again, so that a server back up is found)
             return error("the chat server is not running" + (f" (log: {self.log})" if self.proc else ""),
                          "server_error", 503, {"Retry-After": "5"})
         if self.inflight >= self.max_requests:
@@ -256,23 +336,31 @@ class ChatSidecar:
         handed = False  # (once the relay is returned, its end gives the place back)
         try:
             try:
-                body = json.loads(await request.body())
-            except ValueError:
-                body = None
-            if not isinstance(body, dict):
-                return error("the request body must be a JSON object", "invalid_request_error", 400)
-            if self.http is None:
-                self.http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=READ_TIMEOUT_S),
-                                              limits=httpx.Limits(max_connections=self.max_requests + 8),
-                                              trust_env=self.trust_env)
-            # (identity: the chunks are relayed as they come, so the chat server is asked not to compress them)
-            req = self.http.build_request("POST", self.url + ROUTE, json=dict(body, model=self.name),
-                                          headers={"accept": request.headers.get("accept", "*/*"),
-                                                   "accept-encoding": "identity"})
+                raw = await request.body()
+            except ClientDisconnect:  # (the client left while sending it)
+                return JSONResponse(*CLIENT_GONE)
             try:
-                upstream = await self.http.send(req, stream=True)
+                body = json.loads(raw)
+                # (as httpx would write it, but here, where a body it cannot write is the client's 400, not a 500)
+                content = json.dumps(dict(body, model=self.name), ensure_ascii=False, separators=(",", ":"),
+                                     allow_nan=False).encode() if isinstance(body, dict) else None
+            except (ValueError, RecursionError):  # (not JSON, NaN / Infinity, a lone surrogate, nested too deeply)
+                content = None
+            if content is None:
+                return error("the request body must be a JSON object", "invalid_request_error", 400)
+            # (identity: the chunks are relayed as they come, so the chat server is asked not to compress them)
+            req = self.client().build_request("POST", self.url + ROUTE, content=content,
+                                              headers={"accept": request.headers.get("accept", "*/*"),
+                                                       "accept-encoding": "identity",
+                                                       "content-type": "application/json", **self.auth()})
+            try:  # (until_disconnect: a client that leaves first cancels the call, which closes its connection)
+                upstream = await until_disconnect(request, self.client().send(req, stream=True))
             except httpx.HTTPError as e:
+                if self.proc is None and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
+                    self.ready = False  # (a --chat-url that is down: not ready until its /health answers again)
                 return error(f"the chat server did not answer: {type(e).__name__}", "server_error", 502)
+            if upstream is None:  # the client is gone
+                return JSONResponse(*CLIENT_GONE)
             handed = True
             return _Relay(upstream, self._done)
         finally:
@@ -300,5 +388,7 @@ class _Relay(StreamingResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self.upstream.aclose()
-            self.done()
+            try:
+                await self.upstream.aclose()
+            finally:  # (also when closing fails or is cancelled: a place never given back held the route at 503)
+                self.done()
