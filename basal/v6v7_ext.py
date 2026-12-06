@@ -179,14 +179,29 @@ class PackedV6V7Controller:
         phi_p = self.phi(pass_idx)
         if pass_idx >= 2:
             dl_d = self.deep_layers.get(phys_idx)
-            if dl_d and "gate" in dl_d and "up" in dl_d:
-                dgu = torch.cat([self._eval_tau_lora(dl_d["gate"], x, phi_p), self._eval_tau_lora(dl_d["up"], x, phi_p)], dim=-1)
-                out = out + dgu.to(out.dtype)
+            if dl_d:
+                out = self._add_gu(out, dl_d, self._eval_tau_lora, x, phi_p)
         dl_m = self.mole_layers.get(phys_idx)
-        if dl_m and "gate" in dl_m and "up" in dl_m:
-            dgu = torch.cat([self._eval_mole(dl_m["gate"], x, phi_p), self._eval_mole(dl_m["up"], x, phi_p)], dim=-1)
-            out = out + dgu.to(out.dtype)
+        if dl_m:
+            out = self._add_gu(out, dl_m, self._eval_mole, x, phi_p)
         return out
+
+    @staticmethod
+    def _add_gu(gu: torch.Tensor, dl: dict, ev, x: torch.Tensor, phi_p: torch.Tensor) -> torch.Tensor:
+        """`gu` (the fused `[gate | up]` output) plus the layer's gate and up updates, each on its own half, as
+        apply_core and apply_coda add them to the separate projections. A layer may carry one of the two."""
+        g, u = dl.get("gate"), dl.get("up")
+        if g is not None and u is not None:
+            return gu + torch.cat([ev(g, x, phi_p), ev(u, x, phi_p)], dim=-1).to(gu.dtype)
+        if g is None and u is None:
+            return gu
+        half = gu.shape[-1] // 2
+        g_out, u_out = gu[..., :half], gu[..., half:]
+        if g is not None:
+            g_out = g_out + ev(g, x, phi_p).to(gu.dtype)
+        else:
+            u_out = u_out + ev(u, x, phi_p).to(gu.dtype)
+        return torch.cat([g_out, u_out], dim=-1)
 
     def apply_coda(self, phys_idx: int, short: str, coda_p_idx: int, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
         if coda_p_idx <= 0:
@@ -201,11 +216,9 @@ class PackedV6V7Controller:
         if coda_p_idx <= 0:
             return gu
         dl = self.coda_layers.get(phys_idx)
-        if not dl or "gate" not in dl or "up" not in dl:
+        if not dl or ("gate" not in dl and "up" not in dl):
             return gu
-        phi_p = self.phi(coda_p_idx)
-        dgu = torch.cat([self._eval_tau_lora(dl["gate"], x, phi_p), self._eval_tau_lora(dl["up"], x, phi_p)], dim=-1)
-        return gu + dgu.to(gu.dtype)
+        return self._add_gu(gu, dl, self._eval_tau_lora, x, self.phi(coda_p_idx))
 
     def format_for_coda(self, h_core_p: torch.Tensor, prev_states: list[torch.Tensor] | None, coda_p_idx: int) -> torch.Tensor:
         if coda_p_idx <= 0:
