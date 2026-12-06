@@ -411,3 +411,28 @@ def test_inert_varloop_settings_turn_neither_the_serving_policy_nor_the_signatur
         monkeypatch.delenv(env)
     wb._write_tiny_v6_controller(md, D=64)  # (a V6 controller: the operating point at any pass count)
     assert vg.VarLoopGemma4Graph(copy.deepcopy(dense), md, num_passes=1, merge=True).uses_v6v7_operating_point
+
+
+def test_varloop_json_validated():
+    """varloop.json's numbers were taken as int() / float() of whatever was there (12.7 layers read as 12, a Coda of
+    no layers, default_passes above max_passes, a NaN or negative rms_eps); such a file is now refused with what is
+    wrong. The shipped files' values load as before; other keys stay metadata."""
+    from basal.varloop import VarLoopConfig
+
+    ok = {"n_prelude": 12, "n_block2": 12, "n_block3": 12, "n_coda": 12, "gate_rank": 128, "default_passes": 2,
+          "max_passes": 4, "rms_eps": 1e-06, "arch": "gemma4", "use_pass_embed": True, "version": "6"}
+    c = VarLoopConfig.from_dict(ok)
+    assert (c.n_core, c.n_total, c.default_passes, c.rms_eps) == (24, 48, 2, 1e-06)
+    assert VarLoopConfig.from_dict({"n_prelude": 1, "n_block2": 1, "n_block3": 1, "n_coda": 1}).max_passes == 5
+    for bad, msg in (({"n_coda": 0}, "n_coda must be a whole number >= 1"),
+                     ({"n_block2": 12.7}, "n_block2 must be a whole number"),
+                     ({"n_prelude": -1}, "n_prelude must be a whole number >= 0"),
+                     ({"max_passes": True}, "max_passes must be a whole number"),
+                     ({"default_passes": 5}, "default_passes 5 is above max_passes 4"),
+                     ({"rms_eps": float("nan")}, "rms_eps must be a finite number > 0"),
+                     ({"rms_eps": -1e-6}, "rms_eps must be a finite number > 0"),
+                     ({"gate_rank": 0}, "gate_rank must be a whole number >= 1")):
+        with pytest.raises(ValueError, match=msg):
+            VarLoopConfig.from_dict({**ok, **bad})
+    with pytest.raises(ValueError, match="n_block3 is missing"):
+        VarLoopConfig.from_dict({k: v for k, v in ok.items() if k != "n_block3"})

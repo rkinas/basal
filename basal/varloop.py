@@ -214,18 +214,35 @@ class VarLoopConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "VarLoopConfig":
+        """varloop.json -> config: the layer counts whole numbers (a Core block and the Coda at least one layer each,
+        the readout runs in the last Coda layer), 1 <= default_passes <= max_passes, rms_eps finite and > 0; other keys
+        are kept as metadata."""
+        def whole(k, default=None, lo=0):
+            if k not in d and default is None:
+                raise ValueError(f"{VARLOOP_CONFIG_FILE}: {k} is missing; the checkpoint's varloop.json is incomplete")
+            v = d.get(k, default)
+            if isinstance(v, bool) or not isinstance(v, int) or v < lo:
+                raise ValueError(f"{VARLOOP_CONFIG_FILE}: {k} must be a whole number >= {lo}, got {v!r}")
+            return v
         fields = {
-            "n_prelude": int(d["n_prelude"]),
-            "n_block2": int(d["n_block2"]),
-            "n_block3": int(d["n_block3"]),
-            "n_coda": int(d["n_coda"]),
-            "gate_rank": int(d.get("gate_rank", 64)),
-            "default_passes": int(d.get("default_passes", 3)),
-            "max_passes": int(d.get("max_passes", 5)),
-            "rms_eps": float(d.get("rms_eps", 1e-6)),
+            "n_prelude": whole("n_prelude"),
+            "n_block2": whole("n_block2", lo=1),
+            "n_block3": whole("n_block3", lo=1),
+            "n_coda": whole("n_coda", lo=1),
+            "gate_rank": whole("gate_rank", 64, lo=1),
+            "default_passes": whole("default_passes", 3, lo=1),
+            "max_passes": whole("max_passes", 5, lo=1),
+            "rms_eps": d.get("rms_eps", 1e-6),
             "arch": str(d.get("arch", "llama")),
             "base": str(d.get("base", "")),
         }
+        if fields["default_passes"] > fields["max_passes"]:
+            raise ValueError(f"{VARLOOP_CONFIG_FILE}: default_passes {fields['default_passes']} is above max_passes "
+                             f"{fields['max_passes']}")
+        eps = fields["rms_eps"]
+        if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not (math.isfinite(eps) and eps > 0):
+            raise ValueError(f"{VARLOOP_CONFIG_FILE}: rms_eps must be a finite number > 0, got {eps!r}")
+        fields["rms_eps"] = float(eps)
         return cls(**fields)
 
 
