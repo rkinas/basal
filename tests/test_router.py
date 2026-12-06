@@ -1037,6 +1037,24 @@ def test_fallback_after_a_cascade_takes_only_the_last_level():
     assert len(asked["llm"]) == 1 and out["fallback"]["asked"] == ["q2"]
 
 
+@pytest.mark.parametrize("down", ["not ready", "503", "unreachable"])
+def test_fallback_takes_a_question_whose_next_level_is_down(down):
+    """--escalate with --fallback: a question under both thresholds whose escalation level was down (not ready, 503,
+    unreachable) stayed at level 1, and the fallback took only answers of the last level: the LLM was never asked.
+    It now takes the questions whose next level did not answer them; one above its level's threshold stays out."""
+    asked = {}
+    conf = {SMALL: {"q1": _ch(0.5), "q2": _ch(0.85)}, MID: {"q1": _ch(0.6)}}
+    kw = {"not ready": {"health": {MID: 503}}, "503": {"post": {MID: 503}},
+          "unreachable": {"post": {MID: httpx.ConnectError("refused")}}}[down]
+    rt = R.Router([SMALL], transport=fallback_transport(conf, asked, lambda b: llm_reply("B"), **kw),
+                  escalate=[MID], below=0.8, fallback=dict(FB, below=0.9))
+    out = _ask(rt, {"state": "s", "questions": {"q1": {"criteria": OPTS}, "q2": {"criteria": OPTS}}})[0].json()
+    q1, q2 = out["answers"]["q1"], out["answers"]["q2"]
+    assert q1["answered_by"] == "fallback" and q1["choice"] == "b" and q1["basal"]["model"] == "model-small"
+    assert q2["answered_by"] == "first" and q2["choice"] == "a"  # (0.85: above --escalate-below, never sent on)
+    assert len(asked["llm"]) == 1 and out["fallback"]["asked"] == ["q1"] and out["cascade"]["escalated"] == []
+
+
 def test_fallback_with_nothing_to_ask_answers_as_without_it():
     conf = {SMALL: {"q": _ch(0.9)}}
     body = {"state": "s", "questions": {"q": {"criteria": OPTS}}}

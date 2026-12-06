@@ -654,7 +654,8 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
   basal-router --replicas http://127.0.0.1:8003 --blend http://127.0.0.1:8002 --blend http://127.0.0.1:8001 \
       --blend-weights 0.6 0.2 0.2 --port 8000          # ultra first, then mini and pico
   ```
-- `--fallback URL --fallback-model NAME --fallback-below T` (opt-in): after the last level (or the single model), a
+- `--fallback URL --fallback-model NAME --fallback-below T` (opt-in): after the last level (or the single model, or
+  the level a question stopped at because the next one did not answer it: down, an error), a
   plain choice question whose top probability is still under T goes to an LLM behind an OpenAI-compatible chat
   endpoint (`URL` is its base, such as `http://127.0.0.1:8100/v1` for vLLM). The router writes the prompt from the
   request's document, question and options (lettered A, B, ...) and asks for JSON that only admits those letters

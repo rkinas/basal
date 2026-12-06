@@ -804,13 +804,13 @@ class Router:
     async def _stages(self, path, req, content, headers, key):
         """The first replica's response (content) to the request req (parse_body) through the cascade, the blend and
         the fallback."""
-        level, origin = {}, {}
+        level, origin, stuck = {}, {}, set()
         if self.levels:
-            content = await self._cascade(path, req, content, headers, key, level, origin)
+            content = await self._cascade(path, req, content, headers, key, level, origin, stuck)
         if self.blends:
             content = await self._blend(path, req, content, headers, key)
         if self.fallback:
-            content = await self._fallback(req, content, level if self.levels else None, origin)
+            content = await self._fallback(req, content, level if self.levels else None, origin, stuck)
         return content
 
     async def _gates(self, pool, path, req, content, headers, key, ctype="application/json", relayed=None):
@@ -881,9 +881,12 @@ class Router:
                 usage.pop("skipped", None)
         return 200, json.dumps(resp, ensure_ascii=False).encode(), ctype
 
-    async def _fallback(self, req, content, level=None, origin=None):
+    async def _fallback(self, req, content, level=None, origin=None, stuck=()):
         """The answers of the last level (level: the cascade's level of each question; None: one model) whose top
-        probability is under --fallback-below asked of the LLM, concurrently; its answer replaces the basal one."""
+        probability is under --fallback-below asked of the LLM, concurrently; its answer replaces the basal one. stuck:
+        the questions under their level's --escalate-below whose next level did not answer them (down, an error): the
+        last level they can reach, so they go to the fallback too (they never did: the LLM was never asked when a
+        level was down)."""
         try:
             resp = json.loads(content)
             answers = resp["answers"]
@@ -893,7 +896,7 @@ class Router:
             go = []
             for q, a in answers.items():
                 opts = fallback_options(qs.get(q), a) if q in qs else None
-                if opts and (level is None or level.get(q) == len(self.levels) + 1) \
+                if opts and (level is None or level.get(q) == len(self.levels) + 1 or q in stuck) \
                         and top_probability(a) < self.fallback["below"]:
                     go.append((q, a, opts))
         except (ValueError, KeyError, TypeError, AttributeError):
@@ -1007,10 +1010,11 @@ class Router:
             self.blended[len(members)] = self.blended.get(len(members), 0) + 1
         return json.dumps(resp, ensure_ascii=False).encode()
 
-    async def _cascade(self, path, req, content, headers, key, level_out=None, origin=None):
+    async def _cascade(self, path, req, content, headers, key, level_out=None, origin=None, stuck=None):
         """The answers of the first replica (level 1), with those under level k's threshold asked again of level k + 1,
         level by level. A level that is down or does not answer 200 leaves the previous answers (and ends the chain).
-        With one level the response is as before; with more, every answer also gives its level and model."""
+        With one level the response is as before; with more, every answer also gives its level and model. stuck: gets
+        the questions under their level's threshold that the next level did not answer (for the fallback)."""
         try:
             resp = json.loads(content)
             answers = resp["answers"]
@@ -1033,6 +1037,8 @@ class Router:
             if not low:
                 break
             sub = dict(req, questions=ungated(req["questions"], low))
+            if stuck is not None:  # (until level k + 1 answers them)
+                stuck.update(low)
             st, c2, _ = await self._send(pool, path, json.dumps(sub, ensure_ascii=False).encode(), headers, key)
             if st != 200:
                 break
@@ -1058,6 +1064,8 @@ class Router:
                     answers[q] = a
                     level[q] = k + 1
                     origin[q] = a.get("model", r2.get("model"))
+                    if stuck is not None:
+                        stuck.discard(q)
                     if k == 1:
                         done.append(q)
         self.answered["escalated"] += len(done)
