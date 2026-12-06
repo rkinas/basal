@@ -12,6 +12,9 @@ import uuid
 from .request import error_object
 
 
+GRACE_S = 2.0  # a key file that cannot be read keeps the keys last read from it this long (a rewrite in progress)
+
+
 class ApiKeys:
     def __init__(self, path):
         self.path = os.fspath(path)
@@ -20,6 +23,7 @@ class ApiKeys:
         self._loaded_at = None
         self._usage = {}
         self._warned = False
+        self._records, self._failing = [], None  # (the keys last read; since when the file cannot be read)
 
     def _load(self):
         try:
@@ -37,10 +41,18 @@ class ApiKeys:
                     or not isinstance(k.get("admin", False), bool) for k in records):
                 raise ValueError("invalid API key file")
             self._signature, self._records, self._warned = signature, records, False
-            self._loaded_at = now
+            self._loaded_at, self._failing = now, None
             return records
         except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as e:
-            self._signature, self._records = None, []
+            # A file rewritten in place (truncated, then written) or replaced (removed, then written) cannot be read
+            # for a moment: its last keys stay for GRACE_S, where every key was refused until the next read.
+            now = time.monotonic()
+            self._signature = None
+            if self._failing is None:
+                self._failing = now
+            if self._records and now - self._failing <= GRACE_S:
+                return self._records
+            self._records = []
             if not self._warned:
                 print(f"basal: cannot read API key file: {e}", file=sys.stderr, flush=True)
                 self._warned = True

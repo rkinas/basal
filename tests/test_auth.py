@@ -112,3 +112,28 @@ def test_api_key_file_with_or_without_a_bom(tmp_path, encoding):
     path.write_text(json.dumps({"keys": [{"name": "ci", "sha256": hashlib.sha256(secret.encode()).hexdigest()}]}),
                     encoding=encoding)
     assert ApiKeys(path).check(secret) is not None
+
+
+@pytest.mark.parametrize("rewrite", ["truncated", "removed"])
+def test_a_key_file_being_rewritten_keeps_its_keys_for_two_seconds(tmp_path, monkeypatch, capsys, rewrite):
+    """A file rewritten in place is empty for a moment (and one replaced is missing): every key was refused (401)
+    until it was read again. Its last keys now stay for auth.GRACE_S; a file that stays unreadable longer revokes
+    them, and says so once."""
+    import basal.auth as auth
+
+    path = tmp_path / "keys.json"
+    path.write_text(json.dumps({"keys": [{"name": "user", "sha256": hashlib.sha256(b"bsl_k").hexdigest()}]}))
+    now = [100.0]
+    monkeypatch.setattr(auth.time, "monotonic", lambda: now[0])
+    keys = ApiKeys(path)
+    assert keys.check("bsl_k")["name"] == "user"
+    path.write_text("") if rewrite == "truncated" else path.unlink()
+    now[0] += 2.5  # (read again: the 2 s of an unchanged signature are over)
+    assert keys.check("bsl_k")["name"] == "user" and capsys.readouterr().err == ""
+    now[0] += auth.GRACE_S / 2
+    assert keys.check("bsl_k")["name"] == "user"
+    now[0] += auth.GRACE_S
+    assert keys.check("bsl_k") is None and keys.check("bsl_k") is None
+    assert capsys.readouterr().err.count("cannot read API key file") == 1
+    path.write_text(json.dumps({"keys": [{"name": "user", "sha256": hashlib.sha256(b"bsl_k").hexdigest()}]}))
+    assert keys.check("bsl_k")["name"] == "user"
