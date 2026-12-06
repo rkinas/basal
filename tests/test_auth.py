@@ -131,6 +131,21 @@ def test_invalid_file_fails_closed(tmp_path):
     assert client.get("/health").status_code == 200
 
 
+def test_a_key_record_needs_a_name_of_its_own_and_the_key_itself_is_never_kept(tmp_path):
+    """Not a bug (NET-02): the claim was that a record without a name is named by its key, so the raw key would show
+    on the UI and in the decision log. A record's "name" must be a string or the whole file is invalid (every key
+    refused), and a key is stored and matched only as its sha256 digest (auth.py, ApiKeys._load and check)."""
+    key = "bsl_test-secret-of-a-client"
+    digest = hashlib.sha256(key.encode()).hexdigest()
+    path = tmp_path / "keys.json"
+    for record in ({"sha256": digest}, {"name": None, "sha256": digest}, {"name": 5, "sha256": digest}):
+        path.write_text(json.dumps({"keys": [record]}))
+        assert ApiKeys(path).check(key) is None
+    path.write_text(json.dumps({"keys": [{"name": "svc", "sha256": digest}]}))
+    record = ApiKeys(path).check(key)
+    assert record["name"] == "svc" and key not in json.dumps(record)
+
+
 def test_cors_preflight_only_allowed_origin(tmp_path):
     client, _, _, _ = fixture(tmp_path, cors=("https://allowed.example",))
     headers = {"Origin": "https://allowed.example", "Access-Control-Request-Method": "POST"}
