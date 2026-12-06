@@ -256,7 +256,7 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
 
     if not 0.0 <= alpha <= 1.0:
         raise SystemExit(f"alpha {alpha} outside [0, 1]")
-    old, new, out = Path(old), Path(new), Path(out)
+    old, new, out = Path(old), Path(new), Path(out).resolve()  # (--out .: the staging folder went inside out)
     meta_from = Path(meta_from or new)
     for m in (old, new, meta_from):
         if why := looped_refused(m, m):
@@ -288,7 +288,7 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
             (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
             save_streamed(tmp / rel, {k: specs[k] for k in keys}, mixed, {"format": "pt"})
         if (new / "model.safetensors.index.json").exists():
-            shutil.copy(new / "model.safetensors.index.json", tmp)
+            shutil.copyfile(new / "model.safetensors.index.json", tmp / "model.safetensors.index.json")
 
         for f in meta_from.rglob("*"):
             rel = f.relative_to(meta_from)
@@ -298,7 +298,7 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
             if f.suffix in WEIGHT_SUFFIXES or rel.name.startswith(WEIGHT_PREFIXES):
                 continue
             (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(f, tmp / rel)
+            shutil.copyfile(f, tmp / rel)  # (contents only: a read-only basal.json, as a store keeps it, is rewritten below)
         info = json.loads((tmp / "basal.json").read_text(encoding="utf-8")) if (tmp / "basal.json").exists() else {}
         info.update({"name": f"{info.get('name', new.name)}-interp-a{alpha:g}",
                      "interpolation": {"old": str(old), "new": str(new), "alpha": alpha,
@@ -308,8 +308,11 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
             out.rmdir()
         except FileNotFoundError:
             pass
-        except OSError:
-            raise SystemExit(f"{out}: another run wrote it meanwhile; this run's merge is not published") from None
+        except OSError as e:
+            if out.is_dir() and any(out.iterdir()):
+                raise SystemExit(f"{out}: another run wrote it meanwhile; this run's merge is not published") from None
+            raise SystemExit(f"{out}: the empty folder cannot be replaced ({e}); give an --out that does not exist "
+                             "yet") from None
         try:
             tmp.rename(out)
         except OSError:  # (a directory renamed onto a non-empty one fails: ENOTEMPTY / EEXIST, on Windows any existing)

@@ -208,6 +208,32 @@ def test_nonempty_out_refused(pair, tmp_path):
         interpolate(old, new, 0.25, new)
 
 
+def test_read_only_metadata_is_copied_and_rewritten(pair, tmp_path):
+    """A read-only basal.json (a store's, mode 0444) was copied with its mode, and rewriting it failed after every
+    shard was written (PermissionError)."""
+    old, new, _, tn = pair
+    for f in new.iterdir():
+        if f.is_file():
+            f.chmod(0o444)
+    out = interpolate(old, new, 1.0, tmp_path / "o")
+    assert torch.equal(load_dir(out)["a.weight"], tn["a.weight"])
+    info = json.loads((out / "basal.json").read_text())
+    assert info["name"] == "m2-interp-a1" and os.access(out / "basal.json", os.W_OK)
+
+
+def test_out_dot_is_the_current_folder(pair, tmp_path, monkeypatch):
+    """--out . (an empty current folder) put the staging folder inside the output, and the run failed (OSError on
+    removing ".")."""
+    old, new, _, tn = pair
+    here = tmp_path / "here"
+    here.mkdir()
+    monkeypatch.chdir(here)
+    interpolate(old, new, 1.0, ".")
+    assert torch.equal(load_dir(here)["a.weight"], tn["a.weight"])
+    assert json.loads((here / "basal.json").read_text())["name"] == "m2-interp-a1"
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+
 def test_failed_write_leaves_nothing(pair, tmp_path, monkeypatch):
     import basal.interpolate
 
