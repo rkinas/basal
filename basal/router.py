@@ -392,13 +392,19 @@ def gates_pass(answers, ask):
     for x, vals in ask.items():
         a = answers.get(x)
         key = answer_key(a)
+        if key is None and isinstance(a, dict) and a.get("type") == "choice" and a.get("choice", 0) is None \
+                and not isinstance(a.get("decision"), dict):
+            key = "null"  # (a choice key given as null in a list of options: chosen, as basal-serve reads it)
         if key is None or not isinstance(vals, list):
             return False
+        # (a choice key given as a number, true or false in a list of options: by its JSON text, as basal-serve names it)
+        key = key if isinstance(key, str) else json.dumps(key)
         legend = a.get("legend") if isinstance(a.get("legend"), dict) else {}
         text = {t: k for k, t in legend.items() if t not in legend}
         ok = set()
         for v in vals:
-            v = ("true" if v else "false") if isinstance(v, bool) else v
+            v = ("true" if v else "false") if isinstance(v, bool) else \
+                json.dumps(v) if isinstance(v, (int, float)) and math.isfinite(v) else v
             if a.get("type") == "noul":
                 v = {"yes": "true", "no": "false"}.get(v, v)
             elif a.get("type") == "score" and v not in legend:

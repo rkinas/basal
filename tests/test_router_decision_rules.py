@@ -283,3 +283,16 @@ def test_a_key_the_replicas_refuse_answers_their_401_not_rules_mismatch(tmp_path
     assert bad.status_code == 401 and bad.json()["code"] == "UNAUTHORIZED"
     assert bad.headers["www-authenticate"] == "Bearer"
     assert good.status_code == 200
+
+
+def test_the_routers_ask_if_reads_a_choice_key_given_as_a_number_or_null_as_basal_serve_does():
+    """basal-serve names a choice key given as a number or null in a list of options by its JSON text (ask_if "1",
+    1 or "null"). The router's own check over the final answers (with --escalate, --blend or --fallback) compared the
+    answer's 1 with "1" and read a null choice as no answer, so it made such a question null though the replica asked
+    it. It reads them as basal-serve does."""
+    one = {"type": "choice", "choice": 1, "probabilities": {"1": 0.7, "2": 0.3}}
+    none = {"type": "choice", "choice": None, "probabilities": {"null": 0.6, "b": 0.4}}
+    assert R.gates_pass({"c": one}, {"c": ["1"]}) and R.gates_pass({"c": one}, {"c": [1]})
+    assert not R.gates_pass({"c": one}, {"c": ["2"]})
+    assert R.gates_pass({"c": none}, {"c": ["null"]}) and not R.gates_pass({"c": none}, {"c": ["b"]})
+    assert R.gates_pass({"c": {"type": "choice", "choice": "b"}}, {"c": ["b"]})
