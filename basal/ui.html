@@ -705,7 +705,7 @@ pre.json{margin:0;padding:14px 16px;background:#0c121a;border:1px solid var(--li
         meter('Utilisation', pct(g.util), (g.util || 0) / 100) +
         meter('Memory', `${gib(g.mem_used)} of ${gib(g.mem_total)}${g.mem_own ? ` · this server ${gib(g.mem_own)}` : ''}`, mem, 'purple') +
         meter('Power', g.power == null ? '—' : `${Math.round(g.power)} of ${Math.round(g.power_limit || 0)} W`, pw, pw > .9 ? 'amber' : '') +
-        `<div class="gpu-facts"><span>temp <b>${g.temp == null ? '—' : g.temp + ' °C'}</b></span><span>mem bus <b>${pct(g.mem_util)}</b></span>` +
+        `<div class="gpu-facts"><span>temp <b>${g.temp == null ? '—' : esc(g.temp) + ' °C'}</b></span><span>mem bus <b>${pct(g.mem_util)}</b></span>` +
         `<span>SM <b>${g.sm_clock == null ? '—' : int(g.sm_clock) + ' MHz'}</b></span></div>` +
         `<div class="spark">${spark(S.hist.map(p => p.gpus[i]), 'var(--green)')}</div></div>`;
     }).join('') + '</div>');

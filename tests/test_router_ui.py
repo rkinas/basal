@@ -271,3 +271,12 @@ def test_record_adds_one_append_per_request():
             c.post("/v1/systemone", json={"state": f"d{i}", "questions": {}})
         assert len(ui.ring) == 5 and ui.counts == [5, 0]
         assert all(len(r) == 6 and r[4] in NAMES and r[5] == "state" for r in ui.ring)
+
+
+def test_page_escapes_what_a_replica_reports_and_counts_replicas_right():
+    """A replica's GET /ui/state is the replica's to write: its GPU temperature went into the page unescaped (the page
+    keeps the API key in sessionStorage). And one replica is "1 replica"."""
+    page = (U.HERE / "router_ui.html").read_text()
+    assert "esc(g.temp) + ' °C'" in page and "g.temp + ' °C'" not in page
+    assert "replicas`]" not in page and "${rt.replicas} replica${rt.replicas === 1 ? '' : 's'}" in page
+    assert "${reps.length} replica${reps.length === 1 ? '' : 's'} with --ui" in page

@@ -434,3 +434,8 @@ def test_full_keeps_200_requests(monkeypatch):
     kept = json.loads(u.request_json(6))
     assert kept["request"] == {"state": "text 5", "questions": {}} and kept["answer"] == {"answers": {}}
     assert json.loads(u.request_json(205))["request"]["state"] == "text 204"
+
+
+def test_page_escapes_the_gpu_temperature():
+    page = (ROOT / "basal/ui.html").read_text(encoding="utf-8")
+    assert "esc(g.temp) + ' °C'" in page and "g.temp + ' °C'" not in page

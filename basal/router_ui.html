@@ -599,13 +599,13 @@ pre.json{margin:0;padding:14px 16px;background:#0c121a;border:1px solid var(--li
     set('lede', `basal ${s.version} routes each request to the replica its state is hashed to, with bounded load (factor ${rt.load_factor}). ` +
         `Up ${dur(s.uptime)}; the router's numbers start at zero with each start and live only in its memory; each replica's panel is that replica's own state.`);
     const f = s.features || {};
-    const tags = [[rt.ready ? 'green' : '', rt.ready ? 'ready' : 'starting'], ['', `${rt.replicas} replicas`], ['', 'basal ' + s.version]];
+    const tags = [[rt.ready ? 'green' : '', rt.ready ? 'ready' : 'starting'], ['', `${rt.replicas} replica${rt.replicas === 1 ? '' : 's'}`], ['', 'basal ' + s.version]];
     if (f.cascade) tags.push(['purple', `cascade · ${f.cascade.below.length + 1} levels`]);
     if (f.blend) tags.push(['purple', `blend · ${f.blend.weights.length} models`]);
     if (f.fallback) tags.push(['purple', 'LLM fallback']);
     if (f.route) tags.push(['purple', 'routes by script']);
     const withUi = reps.filter(x => x.ui === 'on').length;
-    tags.push(withUi === reps.length ? ['', 'every replica --ui on'] : ['', `${withUi} of ${reps.length} replicas with --ui`]);
+    tags.push(withUi === reps.length ? ['', 'every replica --ui on'] : ['', `${withUi} of ${reps.length} replica${reps.length === 1 ? '' : 's'} with --ui`]);
     setHTML('tags', tags.map(([c, t]) => `<span class="tag ${c}">${esc(t)}</span>`).join(''));
     const gpus = reps.flatMap(gpusOf);
     const names = [...new Set(gpus.map(g => g.name).filter(Boolean))];
@@ -742,7 +742,7 @@ pre.json{margin:0;padding:14px 16px;background:#0c121a;border:1px solid var(--li
       meter('Utilisation', pct(g.util), (g.util || 0) / 100) +
       meter('Memory', `${gib(g.mem_used)} of ${gib(g.mem_total)}${g.mem_own ? ` · replica ${gib(g.mem_own)}` : ''}`, mem, 'purple') +
       meter('Power', g.power == null ? '—' : `${Math.round(g.power)} of ${Math.round(g.power_limit || 0)} W`, pw, pw > .9 ? 'amber' : '') +
-      `<div class="gpu-facts"><span>temp <b>${g.temp == null ? '—' : g.temp + ' °C'}</b></span><span>mem bus <b>${pct(g.mem_util)}</b></span>` +
+      `<div class="gpu-facts"><span>temp <b>${g.temp == null ? '—' : esc(g.temp) + ' °C'}</b></span><span>mem bus <b>${pct(g.mem_util)}</b></span>` +
       `<span>SM <b>${g.sm_clock == null ? '—' : int(g.sm_clock) + ' MHz'}</b></span></div>` +
       `<div class="spark">${spark(S.hist.map(p => p.reps[k] ? p.reps[k].gpus[j] : null), color(k))}</div></div>`;
   }
