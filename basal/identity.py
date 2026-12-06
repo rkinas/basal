@@ -187,6 +187,7 @@ def main(argv=None):
     else:
         refs = {k: [reference(ref_be, t, x) for toks, ids in groups for t, x in zip(toks, ids)]
                 for k, groups in (("single", single), ("multi", multi), ("long", long))}
+    reference_s = round(time.time() - t0, 1)  # (before the engine under test is built with --reference-attn/-merge/-lean)
     if early:  # free the reference engine, then build the one under test with its attention kernel
         print(json.dumps(dict(reference_attention=ref_be.attn, reference_startup_s=early[1])), flush=True)
         del ref_be, early
@@ -201,7 +202,7 @@ def main(argv=None):
                               startup_s=round(time.time() - t0, 1))), flush=True)
     lens = [len(t) for toks, _ in single for t in toks]
     long_lens = [len(t) for toks, _ in long for t in toks]
-    print(json.dumps(dict(reference_s=round(time.time() - t0, 1), prompt_tokens_p50=statistics.median(lens),
+    print(json.dumps(dict(reference_s=reference_s, prompt_tokens_p50=statistics.median(lens),
                           long_tokens=[min(long_lens), max(long_lens)])), flush=True)
     rows = []
     for name, (groups, per_call, data) in paths.items():

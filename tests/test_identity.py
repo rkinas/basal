@@ -74,3 +74,43 @@ def test_identity_nvfp4_reads_the_model_folders_amax(monkeypatch, tmp_path, give
     with pytest.raises(Built):
         identity.main(["--model", str(tmp_path), "--quant", "nvfp4"] + (["--nvfp4-amax", str(other)] if given else []))
     assert seen[0]["nvfp4_amax"] == ({"0.q_proj": 7.0} if given else {"0.q_proj": 2.5})
+
+
+@pytest.mark.parametrize("extra", [[], ["--reference-attn", "fa2"], ["--reference-lean", "on"]])
+def test_reference_s_is_the_time_of_the_reference_readouts(monkeypatch, tmp_path, capsys, extra):
+    """With --reference-attn, --reference-merge or --reference-lean the clock was restarted to build the engine under
+    test, so reference_s reported that engine's start-up, not the reference readouts. A fake clock: the reference
+    readouts take 7 s, building an engine 100 s."""
+    import json
+    from types import SimpleNamespace
+
+    from tests.test_server import Tok
+    clock = [0.0]
+    monkeypatch.setattr(identity.time, "time", lambda: clock[0])
+
+    def backend(*args, **kw):
+        clock[0] += 100.0
+        return SimpleNamespace(tok=Tok(), attn=kw.get("attn"), graphs=[], fp8_checkpoint=False, merged=False,
+                               lean=None, flex=False, gemma=None)
+
+    def readout(be, toks, ids):
+        clock[0] += 7.0 / n_readouts[0]
+        return [1.0 / len(ids)] * len(ids)
+    monkeypatch.setattr(identity, "GraphBackend", backend)
+    monkeypatch.setattr(identity, "reference", readout)
+    monkeypatch.setattr(identity, "run_path", lambda be, groups, per_call: [[1.0 / len(x)] * len(x)
+                                                                            for _, ids in groups for x in ids])
+    monkeypatch.setattr(identity, "identity_refused", lambda *a: None)
+    monkeypatch.setattr(identity, "resolve", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(identity.torch.cuda, "empty_cache", lambda: None)
+    n_readouts = [None]
+    real_build = identity.build
+
+    def build(*a, **k):
+        out = real_build(*a, **k)
+        n_readouts[0] = sum(len(toks) for groups in out for toks, _ in groups)
+        return out
+    monkeypatch.setattr(identity, "build", build)
+    identity.main(["--model", "m", "--n-single", "4", "--n-multi", "2", "--n-long", "1", *extra])
+    lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x.startswith("{")]
+    assert next(x for x in lines if "reference_s" in x)["reference_s"] == 7.0
