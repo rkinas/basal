@@ -55,7 +55,8 @@ from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFB
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
                      VLLM_PRESETS, VLLMBackend, default_device, fp8_refused, gdn_mps_refused, gemma_fast_kernels,
                      graph_options, modelopt_algo, modelopt_message, modelopt_refused, nvfp4_refused, recurrent_layers,
-                     recurrent_refused, resolve, set_fp8_fast_accum, VARLOOP_KINDS, varloop_refused)
+                     recurrent_refused, resolve, set_fp8_fast_accum, VARLOOP_KINDS, varloop_nvfp4_refused,
+                     varloop_refused)
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
@@ -2567,6 +2568,8 @@ class Server:
                              "passed its accuracy gate)")
         if kind in ("graph", "exit") and (a.quant or quant) == "fp8" and fp8_refused():
             raise SystemExit(fp8_refused())
+        if kind == "graph" and (a.quant or quant) == "nvfp4" and _varloop(a.model, a.revision):
+            raise SystemExit(varloop_nvfp4_refused(a.model))  # (from its metadata files, on any GPU)
         if kind in ("graph", "exit") and (a.quant or quant) == "nvfp4" and nvfp4_refused():
             raise SystemExit(nvfp4_refused())  # (before any weights are downloaded: an H100 failed at warm-up)
         if getattr(a, "state_cache_match", "prefix") == "whole" and gdn:

@@ -797,6 +797,15 @@ def varloop_refused(model, mode):
             "(the CUDA graph engine, NVIDIA GPUs); --mode eager also serves one without a V6/V7 controller")
 
 
+def varloop_nvfp4_refused(model):
+    """The refusal of --mode nvfp4 (--quant nvfp4) for a VarLoop checkpoint: the looped graph engines quantise row FP8,
+    block FP8, int8 and W4A16 layers, and have no NVFP4 quantiser, so 3.0.5 served such a model with its bf16 weights
+    while GET /v1/models, the inference signature and the state-cache identity named it nvfp4."""
+    return (f"{model}: a looped model (varloop.json) has no NVFP4 quantiser for its looped layers; --mode nvfp4 would "
+            "serve its bf16 weights and report them as nvfp4. Serve it with --mode fp8 (row FP8, plus the W4A16 "
+            "layers a checkpoint names in u1a16_gauge_meta.json) or --mode fast (bf16)")
+
+
 def fp8_refused():
     """Why torchao FP8 (--mode fp8, --quant fp8) cannot run here, None if it can: its FP8 matrix multiplies need a GPU
     of compute capability 8.9 or newer (Ada, Hopper, Blackwell); on older GPUs torchao failed only after the model was
@@ -1536,6 +1545,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         batches = "default" if batches == "auto" else batches
     if quant == "fp8" and fp8_refused():
         raise ValueError(fp8_refused())
+    if quant == "nvfp4" and varloop_m:  # (before the GPU check: no GPU serves it)
+        raise ValueError(varloop_nvfp4_refused(model_dir))
     if quant == "nvfp4" and nvfp4_refused():
         raise ValueError(nvfp4_refused())
     if quant == "int8":

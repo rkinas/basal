@@ -86,3 +86,31 @@ def test_looped_checkpoint_on_mps_was_its_base_model(tmp_path):
     assert max(abs(a - b) for x, y in zip(looped_p, base_p) for a, b in zip(x, y)) > 1e-2
     with pytest.raises(ValueError, match="looped model"):
         MPSBackend(str(md), dtype="float32", device="cpu")
+
+
+def test_nvfp4_is_refused_for_a_looped_checkpoint_before_download(monkeypatch, looped):
+    """--mode nvfp4 on a looped model: the looped graph engines have no NVFP4 quantiser, so the weights stayed bf16
+    while the server reported nvfp4. Refused from the metadata files (on any GPU: the hardware check is stubbed)."""
+    from basal import engine as engine_module
+    from basal.engine import graph_options, varloop_nvfp4_refused
+
+    monkeypatch.setattr(engine_module, "nvfp4_refused", lambda: None)
+    monkeypatch.setattr(server_module, "nvfp4_refused", lambda: None)
+    with pytest.raises(ValueError) as e:
+        graph_options(str(looped), quant="nvfp4")
+    assert str(e.value) == varloop_nvfp4_refused(str(looped))
+    assert "Serve it with --mode fp8" in str(e.value)
+
+    def resolve(name, revision=None, metadata_only=False):
+        assert metadata_only, "the weights must not be downloaded for a refused model"
+        return str(looped)
+    monkeypatch.setattr(server_module, "resolve", resolve)
+    for args in (["--mode", "nvfp4"], ["--mode", "fast", "--quant", "nvfp4"]):
+        with pytest.raises(SystemExit) as e:
+            Server(parser().parse_args(["--model", "Remek/looped", *args, "--device", "cpu"]))
+        assert str(e.value) == varloop_nvfp4_refused("Remek/looped")
+    # the same refusal without a stubbed GPU check: no GPU serves it, so the looped reason comes first
+    monkeypatch.undo()
+    with pytest.raises(ValueError) as e:
+        graph_options(str(looped), quant="nvfp4")
+    assert str(e.value) == varloop_nvfp4_refused(str(looped))
