@@ -77,3 +77,20 @@ def test_a_list_of_spending_sentences_after_the_budget_is_subtracted_whole():
     assert out[0] == "budżet 10 000,00 zł − wydano 2 000,00 zł − wydano 3 000,00 zł = 5 000,00 zł", out
     out = facts("Budżet projektu wynosi 10 000 zł. Umowę podpisano w marcu. Wydano 3 000 zł.")
     assert not any(x.startswith("budżet") for x in out), out  # (not after a sentence without one: as before)
+
+
+def test_a_negative_amount_keeps_its_minus_sign():
+    """"-500 zł" was read as 500 zł: in the VAT line, in the comparisons ("500,00 zł > 200,00 zł") and in a euro
+    conversion. It keeps its sign, written as a negative remainder already was ("-500,00 zł")."""
+    assert facts("Korekta faktury: -500 zł netto, stawka VAT 23%.") == [
+        "-500,00 zł × 1,23 = -615,00 zł; -500,00 zł ÷ 1,23 = -406,50 zł"]
+    assert facts("Saldo konta: -500 zł, a wpłata to 200 zł.") == ["-500,00 zł < 200,00 zł"]
+    assert facts("Saldo konta (−500 zł) i wpłata 200 zł.") == ["-500,00 zł < 200,00 zł"]
+    assert facts("Korekta -2 000 euro (kurs 4,30 zł).") == ["-2 000 euro × 4,30 zł = -8 600,00 zł"]
+
+
+@pytest.mark.parametrize("text", ["Cena 100-500 zł, a rabat 200 zł.", "Faktura FV-500 zł, a rabat 200 zł.",
+                                  "Pozycje:\n-500 zł, a rabat 200 zł.", "Kwota - 500 zł, a rabat 200 zł."],
+                         ids=["range", "name", "line-start-dash", "spaced-dash"])
+def test_a_dash_that_is_no_minus_sign_is_read_as_before(text):
+    assert facts(text) == ["500,00 zł > 200,00 zł"]

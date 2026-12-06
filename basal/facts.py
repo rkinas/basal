@@ -98,6 +98,17 @@ FEE = re.compile(r"\b(?:[Dd]ostawa|[Ww]ysyłka|[Tt]ransport|[Pp]rzesyłka|[Kk]os
 NUM_TAIL = re.compile(r"(?:\d[.,]|(?<![\d.,])\d{1,3}(?:" + ZS + r"\d{3})*" + ZS + r")\Z")
 
 
+# a minus right before an amount's digits, after a space, a tab, an opening bracket or quote, a colon or "="
+MINUS_BEFORE = re.compile(r"(?:[\t(\[:=„\"]|" + ZS + r")[-\u2212]\Z")
+
+
+def _signed(text, a, v):
+    """v, negative when the amount at text[a:] is written with a minus ("saldo: -500 zł", "(−500 zł)"; it was read as
+    500 zł). Not after a digit or a letter ("100-500 zł" is a range, "FV-500" a name), nor at a line's start (a list's
+    dash)."""
+    return -v if v and MINUS_BEFORE.search(text, max(0, a - 2), a) else v
+
+
 def _continues(text, a, digits):
     """Whether the digits at text[a:] are the last group or the decimal part of a longer number ("2.500 dni",
     "2 500 dni", "1,5 dnia"): the count is not those digits alone."""
@@ -268,7 +279,8 @@ def _money(text, covered):
 
     # stated zł amounts; use: None (free), "rate", "alias" (a stated equivalent of a conversion), "op" (an operand:
     # unit price, fee, budget, spending), "subj" (a labelled amount or a lone line price, compared via the pool)
-    st = [dict(s=m.start(), v=_dec(m.group(1)), use=None, lab=(LABEL.match(text, m.end()) or [None, None])[1])
+    st = [dict(s=m.start(), v=_signed(text, m.start(1), _dec(m.group(1))), use=None,
+               lab=(LABEL.match(text, m.end()) or [None, None])[1])
           for m in STATED.finditer(text)]
     at = {a["s"]: a for a in st}  # (in text order: lookups by position, not scans of every amount per lookup)
     starts = [a["s"] for a in st]
@@ -298,9 +310,10 @@ def _money(text, covered):
     for m in EURO.finditer(text):
         if text[max(0, m.start() - 3):m.start()] == "za " or EQ_NEXT.match(text, m.end()):
             continue  # the "za 1 euro" / "1 EUR =" of a rate
-        if _dec(m.group(1)) not in seen:
-            seen.add(_dec(m.group(1)))
-            eur.append((m.start(), _dec(m.group(1))))
+        v = _signed(text, m.start(1), _dec(m.group(1)))
+        if v not in seen:
+            seen.add(v)
+            eur.append((m.start(), v))
     for p, v in eur[:MAX_EURO]:
         if p in explicit:
             r = explicit[p][1]
@@ -505,8 +518,8 @@ def facts(text):
     rates = sorted(_vat_rates(text), reverse=True)
     covered = set()
     rate_at = {p for p, _ in _rates(text)[0]}  # an exchange rate is not an amount to put VAT on
-    for raw in [m.group(1) for m in AMOUNT.finditer(text) if m.start() not in rate_at][:MAX_AMOUNTS]:
-        x = _dec(raw)
+    for m in [m for m in AMOUNT.finditer(text) if m.start() not in rate_at][:MAX_AMOUNTS]:
+        x = _signed(text, m.start(1), _dec(m.group(1)))
         for r in rates:
             k = 1 + Decimal(r) / 100
             kk = str(k).replace(".", ",")
