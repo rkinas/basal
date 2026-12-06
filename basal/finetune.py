@@ -211,7 +211,8 @@ def main(argv=None):
     ap.add_argument("--rank", type=positive, default=16)
     ap.add_argument("--alpha", type=positive, default=32)
     ap.add_argument("--dropout", type=float, default=0.05)
-    ap.add_argument("--max-len", dest="max_len", type=int, default=2048, help="examples with a longer prompt are skipped")
+    ap.add_argument("--max-len", dest="max_len", type=positive, default=2048,  # (0 skipped every example, after the
+                    help="examples with a longer prompt are skipped")  # download)
     ap.add_argument("--dtype", default="auto", choices=["auto", "float32", "float16", "bfloat16"],
                     help="auto: bfloat16 on a GPU that has it, float16 on a T4, bfloat16 on Apple Silicon, else float32")
     ap.add_argument("--device", default=None, choices=["cuda", "mps", "cpu"])

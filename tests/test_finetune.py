@@ -203,10 +203,10 @@ def test_a_header_layout_model_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("flag, value", [("--batch", "0"), ("--epochs", "0"), ("--epochs", "-1"), ("--epochs", "nan"),
-                                         ("--max-steps", "0"), ("--lr", "0"), ("--rank", "0")])
+                                         ("--max-steps", "0"), ("--lr", "0"), ("--rank", "0"), ("--max-len", "0")])
 def test_counts_and_rates_below_one_step_are_refused_before_anything_loads(monkeypatch, capsys, flag, value):
     """--batch 0 was a ZeroDivisionError after the model loaded; --epochs 0 wrote an untrained merged model as a
-    fine-tuned one."""
+    fine-tuned one; --max-len 0 skipped every example, after the download."""
     monkeypatch.setattr(finetune, "resolve", lambda *a, **k: pytest.fail("resolved"))
     with pytest.raises(SystemExit) as e:
         finetune.main([str(DATA), "--model", "m", "--out", "o", flag, value])
