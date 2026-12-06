@@ -8,8 +8,9 @@ The items go where the state text goes, before it, in the order given: the promp
 with. Images: JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF and HEIF where Pillow reads them (IMAGE_FORMATS, 3.0.5: not
 the other formats Pillow knows, such as EPS, which it reads through Ghostscript), single-frame (an animated or
 multi-page file is refused; an MPO phone photo is read as its photo), turned as its EXIF orientation says, shrunk to
-at most MAX_SIDE px a side, a transparent one composited onto white, then converted to RGB; "detail" sets the image's
-soft tokens (default 280, high 1,120).
+at most MAX_SIDE px a side, a transparent one composited onto white, then converted to RGB (a 16-bit grey one by
+the high byte of each pixel, as Pillow reads 16-bit colour; a 32-bit integer or float one stretched from its own
+value range); "detail" sets the image's soft tokens (default 280, high 1,120).
 Audio: WAV, FLAC, OGG or MP3 (libsndfile) at a sample rate from MIN_RATE to MAX_RATE Hz, mixed to mono and resampled
 to 16 kHz (a rate whose ratio to 16 kHz does not reduce to a denominator of at most MAX_DOWN, such as 44,101 Hz, by the
 nearest ratio that does: within 0.003 %; the usual rates exactly, as before); at most the model's audio window
@@ -72,6 +73,33 @@ def _raw(data, n):
 ANIMATED = {"GIF", "PNG", "WEBP", "TIFF"}  # formats whose second frame means an animation or several pages
 
 
+def _high_byte(im):
+    """A 16-bit grey image (mode I;16*, from PNG or TIFF) -> 8-bit grey: the high byte of each pixel, as Pillow reads
+    16-bit colour (convert clips at 255: a 16-bit scan came out white). Its transparent grey value, if any, -> alpha."""
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(im)
+    out = Image.fromarray((a >> 8).astype(np.uint8), "L")
+    t = im.info.get("transparency")
+    if isinstance(t, int):
+        out = Image.merge("LA", (out, Image.fromarray(np.where(a == t, 0, 255).astype(np.uint8), "L")))
+    return out
+
+
+def _stretched(im, n):
+    """A 32-bit integer or float image (mode I or F, from TIFF) -> 8-bit grey, its own value range [min, max] stretched
+    to 0..255 (convert clips: a 0..1 float image came out black). Non-finite pixels -> ValueError."""
+    import numpy as np
+    from PIL import Image
+    a = np.asarray(im, dtype=np.float32)
+    if not np.isfinite(a).all():
+        raise ValueError(f"media {n}: an image with NaN or infinite pixel values")
+    lo, hi = float(a.min()), float(a.max())
+    if hi <= lo:  # (one value everywhere: as before)
+        return im.convert("L")
+    return Image.fromarray(np.rint((a - lo) * np.float32(255 / (hi - lo))).astype(np.uint8), "L")
+
+
 def _image(raw, n):
     from PIL import Image, ImageOps, UnidentifiedImageError
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
@@ -84,11 +112,15 @@ def _image(raw, n):
         if im.format in ANIMATED and getattr(im, "is_animated", False):  # not MPO: a phone photo (Ultra HDR, depth)
             # (is_animated looks for a second frame; n_frames would walk every frame of a GIF)
             raise ValueError(f"media {n}: an animated or multi-page {im.format} image; send a single frame")
+        if im.mode.startswith("I;16"):  # (before thumbnail, which does not take I;16)
+            im = _high_byte(im)
         alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
         if alpha or im.mode == "P":  # a palette image is resized by nearest neighbour; do it in colour
             to = "RGBA" if alpha else "RGB"
             im = im if im.mode == to else im.convert(to)  # (convert copies, even to the same mode)
         im.thumbnail((MAX_SIDE, MAX_SIDE))  # first, while the image is large: 8 x 50 MP held 1.1 GB RGB per request
+        if im.mode in ("I", "F"):  # (after thumbnail: the range is read on at most MAX_SIDE x MAX_SIDE pixels)
+            im = _stretched(im, n)
         im = ImageOps.exif_transpose(im)  # a phone photo is stored sideways with an Orientation tag
         if alpha:  # onto white, not onto black
             im = Image.alpha_composite(Image.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA"))

@@ -132,3 +132,64 @@ def test_a_palette_image_with_transparency_still_lands_on_white():
 def test_a_small_image_keeps_its_size():
     (im,), _, _ = media.decode([{"type": "image", "data": b64_png(640, 480)}], ("image",))
     assert im.size == (640, 480)
+
+
+def gradient16(w=256, h=8):
+    import numpy as np
+    return np.tile(np.linspace(0, 65535, w).round().astype(np.uint16), (h, 1))
+
+
+@pytest.mark.parametrize("fmt", ["PNG", "TIFF"])
+def test_a_16_bit_grey_image_keeps_its_gradient(fmt):
+    """Pillow opens a 16-bit grey PNG or TIFF as mode I;16, and convert("RGB") clipped it at 255: a gradient came out
+    white (mean 254). Each pixel is now read by its high byte, as Pillow reads 16-bit colour."""
+    import numpy as np
+    g = gradient16()
+    out = np.asarray(media._image(png(Image.fromarray(g), fmt), 0))
+    assert out.shape == (8, 256, 3) and (out == (g >> 8).astype(np.uint8)[..., None]).all()
+    assert abs(out.mean() - 127.5) < 1
+
+
+def test_a_16_bit_grey_image_larger_than_the_side_limit_is_shrunk():
+    """thumbnail does not take mode I;16 ("image has wrong mode"): the image is read as 8-bit first."""
+    import numpy as np
+    big = np.zeros((4, media.MAX_SIDE + 100), np.uint16) + 40000
+    out = media._image(png(Image.fromarray(big)), 0)
+    assert out.size[0] == media.MAX_SIDE and out.getpixel((7, 1)) == (40000 >> 8,) * 3
+
+
+def test_a_16_bit_grey_image_with_a_transparent_value_lands_on_white():
+    import numpy as np
+    g = np.array([[0, 30000], [65535, 1000]], np.uint16)
+    out = media._image(png(Image.fromarray(g), transparency=30000), 0)
+    assert [out.getpixel(p) for p in ((0, 0), (1, 0), (0, 1), (1, 1))] == [(0,) * 3, (255,) * 3, (255,) * 3, (3,) * 3]
+
+
+def test_a_float_or_32_bit_image_is_stretched_from_its_own_range():
+    """A 0..1 float TIFF (mode F) came out black, a 32-bit integer one (mode I) over 0..65535 white."""
+    import numpy as np
+    f = np.tile(np.linspace(0, 1, 256, dtype=np.float32), (4, 1))
+    out = np.asarray(media._image(png(Image.fromarray(f), "TIFF"), 0))[..., 0]
+    assert (out == np.arange(256)).all()
+    i = np.tile(np.arange(-1000, 1000 * 255, 1000, dtype=np.int32)[:256], (4, 1))
+    out = np.asarray(media._image(png(Image.fromarray(i), "TIFF"), 0))[..., 0]
+    assert (out == np.arange(256)).all()
+
+
+def test_a_float_image_with_nan_pixels_is_refused():
+    import numpy as np
+    f = np.ones((4, 4), np.float32)
+    f[1, 2] = np.nan
+    with pytest.raises(ValueError, match="media 0: an image with NaN or infinite pixel values"):
+        media._image(png(Image.fromarray(f), "TIFF"), 0)
+
+
+@pytest.mark.parametrize("mode,fmt", [("L", "PNG"), ("RGB", "PNG"), ("1", "PNG"), ("L", "TIFF"), ("RGB", "TIFF"),
+                                      ("CMYK", "TIFF"), ("CMYK", "JPEG"), ("RGB", "JPEG"), ("RGB", "BMP")])
+def test_an_8_bit_image_is_converted_as_before(mode, fmt):
+    """The 16-bit and float paths leave 8-bit images alone: convert("RGB") of the decoded file, pixel for pixel."""
+    import numpy as np
+    rng = np.random.default_rng(0)
+    rgb = Image.fromarray(rng.integers(0, 256, (24, 40, 3), dtype=np.uint8))
+    raw = png(rgb.convert(mode), fmt)
+    assert media._image(raw, 0).tobytes() == Image.open(io.BytesIO(raw)).convert("RGB").tobytes()
