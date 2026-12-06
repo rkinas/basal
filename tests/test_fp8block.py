@@ -217,7 +217,9 @@ def test_kernel_takes_the_aligned_strides_only_where_the_tiles_divide():
 @pytest.mark.parametrize("nvcc", [True, False])
 def test_sm90_takes_flashinfer_only_where_nvcc_is_found(monkeypatch, nvcc):
     """flashinfer compiles its SM90 kernels with nvcc at first use: on a Hopper host without nvcc (on PATH, in
-    CUDA_HOME or /usr/local/cuda) the Triton kernel serves, as where flashinfer is not installed."""
+    CUDA_HOME or /usr/local/cuda) the Triton kernel serves, as where flashinfer is not installed. The Triton kernel is
+    built before any layer is compiled with flashinfer's as well: activations other than bf16 (--dtype float16) run
+    it, and it was built at their first call, inside a compiled layer."""
     import os
     import shutil
     import sys
@@ -237,7 +239,7 @@ def test_sm90_takes_flashinfer_only_where_nvcc_is_found(monkeypatch, nvcc):
     monkeypatch.setattr(fp8block.FORMAT, "build", lambda: built.append(1))
     monkeypatch.setattr(fp8block, "_SM90", [])
     assert fp8block.sm90() is nvcc
-    assert built == ([] if nvcc else [1])
+    assert built == [1]
 
 
 @pytest.mark.skipif(not (torch.cuda.is_available() and fp8block.sm90()), reason="Hopper with flashinfer")

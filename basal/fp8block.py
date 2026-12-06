@@ -58,8 +58,10 @@ def sm90():
                 else:  # (flashinfer would fail at its first GEMM)
                     ok = False
         _SM90.append(ok)
-        if not ok:  # the Triton kernel, before any layer is compiled
-            FORMAT.build()
+        # The Triton kernel, before any layer is compiled: beside flashinfer's as well, which takes bf16 activations
+        # only (linear runs any other, fp16 with --dtype float16, through the Triton kernel, which was otherwise built
+        # at its first call, inside a compiled layer).
+        FORMAT.build()
     return _SM90[0]
 
 
