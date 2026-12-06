@@ -427,9 +427,10 @@ class LosslessMergedFP8Linear(torch.nn.Module):
 
     @classmethod
     def from_fp8_linears(cls, mods):
-        """Merge a list of FP8Linear modules losslessly -> LosslessMergedFP8Linear, or None if input_scales differ."""
+        """Merge a list of FP8Linear modules losslessly -> LosslessMergedFP8Linear, or None if input_scales differ (or
+        some have a bias and some not: the merged bias was the first one's kind, so the others' were dropped)."""
         from .engine import FP8Linear
-        if not all(isinstance(m, FP8Linear) for m in mods):
+        if not all(isinstance(m, FP8Linear) for m in mods) or len({m.bias is None for m in mods}) != 1:
             return None
         s0 = mods[0].input_scale
         if not all(torch.equal(m.input_scale, s0) for m in mods[1:]):

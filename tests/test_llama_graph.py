@@ -216,6 +216,20 @@ def test_lossless_merged_fp8_matches_unmerged_exact():
     assert torch.allclose(got, ref, atol=1e-5), (got - ref).abs().max()
 
 
+def test_merged_fp8_needs_every_part_or_none_with_a_bias():
+    """FP8 projections where some have a bias and some not stay unmerged (None, as with different input scales): the
+    merged bias followed the first part, so the others' biases were dropped (or the merge failed on None)."""
+    torch.manual_seed(8)
+    xs = torch.tensor(0.05)
+    mods = []
+    for out_f, bias in ((32, False), (16, True)):
+        w = torch.randn(out_f, 48)
+        ws = (w.abs().amax() / 448.0).clamp_min(1e-12)
+        mods.append(FP8Linear((w / ws).to(torch.float8_e4m3fn), ws, xs, torch.randn(out_f) if bias else None))
+    assert LosslessMergedFP8Linear.from_fp8_linears(mods) is None
+    assert LosslessMergedFP8Linear.from_fp8_linears(mods[::-1]) is None
+
+
 def test_block_fp8_and_int8_on_biased_llama_128():
     """Pure-Triton 128x128 Block-FP8 and Block-INT8 quantize biased Bielik-shaped Llama models cleanly."""
     for mode in ("block", "int8"):
