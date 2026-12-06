@@ -198,9 +198,13 @@ def check_gold(located):
 
 
 def groups_for(tok, qs, fmt=1):
+    """The questions this prompt format can show (2..max_options(fmt) options) in two orders -> [(question, perms,
+    prompts, code ids per prompt)]."""
     out = []
     for q in qs:
         k = len(q["options"])
+        if not 2 <= k <= max_options(fmt):
+            continue
         perms = [list(range(k)), list(range(k))[::-1]]
         prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt) for p in perms]
         ids = letter_ids(tok, prompts[0], k, fmt)

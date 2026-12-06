@@ -397,7 +397,7 @@ def render(tok, state, question, options, lang=None, fmt=1, layout="canonical", 
     """Full prompt (chat template + answer prefill) for one option order, in a layout (LAYOUTS; format 2); header: the
     request's questions for the header layout (default: this question alone)."""
     f = FORMATS[fmt]
-    if fmt != 1 and not 2 <= len(options) <= len(f["codes"]):
+    if fmt != 1 and not 2 <= len(options) <= len(f["codes"]) or len(options) > len(f["codes"]):
         raise ValueError(f"{len(options)} options (supported: 2..{len(f['codes'])})")
     lang = lang or lang_of(state + question)
     t = f["templates"][lang]
@@ -416,7 +416,7 @@ def media_messages(state, question, options, kinds, lang=None, fmt=2, tok=None):
     (after a newline, when there is one) and the rest of the template; the prompt the basal-omni evaluation reads
     media with. The processor's chat template renders it, plus PREFILL."""
     f = FORMATS[fmt]
-    if fmt != 1 and not 2 <= len(options) <= len(f["codes"]):
+    if fmt != 1 and not 2 <= len(options) <= len(f["codes"]) or len(options) > len(f["codes"]):
         raise ValueError(f"{len(options)} options (supported: 2..{len(f['codes'])})")
     t = f["templates"][lang or lang_of(state + question)]
     state, question = defang(tok, state), defang(tok, question)

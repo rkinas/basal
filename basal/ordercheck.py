@@ -27,7 +27,7 @@ from pathlib import Path
 
 from .engine import resolve
 from .jsonl import finite, write_json
-from .prompt import letter_ids, model_format, render
+from .prompt import letter_ids, max_options, model_format, render
 
 
 def top(p):
@@ -50,11 +50,14 @@ def mean(rows):
 
 
 def groups_for(tok, qs, m, fmt=1):
-    """Each question in its first m option orders -> [(question, perms, prompts, code ids per prompt)]."""
+    """Each question this prompt format can show (2..max_options(fmt) options) in its first m option orders ->
+    [(question, perms, prompts, code ids per prompt)]."""
     from .server import option_orders
     out = []
     for q in qs:
         k = len(q["options"])
+        if not 2 <= k <= max_options(fmt):
+            continue
         perms = option_orders(k, m)
         prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt) for p in perms]
         ids = letter_ids(tok, prompts[0], k, fmt)

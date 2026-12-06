@@ -70,3 +70,18 @@ def test_a_missing_out_folder_is_refused_before_the_model_loads(tmp_path, monkey
     monkeypatch.setattr(ordercheck, "resolve", never)
     with pytest.raises(SystemExit, match="the folder .*nodir does not exist"):
         ordercheck.main(["--model", "m", "--out", str(tmp_path / "nodir" / "r.json")])
+
+
+def test_an_item_the_prompt_format_cannot_show_is_left_out_not_a_traceback():
+    """An item with 11 options at prompt format 1 (10 codes) raised IndexError in render, after the model had loaded;
+    bench and the order check leave it out (as they leave out an item whose codes are not one token), and render
+    refuses it with a ValueError."""
+    import pytest
+
+    from basal import prompt
+    eleven = dict(QS[0], options=[f"opt{i}" for i in range(11)], gold=0)
+    one = dict(QS[0], options=["Refunds"], gold=0)
+    for groups in (ordercheck.groups_for(Tok(), [QS[0], eleven, one], 2), bench_module.groups_for(Tok(), [QS[0], eleven, one])):
+        assert [g[0] for g in groups] == [QS[0]]
+    with pytest.raises(ValueError, match="11 options"):
+        prompt.render(Tok(), "s", "q", eleven["options"])
