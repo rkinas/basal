@@ -327,6 +327,7 @@ def listed_options(name, crit):
 LOG_BURST, LOG_WINDOW_S = 20, 10.0  # failed requests' stderr lines (other than server errors) per window of seconds
 MAX_BRANCHES = 4096  # --max-branches: questions of a request, a multi question or a tool set one per label
 MAX_REQUESTS = 1024  # --max-requests: requests in flight at once (a request beyond them: 503 with Retry-After)
+SHUTDOWN_S = 25.0  # --shutdown-timeout: seconds the requests in flight get to finish after SIGTERM
 MAX_PROMPT_MB = 512  # --max-prompt-mb: the text of a request's prompts (each holds the state), counted before rendering
 PREP_INLINE = 2**16  # a request whose prompts hold more text is rendered and tokenized off the event loop (prep_pool)
 
@@ -5018,6 +5019,10 @@ def parser():
     ap.add_argument("--request-timeout", dest="request_timeout", type=_positive(float), default=None, metavar="S",
                     help="a request not answered in S seconds answers 504 (code TIMEOUT); its work still queued is "
                          "dropped, an engine call already running finishes. Default: none")
+    ap.add_argument("--shutdown-timeout", dest="shutdown_timeout", type=_positive(float), default=SHUTDOWN_S,
+                    metavar="S", help="on SIGTERM / SIGINT / SIGHUP the requests in flight get at most S seconds to "
+                                      "finish; then they are cancelled and the exit handlers run (the vLLM servers of "
+                                      "--think and --chat stopped). Default %(default)s")
     ap.add_argument("--stall-s", dest="stall_s", type=_stall_arg, default="auto", metavar="auto|S|off",
                     help="an engine call stalled (a hung GPU call): auto (the default, 3.0) = one that has run past "
                          f"{STALL_FACTOR} times its expected time (its prompt tokens at the measured speed), at "
@@ -5533,7 +5538,7 @@ def main():
         why = chat_refused(a, MODES[a.mode][0])
         if why:
             raise SystemExit(why)
-    import uvicorn
+    import uvicorn  # noqa: F401  (missing: an ImportError now, before the model loads; run_http serves with it)
 
     t0 = time.time()
     starting = Starting(a.host, a.port)  # 503 on the port until the model is ready
@@ -5596,7 +5601,16 @@ def main():
     except ImportError:
         fast = {}
     starting.stop()
-    uvicorn.run(app, host=a.host, port=a.port, log_level="warning", **fast)
+    run_http(app, a, **fast)
+
+
+def run_http(app, a, **kw):
+    """uvicorn serving app on --host / --port. Its graceful shutdown is bounded by --shutdown-timeout: it waited
+    without bound for every open request (a stream, a slow client), and `docker stop` / systemd then killed the
+    process before its exit handlers ran."""
+    import uvicorn
+    uvicorn.run(app, host=a.host, port=a.port, log_level="warning",
+                timeout_graceful_shutdown=getattr(a, "shutdown_timeout", SHUTDOWN_S), **kw)
 
 
 if __name__ == "__main__":

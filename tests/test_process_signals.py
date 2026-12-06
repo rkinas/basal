@@ -145,3 +145,90 @@ def test_a_stall_exit_ends_the_think_vllm_servers_whole_group(tmp_path, monkeypa
     assert r.returncode == 70, r.stderr[-500:]
     pids = json.loads((tmp_path / "pids.json").read_text())
     assert gone(pids["server"]) and gone(pids["engine"])
+
+
+@posix
+def test_sighup_runs_the_exit_handlers_as_sigterm_does(tmp_path):
+    """SIGHUP (the terminal closed, a supervisor's reload) ended basal-serve at once, without its exit handlers: the
+    vLLM servers of --think and --chat outlived it. It now ends it as SIGTERM does."""
+    mark = tmp_path / "mark"
+    code = SERVE_THEN_SIGTERM.replace("BODY", f"atexit.register(lambda: open({str(mark)!r}, 'w').write('ran'))")
+    r = run_child(code.replace("signal.SIGTERM)", "signal.SIGHUP)"))
+    assert mark.exists() and mark.read_text() == "ran", r.stderr[-300:]
+    assert r.returncode == -signal.SIGTERM
+
+
+@posix
+def test_sighup_stays_ignored_under_nohup():
+    code = ("import signal\nfrom basal import signals\nsignal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            "signals.exit_on_sigterm()\nassert signal.getsignal(signal.SIGHUP) is signal.SIG_IGN\n")
+    r = run_child(code)
+    assert r.returncode == 0, r.stderr[-300:]
+
+
+HANGING_SERVE = """
+import argparse, asyncio, os, sys, time
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
+from basal import server
+
+async def hang(request):
+    print("in flight", flush=True)
+    await asyncio.sleep(3600)
+    return PlainTextResponse("late")
+
+async def ok(request):
+    return PlainTextResponse("ok")
+app = Starlette(routes=[Route("/hang", hang), Route("/health", ok)])
+server.run_http(app, argparse.Namespace(host="127.0.0.1", port=int(sys.argv[1]), shutdown_timeout=1.0))
+"""
+
+
+@posix
+def test_sigterm_ends_basal_serve_in_shutdown_timeout_with_a_request_in_flight(tmp_path):
+    """uvicorn's graceful shutdown waited without bound for every request in flight (a stream, a client that never
+    reads): `docker stop` and systemd then killed the process before its exit handlers ran. It is now bounded by
+    --shutdown-timeout (here 1 s), after which the request is cancelled and the process ends."""
+    import socket
+    import threading
+    import time
+
+    import httpx
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(x for x in (REPO, os.environ.get("PYTHONPATH")) if x))
+    proc = subprocess.Popen([sys.executable, "-c", HANGING_SERVE, str(port)], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(300):
+            try:
+                if httpx.get(f"http://127.0.0.1:{port}/health", timeout=1, trust_env=False).status_code == 200:
+                    break
+            except httpx.HTTPError:
+                time.sleep(0.05)
+        def hang():
+            try:
+                httpx.get(f"http://127.0.0.1:{port}/hang", timeout=60, trust_env=False)
+            except httpx.HTTPError:
+                pass  # (the request cancelled: the connection closed without an answer)
+        hung = threading.Thread(target=hang, daemon=True)
+        hung.start()
+        assert proc.stdout.readline().strip() == "in flight"
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=20)
+        took = time.monotonic() - t0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert took < 10, took
+
+
+def test_the_shutdown_timeout_defaults_to_25_seconds_in_basal_serve_and_basal_router():
+    from basal import router
+    assert server.parser().parse_args(["--model", "m"]).shutdown_timeout == 25.0 == server.SHUTDOWN_S
+    with pytest.raises(SystemExit, match="--shutdown-timeout must be a number of seconds above 0"):
+        router.main(["--replicas", "http://127.0.0.1:1", "--shutdown-timeout", "0"])

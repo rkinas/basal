@@ -97,3 +97,13 @@ def exit_on_sigterm():
         return
     if signal.getsignal(signal.SIGTERM) is signal.SIG_DFL:
         signal.signal(signal.SIGTERM, _terminate)
+    # SIGHUP (the terminal closed, a supervisor's reload) ended the process at once, without the exit handlers: the
+    # vLLM servers of --think and --chat outlived it. It now ends it as SIGTERM does (uvicorn's graceful shutdown
+    # while serving, then the exit handlers). Under nohup (SIGHUP ignored) it stays ignored.
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is signal.SIG_DFL:
+        signal.signal(signal.SIGHUP, _hangup)
+
+
+def _hangup(signum, frame):
+    """SIGHUP: SIGTERM to this process, which uvicorn takes while serving (and _terminate otherwise)."""
+    os.kill(os.getpid(), signal.SIGTERM)

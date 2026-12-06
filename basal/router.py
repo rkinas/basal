@@ -53,6 +53,8 @@ Off by default (the replicas' answers then pass through untouched):
   --max-requests N                        decision requests in flight at the router at once (1,024 per replica of
                                           --replicas / --gpus by default, basal-serve's own cap for each); one beyond
                                           them answers 503 (code OVERLOADED, Retry-After: 1) before its body is read
+  --shutdown-timeout S                    on SIGTERM / SIGINT the requests in flight get at most S seconds (25) to
+                                          finish, then they are cancelled and the replicas of --gpus stopped
   --api-keys PATH                         the router checks a client's key itself (basal-serve's key file): 401
                                           before anything else, every route but GET /health needs a key, and the key
                                           still goes on to the replicas
@@ -1634,6 +1636,9 @@ def main(argv=None):
                     help="decision requests in flight at the router at once (default: 1,024 per replica of --replicas "
                          "/ --gpus); one beyond them answers 503 (code OVERLOADED, Retry-After: 1) before its body is "
                          "read")
+    ap.add_argument("--shutdown-timeout", dest="shutdown_timeout", type=float, default=25.0, metavar="S",
+                    help="on SIGTERM / SIGINT / SIGHUP the requests in flight get at most S seconds to finish; then "
+                         "they are cancelled and the replicas of --gpus stopped (default %(default)s)")
     ap.add_argument("--api-keys", dest="api_keys", default=None, metavar="PATH",
                     help="check a client's API key at the router (basal-serve's key file of SHA-256 digests, re-read "
                          "when it changes): 401 without a valid one; GET /health stays open, GET /v1/keys needs an "
@@ -1669,6 +1674,8 @@ def main(argv=None):
                          "each request adds one append to an in-memory ring. Open like /metrics; the replicas' parts "
                          "need a key when they run with --api-keys (the page asks for it)")
     a = ap.parse_args(argv)
+    if not (math.isfinite(a.shutdown_timeout) and a.shutdown_timeout > 0):
+        raise SystemExit("basal-router: --shutdown-timeout must be a number of seconds above 0")
     if a.replica_timeout is not None and not (math.isfinite(a.replica_timeout) and a.replica_timeout > 0):
         raise SystemExit("basal-router: --replica-timeout must be a number of seconds > 0")
     if not (math.isfinite(a.max_body_mb) and a.max_body_mb > 0):
@@ -1727,7 +1734,7 @@ def main(argv=None):
         hosts = allowed_hosts(a.host, a.allowed_hosts, a.api_keys)
         uvicorn.run(app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
                         hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None), host=a.host, port=a.port,
-                    log_level="warning")
+                    log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)  # (it waited without bound)
     finally:
         replicas.stop()
     if router.dead:

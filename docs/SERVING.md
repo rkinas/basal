@@ -742,6 +742,14 @@ the long lane's, and the media calls of requests with images or audio (`--media 
 - **Cost:** one check a second on the event loop; no answer changes. A call that is legitimately far slower than its
   expected time is failed (raise S, or turn it off, for workloads like that).
 
+## Stopping
+
+On SIGTERM or SIGINT (`kill`, `docker stop`, `systemctl stop`, Ctrl-C), and on SIGHUP for `basal-serve`, the server
+stops taking connections and gives the requests in flight at most `--shutdown-timeout` seconds (default 25) to finish.
+It then cancels the ones still open, runs its exit handlers (the vLLM servers of `--think` and `--chat` are stopped)
+and exits. Under `nohup`, SIGHUP stays ignored. `basal-router` takes the same option. Give a supervisor's grace period
+a few seconds more than the timeout (Docker's default is 10 s: `docker stop -t 30`), or a lower timeout.
+
 ## Prometheus metrics
 
 `GET /metrics` (basal-serve and basal-router) answers in the Prometheus text format on the serving port, with no
