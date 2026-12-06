@@ -5,6 +5,11 @@ and the audit sample (--review-sample) that keeps those labels unbiased. Torch-f
 A line (one per request, as before) also holds:
 - "request_id": the request's X-Request-Id (or the one basal-serve generated and returned in that header), and "id"
   and "group": the request body's own fields, null when it has none;
+- "request_key" (3.0.5): the request's identity for the join (request_key): "v2:" and the sha256 of the request as
+  --log-requests stores it, without its "id" and "group", in the order it was sent, so a score question's levels
+  (lowest first) and the options of a choice keep their order, and facts, think, early_exit and every other setting
+  the request sends are part of it. "request_sha256" (state, questions with their keys sorted, media, language) stays
+  as before: the audit sample draws with it;
 - "serving": what the decisions were served with: model, revision, adapter, mode, layout, orders and the sha256 of
   the calibration file (null without one), and for a dual model also its --dual-reading and the sha256 of its prefix
   reading's file (null when the main file serves both readings), so labels are joined only to decisions of one
@@ -35,6 +40,7 @@ from deferred decisions alone would describe the hard tail only. The secret is r
 The log file is created 0600, and an existing one is made 0600 (it may hold requests)."""
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import stat
@@ -157,6 +163,24 @@ def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=No
     if dual is not None:
         out["dual_reading"], out["prefix_calibration_sha256"] = dual[0], calibration_sha256(dual[1])
     return out
+
+
+KEY_VERSION = "v2"  # request_key's form; a line without one (before 3.0.5) is keyed from its stored request
+NOT_IN_KEY = ("id", "group")  # the request's ids: one content sent under two ids is one request
+
+
+def request_key(logged):
+    """The identity of a request in the decision log ("request_key"), from the request as --log-requests stores it
+    (logged_request): KEY_VERSION, ":" and the sha256 of its fields but NOT_IN_KEY, in the order they were sent. Order
+    is kept everywhere, since in a question it can mean something (a score's levels are lowest first, a choice's
+    options are read in their order): two requests whose keys differ only in order are two requests, never one, so a
+    label cannot join a schema its request did not have. basal-feedback computes the same key from an older log's
+    stored request. None for a request that is not a JSON object."""
+    if not isinstance(logged, dict):
+        return None
+    fields = {k: v for k, v in logged.items() if k not in NOT_IN_KEY}
+    text = json.dumps(fields, ensure_ascii=False, separators=(",", ":"), default=str)
+    return f"{KEY_VERSION}:{hashlib.sha256(text.encode('utf-8', 'surrogatepass')).hexdigest()}"
 
 
 def media_digest(kind, data):

@@ -184,3 +184,67 @@ def test_review_on_eligible_duplicate_and_cache_ids_resolves_to_one_request(tmp_
     out, rep = F.join(*files(tmp_path, log, [{"id": i, "gold": {"late": "yes"}} for i in ("repeat", "hit")]))
     assert [r["id"] for r in out] == ["original"]
     assert rep["unmatched"] == [] and rep["labelled_decisions"] == 1
+
+
+URGENCY = {"type": "score", "instructions": "How urgent?", "criteria": {"low": "Not urgent", "high": "Urgent"}}
+
+
+def served_log(tmp_path, bodies):
+    """The decision log a server writes for these (request id, body) pairs, each request stored and in the audit
+    sample (--log-requests --review-sample 1)."""
+    from basal.decision_log import secret
+    from basal.server import REQUEST_ID
+    path = tmp_path / "served.jsonl"
+    srv = Server.__new__(Server)
+    srv.name, srv.log, srv.log_requests = "m", open(path, "w", encoding="utf-8"), True
+    srv.review_rate, srv.review_key, srv.log_serving = 1.0, secret(), SERVING
+    for rid, body in bodies:
+        token = REQUEST_ID.set(rid)
+        try:
+            srv.log_decision(body, {"answers": {k: {"type": q["type"], "probabilities": [0.5, 0.5]}
+                                                for k, q in body["questions"].items()}})
+        finally:
+            REQUEST_ID.reset(token)
+    srv.log.close()
+    return path
+
+
+def labelled_by_id(tmp_path, log, ids, gold):
+    labels = tmp_path / "labels.jsonl"
+    labels.write_text("".join(json.dumps({"id": i, "gold": gold}) + "\n" for i in ids), encoding="utf-8")
+    out, rep = F.join(log, labels)
+    return {r["id"]: r for r in out}, rep
+
+
+def test_a_label_joins_the_schema_and_the_reading_its_own_request_was_served_with(tmp_path):
+    """A score question's levels are read lowest first, and facts, think and early_exit change how a request is read:
+    a request whose levels are reversed, or that is read with other settings, is a request of its own in the log, so
+    its label joins its own schema and settings (they were one request: the second line was dropped as a repeat and
+    its label joined the first request). A genuine retry, the same body under another request id, is still one."""
+    base = {"state": "Ticket 7: the printer is on fire.", "questions": {"u": URGENCY}}
+    flipped = {**base, "questions": {"u": {**URGENCY, "criteria": {"high": "Urgent", "low": "Not urgent"}}}}
+    served = [("r1", base), ("r2", flipped), ("r1-retry", base), ("r-facts", {**base, "facts": "auto"}),
+              ("r-think", {**base, "think": "force"}), ("r-exit", {**base, "early_exit": "0.99"})]
+    log = served_log(tmp_path, served)
+    out, rep = labelled_by_id(tmp_path, log, [rid for rid, _ in served], {"u": "high"})
+    assert sorted(out) == ["r-exit", "r-facts", "r-think", "r1", "r2"]
+    assert list(out["r1"]["questions"]["u"]["criteria"]) == ["low", "high"]
+    assert list(out["r2"]["questions"]["u"]["criteria"]) == ["high", "low"]
+    assert (out["r-facts"]["facts"], out["r-think"]["think"], out["r-exit"]["early_exit"]) == ("auto", "force", "0.99")
+    assert rep["dropped"] == {"repeat": 1} and rep["unmatched"] == [] and rep["ambiguous"] == []
+
+
+def test_an_older_log_is_keyed_by_its_stored_requests(tmp_path):
+    """A log of an earlier release has no request_key: each line's request is keyed from the request it stored, so
+    two lines that share an old request_sha256 but hold other score levels are two requests there too, while a line
+    stored without its request is not joined through the old key, which could name another schema."""
+    flipped = line("r2", "a")
+    flipped["request"]["questions"] = {"u": {**URGENCY, "criteria": {"high": "Urgent", "low": "Not urgent"}}}
+    first = line("r1", "a")
+    first["request"]["questions"] = {"u": URGENCY}
+    bare = line("r3", "a", request=False)
+    out, rep = labelled_by_id(tmp_path, files(tmp_path, [first, flipped, bare], [])[0], ["r1", "r2", "r3"],
+                              {"u": "low"})
+    assert list(out["r1"]["questions"]["u"]["criteria"]) == ["low", "high"]
+    assert list(out["r2"]["questions"]["u"]["criteria"]) == ["high", "low"]
+    assert sorted(out) == ["r1", "r2"] and rep["unmatched"] == ["r3"] and rep["dropped"] == {"no_request": 1}

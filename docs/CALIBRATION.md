@@ -447,7 +447,9 @@ basal-calibrate labelled.jsonl --model ... --mode ... --out CALIBRATION.json
   - only the decisions of one serving configuration: model, revision, adapter, mode, layout, orders and calibration
     file. By default that is the log's last line's (`--serving most`: the most frequent one; `--serving all` lists
     them);
-  - one line per request: a response-cache hit and a request logged twice are kept once.
+  - one line per request: a response-cache hit and a request logged twice are kept once. Twice means the same
+    `request_key` (3.0.5): the same request in the same order with the same settings, whatever its ids. A log of an
+    earlier release is keyed from the requests it stored, and a line stored without its request is not joined.
 
   A label's `id` is the request's `X-Request-Id` (as the response header returns it) or the body's own `id`; the
   labels of one request, by either id, are merged into its one labelled request. What it leaves out is counted on

@@ -19,7 +19,10 @@ What it keeps, and why:
   by default the one of the log's last line (--serving all lists them), since another model or calibration answered
   other probabilities;
 - one line per request: a "cache": "hit" line repeats a decision computed once, and a request logged twice (the same
-  request_sha256) is kept once;
+  request_key: the request as sent, in its order, with its reading settings, its ids aside) is kept once. A line of an
+  earlier release, without a request_key, is keyed from the request it stored (decision_log.request_key), and one
+  that stored none is not joined: its request_sha256 sorted a question's levels and left out facts, think and
+  early_exit, so it could name a request of another schema;
 - the logged request as it was sent (its "request": the server needs --log-requests), with its "group" when it has
   one, its questions reduced to the labelled ones. A request with images or audio is left out: the log keeps them as
   their sha256 and size only, so basal-calibrate could not read it again.
@@ -33,7 +36,7 @@ import json
 import sys
 from collections import Counter, OrderedDict
 
-from .decision_log import has_media
+from .decision_log import has_media, request_key
 from .jsonl import JSONLError, records, write
 
 REASONS = {
@@ -48,6 +51,13 @@ REASONS = {
 
 def serving_key(line):
     return json.dumps(line.get("serving") or {}, sort_keys=True)
+
+
+def key_of(line):
+    """A decision line's request identity: its request_key (3.0.5), else the key of the request it stored (a log of an
+    earlier release), else None (an earlier line without its request: never joined)."""
+    key = line.get("request_key")
+    return key if isinstance(key, str) else request_key(line.get("request"))
 
 
 def read_log(path):
@@ -82,10 +92,10 @@ def kept_lines(lines, serving):
             dropped["no_request"] += 1
         elif has_media(r["request"]):
             dropped["media"] += 1
-        elif r["request_sha256"] in seen:
+        elif (key := key_of(r)) in seen:
             dropped["repeat"] += 1
         else:
-            seen.add(r["request_sha256"])
+            seen.add(key)
             kept.append((n, r))
     return kept, dropped
 
@@ -135,9 +145,9 @@ def join(log_path, labels_path, serving="latest"):
     chosen = choose_serving(lines, serving)
     kept, dropped = kept_lines(lines, chosen)
     by_id = {}
-    canonical = {r["request_sha256"]: r for _, r in kept}
+    canonical = {key_of(r): r for _, r in kept}
     for _, r in lines:
-        original = canonical.get(r["request_sha256"])
+        original = canonical.get(key_of(r))
         if original is None or serving_key(r) != serving_key(original):
             continue
         if not (r.get("review_sample") or {}).get("in") and r.get("cache") != "hit":
@@ -145,17 +155,17 @@ def join(log_path, labels_path, serving="latest"):
         # (a line without a request_id, as an older log or another writer has: matched by its body's id)
         for ident in {str(x) for x in (r.get("request_id"), r.get("id")) if x is not None}:
             by_id.setdefault(ident, []).append(original)
-    # each label resolved to the kept request it names (kept lines are one per request_sha256), by either of its ids,
+    # each label resolved to the kept request it names (kept lines are one per request key), by either of its ids,
     # so that the labels of one request are merged, and checked against each other, whichever id they used
     named, unmatched, ambiguous = OrderedDict(), [], []
     for ident, (n, gold) in labels.items():
         hits = by_id.get(ident, [])
         if not hits:
             unmatched.append(ident)
-        elif len({r["request_sha256"] for r in hits}) > 1:
+        elif len({key_of(r) for r in hits}) > 1:
             ambiguous.append(ident)
         else:
-            named.setdefault(hits[0]["request_sha256"], (hits[0], []))[1].append((ident, gold))
+            named.setdefault(key_of(hits[0]), (hits[0], []))[1].append((ident, gold))
     out, unknown, clashes = [], [], set()
     for line, golds in named.values():
         first = golds[0][0]  # (the id of a label that named it)

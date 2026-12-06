@@ -4442,14 +4442,17 @@ class Server:
         feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
         request_sha256: the sha256 of the request's state and questions, and of its media and language when it has
         them; the "images" alias is keyed as the media items it stands for (the think server logs the request as it
-        came, decide() as it turned it into media). After those fields (basal/decision_log.py): request_id, id and
-        group, the serving configuration, every answer's review_p, the audit sample (--review-sample) and the request
-        as received (request, default body; --log-requests)."""
+        came, decide() as it turned it into media). request_key: the request's identity for basal-feedback, from the
+        request as received in the form --log-requests stores it (decision_log.request_key: its order and its reading
+        settings kept). After those fields (basal/decision_log.py): request_id, id and group, the serving
+        configuration, every answer's review_p, the audit sample (--review-sample) and the request as received
+        (request, default body; --log-requests)."""
         if review is None:
             rate = getattr(self, "review_rate", None)
             review = decision_log.review_of(request or body, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
                                             self.request_sha256(request or body) if rate else None)
         h = self.request_sha256(body)
+        stored = decision_log.logged_request(request if request is not None else body)  # (what --log-requests keeps)
 
         def finite(v):  # a NaN / inf would be written as the non-standard JSON tokens NaN / Infinity
             if isinstance(v, float):
@@ -4473,13 +4476,14 @@ class Server:
                                "review_p": review_p(k, a)}
                            for k, a in out["answers"].items()},
                "request_id": review["request_id"], "id": review["id"], "group": review["group"],
+               "request_key": decision_log.request_key(stored),
                "serving": getattr(self, "log_serving", None) or {"model": self.name}}
         if review["rate"]:
             rec["review_sample"] = {"p": review["rate"], "in": review["in"]}
         if part is not None:  # (a request of a rank question: the client's question it is part of)
             rec["rank"] = part
         if getattr(self, "log_requests", False):
-            rec["request"] = decision_log.logged_request(request if request is not None else body)
+            rec["request"] = stored
         line = finite(rec)
         kept = LOGGED.get()
         if kept is not None:  # (--response-cache-mb: a hit writes the line again)

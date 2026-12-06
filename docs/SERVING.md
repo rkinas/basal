@@ -333,6 +333,11 @@ benchmarking a GPU.
   - `request_id` (the request's `X-Request-Id`, or the one basal-serve generated and returned in that header), and
     `id` and `group` (the request body's own fields, null when it has none). The lines of a `rank` request share its
     `request_id`;
+  - `request_key` (3.0.5): the request's identity for `basal-feedback`, `v2:` and the sha256 of the request as
+    `--log-requests` stores it, without its `id` and `group`, in the order it was sent. A score question's levels and
+    a choice's options keep their order, and `facts`, `think`, `early_exit` and every other setting the request sends
+    are part of it, so a label joins only the request it was given for. `request_sha256` is unchanged (the audit
+    sample draws with it);
   - `serving`: `model`, `revision`, `adapter`, `mode`, `layout`, `orders` and `calibration_sha256` (the sha256 of
     the calibration file in use, null without one). A dual model's lines also have `dual_reading` (`--dual-reading`)
     and `prefix_calibration_sha256`, the sha256 of its prefix reading's file (`CALIBRATION[.<engine>].<layout>.json`,
