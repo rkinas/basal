@@ -107,7 +107,10 @@ def _act_ops(x, inv_g):
     """act_quant's maths in torch ops (CPU, tests): -> (codes [M, K / 2], e4m3 scales [M, K / 16], unswizzled)."""
     M, K = x.shape
     b = x.float().view(M, K // BLOCK, BLOCK) * inv_g
-    s = (b.abs().amax(-1, keepdim=True) / FP4_MAX).clamp(max=E4M3_MAX).to(E4M3).float()
+    s = (b.abs().amax(-1, keepdim=True) / FP4_MAX).clamp(max=E4M3_MAX)
+    # A block with an inf or a NaN gets a NaN scale, so the product is NaN as in bf16 (a saturated scale gave the
+    # infinite value the largest finite code, and the answer stayed finite).
+    s = torch.where(torch.isfinite(b).all(-1, keepdim=True), s, torch.nan).to(E4M3).float()
     u = torch.where(s > 0, b / s, torch.zeros_like(b))
     return pack(_codes(u).view(M, K)), s[..., 0].to(E4M3)
 
@@ -126,7 +129,9 @@ def _build():
         v = tl.load(x + rm.to(tl.int64)[:, None] * K + rk[None, :], mask=(rm < M)[:, None], other=0.0).to(tl.float32)
         v = tl.reshape(v * tl.load(inv_g), (BM, 4, 16))  # IEEE division below (Triton's / is approximate)
         amax = tl.max(tl.abs(v), 2)
-        sc = tl.minimum(tl.math.div_rn(amax, 6.0), 448.0).to(tl.float8e4nv)
+        # A block with an inf or a NaN: a NaN scale (e4m3's NaN), so the product is NaN as in bf16 (_act_ops)
+        bad = tl.max(((v != v) | (tl.abs(v) > 3.4028234663852886e38)).to(tl.int32), 2)
+        sc = tl.where(bad > 0, float("nan"), tl.minimum(tl.math.div_rn(amax, 6.0), 448.0)).to(tl.float8e4nv)
         scf = sc.to(tl.float32)
         u = tl.where(scf[:, :, None] > 0, tl.math.div_rn(v, tl.broadcast_to(scf[:, :, None], (BM, 4, 16))), 0.0)
         a = tl.abs(u)

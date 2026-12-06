@@ -97,3 +97,21 @@ def test_nvfp4_amax_defaults_to_the_model_folder(tmp_path):
     own.write_text(json.dumps({"3.up": 1.0}))
     b = SimpleNamespace(nvfp4_amax=str(own), nvfp4_scope="mlp")
     assert nvfp4_args(b, ultra, "nvfp4") == {"nvfp4_amax": {"3.up": 1.0}, "nvfp4_scope": "mlp"}
+
+
+def test_an_infinite_or_nan_activation_gives_nan_as_in_bf16():
+    """The activation quantiser saturated a block's scale, so an inf became the largest finite code and the answer
+    stayed finite where bf16 gives inf or NaN. A block with an inf or a NaN gets a NaN scale now; every other row is
+    computed as before, bit for bit."""
+    torch.manual_seed(1)
+    lin = torch.nn.Linear(256, 128, bias=False)
+    x = torch.randn(4, 256).to(torch.bfloat16)
+    f = nvfp4.NVFP4Linear.of(lin, x.float().abs().amax())
+    y0 = f(x)
+    x[1, 7], x[2, 200] = float("inf"), float("nan")
+    y = f(x)
+    assert torch.isnan(y[1]).all() and torch.isnan(y[2]).all()
+    assert torch.equal(y[[0, 3]], y0[[0, 3]])
+    codes, scales = nvfp4._act_ops(x, f.inv_g)
+    assert torch.isnan(scales.float()[1, 0]) and torch.isnan(scales.float()[2, 12])
+    assert torch.isfinite(scales.float()[1, 1:]).all()

@@ -114,3 +114,18 @@ def test_linear_equals_the_dequantised_product(M):
     # the same codes and scales on both sides (test_act_quant_equals_its_torch_maths): exact products, fp32 sums in
     # another order, both rounded to bf16 (about one ulp, 2^-8 of the largest output)
     assert (got.float().cpu() - ref).abs().max() <= 1e-2 * ref.abs().max()
+
+
+def test_act_quant_gives_a_block_with_inf_or_nan_a_nan_scale():
+    """A block with an inf or a NaN gets e4m3's NaN as its scale in the kernel as in _act_ops (the scale was
+    saturated, the inf became the largest finite code), so the GEMM's row is NaN as in bf16."""
+    torch.manual_seed(2)
+    x = (torch.randn(130, 256) * 2).to(BF16)
+    inv_g = _inv_g(x)
+    x[1, 7], x[129, 200], x[64, 33] = float("inf"), float("nan"), float("-inf")
+    _, s = _assert_equals_the_maths(x, inv_g)
+    assert torch.isnan(s.float()[1, 0]) and torch.isnan(s.float()[129, 12]) and torch.isnan(s.float()[64, 2])
+    lin = torch.nn.Linear(256, 128, bias=False)
+    f = nvfp4.NVFP4Linear.of(lin, 4.0).to(DEV)
+    y = f(x.to(DEV)).cpu()
+    assert torch.isnan(y[[1, 64, 129]]).all() and torch.isfinite(y[0]).all()
