@@ -3627,8 +3627,9 @@ class Server:
             hard_exit(self.STALL_EXIT)  # (os._exit, after the vLLM chat server's process group is killed: signals.py)
 
     def liveness(self):
-        """-> (seconds the oldest engine call now running has run, seconds the oldest request queued now has waited);
-        0 for none."""
+        """-> (seconds the oldest engine call of the main lane or media now running has run, seconds the oldest request
+        queued now has waited); 0 for none. A long-lane call is not counted: --stall-s S is the main lane's limit, and
+        the long lane's calls are watched with their own (stall_watch)."""
         now = time.perf_counter()
         call = max((now - t for t in (self.calls_running or {}).values()), default=0.0)
         waited = max((now - w[1] for w in (self.waiting or {}).values() if w[0]), default=0.0)
@@ -5633,8 +5634,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                    [({}, round(srv.engine_seconds, 6))]),
                   ("basal_engine_calls_total", "engine calls (main lane and media calls)", "counter",
                    [({}, srv.engine_calls_done)]),
-                  ("basal_engine_call_running_seconds", "how long the oldest engine call running now has run (0: "
-                   "none; --stall-s S: GET /health answers 503 above it)", "gauge", [({}, round(call, 3))]),
+                  ("basal_engine_call_running_seconds", "how long the oldest engine call of the main lane or media "
+                   "running now has run (0: none of those; --long-lane calls are not counted, they have their own "
+                   "stall limit; --stall-s S: GET /health answers 503 above it)", "gauge", [({}, round(call, 3))]),
                   ("basal_engine_stalls_total", "engine calls found stalled (--stall-s: their requests got 503 "
                    "ENGINE_STALLED)", "counter", [({}, srv.stalls)]),
                   ("basal_queue_oldest_seconds", "how long the oldest request waiting for the engine has waited",

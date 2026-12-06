@@ -533,3 +533,16 @@ def test_a_media_call_whose_loop_stopped_before_it_started_does_not_hold_its_thr
         loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
         loop.close()
     capfd.readouterr()
+
+
+def test_the_running_call_gauge_says_it_counts_the_main_lane_and_media_calls_only():
+    """basal_engine_call_running_seconds reads 0 while only a --long-lane call runs, but its HELP said "the oldest
+    engine call running now (0: none)". --stall-s S is the main lane's limit and a long call has its own, so the
+    gauge stays as it is and its HELP (and docs/SERVING.md) names what it counts."""
+    srv = AppServer(Engine())
+
+    async def go(c):
+        return (await c.get("/metrics")).text
+    m = asyncio.run(_with_app(srv, go))
+    help_ = next(x for x in m.splitlines() if x.startswith("# HELP basal_engine_call_running_seconds"))
+    assert "main lane or media" in help_ and "--long-lane calls are not counted" in help_

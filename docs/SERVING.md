@@ -783,8 +783,9 @@ basal-serve exports:
   `INTERNAL_ERROR`: the server);
 - where that time goes: `basal_queue_wait_seconds_total` (requests waiting for their first engine call),
   `basal_engine_seconds_total` and `basal_engine_calls_total` (engine calls of the main lane), and as gauges
-  `basal_engine_call_running_seconds` (the oldest engine call running now; `--stall-s S` makes `/health` answer 503
-  above it), `basal_engine_stalls_total` (engine calls found stalled, below) and `basal_queue_oldest_seconds` (the
+  `basal_engine_call_running_seconds` (the oldest engine call of the main lane or media running now; a `--long-lane`
+  call is not counted, since it has its own stall limit; `--stall-s S` makes `/health` answer 503 above it),
+  `basal_engine_stalls_total` (engine calls found stalled, below) and `basal_queue_oldest_seconds` (the
   oldest request waiting now);
 - with `--state-cache-gb` or `--prefix-cache on`: `basal_state_cache_bytes`, `_budget_bytes`, `_entries`,
   `_hits_total`, `_misses_total`, `_prefix_hits_total` and `_evictions_total` (all `basal_state_cache_...`). They
