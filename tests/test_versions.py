@@ -183,3 +183,59 @@ def test_only_the_release_s_upload_holds_the_package_write_token():
     assert 'docker push "$IMAGE:$VERSION"' in pushed[1]["run"]
     assert not any("docker push" in s.get("run", "") or "login" in s.get("uses", "") for s in check["steps"])
     assert [n for n, j in jobs.items() if "packages" in j.get("permissions", {})] == ["image-publish"]
+
+
+def test_the_release_publishes_only_a_checked_tag_on_main():
+    """release.yml's check job, which every upload job needs: an upload's commit must be on main (the whole history is
+    fetched for the check), a final tag's release text must be final (check_release_text.py), and the whole CPU suite
+    runs on the tagged commit, not two test files."""
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))["jobs"]
+    steps = jobs["check"]["steps"]
+    on_main = [s for s in steps if 'git merge-base --is-ancestor "$GITHUB_SHA" origin/main' in s.get("run", "")]
+    assert len(on_main) == 1 and on_main[0]["if"] == "steps.v.outputs.upload == 'true'"
+    assert steps[0]["uses"].startswith("actions/checkout@") and steps[0]["with"]["fetch-depth"] == 0
+    text = [s for s in steps if "scripts/check_release_text.py" in s.get("run", "")]
+    assert len(text) == 1 and text[0]["if"] == "github.ref_type == 'tag' && steps.v.outputs.prerelease == 'false'"
+    suite = [s["run"] for s in steps if re.match(r"uv run --no-sync pytest\b", s.get("run", ""))]
+    assert len(suite) == 1 and not re.search(r"\btests/\S+\.py\b", suite[0]), suite  # (no file list: the whole suite)
+    uploads = [n for n, j in jobs.items() if "needs.check.outputs.upload == 'true'" in str(j.get("if", ""))]
+    assert {"pypi", "npm"} <= set(uploads)
+    for name in uploads:
+        needs = jobs[name]["needs"]
+        assert "check" in ([needs] if isinstance(needs, str) else needs), name
+
+
+def test_the_image_installs_the_measured_torch_within_the_package_s_range():
+    """The image pins torch (and torchvision) to the version the release was measured on, from the CUDA 12.8 index,
+    before basal, and checks after basal's install that nothing replaced it; that version is inside the range the
+    package itself accepts (pyproject.toml). transformers is pinned exactly in the package. Deliberate, so the image
+    serves what was measured whatever PyPI's newest torch is."""
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    torch, vision = re.search(r"uv pip install torch==(\d+\.\d+\.\d+) torchvision==(\d+\.\d+\.\d+) --index-url "
+                              r"https://download\.pytorch\.org/whl/cu128", docker).groups()
+    assert docker.index(f"torch=={torch}") < docker.index('"$BASAL"')
+    assert f"assert v == ('{torch}+cu128', '{vision}+cu128')" in docker
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    lo, hi = re.search(r'^  "torch>=(\d+\.\d+),<(\d+\.\d+)",', pyproject, re.M).groups()
+    as_tuple = lambda v: tuple(int(x) for x in v.split("."))  # noqa: E731
+    assert as_tuple(lo) <= as_tuple(torch)[:2] < as_tuple(hi)
+    assert re.search(r'^  "transformers==\d+\.\d+\.\d+",', pyproject, re.M)
+
+
+def test_the_packages_carry_keywords_and_classifiers():
+    """basal-engine and basal-sdk carry keywords and classifiers on PyPI (the Python versions from requires-python's
+    floor, CI's 3.10 and 3.13 among them; no license classifier, which PEP 639 forbids next to the SPDX expression),
+    and basal-client keywords on npm."""
+    for path in (ROOT / "pyproject.toml", ROOT / "clients" / "python" / "pyproject.toml"):
+        text = path.read_text(encoding="utf-8")
+        project = text[text.index("[project]"):]
+        project = project[:project.index("\n[", 1)]
+        assert re.search(r'^keywords = \["[^"]+"(, "[^"]+")*\]$', project, re.M), path
+        classifiers = re.findall(r'^  "([^"]+)",$', project[project.index("classifiers = ["):], re.M)
+        assert classifiers and not any(c.startswith("License ::") for c in classifiers), path
+        floor = re.search(r'^requires-python = ">=(3\.\d+)"$', project, re.M)[1]
+        python = r"Programming Language :: Python :: (3\.\d+)"
+        versions = {re.fullmatch(python, c)[1] for c in classifiers if re.fullmatch(python, c)}
+        assert {floor, "3.10", "3.13"} <= versions, (path, versions)
+    package = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))
+    assert package["keywords"] and all(isinstance(k, str) and k for k in package["keywords"])

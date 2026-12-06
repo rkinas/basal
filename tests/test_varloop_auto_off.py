@@ -44,3 +44,15 @@ def test_the_varloop_auto_help_says_the_learned_weights_still_apply_with_off():
     from basal.server import parser
     text = re.sub(r"\s+", " ", next(a.help for a in parser()._actions if "--varloop-auto" in a.option_strings))
     assert "learned weights the checkpoint ships (the V6/V7 controller, pass2_lora, pass_embed) still apply" in text
+
+
+def test_the_release_text_says_the_learned_weights_still_apply():
+    """WHATS_NEW said `--varloop-auto off` "turns all of them off", the controller included; WHATS_NEW and the release
+    notes now say what this file pins: the automatic settings go, the learned weights still apply."""
+    from scripts import check_release_text as crt
+    top = crt.top_section()
+    notes = (crt.ROOT / "docs" / f"RELEASE_NOTES_{crt.version().replace('.', '_')}.md").read_text(encoding="utf-8")
+    assert "turns all of them off" not in top
+    for text in (top, notes):
+        para = " ".join(text[text.index("`--varloop-auto off`"):].split("\n\n")[0].split())
+        assert "still apply" in para and "automatic settings" in para, para[:200]
