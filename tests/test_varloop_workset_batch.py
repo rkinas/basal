@@ -441,3 +441,29 @@ def test_loopcd_step_alike_in_the_fixed_pass_and_early_exit_forwards(tmp_path, m
     assert passes.tolist() == [T, T]
     assert g_exit.last_exit_stats["mode"] == ("workset_guard" if lens[0] > 8 else "full_guard")
     assert torch.allclose(h, fixed, atol=1e-5, rtol=0), f"{(h - fixed).abs().max()}"
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_mixed_exit_rows_answer_as_alone(tmp_path, monkeypatch, T):
+    """A batch where the core gate sends one row to the working-set passes and lets the other exit after pass 1: each
+    row answers as it does alone, with the same pass count (the passes take the continuing rows' copies; the exiting
+    row runs the pass-1 Coda by itself)."""
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    _write_tiny_v6_controller(md, D=64)
+    _write_tiny_core_gate(md, D=64, bias_logit=-1.8, non_constant=True, seed=3)  # (row 0 continues, row 1 exits)
+    g = _graph(md, model, T)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    gen = torch.Generator().manual_seed(8)
+    rows = [torch.randint(1, 100, (n,), generator=gen).tolist() for n in (20, 18)]
+    ids, ro, twl = _batch(rows)
+    _, p, passes = g.forward_with_exit(ids, ro, readout, [LIDS] * 2, twl=twl)
+    assert g.last_exit_stats["mode"] == "core_gate_workset" and passes.tolist() == [T, 1]
+    for k, r in enumerate(rows):
+        ids1, ro1, twl1 = _batch([r])
+        _, p1, passes1 = g.forward_with_exit(ids1, ro1, readout, [LIDS], twl=twl1)
+        assert int(passes1[0]) == int(passes[k])
+        assert torch.allclose(p[k], p1[0], atol=1e-5, rtol=0), f"row {k}: {p[k].tolist()} vs {p1[0].tolist()}"
