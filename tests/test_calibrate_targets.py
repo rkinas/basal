@@ -3,7 +3,6 @@ of a --from-rows refit."""
 import json
 import math
 import random
-import time
 
 import pytest
 
@@ -17,8 +16,9 @@ def test_targets_below_one_in_a_million_are_refused_at_the_parser(targets):
 
 
 def test_the_smallest_accepted_target_costs_little_and_normal_ones_pass_the_parser():
-    t = time.time()
-    assert cal.accepted_needed(1e-4, 1) > 0 and time.time() - t < 60
+    from tests.cpu_time import cpu_seconds
+    needed = []
+    assert cpu_seconds(lambda: needed.append(cal.accepted_needed(1e-4, 1))) < 60 and needed[0] > 0  # (CPU time)
     assert cal.accepted_needed(0.05) == 59
     with pytest.raises(BaseException) as e:
         cal.main(["/nonexistent.jsonl", "--targets", "0.05"])

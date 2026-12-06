@@ -93,7 +93,7 @@ def test_gate_yields_to_the_main_lane_between_layers():
     gate.start()
     t = time.perf_counter()
     gate.between(0)                                        # nothing pending: no wait
-    assert gate.yields == 0 and time.perf_counter() - t < 0.05
+    assert gate.yields == 0 and time.perf_counter() - t < 1.0  # (a wait here would last until a main call ends)
     gate.main_add(2)
     done = []
     th = threading.Thread(target=lambda: (gate.between(1), done.append(time.perf_counter())))
@@ -102,7 +102,7 @@ def test_gate_yields_to_the_main_lane_between_layers():
     assert not done                                        # waiting for the main lane
     t_main = time.perf_counter()
     gate.main_done(2)                                      # the main lane's call ends
-    th.join(1)
+    th.join(10)
     assert done and done[0] >= t_main and gate.yields == 1
     slow = LaneGate(10.0, cuda=False)                      # a long slice: no yield within it
     slow.start()

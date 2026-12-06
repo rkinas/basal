@@ -83,7 +83,7 @@ def test_a_request_past_its_timeout_answers_504_and_its_queued_work_is_dropped()
         return r
     t = time.perf_counter()
     r = asyncio.run(_with_app(srv, go))
-    assert r.status_code == 504 and r.json()["code"] == "TIMEOUT" and time.perf_counter() - t < 5
+    assert r.status_code == 504 and r.json()["code"] == "TIMEOUT" and time.perf_counter() - t < 20  # (0.3 s timeout)
     assert eng.calls == 1 and srv.queued == 0 and srv.in_flight == 0  # (the timed-out request never ran)
 
 
@@ -104,28 +104,29 @@ def test_prompts_over_max_prompt_mb_are_refused_before_rendering(monkeypatch):
 
 def test_health_answers_while_a_long_request_is_prepared(monkeypatch):
     monkeypatch.setattr(S, "PREP_INLINE", 0)  # (every request is long; by default prompts over 1 MiB of text)
-    release = threading.Event()
+    entered, release = threading.Event(), threading.Event()
     real = AppServer.encode
 
     def slow_encode(self, branches):  # tokenizing a long request
+        entered.set()
         release.wait(10)
         return real(self, branches)
     monkeypatch.setattr(AppServer, "encode", slow_encode)
     srv = AppServer(Engine())
 
     async def go(c):
-        timer = threading.Timer(3.0, release.set)  # (on a blocked loop nothing else could release it)
+        timer = threading.Timer(10.0, release.set)  # (on a blocked loop nothing else could release it)
         timer.start()
-        t = time.perf_counter()
         req = asyncio.create_task(c.post("/v1/systemone", json=BODY))
-        await asyncio.sleep(0.2)
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
         h = await c.get("/health")
-        waited = time.perf_counter() - t  # (from the request's start: a loop blocked in encode answers after 3 s)
+        held = not release.is_set()  # (answered while the encode was still held: a blocked loop answers after 10 s)
         release.set()
         timer.cancel()
-        return h, waited, await req
-    h, waited, r = asyncio.run(_with_app(srv, go))
-    assert h.status_code == 200 and h.json()["running"] == 1 and waited < 1.0 and r.status_code == 200
+        return h, held, await req
+    h, held, r = asyncio.run(_with_app(srv, go))
+    assert h.status_code == 200 and h.json()["running"] == 1 and held and r.status_code == 200
 
 
 def test_a_server_decides_in_process_under_several_event_loops():

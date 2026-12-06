@@ -197,18 +197,9 @@ def test_a_list_item_reads_as_before():
 def test_a_long_list_line_is_read_in_linear_time(line):
     """A list line with a long run of spaces is read in linear time (16 x the line, far less than 16 x 16 x the time;
     a run of 20 000 spaces took 0.7 s before, up to three times per message, with the event loop held)."""
-    import time
-
-    def best(text, reps):
-        out = float("inf")
-        for _ in range(reps):
-            t = time.perf_counter()
-            chat.lists(text + "\n2. b")
-            out = min(out, time.perf_counter() - t)
-        return out
-    small, large = (line.format(" " * n) for n in (2_500, 40_000))
-    best(small, 1)
-    ratio = best(large, 2) / max(best(small, 5), 1e-4)
+    from tests.cpu_time import growth
+    small, large = (line.format(" " * n) + "\n2. b" for n in (2_500, 40_000))
+    ratio = growth(lambda: chat.lists(small), lambda: chat.lists(large), below=64)  # (CPU time: tests/cpu_time.py)
     assert ratio < 64, f"{line!r}: 16 x the line took {ratio:.0f} x as long"
 
 

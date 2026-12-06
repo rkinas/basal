@@ -2,13 +2,13 @@
 bounds the state it reads."""
 import asyncio
 import re
-import time
 
 import pytest
 
 from basal import facts as f
 from basal.facts import MAX_CHARS, facts
 from test_server import FakeServer
+from tests.cpu_time import growth
 
 # Texts that made facts() quadratic: one unit repeated to N characters (each unit, the i-th of the run).
 UNITS = {
@@ -39,23 +39,13 @@ def _text(unit, n):
     return "".join(out)[:n]
 
 
-def _best(text, reps):
-    best = float("inf")
-    for _ in range(reps):
-        t = time.perf_counter()
-        facts(text)
-        best = min(best, time.perf_counter() - t)
-    return best
-
-
 @pytest.mark.parametrize("name", list(UNITS))
 def test_facts_reads_a_long_text_in_linear_time(name):
     """16 times the text takes far less than 16 x 16 times as long: the ratio of the best of a few runs on 40 000 and
     2 500 characters (linear scans: about 16; the quadratic ones took 0.1 to 14 s on 40 000 characters, a ratio near
-    256). A ratio, not a wall time, so a loaded machine slows both sizes alike."""
+    256). A ratio of CPU times (tests/cpu_time.py), not a wall time, so a loaded machine slows both sizes alike."""
     small, large = _text(UNITS[name], 2_500), _text(UNITS[name], 40_000)
-    _best(small, 1)  # (warm: compiled patterns, caches)
-    ratio = _best(large, 2) / max(_best(small, 5), 1e-4)
+    ratio = growth(lambda: facts(small), lambda: facts(large), below=64)
     assert ratio < 64, f"{name}: 16 x the text took {ratio:.0f} x as long"
 
 

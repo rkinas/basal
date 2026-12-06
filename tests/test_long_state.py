@@ -3,7 +3,6 @@
 is prepared in the preparation thread while the loop answers /health."""
 import asyncio
 import threading
-import time
 
 from test_http_status import AppServer, Engine
 from test_server import Tok
@@ -37,10 +36,13 @@ def test_the_codes_of_a_long_prompt_are_read_at_its_end():
 
 
 def test_health_answers_while_a_100_kib_state_is_prepared(monkeypatch):
-    release = threading.Event()
+    """/health answers while the long request's encode is still held: on a loop blocked in that encode it could answer
+    only once the timer let the encode go (events, not a time limit, so a loaded machine changes nothing)."""
+    entered, release = threading.Event(), threading.Event()
     real = AppServer.encode
 
     def slow_encode(self, branches):
+        entered.set()
         release.wait(10)
         return real(self, branches)
     monkeypatch.setattr(AppServer, "encode", slow_encode)
@@ -50,16 +52,16 @@ def test_health_answers_while_a_100_kib_state_is_prepared(monkeypatch):
     assert S.PREP_INLINE < len(body["state"]) * 2  # (two option orders)
 
     async def go(c):
-        timer = threading.Timer(3.0, release.set)
+        timer = threading.Timer(10.0, release.set)  # (on a blocked loop nothing else could release it)
         timer.start()
-        t = time.perf_counter()
         req = asyncio.create_task(c.post("/v1/systemone", json=body))
-        await asyncio.sleep(0.2)
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
         h = await c.get("/health")
-        waited = time.perf_counter() - t
+        held = not release.is_set()  # (answered while the encode was still held)
         release.set()
         timer.cancel()
-        return h, waited, await req
+        return h, held, await req
     from test_overload import _with_app
-    h, waited, r = asyncio.run(_with_app(srv, go))
-    assert h.status_code == 200 and waited < 1.0 and r.status_code == 200
+    h, held, r = asyncio.run(_with_app(srv, go))
+    assert h.status_code == 200 and held and r.status_code == 200

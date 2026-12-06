@@ -184,16 +184,16 @@ def test_the_count_a_level_needs_is_found_without_a_loop_of_one_over_one_minus_l
         return n
     for level in (1e-6, 0.3333333, 0.5, 0.8, 0.9, 0.95, 0.99, 0.999, 0.9999, 0.123456, 0.987654):
         assert conformal_needed(level) == counted(level), level
-    t = time.perf_counter()
+    t = time.thread_time()  # (CPU time of this thread: a loaded machine does not count, tests/cpu_time.py)
     assert conformal_needed(1 - 1e-6) == 999_999
-    assert time.perf_counter() - t < 0.1  # (the count up fails here, before the levels below would take minutes)
+    assert time.thread_time() - t < 0.1  # (the count up fails here, before the levels below would take minutes)
     for level in (1 - 1e-9, 1 - 1e-12, 1 - 1e-15):  # the fewest: enough at n, not at n - 1
 
         def enough(n):
             return math.ceil(round((n + 1) * level, 9)) <= n
         n = conformal_needed(level)
         assert enough(n) and not enough(n - 1), level
-    assert time.perf_counter() - t < 0.1
+    assert time.thread_time() - t < 0.1
     with pytest.raises(ValueError, match="below 1"):  # (no count is enough: the loop went on for ever)
         conformal_needed(1.0)
 

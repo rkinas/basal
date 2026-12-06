@@ -964,12 +964,14 @@ def test_fallback_retries_once_on_a_connection_the_endpoint_closed(errors, resul
     (1.3, 0.0, "error", 1),      # 0.7 s left < RETRY_MIN_S: no retry
 ])
 def test_fallback_retry_stays_inside_the_timeout(first_s, second_s, result, calls):
-    """The two attempts together stay inside --fallback-timeout."""
-    calls_made = []
+    """The two attempts together stay inside --fallback-timeout: the retry is given only the time left (its own
+    timeout, read from the request, which a loaded machine does not change), and the whole call ends within it."""
+    calls_made, timeouts = [], []
 
     async def handler(req):
         if req.url.host == "llm":
             calls_made.append(time.monotonic())
+            timeouts.append(req.extensions["timeout"]["read"])
             if len(calls_made) == 1:
                 await asyncio.sleep(first_s)
                 raise httpx.ReadError("closed")
@@ -982,7 +984,8 @@ def test_fallback_retry_stays_inside_the_timeout(first_s, second_s, result, call
     t = time.monotonic()
     r, m = _ask(rt, {"state": "s", "questions": {"q": {"criteria": OPTS}}})
     assert r.status_code == 200 and len(calls_made) == calls
-    assert calls_made[0] - t < 1.0 and time.monotonic() - calls_made[0] < 2.0 + 0.5   # (TestClient start-up excluded)
+    assert timeouts[0] <= 2.0 and all(left <= 2.0 - first_s for left in timeouts[1:])  # (a fresh 2 s: the bug)
+    assert calls_made[0] - t < 5.0 and time.monotonic() - calls_made[0] < 2.0 + 1.0   # (TestClient start-up excluded)
     assert f'basal_router_fallback_total{{result="{result}"}} 1' in m
 
 

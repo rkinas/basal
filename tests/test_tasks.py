@@ -75,24 +75,14 @@ def test_the_sentence_end_pattern_keeps_its_matches():
         assert new == old, repr(t)
 
 
-def _best_units(text, reps):
-    import time
-    best = float("inf")
-    for _ in range(reps):
-        t = time.perf_counter()
-        units(text, "sentence")
-        best = min(best, time.perf_counter() - t)
-    return best
-
-
 @pytest.mark.parametrize("unit", [".", "!?", "…", ". ", '."', "a. ", "A.\n", "1.\t"])
 def test_units_splits_a_long_punctuation_run_in_linear_time(unit):
     """A long run of sentence punctuation (a compress state, a document split by basal-navigate) is split in linear
-    time: 16 times the text takes far less than 16 x 16 times as long (as test_facts_scaling). A run of 20 000 dots
-    took over 2 s before, with the event loop held."""
+    time: 16 times the text takes far less than 16 x 16 times as long (as test_facts_scaling; CPU time, tests/cpu_time.py).
+    A run of 20 000 dots took over 2 s before, with the event loop held."""
+    from tests.cpu_time import growth
     small, large = (unit * (n // len(unit)) for n in (2_500, 40_000))
-    _best_units(small, 1)
-    ratio = _best_units(large, 5) / max(_best_units(small, 5), 1e-4)  # (best of 5: other work on the machine)
+    ratio = growth(lambda: units(small, "sentence"), lambda: units(large, "sentence"), below=64)
     assert ratio < 64, f"{unit!r}: 16 x the text took {ratio:.0f} x as long"
 
 
@@ -473,23 +463,26 @@ def test_extract_with_a_scalar_or_no_schema_answers_its_root_field(schema):
 
 
 @pytest.mark.parametrize("schema", [
-    {"type": "object", "properties": {"k": {"enum": [f"v{i}" for i in range(20_000)]}}},
-    {"type": "object", "properties": {"k": {"enum": "ab" * 10_000}}},                 # (a string: its characters)
-    {"type": "object", "properties": {f"p{i}": {"type": "boolean"} for i in range(20_000)}},
-])
+    lambda n: {"type": "object", "properties": {"k": {"enum": [f"v{i}" for i in range(n)]}}},
+    lambda n: {"type": "object", "properties": {"k": {"enum": "ab" * (n // 2)}}},   # (a string: its characters)
+    lambda n: {"type": "object", "properties": {f"p{i}": {"type": "boolean"} for i in range(n)}},
+], ids=["schema0", "schema1", "schema2"])
 def test_a_large_extract_schema_is_read_in_linear_time(schema):
     """An extract question is expanded in Server.admit, on the event loop, before any limit: the enum values and the
     fields are read once each (counting each value's text in the list, and a set of the paths built per field, took
-    7-10 s here and froze a server for hours on a 1.2 MB enum)."""
-    import time
-
+    7-10 s here on 20 000 and froze a server for hours on a 1.2 MB enum). 16 times the schema takes far less than
+    16 x 16 times as long (CPU time, tests/cpu_time.py)."""
     from basal.tasks import expand
-    t = time.perf_counter()
-    try:
-        expand({"state": "s", "questions": {"x": {"type": "extract", "schema": schema}}}, 255)
-    except ValueError:
-        pass  # (a string's repeated characters: refused, 422)
-    assert time.perf_counter() - t < 1.0
+    from tests.cpu_time import growth
+
+    def read(body):
+        try:
+            expand(body, 255)
+        except ValueError:
+            pass  # (a string's repeated characters: refused, 422)
+    small, large = ({"state": "s", "questions": {"x": {"type": "extract", "schema": schema(n)}}} for n in (1_250, 20_000))
+    ratio = growth(lambda: read(small), lambda: read(large), below=64)
+    assert ratio < 64, f"16 x the schema took {ratio:.0f} x as long"
 
 
 def test_extract_answers_map_back_to_typed_enum_values():

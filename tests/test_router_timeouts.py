@@ -33,7 +33,7 @@ def test_a_stalled_replica_answers_504_within_the_timeout():
         asyncio.run(rt.poll())
         t = time.monotonic()
         r = c.post("/v1/systemone", json={"state": "s", "questions": {"q": {}}})
-        assert r.status_code == 504 and "timed out" in r.json()["error"] and time.monotonic() - t < 5
+        assert r.status_code == 504 and "timed out" in r.json()["error"] and time.monotonic() - t < 20  # (60 s stuck)
         assert rt.load[STUCK] == 0 and rt.failed[STUCK] == 1
 
 

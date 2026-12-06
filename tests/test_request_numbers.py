@@ -65,13 +65,13 @@ def test_256_labels_and_other_objectives_are_accepted():
 
 
 N = 20_000
-TOO_MANY = {
-    "choice": {"type": "choice", "instructions": "x", "criteria": {f"k{i}": f"o{i}" for i in range(N)}},
-    "choice list": {"type": "choice", "instructions": "x", "criteria": [f"o{i}" for i in range(N)]},
-    "act": {"type": "act", "instructions": "x", "criteria": {f"k{i}": f"o{i}" for i in range(N)},
-            "costs": {"wrong": 1, "defer": 0.5}},
-    "tool": {"type": "tool", "tools": [{"type": "function", "function": {"name": f"f{i}", "description": "d"}}
-                                       for i in range(N)]},
+TOO_MANY = {  # (a question of n options for each kind)
+    "choice": lambda n: {"type": "choice", "instructions": "x", "criteria": {f"k{i}": f"o{i}" for i in range(n)}},
+    "choice list": lambda n: {"type": "choice", "instructions": "x", "criteria": [f"o{i}" for i in range(n)]},
+    "act": lambda n: {"type": "act", "instructions": "x", "criteria": {f"k{i}": f"o{i}" for i in range(n)},
+                      "costs": {"wrong": 1, "defer": 0.5}},
+    "tool": lambda n: {"type": "tool", "tools": [{"type": "function", "function": {"name": f"f{i}", "description": "d"}}
+                                                 for i in range(n)]},
 }
 
 
@@ -79,12 +79,15 @@ TOO_MANY = {
 def test_a_question_with_far_more_options_than_the_cap_is_refused_in_linear_time(kind):
     """The options of a question are read in Server.admit, on the event loop, before the cap (255) refuses them: in
     linear time (each option's text counted in the whole list, each tool's name too, and act's outcome x outcome
-    cost matrix built before the count took 2-12 s here, 30 s for 32,000 outcomes)."""
-    import time
-
+    cost matrix built before the count took 2-12 s here on 20,000, 30 s for 32,000 outcomes): 16 times the options
+    take far less than 16 x 16 times as long (CPU time, tests/cpu_time.py)."""
     from basal.prompt import RequestError
     from basal.server import to_items
-    t = time.perf_counter()
-    with pytest.raises(RequestError, match=r"question 'q': 2000\d options"):  # (a tool question: and 3 extra options)
-        to_items("", {"q": TOO_MANY[kind]}, 255, force_lang="en")
-    assert time.perf_counter() - t < 1.0
+    from tests.cpu_time import growth
+
+    def refuse(question, n):
+        with pytest.raises(RequestError, match=rf"question 'q': {str(n)[:-1]}\d options"):  # (a tool: 3 more options)
+            to_items("", {"q": question}, 255, force_lang="en")
+    small, large = TOO_MANY[kind](N // 16), TOO_MANY[kind](N)
+    ratio = growth(lambda: refuse(small, N // 16), lambda: refuse(large, N), below=64)
+    assert ratio < 64, f"16 x the options took {ratio:.0f} x as long"

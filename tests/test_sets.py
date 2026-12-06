@@ -2,12 +2,12 @@
 sets, and the chosen set is the best of ALL subsets (not only prefixes) within the size bounds."""
 import asyncio
 import itertools
-import time
 
 import numpy as np
 import pytest
 
 from basal.sets import expected_scores, select, validate
+from tests.cpu_time import cpu_seconds
 from tests.test_server import FakeServer
 
 
@@ -85,10 +85,8 @@ def test_many_labels_against_poisson_binomial_dp_and_fast():
     probs = {f"l{i}": float(x) for i, x in enumerate(p)}
     for objective in ("iou", "f1"):
         select(probs, objective)
-        t0 = time.perf_counter()
-        for _ in range(20):
-            select(probs, objective)
-        assert (time.perf_counter() - t0) / 20 < 5e-3  # about 0.2-0.3 ms on a laptop CPU
+        twenty = cpu_seconds(lambda: [select(probs, objective) for _ in range(20)], reps=3)  # (tests/cpu_time.py)
+        assert twenty / 20 < 5e-3  # about 0.2-0.3 ms of CPU time on a laptop
 
 
 def test_request_validation():

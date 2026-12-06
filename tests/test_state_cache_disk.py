@@ -642,20 +642,26 @@ def test_the_index_lock_is_never_held_over_disk_io(model_dir, tmp_path, monkeypa
     cache.put(cache.key([1] * 64), kv(), tokens=[1] * 64)
     cache.disk.flush()
     real = os.unlink
+    entered, go_on = threading.Event(), threading.Event()
 
-    def hung(path, *a, **k):
+    def hung(path, *a, **k):  # (until the call is measured: one that waited for it would take the full 10 s)
         if str(path).endswith(".state") and threading.current_thread().name == "basal-state-cache-disk":
-            time.sleep(1.0)
+            entered.set()
+            go_on.wait(10)
         return real(path, *a, **k)
     monkeypatch.setattr(state_disk.os, "unlink", hung)
     for i, fn in enumerate((lambda: cache.has(cache.key([9] * 64)), lambda: cache.stats(blocking=False),
                             lambda: cache.put(cache.key([3 + i] * 64), kv(), tokens=[3 + i] * 64))):
         cache.disk.flush()
+        entered.clear()
+        go_on.clear()
         cache.put(cache.key([10 + i] * 64), kv(), tokens=[10 + i] * 64)  # its write evicts the previous file
-        time.sleep(0.3)
+        assert entered.wait(10), i  # (the writer is in the hung unlink)
         t = time.perf_counter()
         fn()
-        assert time.perf_counter() - t < 0.2, i
+        took = time.perf_counter() - t
+        go_on.set()
+        assert took < 5, (i, took)
     cache.close()
 
 

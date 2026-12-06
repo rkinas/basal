@@ -2,7 +2,6 @@
 is a real byte-level BPE (tokenizers) with ChatML special tokens."""
 import os
 import re
-import time
 import unicodedata
 
 import pytest
@@ -73,12 +72,17 @@ def test_option_tokens_equal_the_ids_of_the_whole_prompt(opts):
 
 
 def test_defang_cost_is_linear_in_the_text_not_in_the_number_of_added_tokens():
+    """16 times the text takes far less than 16 x 16 times as long, and 16 times the names hardly longer (the
+    alternation of all names, which took 4 s on 1 MB: 16 times as long). CPU times, tests/cpu_time.py."""
+    from tests.cpu_time import growth
     names = [f"<unused{i}>" for i in range(6400)] + ["<start_of_turn>", "<end_of_turn>"]
-    rx = P.token_pattern(names)
+    rx, few = P.token_pattern(names), P.token_pattern(names[:400] + names[-2:])
     text = "a < b <x> c <unused " * 20000  # 400 KB, every few characters a prefix of a name
-    t0 = time.perf_counter()
-    rx.sub("", text)
-    assert time.perf_counter() - t0 < 1.0  # about 0.05 s; the alternation of all names took 4 s on 1 MB
+    short = text[:len(text) // 16]
+    ratio = growth(lambda: rx.sub("", short), lambda: rx.sub("", text), below=64)
+    assert ratio < 64, f"16 x the text took {ratio:.0f} x as long"
+    ratio = growth(lambda: few.sub("", text), lambda: rx.sub("", text), below=4)
+    assert ratio < 4, f"16 x the names took {ratio:.1f} x as long"
     assert [m.group() for m in rx.finditer("x<unused17>y<unused17z<end_of_turn><unused6399>")] == [
         "<unused17>", "<end_of_turn>", "<unused6399>"]
     assert rx.fullmatch("<unused1>") and rx.fullmatch("<unused10>") and not rx.fullmatch("<unused")

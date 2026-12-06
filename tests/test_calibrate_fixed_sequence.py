@@ -2,7 +2,6 @@
 accepted decisions has an error above the target, it certifies a threshold at most alpha of the time; the scan that
 went on past failing levels until one passed did not. Seeded Monte Carlo, and the exact chance of the first test."""
 import math
-import time
 
 import numpy as np
 import pytest
@@ -103,13 +102,19 @@ def test_within_is_the_clopper_pearson_bound():
 
 def test_a_scan_over_fifty_thousand_decisions_takes_well_under_a_second():
     """The bound of every level reused one O(n) table copy, so a type or task with tens of thousands of decisions that
-    passes far down took minutes; levels that add no error need no bound at all."""
-    rng = np.random.default_rng(3)
-    c = rng.uniform(0.5, 1.0, 50000).round(6)
-    cs = list(zip(c.tolist(), (~((c < 0.7) & (rng.random(50000) < 0.02))).tolist()))  # errors below 0.7 only
-    t = time.perf_counter()
+    passes far down took minutes; levels that add no error need no bound at all. 16 times the decisions take far less
+    than 16 x 16 times as long (CPU time, tests/cpu_time.py)."""
+    from tests.cpu_time import growth
+
+    def decisions(n):
+        rng = np.random.default_rng(3)
+        c = rng.uniform(0.5, 1.0, n).round(6)
+        return list(zip(c.tolist(), (~((c < 0.7) & (rng.random(n) < 0.02))).tolist()))  # errors below 0.7 only
+    small, cs = decisions(50000 // 16), decisions(50000)
     assert threshold(cs, 0.05) is not None and threshold(cs, 0.01) is not None
-    assert time.perf_counter() - t < 5
+    ratio = growth(lambda: (threshold(small, 0.05), threshold(small, 0.01)),
+                   lambda: (threshold(cs, 0.05), threshold(cs, 0.01)), below=64)
+    assert ratio < 64, f"16 x the decisions took {ratio:.0f} x as long"
 
 
 def test_learned_temperatures_keep_false_certification_under_alpha():

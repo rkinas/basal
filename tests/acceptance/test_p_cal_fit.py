@@ -193,8 +193,8 @@ def test_p_m15__icc_is_linear_in_the_group_size():
     cs = [(0.9, rng.random() > (0.2 if g == "a" else 0.4)) for g in groups]
     best = float("inf")
     for _ in range(2):
-        t0 = time.perf_counter()
+        t0 = time.thread_time()  # (CPU time of this thread: time descheduled on a busy machine does not count)
         rho = icc(cs, groups)
-        best = min(best, time.perf_counter() - t0)
+        best = min(best, time.thread_time() - t0)
     assert rho == pytest.approx(reference_icc(cs, groups), abs=1e-9)
     assert best < 0.6, f"icc of {n} decisions in two groups took {best:.2f} s (quadratic in the group size)"

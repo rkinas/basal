@@ -120,25 +120,16 @@ def test_ask_if_order_and_cycles_are_as_before():
 def test_a_long_ask_if_chain_is_ordered_in_linear_time():
     """4 096 questions, each gated on the one before (the --max-branches default): 16 times the chain takes far less
     than 256 times as long (the layers rescanned every question: 0.4 s, twice per request, on the event loop)."""
-    import time
-
     from basal.server import ask_gates, to_items
+    from tests.cpu_time import growth
 
     def chain(n):
         qs = {"q0": noul(0.5)}
         qs.update({f"q{i}": noul(0.5, ask_if={f"q{i - 1}": ["yes"]}) for i in range(1, n)})
         return qs, to_items("", qs)
 
-    def best(qs, items, reps):
-        out = float("inf")
-        for _ in range(reps):
-            t = time.perf_counter()
-            ask_gates(qs, items)
-            out = min(out, time.perf_counter() - t)
-        return out
     small, large = chain(256), chain(4096)
-    best(*small, 1)
-    ratio = best(*large, 2) / max(best(*small, 5), 1e-4)
+    ratio = growth(lambda: ask_gates(*small), lambda: ask_gates(*large), below=64)  # (CPU time: tests/cpu_time.py)
     assert ratio < 64, f"16 x the chain took {ratio:.0f} x as long"
 
 

@@ -188,14 +188,16 @@ def test_the_tree_being_written_is_not_read_as_a_document(tmp_path):
 # -- adversarial and messy documents (3.0.5) ----------------------------------------------------------------------------
 def test_markdown_lines_that_backtracked_parse_in_linear_time():
     """A line of spaces then "| x", and a heading with long runs of spaces around closing #s, took seconds each (two
-    regexes backtracked cubically: 5 s at 2,000 spaces); 20,000 spaces now parse at once, with the same result."""
-    import time
-    n = 20_000
-    t0 = time.perf_counter()
-    assert navtree.parse_markdown(" " * n + "| x") == (None, [((), "x")])
-    assert navtree.parse_markdown("# a" + " " * n + "###" + " " * n + "b")[0] == "a" + " ###" + " b"
-    assert navtree.parse_markdown("## " + " \t" * n + "x" + " " * n + "##")[1] == []
-    assert time.perf_counter() - t0 < 2.0
+    regexes backtracked cubically: 5 s at 2,000 spaces); 20,000 spaces now parse in linear time, with the same result:
+    16 times the spaces take far less than 16 x 16 times as long (CPU time, tests/cpu_time.py)."""
+    from tests.cpu_time import growth
+
+    def parse(n):
+        assert navtree.parse_markdown(" " * n + "| x") == (None, [((), "x")])
+        assert navtree.parse_markdown("# a" + " " * n + "###" + " " * n + "b")[0] == "a" + " ###" + " b"
+        assert navtree.parse_markdown("## " + " \t" * n + "x" + " " * n + "##")[1] == []
+    ratio = growth(lambda: parse(1_250), lambda: parse(20_000), below=64)
+    assert ratio < 64, f"16 x the spaces took {ratio:.0f} x as long"
 
 
 @pytest.mark.parametrize("line, want", [
