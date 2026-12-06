@@ -17,7 +17,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-from basal_sdk import AsyncBasal
+import httpx
+from basal_sdk import AsyncBasal, BasalError
 from basal_sdk.presets import lang_of, questions
 
 HERE = Path(__file__).parent
@@ -193,6 +194,8 @@ def main(argv=None):
     p.add_argument("--calibration-input", metavar="FILE",
                    help="write the tickets as labelled requests for basal-calibrate and exit (no server needed)")
     a = p.parse_args(argv)
+    if a.concurrency < 1:
+        p.error("--concurrency must be at least 1")
     tickets = [json.loads(line) for line in Path(a.input).read_text(encoding="utf-8").splitlines() if line.strip()]
     if a.lang == "both" and not a.calibration_input:
         p.error("--lang both goes with --calibration-input: a run asks each ticket in one wording")
@@ -203,7 +206,10 @@ def main(argv=None):
                 f.write(json.dumps(line, ensure_ascii=False) + "\n")
         print(f"{n} labelled requests in {a.calibration_input}", file=sys.stderr)
         return
-    rows = asyncio.run(answer_all(a.url, tickets, a.max_error, a.lang, a.concurrency, a.rules))
+    try:
+        rows = asyncio.run(answer_all(a.url, tickets, a.max_error, a.lang, a.concurrency, a.rules))
+    except (BasalError, httpx.TransportError) as e:  # (no server at --url, or one that refused a ticket)
+        raise SystemExit(f"basal at {a.url}: {type(e).__name__}: {e}") from None
     if a.output:
         with open(a.output, "w", encoding="utf-8") as f:
             for r in rows:

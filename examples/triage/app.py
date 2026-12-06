@@ -19,6 +19,7 @@ import os
 import sys
 from pathlib import Path
 
+import httpx
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
@@ -74,8 +75,8 @@ def make_app(basal=None, max_error=None, lang=None):
             return JSONResponse({"error": "text is required"}, status_code=422)
         try:
             answers = await basal.decide(text, triage_questions(text, lang, max_error, rules=True))
-        except BasalError as e:
-            return JSONResponse({"error": str(e)}, status_code=502)
+        except (BasalError, httpx.TransportError) as e:  # (basal refused it, or could not be reached)
+            return JSONResponse({"error": str(e) or type(e).__name__}, status_code=502)
         return JSONResponse({"id": body.get("id"), **route(answers), "answers": answers})
 
     return Starlette(routes=[Route("/ticket", ticket, methods=["POST"])])

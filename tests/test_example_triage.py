@@ -168,3 +168,49 @@ def test_webhook_answers_422_to_a_body_that_is_no_ticket_and_413_to_a_huge_one()
             return [(await c.post("/ticket", content=b, headers={"content-type": "application/json"})).status_code
                     for b in bodies]
     assert asyncio.run(go()) == [422, 422, 422, 422, 422, 413] and not sent
+
+
+def test_webhook_answers_502_when_basal_cannot_be_reached():
+    """A refused connection or a timeout to basal raised out of the handler (HTTP 500 with a traceback in the log);
+    it is answered 502 as a basal error is."""
+    import asyncio
+
+    import httpx
+
+    from basal.client import AsyncBasal
+
+    def handler(request):
+        raise httpx.ConnectError("connection refused")
+    basal = AsyncBasal("http://basal", http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    web = app_mod.make_app(basal, max_error=0.05, lang="pl")
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web), base_url="http://app") as c:
+            return await c.post("/ticket", json={"id": "7", "text": "Pobrano dwa razy 129 zł"})
+    r = asyncio.run(go())
+    assert r.status_code == 502 and "connection refused" in r.json()["error"]
+
+
+def test_run_refuses_concurrency_zero_and_names_an_unreachable_server(tmp_path, monkeypatch, capsys):
+    """--concurrency 0 waited for ever (a semaphore of 0); a server that cannot be reached ended in a traceback."""
+    import httpx
+    import pytest
+    with pytest.raises(SystemExit):
+        run.main(["--concurrency", "0"])
+    assert "--concurrency must be at least 1" in capsys.readouterr().err
+
+    class Unreachable:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def decide(self, *a, **k):
+            raise httpx.ConnectError("connection refused")
+    monkeypatch.setattr(run, "AsyncBasal", Unreachable)
+    with pytest.raises(SystemExit, match="basal at http://127.0.0.1:1: ConnectError: connection refused"):
+        run.main(["--url", "http://127.0.0.1:1"])
