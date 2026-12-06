@@ -99,3 +99,37 @@ def test_many_questions_per_request_have_distinct_texts():
     texts = [v["instructions"] for v in many.values()]
     assert len(many) == 16 and len(set(texts)) == 16 and texts[:5] == [v["instructions"] for v in five.values()]
     assert texts[5].endswith(" (2)") and texts[15].endswith(" (4)")
+
+
+@pytest.mark.parametrize("answers, status", [((0.6, 0.6), 0), ((0.6, 0.4), 1)])
+def test_determinism_exits_1_when_an_answer_differs(monkeypatch, tmp_path, answers, status):
+    """--determinism printed its counts and always exited 0, so a script could not tell a server that answers
+    differently under load."""
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        p = answers[0] if calls["n"] <= 2 else answers[1]
+        return httpx.Response(200, json={"answers": {"q": {"probabilities": {"x": p, "y": 1 - p}}}})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(loadtest.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(sys, "argv", ["basal-loadtest", "--synthetic", "100", "--determinism", "2", "--url",
+                                      "http://test/v1/systemone"])
+    assert loadtest.main() == status
+
+
+@pytest.mark.parametrize("determinism", [[], ["--determinism", "2"]])
+@pytest.mark.parametrize("fail", ["down", 503, 429])
+def test_a_server_that_is_down_or_busy_is_a_message_not_a_traceback(monkeypatch, fail, determinism):
+    """A server that is not running, or a probe answered 429 / 503, ended basal-loadtest with a raw traceback."""
+    def handler(request):
+        if fail == "down":
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(fail, json={"error": {"message": "busy"}})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(loadtest.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(sys, "argv", ["basal-loadtest", "--synthetic", "100", "--n-seq", "2", "--n-conc", "2",
+                                      "--url", "http://test/v1/systemone", *determinism])
+    want = "no answer .*is the server running" if fail == "down" else f"HTTP {fail} on a probe request"
+    with pytest.raises(SystemExit, match=rf"basal-loadtest: http://test/v1/systemone: {want}"):
+        loadtest.main()

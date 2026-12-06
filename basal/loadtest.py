@@ -5,7 +5,8 @@
   basal-loadtest --url http://127.0.0.1:8000/v1/systemone --synthetic 1500 --determinism 100
 
 --determinism N asks N requests one at a time, then the same N again mixed with N other requests at --concurrency, and
-compares the returned probabilities exactly (a server started with --deterministic must return identical answers).
+compares the returned probabilities exactly (a server started with --deterministic must return identical answers);
+it exits 1 when an answer differs or a request under load failed, else 0.
 """
 import argparse
 import asyncio
@@ -164,6 +165,16 @@ async def determinism(a, bodies):
     if a.out:
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         write_json(a.out, finite(out), indent=1)
+    d = out["determinism"]
+    return 0 if d["identical"] == d["requests"] and not d["load_errors"] else 1  # (the exit status)
+
+
+def unreachable(url, e):
+    """The message for a server that does not answer or refuses a probe (a dropped connection, HTTP 429 / 503 / 500),
+    instead of the traceback."""
+    if isinstance(e, httpx.HTTPStatusError):
+        return f"basal-loadtest: {url}: HTTP {e.response.status_code} on a probe request ({e.response.text[:200]})"
+    return f"basal-loadtest: {url}: no answer ({type(e).__name__}: {e}); is the server running there?"
 
 
 def main():
@@ -198,9 +209,16 @@ def main():
         if len({json.dumps(b, sort_keys=True) for b in bodies[:2 * n]}) < 2 * n:  # probe and mixed-in requests
             print("warning: fewer than 2 x N distinct requests: the mixed pass repeats requests of the probe "
                   "(a weaker test; give more questions or --synthetic)", file=sys.stderr)
-        return asyncio.run(determinism(a, bodies))
-    asyncio.run(run(a))
+        try:
+            return asyncio.run(determinism(a, bodies))
+        except httpx.HTTPError as e:
+            raise SystemExit(unreachable(a.url, e)) from None
+    try:
+        asyncio.run(run(a))
+    except httpx.HTTPError as e:
+        raise SystemExit(unreachable(a.url, e)) from None
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
