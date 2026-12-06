@@ -554,3 +554,73 @@ def test_a_media_prompt_has_one_bos_when_the_tokenizer_adds_one(tmp_path, monkey
     if not adds_bos:  # the ids the processor's default call gives (the code before): unchanged
         assert ids == tok(tok.apply_chat_template([{"role": "user", "content": "t5 t6 t7"}], tokenize=False,
                                                   add_generation_prompt=True) + be.prefill).input_ids
+
+
+@pytest.mark.parametrize("kind", ["ExitGraphBackend", "MPSBackend", "GGUFBackend"])
+def test_one_call_at_a_time_backends_serialise_their_own_calls(kind, monkeypatch):
+    """The kinds KIND_CAPS runs one call at a time (exit, mps, gguf) share state across a call (graph inputs,
+    llama.cpp's context, the MPS buffers) and relied on the server's semaphore: a library caller's threads ran their
+    calls together. Each backend now takes its own lock, so calls from three threads never overlap."""
+    import threading
+    import time
+
+    from basal import engine as eng
+    monkeypatch.setattr(eng, "compile_apply", lambda: None)
+    cls = getattr(eng, kind)
+    be = cls.__new__(cls)
+    be._init_packing(torch.device("cpu"), shared=True)
+    be.g4, be.policies, be.default_policy, be._mps_release = None, {"p": {}}, "p", lambda: None
+    live, peak, guard = [0], [0], threading.Lock()
+
+    class Stop(Exception):
+        pass
+
+    def units(groups):
+        with guard:
+            live[0] += 1
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.05)
+        with guard:
+            live[0] -= 1
+        raise Stop
+    be._units = units
+
+    def call():
+        try:
+            be.run_shared([([[1, 2]], [[1, 2]])])
+        except Stop:
+            pass
+    ts = [threading.Thread(target=call) for _ in range(3)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(5)
+    assert peak[0] == 1
+
+
+def test_the_media_memo_lets_a_requests_media_go_when_it_ends():
+    """The processor's media memo prepares a request's images once for all its prompts; it kept the last request's
+    images alive until the next media request. It still prepares them once per request, and lets them go when the
+    request ends (EagerBackend.run_media)."""
+    import gc
+    import weakref
+
+    from basal.engine import _media_request, _memo_media
+
+    class Image:
+        pass
+
+    class Proc:
+        calls = 0
+
+        def _process_images(self, x, **kw):
+            Proc.calls += 1
+            return len(x)
+    proc = _memo_media(Proc())
+    img = Image()
+    ref = weakref.ref(img)
+    with _media_request(proc):
+        assert proc._process_images([img]) == proc._process_images([img]) == 1 and Proc.calls == 1
+    del img
+    gc.collect()
+    assert ref() is None

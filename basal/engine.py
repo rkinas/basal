@@ -138,12 +138,14 @@ def mps_host_tables(model, device, what, offload=True):
 def _memo_media(proc):
     """The processor prepares a request's images / audio once for all its prompts (questions and option orders): at
     1,120 soft tokens the image preprocessing took ~2.8 s a call against 0.65 s for the forward (measured
-    2026-10-07). Keyed on the media objects, which the memo keeps alive (their ids are not reused); one request at a
-    time (EagerBackend.media_lock)."""
+    2026-10-07). Keyed on the media objects, which the memo keeps alive while the request runs (their ids are not
+    reused) and lets go when it ends (_media_request); one request at a time (EagerBackend.media_lock)."""
+    proc._basal_media_memos = []
     for name in ("_process_images", "_process_audio"):
         f, last = getattr(proc, name, None), {}
         if f is None:
             continue
+        proc._basal_media_memos.append(last)
 
         def wrapped(x, _f=f, _last=last, **kw):
             flat = [i for sub in x for i in (sub if isinstance(sub, (list, tuple)) else [sub])]
@@ -153,6 +155,28 @@ def _memo_media(proc):
             return _last["val"]
         setattr(proc, name, wrapped)
     return proc
+
+
+@contextmanager
+def _media_request(proc):
+    """One media request's use of the processor's memo (_memo_media): emptied when the request ends, so the backend
+    holds none of its images or audio afterwards (it kept the last request's until the next one)."""
+    try:
+        yield
+    finally:
+        for memo in getattr(proc, "_basal_media_memos", ()):
+            memo.clear()
+
+
+def _one_call(f):
+    """A backend's run_shared that runs one call at a time on that backend (_calls): the kinds KIND_CAPS gives one call
+    in flight (exit, mps, gguf) share state across a call (graph inputs, llama.cpp's context, the MPS buffers), and a
+    library caller from several threads has no server semaphore to keep them apart."""
+    @functools.wraps(f)
+    def run(self, *a, **k):
+        with self._calls:
+            return f(self, *a, **k)
+    return run
 
 
 def has_sliding_window(cfg):
@@ -417,7 +441,7 @@ class EagerBackend(Capable):
         """Prompts of one request with media (basal/media.py; the same images / audio in every prompt), one forward
         each, as the basal-omni evaluation reads them: [(position probabilities, prompt tokens, media tokens)]. A prompt over
         max_tokens -> ValueError before any forward."""
-        with self.media_lock:
+        with self.media_lock, _media_request(self.proc):
             encs = []
             for msgs in msgs_list:
                 text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
@@ -2247,6 +2271,7 @@ class GraphBackend(EagerBackend):
     gemma = None                  # basal/gemma4_graph.py: the forward of a Gemma 4 model (basal-omni)
     llama = None                  # basal/llama_graph.py: pure-Triton Llama / Bielik 3.0 forward (--llama-graph on)
     varloop_graph = None          # basal/varloop_graph.py: VarLoop looped transformer GPU graph engine (3.0.3)
+    _calls = threading.RLock()    # _one_call's lock; each backend makes its own (a default for stubs)
     llama_flat = False            # Single-Pass Flat SOAM via LlamaGraph.forward_flat
     LLAMA_FLAT_READS = [8, 32, 128]
     _staging = None               # persistent pinned host staging ring (llama_kernels.HostStaging)
@@ -2363,7 +2388,7 @@ class GraphBackend(EagerBackend):
             state_cache_gb, quant, fp8_scaling, state_cache_dir=state_cache_dir, looped_exit=looped_exit,
         )
         self._v6v7_op = self._v6v7_op or looped_exit == "plain"  # (one-prompt rows: _prefix_units)
-        self._launch = threading.Lock()
+        self._launch, self._calls = threading.Lock(), threading.RLock()  # (_calls: _one_call)
         self._wrows = {}
         if batches == "fine":
             self.BATCHES = self.FINE_BATCHES
@@ -2516,7 +2541,7 @@ class GraphBackend(EagerBackend):
         """The packing state of an engine that runs its own forwards over GraphBackend's packing (the prefix trie, SOAM,
         token-budget chunks, the code readout) without GraphBackend.__init__ (mps, gguf, strix, tpu), set explicitly:
         the device, whether prefixes are shared, and none of the CUDA graph engine's caches or readings."""
-        self._launch = threading.Lock()
+        self._launch, self._calls = threading.Lock(), threading.RLock()
         self.dev, self.shared, self._wrows = dev, shared, {}
         self.graphs, self.compact, self.prefix, self.state_cache, self.two_way = {}, False, False, None, None
 
@@ -4850,6 +4875,7 @@ class ExitGraphBackend(GraphBackend):
     def run(self, prompts, ids_list, policy=None):
         return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)], policy)]
 
+    @_one_call
     @torch.no_grad()
     def run_shared(self, groups, policy=None):
         compile_apply()
@@ -4951,6 +4977,7 @@ class MPSBackend(GraphBackend):
             return EagerBackend.run(self, prompts, ids_list)
         return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
 
+    @_one_call
     @torch.no_grad()
     def run_shared(self, groups, policy=None):
         # Gemma 4 (basal-omni): the engine's own forward, as --mode eager runs it: its masks per layer type keep the
@@ -6307,6 +6334,7 @@ class GGUFBackend(GraphBackend):
     def run(self, prompts, ids_list):
         return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
 
+    @_one_call
     def run_shared(self, groups, policy=None):
         units = self._units(groups)
         probs = [None] * len(units)
