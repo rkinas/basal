@@ -682,15 +682,19 @@ def test_levels_from_the_command_line(monkeypatch):
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
     base = ["--replicas", SMALL]
     R.main(base)
-    R.main(base + ["--escalate-below", "0.7"])
     R.main(base + ["--escalate", MID])
     R.main(base + ["--escalate", MID, BIG, "--escalate-below", "0.7"])
     R.main(base + ["--escalate", MID, "--escalate-below", "0.7", "--escalate", BIG, "--escalate-below", "0.9"])
     R.main(base + ["--escalate", MID, "--escalate", BIG])
-    assert got == [[], [], [([MID], 0.8)], [([MID, BIG], 0.7)], [([MID], 0.7), ([BIG], 0.9)],
-                   [([MID], 0.8), ([BIG], 0.8)]]
+    R.main(base + ["--escalate", MID, "--escalate-below", "1"])
+    assert got == [[], [([MID], 0.8)], [([MID, BIG], 0.7)], [([MID], 0.7), ([BIG], 0.9)],
+                   [([MID], 0.8), ([BIG], 0.8)], [([MID], 1.0)]]
+    # (SF-M-05: a threshold out of (0, 1], nan included, and one without --escalate were taken without a word: nan
+    # escalated nothing, and the lone threshold was ignored)
     for bad in (["--escalate", MID, "--escalate", BIG, "--escalate-below", "0.7"],
-                ["--escalate", MID, "--escalate"]):
+                ["--escalate", MID, "--escalate"], ["--escalate-below", "0.7"],
+                ["--escalate", MID, "--escalate-below", "nan"], ["--escalate", MID, "--escalate-below", "0"],
+                ["--escalate", MID, "--escalate-below", "1.5"], ["--escalate", MID, "--escalate-below", "inf"]):
         with pytest.raises(SystemExit, match="basal-router: "):
             R.main(base + bad)
 
@@ -1264,3 +1268,58 @@ def test_stopping_does_not_signal_a_process_that_took_a_reaped_replicas_pid():
     finally:
         other.kill()
         other.wait()
+
+
+def test_an_endless_fallback_timeout_is_refused_and_a_call_never_waits_on_no_time(monkeypatch):
+    """SF-M-05: --fallback-timeout inf was taken (a call then had no deadline). A call never runs with no time left
+    (NOT A BUG, the rest of that item): the first attempt has the whole timeout, > 0 by this check, and the second runs
+    only with RETRY_MIN_S of it left."""
+    monkeypatch.setattr(R, "Router", lambda urls, **kw: type("F", (), {"dead": False})())
+    monkeypatch.setattr(R, "app", lambda *a, **k: None)
+    monkeypatch.setattr(R.signal, "signal", lambda *a: None)
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    for t in ("inf", "nan", "0", "-1"):
+        with pytest.raises(SystemExit, match="--fallback-timeout"):
+            R.main(["--replicas", SMALL, "--fallback", LLM, "--fallback-model", "m", "--fallback-timeout", t])
+    assert R.RETRY_MIN_S > 0
+
+
+def test_the_routers_page_answers_only_the_hosts_it_answers(monkeypatch):
+    """SF-M-05: --ui on: the router's page was served ahead of the Host check, whatever host a request named (basal-
+    serve checks its page too). It is behind it now; with --api-keys it stays open, as it was."""
+    from basal.auth import allowed_hosts
+    from basal.router_ui import RouterUI
+    rt = R.Router([SMALL], transport=httpx.MockTransport(lambda req: httpx.Response(200, json={"status": "ok"})))
+    with TestClient(R.app(rt, poll_s=3600, ui=RouterUI(rt), hosts=allowed_hosts("127.0.0.1")),
+                    base_url="http://127.0.0.1:8000") as c:
+        ok = c.get("/ui")
+        bad = c.get("/ui", headers={"host": "attacker.example"})
+    assert ok.status_code == 200 and bad.status_code == 403
+
+
+def test_the_router_serves_once_it_has_polled_its_replicas():
+    """SF-M-05: the router began serving before its first poll of --replicas had ended, so a request at once got 503
+    "no basal replica is ready" from replicas that were up. It serves after that poll now (or after POLL_WAIT_S)."""
+    async def handler(req):
+        if req.url.path == "/health":
+            await asyncio.sleep(0.3)  # (a replica a little slow to answer its first poll)
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(200, json={"model": "m", "answers": {}})
+    rt = R.Router([SMALL], transport=httpx.MockTransport(handler))
+    with TestClient(R.app(rt, poll_s=3600)) as c:  # (no poll of the test's own)
+        r = c.post("/v1/systemone", json={"state": "Doc", "questions": {}})
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.parametrize("args,warned", [(["--host", "0.0.0.0"], True), (["--host", "127.0.0.1"], False),
+                                         (["--host", "0.0.0.0", "--api-keys", "k.json"], False)])
+def test_a_router_bound_to_the_network_without_api_keys_warns(monkeypatch, capsys, args, warned):
+    """SF-M-05: basal-serve warns at start when bound to the network without --api-keys; basal-router did not."""
+    monkeypatch.setattr(R, "Router", lambda urls, **kw: type("F", (), {"dead": False})())
+    monkeypatch.setattr(R, "app", lambda *a, **k: None)
+    monkeypatch.setattr(R.signal, "signal", lambda *a: None)
+    import uvicorn
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: None)
+    R.main(["--replicas", SMALL, *args])
+    assert ("without --api-keys" in capsys.readouterr().err) == warned

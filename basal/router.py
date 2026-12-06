@@ -420,6 +420,7 @@ def gates_pass(answers, ask):
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 # (skipped: the LLM answered a question whose ask_if then failed on the final answers, so the answer was not returned)
 FALLBACK_RESULTS = ("answered", "error", "timeout", "unparseable", "not_an_option", "skipped")
+POLL_WAIT_S = 5.0  # basal-router starts serving after its first poll of --replicas, or after this many seconds
 RETRY_MIN_S = 1.0  # a fallback call is retried (once) only with at least this much of --fallback-timeout left
 FALLBACK_SYSTEM = ("You answer a question about a document. Read the document, then pick the one option that answers "
                    'the question. Reply with JSON only: {"answer": "<the letter of the option>"}.')
@@ -1470,9 +1471,12 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
 
     @asynccontextmanager
     async def lifespan(_app):
+        polled = asyncio.Event()
+
         async def loop():
             while True:
                 await router.poll()
+                polled.set()
                 if procs and all(p.poll() is not None for p in procs):
                     router.dead = True
                     print("basal-router: every replica exited", file=sys.stderr, flush=True)
@@ -1480,6 +1484,12 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                     return
                 await asyncio.sleep(poll_s)
         task = asyncio.get_running_loop().create_task(loop())
+        if not procs:  # (--replicas already running: ready at the first request, not 503 until the first poll ends;
+            # --gpus replicas are still starting, and a poll of one that is down is bounded: POLL_WAIT_S)
+            try:
+                await asyncio.wait_for(polled.wait(), POLL_WAIT_S)
+            except asyncio.TimeoutError:
+                pass
         yield
         task.cancel()
         await router.client.aclose()
@@ -1494,15 +1504,17 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
     ids = [Middleware(request_ids),  # x-request-id on every response, passed on to the replicas
            *([Middleware(protect, keys)] if keys is not None else []),  # (401 before anything reads the request)
            Middleware(limit_body, max_body, body_timeout)]  # (413 before a body is read whole, 408 if never)
-    # (outermost: other sites' pages, and with hosts DNS rebinding, are refused first)
-    ids.insert(0, Middleware(host_check, hosts))
     routes = [Route("/v1/systemone", post, methods=["POST"]), Route("/v1/basal", post, methods=["POST"]),
               Route("/v1/decisions", post, methods=["POST"]), Route("/v1/chat/completions", post, methods=["POST"]),
               Route("/health", health), Route("/health/", health), Route("/v1/models", models),
               Route("/v1/capabilities", models), Route("/capabilities", models), Route("/metrics", metrics)]
+    # (outermost, before the page of --ui as in basal-serve: other sites' pages, and with hosts DNS rebinding, are
+    # refused first; the page was served whatever Host a request named)
+    ids.insert(0, Middleware(host_check, hosts))
     if ui is None:
         return Starlette(routes=routes, lifespan=lifespan, middleware=ids)
-    return ui.page(Starlette(routes=ui.routes(routes), lifespan=lifespan, middleware=ids))
+    ids.insert(2, Middleware(ui.page))  # (after the request ids, before the API keys: the page is open, as it was)
+    return Starlette(routes=ui.routes(routes), lifespan=lifespan, middleware=ids)
 
 
 class Replicas:
@@ -1634,8 +1646,14 @@ def spawn(gpus, port0, serve_args, max_body_mb=None):
 
 def levels(escalate, below):
     """The cascade levels of --escalate URL ... (repeated: levels 2, 3, ...) and --escalate-below P (one per
-    --escalate, in order; none: 0.8 for each) -> [(URLs, threshold), ...]; [] without escalation replicas."""
+    --escalate, in order; none: 0.8 for each) -> [(URLs, threshold), ...]; [] without escalation replicas. A threshold
+    is in (0, 1] (a top probability; nan escalated nothing, without a word), and none is given without --escalate."""
+    if any(not 0 < b <= 1 for b in below):  # (nan is in no range)
+        raise SystemExit("basal-router: --escalate-below must be in (0, 1]: a top probability under which a question "
+                         "is asked again")
     if not any(escalate):
+        if below:
+            raise SystemExit("basal-router: --escalate-below without --escalate URL")
         return []
     if not all(escalate):
         raise SystemExit("basal-router: --escalate without URLs among several --escalate levels")
@@ -1680,8 +1698,8 @@ def fallback_config(a, blend):
     below = 0.5 if a.fallback_below is None else a.fallback_below
     timeout = 60.0 if a.fallback_timeout is None else a.fallback_timeout
     max_tokens = 8192 if a.fallback_max_tokens is None else a.fallback_max_tokens
-    if not 0 < below <= 1 or not timeout > 0 or max_tokens < 1:
-        raise SystemExit("basal-router: --fallback-below must be in (0, 1], --fallback-timeout > 0, "
+    if not 0 < below <= 1 or not (math.isfinite(timeout) and timeout > 0) or max_tokens < 1:
+        raise SystemExit("basal-router: --fallback-below must be in (0, 1], --fallback-timeout a number of seconds > 0, "
                          "--fallback-max-tokens >= 1")
     try:
         extra = json.loads(a.fallback_extra) if a.fallback_extra else {}
@@ -1842,8 +1860,12 @@ def main(argv=None):
         if hasattr(signal, name):
             signal.signal(getattr(signal, name), ended)
     try:
-        from .auth import ApiKeys, allowed_hosts
+        from .auth import ApiKeys, allowed_hosts, loopback
         hosts = allowed_hosts(a.host, a.allowed_hosts, a.api_keys)
+        if not loopback(a.host) and not a.api_keys:  # (as basal-serve warns)
+            print(f"basal-router: warning: --host {a.host} without --api-keys: the router checks no key, so whoever "
+                  f"reaches port {a.port} reads /metrics" + (" and /ui" if ui is not None else "") + " and uses any "
+                  "replica that checks none; give --api-keys PATH, or --host 127.0.0.1", file=sys.stderr, flush=True)
         uvicorn.run(app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
                         hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None, body_timeout=a.body_timeout),
                     host=a.host, port=a.port,
