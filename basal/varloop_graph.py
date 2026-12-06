@@ -259,6 +259,9 @@ class VarLoopLlamaGraph:
         if not _math.isfinite(self.contrast_omega) or self.contrast_omega < 0.0:
             raise ValueError(f"varloop_contrast_omega must be finite and >= 0, got {contrast_omega!r}")
         self._cd_kw = vl.parse_cd_env()
+        if self._cd_kw["cd_ref"] == "prev":
+            raise ValueError("VARLOOP_CD_REF=prev is applied by the Gemma 4 looped graph forward only; a Llama looped "
+                             "model contrasts with pass 1: unset VARLOOP_CD_REF (or set it to first)")
 
         self.H = cfg.num_attention_heads
         self.Hkv = cfg.num_key_value_heads
@@ -777,7 +780,7 @@ class VarLoopLlamaGraph:
                     v3_hat = vk.varloop_delta_rms_unit(h_core, h_b2, self.cfg_vl.rms_eps)
                     h_core, h_b2 = self._run_core_pass(v1, v2_hat, v3_hat, pass_idx, cos, sin, {},
                                                        None, None, tw, step, gated_step, None)
-                h_final_core = vl.apply_loopcd_hidden(h_core, h_core_1, self.contrast_omega, p_gate=p_gate)
+                h_final_core = vl.apply_loopcd_hidden(h_core, h_core_1, self.contrast_omega, p_gate=p_gate, **self._cd_kw)
                 coda_passes = T
                 passes_used.fill_(T)
             else:
@@ -794,7 +797,7 @@ class VarLoopLlamaGraph:
                     if pass_idx + 1 < T:
                         v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg_vl.rms_eps)
                         v3_hat = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg_vl.rms_eps)
-                sub_h = vl.apply_loopcd_hidden(sub_h, h_core_1[idx], self.contrast_omega, p_gate=p_gate[idx])
+                sub_h = vl.apply_loopcd_hidden(sub_h, h_core_1[idx], self.contrast_omega, p_gate=p_gate[idx], **self._cd_kw)
                 h_final_core = h_core.clone()
                 h_final_core[idx] = sub_h
                 coda_passes = T
@@ -843,7 +846,7 @@ class VarLoopLlamaGraph:
             if pass_idx + 1 < T:
                 v2_hat = vk.varloop_delta_rms_unit(sub_hb2, sub_v1, self.cfg_vl.rms_eps)
                 v3_hat = vk.varloop_delta_rms_unit(sub_h, sub_hb2, self.cfg_vl.rms_eps)
-        sub_h = vl.apply_loopcd_hidden(sub_h, h_core_1[idx], self.contrast_omega)
+        sub_h = vl.apply_loopcd_hidden(sub_h, h_core_1[idx], self.contrast_omega, **self._cd_kw)
         h_deep = self._run_coda(sub_h, T, sub_cos, sub_sin, {}, {"splitk": True}, None, None, sub_ro, sub_tw,
                                 step, last_kv, last_ro, None)[:, 0]
         p_deep = CodeReadout.probs_of(readout.logits(h_deep, rows_w), col_idx[idx], pad_m[idx])
@@ -1206,6 +1209,11 @@ def parse_varloop_runtime_config(default_v6: bool = False, auto_mode: str = "aut
     workset_suffix = vl.parse_int_env("VARLOOP_WORKSET_SUFFIX", 256 if v6_eff else 192, lo=1)
     workset_topk = vl.parse_int_env("VARLOOP_WORKSET_TOPK", 256 if v6_eff else 128, lo=1)
     workset_coda = vl.parse_bool_env("VARLOOP_WORKSET_CODA", False)
+    if workset_coda:
+        # (the fixed-pass forward ran the Coda over the working set only, the early-exit forward over every token: the
+        # two answered differently)
+        raise ValueError("VARLOOP_WORKSET_CODA=1 is not supported: the early-exit forward always runs the Coda over "
+                         "every token; unset VARLOOP_WORKSET_CODA")
     shared_kv = workset or vl.parse_bool_env("VARLOOP_SHARED_KV", False)
     taps = vl.parse_bool_env("VARLOOP_TAPS", False)
     taps_eta3 = vl.parse_float_env("VARLOOP_TAPS_ETA3", 0.45, lo=0.0, hi=1.0)

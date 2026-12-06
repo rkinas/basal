@@ -553,8 +553,13 @@ class VarLoopForward:
         if not math.isfinite(self.contrast_omega) or self.contrast_omega < 0.0:
             raise ValueError(f"varloop_contrast_omega must be finite and >= 0, got {contrast_omega!r}")
         self._cd_kw = parse_cd_env()
+        if self._cd_kw["cd_ref"] == "prev":
+            raise ValueError("VARLOOP_CD_REF=prev is applied by the Gemma 4 looped graph forward only (--mode fast); the "
+                             "eager looped forward contrasts with pass 1: unset VARLOOP_CD_REF (or set it to first)")
+        if prefix:
+            raise ValueError(f"{model_dir}: the eager looped forward does not read a state prefix both ways (basal.json "
+                             "\"prefix_bidir\"); serve the model with --mode fast on a CUDA GPU")
         self.two_way = dict(two_way) if two_way else None
-        self.prefix = dict(prefix) if prefix else None
         self.types = (list(self.tcfg.layer_types[: len(self.layers)]) if self.is_gemma4
                       else ["full_attention"] * len(self.layers))
         self.window = getattr(self.tcfg, "sliding_window", None) if self.is_gemma4 else None
