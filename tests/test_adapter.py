@@ -66,6 +66,17 @@ def test_both_formats_read_to_the_same_deltas(tmp_path):
     assert adapter_module.identity(rescaled) != mlx.identity
 
 
+def test_mlx_adapter_scale_ignores_alpha_as_mlx_lm_does_since_0_15(tmp_path):
+    """mlx-lm 0.15 and later apply lora_parameters.scale alone and kept writing an unused alpha (16 by default, up to
+    at least 0.21); 0.14 and earlier used scale * alpha / rank with the same keys. basal reads the scale alone, as
+    current mlx-lm loads the adapter, and docs/SERVING.md says how to convert an adapter from 0.14 or earlier."""
+    p = write_adapter(tmp_path / "m", "mlx", deltas(), scale=10.0)
+    cfg = json.loads((p / "adapter_config.json").read_text(encoding="utf-8"))
+    cfg["lora_parameters"]["alpha"] = 16
+    (p / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    assert adapter_module.read(p).scale == 10.0
+
+
 def bf16_llama(path, **save):
     """tiny_llama saved in bfloat16, as the basal models are (fuse_checkpoint keeps each tensor's stored dtype)."""
     tiny_llama(path)

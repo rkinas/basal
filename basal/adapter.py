@@ -4,7 +4,9 @@ under --adapter, fused_copy) for the engines that load weights basal cannot touc
 
 Formats, by the files in the directory:
   mlx-lm  adapter_config.json (fine_tune_type "lora" or absent, lora_parameters.scale) + adapters.safetensors,
-          keys <path>.lora_a [in, r] / <path>.lora_b [r, out]
+          keys <path>.lora_a [in, r] / <path>.lora_b [r, out]. The scale is lora_parameters.scale alone, as mlx-lm
+          0.15 and later apply it; mlx-lm 0.14 and earlier used scale * alpha / rank, and wrote the same keys
+          (later versions kept writing an unused alpha), so such an adapter needs its scale set to that product.
   PEFT    adapter_config.json (peft_type "LORA", r, lora_alpha, use_rslora) + adapter_model.safetensors,
           keys base_model.model.<path>.lora_A.weight [r, in] / .lora_B.weight [out, r]
 

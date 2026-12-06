@@ -411,7 +411,11 @@ benchmarking a GPU.
   "type", "code"}}` (same status codes).
 - **LoRA adapters:** `--adapter DIR` (basal-serve, basal-calibrate, basal-bench) loads a
   LoRA adapter with the model: an mlx-lm directory (`adapter_config.json` + `adapters.safetensors`) or a PEFT one
-  (`adapter_config.json` + `adapter_model.safetensors`; `use_rslora` read, DoRA and per-module ranks refused). Only
+  (`adapter_config.json` + `adapter_model.safetensors`; `use_rslora` read, DoRA and per-module ranks refused). An
+  mlx-lm adapter is merged at its `lora_parameters.scale`, as mlx-lm 0.15 and later apply it. mlx-lm 0.14 and
+  earlier multiplied that scale by `alpha / rank`, and the two cannot be told apart from the file: mlx-lm went on
+  writing an unused `alpha` up to at least 0.21. For an adapter trained with mlx-lm 0.14 or earlier, set
+  `lora_parameters.scale` to `scale × alpha / rank` in its `adapter_config.json`. Only
   the text decoder's layers are merged: a tensor of another tower (a vision or audio encoder's `layers.N`) refuses the
   adapter rather than land in the decoder's layer N. The
   served name is `<model>+<adapter>` unless `--name`; `GET /v1/models` reports `"adapter": "<name>@<hash>"` (sha256
