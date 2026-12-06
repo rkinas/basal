@@ -440,19 +440,23 @@ class EagerBackend(Capable):
                 encs.append((enc, int(ids.shape[0]), n_media))
             if self.g4 is not None:  # the towers once, the prompts' shared prefix (template, media, state) once
                 with self.lock:
-                    feats = self.g4.media_features(encs[0][0])
-                    hid = self.g4.hidden([[e["input_ids"][0].tolist() for e, _, _ in encs]], media=feats)[0]
-                    ps = self._codes(torch.stack(hid).float(), ids_list)
-                    self._mps_release()
+                    try:  # (released also when a forward fails, an out-of-memory error, as run and run_shared do)
+                        feats = self.g4.media_features(encs[0][0])
+                        hid = self.g4.hidden([[e["input_ids"][0].tolist() for e, _, _ in encs]], media=feats)[0]
+                        ps = self._codes(torch.stack(hid).float(), ids_list)
+                    finally:
+                        self._mps_release()
                 return [(p, n, n_media) for p, (_, n, n_media) in zip(ps, encs)]
             out = []
             for (enc, n, n_media), lid in zip(encs, ids_list):
                 x = {k: (v.to(self.dev, self.model.dtype) if v.is_floating_point() else v.to(self.dev))
                      for k, v in enc.items() if isinstance(v, torch.Tensor)}
                 with self.lock:
-                    self._forward(**x, logits_to_keep=1)
-                    p = self._codes(self._head_in[:, -1, :].float(), [lid])[0]
-                    self._mps_release()
+                    try:
+                        self._forward(**x, logits_to_keep=1)
+                        p = self._codes(self._head_in[:, -1, :].float(), [lid])[0]
+                    finally:
+                        self._mps_release()
                 out.append((p, n, n_media))
             return out
 

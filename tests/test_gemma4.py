@@ -389,3 +389,26 @@ def test_ple_offload_same_answers(tmp_path, monkeypatch):
             for x, y in zip(a, b):
                 assert max(abs(p - q) for p, q in zip(x, y)) < 1e-5
     assert offload_ple(tiny("31b")) == 0  # no per-layer inputs: nothing to move
+
+
+@pytest.mark.parametrize("g4", [True, False])
+def test_run_media_gives_the_mps_cache_back_also_when_a_forward_fails(g4, monkeypatch):
+    """run and run_shared release the MPS allocator's freed blocks in a finally; run_media did it only after a forward
+    that returned, so an out-of-memory error left the cache it grew."""
+    m = tiny_mm(True, 0, 0)
+    be = Stub(m, g4=g4, proc=Proc())
+    calls = []
+    monkeypatch.setattr(be, "_mps_release", lambda: calls.append(1))
+    msgs, lids = [[11, 12, 13]], [[20, 21]]
+    be.run_media(msgs, lids, ["img"], ["aud"], 280)
+    assert calls == [1]
+
+    def oom(*a, **k):
+        raise RuntimeError("out of memory")
+    if g4:
+        monkeypatch.setattr(be.g4, "hidden", oom)
+    else:
+        monkeypatch.setattr(be, "_forward", oom)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        be.run_media(msgs, lids, ["img"], ["aud"], 280)
+    assert calls == [1, 1]
