@@ -147,7 +147,8 @@ class BlockFormat:
         s = b.abs().amax((1, 3)).clamp(min=1e-12) / self.qmax
         v = b / s[:, None, :, None]
         q = (v.round() if self.rounded else v).clamp(-self.qmax, self.qmax).to(self.dtype).view(N, K)
-        return q, s.contiguous()
+        # (row-major, as the GEMM reads it: a transposed weight kept its layout through the element-wise ops)
+        return q.contiguous(), s.contiguous()
 
     def act_quant(self, x):
         """[M, K] -> (values [M, K], fp32 scales [M, K / 128]): each token's 128-feature tile by its own amax. Inside a
@@ -186,7 +187,9 @@ class BlockFormat:
         if not q.is_cuda:
             return reference(q, s, w, ws, dtype)
         self.build()
-        return getattr(torch.ops.basal, self.op)(q, s.contiguous(), w, ws, dtype)
+        # The kernel reads row r of each operand at r * K (and of the scales at r * K / 128): a transposed or sliced one
+        # (act_quant keeps its input's layout) is copied into that layout first; a row-major one passes as it is.
+        return getattr(torch.ops.basal, self.op)(q.contiguous(), s.contiguous(), w.contiguous(), ws.contiguous(), dtype)
 
     def linear(self, x, w, ws, bias=None):
         """x [..., K] through a block-scaled weight of this format -> [..., N] in x's dtype: act_quant + gemm, the

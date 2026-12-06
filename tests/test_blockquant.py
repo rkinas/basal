@@ -1,6 +1,7 @@
 """One block-quantisation core (basal/blockquant.py): --mode fp8 --fp8-scaling block and --mode int8 are two formats of
 it (one Triton GEMM, one layer class, one launch rule), the graph engines merge their projections with one helper, and
-NVFP4's rounding is derived from one e2m1 table that its activation kernel follows too. No GPU needed."""
+NVFP4's rounding is derived from one e2m1 table that its activation kernel follows too. No GPU needed, but for the
+GEMM's reading of transposed operands (skipped without CUDA)."""
 import inspect
 import re
 
@@ -85,3 +86,52 @@ def test_the_activation_kernel_rounds_with_the_same_cuts():
     got = re.findall(r"\(a (>=?) ([0-9.]+)\)\.to\(tl\.int32\)", src)
     assert [(op, float(t)) for op, t in got] == [(">=" if odd else ">", t) for t, odd in nvfp4.CUTS]
     assert f"div_rn(amax, {nvfp4.FP4_MAX})" in src
+
+
+@pytest.mark.parametrize("mod", [fp8block, int8block])
+def test_a_transposed_operand_reaches_the_gemm_as_its_values(mod):
+    """The quantizers keep their input's layout through the element-wise ops: a transposed [3, 128] activation gave
+    values of stride (1, 3) (the review's case; [3, 256] here), while the kernel reads row r at r * K, so it would have read other values. The weights
+    come out of quantize row-major now (packed once), and gemm copies any other operand into the kernel's layout (the
+    CUDA test below); the values are those of a row-major input either way."""
+    f = mod.FORMAT
+    torch.manual_seed(0)
+    x = torch.randn(256, 3).t()  # [3, 256], stride (1, 3)
+    q, s = f.act_quant_ops(x)
+    assert q.stride() == (1, 3)
+    kernel_rows = torch.as_strided(q, q.shape, (q.shape[1], 1), q.storage_offset())  # the kernel's r * K + k
+    assert not torch.equal(kernel_rows.float(), q.float())
+    qc, sc = f.act_quant_ops(x.contiguous())
+    assert torch.equal(q.float(), qc.float()) and torch.equal(s, sc)
+    w = torch.randn(256, 384).t() / 32  # [384, 256], stride (1, 384)
+    wq, ws = f.quantize(w)
+    wc, wsc = f.quantize(w.contiguous())
+    assert wq.is_contiguous() and torch.equal(wq.float(), wc.float()) and torch.equal(ws, wsc)
+    assert torch.equal(f.gemm(q, s, wq, ws, torch.float32), f.gemm(qc, sc, wc, wsc, torch.float32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+@pytest.mark.parametrize("mod", [fp8block, int8block])
+def test_the_gemm_reads_transposed_operands_as_row_major_ones_cuda(mod):
+    """The Triton GEMM on transposed activations, transposed weights and transposed scales: bit for bit the result of
+    the row-major operands (the contiguous control, itself the reference maths within the MMA's rounding)."""
+    from basal.engine import fp8_refused
+    why = fp8_refused() if mod is fp8block else int8block.int8_refused()
+    if why:
+        pytest.skip(why)
+    f = mod.FORMAT
+    torch.manual_seed(0)
+    x = torch.randn(256, 77, device="cuda", dtype=torch.bfloat16).t()  # [77, 256], stride (1, 77)
+    q, s = f.act_quant(x)  # (whatever layout the compiled quantizer gives)
+    qc, sc = f.act_quant(x.contiguous())
+    wc, wsc = f.quantize(torch.randn(384, 256, device="cuda") / 32)
+    control = f.gemm(qc, sc, wc, wsc, torch.float32)
+    assert torch.allclose(control, blockquant.reference(qc, sc, wc, wsc, torch.float32), rtol=2e-3, atol=2e-3)
+
+    def transposed(t):
+        return t.t().contiguous().t()  # the same values, column-major
+    assert not transposed(qc).is_contiguous() and not transposed(wc).is_contiguous()
+    assert torch.equal(f.gemm(q, s, wc, wsc, torch.float32), control)
+    assert torch.equal(f.gemm(transposed(qc), sc, wc, wsc, torch.float32), control)
+    assert torch.equal(f.gemm(qc, sc, transposed(wc), wsc, torch.float32), control)
+    assert torch.equal(f.gemm(transposed(qc), transposed(sc), transposed(wc), transposed(wsc), torch.float32), control)
