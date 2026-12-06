@@ -127,4 +127,5 @@ def test_stand_in_fails_like_llama_cpp_on_the_cpu(monkeypatch, tmp_path):
     be, C = backend(monkeypatch, tmp_path, arch="qwen35", hybrid=True)
     monkeypatch.setattr(be, "N_SEQ", GGUFBackend.N_SEQ)
     be.batch = C.llama_batch_init(be.N_CTX, 0, be.N_SEQ)
-    assert not np.isfinite(be.run_shared([(PROMPTS, [IDS] * len(PROMPTS))])[0]).all()
+    with pytest.raises(RuntimeError, match="non-finite logits"):  # (NaN probabilities before: now an error)
+        be.run_shared([(PROMPTS, [IDS] * len(PROMPTS))])

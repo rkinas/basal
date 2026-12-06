@@ -31,6 +31,7 @@ import functools
 import gc
 import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -828,6 +829,23 @@ def one_way_refused(model_dir, mode):
     how = reading_refused(model_dir)
     return how and (f"{model_dir}: {how}; --mode {mode} reads every prompt one way (causally) and would serve another "
                     "reading than the model's. Serve it with --mode eager, which reads every such model as trained")
+
+
+def code_logprobs(got, ids, engine):
+    """An external engine's log-probabilities of the option codes (got: {code: log-probability} of the codes it
+    returned) -> one per code of ids, for the softmax of the code readout. A code the engine did not return gets -1e9
+    (no mass: an engine that lists its top tokens left it below them). A reply with no code of a finite
+    log-probability, or with a NaN or +inf one, raises RuntimeError: the softmax gave every option the same
+    probability (or NaN), an answer the engine never gave."""
+    vals = [got.get(i) for i in ids]
+    bad = next((v for v in vals if v is not None and (math.isnan(v) or v == math.inf)), None)
+    if bad is not None:
+        raise RuntimeError(f"{engine} returned the log-probability {bad} for an option code: its answer cannot be read")
+    if not any(v is not None and math.isfinite(v) for v in vals):
+        raise RuntimeError(f"{engine} returned no log-probability for any of the {len(ids)} option codes at the answer "
+                           "position: its answer cannot be read (check that it serves this model, with the tokenizer "
+                           "of the model folder)")
+    return [-1e9 if v is None else v for v in vals]
 
 
 def fp8_refused():
@@ -4723,7 +4741,8 @@ class VLLMBackend(Capable):
         res = []
         for o, ids in zip(outs, ids_list):
             lp = o.outputs[0].logprobs[0]
-            x = torch.tensor([lp[i].logprob if i in lp else -1e9 for i in ids], dtype=torch.float32)
+            x = torch.tensor(code_logprobs({i: lp[i].logprob for i in ids if i in lp}, ids, "vLLM"),
+                             dtype=torch.float32)
             res.append((torch.softmax(x, -1).tolist(), o))
         return res
 
@@ -4785,7 +4804,7 @@ class SGLangBackend(Capable):
     def _letters(meta, ids):
         """meta_info["output_token_ids_logprobs"][0] -> logprob per requested id ((logprob, token_id, text) tuples)."""
         got = {int(x[1]): float(x[0]) for x in meta["output_token_ids_logprobs"][0]}
-        return [got.get(i, -1e9) for i in ids]
+        return code_logprobs(got, ids, "SGLang")
 
     def run(self, prompts, ids_list):
         enc = [list(ids) for ids in EagerBackend.encode(self, prompts)]
@@ -5818,6 +5837,9 @@ class GGUFBackend(GraphBackend):
             pr = []
             for m, ids in enumerate(x for k in idx for x in units[k][1]):
                 z = lg[m, list(ids)].astype(np.float64)
+                if np.isnan(z).any() or np.isposinf(z).any() or not np.isfinite(z).any():  # (the softmax gave NaN)
+                    raise RuntimeError(f"llama.cpp returned non-finite logits for the option codes ({z.tolist()}): "
+                                       "its answer cannot be read")
                 e = np.exp(z - z.max())
                 pr.append((e / e.sum()).tolist())
             j = 0
@@ -5850,7 +5872,9 @@ class _HTTPLetters(Capable):
             self.pool = ThreadPoolExecutor(max_workers=parallel)
 
     def _post(self, path, body):
-        """POST with a few retries on dropped connections (an engine restarting or closing an idle keep-alive)."""
+        """POST with a few retries on dropped connections (an engine restarting or closing an idle keep-alive). A read
+        timeout is not retried: the engine has the prompt and is still computing it, and each retry posted it again
+        (up to 4 times, 120 s each)."""
         import time
 
         import httpx
@@ -5859,6 +5883,8 @@ class _HTTPLetters(Capable):
                 r = self.http.post(path, json=body)
                 r.raise_for_status()
                 return r.json()
+            except httpx.ReadTimeout:
+                raise
             except httpx.TransportError:  # connection refused / reset, server disconnected
                 if k == self.RETRIES:
                     raise
@@ -5917,10 +5943,14 @@ class OllamaBackend(_HTTPLetters):
     @staticmethod
     def parse(resp, letters):
         """/api/generate response -> log-probability of each letter text at the first generated position."""
+        if not resp.get("logprobs"):  # (an Ollama without log-probabilities: a bare KeyError before)
+            raise RuntimeError("Ollama returned no log-probabilities (\"logprobs\" of /api/generate): --mode ollama "
+                               "needs an Ollama version that returns them; update Ollama, or serve the GGUF file with "
+                               "--mode gguf or llamacpp")
         first = resp["logprobs"][0]
         got = {x["token"]: float(x["logprob"]) for x in first.get("top_logprobs") or []}
         got.setdefault(first["token"], float(first["logprob"]))
-        return [got.get(t, -1e9) for t in letters]
+        return code_logprobs(got, letters, "Ollama")
 
     def _one(self, prompt, ids):
         if not isinstance(prompt, str):
@@ -5967,7 +5997,7 @@ class LlamaCppBackend(_HTTPLetters):
         first = resp["completion_probabilities"][0]
         got = {int(x["id"]): float(x["logprob"]) for x in first.get("top_logprobs") or []}
         got.setdefault(int(first["id"]), float(first["logprob"]))
-        return [got.get(int(i), -1e9) for i in ids]
+        return code_logprobs(got, [int(i) for i in ids], "llama.cpp")
 
     def _one(self, prompt, ids):
         toks = prompt if not isinstance(prompt, str) else self.tok(prompt, add_special_tokens=False).input_ids

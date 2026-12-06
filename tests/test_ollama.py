@@ -96,3 +96,83 @@ def test_server_modes_registered():
     assert a.ollama_model == "basal:q8_0" and a.calibration == "C.json"
     a = parser().parse_args(["--mode", "gguf", "--gguf", "basal-1.5-mini-Q8_0.gguf"])
     assert a.gguf == "basal-1.5-mini-Q8_0.gguf"
+
+
+def test_ollama_without_logprobs_says_what_to_do():
+    """An Ollama that returns no log-probabilities raised a bare KeyError; now an error naming the cure."""
+    with pytest.raises(RuntimeError, match="update Ollama"):
+        OllamaBackend.parse({"response": "A", "done": True}, ["A", "B"])
+
+
+@pytest.mark.parametrize("parse, codes", [(OllamaBackend.parse, ["A", "B"]), (LlamaCppBackend.parse, [10, 11])])
+def test_a_reply_without_any_option_code_is_an_error_not_a_uniform_answer(parse, codes):
+    """No option code among the engine's top tokens: every code got -1e9 and the softmax gave every option the same
+    probability, an answer the engine never gave. One code missing still gets no mass."""
+    top = [{"token": "x", "id": 50, "logprob": -0.1}, {"token": "y", "id": 51, "logprob": -2.5}]
+    first = {"token": "x", "id": 50, "logprob": -0.1, "top_logprobs": top}
+    resp = {"logprobs": [first], "completion_probabilities": [first]}
+    with pytest.raises(RuntimeError, match="no log-probability for any of the 2 option codes"):
+        parse(resp, codes)
+    first["top_logprobs"] = top + [{"token": "A", "id": 10, "logprob": -3.0}]
+    assert parse(resp, codes) == [-3.0, -1e9]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_a_non_finite_log_probability_is_an_error(bad):
+    top = [{"token": "A", "id": 10, "logprob": bad}, {"token": "B", "id": 11, "logprob": -1.0}]
+    resp = {"completion_probabilities": [{"token": "B", "id": 11, "logprob": -1.0, "top_logprobs": top}]}
+    with pytest.raises(RuntimeError, match="returned the log-probability"):
+        LlamaCppBackend.parse(resp, [10, 11])
+
+
+def test_vllm_and_sglang_read_the_codes_through_the_same_check():
+    from basal.engine import SGLangBackend, code_logprobs
+    assert code_logprobs({3: -0.5, 7: float("-inf")}, [3, 7, 9], "vLLM") == [-0.5, float("-inf"), -1e9]
+    with pytest.raises(RuntimeError, match="SGLang returned no log-probability"):
+        SGLangBackend._letters({"output_token_ids_logprobs": [[(float("-inf"), 3, None)]]}, [3])
+
+
+@pytest.mark.parametrize("bad", [[0.0, float("nan")], [0.0, float("inf")], [float("-inf"), float("-inf")]])
+def test_gguf_refuses_non_finite_logits(bad):
+    """GGUFBackend: NaN logits for the option codes (or +inf, or -inf for all of them) gave NaN probabilities without an
+    error; -inf for some codes still gives them no mass."""
+    import numpy as np
+
+    from basal.engine import GGUFBackend
+    be = GGUFBackend.__new__(GGUFBackend)
+    lg = np.zeros((1, 20), np.float32)
+    be._units = lambda groups: [([[1, 2]], [[10, 11]])]
+    be._decode_chunks = lambda units: [[0]]
+    be._decode = lambda packs, idx: lg
+    be._assemble = lambda groups, units, probs: probs
+    lg[0, 10:12] = bad
+    with pytest.raises(RuntimeError, match="non-finite logits"):
+        be.run_shared([([[1, 2]], [[10, 11]])])
+    lg[0, 10:12] = [0.0, float("-inf")]
+    assert be.run_shared([([[1, 2]], [[10, 11]])]) == [[[1.0, 0.0]]]
+
+
+def test_http_engines_do_not_post_a_prompt_again_after_a_read_timeout(monkeypatch):
+    """A read timeout means the engine has the prompt and is still computing it: posting it again (3 retries of 120 s)
+    only queued more work. Dropped connections are still retried."""
+    import httpx
+    calls = []
+
+    class Http:
+        def __init__(self, exc):
+            self.exc = exc
+
+        def post(self, path, json):
+            calls.append(path)
+            raise self.exc("boom", request=httpx.Request("POST", "http://engine" + path))
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    be = http_stub(LlamaCppBackend, "http://127.0.0.1:9")
+    be.http = Http(httpx.ReadTimeout)
+    with pytest.raises(httpx.ReadTimeout):
+        be._post("/completion", {})
+    assert calls == ["/completion"]
+    calls.clear()
+    be.http = Http(httpx.ConnectError)
+    with pytest.raises(httpx.ConnectError):
+        be._post("/completion", {})
+    assert len(calls) == LlamaCppBackend.RETRIES + 1
