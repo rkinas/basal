@@ -188,10 +188,18 @@ def test_the_parts_sent_and_a_retry_sends_the_same_bytes():
     (b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff\xe0", "image/jpeg"), (b"GIF89a", "image/gif"),
     (b"RIFF\0\0\0\0WEBPVP8 ", "image/webp"), (b"BM", "image/bmp"), (b"II*\0", "image/tiff"),
     (b"RIFF\0\0\0\0WAVEfmt ", "audio/wav"), (b"fLaC", "audio/flac"), (b"OggS", "audio/ogg"), (b"ID3\x04", "audio/mpeg"),
-    (b"\xff\xfb\x90", "audio/mpeg"), (b"\0\0\0\x1cftypavif", "image/avif"), (b"\0\0\0\x18ftypheic", "image/heic"),
-    (b"\0\0\0\x1cftypmif1", "image/heif"), (b"\0\0\0\x20ftypisom", None), (b"\0\0\0\x00junkavif", None)])
+    (b"\xff\xfb\x90", "audio/mpeg")])
 def test_the_type_of_bytes_without_a_name(head, ctype):
     assert C.media_type(None, head + b"\0" * 16) == ctype
+
+
+@pytest.mark.parametrize("brand,ctype", [("avif", "image/avif"), ("avis", "image/avif"), ("heic", "image/heic"),
+                                         ("heix", "image/heic"), ("mif1", "image/heif"), ("isom", None)])
+def test_avif_and_heif_bytes_without_a_name(brand, ctype):
+    """An AVIF or HEIF image (an ISO base media file: the major brand of its "ftyp" box) sent as bytes, which the
+    server takes, raised "its type is not known"; an MP4 video's brand (isom) is still unknown."""
+    assert C.media_type(None, b"\0\0\0\x1cftyp" + brand.encode() + b"\0" * 16) == ctype
+    assert C.media_type(None, b"\0\0\0\x1cjunk" + brand.encode() + b"\0" * 16) is None
 
 
 def test_the_type_from_a_file_name_comes_first():
