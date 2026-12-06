@@ -22,6 +22,7 @@ def test_a_decision_type_with_shared_groups_is_warned():
     rows = [dict(prim="noul", p=[0.99, 0.01], gold=0, group=f"g{i // 3}", family="f") for i in range(900)]
     _, rep = fit(rows, {}, [0.05], min_per_type=10)
     assert rep["types"]["noul"]["fit_groups"] * 3 == rep["types"]["noul"]["n_fit"]
+    assert rep["types"]["noul"]["design_effect"] == 3.0 and rep["types"]["noul"]["icc_use"].startswith("reported only")
     assert any(x.startswith("noul: ") and "(3.0 per group)" in x for x in warnings(rep, [0.05]))
     alone = [dict(r, group=f"g{i}") for i, r in enumerate(rows)]
     assert not [x for x in warnings(fit(alone, {}, [0.05], min_per_type=10)[1], [0.05]) if "per group" in x]
@@ -71,7 +72,8 @@ def test_the_report_names_the_correlation_and_the_independent_count():
     v = rep["verify"]
     assert v["icc"] > 0.2
     w = [x for x in task_warnings(rep) if "per group" in x][0]
-    assert "20.00 times fewer independent decisions" in w and f"ICC {v['icc']:.2f})" in w
+    assert "20.00 times fewer independent decisions" in w and f"reported only: ICC {v['icc']:.2f})" in w
+    assert v["icc_use"].startswith("reported only")
     assert v["design_effect"] == 20.0          # groups of 20: the groups' count, whatever the errors (rho 1)
 
 

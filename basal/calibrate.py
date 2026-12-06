@@ -670,6 +670,9 @@ def levels(cs):
     return out
 
 
+ICC_USE = "reported only: the design effect is the mean group size, whatever the errors"  # (the report's icc_use)
+
+
 def icc(cs, groups):
     """The intraclass correlation of the errors of decisions (confidence, correct) within their groups (one-way ANOVA
     estimator, clipped to [0, 1]): 0 for singleton groups; maximal dependence (1) when it cannot be estimated: one
@@ -1397,7 +1400,8 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
         report["types"][t] = dict(n=len(rs), n_fit=len(rs) - len(cert), n_cert=len(cert),
                                   fit_groups=len({r["group"] for r in fit_t}),
                                   **dict(zip(("icc", "design_effect"),
-                                             design_effect(fitted.cs(fit_t), [r["group"] for r in fit_t]))),
+                                             design_effect(fitted.cs(fit_t), [r["group"] for r in fit_t])),
+                                         icc_use=ICC_USE),
                                   accuracy=float(np.mean([ok for _, ok in served(rs, {})])),
                                   T_shipped=shipped_T.get(t), T=temps.get(t), source=source.get(t, "default 1.0"),
                                   ece_shipped=ece(shipped.cs(cert)), ece=ece(fitted.cs(cert)))
@@ -1573,8 +1577,8 @@ def fit_tasks(rows, targets, shipped=None):
         rho, deff = design_effect(cf, [r["group"] for r in rs if not is_cert(r["group"])])
         deff_c = design_effect_of([r["group"] for r in rs if is_cert(r["group"])])
         e = dict(n=len(rs), n_fit=len(cf), n_cert=len(cc), accuracy=float(np.mean([r["ok"] for r in rs])),
-                 fit_groups=len({r["group"] for r in rs if not is_cert(r["group"])}), icc=rho, design_effect=deff,
-                 method=METHOD, targets={})
+                 fit_groups=len({r["group"] for r in rs if not is_cert(r["group"])}), icc=rho, icc_use=ICC_USE,
+                 design_effect=deff, method=METHOD, targets={})
         for risk in targets:
             old = ((shipped or {}).get(t) or {}).get(str(float(risk)))
             if old is not None:
@@ -1716,14 +1720,14 @@ def task_table(report):
 
 
 def clustered(name, n_fit, groups, rho=None, deff=None):
-    """The note of a type or task with more FIT decisions than groups (None when each group has one): how strongly
-    how much the bound discounts them, and how strongly their errors go together within a group."""
+    """The note of a type or task with more FIT decisions than groups (None when each group has one): how much the
+    bound discounts them, and how strongly their errors go together within a group (reported only)."""
     if not groups or n_fit <= groups:
         return None
     head = f"{name}: {n_fit} FIT decisions in {groups} groups ({n_fit / groups:.1f} per group)"
     return (head + f": the bound counts them as {deff or n_fit / groups:.2f} times fewer independent decisions, as if a "
-            f"group's were right or wrong together (the correlation of their errors within a group: ICC "
-            f"{rho or 0:.2f}); certifying a target takes more labelled groups, not more decisions per group")
+            f"group's were right or wrong together (the correlation of their errors within a group, reported only: "
+            f"ICC {rho or 0:.2f}); certifying a target takes more labelled groups, not more decisions per group")
 
 
 def task_warnings(report, dropped=()):
