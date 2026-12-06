@@ -4077,10 +4077,20 @@ class Server:
         return {j: (branches[j][2], o) for j, o in zip(redo, o2)}, n_tok, n_media
 
     def reread_branches(self, qs, branches, redo):
-        """--reread: the branches redo (indices) in the state_twice layout -> (branches, their prompt tokens)."""
-        again = [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], list(branches[j][2]), "state_twice")
-                 for j in redo]
-        return again, self.encode(again)[0]
+        """--reread: the branches redo (indices) in the state_twice layout -> (the indices whose prompts fit the
+        context, their branches, their prompt tokens). The state comes twice, so a branch whose first prompt fit can
+        be over the context here: it keeps its first answer (it was sent to the engine over the context)."""
+        def build(js):
+            return [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], list(branches[j][2]), "state_twice")
+                    for j in js]
+        again = build(redo)
+        n_tok, longest = self.encode(again)
+        limit = getattr(self, "context", None)
+        if limit and max(longest, default=0) > limit[0]:  # (rare: built again without them, for their token count)
+            redo = [j for j, n in zip(redo, longest) if n <= limit[0]]
+            again = build(redo)
+            n_tok = self.encode(again)[0] if again else 0
+        return redo, again, n_tok
 
     async def reread_pass(self, qs, branches, outs, longest, pol, lane, big=False):
         """--reread T: the single-branch choice and yes / no questions of a request whose longest prompt has at most
@@ -4091,7 +4101,9 @@ class Server:
         redo = self.to_reread(qs, branches, outs)
         if not redo:
             return {}, 0
-        again, n_tok = await self.in_prep(big, self.reread_branches, qs, branches, redo)
+        redo, again, n_tok = await self.in_prep(big, self.reread_branches, qs, branches, redo)
+        if not again:
+            return {}, 0
         o2 = await self.ask(again, pol, None, lane)  # (no state-cache cut: the state comes twice)
         return {j: (b2[2], o) for j, b2, o in zip(redo, again, o2)}, n_tok
 

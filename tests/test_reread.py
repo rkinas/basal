@@ -158,3 +158,26 @@ def test_image_reread_reads_every_option_order_of_orders_auto():
     a = run(srv, body)["answers"]["x"]
     assert reads == [(280, 1), (280, 1), (1120, 2)]  # order 1, the reversed order, then both again at 1120 tokens
     assert list(a["probabilities"].values()) == pytest.approx([0.5, 0.5], abs=1e-6)
+
+
+def test_a_reread_over_the_context_keeps_the_first_answer():
+    """The second read repeats the state, so its prompt is longer than the first: a request whose first prompts fit
+    the context exactly sent the engine prompts over it on the reread. A question whose second prompt does not fit
+    keeps its first answer; one whose second prompt fits is read again (the stub's prompts: x 221 and 284 tokens, y
+    340 and 403, under a context of 340)."""
+    srv = server(0.9)
+    sent, probs = [], srv.pos_probs
+
+    def spy(prompt, ids):
+        sent.append(len(prompt))
+        return probs(prompt, ids)
+    srv.pos_probs = spy
+    long_q = {"type": "noul", "instructions": "q-yn czy na czas? " + "bardzo długie pytanie " * 6}
+    body = {"state": BODY["state"], "questions": {"x": BODY["questions"]["x"], "y": long_q}}
+    first = run(server(None), body)
+    srv.context = (first["usage"]["longest_prompt_tokens"], "the stub's context")
+    out = run(srv, body)
+    assert max(sent) <= srv.context[0] == 340
+    assert out["answers"]["x"].get("reread") and "reread" not in out["answers"]["y"]
+    assert out["answers"]["y"]["probabilities"] == first["answers"]["y"]["probabilities"]
+    assert out["usage"]["reread_branches"] == 1
