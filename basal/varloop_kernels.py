@@ -17,10 +17,14 @@
 Every Triton op is registered via torch.library.triton_op on CUDA (zero torch.compile graph breaks, CUDA-graph
 capturable, deterministic fixed tiles) and has an exact PyTorch fallback on CPU / MPS.
 """
+import threading
+
 import torch
 import torch.nn.functional as F
 
 _OPS = []
+_BUILD = threading.Lock()  # (prepare builds the ops once, in one thread)
+_BUILD_ERROR = []  # (the first build's failure: a second build would only find its ops registered already)
 
 
 def _rms_unit_ref(x, eps):
@@ -944,7 +948,16 @@ def prepare():
             import triton  # noqa: F401
         except ImportError:
             return False
-        _OPS.extend(_build())
+        with _BUILD:
+            if _BUILD_ERROR:
+                raise RuntimeError(f"the VarLoop Triton kernels failed to build: {_BUILD_ERROR[0]!r} (restart the "
+                                   "server once the cause is fixed)") from _BUILD_ERROR[0]
+            if not _OPS:
+                try:
+                    _OPS.extend(_build())
+                except Exception as exc:
+                    _BUILD_ERROR.append(exc)
+                    raise
     return bool(_OPS)
 
 

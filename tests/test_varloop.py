@@ -923,6 +923,53 @@ def test_kernels_without_triton_run_their_reference(monkeypatch):
     assert torch.equal(got.as_subclass(torch.Tensor), vk.attn512_twoway(q, k, k, 0.125))
 
 
+@pytest.mark.parametrize("module", ["varloop_kernels", "attn512"])
+def test_kernel_build_runs_once_and_its_failure_stays_named(monkeypatch, module):
+    """prepare() built the Triton ops whenever none were built yet: two threads could both build, and a build that
+    failed part way left some ops registered, so every later call failed with "already registered" instead of the
+    first error. The build now runs once, under a lock, and a failure is raised again by name. (A stand-in build that
+    takes a while and registers one op: the second registration raises, as torch.library does.)"""
+    import importlib
+    import sys
+    import threading
+    import time
+    import types
+
+    mod = importlib.import_module(f"basal.{module}")
+    built, registered = [], set()
+
+    def build(fail=False):
+        built.append(1)
+        time.sleep(0.05)
+        if "op" in registered:
+            raise RuntimeError("Tried to register an operator (basal::op) ... already registered")
+        registered.add("op")
+        if fail:
+            raise RuntimeError("the first build failed here")
+        return ["op"]
+    ops = "_OPS" if module == "varloop_kernels" else "_KERNEL"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setitem(sys.modules, "triton", types.ModuleType("triton"))
+    monkeypatch.setattr(mod, ops, [])
+    monkeypatch.setattr(mod, "_BUILD_ERROR", [], raising=False)
+    monkeypatch.setattr(mod, "_build", build)
+    threads = [threading.Thread(target=mod.prepare) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(built) == 1 and getattr(mod, ops)  # (built once, by one of the four)
+
+    registered.clear()
+    built.clear()
+    monkeypatch.setattr(mod, ops, [])
+    monkeypatch.setattr(mod, "_build", lambda: build(fail=True))
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="the first build failed here"):
+            mod.prepare()
+    assert len(built) == 1
+
+
 def test_row_kernels_refuse_operands_they_would_read_past(monkeypatch):
     """The CUDA row kernels read every operand as [M, D] rows (a weight as D values) with no broadcasting, where the
     PyTorch reference broadcasts: a smaller anchor or weight was read past its end. The wrappers raise before the

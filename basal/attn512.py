@@ -10,10 +10,14 @@ longest rows of the causal triangle start first. Grouped key / value heads (one 
 On an H100, against flex with 32 x 32 tiles (bf16, causal, 16k / 32k tokens): 1.92 / 2.22x for mini's global layers (8
 query / 2 key heads), 1.62 / 1.58x for 1.1-max's (16 / 1), 1.60 / 1.55x for ultra's (32 / 4); the error against exact
 fp32 attention the same as flex's. Its tiles need 200+ KB of shared memory per block: Hopper (sm_90) only."""
+import threading
+
 import torch
 
 CONFIG = dict(BLOCK_M=128, BLOCK_N=64, DSPLIT=2, num_warps=8, num_stages=1)
 _KERNEL = []
+_BUILD = threading.Lock()  # (prepare builds the op once, in one thread)
+_BUILD_ERROR = []  # (the first build's failure: a second build would only find the op registered already)
 
 
 def available():
@@ -117,7 +121,16 @@ def _build():
 def prepare():
     """Build the op before any layer is compiled (a compiled layer must find it registered)."""
     if not _KERNEL:
-        _KERNEL.append(_build())
+        with _BUILD:
+            if _BUILD_ERROR:
+                raise RuntimeError(f"the attn512 Triton kernel failed to build: {_BUILD_ERROR[0]!r} (restart the "
+                                   "server once the cause is fixed)") from _BUILD_ERROR[0]
+            if not _KERNEL:
+                try:
+                    _KERNEL.append(_build())
+                except Exception as exc:
+                    _BUILD_ERROR.append(exc)
+                    raise
 
 
 def attention(q, k, v, scale=1.0):
