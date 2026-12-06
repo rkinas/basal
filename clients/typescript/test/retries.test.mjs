@@ -325,3 +325,17 @@ describe("failOpen", () => {
     assert.equal(seen.length, 3);
   });
 });
+
+describe("redirects (real sockets: Node's own fetch)", () => {
+  test("a 307 to another server is not followed: the state and the key stay here, and failOpen does not answer", async () => {
+    const elsewhere = await stub(OK);
+    const moved = await stub({ status: 307, headers: { location: `${elsewhere.url}/v1/systemone` }, body: "" });
+    let opened = 0;
+    const b = new Basal({ url: moved.url, apiKey: "secret-key", headers: { "x-api-key": "secret-key" },
+      failOpen: () => (opened++, { q: null }) });
+    await assert.rejects(b.yesNo("the state", "Late?"), (e) => e instanceof BasalError && e.status === 307);
+    assert.equal(moved.seen.length, 1);
+    assert.equal(elsewhere.seen.length, 0);  // (fetch's default re-sent the POST, its state and key, and took the answer)
+    assert.equal(opened, 0);
+  });
+});

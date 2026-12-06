@@ -32,9 +32,12 @@ describe("headers", () => {
     await client.health();
     for (const { headers } of sent) {
       assert.equal(headers.get("authorization"), "Bearer k1");
-      assert.equal(headers.get("content-type"), "application/json; charset=utf-8");
       assert.equal(headers.get("x-request-id"), "r1");
     }
+    // a Content-Type with the JSON body only: on a GET it made every browser call a CORS preflight
+    assert.equal(sent[0].headers.get("content-type"), "application/json; charset=utf-8");
+    assert.equal(sent[1].init.method, "GET");
+    assert.equal(sent[1].headers.get("content-type"), null);
   });
 
   test("without apiKey the Authorization given is sent once; a multipart request leaves Content-Type to fetch", async () => {
@@ -122,6 +125,32 @@ describe("errors", () => {
     assert.equal(await new Basal({ fetch: answering(502, "bad gateway"), failOpen }).yesNo("s", "Late?"), null);
     assert.equal(await new Basal({ fetch: answering(200, "{}"), failOpen }).yesNo("s", "Late?"), null);
     assert.equal(opened, 2);
+  });
+
+  test("redirects are never followed; a browser's opaque redirect does not fail open either", async () => {
+    const inits = [];
+    const opaque = async (url, init) => (inits.push(init),
+      { type: "opaqueredirect", status: 0, headers: new Headers(), text: async () => "" });
+    let opened = 0;
+    await assert.rejects(new Basal({ fetch: opaque, failOpen: () => (opened++, { q: null }) }).yesNo("s", "Late?"),
+      (e) => e instanceof BasalError && e.status === 0 && /redirect/.test(e.message) && !e.retryable);
+    assert.equal(opened, 0);
+    assert.equal(inits[0].redirect, "manual");
+  });
+
+  test("a URL that is not http(s) is refused when the client is made, not answered by failOpen", () => {
+    for (const url of ["not a url", "127.0.0.1:8000", "ftp://h", "localhost"])
+      assert.throws(() => new Basal({ url, failOpen: () => ({}) }), (e) => e instanceof TypeError && /url:/.test(e.message));
+    for (const url of ["http://basal", "https://basal.example/api/", "http://[::1]:8000"]) new Basal({ url });
+  });
+
+  test("a noul answer whose noul is not a probability is a server error, which failOpen answers", async () => {
+    for (const noul of [null, "0.9", true, 1.5, -0.1]) {
+      const f = async () => new Response(JSON.stringify({ answers: { q: { type: "noul", noul } } }));
+      await assert.rejects(new Basal({ fetch: f }).yesNo("s", "Late?"),
+        (e) => e instanceof BasalError && e.kind === "server" && e.status === 200 && /not a probability/.test(e.message));
+      assert.equal(await new Basal({ fetch: f, failOpen: () => ({ q: null }) }).yesNo("s", "Late?"), null);
+    }
   });
 });
 

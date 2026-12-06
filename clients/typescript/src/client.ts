@@ -68,7 +68,12 @@ export interface BasalOptions {
 export function complete<A>(answer: A): A {
   const a = answer as unknown as Partial<NoulAnswer> | null;
   if (a && typeof a === "object" && a.type === "noul" && a.probabilities === undefined && a.noul !== undefined) {
-    const p = Number(a.noul);
+    // a noul that is no probability (null, text, outside 0..1) is the server's error, which failOpen answers: null
+    // became Number(null) = 0, a certain "no" the server never gave
+    const p = a.noul as unknown;
+    if (typeof p !== "number" || !(p >= 0 && p <= 1))
+      throw new BasalError("server", `a noul answer whose noul is not a probability between 0 and 1: ${JSON.stringify(p)}`,
+        { status: 200 });
     return { ...a, probabilities: { true: p, false: 1 - p }, confidence: Math.max(p, 1 - p) } as unknown as A;
   }
   return answer;
@@ -274,6 +279,20 @@ function checkFailOpen(f: unknown, what: string): void {
     throw new TypeError(`${what}: a function (error, questions) => answers, not ${String(f)}`);
 }
 
+/** The server's URL, refused when the client is made unless it is an http(s) URL (relative to the page's in a
+ *  browser): a malformed one failed every call as a network error, retried and answered by failOpen, as Python's
+ *  client raises at once. */
+function checkUrl(url: string): void {
+  let u: URL | undefined;
+  try {
+    u = new URL(url, (globalThis as { location?: { href?: string } }).location?.href);
+  } catch {
+    u = undefined;
+  }
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:"))
+    throw new TypeError(`url: ${JSON.stringify(url)} is not an http:// or https:// URL (e.g. http://127.0.0.1:8000)`);
+}
+
 /** C: the options the client was made with, as written (`new Basal({ failOpen })`): with a failOpen function the
  *  decision methods' answers may be null and without a trace (types.ts MayFailOpen). */
 export class Basal<C extends BasalOptions = {}> {
@@ -290,6 +309,7 @@ export class Basal<C extends BasalOptions = {}> {
   constructor(options: C = {} as C) {
     this.origin = (options.url ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
     this.url = `${this.origin}/v1/systemone`;
+    checkUrl(this.origin);
     this.timeoutMs = timeoutMs(options.timeout ?? 60);
     const retries = options.retries ?? 0;
     if (!Number.isInteger(retries) || retries < 0) throw new RangeError(`retries: an integer >= 0, not ${String(retries)}`);
@@ -301,7 +321,8 @@ export class Basal<C extends BasalOptions = {}> {
     this.backoff = backoff;
     this.failOpen = options.failOpen || undefined;
     // names in lower case, as fetch's Headers keeps them: a "Content-Type" or "Authorization" given in another case
-    // replaces the client's own instead of being sent next to it ("application/json, application/json")
+    // replaces the client's own instead of being sent next to it ("application/json, application/json"); sent with a
+    // JSON body only (attempt)
     this.headers = { "content-type": "application/json" };
     for (const [k, v] of Object.entries(options.headers ?? {})) this.headers[k.toLowerCase()] = v;
     if (options.apiKey) this.headers["authorization"] = `Bearer ${options.apiKey}`;
@@ -349,15 +370,20 @@ export class Basal<C extends BasalOptions = {}> {
     };
     let r: Response;
     let text: string;
-    const multipart = body instanceof Multipart;  // (its Content-Type, with the boundary, is fetch's)
+    // a multipart body's Content-Type, with the boundary, is fetch's; a GET has no body, and a Content-Type on it made
+    // every browser call a CORS preflight
+    const ownType = typeof body === "string";
     try {  // the body too: it can stall or break after the headers came
       r = await this.fetchImpl(`${this.origin}${path}`, {
         method,
-        headers: multipart
-          ? Object.fromEntries(Object.entries(this.headers).filter(([k]) => k.toLowerCase() !== "content-type"))
-          : this.headers,
+        headers: ownType
+          ? this.headers
+          : Object.fromEntries(Object.entries(this.headers).filter(([k]) => k.toLowerCase() !== "content-type")),
         body: body instanceof Multipart ? body.form() : body,
         signal: sig,
+        // never followed: fetch's default re-sent the state and the key (Authorization, x-api-key) to wherever a 307
+        // pointed, and took that server's answer; a redirect is a BasalError that does not fail open (failsOpen)
+        redirect: "manual",
       });
       text = await r.text();
     } catch (e) {
@@ -367,6 +393,9 @@ export class Basal<C extends BasalOptions = {}> {
     } finally {
       clear();
     }
+    if (r.type === "opaqueredirect")  // (a browser's redirect, whose status and Location it hides: status 0)
+      throw new BasalError("server", "the server answered with a redirect, which the client does not follow: give the " +
+        "server's own URL", { status: 0 });
     if (r.status !== 200) throw errorFromResponse(r.status, text, retryAfterOf(r.headers?.get("retry-after")));
     try {
       return JSON.parse(text);

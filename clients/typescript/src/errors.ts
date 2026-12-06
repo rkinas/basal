@@ -58,9 +58,10 @@ export class BasalError extends Error {
 
 /** True for the errors `failOpen` answers: the server's or the network's (HTTP 429 and 5xx, a response that is not
  *  JSON, a timeout, a network error). A request the server refuses as it is (422, 401 / 403, other 4xx) must change,
- *  so it still throws, as does a redirect fetch did not follow (3xx: the URL is not the server's). */
+ *  so it still throws, as does a redirect, which the client never follows (3xx, or status 0: a browser's opaque
+ *  redirect; the URL is not the server's). */
 export function failsOpen(e: BasalError): boolean {
-  return e.status === undefined || e.status === 429 || e.status >= 500 || e.status < 300;
+  return e.status === undefined || e.status === 429 || e.status >= 500 || (e.status >= 100 && e.status < 300);
 }
 
 /** A Retry-After header in seconds (a number of seconds or an HTTP date; never below 0), undefined without a valid
