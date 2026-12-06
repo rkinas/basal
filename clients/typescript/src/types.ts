@@ -497,6 +497,8 @@ export interface Health {
   queued: number;
   /** A server with a long lane (--long-lane, basal 2.8): the requests among running and queued in that lane. */
   long?: { running: number; queued: number };
+  /** basal 3.0.5: requests whose body is still arriving (each holds a --max-requests place, at most 60 s). */
+  reading?: number;
   /** Fields a newer server adds. */
   [field: string]: unknown;
 }
@@ -538,6 +540,9 @@ export interface Capabilities {
     response_cache: { max_bytes: number; ttl_s: number } | null;
     [field: string]: unknown;
   };
+  /** The state cache (--state-cache-gb, basal 3.0): its budget, and its disk tier's (--state-cache-dir; null without
+   *  one); null when the server runs without a state cache. Optional: a server through basal-router may leave it out. */
+  state_cache?: { budget_bytes: number; disk: { budget_bytes: number } | null } | null;
   /** Through basal-router: the router's own limits and options, which apply first. */
   router?: RouterCapabilities;
   [field: string]: unknown;

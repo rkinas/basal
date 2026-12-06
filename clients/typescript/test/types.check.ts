@@ -36,6 +36,12 @@ async function check(b: Basal) {
   const set: string[] | undefined = r.c?.answer_set;
   const p: number | undefined = r.y?.probabilities.true;
   void [choice, set, p];
+  // the state cache of GET /v1/capabilities and the bodies still arriving of GET /health are typed (3.0.5)
+  const served = await b.capabilities();
+  const budget: number | undefined = served.state_cache?.budget_bytes;
+  const disk: number | null | undefined = served.state_cache?.disk && served.state_cache.disk.budget_bytes;
+  const reading: number | undefined = (await b.health()).reading;
+  void [budget, disk, reading];
   // a multi answer has a threshold only with objective "threshold" (else objective and expected_score)
   // @ts-expect-error threshold may be absent
   const th: number = r.m!.threshold;

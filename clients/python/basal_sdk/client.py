@@ -741,7 +741,8 @@ class Basal(_Client):
         "errors" (["request", "per_question"]), "media_upload" (["base64", "multipart"] on a server with media, so
         files= works)) and "limits" ("max_branches", "max_body_bytes", "max_prompt_bytes", "max_requests",
         "request_timeout_s", "rank_max_candidates", "context_tokens", "max_depth", "decisions_max_questions",
-        "response_cache": {"max_bytes", "ttl_s"} or None). Through basal-router also "router": its own limits and
+        "response_cache": {"max_bytes", "ttl_s"} or None) and "state_cache" ({"budget_bytes", "disk": {"budget_bytes"}
+        or None}, or None without a state cache). Through basal-router also "router": its own limits and
         options, which apply first ("replicas", "ready", "max_requests", "max_requests_per_key", "max_body_bytes",
         "api_keys", "replica_timeout_s", "load_factor", "prefix_affinity", "state_holders", "cascade_levels",
         "blend_models", "fallback", "routes"). docs/API.md has an example."""

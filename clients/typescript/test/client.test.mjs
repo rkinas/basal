@@ -128,7 +128,7 @@ describe("decide against basal-serve", () => {
     const [m] = await b.models();
     assert.equal(m.name, "basal-stub");
     assert.equal(m.mode, "eager");
-    assert.deepEqual(await b.health(), { status: "ok", running: 0, queued: 0 });
+    assert.deepEqual(await b.health(), { status: "ok", running: 0, queued: 0, reading: 0 });
   });
 
   test("capabilities", async () => {
@@ -137,6 +137,7 @@ describe("decide against basal-serve", () => {
     assert.ok(c.question_types.includes("extract") && c.endpoints.includes("/v1/capabilities"));
     assert.equal(c.options.min, 2);
     assert.ok(c.request.max_error.length > 0);  // (the stub's calibration certifies thresholds)
+    assert.ok("state_cache" in c && c.state_cache === null);  // (typed since 3.0.5: the stub runs without one)
   });
 });
 
