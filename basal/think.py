@@ -92,6 +92,9 @@ class Sidecar:
         self.key = secrets.token_urlsafe(32)
         env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         env["VLLM_API_KEY"] = self.key
+        bin_dir = os.path.dirname(python or sys.executable)  # (its venv's tools first, as the chat server's: the
+        if bin_dir:  # ninja of FlashInfer's and Triton's builds, when --think-python is another venv's)
+            env["PATH"] = bin_dir + os.pathsep + env.get("PATH", "")
         self.log_file = open(log, "ab")  # (vLLM's output; closed with the sidecar)
         self.proc = subprocess.Popen(cmd, stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
                                      start_new_session=hasattr(os, "killpg"), preexec_fn=_death_signal())
@@ -387,6 +390,15 @@ def _tokens(text):
     return v
 
 
+def _fraction(text):
+    """argparse type: a number above 0 and below 1 (float() alone takes "nan", "inf", 0 and 5, which vLLM refused only
+    after basal-serve had started it)."""
+    v = float(text)
+    if not 0 < v < 1:
+        raise argparse.ArgumentTypeError(f"{text!r}: give a share of the GPU's memory above 0 and below 1")
+    return v
+
+
 def add_think_args(ap):
     g = ap.add_argument_group("think mode (experimental, opt-in)")
     g.add_argument("--think", choices=["off", "auto"], default="off",
@@ -402,8 +414,9 @@ def add_think_args(ap):
                    help="Python with vLLM for the reasoning server (default: this one)")
     g.add_argument("--think-url", dest="think_url", default=None, type=server_url,
                    help="a running vLLM OpenAI server instead of starting one (served as 'base', the adapter as 'think')")
-    g.add_argument("--think-memory", dest="think_memory", type=float, default=0.3, help="vLLM GPU memory fraction")
-    g.add_argument("--think-max-len", dest="think_max_len", type=int, default=8192, help="vLLM context")
+    g.add_argument("--think-memory", dest="think_memory", type=_fraction, default=0.3,
+                   help="vLLM GPU memory fraction, above 0 and below 1")
+    g.add_argument("--think-max-len", dest="think_max_len", type=positive, default=8192, help="vLLM context")
     g.add_argument("--think-log", dest="think_log", default="basal-think-vllm.log", help="the vLLM server's log")
 
 

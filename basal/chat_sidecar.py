@@ -41,6 +41,7 @@ from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 
 from .auth import env_certs, proxied, server_url
+from .cli import positive
 from .disconnect import CLIENT_GONE, until_disconnect
 from .signals import end_group, on_hard_exit
 
@@ -78,7 +79,7 @@ def add_chat_args(ap):
                    help="a running OpenAI-compatible chat server instead of starting one (it serves --chat-name)")
     g.add_argument("--chat-gpu-memory", dest="chat_gpu_memory", type=float, default=0.3,
                    help="the chat server's share of the GPU's memory (vLLM --gpu-memory-utilization)")
-    g.add_argument("--chat-max-len", dest="chat_max_len", type=int, default=8192, help="the chat server's context")
+    g.add_argument("--chat-max-len", dest="chat_max_len", type=positive, default=8192, help="the chat server's context")
     g.add_argument("--chat-vllm-args", dest="chat_vllm_args", default="",
                    help="more arguments for vllm serve, as one string, e.g. \"--enable-auto-tool-choice "
                         "--tool-call-parser NAME --reasoning-parser NAME\"; the next argument is always its value, "
@@ -152,7 +153,11 @@ def chat_model(a, model_dir=None):
         return a.chat_model
     if model_dir is not None:
         bj = Path(model_dir) / "basal.json"
-        name = json.loads(bj.read_text(encoding="utf-8")).get("chat_model") if bj.is_file() else None
+        try:
+            meta = json.loads(bj.read_text(encoding="utf-8")) if bj.is_file() else {}
+        except (OSError, ValueError) as e:  # (a raw JSONDecodeError or AttributeError ended the start)
+            raise SystemExit(f"--chat sidecar: cannot read {bj}: {e}; give --chat-model") from None
+        name = meta.get("chat_model") if isinstance(meta, dict) else None
         if name:
             return str(name)
     if a.chat_url and a.chat_name:

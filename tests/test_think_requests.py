@@ -2,6 +2,7 @@
 and task / rank questions do not break the think pass, whatever the request's think; only plain questions think; an
 extract's second round of decisions keeps the request's think. The sidecar's log file is closed with it."""
 import asyncio
+import os
 import re
 import threading
 
@@ -276,3 +277,32 @@ def test_an_open_server_listing_base_on_the_port_is_refused_and_never_sent_the_k
         assert ("/v1/models", None) in seen and all(k is None for _, k in seen)
     finally:
         servers[0].shutdown()
+
+
+@pytest.mark.parametrize("flag,bad", [("--think-memory", "0"), ("--think-memory", "1"), ("--think-memory", "nan"),
+                                      ("--think-memory", "inf"), ("--think-tokens", "0"), ("--think-max-len", "0"),
+                                      ("--chat-max-len", "0")])
+def test_the_think_and_chat_servers_sizes_are_checked_when_parsed(flag, bad, capsys):
+    """--think-memory took nan, inf, 0 or 5, and the token counts 0 or less: vLLM (or the first request) refused them
+    only after basal-serve had started its server."""
+    from basal.server import parser
+    with pytest.raises(SystemExit):
+        parser().parse_args([flag, bad])
+    assert flag in capsys.readouterr().err
+    a = parser().parse_args(["--think-memory", "0.5", "--think-tokens", "1", "--think-max-len", "1", "--chat-max-len", "1"])
+    assert (a.think_memory, a.think_tokens, a.think_max_len, a.chat_max_len) == (0.5, 1, 1, 1)
+
+
+def test_the_think_server_gets_its_pythons_tools_first_on_its_path(tmp_path, monkeypatch):
+    """--think-python of another venv: its tools (the ninja of FlashInfer's and Triton's builds) were not on the vLLM
+    server's PATH, as they are for the chat server's."""
+    seen = {}
+
+    class Proc:
+        def __init__(self, cmd, env=None, **_):
+            seen.update(env)
+    monkeypatch.setattr(T.subprocess, "Popen", Proc)
+    monkeypatch.setattr(T.atexit, "register", lambda f: None)
+    monkeypatch.setattr(T, "on_hard_exit", lambda f: None)
+    T.Sidecar("model", python=str(tmp_path / "venv" / "bin" / "python"), log=str(tmp_path / "vllm.log"))
+    assert seen["PATH"].split(os.pathsep)[0] == str(tmp_path / "venv" / "bin")

@@ -874,3 +874,17 @@ def test_the_clients_of_the_chat_and_think_servers_are_closed_when_the_server_st
         return made
     made = asyncio.run(go())
     assert all(c.is_closed for c in made) and chat.http is None and think.http is None
+
+
+@pytest.mark.parametrize("text", ["{not json", "[1, 2]", "﻿﻿"])
+def test_a_models_unreadable_basal_json_ends_the_chat_start_with_what_to_do(tmp_path, text):
+    """A malformed basal.json in the served model made the chat start end in a raw JSONDecodeError or AttributeError
+    (a list has no .get). It now says which file and to give --chat-model."""
+    (tmp_path / "basal.json").write_text(text, encoding="utf-8")
+    a = args("--chat", "sidecar")
+    if text == "[1, 2]":  # (read, but no chat model in it)
+        with pytest.raises(SystemExit, match="--chat-model"):
+            cs.chat_model(a, tmp_path)
+    else:
+        with pytest.raises(SystemExit, match=r"cannot read .*basal\.json.*--chat-model"):
+            cs.chat_model(a, tmp_path)
