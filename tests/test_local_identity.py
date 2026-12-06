@@ -89,3 +89,27 @@ def test_basal_calibrate_records_the_files_of_a_local_folder(tmp_path, monkeypat
     main([str(rows), "--from-rows", "--out", str(again)])
     for out in (first, again):
         assert json.loads(out.read_text(encoding="utf-8"))["fitted_on"]["model_content"] == model_content_id(md)
+
+
+def test_the_model_is_read_once_however_many_of_its_digests_are_asked_for(tmp_path, monkeypatch):
+    """Not a bug (SF-K-07): GET /v1/models' model_content and model_weights (and the --log-decisions / --decision-rules
+    entry at start-up) each list the model's files with their sha256, but a file's digest is kept by its identity
+    (device, inode, size, mtime, ctime: file_identity._digest's cache), so the model's bytes are read once per process,
+    at start-up's model_content; the other digests only stat the files. A file that changes is read again."""
+    import basal.file_identity as fi
+    from basal.server import content_of, model_weights_id, weights_of
+    md = folder(tmp_path / "m", b"w" * 4096)
+    reads = []
+    real = open
+
+    def counting(path, mode="r", *a, **k):
+        if "b" in mode and str(path).endswith("model.safetensors"):
+            reads.append(path)
+        return real(path, mode, *a, **k)
+    monkeypatch.setattr(fi, "open", counting, raising=False)
+    fi._digest.cache_clear()
+    start = model_content_id(md)  # (Server.__init__'s model_content)
+    srv = SimpleNamespace(md=md, kind="eager")
+    assert content_of(srv) == weights_of(srv) == model_weights_id(md) == start and len(reads) == 1
+    (md / "model.safetensors").write_bytes(b"v" * 4096)
+    assert model_content_id(md) != start and len(reads) == 2
