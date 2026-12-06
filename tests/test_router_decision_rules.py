@@ -296,3 +296,81 @@ def test_the_routers_ask_if_reads_a_choice_key_given_as_a_number_or_null_as_basa
     assert not R.gates_pass({"c": one}, {"c": ["2"]})
     assert R.gates_pass({"c": none}, {"c": ["null"]}) and not R.gates_pass({"c": none}, {"c": ["b"]})
     assert R.gates_pass({"c": {"type": "choice", "choice": "b"}}, {"c": ["b"]})
+
+
+def keyed_replica(tmp_path, name="c", rules=RULES):
+    """A replica with --api-keys (test_router.KEY) that serves rules (RULES)."""
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    from test_router import KEY
+
+    from basal.auth import ApiKeys, protect
+    path = tmp_path / f"keys-{name}.json"
+    path.write_text(json.dumps({"keys": [{"name": name, "sha256": hashlib.sha256(KEY.encode()).hexdigest()}]}))
+
+    async def health(_):
+        return JSONResponse({"status": "ok"})
+
+    async def models(_):
+        return JSONResponse({"models": [{"name": "m", "decision_rules": rules}]})
+
+    async def decide(request):
+        qs = (await request.json())["questions"]
+        return JSONResponse({"model": "m", "answers": {q: {"type": "noul", "noul": 0.3} for q in qs}})
+    return protect(Starlette(routes=[Route("/health", health), Route("/v1/models", models),
+                                     Route("/v1/systemone", decide, methods=["POST"])]), ApiKeys(path))
+
+
+def test_rules_read_with_one_clients_key_are_not_answered_to_a_request_without_one(tmp_path):
+    """SF-H-05.1: a router without --api-keys kept the rules it read with a valid key for each replica, so a later
+    request with no key or a wrong one was answered from them: 422 rules_mismatch (the replicas' rules differ) instead
+    of the replicas' 401. They are kept per key now; a request that matches passes the same with a valid key."""
+    from test_router import KEY, Hosts
+    other = {"id": "rules-2", "sha256": "2" * 64, "experimental": True, "rules": {}}
+    rt = R.Router([A, B], transport=Hosts({"a": keyed_replica(tmp_path), "b": keyed_replica(tmp_path, "b", other)}))
+    with TestClient(R.app(rt, poll_s=60)) as c:
+        asyncio.run(rt.poll())
+        good = c.post("/v1/systemone", json=SELECTS, headers={"X-API-Key": KEY})
+        none = c.post("/v1/systemone", json=SELECTS)
+        wrong = c.post("/v1/systemone", json=SELECTS, headers={"Authorization": "Bearer bsl_wrong"})
+        again = c.post("/v1/systemone", json=SELECTS, headers={"X-API-Key": KEY})
+    assert good.status_code == again.status_code == 422 and good.json()["decision_rules_code"] == "rules_mismatch"
+    assert none.status_code == wrong.status_code == 401 and none.json()["code"] == "UNAUTHORIZED"
+    rt = R.Router([A], transport=Hosts({"a": keyed_replica(tmp_path)}))
+    with TestClient(R.app(rt, poll_s=60)) as c:
+        asyncio.run(rt.poll())
+        codes = [c.post("/v1/systemone", json=SELECTS, headers=h).status_code for h in ({"X-API-Key": KEY}, {})]
+    assert codes == [200, 401]
+
+
+@pytest.mark.parametrize("kw", [{"levels": [([B], 0.9)]}, {"blend": [([B], 1.0)]},
+                                {"fallback": {"url": C, "model": "llm", "below": 0.5}}])
+def test_a_request_without_a_key_learns_nothing_of_the_routers_setup(tmp_path, kw):
+    """SF-H-05.1: under --escalate, --blend or --fallback a request that selects a rule was answered 422
+    unsupported_routing (naming the router's flags) before any replica saw its key. Its key is checked first now."""
+    from test_router import KEY, Hosts
+    rt = R.Router([A], transport=Hosts({"a": keyed_replica(tmp_path), "b": keyed_replica(tmp_path, "b")}), **kw)
+    with TestClient(R.app(rt, poll_s=60)) as c:
+        asyncio.run(rt.poll())
+        none = c.post("/v1/systemone", json=SELECTS)
+        good = c.post("/v1/systemone", json=SELECTS, headers={"X-API-Key": KEY})
+    assert none.status_code == 401 and "decision_rules_code" not in none.json()
+    assert good.status_code == 422 and good.json()["decision_rules_code"] == "unsupported_routing"
+
+
+def test_route_compares_the_rules_of_the_requests_own_pool_only():
+    """SF-H-05.2: under --route the rules of every replica of every pool were compared, so two scripts' models, each
+    with its own rules file, refused every request that selects a rule (rules_mismatch). The request's own pool is
+    compared now; a pool whose replicas disagree is still refused."""
+    D = "http://d"
+    other = {"id": "rules-2", "sha256": "2" * 64, "experimental": True, "rules": {}}
+    seen = []
+    rt = R.Router([A], transport=replicas({A: RULES, B: other, C: other, D: RULES}, seen),
+                  routes={"cyrillic": [B, C], "greek": [B, D]})
+    latin, cyrillic, greek = run(rt, [SELECTS, dict(SELECTS, state="Документ"), dict(SELECTS, state="Έγγραφο")])
+    assert latin.status_code == cyrillic.status_code == 200
+    assert greek.status_code == 422 and greek.json()["decision_rules_code"] == "rules_mismatch"
+    posts = [s[1] for s in seen if s[0] == "POST" and s[3]]
+    assert len(posts) == 2 and posts[0] == A and posts[1] in (B, C)  # (the greek request reached no replica)

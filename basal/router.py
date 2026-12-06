@@ -517,6 +517,7 @@ def fallback_parse(data, n):
     return LETTERS.index(ans["answer"]), probs, "answered"
 
 
+RULES_KEYS = 64  # the clients' keys whose reading of a replica's decision rules is kept (Router.rules_of)
 KEY_HEADERS = ("authorization", "x-api-key")  # a client's API key, as basal-serve --api-keys reads it
 # a replica's response headers the client gets with its answer: when to retry (a 429 / 503), why a key was refused, a
 # response-cache hit; and, for a response relayed as it comes (a chat completion), the ones that say how to read it
@@ -770,10 +771,15 @@ class Router:
             return await self._send("main", path, body, headers, key, relayed=relayed,
                                     stream=path == "/v1/chat/completions")
         only = None  # (a request that selects a decision rule: the replicas whose rules were read for it)
+        pool, sc = "main", None
+        if any(name.startswith("script:") for name in self.rings):  # --route (its pool: before the rules are read)
+            sc = script_of(req.get("state")) if req is not None else None
+            if sc is not None and f"script:{sc}" in self.rings:
+                pool = f"script:{sc}"
         selecting = path in DECIDING and selects_rule(req if req is not None else
                                                       request_part(body, headers.get("content-type")))
         if selecting:
-            why, only = await self.rules_refused(headers)
+            why, only = await self.rules_refused(headers, pool)
             if isinstance(why, Denied):
                 if relayed is not None:
                     relayed.update(why.headers)
@@ -786,12 +792,8 @@ class Router:
                 or getattr(self, "certificate", None) is not None or any(k.startswith("script:") for k in self.rings)):
             why = "multipart cannot be evaluated under the configured router policy; send JSON with inline media"
             return 422, json.dumps(error_object(path, 422, why, "INVALID_REQUEST")).encode(), "application/json"
-        pool = "main"
-        if any(name.startswith("script:") for name in self.rings):  # --route
-            sc = script_of(req.get("state")) if req is not None else None
-            if sc is not None:
-                self.scripts[sc] = self.scripts.get(sc, 0) + 1
-                pool = f"script:{sc}" if f"script:{sc}" in self.rings else pool
+        if sc is not None:
+            self.scripts[sc] = self.scripts.get(sc, 0) + 1
         status, content, ctype = await self._send(pool, path, body, headers, key, only, relayed)
         if status == 200 and req is not None and (self.levels or self.blends or self.fallback):
             if relayed is not None:  # (the response the client gets is the router's, not this replica's)
@@ -1096,12 +1098,15 @@ class Router:
 
     async def rules_of(self, r, headers):
         """Replica r's decision rules: its GET /v1/models entry's "decision_rules" (None: none loaded), read once per
-        readiness generation; UNREAD when the entry has no such field (a basal-serve before 3.0) or cannot be read;
-        Denied when the replica refuses the request's key (401 / 403)."""
+        readiness generation and set of key headers (one read with a client's key was answered from then on to a
+        request without one, which the replica would refuse); UNREAD when the entry has no such field (a basal-serve
+        before 3.0) or cannot be read; Denied when the replica refuses the request's key (401 / 403)."""
         gen = self.gen.get(r, 0)
+        kd = hashlib.sha256(repr(sorted((k.lower(), v) for k, v in headers.items()
+                                        if k.lower() in KEY_HEADERS)).encode()).digest()
         cached = self.rules.get(r)
-        if cached is not None and cached[0] == gen:
-            return cached[1]
+        if cached is not None and cached[0] == gen and kd in cached[1]:
+            return cached[1][kd]
         try:
             resp = await self.client.get(r + "/v1/models", timeout=10, headers=headers)
             if resp.status_code in (401, 403):  # (the client's key: never kept, the next request has its own)
@@ -1111,25 +1116,33 @@ class Router:
             return UNREAD
         if not isinstance(entry, dict) or "decision_rules" not in entry:
             return UNREAD
-        if self.gen.get(r, 0) == gen:  # (kept only for the generation it was read in)
-            self.rules[r] = (gen, entry["decision_rules"])
+        if self.gen.get(r, 0) == gen:  # (kept only for the generation and the key it was read with; a few keys)
+            keys = cached[1] if cached is not None and cached[0] == gen and len(cached[1]) < RULES_KEYS else {}
+            self.rules[r] = (gen, {**keys, kd: entry["decision_rules"]})
         return entry["decision_rules"]
 
-    async def rules_refused(self, headers):
+    async def rules_refused(self, headers, pool="main"):
         """For a request whose questions select a decision rule -> (why it is refused here: (decision_rules_code,
         message), or None to pass it on, or the Denied of a replica that refused its key; the replicas it may go to).
         Never under --blend, --escalate or --fallback, which replace a plain answer (its decision would no longer be
-        the rule's on the probabilities it gives); otherwise only when every ready replica reports the same decision
-        rules (the same file's id and sha256, or none), so it is decided alike whichever replica it reaches. It goes
-        only to the replicas whose rules were read for it and that stayed ready meanwhile (one that became ready during
-        the reading is checked by the next request)."""
+        the rule's on the probabilities it gives); otherwise only when every ready replica of its pool (--route: its
+        script's; every pool's were compared, so two scripts' models with their own rules refused every such request)
+        reports the same decision rules (the same file's id and sha256, or none), so it is decided alike whichever
+        replica it reaches. It goes only to the replicas whose rules were read for it and that stayed ready meanwhile
+        (one that became ready during the reading is checked by the next request). A key a replica refuses is refused
+        first (401 / 403), also under --escalate, --blend or --fallback: a request without a key learnt the router's
+        setup or the replicas' rules."""
+        ask = {k: v for k, v in headers.items() if k not in ("content-type", "content-length")}
         if self.levels or self.blends or self.fallback:
+            first = next((r for r in sorted(self.pools.get(pool) or self.replicas) if r in self.ready), None)
+            block = await self.rules_of(first, ask) if first is not None else None
+            if isinstance(block, Denied):
+                return block, None
             what = ", ".join(f for f, on in (("--escalate", self.levels), ("--blend", self.blends),
                                               ("--fallback", self.fallback)) if on)
             return ("unsupported_routing", f"decision rules are not applied through a router with {what}, which "
                                            "replaces answers: send the request to a router without them"), None
-        gens = {r: self.gen.get(r, 0) for r in sorted(self.replicas) if r in self.ready}
-        ask = {k: v for k, v in headers.items() if k not in ("content-type", "content-length")}
+        gens = {r: self.gen.get(r, 0) for r in sorted(self.pools.get(pool) or self.replicas) if r in self.ready}
         got = await asyncio.gather(*(self.rules_of(r, ask) for r in gens))
         seen = set()
         for r, block in zip(gens, got):
