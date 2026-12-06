@@ -9,6 +9,19 @@ description = "Inference engine for basal: fast, calibrated typed decisions (cho
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.10"
+keywords = ["llm", "inference", "classification", "calibration", "decisions", "polish"]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Natural Language :: English",
+  "Natural Language :: Polish",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]  # (no license classifier: the license is the SPDX expression above, PEP 639)
 dependencies = [
   # the Python client (basal_sdk; basal.client, basal.presets and basal.adapters are its modules), released with the
   # engine at one version. In this tree it is clients/python, a uv workspace member (below)

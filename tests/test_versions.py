@@ -131,3 +131,17 @@ def test_npm_pack_builds_the_typescript_client_first():
     first (prepack), so a package packed from a fresh clone is not empty (the release workflow builds it too)."""
     package = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))
     assert package["scripts"]["prepack"] == "npm run build" and "dist" in package["files"]
+
+
+def test_the_typescript_client_s_node_floor_is_the_one_ci_runs():
+    """package.json's engines floor (Node >= 18.17) is a claim CI checks: the test-typescript job runs the client's
+    edge checks on exactly that Node, and the README names it, with the TypeScript its types need."""
+    package = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))
+    floor = re.fullmatch(r">=(\d+\.\d+)", package["engines"]["node"])[1]
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    job = ci[ci.index("\n  test-typescript:"):]
+    job = job[:job.find("\n  test-", 1) if job.find("\n  test-", 1) > 0 else len(job)]
+    m = re.search(r'node-version: "(\d+\.\d+)\.0"\n\s+- run: node --version && node test/edge_smoke\.mjs', job)
+    assert m and m[1] == floor, (floor, m and m[1])
+    readme = (ROOT / "clients" / "typescript" / "README.md").read_text(encoding="utf-8")
+    assert f"Node >= {floor}" in readme and "TypeScript 5.0 or newer" in readme

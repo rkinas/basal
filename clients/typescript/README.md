@@ -8,6 +8,7 @@ with types for every question type and answer. It covers less than the Python cl
 type, `decision()`, a client-wide `lang` and the agent-framework adapters) are not in it.
 
 - Web APIs only, no runtime dependencies: Node >= 18.17, Cloudflare Workers, Deno, Bun and browsers (below).
+- Its types (`dist/*.d.ts`) need TypeScript 5.0 or newer: they use `const` type parameters.
 - Types for questions, answers (`choice`, `noul`, `score`, `multi`, `act`, `tool`), answer sets, abstain, `ask_if`,
   images, usage and errors. `decide()` returns answers typed by the question's `type`.
 - On npm from basal 3.0.0, at the version of the basal release it belongs to:
@@ -192,7 +193,10 @@ to know the answer they expect. `test/retries.test.mjs` runs the timeouts, retri
 `test/edge.test.mjs` checks that `dist/` imports only its own modules and runs `test/edge_checks.mjs` (every call
 path, with no server) in a Node whose own globals throw when the client reads them, in one without
 `AbortSignal.any` / `AbortSignal.timeout`, and under Deno and Bun when they are installed (`DENO=...`, `BUN=...` give
-their paths). `deno run test/edge_smoke.mjs` and `bun test/edge_smoke.mjs` run the same checks by hand. `python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
+their paths). `deno run test/edge_smoke.mjs` and `bun test/edge_smoke.mjs` run the same checks by hand, as does
+`node test/edge_smoke.mjs`. `npm test` needs Node 21 or newer (it gives `node --test` a glob); CI runs it on Node 22,
+and the edge checks on Node 18.17, the package's floor (its `node --test` cannot run the test files themselves).
+`python scripts/ts_presets.py` writes `src/presets.ts` and `test/presets_fixture.json`
 from `clients/python/basal_sdk/presets.py`: the fixture holds the Python presets and the answers of its `lang_of`, `guard` and `route` on
 shared cases, which these tests compare `langOf`, `guard` and `route` with. A Python test
 (`tests/test_ts_presets.py`) fails when a change of `basal_sdk/presets.py` has not been regenerated into both files.

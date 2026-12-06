@@ -10,6 +10,19 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]  # copies of the repository's (tests/test_versions.py)
 requires-python = ">=3.10"
+keywords = ["llm", "client", "classification", "calibration", "decisions", "polish"]
+classifiers = [
+  "Intended Audience :: Developers",
+  "Natural Language :: English",
+  "Natural Language :: Polish",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]  # (no license classifier: the license is the SPDX expression above, PEP 639)
 dependencies = ["httpx>=0.28"]
 
 [project.optional-dependencies]

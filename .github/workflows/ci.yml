@@ -173,7 +173,7 @@ jobs:
           python-version: "3.13"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
-          node-version: "22"  # npm test passes a glob to node --test (Node 21+); the package itself needs 18.17
+          node-version: "22"  # npm test passes a glob to node --test (Node 21+); the package's floor is checked below
       # the gate runs uv.lock's versions (floating ones run nightly: nightly.yml), with the CPU build of uv.lock's torch:
       # on Linux uv.lock pulls ~86 nvidia CUDA wheels (several GB) that no CPU test needs
       - run: uv venv
@@ -187,3 +187,12 @@ jobs:
         working-directory: clients/typescript
         env:
           BASAL_PYTHON: ${{ github.workspace }}/.venv/bin/python
+      # the package's floor (package.json engines: Node >= 18.17, the first 18.x with AbortSignal.any), whose
+      # node --test cannot run the test files themselves: the client's edge checks (test/edge_checks.mjs, every call
+      # path through a fetch of its own, no server) on the dist/ npm test built (tests/test_versions.py keeps this
+      # version the floor)
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "18.17.0"
+      - run: node --version && node test/edge_smoke.mjs
+        working-directory: clients/typescript
