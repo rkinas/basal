@@ -266,3 +266,33 @@ def test_a_page_of_an_allowed_hosts_name_on_another_port_or_scheme_is_another_si
     assert post({"host": "basal.lan", "origin": "https://basal.lan"})[0] == 200
     assert post({"host": "basal.lan:8000", "origin": "http://basal.lan:9000"})[0] == 403
     assert post({"host": "basal.lan:8000", "origin": "http://localhost:3000"})[0] == 200
+
+
+def test_a_plain_http_page_of_the_host_is_not_the_site_of_a_server_on_https():
+    """SF-H-01.2: _same_origin took the Origin's scheme's default port for both sides, so a server on https took a page
+    of http://its-host (port 80, plain http that anyone on the network can change) for its own. A request on https
+    now needs an https page (or the same explicit port); an http request (a proxy that ends TLS) is read as before."""
+    from basal.auth import _same_origin
+    assert not _same_origin("http://basal.example", "basal.example", "https")
+    assert _same_origin("https://basal.example", "basal.example", "https")
+    assert _same_origin("http://basal.example:8443", "basal.example:8443", "https")
+    assert _same_origin("https://basal.example", "basal.example", "http")  # (behind a proxy that ends TLS)
+    assert _same_origin("http://basal.example", "basal.example", "http")
+    assert not _same_origin("ws://basal.example", "basal.example", "http")
+    calls = []
+    a = parser().parse_args(["--mode", "eager", "--host", "0.0.0.0"])
+    eng = Engine()
+    real = eng.run_shared
+    eng.run_shared = lambda groups, policy=None: calls.append(1) or real(groups, policy)
+    srv = AppServer(eng)
+    app = served_app(srv, a)
+
+    async def go(origin):
+        worker = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://basal.example") as c:
+                return (await c.post("/v1/systemone", json=BODY, headers={"origin": origin})).status_code
+        finally:
+            worker.cancel()
+    assert [asyncio.run(go(o)) for o in ("http://basal.example", "https://basal.example")] == [403, 200]
+    assert len(calls) == 1

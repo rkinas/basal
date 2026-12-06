@@ -276,14 +276,21 @@ def _host_of(value):
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")  # methods a page of another site may send without the Origin check (hosts None)
 
 
-def _same_origin(origin, host):
+def _same_origin(origin, host, scheme=None):
     """Whether a page's Origin ("http://basal.lan:8000") names the host the request itself names (its Host header
-    "basal.lan:8000"; a default port may be left out of either): a page of the server's own site."""
+    "basal.lan:8000"; a default port may be left out of either): a page of the server's own site. scheme: the request's
+    own (ASGI's); a server that serves https itself takes no http page of its host's port 80 for its own (a page on
+    plain http, which anyone on the network can change, made it act). Behind a proxy that ends TLS and does not say so
+    (X-Forwarded-Proto) the request is http, and an https page of the host passes as before."""
     from urllib.parse import urlsplit
     try:
         o, h = urlsplit(origin), urlsplit("//" + host.strip())
-        default = {"http": 80, "https": 443}.get(o.scheme.lower())
-        return o.hostname is not None and o.hostname == h.hostname and (o.port or default) == (h.port or default)
+        ports = {"http": 80, "https": 443}
+        if o.scheme.lower() not in ports:
+            return False
+        default = ports[o.scheme.lower()]
+        own = ports["https"] if (scheme or "").lower() == "https" else default
+        return o.hostname is not None and o.hostname == h.hostname and (o.port or default) == (h.port or own)
     except ValueError:  # (a port that is no number)
         return False
 
@@ -317,7 +324,7 @@ def host_check(app, hosts, cors_origins=()):
         elif hosts is not None and (not host.strip() or _host_of(host) not in hosts):
             why = f"Host {host!r} is not one this server answers (--allowed-hosts)"
         elif origin and not any_origin and (hosts is not None or scope["method"] not in SAFE_METHODS) \
-                and origin.rstrip("/").lower() not in origins and not _same_origin(origin, host):
+                and origin.rstrip("/").lower() not in origins and not _same_origin(origin, host, scope.get("scheme")):
             try:
                 name = urlsplit(origin).hostname
             except ValueError:
