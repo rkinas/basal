@@ -39,6 +39,8 @@ def reads_request(f):
             raise RequestError(f"missing field {e}") from e
         except ValueError as e:
             raise RequestError(str(e)) from e
+        except OverflowError as e:  # (an integer beyond the largest float, such as 10**400 for a number)
+            raise RequestError(f"invalid request: a number is too large ({e}): send a smaller one") from e
         except (TypeError, AttributeError, IndexError) as e:
             raise RequestError(f"invalid request: {e}") from e
     return read
