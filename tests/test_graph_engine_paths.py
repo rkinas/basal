@@ -2,7 +2,6 @@
 Gemma 4 model's chunked and long roots, the long lane with LlamaGraph, and the paths each forward does not take."""
 from types import SimpleNamespace
 
-import numpy as np
 import pytest
 import torch
 
