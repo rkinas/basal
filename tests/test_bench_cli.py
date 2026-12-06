@@ -135,3 +135,24 @@ def test_main_refuses_a_two_way_model_on_ollama_before_any_engine_is_loaded(fake
     monkeypatch.setattr(bench_module, "build", lambda *a, **k: pytest.fail("an engine was built"))
     with pytest.raises(SystemExit, match=r"basal-bench --modes ollama: .*two-way model .* is served with --mode eager"):
         bench(monkeypatch, "--questions", fake(8), "--modes", "eager", "ollama")
+
+
+def test_an_unknown_mode_stops_before_the_model_is_resolved(fake, monkeypatch):
+    """A mistyped mode was a bare KeyError after the model's download and after the modes before it had run."""
+    monkeypatch.setattr(bench_module, "resolve", lambda *a, **k: pytest.fail("resolved"))
+    with pytest.raises(SystemExit, match=r"basal-bench: unknown --modes fsat fast-exit@ \(see --help"):
+        bench(monkeypatch, "--questions", fake(8), "--modes", "eager", "fsat", "fast-exit@", "gguf@m.gguf", "vllm@x")
+
+
+def test_out_holds_the_rows_measured_before_a_mode_that_fails(fake, tmp_path, monkeypatch):
+    """--out was written only at the very end: a later mode's failure lost the rows of the modes before it."""
+    out = tmp_path / "rows.json"
+
+    def build(mode, *a, **k):
+        if mode == "fast":
+            raise RuntimeError("out of memory")
+        return FakeEngine()
+    monkeypatch.setattr(bench_module, "build", build)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        bench(monkeypatch, "--questions", fake(8), "--lat-n", "2", "--out", str(out), "--modes", "eager", "fast")
+    assert [r["mode"] for r in strict(out.read_text(encoding="utf-8"))] == ["eager"]

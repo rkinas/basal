@@ -38,11 +38,11 @@ MIN_ITEMS = 6  # the latency runs warm up on the first 5 items and time the ones
 
 
 def mode_kind(mode):
-    """The engine kind (server.MODES) a basal-bench mode builds."""
+    """The engine kind (server.MODES) a basal-bench mode builds, "" for a mode basal-bench does not know."""
     if mode == "eager-fp32":
         return "eager"
     if mode.startswith("fast-exit@"):
-        return "exit"
+        return "exit" if mode.split("@", 1)[1] else ""
     if mode == "gguf" or mode.startswith("gguf@"):
         return "gguf"
     if mode in ("tpu", "tpu-fp32"):
@@ -352,6 +352,9 @@ def main():
                     help="mlx modes: mlx-lm's forward (default), basal's own, or pure-Metal kernels (3.0.1)")
     a = ap.parse_args()
     a.modes = a.modes or default_modes(a.model)
+    unknown = [m for m in a.modes if not mode_kind(m)]  # (before the model is resolved: a download)
+    if unknown:
+        raise SystemExit(f"basal-bench: unknown --modes {' '.join(unknown)} (see --help for the modes)")
     adapter = adapter_module.read(a.adapter) if a.adapter else None
     for m in a.modes if adapter else ():  # before anything is loaded
         why = adapter_refused_kind(*MODES.get(m.split("@")[0], ("", None))[:2])
@@ -396,6 +399,9 @@ def main():
             r["agree"] = sum(x == y for x, y in zip(top, ref)) / len(ref)
         rows.append(r)
         print(json.dumps({k: round(v, 3) if isinstance(v, float) else v for k, v in r.items()}), flush=True)
+        if a.out:  # after every mode (whole or not at all): a later mode that fails keeps the rows measured so far
+            Path(a.out).parent.mkdir(parents=True, exist_ok=True)
+            write_json(a.out, rows, indent=1)
         if hasattr(be, "llm"):
             del be.llm
         del be; gc.collect(); reset_memory()
@@ -404,9 +410,6 @@ def main():
         print(f"{r['mode']:<18}{r['lat2_ms']:>9.1f}{r['lat1_ms']:>9.1f}{r['dec_s']:>8.1f}"
               f"{r.get('agree', float('nan')):>8.3f}{r.get('acc', float('nan')):>7.3f}"
               f"{float('nan') if r['mem_gb'] is None else r['mem_gb']:>6.1f}")
-    if a.out:
-        Path(a.out).parent.mkdir(parents=True, exist_ok=True)
-        write_json(a.out, rows, indent=1)
 
 
 if __name__ == "__main__":
