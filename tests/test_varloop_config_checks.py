@@ -76,3 +76,66 @@ def test_llama_graph_exit_contrast_uses_the_start_up_settings(tmp_path, monkeypa
     monkeypatch.delenv("VARLOOP_CD_OUTLIER_THRESH")
     h_after, _, _ = g.forward_with_exit(ids, ro, readout, lids, tau=1.01, compiled=False)
     assert torch.equal(h_after, h_exit)
+
+
+def _graph_backend(model, g, shared, v6v7_op):
+    from basal.engine import GraphBackend
+
+    be = object.__new__(GraphBackend)
+    be._init_packing(torch.device("cpu"), shared=shared)
+    be.model, be.varloop_graph, be.llama, be.gemma, be.llama_flat = model, g, None, None, False
+    be.pb, be.stream, be.softcap, be.head = None, None, g.softcap, model.get_output_embeddings().weight.detach()
+    be._v6v7_op, be.state_cache = v6v7_op, None
+    be.PLAIN_LENS, be.BATCHES, be.TOKEN_BUDGET, be.SHARE_SPLIT_ROOTS = (64, 128), (1, 2, 4), 1 << 20, False
+    be.encode = lambda ps: [list(p) for p in ps]
+    be.tok = type("T", (), {"pad_token_id": 0})()
+    return be
+
+
+def test_looped_early_exit_served_on_the_rows_that_apply_it(tmp_path, monkeypatch):
+    """--varloop-exit-tau on a looped model without a V6/V7 controller: the questions of a request sharing a prefix
+    ran as one shared row, every pass, while a question alone could exit after pass 1. The Gemma 4 looped graph now
+    serves every question on its own plain row (as a V6/V7 operating point); the Llama looped graph keeps sharing (its
+    flat rows exit per question) and turns off the caches, whose rows run every pass."""
+    from basal.engine import looped_exit_rows, v6v7_serving_policy
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    assert looped_exit_rows(vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True), False) is None
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, exit_tau=0.5)
+    assert not g.uses_v6v7_operating_point and g.core_gate is None
+    assert looped_exit_rows(g, False) == "plain"
+    mdl, ml, _, _ = tv._save_varloop_llama(tmp_path, n_layers=4, awaken=True)
+    assert looped_exit_rows(vg.VarLoopLlamaGraph(ml, mdl, num_passes=3, compile=False, exit_tau=0.5), True) == "flat"
+
+    shared, prefix, used, notes = v6v7_serving_policy(False, True, None, False, True, 8, None, "row",
+                                                      state_cache_dir="/x", looped_exit="plain")
+    assert (shared, prefix, used) == (False, False, 0)
+    assert notes == ["basal: note: VarLoop early exit (--varloop-exit-tau) disables prefix sharing, --prefix-cache, "
+                     "--state-cache-gb, --state-cache-dir so every question runs through the same plain path"]
+    shared, prefix, used, notes = v6v7_serving_policy(False, True, None, False, True, 8, None, "row",
+                                                      state_cache_dir="/x", looped_exit="flat")
+    assert (shared, prefix, used) == (True, False, 0) and "--state-cache-gb" in notes[0]
+    assert v6v7_serving_policy(False, True, None, False, False, 0, None, "row", looped_exit="flat")[3] == []
+    assert v6v7_serving_policy(False, True, None, False, False, 0, None, "row")[0] is True  # (no early exit: as before)
+
+    # A request of two questions on one prefix, served with the policy's flags: each question is answered on its own
+    # row by the early-exit forward, as it is alone
+    prefix_ids = list(range(3, 40))
+    qs = [prefix_ids + [50, 51, 52], prefix_ids + [60, 61]]
+    lids = [[4, 14, 24], [4, 14, 24]]
+    be = _graph_backend(model, g, shared=False, v6v7_op=True)
+    units = be._units([(qs, lids)])
+    assert [len(u[1]) for u in units] == [1, 1] and {kind for _, kind in be._forwards(units)} == {"plain"}
+    calls = []
+    real = g.forward_with_exit
+    monkeypatch.setattr(g, "forward_with_exit", lambda *a, **k: calls.append(1) or real(*a, **k))
+    both = be.run_shared([(qs, lids)])[0]
+    alone = [be.run_shared([([q], [x])])[0][0] for q, x in zip(qs, lids)]
+    assert len(calls) == 3
+    for a, b in zip(both, alone):
+        assert torch.allclose(torch.tensor(a), torch.tensor(b), atol=1e-5, rtol=0)
+    # (before: shared, the two questions formed one branched row, which runs every pass without an exit decision)
+    be_shared = _graph_backend(model, g, shared=True, v6v7_op=False)
+    assert {kind for _, kind in be_shared._forwards(be_shared._units([(qs, lids)]))} == {"tree"}

@@ -949,15 +949,36 @@ def state_disk_unused(used, shared):
             "no state is kept on disk")
 
 
+def looped_exit_rows(varloop_graph, flat):
+    """Where a looped model's early exit is decided (GraphBackend._run_shared): None without an early exit; "flat" in
+    the Llama looped graph's flat rows (flat: llama_flat), which decide it per question, branched rows too; "plain" in
+    one-prompt plain rows (the Gemma 4 looped graph). Shared, cached and template-prefix rows run every pass."""
+    if varloop_graph is None or getattr(varloop_graph, "exit_tau", None) is None:
+        return None
+    return "flat" if flat else "plain"
+
+
 def v6v7_serving_policy(v6v7_op, shared, two_way, has_pb, prefix, state_cache_gb, quant, fp8_scaling,
-                        state_cache_dir=None):
+                        state_cache_dir=None, looped_exit=None):
     """Resolve prefix-sharing and state-cache flags for GraphBackend.
 
     V6/V7 operating points (CoreGateHead exit, WorkSet v2, PostCoda Clean CD, Pass-1 confidence guard) must serve
     every question through the same plain path whether alone, grouped on one state, or repeated, so prefix sharing,
-    --prefix-cache, --state-cache-gb, and --state-cache-dir are disabled with one start-up notice.
+    --prefix-cache, --state-cache-gb, and --state-cache-dir are disabled with one start-up notice. A looped model's
+    early exit (looped_exit_rows) is decided in plain and flat rows only: "plain" is served as a V6/V7 operating point;
+    "flat" keeps prefix sharing (its flat rows exit per question) and disables the caches, whose rows run every pass.
     Returns (eff_shared, eff_prefix, used_gb, notices)."""
     eff_shared = bool(shared) and (not two_way or bool(has_pb))
+    if looped_exit == "flat" and not v6v7_op:
+        off = [name for name, on in (("--prefix-cache", prefix and shared), ("--state-cache-gb", state_cache_gb),
+                                     ("--state-cache-dir", state_cache_dir)) if on]
+        notices = [f"basal: note: VarLoop early exit (--varloop-exit-tau) disables {', '.join(off)} so every question "
+                   "decides its own exit"] if off else []
+        return eff_shared, False, 0, notices
+    if looped_exit == "plain" and not v6v7_op:
+        _, _, _, notices = v6v7_serving_policy(True, shared, two_way, has_pb, prefix, state_cache_gb, quant,
+                                               fp8_scaling, state_cache_dir)
+        return False, False, 0, [n.replace("V6/V7 operating point", "early exit (--varloop-exit-tau)") for n in notices]
     if not v6v7_op:
         eff_prefix = bool(prefix) and bool(shared)
         used = state_cache_used(state_cache_gb, quant, fp8_scaling)
@@ -2182,11 +2203,13 @@ class GraphBackend(EagerBackend):
             causal_sdpa(self.model)
             self._llama_init(merge, quant, lean, tree, compile)
         self.resolved_quant = getattr(self.varloop_graph, "resolved_quant", None)
+        looped_exit = looped_exit_rows(self.varloop_graph, flat=self.llama is not None)  # (llama: flat rows, below)
         self._v6v7_op = bool(self.varloop_graph is not None and getattr(self.varloop_graph, "uses_v6v7_operating_point", False))
         self.shared, self.prefix, used, policy_notices = v6v7_serving_policy(
             self._v6v7_op, shared, self.two_way, bool(self.pb), prefix,
-            state_cache_gb, quant, fp8_scaling, state_cache_dir=state_cache_dir,
+            state_cache_gb, quant, fp8_scaling, state_cache_dir=state_cache_dir, looped_exit=looped_exit,
         )
+        self._v6v7_op = self._v6v7_op or looped_exit == "plain"  # (one-prompt rows: _prefix_units)
         self._launch = threading.Lock()
         self._wrows = {}
         if batches == "fine":
