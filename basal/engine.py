@@ -81,12 +81,31 @@ def default_device():
 def serve_on(device):
     """The device an engine serves on; a CUDA device with an index (BASAL_DEVICE=cuda:1, a library caller's) is made
     the current device. The capability checks (attention kernels, the GEMM formats, the prepared engine's record) read
-    the current device: on a host with mixed GPUs they read the one served on. "cuda" (the current device) and
-    other devices are left as they are."""
+    the current device, and the CUDA graph engines place the model there: on a host with mixed GPUs they all use the
+    one asked for. An index beyond the host's GPUs is a ValueError. "cuda" (the current device) and other devices are
+    left as they are."""
     d = torch.device(device)
-    if d.type == "cuda" and d.index is not None and d.index != torch.cuda.current_device():
-        torch.cuda.set_device(d)
+    if d.type == "cuda" and d.index is not None:
+        n = torch.cuda.device_count()
+        if d.index >= n:
+            raise ValueError(f"{device}: this host has {n} CUDA GPU{'' if n == 1 else 's'}"
+                             + (f" (cuda:0 .. cuda:{n - 1})" if n else ""))
+        if d.index != torch.cuda.current_device():
+            torch.cuda.set_device(d)
     return device
+
+
+def pin_basal_device():
+    """At start-up (basal-serve, Server): BASAL_DEVICE naming a numbered CUDA device (cuda:1) is made the current
+    device before anything reads a GPU (serve_on), so every engine, the CUDA graph engines included, and every
+    capability check use that GPU. An index beyond the host's GPUs is a ValueError naming BASAL_DEVICE."""
+    d = os.environ.get("BASAL_DEVICE")
+    if not d:
+        return
+    try:
+        serve_on(d)
+    except (ValueError, RuntimeError) as e:  # (RuntimeError: torch.device of a malformed name)
+        raise ValueError(f"BASAL_DEVICE={d}: {e}") from None
 
 
 def eager_sdpa_kernels(device):

@@ -2659,6 +2659,7 @@ class Server:
     STALL_EXIT = 70  # --stall-exit on: the exit status of a stalled server
 
     def __init__(self, a):
+        pin_device()  # (BASAL_DEVICE=cuda:N, for a Server built without main)
         kind, quant, comp = serve_options(a)  # (every option check that needs no model, before anything is read)
         # --decision-rules (experimental): the file read and validated before any weights are; its inference signature
         # is checked against this server's GET /v1/models entry once the engine and calibration are known
@@ -5751,6 +5752,16 @@ def served_app(srv, a, mcp=None, ui=None):
     return app
 
 
+def pin_device():
+    """BASAL_DEVICE=cuda:N at start-up (engine.pin_basal_device): that GPU made the current device; an index beyond
+    the host's GPUs stops the start with the reason."""
+    from .engine import pin_basal_device
+    try:
+        pin_basal_device()
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+
+
 def parse_cli(argv=None):
     """basal-serve's arguments (default: sys.argv's), with --chat-vllm-args always taking the next argument as its value
     (chat_sidecar.join_values)."""
@@ -5763,6 +5774,7 @@ def main():
     cli.warn_mixed_install()  # basal 2.x next to basal-engine: one line
     exit_on_sigterm()  # SIGTERM (kill, docker stop) runs the exit handlers: the merged adapter copy, the vLLM sidecar
     a = parse_cli()
+    pin_device()  # (BASAL_DEVICE=cuda:N: before default_mode and the other checks read a GPU)
     if a.api_keys and not Path(a.api_keys).is_file():  # the file is re-read while running, so only a warning
         print(f"warning: --api-keys {a.api_keys}: no such file; every request gets 401 until it exists", file=sys.stderr)
     refuse_lean_flex(a.lean, a.tree)  # before default_mode, which resolves the model on CUDA GPUs without FA3

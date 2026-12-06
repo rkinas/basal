@@ -647,6 +647,7 @@ def test_an_eager_engine_on_a_numbered_gpu_makes_it_the_current_device(monkeypat
 
     from basal import engine as eng
     made = []
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "set_device", lambda d: made.append(torch.device(d).index))
     assert eng.serve_on("cuda:1") == "cuda:1" and made == [1]
@@ -670,3 +671,46 @@ def test_a_numbered_gpu_is_the_one_the_capability_checks_read_cuda():
             assert torch.cuda.get_device_capability() == torch.cuda.get_device_capability(i)
     finally:
         torch.cuda.set_device(before)
+
+
+def test_basal_device_naming_a_numbered_gpu_is_made_current_at_start_up_and_one_beyond_the_gpus_refused(monkeypatch):
+    """BASAL_DEVICE=cuda:1 gave the eager engine a device index while the CUDA graph engines (which place the model on
+    the current device) and the capability checks read GPU 0. basal-serve now makes that GPU current at start-up,
+    before anything reads a GPU (Server too, for a library caller); an index beyond the host's GPUs is refused with a
+    message. Unset, "cuda", "cpu" or "mps", nothing changes."""
+    from types import SimpleNamespace
+
+    from basal import cli
+    from basal import engine as eng
+    from basal import server
+    made = []
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda d: made.append(torch.device(d).index))
+    for d in (None, "cuda", "cuda:0", "cpu", "mps"):
+        if d is None:
+            monkeypatch.delenv("BASAL_DEVICE", raising=False)
+        else:
+            monkeypatch.setenv("BASAL_DEVICE", d)
+        eng.pin_basal_device()
+    assert made == []
+
+    class Stop(Exception):
+        pass
+
+    def stop(*a):
+        raise Stop
+    monkeypatch.setattr(cli, "warn_mixed_install", lambda: None)
+    monkeypatch.setattr(server, "exit_on_sigterm", lambda: None)
+    monkeypatch.setattr(server, "parse_cli", lambda: SimpleNamespace(api_keys=None, lean=None, tree=None))
+    monkeypatch.setattr(server, "refuse_lean_flex", stop)  # (the first check after the device: main stops there)
+    monkeypatch.setenv("BASAL_DEVICE", "cuda:1")
+    with pytest.raises(Stop):
+        server.main()
+    assert made == [1]
+    monkeypatch.setenv("BASAL_DEVICE", "cuda:2")
+    with pytest.raises(SystemExit, match=r"BASAL_DEVICE=cuda:2: .*this host has 2 CUDA GPUs \(cuda:0 .. cuda:1\)"):
+        server.main()
+    with pytest.raises(SystemExit, match="BASAL_DEVICE=cuda:2"):
+        server.Server(SimpleNamespace())
+    assert made == [1]
