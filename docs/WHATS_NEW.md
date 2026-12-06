@@ -150,7 +150,8 @@ engine and when; most of them are under [answers that change](#answers-that-chan
 ### Changes that need action
 
 - basal-serve listens on 127.0.0.1 by default (it listened on every interface); pass `--host 0.0.0.0`, with
-  `--api-keys`, to serve other machines. The Docker image is unchanged.
+  `--api-keys`, to serve other machines. A local reverse proxy that passes its public Host needs `--allowed-hosts`.
+  The Docker image is unchanged.
 
 ### Answers that change
 

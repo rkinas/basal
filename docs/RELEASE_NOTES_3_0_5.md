@@ -36,7 +36,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 - **Looped Gemma 4 long and chunked roots:** a looped Gemma 4 model without a V6/V7 controller, with prefix sharing or the state cache, read chunked roots, roots longer than the largest CUDA graph and continued cached states with its base model, without the loop (3.0.3 too). They now run the loop.
 - **External engines' empty replies:** a vLLM, SGLang, Ollama, llama.cpp or GGUF reply with none of the option codes, or with a NaN or infinite value, is an error naming the engine instead of a uniform or NaN answer.
 - **`--mode tpu` in bf16:** every RMSNorm rounds to bf16 as transformers does, so bf16 answers on TPU move by rounding; fp32 is unchanged.
-- **Security:** an Origin check on every bind refuses cross-site browser requests that change state (403), and basal-serve warns at start-up when it listens on a network address without `--api-keys`. The default `--host` is unchanged.
+- **Security:** an Origin check on every bind refuses cross-site browser requests that change state (403), and basal-serve warns at start-up when it listens on a network address without `--api-keys`; it now listens on 127.0.0.1 by default.
 - **`basal-run`:** it refuses to start when a file it would write is its input (also through a symlink or hard link), and takes a lock per output, so a second run on the same output stops before it writes anything.
 - **MLX and Metal on Apple Silicon:** on M3 and later Macs, `--mlx-forward metal` now computes the attention of requests packed into one engine call of 1,025 to 2,048 tokens as M1 and M2 Macs do, so those answers move in the last bits. Short suffix rows that MLX read with unfused bf16 attention now take MLX's full attention kernel, or basal's zero-copy kernel on the Metal forward; no request basal-serve builds reaches that case.
 - **Grouped calibration:** new basal-calibrate runs assume that the errors within a group are fully correlated, so one more error never certifies more. Such runs certify the same levels or fewer; decisions whose errors are independent need a `group` of their own per question. The shipped calibration files are unchanged.
@@ -49,6 +49,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 
 `pip install -U "basal-engine[fp8]"`. Nothing else is needed; these happen once, or only where they apply:
 
+- **basal-serve listens on 127.0.0.1 by default** (it listened on every interface): pass `--host 0.0.0.0`, with `--api-keys`, to serve other machines. The Docker image is unchanged.
 - **`--state-cache-dir` state files are computed again once:** their signature now covers more settings.
 - **HTTP 500 bodies carry a request id** ("internal server error (request id …)") instead of the error's text. The server's log keeps the text and the traceback, with the request id.
 - **`basal-bench --modes mlx` on a two-way model** (such as basal-3.0-mini-MLX-8bit) needs `--mlx-forward metal`.
