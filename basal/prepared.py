@@ -148,17 +148,30 @@ def trusted(repo):
     return "*" in owners or str(repo).split("/")[0] in owners
 
 
+def ships(repo, model_dir, revision, fields):
+    """Whether a Hugging Face repository holds prepared kernels for these fields: in its snapshot, or on the Hub (one
+    metadata request, nothing downloaded; offline or unreachable: False)."""
+    k = key(fields)
+    if (Path(model_dir) / "prepared" / k / "manifest.json").exists():
+        return True
+    try:
+        from huggingface_hub import file_exists
+        return bool(file_exists(repo, f"prepared/{k}/manifest.json", revision=revision))
+    except Exception:  # (offline, no network, no such repository)
+        return False
+
+
 def startup(model_dir, fields, spec="auto", model=None, revision=None):
     """basal-serve's prepared start-up -> what was loaded (load), or None: the directory locate finds, else with spec
     "auto" and a Hugging Face model (`model` not a local path) the one fetched from its repository. A Hugging Face
-    model of an untrusted publisher (trusted) loads neither: only the user cache. A given path that holds none for these
-    fields stops the start."""
+    model of an untrusted publisher (trusted) loads neither: only the user cache, with one line when its repository
+    ships kernels for these fields (ships). A given path that holds none for these fields stops the start."""
     hub = spec == "auto" and model is not None and not Path(model).exists()
     if hub and not trusted(model):
         d = locate(None, fields, str(cache_root() / key(fields)))  # (basal-prepare's own, on this machine)
-        if d is None:
-            print(f"basal: prepared kernels of {model} not loaded: its publisher is not trusted "
-                  f"(BASAL_PREPARED_TRUST={str(model).split('/')[0]} trusts it)", flush=True)
+        if d is None and ships(model, model_dir, revision, fields):  # (not for every model of another publisher)
+            print(f"basal: prepared kernels of {model} not loaded: compiled kernels run as code, and its publisher is "
+                  f"not trusted (BASAL_PREPARED_TRUST={str(model).split('/')[0]} trusts it)", flush=True)
         return load(d) if d is not None else None
     d = locate(model_dir, fields, spec)
     if d is None and hub:

@@ -413,6 +413,35 @@ def test_only_trusted_publishers_kernels_load_from_the_hub(tmp_path, monkeypatch
     assert prepared.startup(snap, f, "auto", "someone/x", "main")["dir"] == str(own)
 
 
+def test_the_untrusted_publisher_line_is_printed_only_when_the_repository_ships_kernels(tmp_path, monkeypatch, capsys):
+    """The "not trusted (BASAL_PREPARED_TRUST=... trusts it)" line was printed for every model of another publisher,
+    with or without prepared kernels: a nudge to trust a publisher for nothing. It is printed only when the repository
+    holds kernels for this key (one metadata request; nothing is downloaded from an untrusted repository)."""
+    import huggingface_hub
+    monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
+    monkeypatch.delenv("BASAL_PREPARED_TRUST", raising=False)
+    snap = model(tmp_path / "snap")  # (no prepared/ in the snapshot: a download leaves it out)
+    f = prepared.key_fields(snap, "fast", env=ENV)
+    path = f"prepared/{prepared.key(f)}/manifest.json"
+    on_hub, asked = set(), []
+
+    def file_exists(repo, filename, revision=None, **kw):
+        asked.append((repo, filename, revision))
+        return (repo, filename) in on_hub
+    monkeypatch.setattr(huggingface_hub, "file_exists", file_exists)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **kw: pytest.fail("downloaded"))
+    assert prepared.startup(snap, f, "auto", "someone/x", "main") is None
+    assert "not trusted" not in capsys.readouterr().out and asked == [("someone/x", path, "main")]
+    on_hub.add(("someone/x", path))
+    assert prepared.startup(snap, f, "auto", "someone/x", "main") is None
+    assert "not trusted (BASAL_PREPARED_TRUST=someone trusts it)" in capsys.readouterr().out
+
+    def offline(*a, **kw):
+        raise OSError("offline")
+    monkeypatch.setattr(huggingface_hub, "file_exists", offline)
+    assert prepared.startup(snap, f, "auto", "someone/x", "main") is None
+    assert "not trusted" not in capsys.readouterr().out
+
 @pytest.fixture(autouse=True)
 def _restore_recheck(monkeypatch):
     """load() wraps torch's CachingAutotuner.recheck_autotune_cache (own_autotune_cache): each test gets it back."""
