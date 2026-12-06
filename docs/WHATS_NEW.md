@@ -325,6 +325,10 @@ Each refusal names what to use instead.
   with one warning.
 - basal-router never sends replica or health traffic through HTTP_PROXY / ALL_PROXY, and the `--fallback` LLM goes
   through it only on another host; basal-mcp follows the same rule.
+- Think mode, the Ollama and llama.cpp server backends, `basal-calibrate --url`, basal-fit-decisions, basal-loadtest,
+  basal-run and basal-selfcheck reach a server on this machine (localhost, 127.0.0.0/8, ::1) directly: HTTP_PROXY /
+  ALL_PROXY apply only to another host. A `--chat-url` anywhere in 127.0.0.0/8 or on *.localhost is reached directly
+  too.
 - basal-router relays chat completions event by event and passes on Retry-After, WWW-Authenticate, x-basal-cache and
   Cache-Control (plus Content-Type and Content-Encoding on streams).
 - basal-router sends a request once more when the replica closed its keep-alive connection, and `/v1/models` and
