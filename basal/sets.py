@@ -115,10 +115,11 @@ def select(probs, objective="threshold", threshold=0.5, min=None, max=None, excl
         sel = [k for k in order if probs[k] >= threshold]
         if max is not None:
             sel = sel[: int(max)]
-        if min is not None and len(sel) < int(min):
+        forced = min is not None and len(sel) < int(min)
+        if forced:
             sel = order[: int(min)]
         score = None
-        cand = [e for e in alone if probs[e] >= threshold]
+        cand = alone if forced and int(min) == 1 else [e for e in alone if probs[e] >= threshold]
         if cand and one_ok:
             e = builtins.max(cand, key=probs.get)
             if not sel or probs[e] > builtins.max(probs[k] for k in sel):
@@ -192,7 +193,9 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
             except OverflowError:
                 finite = False  # an integer beyond the largest float (10**400) is as infinite as inf
             except (TypeError, ValueError):
-                finite = True  # not a number at all: refused below with "could not convert", as before
+                raise ValueError(
+                    f"question {name!r}: threshold must be a number, got {threshold!r} (could not convert)"
+                ) from None
             if not finite:
                 raise ValueError(f"question {name!r}: threshold must be a finite number, got {threshold!r}")
             if x is not None and not 0 <= x <= 1:  # (a probability: -5 selected every label, 5 none)

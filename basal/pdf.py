@@ -39,13 +39,20 @@ def say(**kw):
 
 try:
     import resource
-    cpu = int(a["seconds"]) + 1
-    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
+except ImportError:
+    resource = None
+if resource is not None:
+    try:
+        cpu = int(a["seconds"]) + 1
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1))
+    except (ValueError, OSError, OverflowError):
+        pass
     if sys.platform.startswith("linux"):
-        m = int(a["memory_mb"]) * 2 ** 20
-        resource.setrlimit(resource.RLIMIT_AS, (m, m))
-except (ImportError, ValueError, OSError):
-    pass
+        try:
+            m = int(a["memory_mb"]) * 2 ** 20
+            resource.setrlimit(resource.RLIMIT_AS, (m, m))
+        except (ValueError, OSError, OverflowError):
+            pass
 try:
     import pypdf
 except ImportError:

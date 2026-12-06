@@ -26,6 +26,7 @@ from collections import Counter
 from decimal import Decimal, InvalidOperation
 
 from .prompt import lang_of, reads_request
+from .sets import validate as validate_set
 
 TASKS = ("classify", "verify", "compress", "extract")
 SEP = "::"  # expanded question names: <task question>::<part>
@@ -102,11 +103,29 @@ def _real(q, k, default, name):
 def _labels(spec, name):
     """{key: rubric}, [keys] or [{"name": key, "rubric": ...}] (the ScaleDown-style list) -> {key: rubric or None}."""
     if isinstance(spec, list) and spec and all(isinstance(x, dict) and "name" in x for x in spec):
-        return {str(x["name"]): x.get("rubric") or x.get("description") for x in spec}
+        out = {}
+        for x in spec:
+            k = str(x["name"])
+            if k in out:
+                raise ValueError(f"question {name!r}: duplicate label {k!r}")
+            out[k] = x.get("rubric") or x.get("description")
+        return out
     if isinstance(spec, list) and spec:
-        return {str(k): None for k in spec}
+        out = {}
+        for k in spec:
+            s = str(k)
+            if s in out:
+                raise ValueError(f"question {name!r}: duplicate label {s!r}")
+            out[s] = None
+        return out
     if isinstance(spec, dict) and spec:
-        return {str(k): v for k, v in spec.items()}
+        out = {}
+        for k, v in spec.items():
+            s = str(k)
+            if s in out:
+                raise ValueError(f"question {name!r}: duplicate label {s!r}")
+            out[s] = v
+        return out
     raise ValueError(f"question {name!r}: labels must be a non-empty object {{key: rubric}} or a list of keys")
 
 
@@ -537,6 +556,7 @@ def parse_number(text, integer=False, lang=None):
     if split >= 0 and raw.count(sep) == 1:
         left, right = raw[:split], raw[split + 1:]
         decimal = (min(point, comma) >= 0 or not left or left.strip("0") == ""
+                   or any(c in left for c in " '\u2019\u00a0")
                    or len(right) != 3 or (sep == "." and lang != "pl") or (sep == "," and lang == "pl"))
     whole, fraction = (raw[:split] or "0", raw[split + 1:]) if decimal else (raw, "")
     if not whole.isdecimal():
@@ -586,16 +606,28 @@ def expand(body, max_options=255):
         if t == "classify":
             labels = _labels(q.get("labels") or q.get("criteria"), name)
             multi = bool(q.get("multi_label"))
-            if q.get("none") and not multi:
-                if "none" in labels:  # (its rubric was replaced by "none of the labels above" without a word)
-                    raise ValueError(f"question {name!r}: \"none\": true adds the label 'none', and a label of yours is "
-                                     "named 'none': rename that label, or drop \"none\": true")
-                labels["none"] = w["none"]
+            if q.get("none"):
+                if not multi:
+                    if "none" in labels:  # (its rubric was replaced by "none of the labels above" without a word)
+                        raise ValueError(f"question {name!r}: \"none\": true adds the label 'none', and a label of yours is "
+                                         "named 'none': rename that label, or drop \"none\": true")
+                    labels["none"] = w["none"]
+                else:
+                    if q.get("fallback") not in (None, "none"):
+                        raise ValueError(f'question {name!r}: give "none": true or "fallback", not both')
+                    if "none" not in labels:
+                        labels["none"] = w["none"]
             spec = {"type": "multi" if multi else "choice", "criteria": labels,
                     "instructions": q.get("instructions") or w["classify_multi" if multi else "classify"],
                     "option_keys": q.get("option_keys", "show")}
             if multi:
-                spec.update({k: q[k] for k in ("threshold", "min", "max", "objective") if k in q})
+                spec.update({k: q[k] for k in ("threshold", "min", "max", "objective",
+                                               "exclusive", "fallback", "fallback_threshold") if k in q})
+                if q.get("none") and spec.get("fallback") is None:
+                    spec["fallback"] = "none"
+                validate_set(name, spec.get("objective", "threshold"), list(labels), spec.get("threshold"),
+                             spec.get("min"), spec.get("max"), spec.get("exclusive"), spec.get("fallback"),
+                             spec.get("fallback_threshold"))
             sub["labels"] = spec
             plans[name] = dict(type=t, multi=multi, risks=_risks(q, name))
         elif t == "verify":
@@ -797,6 +829,8 @@ def finish(out, body, plans, cal, second=None):
             if p["multi"]:
                 res = {"type": "classify", "labels": a["selected"], "scores": a["probabilities"],
                        "set_confidence": a["set_confidence"]}
+                if "constraints_applied" in a:
+                    res["constraints_applied"] = a["constraints_applied"]
             else:
                 res = {"type": "classify", "label": a["choice"], "top_label": a["choice"],
                        "scores": a["probabilities"], "confidence": a["confidence"],

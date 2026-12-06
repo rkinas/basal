@@ -133,15 +133,20 @@ class Evidence:
         if shown != state:  # offsets into the shown state -> offsets into the request's state
             back = shown_to_state(state, shown)
             rel = [(back[a], back[b]) for a, b in rel]
+        keep = None
+        if limit is not None:
+            cut = next((j for j, (ra, rb) in enumerate(rel) if ra >= limit and rb > ra), len(rel))
+            keep = [j for j in range(cut) if rel[j][0] < limit]
+            if not keep:
+                return []
+            rel = [(rel[j][0], min(rel[j][1], limit)) for j in keep]
         dev = next(self.model.parameters()).device
         with self.lock:
             h = self.model.model(input_ids=torch.tensor([enc["input_ids"]], device=dev),
                                  use_cache=False).last_hidden_state[0].float()
-            ls, le = self.head(h[t0:t1], h[-1])
+            hs = h[t0:t1]
+            if keep is not None:
+                hs = hs[keep]
+            ls, le = self.head(hs, h[-1])
             out = best_spans(ls, le, rel, state, top=top + 2)
-        if limit is not None:
-            out = [x for x in out if x["start"] < limit]
-            for x in out:
-                x["end"] = min(x["end"], limit)
-                x["text"] = state[x["start"]:x["end"]]
         return out[:top]

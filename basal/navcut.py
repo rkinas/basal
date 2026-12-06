@@ -68,9 +68,17 @@ def read_labels(path, tree):
     out = []
     try:
         for n, rec in records(path, objects=True):
-            query = rec.get("turns") or rec.get("query")
-            if not query or not isinstance(query, (str, list)):
-                raise CutoffError(f"{path}:{n}: a label needs a \"query\" (or \"turns\")")
+            if "turns" in rec and rec["turns"] is not None:
+                query = rec["turns"]
+                if not isinstance(query, list) or not query or not all(
+                        isinstance(t, str) or isinstance(t, dict) and isinstance(t.get("text"), str)
+                        and (t.get("role") is None or isinstance(t.get("role"), str)) for t in query):
+                    raise CutoffError(f'{path}:{n}: "turns" must be a non-empty list of texts or '
+                                      '{"role", "text"} objects')
+            else:
+                query = rec.get("query")
+                if not isinstance(query, str) or not query:
+                    raise CutoffError(f"{path}:{n}: a label needs a \"query\" (or \"turns\")")
             given = [("pages", x) for x in rec.get("pages") or ()] + [("passages", x) for x in rec.get("passages") or ()]
             if not given:
                 raise CutoffError(f"{path}:{n}: a label needs \"pages\" or \"passages\" (the pages with the answer)")
@@ -233,12 +241,18 @@ def check_levels(levels, where):
         raise CutoffError(f'{where}: the levels must be a list of objects, one per depth ([{{"keep": 10}}, ...])')
     for i, b in enumerate(levels):
         for k, low in LEVEL_KEYS.items():
-            v = b.get(k)
-            if v is None:
+            if k not in b:
                 continue
-            if isinstance(v, bool) or not isinstance(v, int if low is not None else (int, float)) or \
-                    low is not None and v < low:
-                want = f"a whole number of at least {low}" if low is not None else "a number"
+            v = b[k]
+            if v is None and low is None:
+                continue
+            if low is not None:
+                ok = not isinstance(v, bool) and isinstance(v, int) and v >= low
+                want = f"a whole number of at least {low}"
+            else:
+                ok = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and 0 <= v <= 1
+                want = "a number from 0 to 1"
+            if not ok:
                 raise CutoffError(f"{where}: level {i + 1}: {k} must be {want}, not {json.dumps(v)}")
     return levels
 

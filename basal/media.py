@@ -129,8 +129,10 @@ def _image(raw, n):
             raise ValueError(f"media {n}: an animated or multi-page {im.format} image; send a single frame")
         if im.mode.startswith("I;16"):  # (before thumbnail, which does not take I;16)
             im = _high_byte(im)
-        alpha = im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info
+        alpha = im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
         if alpha or im.mode == "P":  # a palette image is resized by nearest neighbour; do it in colour
+            if im.mode == "La":  # Pillow converts premultiplied grey via LA, not directly to RGBA
+                im = im.convert("LA")
             to = "RGBA" if alpha else "RGB"
             im = im if im.mode == to else im.convert(to)  # (convert copies, even to the same mode)
         span = im.getextrema() if im.mode in ("I", "F") else None  # (before thumbnail, whose filter overshoots it)

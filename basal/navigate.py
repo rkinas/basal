@@ -40,6 +40,7 @@ one-request run. The last stage with a choice (top > 0) or one shared context (c
 """
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -178,7 +179,8 @@ def check_level(n, b):
         raise ValueError(f"level {n}: keep must be a whole number of at least 1, not {b['keep']!r}")
     for k in ("min_p", "sure"):
         v = b.get(k)
-        if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1):
+        if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool)
+                                  and math.isfinite(v) and 0 <= v <= 1):
             raise ValueError(f"level {n}: {k} must be a number from 0 to 1 (or null), not {v!r}")
     if "chunk" in b and not (whole(b["chunk"]) and b["chunk"] >= 0):
         raise ValueError(f"level {n}: chunk must be a whole number of at least 0, not {b['chunk']!r}")
@@ -200,7 +202,7 @@ def query_state(query, lang, turns=6):
     if isinstance(query, str):
         return f"{head}: {query}"
     lines = []
-    for t in list(query)[-turns:]:
+    for t in (list(query)[-turns:] if turns > 0 else []):
         if isinstance(t, str):
             lines.append(t)
         else:
@@ -232,6 +234,10 @@ class Navigator:
         for n, b in enumerate(self.levels):
             check_level(n, b)
         self.final = {**FINAL, **(final or {})}
+        for k, v in (("chunk", chunk), ("split_at", split_at), ("turns", turns),
+                     ("final.top", self.final["top"]), ("final.chunk", self.final["chunk"])):
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(f"{k} must be a whole number of at least 0, not {v!r}")
         self.style, self.lang, self.wording, self.chunk, self.order, self.turns = style, lang, wording or {}, chunk, \
             order, turns
 
@@ -562,12 +568,17 @@ def _per_page(text):
 def _query_line(q, where):
     """A --queries line -> (its query or turns, pin, extra), or SystemExit naming the line and what is wrong: "query"
     a text or "turns" a list of texts or {"role", "text"}; "pin" and "extra" lists of node ids (null: none)."""
-    query = q.get("turns") or q.get("query")
-    if isinstance(query, list):
-        if not all(isinstance(t, str) or isinstance(t, dict) and isinstance(t.get("text"), str) for t in query):
-            raise SystemExit(f'basal-navigate: {where}: "turns" must be a list of texts or {{"role", "text"}} objects')
-    elif not isinstance(query, str) or not query:
-        raise SystemExit(f'basal-navigate: {where}: needs a "query" (a text) or "turns" (a list)')
+    if "turns" in q and q["turns"] is not None:
+        query = q["turns"]
+        if not isinstance(query, list) or not query or not all(
+                isinstance(t, str) or isinstance(t, dict) and isinstance(t.get("text"), str)
+                and (t.get("role") is None or isinstance(t.get("role"), str)) for t in query):
+            raise SystemExit(f'basal-navigate: {where}: "turns" must be a non-empty list of texts or '
+                             '{"role", "text"} objects')
+    else:
+        query = q.get("query")
+        if not isinstance(query, str) or not query:
+            raise SystemExit(f'basal-navigate: {where}: needs a "query" (a text) or "turns" (a list)')
     ids = []
     for k in ("pin", "extra"):
         v = q.get(k) or []
@@ -582,6 +593,10 @@ def _calibrate(a):
 
     from basal_sdk.client import Basal, BasalError
     from .navcut import CutoffError, calibrate, load_levels, model_entry, read_labels, write_file
+    if not (math.isfinite(a.timeout) and a.timeout > 0):
+        raise SystemExit(f"basal-navigate calibrate: --timeout must be a positive number, not {a.timeout}")
+    if a.chunk < 0:
+        raise SystemExit(f"basal-navigate calibrate: --chunk must be at least 0, not {a.chunk}")
     _out_folder(a.out, "calibrate")
     tree = _tree(a.tree)
     settings = {"style": a.style, "lang": a.lang, "chunk": a.chunk, "order": a.order}
@@ -620,6 +635,14 @@ def main(argv=None):
         _out_folder(a.out, "build")
         if a.max_chars < 0 or a.min_chars < 0:
             raise SystemExit("basal-navigate build: --max-chars and --min-chars: 0 (off) or more characters")
+        for flag, v in (("--split-long", a.split_long), ("--clusters", a.clusters), ("--max-children", a.max_children)):
+            if v < 0:
+                raise SystemExit(f"basal-navigate build: {flag} must be at least 0, not {v}")
+        if a.pdf_max_pages < 1:
+            raise SystemExit(f"basal-navigate build: --pdf-max-pages must be at least 1, not {a.pdf_max_pages}")
+        for flag, v in (("--pdf-max-mb", a.pdf_max_mb), ("--pdf-seconds", a.pdf_seconds)):
+            if not (math.isfinite(v) and v > 0):
+                raise SystemExit(f"basal-navigate build: {flag} must be a positive number, not {v}")
         missing = [x for x in a.inputs if not Path(x).exists()]
         if missing:
             raise SystemExit(f"basal-navigate build: no such file or folder: {', '.join(missing)}")
@@ -664,6 +687,10 @@ def _search(a):
     """basal-navigate search (main ends it with a message on a server error)."""
     from basal_sdk.client import Basal
     from .navcut import CutoffError, load_levels
+    if not (math.isfinite(a.timeout) and a.timeout > 0):
+        raise SystemExit(f"basal-navigate: --timeout must be a positive number, not {a.timeout}")
+    if a.k < 1:
+        raise SystemExit(f"basal-navigate: --k must be at least 1, not {a.k}")
     final = {"top": a.top, "chunk": a.final_chunk, "multiply": a.multiply, "choice_context": a.choice_context,
              **({"per_page": _per_page(a.per_page)} if a.per_page else {})}
     tree = _tree(a.tree)

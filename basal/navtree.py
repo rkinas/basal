@@ -183,13 +183,19 @@ def split_long(text, max_chars):
 def hard_split(s, max_chars):
     """Pieces of at most max_chars characters, cut at the last whitespace within the limit (at the limit where a
     stretch has none)."""
-    out = []
-    while len(s) > max_chars:
-        cut = next((i for i in range(max_chars, 0, -1) if s[i].isspace()), max_chars)
-        piece, s = s[:cut].rstrip(), s[cut:].lstrip()
+    out, pos, n = [], 0, len(s)
+    while n - pos > max_chars:
+        end = pos + max_chars
+        cut = next((i for i in range(end, pos, -1) if s[i].isspace()), end)
+        piece = s[pos:cut].rstrip()
         if piece:
             out.append(piece)
-    return out + ([s] if s else [])
+        pos = cut
+        while pos < n and s[pos].isspace():
+            pos += 1
+    if pos < n:
+        out.append(s[pos:])
+    return out
 
 
 def passages(blocks, max_chars=2000, min_chars=0):
