@@ -1039,6 +1039,54 @@ def test_moe_fallback_answers_as_with_index_add(dtype):
     assert torch.equal(vk.grouped_moe_forward(*args), _moe_index_add_reference(*args))
 
 
+def test_moe_index_add_on_cuda_is_deterministic_under_deterministic_algorithms():
+    """--deterministic (use_deterministic_algorithms) and the MoE's CUDA index_add_ (grouped_moe_forward and
+    grouped_moe_forward_fp8, a token's K expert rows into one output row): PyTorch lists index_add on CUDA among the
+    operations that switch to a deterministic algorithm under it, not among those that raise. (The CUDA run is
+    tests/test_varloop_cuda_triton.py::test_grouped_moe_under_deterministic_algorithms; the Apple GPU's index_add_,
+    which raises, is not used: test_moe_fallback_runs_deterministic_on_the_apple_gpu.)"""
+    doc = torch.use_deterministic_algorithms.__doc__
+    act = doc.index("The following normally-nondeterministic operations will act")
+    throw = doc.index("The following normally-nondeterministic operations will throw")
+    assert act < doc.index(":func:`torch.index_add` when called on CUDA tensor", act) < throw
+    assert "index_add" not in doc[throw: doc.index("In addition", throw)]
+
+
+def test_moe_fallback_adds_the_experts_as_transformers_gemma4():
+    """The MoE adds a token's expert rows in the activations' dtype, as transformers' Gemma4TextExperts.forward (its
+    index_add_ into hidden_states' dtype), the reference the looped models were trained and measured with; an fp32 sum
+    would change their answers. The fallback matches it bit for bit."""
+    from types import SimpleNamespace
+
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts
+
+    x, idx, w, gu, dn = _moe_inputs("cpu", torch.bfloat16)
+    ref = Gemma4TextExperts(SimpleNamespace(num_experts=gu.shape[0], hidden_size=gu.shape[2],
+                                            moe_intermediate_size=dn.shape[2], hidden_activation="gelu_pytorch_tanh",
+                                            _experts_implementation="eager"))
+    ref.gate_up_proj.data, ref.down_proj.data = gu, dn
+    with torch.no_grad():
+        assert torch.equal(vk.grouped_moe_forward(x, idx, w, gu, dn), ref(x, idx, w))
+
+
+def test_fp8_moe_fallback_runs_under_deterministic_algorithms():
+    """grouped_moe_forward_fp8's fallback still adds with index_add_. It runs only where the looped graph engine runs:
+    on CUDA (GraphBackend loads the model there), where index_add_ is deterministic under --deterministic, or the CPU,
+    where it is too; it never reaches the Apple GPU, which has no FP8 type for quant_rowfp8 to start with. On the CPU it
+    gives the same numbers under use_deterministic_algorithms."""
+    from types import SimpleNamespace
+
+    x, idx, w, gu, dn = _moe_inputs("cpu", torch.bfloat16)
+    fe = vk.FP8Experts.of(SimpleNamespace(gate_up_proj=gu, down_proj=dn))
+    free = vk.grouped_moe_forward_fp8(x, idx, w, fe)
+    was = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        assert torch.equal(vk.grouped_moe_forward_fp8(x, idx, w, fe), free)
+    finally:
+        torch.use_deterministic_algorithms(was)
+
+
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="Apple GPU (MPS) required")
 def test_moe_fallback_runs_deterministic_on_the_apple_gpu():
     """--deterministic on the Apple GPU: index_add_ has no deterministic MPS kernel and raised in every MoE layer of a
