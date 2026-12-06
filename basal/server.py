@@ -33,6 +33,7 @@ import faulthandler
 import functools
 import gc
 import hashlib
+import heapq
 import itertools
 import json
 import sys
@@ -3120,14 +3121,38 @@ class Server:
         questions, bad, codes = rest["questions"], {}, {}  # (codes: the decision_rules_code of a refused selector)
 
         def gated_on_bad():  # (an ask_if / depends_on naming a question that failed: it fails too, transitively)
-            changed = True
-            while changed:
-                changed = False
-                for name, q in questions.items():
-                    x = None if name in bad else next((x for x in gate_names(q) if x in bad), None)
-                    if x is not None:
-                        bad[name] = f"question {name!r}: depends on question {x!r}, which has an error"
-                        changed = True
+            # As passes over the questions in the request's order until none changes would find them, each naming the
+            # first of its names that had failed when its pass reached it, without the passes: a question that fails
+            # in pass p at position i, (p, i), makes a question at position j that names it fail in pass p if j > i,
+            # else in pass p + 1 (the questions that had failed before: pass 0). Rescanning every question per pass
+            # was quadratic in a chain of them (4,096 held the event loop for seconds).
+            index = {n: i for i, n in enumerate(questions)}
+            named_by = {}
+            for name, q in questions.items():
+                if name not in bad:
+                    for x in gate_names(q):
+                        named_by.setdefault(x, []).append(name)
+            when = {n: (0, -1) for n in bad}
+            heap = [(0, -1, n) for n in bad]
+            heapq.heapify(heap)
+            found = []
+            while heap:
+                p, i, x = heapq.heappop(heap)
+                if when.get(x) != (p, i) or x in bad and p:
+                    continue
+                if p:
+                    found.append(x)
+                    bad[x] = None  # (its message below: the names that had failed before it)
+                for n in named_by.get(x, ()):
+                    if n in bad:
+                        continue
+                    t = (1 if not p else p if i < index[n] else p + 1, index[n])
+                    if t < when.get(n, (math.inf, 0)):
+                        when[n] = t
+                        heapq.heappush(heap, (*t, n))
+            for name in found:
+                x = next(x for x in gate_names(questions[name]) if x in when and when[x] < when[name])
+                bad[name] = f"question {name!r}: depends on question {x!r}, which has an error"
 
         over = {n: m for n, m in (getattr(first, "questions", None) or {}).items() if n in questions}
         if over:  # every check before the engine passed, and these prompts are over the context (or their decision

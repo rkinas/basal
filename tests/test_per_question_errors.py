@@ -271,3 +271,71 @@ def test_evidence_over_a_truncated_state_fails_only_its_question():
                                              "context (shorten the state)", "code": "INVALID_REQUEST"}
     alone = _each(srv, dict(body, questions={"q": noul}))
     assert alone["usage"]["truncated"] and out["answers"]["q"] == alone["answers"]["q"]
+
+
+def test_a_chain_of_questions_gated_on_a_bad_one_is_failed_in_linear_time(monkeypatch):
+    """A question gated on one that failed fails too, transitively. That was found in passes over every question until
+    none changed, so a chain named in reverse order took a pass per link: 4,096 questions, each depending on the next
+    and the last invalid, held the event loop for 4.1 s. The questions' gates are now read a number of times linear
+    in the questions (counted, as a timing would be noisy)."""
+    import basal.server as server_module
+    calls, real = [0], server_module.gate_names
+
+    def counting(q):
+        calls[0] += 1
+        return real(q)
+    monkeypatch.setattr(server_module, "gate_names", counting)
+    counts = []
+    for n in (64, 512):
+        qs = {f"q{i}": dict(NOUL, depends_on=[f"q{i + 1}"]) for i in range(n - 1)}
+        qs[f"q{n - 1}"] = BAD["unknown_type"]
+        calls[0] = 0
+        got = answers_of(post(server(), {"state": STATE, "questions": qs, "errors": "per_question"}))
+        assert all(a["code"] == "INVALID_REQUEST" for a in got.values())
+        assert got["q0"]["error"] == "question 'q0': depends on question 'q1', which has an error"
+        counts.append(calls[0])
+    assert counts[1] < 12 * counts[0], counts  # (8 x the questions; a pass per link: about 64 x)
+
+
+def _gated_as_before(questions, bad):
+    """The passes of 3.0.5's first candidate: over the questions in order until none changes, each naming the first of
+    its names that had failed when its pass reached it."""
+    from basal.server import gate_names
+    bad, changed = dict(bad), True
+    while changed:
+        changed = False
+        for name, q in questions.items():
+            x = None if name in bad else next((x for x in gate_names(q) if x in bad), None)
+            if x is not None:
+                bad[name] = f"question {name!r}: depends on question {x!r}, which has an error"
+                changed = True
+    return bad
+
+
+def test_questions_gated_on_bad_ones_get_the_messages_they_got_before():
+    """Random acyclic gates in any request order, over random invalid questions: the same questions fail, each with
+    the name it gave before."""
+    import random
+    rnd = random.Random(1)
+    for _ in range(150):
+        n = rnd.randint(2, 12)
+        rank_of = rnd.sample(range(n), n)  # (a question names only lower ranked ones: no cycle)
+        qs, bad = {}, {}
+        for i in range(n):
+            names = [f"q{j}" for j in range(n) if rank_of[j] < rank_of[i] and rnd.random() < 0.35]
+            rnd.shuffle(names)
+            if rnd.random() < 0.2:
+                qs[f"q{i}"] = dict(BAD["unknown_type"], depends_on=names) if names else BAD["unknown_type"]
+                bad[f"q{i}"] = None
+            else:
+                ask = {x: ["yes"] for x in names[:1] if rnd.random() < 0.5}
+                q = dict(NOUL, instructions=f"Is it urgent {i}?")
+                q.update(({"ask_if": ask} if ask else {}), **({"depends_on": names[len(ask):]} if names[len(ask):]
+                                                             else {}))
+                qs[f"q{i}"] = q
+        if not bad:
+            continue
+        got = answers_of(post(server(), {"state": STATE, "questions": qs, "errors": "per_question"}))
+        want = _gated_as_before(qs, bad)
+        assert {n for n, a in got.items() if "error" in a} == set(want)
+        assert {n: got[n]["error"] for n in want if want[n]} == {n: m for n, m in want.items() if m}
