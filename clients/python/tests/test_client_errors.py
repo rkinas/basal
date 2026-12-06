@@ -51,3 +51,24 @@ def test_out_of_memory_stays_out_of_memory():
     with pytest.raises(C.OutOfMemory) as e:
         b.yes_no("s", "Late?")
     assert not isinstance(e.value, C.NotReady) and str(e.value) == "CUDA out of memory"
+
+
+@pytest.mark.parametrize("noul", [None, "0.9", True, 1.5, -0.1])
+def test_a_noul_answer_without_a_probability_is_a_server_error_that_fails_open(noul):
+    """Another server's noul answer whose "noul" is no probability raised a TypeError (null) or gave probabilities
+    outside 0..1, outside fail_open. It is now a ServerError (status 200), raised as such and answered by fail_open."""
+    import asyncio
+    reply = {"answers": {"q": {"type": "noul", "noul": noul}}}
+    b, _ = basal([(200, reply)])
+    with pytest.raises(C.ServerError) as e:
+        b.yes_no("s", "Late?")
+    assert e.value.status == 200 and "not a probability" in str(e.value)
+    b, _ = basal([(200, reply)], fail_open=lambda e, qs: {"q": None})
+    assert b.yes_no("s", "Late?") is None
+
+    async def go():
+        a = C.AsyncBasal("http://basal", http=httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json=reply))), fail_open=lambda e, qs: {"q": None})
+        async with a:
+            return await a.yes_no("s", "Late?")
+    assert asyncio.run(go()) is None

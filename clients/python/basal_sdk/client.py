@@ -77,9 +77,14 @@ MAX_WAIT = 60.0  # seconds: the longest wait before a retry; a longer Retry-Afte
 
 def complete(answer):
     """A noul answer with only "noul" (p of true) -> also "probabilities" {"true", "false"} and "confidence"; every
-    other answer (basal-serve's, or null for a question another server skipped) as it is."""
+    other answer (basal-serve's, or null for a question another server skipped) as it is. A "noul" that is no
+    probability (null, text, outside 0..1) is a ServerError (status 200), which fail_open answers: it was a TypeError
+    outside fail_open."""
     if isinstance(answer, dict) and answer.get("type") == "noul" and "probabilities" not in answer:
-        p = float(answer["noul"])
+        p = answer.get("noul")
+        if isinstance(p, bool) or not isinstance(p, (int, float)) or not 0.0 <= p <= 1.0:
+            raise ServerError(200, f"a noul answer whose noul is not a probability between 0 and 1: {p!r}")
+        p = float(p)
         answer = dict(answer, probabilities={"true": p, "false": 1.0 - p}, confidence=max(p, 1.0 - p))
     return answer
 
@@ -690,13 +695,12 @@ class Basal(_Client):
         body = self._body(state, questions, fields)
         try:  # (a file of files that cannot be read raises its own error, before any request)
             reply = self.request(body, timeout=timeout, files=files)
-            answers = _answers(reply)
+            return _shaped(_answers(reply), reply, body)  # (an answer it cannot read is the server's error too)
         except (BasalError, httpx.TransportError) as e:
             f = self._opener(e, fail_open)
             if f is None:
                 raise
             return {k: complete(a) for k, a in _opened(e, questions, f(e, questions)).items()}
-        return _shaped(answers, reply, body)
 
     def _one(self, state, q, timeout=None, fail_open=None, trace=None, errors=None):
         return self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open, trace=trace, errors=errors)["q"]
@@ -811,7 +815,7 @@ class AsyncBasal(_Client):
         body = self._body(state, questions, fields)
         try:
             reply = await self.request(body, timeout=timeout, files=files)
-            answers = _answers(reply)
+            return _shaped(_answers(reply), reply, body)  # (an answer it cannot read is the server's error too)
         except (BasalError, httpx.TransportError) as e:
             f = self._opener(e, fail_open)
             if f is None:
@@ -819,7 +823,6 @@ class AsyncBasal(_Client):
             answers = f(e, questions)
             answers = _opened(e, questions, await answers if inspect.isawaitable(answers) else answers)
             return {k: complete(a) for k, a in answers.items()}
-        return _shaped(answers, reply, body)
 
     async def _one(self, state, q, timeout=None, fail_open=None, trace=None, errors=None):
         return (await self.decide(state, {"q": q}, timeout=timeout, fail_open=fail_open, trace=trace,
