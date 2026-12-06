@@ -775,3 +775,40 @@ def test_u1_a16_packed_embedding_keeps_the_model_dtype_and_starts_the_graph(tmp_
     out, out_dense = g.forward(tok, ro=ro), g_dense.forward(tok, ro=ro)
     assert out.dtype == torch.float32
     assert torch.allclose(out, out_dense, atol=1e-5, rtol=1e-5), float((out - out_dense).abs().max())
+
+
+def test_u1_a16_fingerprint_sees_a_same_sum_permutation(tmp_path, monkeypatch):
+    """Two weights swapped inside one checksum chunk, away from the sampled words, kept every sum of the first
+    fingerprint scheme, so the W4A16 cache served the packed layer of the other weights. The fingerprint now depends on
+    the order of the words: the swapped model gets its own cache file, and its warm load equals a fresh pack."""
+    import copy
+    from tests import test_varloop as tv
+
+    t = torch.randn(64, 128, dtype=torch.bfloat16)
+    t2 = t.clone()
+    t2.view(-1)[1], t2.view(-1)[2] = t.view(-1)[2], t.view(-1)[1]
+    assert not torch.equal(t, t2)
+    assert vg._tensor_exact_bit_summary(t) != vg._tensor_exact_bit_summary(t2)
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=41)
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1]}))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    swapped = copy.deepcopy(model)
+    w = swapped.model.language_model.layers[1].self_attn.q_proj.weight.data.view(-1)
+    j = 2 + int((w[2:16] - w[1]).abs().argmax())  # (words 1..15 are not sampled; the most different one moves most)
+    w[1], w[j] = w[j].clone(), w[1].clone()
+
+    g1 = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    g2 = vg.VarLoopGemma4Graph(copy.deepcopy(swapped), md, num_passes=2, merge=True)
+    assert g1.u1_a16_stats["weight_fingerprint"] != g2.u1_a16_stats["weight_fingerprint"]
+    assert g2.u1_a16_stats["cache_file"] != g1.u1_a16_stats["cache_file"]
+    warm = vg.VarLoopGemma4Graph(copy.deepcopy(swapped), md, num_passes=2, merge=True)
+    assert warm.u1_a16_stats["cache_file"] == g2.u1_a16_stats["cache_file"]
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_empty"))
+    cold = vg.VarLoopGemma4Graph(copy.deepcopy(swapped), md, num_passes=2, merge=True)
+
+    def packed(g):
+        q = g.layers[1].self_attn.q_proj
+        return q.qweight, q.scales
+    assert all(torch.equal(a, b) for a, b in zip(packed(warm), packed(cold)))
+    assert not all(torch.equal(a, b) for a, b in zip(packed(warm), packed(g1)))

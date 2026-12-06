@@ -1387,26 +1387,49 @@ def _gemma4_rot(x, cos, sin):
     return (x * c + torch.cat((-x[..., half:], x[..., :half]), -1) * s).transpose(1, 2)
 
 
-def _tensor_exact_bit_summary(t: torch.Tensor) -> tuple[list[int], bytes]:
-    """Order-independent exact integer bit checksum (chunked int64 sums) + strided raw-bit samples.
+# The W4A16 cache fingerprint's scheme, hashed into it. Version 2 adds the position-weighted sums: the first scheme
+# summed the words only, so two swapped weights gave the same fingerprint and loaded the packed layers of other weights.
+U1A16_FINGERPRINT_VERSION = "2"
+_BIT_SUM_CHUNK = 1 << 22  # words per checksum chunk: |word| < 2^15 and weights < 2^15 keep every sum below 2^52
+_BIT_SUM_W = []  # (_bit_sum_weights, built once)
+
+
+def _bit_sum_weights() -> torch.Tensor:
+    """Four 15-bit weights per position of a checksum chunk ([4, _BIT_SUM_CHUNK] int16, on the CPU): splitmix64 of the
+    position in numpy's wrapping uint64 arithmetic, so every machine and torch version gets the same numbers."""
+    if not _BIT_SUM_W:
+        import numpy as np
+        z = (np.arange(_BIT_SUM_CHUNK, dtype=np.uint64) + np.uint64(1)) * np.uint64(0x9E3779B97F4A7C15)
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+        z = z ^ (z >> np.uint64(31))
+        w = np.stack([(z >> np.uint64(16 * j)) & np.uint64(0x7FFF) for j in range(4)]).astype(np.int16)
+        _BIT_SUM_W.append(torch.from_numpy(w))
+    return _BIT_SUM_W[0]
+
+
+def _tensor_exact_bit_summary(t: torch.Tensor, weights: torch.Tensor | None = None) -> tuple[list[int], bytes]:
+    """Exact integer bit checksum of a tensor's words + strided raw-bit samples. Per chunk of 16-bit words (bytes for a
+    one-byte dtype): their sum and four sums weighted by pseudo-random position weights, so the checksum depends on
+    the order of the words, not only on their values. `weights`: _bit_sum_weights() already on t's device.
 
     Produces identical outputs across CPU, MPS, and any CUDA GPU / PyTorch version because integer addition
-    over <= 16M int16/int32/uint8 words is exact and cannot overflow int64 (zero float reduction variance).
+    is exact and these sums cannot overflow int64 (zero float reduction variance).
     """
     flat = t.detach().contiguous().reshape(-1)
     n_el = int(flat.numel())
     if not n_el:
         return [], b""
     es = t.element_size()
-    if es % 4 == 0:
-        bits = flat.view(torch.int32)
-    elif es % 2 == 0:
-        bits = flat.view(torch.int16)
-    else:
-        bits = flat.view(torch.uint8)
+    bits = flat.view(torch.int16) if es % 2 == 0 else flat.view(torch.uint8)
     n_words = int(bits.numel())
-    chunk = 16_777_216
-    chunk_sums = [int(bits[off:off + chunk].sum(dtype=torch.int64).item()) for off in range(0, n_words, chunk)]
+    chunk = _BIT_SUM_CHUNK
+    w_all = _bit_sum_weights().to(bits.device) if weights is None else weights
+    chunk_sums = []
+    for off in range(0, n_words, chunk):
+        b = bits[off:off + chunk].to(torch.int32)
+        weighted = (b[None] * w_all[:, : b.numel()].to(torch.int32)).sum(dim=1, dtype=torch.int64)
+        chunk_sums += [int(b.sum(dtype=torch.int64).item())] + [int(v) for v in weighted.tolist()]
     k = min(64, n_words)
     step = max(1, (n_words - 1) // max(1, k - 1)) if k > 1 else 1
     idx = (torch.arange(k, device=bits.device, dtype=torch.long) * step).clamp_(0, n_words - 1)
@@ -1614,10 +1637,15 @@ class VarLoopGemma4Graph:
         """Deterministic digest of live target weights + packer version so cache keys never collide across
         --adapter merges, derived weights, or modified tensors."""
         h = _hashlib.sha256()
-        h.update(f"packer={u1a.U1A16_PACKER_VERSION};wd={weights_digest or ''};emb={int(pack_emb)}".encode())
+        h.update(f"packer={u1a.U1A16_PACKER_VERSION};fp={U1A16_FINGERPRINT_VERSION};wd={weights_digest or ''};"
+                 f"emb={int(pack_emb)}".encode())
+
+        w_dev = {}  # the position weights, moved to each device once
 
         def _feed(tag: str, t: torch.Tensor):
-            chunk_sums, samp = _tensor_exact_bit_summary(t)
+            if t.device not in w_dev:
+                w_dev[t.device] = _bit_sum_weights().to(t.device)
+            chunk_sums, samp = _tensor_exact_bit_summary(t, w_dev[t.device])
             sums_s = ",".join(str(v) for v in chunk_sums)
             h.update(f"|{tag}:{tuple(t.shape)}:{t.dtype}:{sums_s}:".encode())
             h.update(samp)
