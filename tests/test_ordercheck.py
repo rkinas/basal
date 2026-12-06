@@ -59,3 +59,14 @@ def test_bench_routes_order_check(monkeypatch):
     monkeypatch.setattr(ordercheck, "main", lambda argv: seen.append(argv))
     monkeypatch.setattr(sys, "argv", ["basal-bench", "--order-check", "--model", "m", "--average", "2"])
     assert bench_module.main() == 0 and seen == [["--model", "m", "--average", "2"]]
+
+
+def test_a_missing_out_folder_is_refused_before_the_model_loads(tmp_path, monkeypatch):
+    """--out in a folder that does not exist lost the whole run at the final write; it is refused first."""
+    import pytest
+
+    def never(*_a, **_k):
+        raise AssertionError("the model was loaded")
+    monkeypatch.setattr(ordercheck, "resolve", never)
+    with pytest.raises(SystemExit, match="the folder .*nodir does not exist"):
+        ordercheck.main(["--model", "m", "--out", str(tmp_path / "nodir" / "r.json")])

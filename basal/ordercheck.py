@@ -23,6 +23,7 @@ import json
 import statistics
 import sys
 import time
+from pathlib import Path
 
 from .engine import resolve
 from .jsonl import finite, write_json
@@ -144,6 +145,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if any(K < 1 for K in a.average):
         raise SystemExit("--average: K >= 1 option orders")
+    if a.out and not Path(a.out).absolute().parent.is_dir():  # (before the model loads: not lost at the end)
+        raise SystemExit(f"--out {a.out}: the folder {Path(a.out).absolute().parent} does not exist: create it first, "
+                         "or give another path")
     mode = a.mode or default_mode(a.model)
     md = resolve(a.model)
     fmt = model_format(md)

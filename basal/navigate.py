@@ -42,7 +42,9 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
+from .cli import add_api_key
 from .jsonl import JSONLError, records, write
 from .prompt import lang_of
 from .rank import chunks
@@ -436,7 +438,7 @@ def parser():
     s.add_argument("query", nargs="?", help="the question (or give --queries)")
     s.add_argument("--queries", help='JSONL: {"id", "query" | "turns", "pin"?, "extra"?} per line; writes JSONL')
     s.add_argument("--url", default="http://127.0.0.1:8000", help="basal-serve (default %(default)s)")
-    s.add_argument("--api-key", default=None)
+    add_api_key(s)
     s.add_argument("--timeout", type=float, default=600)
     s.add_argument("--k", type=int, default=10, help="passages returned (default 10)")
     s.add_argument("--keep", type=int, default=None, help="branches kept at every level (default 10)")
@@ -477,7 +479,7 @@ def parser():
                         "(default: keep 10)")
     for p in (c,):
         p.add_argument("--url", default="http://127.0.0.1:8000", help="basal-serve (default %(default)s)")
-        p.add_argument("--api-key", default=None)
+        add_api_key(p)
         p.add_argument("--timeout", type=float, default=600)
         p.add_argument("--chunk", type=int, default=50, help="candidates per request at the levels")
         p.add_argument("--order", choices=["state_first", "candidates_first"], default="state_first")
@@ -494,6 +496,17 @@ def _tree(path):
         raise SystemExit(f"basal-navigate: {e}") from None
     except ValueError as e:  # a node without an id or a text, a duplicate id, a cycle
         raise SystemExit(f"basal-navigate: {path}: {e}") from None
+    except OSError as e:  # (no such file, a folder, no permission)
+        raise SystemExit(f"basal-navigate: the tree file {path}: {e.strerror or e}") from None
+
+
+def _out_folder(path, cmd):
+    """-o / --out before the work (a build, a calibration's requests): SystemExit when its folder does not exist, so
+    the work is not lost at the final write."""
+    folder = Path(path).absolute().parent
+    if not folder.is_dir():
+        raise SystemExit(f"basal-navigate {cmd}: -o {path}: the folder {folder} does not exist: create it first, or "
+                         "give another path")
 
 
 ORDER_WARNING = ("basal-navigate: the server keeps its states on disk (--state-cache-dir), but --order state_first "
@@ -551,8 +564,11 @@ def _query_line(q, where):
 
 
 def _calibrate(a):
-    from basal_sdk.client import Basal
+    import httpx
+
+    from basal_sdk.client import Basal, BasalError
     from .navcut import CutoffError, calibrate, load_levels, model_entry, read_labels, write_file
+    _out_folder(a.out, "calibrate")
     tree = _tree(a.tree)
     settings = {"style": a.style, "lang": a.lang, "chunk": a.chunk, "order": a.order}
     try:
@@ -563,6 +579,10 @@ def _calibrate(a):
             result = calibrate(client, tree, labels, a.coverage, a.max_keep, base, settings, a.cert_share, a.seed)
     except (CutoffError, ValueError) as e:
         raise SystemExit(f"basal-navigate calibrate: {e}") from None
+    except OSError as e:  # (the labels file)
+        raise SystemExit(f"basal-navigate calibrate: {e.filename or a.labels}: {e.strerror or e}") from None
+    except (BasalError, httpx.HTTPError) as e:
+        raise SystemExit(f"basal-navigate calibrate: {a.url}: {e}") from None
     write_file(a.out, result, a.coverage, a.labels, a.tree, model, settings, a.seed, a.cert_share)
     for f in result["fitted"]:
         lost = (f"; {f['lost']} lost at the levels above, the server's scores having moved since the last pass"
@@ -583,6 +603,12 @@ def main(argv=None):
     a = parser().parse_args(argv)
     if a.cmd == "build":
         from .navtree import build
+        _out_folder(a.out, "build")
+        if a.max_chars < 0 or a.min_chars < 0:
+            raise SystemExit("basal-navigate build: --max-chars and --min-chars: 0 (off) or more characters")
+        missing = [x for x in a.inputs if not Path(x).exists()]
+        if missing:
+            raise SystemExit(f"basal-navigate build: no such file or folder: {', '.join(missing)}")
         try:  # a document that cannot be read (its file and line); nothing is written then
             nodes = build(a.inputs, split_long=a.split_long, group_dirs=a.group_dirs, clusters=a.clusters,
                           max_children=a.max_children, max_chars=a.max_chars, min_chars=a.min_chars, lang=a.lang,
@@ -590,7 +616,14 @@ def main(argv=None):
                                              "seconds": a.pdf_seconds})
         except ValueError as e:
             raise SystemExit(f"basal-navigate build: {e}") from None
-        tree = Tree(nodes)
+        except OSError as e:
+            raise SystemExit(f"basal-navigate build: {e.filename}: {e.strerror or e}") from None
+        try:
+            tree = Tree(nodes)
+        except ValueError as e:  # (a JSONL document "a#1" and the first passage of the document "a")
+            raise SystemExit(f"basal-navigate build: {e}: a JSONL document's id is the id of another node (a passage "
+                             "\"<page>#<n>\", a section \"<page>#s<n>\" or a topic \"dir:<folder>\", \"topic:<n>\"): give it another "
+                             "id") from None
         try:  # (a text the file cannot hold, such as a lone surrogate from a JSONL document's "\ud800")
             tree.save(a.out)
         except ValueError as e:
@@ -602,10 +635,21 @@ def main(argv=None):
         return
     if a.cmd == "calibrate":
         return _calibrate(a)
-    from basal_sdk.client import Basal
-    from .navcut import CutoffError, load_levels
+    import httpx
+
+    from basal_sdk.client import BasalError
     if (a.query is None) == (a.queries is None):
         raise SystemExit("give a query or --queries")
+    try:
+        return _search(a)
+    except (BasalError, httpx.HTTPError) as e:  # (the server: down, refused the key, a request it refused)
+        raise SystemExit(f"basal-navigate: {a.url}: {e}") from None
+
+
+def _search(a):
+    """basal-navigate search (main ends it with a message on a server error)."""
+    from basal_sdk.client import Basal
+    from .navcut import CutoffError, load_levels
     final = {"top": a.top, "chunk": a.final_chunk, "multiply": a.multiply, "choice_context": a.choice_context,
              **({"per_page": _per_page(a.per_page)} if a.per_page else {})}
     tree = _tree(a.tree)
@@ -617,10 +661,10 @@ def main(argv=None):
                                                             "order": a.order}, a.force,
                                  warn=lambda m: print(m, file=sys.stderr)) if a.levels else \
                 [{"keep": a.keep or LEVEL["keep"]}]
+            nav = Navigator(client, tree, levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
+                            split_at=a.split_at)  # (a budget that is not one: --keep -1)
         except (CutoffError, ValueError) as e:
             raise SystemExit(f"basal-navigate: {e}") from None
-        nav = Navigator(client, tree, levels, final, a.style, a.lang, chunk=a.chunk, order=a.order,
-                        split_at=a.split_at)
         if a.query is not None:
             r = nav.search(a.query, k=a.k)
             if a.json:
@@ -640,6 +684,8 @@ def main(argv=None):
                                  ensure_ascii=False), flush=True)
         except JSONLError as e:
             raise SystemExit(f"basal-navigate: --queries {e}") from None
+        except OSError as e:
+            raise SystemExit(f"basal-navigate: --queries {a.queries}: {e.strerror or e}") from None
 
 
 if __name__ == "__main__":

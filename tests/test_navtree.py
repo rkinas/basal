@@ -163,3 +163,65 @@ def test_the_tree_being_written_is_not_read_as_a_document(tmp_path):
     for _ in range(2):  # the second build sees the first one's tree.jsonl in its input folder
         navigate.main(["build", str(tmp_path), "-o", str(out)])
         assert {i for i, x in Tree.load(out).nodes.items() if x["kind"] == "page"} == {"a"}
+
+
+# -- adversarial and messy documents (3.0.5) ----------------------------------------------------------------------------
+def test_markdown_lines_that_backtracked_parse_in_linear_time():
+    """A line of spaces then "| x", and a heading with long runs of spaces around closing #s, took seconds each (two
+    regexes backtracked cubically: 5 s at 2,000 spaces); 20,000 spaces now parse at once, with the same result."""
+    import time
+    n = 20_000
+    t0 = time.perf_counter()
+    assert navtree.parse_markdown(" " * n + "| x") == (None, [((), "x")])
+    assert navtree.parse_markdown("# a" + " " * n + "###" + " " * n + "b")[0] == "a" + " ###" + " b"
+    assert navtree.parse_markdown("## " + " \t" * n + "x" + " " * n + "##")[1] == []
+    assert time.perf_counter() - t0 < 2.0
+
+
+@pytest.mark.parametrize("line, want", [
+    ("# Title", (1, "Title")), ("## Fees ##", (2, "Fees")), ("### a # b ###  ", (3, "a # b")), ("#   #", (1, "")),
+    ("#\tTabbed\t#\t", (1, "Tabbed")), ("###### six", (6, "six")), ("## Fees##", (2, "Fees"))])
+def test_headings_read_as_before(line, want):
+    m = navtree.HEADING.match(line)
+    assert m and navtree.heading(m) == want
+    assert navtree.HEADING.match("####### seven") is None and navtree.HEADING.match("#no-space") is None
+
+
+def test_table_separator_rows_are_still_dropped():
+    _, blocks = navtree.parse_markdown("| a | b |\n|---|:--:|\n | x | y |\n")
+    assert [t for _, t in blocks] == ["a | b", "x | y"]
+
+
+def test_a_page_without_sentence_ends_is_cut_at_whitespace():
+    """A text without sentence ends used to be one passage of any length (every rank request reaching it failed);
+    a sentence longer than max_chars is cut at whitespace, at max_chars where there is none."""
+    text = "word " * 20_000
+    pieces = navtree.split_long(text.strip(), 2000)
+    assert len(pieces) > 1 and all(len(p) <= 2000 for p in pieces)
+    assert " ".join(pieces).split() == text.split()
+    assert [len(p) for p in navtree.split_long("x" * 4500, 2000)] == [2000, 2000, 500]
+    short = "One sentence. Another one here. " * 10
+    assert navtree.split_long(short.strip(), 2000) == [short.strip()]  # (unchanged under the limit)
+    mixed = "Short one. Y " + "y " * 1500 + "end. Last one."
+    pieces = navtree.split_long(mixed, 1000)
+    assert pieces[0] == "Short one." and all(len(p) <= 1000 for p in pieces) and pieces[-1].endswith("Last one.")
+
+
+def test_build_caps_a_long_passage(tmp_path):
+    (tmp_path / "a.txt").write_text("lorem ipsum " * 3000, encoding="utf-8")
+    nodes = navtree.build([tmp_path / "a.txt"], max_chars=500)
+    assert all(len(x["text"]) <= 500 for x in nodes if x["kind"] == "passage")
+
+
+def test_text_documents_read_a_bom_and_utf16_and_name_other_bytes(tmp_path, capsys):
+    """A BOM (Notepad) hid a Markdown title, UTF-16 (PowerShell) became U+FFFD, and so did Latin-1, in silence: a BOM
+    and UTF-16 are read, and bytes that are not UTF-8 are named on stderr."""
+    (tmp_path / "bom.md").write_bytes(b"\xef\xbb\xbf# Title\r\n\r\nBody text.\r\n")
+    (tmp_path / "wide.txt").write_bytes("Zażółć gęślą jaźń.\r\n\r\nDruga.".encode("utf-16"))
+    (tmp_path / "latin.md").write_bytes(b"# Caf\xe9\n\nNa\xefve text.\n")
+    docs = {d[0]: d for d in navtree.documents([tmp_path])}
+    assert navtree.parse_markdown(docs["bom"][4])[0] == "Title"
+    assert navtree.parse_text(docs["wide"][4])[1] == [((), "Zażółć gęślą jaźń."), ((), "Druga.")]
+    assert "�" in docs["latin"][4]
+    err = capsys.readouterr().err
+    assert "latin.md: not UTF-8 text" in err and "bom.md" not in err and "wide.txt" not in err

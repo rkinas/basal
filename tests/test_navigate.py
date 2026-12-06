@@ -309,3 +309,90 @@ def test_multiple_kinds_preserve_each_choice_order_when_screen_scores_disagree()
     nav = Navigator(Judged(), Tree(NODES))
     ranked, count = nav.ask("query", "en", "question", {"topic": ["t1", "t2"], "page": ["p1"]}, 8, top=2)
     assert [key for key, _, _ in ranked] == ["p1", "t2", "t1"] and count == 1
+
+
+# -- errors end with a message, and the API key from the environment (3.0.5) ---------------------------------------------
+def _stub_basal(monkeypatch, seen, fail=None):
+    import basal.client
+
+    class Stub(Client):
+        def __init__(self, *_, **kw):
+            super().__init__(passport)
+            seen.append(kw)
+
+        def request(self, body):
+            if fail is not None:
+                raise fail
+            return super().request(body)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+    monkeypatch.setattr(basal.client, "Basal", Stub)
+
+
+def test_build_errors_end_with_a_message_and_write_nothing(tmp_path):
+    """A JSONL document whose id is another node's ("a#1", the first passage of "a"), a missing input, a missing
+    output folder (checked before the build, which a PDF collection can take minutes over) and a negative --max-chars
+    end with a message, not a traceback."""
+    docs = tmp_path / "d.jsonl"
+    docs.write_text('{"id": "a", "text": "Hello world."}\n{"id": "a#1", "text": "Other."}\n', encoding="utf-8")
+    cases = [([str(docs), "-o", str(tmp_path / "t.jsonl")], "duplicate id 'a#1'.*give it another id"),
+             ([str(tmp_path / "missing.md"), "-o", str(tmp_path / "t.jsonl")], "no such file or folder: .*missing.md"),
+             ([str(docs), "-o", str(tmp_path / "nodir" / "t.jsonl")], "the folder .*nodir does not exist"),
+             ([str(docs), "-o", str(tmp_path / "t.jsonl"), "--max-chars", "-5"], "0 \\(off\\) or more")]
+    for argv, said in cases:
+        with pytest.raises(SystemExit, match=said):
+            navigate.main(["build"] + argv)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["d.jsonl"]
+
+
+def test_search_errors_end_with_a_message(tmp_path, monkeypatch):
+    import httpx
+
+    from basal.client import BasalError
+    tree = tmp_path / "tree.jsonl"
+    Tree(NODES).save(tree)
+    seen = []
+    _stub_basal(monkeypatch, seen)
+    with pytest.raises(SystemExit, match="keep must be a whole number of at least 1, not -1"):
+        navigate.main(["search", str(tree), "passport?", "--keep", "-1"])
+    with pytest.raises(SystemExit, match="the tree file .*missing.jsonl"):
+        navigate.main(["search", str(tmp_path / "missing.jsonl"), "passport?"])
+    with pytest.raises(SystemExit, match="--queries .*nofile.jsonl"):
+        navigate.main(["search", str(tree), "--queries", str(tmp_path / "nofile.jsonl")])
+    for fail, said in ((httpx.ConnectError("connection refused"), "connection refused"),
+                       (BasalError(422, "chunk must be an integer"), "chunk must be an integer")):
+        _stub_basal(monkeypatch, seen, fail)
+        with pytest.raises(SystemExit, match=f"basal-navigate: http://127.0.0.1:8000: {said}"):
+            navigate.main(["search", str(tree), "passport?"])
+
+
+def test_calibrate_checks_its_output_folder_before_any_request(tmp_path, monkeypatch):
+    tree = tmp_path / "tree.jsonl"
+    Tree(NODES).save(tree)
+    seen = []
+    _stub_basal(monkeypatch, seen)
+    with pytest.raises(SystemExit, match="the folder .*nodir does not exist"):
+        navigate.main(["calibrate", str(tree), str(tmp_path / "labels.jsonl"), "-o", str(tmp_path / "nodir" / "c.json")])
+    assert seen == []
+
+
+@pytest.mark.parametrize("cmd", ["search", "calibrate"])
+def test_navigate_reads_the_api_key_from_the_environment(tmp_path, monkeypatch, cmd):
+    """basal-navigate took the key only from --api-key (the process list); like basal-run, basal-loadtest and
+    basal-calibrate it reads $BASAL_API_KEY, and --api-key still wins."""
+    tree = tmp_path / "tree.jsonl"
+    Tree(NODES).save(tree)
+    (tmp_path / "labels.jsonl").write_text('{"query": "passport?", "pages": ["p3"]}\n', encoding="utf-8")
+    monkeypatch.setenv("BASAL_API_KEY", "from-env")
+    for extra, want in (([], "from-env"), (["--api-key", "given"], "given")):
+        seen = []
+        _stub_basal(monkeypatch, seen, fail=RuntimeError("stop here"))
+        argv = ["search", str(tree), "passport?"] if cmd == "search" else \
+            ["calibrate", str(tree), str(tmp_path / "labels.jsonl"), "-o", str(tmp_path / "c.json")]
+        with pytest.raises((RuntimeError, SystemExit)):
+            navigate.main(argv + extra)
+        assert seen and seen[0]["api_key"] == want

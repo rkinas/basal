@@ -8,11 +8,15 @@ Documents: Markdown (# headings; paragraphs, list items and table rows are passa
 dt, dd, pre, blockquote are passages), plain text (blank-line paragraphs), JSONL ({"id"?, "title"?, "text" |
 "markdown" | "html", "group"?} per line) and PDF (basal-engine[pdf]: a page per PDF page with text, under the outline's
 headings; read within the limits of basal/pdf.py). A page's description is its title and its top headings; a passage keeps its
-heading path. Passages longer than max_chars are split at sentence ends; with min_chars, short neighbours under one
-heading are merged. A cluster is described without generation: its most central titles and its top terms.
+heading path. Passages longer than max_chars are split at sentence ends, and a sentence longer than max_chars at
+whitespace (3.0.5); with min_chars, short neighbours under one heading are merged. Text documents are read as UTF-8
+with or without a BOM, or UTF-16 with its BOM; bytes that are not are read as U+FFFD, and the file is named on stderr.
+A cluster is described without generation: its most central titles and its top terms.
 """
 import html.parser
+import io
 import re
+import sys
 from pathlib import Path
 
 from .jsonl import records
@@ -29,12 +33,18 @@ STOP_PL = ("a", "aby", "albo", "ale", "bez", "być", "był", "była", "było", "
            "go", "i", "ich", "jak", "jako", "jest", "jego", "jej", "już", "lub", "ma", "może", "na", "nad", "nie", "o",
            "od", "oraz", "po", "pod", "przez", "przy", "się", "są", "ta", "tak", "te", "tego", "też", "to", "tu", "w",
            "we", "z", "za", "ze", "że")  # key terms of a topic: not these
-HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
+HEADING = re.compile(r"^(#{1,6})\s+(.*)$")  # (the closing #s and spaces are cut by heading(): no backtracking)
 ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
 
 
 def _clean(s):
     return re.sub(r"\s+", " ", s).strip()
+
+
+def heading(m):
+    """A HEADING match -> (level, text): the text without its closing #s and the spaces around them, as the pattern
+    did before 3.0.5, in time linear in the line (its lazy group took seconds on a line of a few thousand spaces)."""
+    return len(m.group(1)), _clean(m.group(2).rstrip().rstrip("#"))
 
 
 def parse_markdown(text, keep_h1=False):
@@ -62,7 +72,7 @@ def parse_markdown(text, keep_h1=False):
         m = HEADING.match(line)
         if m:
             flush()
-            level, h = len(m.group(1)), _clean(m.group(2))
+            level, h = heading(m)
             if level == 1 and title is None and not out and not keep_h1:
                 title = h
                 continue
@@ -71,7 +81,7 @@ def parse_markdown(text, keep_h1=False):
             flush()
         elif ITEM.match(line) or line.lstrip().startswith("|"):
             flush()
-            if not re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", line):  # a table's separator row
+            if not re.fullmatch(r"[\s:|-]+", line):  # a table's separator row (only spaces, :, | and -)
                 buf.append(ITEM.sub("", line, count=1).strip().strip("|").replace("|", " | "))
             flush()
         else:
@@ -147,18 +157,34 @@ def parse_text(text, keep_h1=False):
 
 
 def split_long(text, max_chars):
-    """Pieces of at most about max_chars, cut at sentence ends (a longer sentence is its own piece)."""
+    """Pieces of at most about max_chars, cut at sentence ends; a longer sentence is cut at whitespace (hard_split), so
+    a page without sentence ends is not one passage too long for any request."""
     if not max_chars or len(text) <= max_chars:
         return [text]
     out, cur = [], ""
     for a, b in units(text, "sentence"):
         s = text[a:b]
-        if cur and len(cur) + 1 + len(s) > max_chars:
+        if max_chars > 0 and len(s) > max_chars:
+            out += ([cur] if cur else []) + hard_split(s, max_chars)
+            cur = ""
+        elif cur and len(cur) + 1 + len(s) > max_chars:
             out.append(cur)
             cur = s
         else:
             cur = f"{cur} {s}" if cur else s
     return out + ([cur] if cur else [])
+
+
+def hard_split(s, max_chars):
+    """Pieces of at most max_chars characters, cut at the last whitespace within the limit (at the limit where a
+    stretch has none)."""
+    out = []
+    while len(s) > max_chars:
+        cut = next((i for i in range(max_chars, 0, -1) if s[i].isspace()), max_chars)
+        piece, s = s[:cut].rstrip(), s[cut:].lstrip()
+        if piece:
+            out.append(piece)
+    return out + ([s] if s else [])
 
 
 def passages(blocks, max_chars=2000, min_chars=0):
@@ -179,8 +205,6 @@ def pdf_pages(f, name, pdf=None):
     (p. n)", in the group <name> (a topic of its own with group_dirs); its heading path is the outline's at that page
     (an entry names the page it starts on), "starts" the entries that start there. Pages without text (scanned) and
     those pypdf cannot read are left out, and said on stderr."""
-    import sys
-
     from .pdf import read
     doc = read(f, **(pdf or {}))
     marks, path, kept = {}, [], 0
@@ -247,8 +271,22 @@ def documents(inputs, skip=(), pdf=None):
                 yield from pdf_pages(f, rel.with_suffix("").as_posix(), pdf)
             else:
                 yield rel.with_suffix("").as_posix(), None, \
-                    rel.parent.as_posix() if rel.parent != Path(".") else None, kind, \
-                    f.read_text(encoding="utf-8", errors="replace")
+                    rel.parent.as_posix() if rel.parent != Path(".") else None, kind, read_document(f)
+
+
+def read_document(f):
+    """A text document's text (Markdown, HTML, plain text) with universal newlines: UTF-16 when it starts with a UTF-16
+    BOM, else UTF-8 with or without a BOM (textio.open_text's rule). Bytes that are not text in that encoding are read
+    as U+FFFD, and the file is named on stderr (they used to become U+FFFD in silence, and a BOM hid the title)."""
+    raw = f.read_bytes()
+    codec, errors = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig", "strict"
+    try:
+        raw.decode(codec)
+    except UnicodeDecodeError as e:
+        print(f"basal-navigate build: {f}: not {'UTF-16' if codec == 'utf-16' else 'UTF-8'} text (byte {e.start}: "
+              f"{e.reason}); such bytes are read as U+FFFD: save it as UTF-8", file=sys.stderr)
+        errors = "replace"
+    return io.TextIOWrapper(io.BytesIO(raw), encoding=codec, errors=errors, newline=None).read()
 
 
 def page_description(title, blocks):
