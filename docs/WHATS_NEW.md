@@ -2,8 +2,10 @@
 
 Released [[DAY]] December 2026. Serving for the basal-cortex 1.0 looped models, chat beside the decisions on one port
 (experimental), and fixes for Apple Silicon, the state cache with `--llama-graph on` and the router. Every other model,
-and every looped checkpoint without the new files listed below, is served as in 3.0.3. The
-[release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an internal build and was not published: 3.0.5 follows 3.0.3.
+and every looped checkpoint without the new files listed below, is served as in 3.0.3, apart from the fixes below:
+some of them change answers that were wrong, and [answers that change](#answers-that-change) names each one's engine
+and condition. The [release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an internal build and was not published: 3.0.5
+follows 3.0.3.
 
 - **Looped models with learned controllers: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
   `--mode fp8`). basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read, and
@@ -18,18 +20,23 @@ and every looped checkpoint without the new files listed below, is served as in 
   - a contrast step after the last pass (strength 0.10), skipped when the first pass's answer has probability 0.95
     or more.
 
-  `--varloop-auto off` turns all of them off, and `--varloop-exit-tau off` only the early exit; explicit flags and
-  `VARLOOP_*` variables still take precedence. A checkpoint with a V6/V7 controller needs an NVIDIA GPU: the eager
-  engine, Apple Silicon and the Llama engine refuse it at start-up. A V6/V7 checkpoint reads a question through the
-  same path alone, beside other questions on its state and after a state-cache hit. For one that does not read
-  two-way, that means one full read per question, with `--prefix-cache` and the state cache off; the server says so
-  at start-up.
+  `--varloop-auto off` turns off the automatic settings (the 0.88 early exit, the shorter second pass, the contrast step
+  and its 0.95 guard, the faster paths and the 4.5-bit layers); the learned weights the checkpoint ships (the V6/V7
+  controller, `pass2_lora`, `pass_embed`) still apply. `--varloop-exit-tau off` turns off only the early exit; explicit
+  flags and `VARLOOP_*` variables still take precedence. A checkpoint with a V6/V7 controller needs an NVIDIA GPU: the
+  eager engine, Apple Silicon and the Llama engine refuse it at start-up. A V6/V7 checkpoint reads a question through
+  the same path alone, beside other questions on its state and after a state-cache hit. For one that does not read
+  two-way, that means one full read per question, with `--prefix-cache` and the state cache off; the server says so at
+  start-up.
   The basal-cortex 1.0 models read two-way and batch the questions on a state as before.
   In the CUDA graph engine basal-cortex 1.0 runs its looped layers without CUDA graphs: the early exit picks the
   questions of the second pass from the first pass's answers, on the CPU.
-  Under concurrent load, a question near the 0.88 threshold can take one pass in one batch and two in another, so
-  its answer can move further with the batch than with a model that has no early exit. `--deterministic` makes every
-  answer independent of the batch, at 39–48% lower throughput with 8 concurrent clients on an RTX PRO 6000.
+  The tokens the second pass reads again do not depend on the batch: a question selects the ones it selects alone.
+  The first pass's rounding still depends on the batch's shape, so under concurrent load a question near the 0.88
+  threshold can take one pass in one batch and two in another, and its answer can move further with the batch than
+  with a model that has no early exit. `--deterministic` makes every answer independent of the other requests and
+  repeatable (the questions of one request still share forwards, so they can move each other by rounding), at 39–48%
+  lower throughput with 8 concurrent clients on an RTX PRO 6000.
 - **4.5-bit layers for basal-cortex-1.0-edge** (W4A16, when a checkpoint ships `u1a16_gauge_meta.json`): the layers
   it names are stored at 4.5 bits per weight and run in a Triton kernel on NVIDIA GPUs. basal-cortex-1.0-edge starts
   in 13.46 GiB of GPU memory with `--mode fp8`, against 16.90 GiB for basal-cortex-1.0-max (the models' cards).
@@ -38,14 +45,25 @@ and every looped checkpoint without the new files listed below, is served as in 
     Otherwise (with `--adapter`, for example) they are packed at start-up, in about 12 s on an RTX PRO 6000, into
     `$XDG_CACHE_HOME/basal/u1_a16` (else `~/.cache/basal/u1_a16`): about 2 GB per variant of a 12B model, which
     nothing deletes. The model folder is never written to, so its calibration stays bound to it.
+  - The fingerprint (version 2) also covers the order of the weights, so a cache made for other weights is not taken
+    for these. A cache file with the old fingerprint (version 1, from earlier builds), in the cache folder or in a
+    model repository, is not reused: the first start packs those layers again, once, and writes a new file. The old
+    files under the cache folder can then be deleted.
   - A cache folder that can't be written, or a cache file that can't be read, gives a warning, and the model is
     served all the same. `VARLOOP_U1_A16_LAYERS=off` serves those layers unpacked.
-- **Looped checkpoints from 3.0.3 answer as in 3.0.3.** A checkpoint without `pass2_lora.safetensors`, a `pass_embed`
-  tensor, a V6/V7 controller or `u1a16_gauge_meta.json` gives the same answers as in 3.0.3, bit for bit, on the CPU
-  and on NVIDIA GPUs, in `--mode fast` and `--mode fp8`. The faster paths written for basal-cortex (FP8 MoE experts,
-  the Triton RMSNorm and attention kernels, skipping padding rows) are on only for checkpoints with a V6/V7
+- **Looped checkpoints from 3.0.3 answer as in 3.0.3, apart from fixes.** A checkpoint without `pass2_lora.safetensors`,
+  a `pass_embed` tensor, a V6/V7 controller or `u1a16_gauge_meta.json` gives the same answers as in 3.0.3, bit for bit,
+  on the CPU and on NVIDIA GPUs, in `--mode fast` and `--mode fp8`. The faster paths written for basal-cortex (FP8 MoE
+  experts, the Triton RMSNorm and attention kernels, skipping padding rows) are on only for checkpoints with a V6/V7
   controller. `VARLOOP_FP8_EXPERTS=1`, `VARLOOP_FAST_KERNELS=1` and `VARLOOP_SKIP_PAD=1` turn them on for another
   checkpoint, where they change its answers slightly.
+  - **The fix with the default settings:** a looped Gemma 4 model without a V6/V7 controller, with prefix sharing or
+    the state cache, read a root prefilled in chunks, a root longer than the largest CUDA graph, or a continued cached
+    state with its base model, without the loop, or the request failed. 3.0.3 did the same. Those requests now run the
+    loop and answer as each prompt does alone.
+  - The other fixes that change a looped model's answers need a setting that is not the default, or touch answers
+    that were wrong (NaN, a sliding window FlashAttention-2 cannot run). Each is named under
+    [answers that change](#answers-that-change).
 - **`--varloop-contrast-omega`** (looped models, off by default): moves the last pass's hidden state away from the
   first pass's before the readout, by the strength given (a finite number of 0 or more). A question's answer does not
   depend on the other questions in its batch.
@@ -86,7 +104,11 @@ and every looped checkpoint without the new files listed below, is served as in 
   Every engine without a looped forward (MLX, MPS, vLLM, SGLang, GGUF, Ollama, llama.cpp, Strix Halo, TPU) and
   `--mode fast-exit` now refuse a looped model at start-up, before any weights are downloaded. Without `--mode`, a
   looped model gets `--mode eager` where the default engine has no looped forward: it serves a looped model without
-  a V6/V7 controller and refuses the basal-cortex 1.0 models, which need an NVIDIA GPU.
+  a V6/V7 controller and refuses the basal-cortex 1.0 models, which need an NVIDIA GPU. basal-bench, basal-agree and
+  library code that build those engines directly refuse a looped model too, before importing or connecting, and so do
+  the offline tools: basal-finetune, basal-interpolate, basal-export-gguf (also `--gguf`), basal-fold-temperature,
+  basal-viz, `basal-bench --identity` and an `evidence_head.pt`, from the model's metadata before the weights
+  download where the tool downloads.
 - **`--mode nvfp4` is refused at start-up below Blackwell.** NVFP4's block-scaled FP4 matrix multiplies need compute
   capability 10.0 or newer (B200, B300, RTX PRO 6000, RTX 50xx, DGX Spark). `--mode fp8` had this check; `--mode
   nvfp4` had none, so on an H100 or an Ada GPU it loaded the weights and failed at warm-up.
@@ -120,6 +142,290 @@ and every looped checkpoint without the new files listed below, is served as in 
   the questions are read, so dates and amounts in a question's instructions are never related to the state's. The
   guide says so, and that such a rule belongs in the state. Contributed by Greg Brzezinka (@agentGreg),
   [#151](https://github.com/rkinas/basal/pull/151).
+
+## Fixes from the pre-release review
+
+A review of 3.0.5 before its release found and fixed the following. A line whose fix changes answers says on which
+engine and when; most of them are under [answers that change](#answers-that-change).
+
+### Answers that change
+
+Each line names the engine and the condition: most of these answers were wrong, and some move only by rounding.
+
+- `--mlx-forward metal` (Apple Silicon, Llama / Bielik models): requests packed into one engine call of 1,025 to 2,048
+  tokens with two or more groups got wrong answers at random, from a data race in the Metal attention kernel there
+  since the Metal forward shipped in 3.0.3. They now get the right ones; answers that were right keep their bits.
+- `--llama-graph on` on CUDA: prompts of one group that begin with different tokens attended to each other. Their
+  answers were wrong and now match the CPU's; a group with one root is unchanged.
+- Looped Gemma 4 models without a V6/V7 controller, with prefix sharing or the state cache (CUDA graph engine):
+  chunked roots, roots longer than the largest graph and continued cached states now run the loop (above).
+- basal-cortex 1.0 with `--varloop-passes 3` or `4`, prompts over 512 tokens (CUDA graph engine): in a batch with
+  padding, a question now selects in passes 3 and later the tokens it selects alone, so its answer no longer depends
+  on how long the other questions are. At the default 2 passes nothing changes.
+- Looped Gemma 4 sliding layers on the CUDA graph engine where FlashAttention-2 cannot run (bf16 or fp16 with a
+  sliding head size over 256, or no FlashAttention-2 op): they keep their 1024-token window; those answers were wrong.
+  The shipped models (head size 256) take FlashAttention-2 as before.
+- `--varloop-exit-tau` on a looped model without a V6/V7 controller: every question decides its own early exit. On
+  Gemma 4, questions of one request answer as each does alone (prefix sharing and the caches turn off, with a start-up
+  notice); on Llama, `--prefix-cache` and the state cache turn off.
+- Early exit: a NaN gate or first-pass probability now runs every pass, and a probability exactly at the threshold
+  exits in the eager engine as in the graph engine.
+- `--mode eager` with a looped model: a request of several whole rows beyond the eager memory bounds runs in several
+  batches, so large two-way requests no longer run out of memory; such requests can move by rounding.
+- A pass-2 LoRA with only a gate or only an up projection now applies in `--mode fast` and `--mode fp8` (it was
+  skipped). The shipped LoRAs, which have both, are unchanged.
+- Looped Gemma 4 with `--merge off` and fp8, int8 or W4A16 layers (CUDA graph engine): the gate and up projections are
+  quantised too, so the answers agree with `--merge auto` up to rounding.
+- Looped models with row FP8 layers and `--fp8-accum full` or `--deterministic` (CUDA graph engine): their FP8 GEMMs
+  accumulate fully, so the answers move by rounding. The default `--fp8-accum fast` is unchanged.
+- Looped models with W4A16 layers (basal-cortex-1.0-edge; CUDA graph engine): a packed layer gives a row the same
+  numbers in a forward of 8 rows or fewer as in a larger one, so answers from short pass-2 forwards can move slightly.
+- `--mode mlx`: a group of long suffixes (more than 8,192 padded tokens in one batch of up to 16) runs in several
+  forwards and needs less memory; its answers can move by rounding.
+- `--mode tpu`, Llama models in bf16: every RMSNorm rounds to bf16 as transformers does, so bf16 answers move by
+  rounding; fp32 is unchanged.
+- vLLM, SGLang, Ollama, llama.cpp and GGUF: a reply with none of the option codes, or with a NaN or +inf value, is an
+  error (the batch fails with the engine's name) instead of a uniform or NaN answer.
+- `--mode nvfp4`: an infinite or NaN activation gives NaN, as bf16 does, instead of a finite answer.
+- `--state-cache-bits 8` or `4`: keys or values beyond ±65504 are cached saturated instead of making the cached state
+  NaN.
+- Qwen3.5 on the graph engine with `--state-cache-gb`: when a longer, partly different state is also cached, a request
+  continues the cached state it begins with; its answers are a continued state's, which can differ from a full run in
+  the last bits.
+- `--lanes N` (experimental): every lane prefills long states the same way.
+- FP8 checkpoints whose q/k/v or gate/up projections differ in having a bias keep every bias (none of the shipped
+  models is known to have them).
+- basal-omni with `--media on`: audio at a sample rate whose ratio to 16 kHz needs a denominator over 16,384 is
+  resampled within 0.003% of the exact rate, so its answers can move slightly. Standard rates such as 8, 16, 44.1 and
+  48 kHz are unchanged bit for bit.
+- Calibration files whose keys are not written as basal-calibrate writes them (such as `"0.10"`): their thresholds
+  apply; before, every such decision was deferred. basal-calibrate's files and the shipped ones are unchanged.
+- `"errors": "per_question"` with media, or with a state cut to the context: only the evidence and rank questions
+  fail. The other questions, which failed with the request, get the answers they get alone.
+- basal-router cascade: a level that answers one question with an error keeps the previous level's answer for it.
+- basal-router: `ask_if` is decided from the parsed questions, so a request whose keys use JSON escapes is gated like
+  the same request written plainly.
+- The TypeScript client's preset(), guard() and route(), and the Python SDK's with a dict or list state: Polish state
+  without diacritics gets the Polish questions and template (the Python SDK failed on such a state).
+- New `basal-calibrate` runs certify less, or at a higher threshold, for a type whose grouped FIT decisions hold
+  exactly one error, so answers abstain more under such a file. The shipped calibration files are unchanged.
+
+### Refused at start-up
+
+Each refusal names what to use instead.
+
+- `--mode nvfp4` with a looped model, before the weights download (`--mode fp8` or `--mode fast`); it served bf16
+  weights reported as nvfp4.
+- `--long-lane on` with a looped model. With the default `--long-lane auto` it runs without a long lane, and the ready
+  line says why.
+- `--quant-load cpu` with a looped Gemma 4 model, and with `--llama-graph on --mode nvfp4` (`--quant-load gpu`).
+- `--batches compact` with a looped Gemma 4 model (`--batches auto` or `default`).
+- `--llama-graph on`, and looped Llama models on the graph engine, with a head size other than 16, 32, 64 or 128,
+  instead of failing at the first request.
+- `--mode eager` with a looped model whose basal.json sets `"prefix_bidir"` (it read the prefix one way), or whose
+  Coda and Core layers differ in attention type (it failed on shared prefixes). `--mode eager --media on` refuses a
+  looped model at load, after the weights download ("Serve it with --media off").
+- `VARLOOP_WORKSET_CODA=1` (the fixed-pass and early-exit forwards answered differently with it), and
+  `VARLOOP_CD_REF=prev` in `--mode eager` and for looped Llama models, where it did nothing.
+- `VARLOOP_U1_A16_LAYERS`, or a `u1a16_gauge_meta.json`, that names a layer the model does not have; it was ignored,
+  or a negative number packed a layer counted from the end.
+- A malformed `varloop.json`, and a pass-2 LoRA with a missing file, a lora_A without its lora_B or tensors for other
+  layers: the start stops and says what is wrong.
+- A ModelOpt FP8 export basal cannot read (no static input scales, or extra tensors such as FP8 key / value cache
+  scales) fails with a message naming `--mode vllm` or the bf16 model, instead of a KeyError. The refusals of
+  `--fp8-scaling block` and `--mode int8` name every engine that serves them and what to use instead.
+- Qwen3.5 on the graph engine (`--mode fast`) with attention biases or an activation other than SiLU (`--mode eager`).
+- A calibration file (also `--think-calibration`) that is not JSON, not a JSON object, or has option orders that are
+  not numbers is named, instead of a traceback; two keys that are the same number are refused.
+- `--wait-ms`, `--batch-window-ms`, `--long-slice-ms`, `--long-share` and `--long-tokens` refuse nan, inf and negative
+  values.
+
+### Server and API
+
+- An HTTP 500 reply says "internal server error (request id …)" instead of the error's text. The server's log keeps
+  the text and the traceback, with the request id on the line.
+- Log lines for failed requests other than server errors are limited to 20 per 10 s, and the rest are counted in one
+  line. Every server error is still printed.
+- `/health` answers 503 until every stalled engine call of a lane has ended; before, it answered 200 after the first
+  ended.
+- An error before an engine call fails its requests instead of leaving them waiting.
+- `--long-lane`: a long request's hold that begins while the long lane yields no longer deadlocks both lanes. With
+  `--llama-graph on`, the long lane answers long branched requests that used to fail.
+- Requests that end within a few tokens of the model's context limit no longer fail in the graph engine's second pass.
+- `--attn cudnn` no longer switches PyTorch's attention backends for the whole process while a request runs.
+- Qwen3.5 on the graph engine: out of memory while continuing a cached state, the state runs again instead of the
+  request failing.
+- `--state-cache-dir`: the signature also covers `--llama-graph`, a looped model's settings and settings files, and
+  `--fp8-accum`, so state files written by earlier versions are computed once again. A state larger than
+  `--state-cache-disk-gb` is not written (`basal_state_cache_disk_write_drops_total`), and a state saved again while
+  queued keeps the file it replaces until it is written.
+- `basal_state_cache_prefix_hits_total` counts only states that were continued. A state too large for the whole
+  `--state-cache-gb` budget counts in `basal_state_cache_evictions_total`.
+- W4A16 caches: one made for other weights is no longer accepted when the change keeps the per-chunk sums (swapped
+  weights, for example), and a cache file with a missing or misshapen entry is packed again for that layer instead of
+  failing at start-up.
+- `VARLOOP_U1_A16_EMBED=1` starts the CUDA graph engine, and the packed embedding returns the model's dtype.
+- A looped Llama model with row FP8 and `--fp8-bf16-layers 0` serves, with its last layer in bf16; before, every
+  request failed.
+- Looped models on a CUDA install of torch without Triton run on the PyTorch reference kernels instead of failing with
+  an import error.
+- The W4A16 and 512-wide attention kernels no longer overflow 32-bit offsets on very large outputs or very long
+  contiguous rows.
+- Looped models whose last global Core layer is in the first Core block run WorkSet instead of failing.
+- Long requests on a looped Gemma 4 model no longer allocate an unused L×L mask when the fast kernels are off.
+- `VARLOOP_WORKSET` on a MoE model, and the WorkSet, PostCoda and pass-1 guard settings with one pass, do nothing
+  there and no longer turn off prefix sharing or change the decision-rules signature.
+- `VARLOOP_EXIT_STATS_FILE`: a write failure prints a warning, and two writers no longer clash.
+- ModelOpt FP8 checkpoints with `model.safetensors.index.json` load only the shards the index names.
+- `--mode fast-exit` reads `exit_heads/heads.pt` as tensors only, even with `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD` set.
+- `--mode ollama` against an Ollama without log-probabilities says "update Ollama, or serve the GGUF file with --mode
+  gguf or llamacpp" instead of `KeyError: 'logprobs'`. Against Ollama or a llama.cpp server, a read timeout is raised
+  at once instead of the prompt being posted up to 3 more times.
+- `--mode tpu`: warm-up compiles only the buckets up to `--max-len`, so a small `--max-len` starts faster. A truncated
+  or damaged weights file is named with "download it again".
+- Media (basal-omni): images open only as JPEG, MPO, PNG, WEBP, GIF, BMP, TIFF, AVIF or HEIF, and audio needs a sample
+  rate of 800 to 384,000 Hz; others get a 422 (the image one lists the accepted formats).
+- `multi` under the default objective refuses a negative or fractional `min` / `max` and a `threshold` outside 0..1,
+  as under iou and f1; `threshold: null` means the default.
+- HTTP 422 for duplicate option keys in a list (also keys that are one key of the answer: `1` and `"1"`, `true` and
+  `1`), a string as a score question's levels, and an act `max_error` outside 0..1. `classify` with `"none": true`
+  refuses a label of the request's own named `none`.
+- `/v1/decisions` reads `"description": null` as no description.
+- `"errors": "per_question"` no longer re-reads the whole state once per question on the event loop.
+- An `ask_if` / `depends_on` chain of thousands of questions is ordered in linear time. The `compress` sentence
+  splitter (and navtree's) and `--chat-classify`'s list reader run in linear time on long runs of punctuation or
+  spaces.
+- `--think auto`: a failed think call keeps readout 1's answer with `"think": {"skipped": "error"}` instead of failing
+  the request with HTTP 500. A request runs at most 256 think calls at once, so vLLM may batch readout 2 of a larger
+  request differently, as under any concurrent load.
+- `"trace": true`: when a decision rule without a certificate abstains above the certified threshold, the reason names
+  the rule.
+- A calibration file written before 3.0 for a local folder is told to be refitted (the message said "other model
+  files"), and `GET /v1/models` `calibration_warning` names local folders by their last part.
+- First `GET /v1/models` calls that arrive together read the model folder once.
+- The 503 placeholder during start-up binds an IPv6 host too.
+- A damaged prepared `manifest.json` is skipped with one line instead of stopping the start.
+- `--adapter` on vLLM or SGLang: a merged copy left in `$TMPDIR` by a killed server is removed when the next server
+  starts.
+
+### Security, router and chat sidecar
+
+- **An Origin check on every bind.** A request whose Origin header is neither in `--cors-origins` nor the server's own
+  host (nor an `--allowed-hosts` name) gets 403 on every method other than GET, HEAD and OPTIONS. This covers
+  cross-site multipart POSTs, which need no preflight. Where the Host check applies (loopback binds, or
+  `--allowed-hosts`), it covers every method, and an empty Host gets 403. Clients that are not browsers send no Origin
+  and are not affected; `--cors-origins '*'` still allows any origin.
+- **A start-up warning without `--api-keys` on a network address.** basal-serve listening on an address other than
+  loopback without `--api-keys` says so at start-up and names `--api-keys PATH` and `--host 127.0.0.1`. The default
+  `--host` is unchanged (0.0.0.0).
+- basal-viz checks Host and Origin as basal-serve does and refuses bodies over the limit (413).
+- `/mcp` accepts `--allowed-hosts` names behind a loopback bind (no more 421), and its decision log line has the HTTP
+  request id. basal-mcp's `--api-key` defaults to `$BASAL_API_KEY`.
+- `--api-keys`: a key file being rewritten keeps its last keys for 2 s; a file still unreadable then revokes them,
+  with one warning.
+- basal-router never sends replica or health traffic through HTTP_PROXY / ALL_PROXY, and the `--fallback` LLM goes
+  through it only on another host; basal-mcp follows the same rule.
+- basal-router relays chat completions event by event and passes on Retry-After, WWW-Authenticate, x-basal-cache and
+  Cache-Control (plus Content-Type and Content-Encoding on streams).
+- basal-router sends a request once more when the replica closed its keep-alive connection, and `/v1/models` and
+  `/v1/capabilities` ask the next ready replica after a 5xx.
+- basal-router answers a decision-rule request with the replicas' 401 / 403 for a bad key, instead of 422
+  rules_mismatch.
+- basal-router: a cascade's level counters count returned answers; `--load-factor` must be a finite number above 0; a
+  replica URL with a trailing slash becomes ready; replica URL credentials no longer appear in `/metrics` labels or
+  error bodies.
+- basal-router `--ui on`: beyond 8 new sets of key headers per second, GET /ui/state answers 429 UI_BUSY with
+  Retry-After: 1. Both UI pages escape the GPU temperature, and the router page says "1 replica".
+- `--chat sidecar`: the vLLM server gets its own key (VLLM_API_KEY, overriding the environment's) and runs in its own
+  session. Stopping basal-serve ends its whole process group, and on Linux it gets SIGTERM if basal-serve dies. The
+  refusal of `--chat-vllm-args --api-key` names `--api-keys`.
+- The chat route: a client that leaves before the answer of a non-streamed request cancels it (499), as does one that
+  leaves mid-body; NaN, lone surrogates and deep nesting get 400.
+- `--chat-url`: "ready" follows the chat server down and back up (GET /health every 5 s at most).
+- `--stall-exit` first kills the chat vLLM group and the think-mode vLLM, and removes the merged adapter copy. A
+  second SIGTERM during shutdown ends basal-serve at once, after killing those children.
+
+### Tools
+
+- `basal-run` refuses to start when any file it would write (the output, `.part`, `.part.json`, its temporary file or
+  `.lock`) is the input, also through a symlink or hard link.
+- `basal-run` takes a lock per output: a second run on the same output stops with a busy message before it writes
+  anything.
+- `basal-run` resumes against a server whose chat sidecar has served traffic, or whose CUDA graphs were captured since
+  the first run.
+- `basal-run` sends a row that got 429 or 503 again, up to 3 times, honouring Retry-After (at most 30 s).
+- `basal-run`: a reply that is not 200 and has no `"error"` is an error line (`HTTP <status>: ...`), not an answer; an
+  input line that is not UTF-8 is its own error line, not a crash; `items_per_s` counts only the lines sent in this
+  run.
+- `basal-navigate build` cuts sentences longer than `--max-chars` at whitespace (the passages change only when a tree
+  is rebuilt from such documents), and reads Markdown and text files with a BOM or in UTF-16, naming bytes that are
+  not UTF-8 on stderr.
+- `basal-navigate` ends with a message instead of a traceback on bad input or server errors, and checks its output
+  folder before working; `search` and `calibrate` read `$BASAL_API_KEY`.
+- `basal-calibrate --url` records the served model's `model_weights`, so basal-serve applies the file's thresholds on
+  a server with those weights and drops them on another. `basal-fuse-adapter` writes `model_weights` into the copied
+  calibration.
+- `basal-calibrate`: a labelled line without group or id no longer shares a group with a line whose group or id equals
+  its line number; `--from-rows` names the missing fields of a file instead of crashing; `fitted_on.requests` counts
+  failed requests, not unanswered questions. On files with such lines, the FIT / CERT split and basal-finetune's holdout
+  change for them.
+- `basal-bench` and `--order-check` leave out items with more options than the model's prompt format shows, or only
+  one, instead of crashing after the model loads.
+- basal-bench, basal-agree and library code that build an engine without a looped forward (`--mode` vllm, sglang,
+  gguf, ollama, llamacpp, fast-exit, tpu, strix) refuse a looped model with the server's message, before importing or
+  connecting. `--mode tpu` and `strix` built that way also refuse a model read two-way, with isolated options, or with
+  its state prefix both ways ("Serve it with --mode eager").
+- basal-finetune, basal-interpolate, basal-export-gguf (also `--gguf`), basal-fold-temperature, basal-viz,
+  `basal-bench --identity` and an `evidence_head.pt` refuse a looped model, from its metadata before the weights
+  download where the tool downloads. basal-viz, the identity gate and evidence heads also refuse a two-way,
+  isolated-options or `prefix_bidir` model, and basal-finetune checks those from metadata before the download.
+- basal-export-gguf `--gguf` also downloads `varloop.json` with the tokenizer files; "." and ".." are named after
+  their folder; a converter that crashes on `--help` is reported as a crash, with its requirements file named.
+  basal-fold-temperature no longer copies the source's MANIFEST.md and SHA256SUMS into the folded folder.
+- basal-selfcheck counts a null, text or boolean probability as the largest change. basal-feedback joins a decision
+  line without `request_id` by its body's id.
+- `basal-loadtest` counts failed sequential requests in `sequential_errors` instead of stopping, and warns when its
+  requests repeat. `basal-fit-decisions` refuses a negative `--seed`.
+- `examples/triage`: the webhook answers 502 when basal cannot be reached, and `run.py` refuses `--concurrency 0`.
+  `scripts/check_jsonl.py` accepts files with a BOM and UTF-16 files, as basal-run does.
+  `tools/check_llama_two_way.py` honours `--tol 0` and removes its folder of symlinks.
+
+### Apple Silicon and MLX
+
+- The Metal forward's data race: under [answers that change](#answers-that-change).
+- `--mode mlx` in basal-bench and library use: a two-way model (basal.json `"two_way"`) on `--mlx-forward mlx-lm` or
+  `basal` is refused with a message to use `--mlx-forward metal`; it was read one way. basal-serve already refused it.
+  `basal-bench --modes mlx` on basal-3.0-mini-MLX-8bit now needs `--mlx-forward metal`.
+- `--mode mlx`: a two-way model whose `"bidir_layers"` names only some layers is refused at load, with `--mode fast
+  --llama-graph on` as the alternative. No shipped model has such a list.
+- `--mlx-forward metal` on a model it cannot run says so at start-up and names the forward that runs instead.
+- With `--mlx-forward metal`, requests are always packed, so an answer can differ by rounding with the other requests
+  in the same engine call.
+- `--mode mps`: the MPS allocator's cache is given back after each shared call, as `--mode eager` does.
+- `--deterministic` with a looped MoE Gemma 4 model in `--mode eager` on an Apple GPU runs; it raised before.
+
+### Clients and packaging
+
+- TypeScript client: headers given in any case replace the client's own, so `Content-Type` and `Authorization` are no
+  longer sent twice.
+- TypeScript client: preset(), guard() and route() send `lang` (from `options.lang` or the client's detection);
+  yesNo() without criteria sends no `criteria` key, as the Python client does.
+- TypeScript client: models() on a reply without a models array throws `BasalError("server", ...)`; errors carry the
+  server's `code`.
+- TypeScript client: `require("basal-client")` works on Node with require(esm); types for `answered_by`, `blend`,
+  `calibrated`, `review` and `reread`; `npm pack` builds the client first.
+- TypeScript and Python clients: a 3xx reply raises and no longer reaches failOpen / fail_open.
+- Python SDK: a bad constructor timeout raises ValueError at construction; close() / aclose() leave an http client
+  passed in open.
+- Python SDK: preset(), guard() and route() take a dict or list state; errors have `.code`; models() on a reply
+  without models raises ServerError; AsyncBasal reads files in a thread.
+- basal-sdk's wheel and sdist and basal-client's package include LICENSE and NOTICE. The PyPI pages of basal-engine
+  and basal-sdk link the repository, the docs, this file and the issues.
+- README: its links work on PyPI and npm, it lists basal-cortex 1.0, and it asks Python 3.11 to 3.13 on Apple Silicon
+  (the mlx extra installs nothing on 3.10). INSTALL describes the basal-3.0, basal-omni-2.0 and basal-cortex 1.0
+  repositories; NOTICE names their base models.
+- The release workflow publishes only a tag whose commit is on main, after the whole CPU suite. On a final tag it
+  refuses a placeholder left in the release text, or a RELEASE_DATE other than this file's date.
 
 # What is new in basal 3.0.3
 
