@@ -565,3 +565,62 @@ def test_load_keeps_the_autotune_cache_of_loaded_kernels_its_own(tmp_path, monke
     (tmp_path / "inductor.bin").write_bytes(b"kernels")
     prepared.load(tmp_path)
     assert getattr(CachingAutotuner.recheck_autotune_cache, "basal_own_cache", False)
+
+
+def test_another_flag_set_keeps_the_fla_configs_of_the_first(tmp_path, monkeypatch):
+    """Preparing a Qwen3.5 model with a second flag set overwrote fla_configs.json with that run's picks only: a start
+    with the first flag set then pinned its kernels without its own shapes, which get the kernel's default config
+    (fla_pin times nothing for a pinned kernel). The tables are merged now: every key of both runs, the later run's
+    config where both have one. Another GPU's table is replaced, as before."""
+    def table(gpu, kernels):
+        return dict(gpu=gpu, fla="0.4", kernels={n: dict(default={"w": 4}, keys=[[list(k), {"w": w}] for k, w in ks])
+                                                for n, ks in kernels.items()})
+    runs = iter([table("H100", {"fla.a": [((1, 64), 4), ((1, 128), 8)], "fla.b": [((2,), 2)]}),
+                 table("H100", {"fla.a": [((1, 128), 16), ((1, 256), 8)]}),
+                 table("B200", {"fla.c": [((3,), 4)]})])
+    monkeypatch.setattr(torch.compiler, "save_cache_artifacts", lambda: None)
+    monkeypatch.setattr(gdn_graph, "fla_record", lambda p: (p.write_text(json.dumps(next(runs))), 9)[1])
+    f = dict(ENV, architecture="a", mode="fast", dtype="bfloat16", attn="auto")
+    d = tmp_path / "p"
+    prepared.save(d, f, fla=True)
+    man = prepared.save(d, f, fla=True, flags={"batches": "compact"})
+    got = json.loads((d / "fla_configs.json").read_text())
+    keys = {tuple(k): c["w"] for k, c in got["kernels"]["fla.a"]["keys"]}
+    assert keys == {(1, 64): 4, (1, 128): 16, (1, 256): 8} and "fla.b" in got["kernels"]
+    assert man["saved"]["fla_kernels"] == 2
+    prepared.save(d, f, fla=True)
+    assert set(json.loads((d / "fla_configs.json").read_text())["kernels"]) == {"fla.c"}
+
+
+def test_a_file_that_failed_to_download_is_fetched_again_at_the_next_start(tmp_path, monkeypatch):
+    """A prepared file whose download fails (a network error) is left out of that start: its kernels compile as
+    without a prepared directory, the answers as ever. The directory stays incomplete, so the next start does not
+    locate it and asks the Hub for the missing file again: one failed transfer never sticks."""
+    import huggingface_hub
+
+    import basal.engine
+    monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
+    snap = model(tmp_path / "snap")
+    f = prepared.key_fields(snap, "fast", env=ENV)
+    k = prepared.key(f)
+    manifest_only(snap / "prepared" / k, f)
+    repo = {f"prepared/{k}/manifest.json": (snap / "prepared" / k / "manifest.json").read_text(),
+            f"prepared/{k}/inductor.bin": "kernels"}
+    asked, loaded, down = [], [], [True]
+
+    def download(name, filename, revision=None):
+        asked.append(filename)
+        if filename.endswith("inductor.bin") and down[0]:
+            raise OSError("connection reset")
+        p = snap / filename
+        p.write_text(repo[filename])
+        return str(p)
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
+    monkeypatch.setattr(basal.engine, "persist_compile_cache", lambda: None)
+    monkeypatch.setattr(torch.compiler, "load_cache_artifacts", lambda b: loaded.append(b))
+    out = prepared.startup(snap, f, "auto", "Remek/x", "main")
+    assert out == {"dir": str(snap / "prepared" / k)} and loaded == []
+    down[0] = False
+    asked.clear()
+    out = prepared.startup(snap, f, "auto", "Remek/x", "main")
+    assert f"prepared/{k}/inductor.bin" in asked and loaded == [b"kernels"] and out["inductor"] == 0

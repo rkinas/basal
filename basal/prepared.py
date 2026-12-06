@@ -312,6 +312,45 @@ def _replace(path, write):
     return out
 
 
+def _fla_merged(old, new):
+    """fla's picks of this save (new) over the table a save of another flag set left (old, same GPU and fla): each
+    kernel's recorded keys of both, this save's config where both have a key. Another GPU's or version's table, or a
+    broken one, is replaced."""
+    if not (isinstance(old, dict) and isinstance(old.get("kernels"), dict)
+            and (old.get("gpu"), old.get("fla")) == (new.get("gpu"), new.get("fla"))):
+        return new
+    kernels = dict(old["kernels"])
+    for name, e in new.get("kernels", {}).items():
+        prev = kernels.get(name)
+        if isinstance(prev, dict) and isinstance(prev.get("keys"), list):
+            keys = {json.dumps(k, sort_keys=True): [k, c] for k, c in prev["keys"]}
+            keys.update({json.dumps(k, sort_keys=True): [k, c] for k, c in e["keys"]})
+            e = dict(e, keys=list(keys.values()))
+        kernels[name] = e
+    return dict(new, kernels=kernels)
+
+
+def _fla_write(path):
+    """A writer of fla_configs.json for _replace: fla's picks of this process merged into the table there, so that
+    preparing the model with another flag set keeps the kernels of the first (their shapes not timed again would get
+    the kernel's default config when pinned: fla_pin) -> the number of kernels."""
+    from .gdn_graph import fla_record
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old = None
+
+    def write(tmp):
+        n = fla_record(tmp)
+        new = json.loads(tmp.read_text(encoding="utf-8"))
+        table = _fla_merged(old, new)
+        if table is new:  # (nothing to keep: fla_record's file as it wrote it)
+            return n
+        tmp.write_text(json.dumps(table, indent=1, sort_keys=True), encoding="utf-8")
+        return len(table["kernels"])
+    return write
+
+
 def save(d, fields, fla=False, flags=None):
     """Writes the artifacts of this process's compiles (and fla's picked configs) into d with the manifest; flags:
     the engine flags that differ from basal-serve's defaults (inductor_file). A directory prepared before for the
@@ -326,8 +365,7 @@ def save(d, fields, fla=False, flags=None):
         saved["inductor"] = _count(info)
         saved["inductor_bytes"] = len(data)
     if fla:
-        from .gdn_graph import fla_record
-        saved["fla_kernels"] = _replace(d / "fla_configs.json", fla_record)
+        saved["fla_kernels"] = _replace(d / "fla_configs.json", _fla_write(d / "fla_configs.json"))
     try:
         prev = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
