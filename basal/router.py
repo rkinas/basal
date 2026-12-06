@@ -304,6 +304,13 @@ def blend_answer(answer, members):
 GATES = ("ask_if", "depends_on")
 
 
+def gated(req):
+    """Whether a request's questions have an ask_if, read from its parsed questions (the same key written with JSON
+    escapes, "ask\\u005fif", is the same request)."""
+    qs = req.get("questions") if isinstance(req, dict) else None
+    return isinstance(qs, dict) and any(isinstance(q, dict) and "ask_if" in q for q in qs.values())
+
+
 def selects_rule(req):
     """Whether a request's questions select a decision rule (a question with "decision_rule")."""
     qs = req.get("questions") if isinstance(req, dict) else None
@@ -757,7 +764,7 @@ class Router:
             if relayed is not None:  # (the response the client gets is the router's, not this replica's)
                 relayed.clear()
             content = await self._stages(path, req, content, headers, key)
-            if b'"ask_if"' in body:
+            if gated(req):
                 status, content, ctype = await self._gates(pool, path, req, content, headers, key, ctype, relayed)
         return status, content, ctype
 

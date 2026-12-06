@@ -181,3 +181,22 @@ def test_requests_without_gates_are_answered_as_before():
     out = ask(cascade(conf, asked), {"p": q()})
     assert out["answers"]["p"]["answered_by"] == "escalated" and "skipped" not in out["usage"]
     assert asked == {SMALL: [["p"]], MID: [["p"]]}
+
+
+def test_an_ask_if_written_with_escapes_is_the_same_request():
+    """The router looked for the bytes "ask_if" in the body: the same request with the key written as JSON escapes
+    skipped the gates over the final answers, and the child of an escalated parent stayed null."""
+    conf = {SMALL: {"p": 0.6, "c": 0.95}, MID: {"p": 0.1, "c": 0.3}}            # c gated on p = b: skipped at level 1
+    body = json.dumps({"state": "Doc", "questions": {"p": q(), "c": q(ask_if={"p": ["b"]})}})
+    escaped = body.replace('"ask_if"', '"ask\\u005fif"')
+    assert escaped != body and json.loads(escaped) == json.loads(body)
+    out = []
+    for b in (body, escaped):
+        rt = cascade(conf, {})
+        with TestClient(R.app(rt, poll_s=60)) as c:
+            asyncio.run(rt.poll())
+            r = c.post("/v1/systemone", content=b, headers={"content-type": "application/json"})
+        assert r.status_code == 200
+        out.append(r.json())
+    assert out[0] == out[1]
+    assert out[1]["answers"]["c"]["choice"] == "a" and "skipped" not in out[1]["usage"]
