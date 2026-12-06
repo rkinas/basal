@@ -436,3 +436,32 @@ def test_varloop_json_validated():
             VarLoopConfig.from_dict({**ok, **bad})
     with pytest.raises(ValueError, match="n_block3 is missing"):
         VarLoopConfig.from_dict({k: v for k, v in ok.items() if k != "n_block3"})
+
+
+def test_looped_exit_decided_by_each_question_codes_for_repeated_prompts(tmp_path):
+    """Two questions with one prompt and different codes were packed as one row (prefix sharing), and the early exit of
+    both was decided on the first question's codes; each is now its own row and decides on its own codes."""
+    from basal.engine import looped_exit_rows, v6v7_serving_policy
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    prompt, lids = list(range(3, 30)), [[4, 14, 24], [5, 77]]
+    g1 = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, exit_tau=0.0)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g1.softcap)
+    ids, ro = torch.tensor([prompt, prompt]), torch.tensor([[26], [26]])
+    _, p1, _ = g1.forward_with_exit(ids, ro, readout, lids)
+    conf = [float(p1[0].max()), float(p1[1, :2].max())]
+    assert abs(conf[0] - conf[1]) > 1e-3
+    tau = sum(conf) / 2  # one question exits after pass 1, the other runs both passes
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, exit_tau=tau)
+    shared = v6v7_serving_policy(False, True, None, False, False, 0, None, "row", looped_exit=looped_exit_rows(g, False))[0]
+    be = _graph_backend(model, g, shared=shared, v6v7_op=True)
+    units = be._units([([prompt, prompt], lids)])
+    assert [len(u[1]) for u in units] == [1, 1]
+    both = be.run_shared([([prompt, prompt], lids)])[0]
+    for q, x in zip(both, lids):
+        alone = be.run_shared([([prompt], [x])])[0][0]
+        assert torch.allclose(torch.tensor(q), torch.tensor(alone), atol=1e-5, rtol=0)
+    old = _graph_backend(model, g, shared=True, v6v7_op=False)  # (before: one row, the first question's codes decide)
+    assert [len(u[1]) for u in old._units([([prompt, prompt], lids)])] == [2]
