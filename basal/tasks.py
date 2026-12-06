@@ -538,6 +538,9 @@ def expand(body, max_options=255):
             labels = _labels(q.get("labels") or q.get("criteria"), name)
             multi = bool(q.get("multi_label"))
             if q.get("none") and not multi:
+                if "none" in labels:  # (its rubric was replaced by "none of the labels above" without a word)
+                    raise ValueError(f"question {name!r}: \"none\": true adds the label 'none', and a label of yours is "
+                                     "named 'none': rename that label, or drop \"none\": true")
                 labels["none"] = w["none"]
             spec = {"type": "multi" if multi else "choice", "criteria": labels,
                     "instructions": q.get("instructions") or w["classify_multi" if multi else "classify"],

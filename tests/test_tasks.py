@@ -294,6 +294,20 @@ def test_task_language_from_state_then_instructions():
     assert none(tasks.expand({"state": "Kot śpi.", "questions": qs, "lang": "en"})[0]) == [en, en]
 
 
+@pytest.mark.parametrize("labels", [["none", "p"], {"none": "nothing fits", "p": "a parcel"},
+                                    [{"name": "none", "rubric": "nothing fits"}, {"name": "p"}]])
+def test_classify_none_next_to_a_label_named_none_is_refused(labels):
+    """"none": true adds the label "none"; a label of the request's own named "none" had its rubric replaced by "none
+    of the labels above" without a word. It is refused, with what to do; without "none": true, or with multi_label
+    (which adds no label), the label is kept as it is."""
+    q = {"type": "classify", "labels": labels, "instructions": "Which one?"}
+    with pytest.raises(ValueError, match="rename that label, or drop"):
+        tasks.expand({"state": "x", "questions": {"c": dict(q, none=True)}})
+    for ok in (q, dict(q, none=True, multi_label=True)):
+        crit = tasks.expand({"state": "x", "questions": {"c": ok}})[0]["questions"]["c::labels"]["criteria"]
+        assert crit == tasks._labels(labels, "c")
+
+
 @pytest.mark.parametrize("integer", [False, True])
 def test_a_number_too_large_for_a_float_is_no_value(integer):
     """400 digits in an extract number / integer field are float inf, and int(inf) raised OverflowError: the request
