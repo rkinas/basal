@@ -164,7 +164,8 @@ def test_a_retry_of_the_same_request_is_drawn_as_its_first_try(tmp_path, engine)
 
 
 def test_the_draw_is_uniform_keyed_and_repeatable():
-    a, b = D.secret(), D.secret()
+    a, b = bytes(range(32)), bytes(range(1, 33))  # (fixed keys: a random key failed the 4-sigma band about once in 30,000 runs)
+    assert len(D.secret()) == 32 and D.secret() != D.secret()  # (a start without --review-secret draws its own key)
     ids = [f"req_{i}" for i in range(4000)]
     share = sum(D.drawn(a, i, 0.1) for i in ids) / len(ids)
     assert abs(share - 0.1) < 4 * (0.1 * 0.9 / len(ids)) ** 0.5
