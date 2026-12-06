@@ -357,6 +357,9 @@ def build(inputs, split_long=0, group_dirs=False, clusters=0, max_children=0, ma
             nodes.append({"id": f"dir:{g}", "parent": None, "kind": "topic", "title": g, "text": text})
         parent = {p["id"]: f"dir:{p['group']}" for p in pages if p["group"]}
     elif clusters:
+        if len(pages) < 2:  # (scikit-learn's own message on one page: "max_df corresponds to < documents than min_df")
+            raise ValueError(f"--clusters {clusters}: topics group pages, and the documents give {len(pages)} page: "
+                             "build without --clusters")
         texts = [p["title"] + ". " + (p["passages"][0][1][:300] if p["passages"] else "") for p in pages]
         for topic in cluster(texts, clusters, embed=embed, max_children=max_children, lang=lang, seed=seed,
                              titles=[p["title"] for p in pages]):
@@ -405,7 +408,11 @@ def cluster(texts, k, embed=None, max_children=0, lang="en", seed=0, titles=None
     titles = titles or texts
     tfidf = TfidfVectorizer(sublinear_tf=True, max_df=0.5, min_df=1, max_features=1 << 18,
                             token_pattern=r"(?u)\b\w\w+\b", stop_words="english" if lang == "en" else list(STOP_PL))
-    T = tfidf.fit_transform(texts)
+    try:
+        T = tfidf.fit_transform(texts)
+    except ValueError as e:  # no term left (pages whose words all appear in more than half of them)
+        raise ValueError(f"the pages give no terms to tell topics apart (scikit-learn: {e}): build without --clusters, "
+                         "or with more pages") from None
     vocab = tfidf.get_feature_names_out()
     if embed is not None:
         X = normalize(np.asarray(embed(texts), dtype=np.float32))

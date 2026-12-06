@@ -1,5 +1,6 @@
 """Trees for basal-navigate (basal/navtree.py) without a model: Markdown, HTML, text and JSONL documents parsed into
 pages, sections and passages, folders as topics, the tree file, and k-means topics (with scikit-learn)."""
+import importlib.util
 import json
 
 import pytest
@@ -137,6 +138,19 @@ def test_build_polish_clusters_from_the_command_line(tmp_path):
     out = tmp_path / "tree.jsonl"
     navigate.main(["build", str(tmp_path), "-o", str(out), "--clusters", "2", "--lang", "pl"])
     assert sum(x["kind"] == "topic" for x in Tree.load(out).nodes.values()) == 2
+
+
+def test_topics_of_one_page_are_refused_with_a_message(tmp_path):
+    """build --clusters on one page ended with scikit-learn's "max_df corresponds to < documents than min_df"."""
+    (tmp_path / "one.md").write_text("# One page\n\nSome text about topics.", encoding="utf-8")
+    with pytest.raises(SystemExit, match="--clusters 3: topics group pages, and the documents give 1 page"):
+        navigate.main(["build", str(tmp_path / "one.md"), "-o", str(tmp_path / "tree.jsonl"), "--clusters", "3"])
+    assert not (tmp_path / "tree.jsonl").exists()
+    if importlib.util.find_spec("sklearn"):  # two pages with the same words: scikit-learn's "no terms remain"
+        (tmp_path / "two.md").write_text("# One page\n\nSome text about topics.", encoding="utf-8")
+        with pytest.raises(SystemExit, match="the pages give no terms to tell topics apart"):
+            navigate.main(["build", str(tmp_path / "one.md"), str(tmp_path / "two.md"), "-o",
+                           str(tmp_path / "tree.jsonl"), "--clusters", "2"])
 
 
 def test_the_same_page_id_from_two_inputs(tmp_path):
