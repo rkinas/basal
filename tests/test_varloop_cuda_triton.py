@@ -108,6 +108,33 @@ def test_triton_grouped_moe_fp8_parity():
     assert rel < 0.08
 
 
+@pytest.mark.parametrize("hopper_path", [True, False])
+def test_grouped_moe_under_deterministic_algorithms(monkeypatch, hopper_path):
+    """--deterministic on CUDA: index_add_ and the 1-D int32 scatter_add_ of the MoE forward have deterministic CUDA
+    kernels under use_deterministic_algorithms (unlike MPS), so both paths run and repeat bit for bit."""
+    if not hopper_path:
+        monkeypatch.setattr(vk, "_can_grouped_mm", lambda *a: False)
+    elif torch.cuda.get_device_capability() < (9, 0):
+        pytest.skip("torch._grouped_mm path needs Hopper or newer")
+    torch.manual_seed(23)
+    M, D, I, E, K = 45, 256, 128, 32, 8
+    x = torch.randn(M, D, device="cuda", dtype=torch.bfloat16) * 0.5
+    gate_up = torch.randn(E, 2 * I, D, device="cuda", dtype=torch.bfloat16) * 0.05
+    down = torch.randn(E, D, I, device="cuda", dtype=torch.bfloat16) * 0.05
+    w, idx = torch.topk(torch.softmax(torch.randn(M, E, device="cuda"), -1), k=K, dim=-1)
+    w = (w / w.sum(-1, keepdim=True)).to(torch.bfloat16)
+    was = torch.are_deterministic_algorithms_enabled()
+    torch.use_deterministic_algorithms(True)
+    try:
+        a = vk.grouped_moe_forward(x, idx, w, gate_up, down)
+        b = vk.grouped_moe_forward(x, idx, w, gate_up, down)
+    finally:
+        torch.use_deterministic_algorithms(was)
+    assert torch.equal(a, b)
+    ref = vk.grouped_moe_forward(x.cpu(), idx.cpu(), w.cpu(), gate_up.cpu(), down.cpu())
+    assert torch.allclose(a.cpu().float(), ref.float(), atol=2e-2, rtol=2e-2)
+
+
 def test_triton_u1_a16_linear_vs_fp32_fallback():
     """#975: Triton bf16 W4A16 GEMM agrees closely with the algebraically equivalent fp32 PyTorch fallback."""
     torch.manual_seed(5)
