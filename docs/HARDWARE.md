@@ -768,10 +768,8 @@ while without the cache it grows with it:
   mlx-lm 0.32.0) with basal-2.0-mini-MLX-8bit and basal-omni-1.0-mini-MLX, both `--mlx-forward` paths, 1,032
   readouts per run (640 in five-question requests over ~1.5k-token states, 200 single questions, 192 in growing
   states), cache off, then on (cold), then on again: every readout bit-identical to the cache off in all four runs,
-  cold and cached (the contributed version: the same top answer on 98.84-99.42%). p50 per request, cache off / state
-  from the cache (3.0.5: with `--mlx-forward metal`, 3.0.1's Metal kernels, a cached state's answers equal the
-  uncached ones to rounding only, since a cached continuation runs other kernels than the uncached packed row: up to
-  0.0009 in probability on a two-layer bf16 test model; basal-serve says so at start-up):
+  cold and cached (the contributed version: the same top answer on 98.84-99.42%). Not with `--mlx-forward metal`
+  (3.0.5, below). p50 per request, cache off / state from the cache:
 
   | model | `--mlx-forward` | five questions | one question |
   |---|---|---|---|
@@ -783,12 +781,31 @@ while without the cache it grows with it:
   Running at the uncached shapes costs a little: on basal-2.0-mini (mlx-lm) a cached five-question request took
   261 ms and a single question 64 ms before. Growing states: basal-2.0-mini 674 -> 570 ms (mlx-lm), basal-omni
   computes them afresh, 897 -> 929 ms (mlx-lm) and 794 -> 859 ms (basal).
-- A state reused by a request of another length (other questions about the same state) gives the same bits where both
-  lengths pick the same kernels (basal-2.0-mini: states over about 1,024 tokens), else it can differ in the last bits.
+- A state reused by a request of another length (other questions about the same state; `--mlx-forward mlx-lm` and
+  `basal`) gives the same bits where both lengths pick the same kernels (basal-2.0-mini: states over about 1,024 tokens), else it can differ in the last bits.
   A state that grows from a cached one continues it only where that gives the uncached bits, and is computed afresh
   otherwise: on basal-2.0-mini from about 1,024 tokens on, on basal-omni never (its attention depends on the number
   of keys). So the MultiWOZ speed-ups above (dialogues of up to about 1k tokens) do not carry over to 2.5; BAN-PL's
   states (a 2.1k-token policy) are past that length.
+- **`--mlx-forward metal` (3.0.5): a cached state is reused at any row count.** For speed, the Metal forward's cut
+  forwards run at their own shapes, without the padding above: a state has one cache entry, which every request about
+  it reuses, and a state that grows from a cached one always continues it. Measured on an Apple M4 Pro (24 GB, MLX
+  0.32.3, mlx-lm 0.32.0), basal-2.0-mini-MLX-8bit, medians of 4-5 runs per build:
+  - 9 pairs of requests about one state of 60, 150 or 400 tokens (1 then 8 questions, 8 then 1, 3 then 12): 9 misses
+    in 18 cached requests instead of 15, and the second request of each pair took 116 ms instead of 178 ms (median
+    per request). The second request answers as it does alone, bit for bit, as before: a state reused as it is has
+    the bits of its own forward, whichever request computed it.
+  - 8 states that grow from a cached one (300 or 600 tokens, then 40 or 250 more): every one continued the cached
+    state (4 of 8 before), 146 ms per request instead of 223 ms. A continued state has other bits than the same state
+    computed whole, so these answers depend on which request cached the shorter state first: all 8 moved, by up to
+    **0.006** in probability, no top answer changed.
+  - Against the server without the state cache, an answer over a cached state differs by rounding, as before 3.0.5
+    on this forward: up to 0.029 in probability on these pairs (a cached continuation runs other Metal kernels than
+    the uncached packed row).
+
+  For answers that do not depend on the order of requests, run without the state cache (no `--state-cache-gb`, no
+  `--prefix-cache on`), or with `--mlx-forward basal`, which keeps the padding and the bits above. basal-serve says so
+  at start-up.
 - **Short continuations.** A state that continues a cached entry by fewer than 16 tokens starts its forward earlier
   (`MIN_CONTINUE`). For 2-8 queries MLX's fused attention (`mx.fast.scaled_dot_product_attention`, MLX 0.32.4) also
   loses bf16 precision when the queries times the query heads per KV head exceed 32. Against an fp32 reference the max

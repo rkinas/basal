@@ -1083,25 +1083,42 @@ def test_metal_docstrings_say_which_packed_rows_use_a_block_mask():
     assert "block mask" in module and "for direct callers only" in module
 
 
-def test_metal_state_cache_recomputes_a_state_cached_at_other_bits(tmp_path):
-    """--mlx-forward metal, 8-bit weights, the state cache: a state cached by a request of another row count (three
-    questions, then one) is computed afresh for the second request when the probed kernels give its rows other bits
-    (MLXBackend._state), and both entries are kept. So an answer does not depend on which request cached the state
-    first: on basal-2.0-mini-MLX-8bit, continuing the other request's entry instead moved answers by up to 0.026."""
+def _state_cache_after_other_questions(tmp_path, forward):
+    """A request of three questions about a state, then one of one question about it, on 8-bit weights with the state
+    cache: -> (the cache's stats, the second request's answer, its answer alone on a cold cache)."""
     import random
 
-    pytest.importorskip("mlx.core")
     _tiny_llama(tmp_path, H=12, Hkv=2, D=64)
     rnd = random.Random(0)
     st = [rnd.randrange(3, 64) for _ in range(200)]
     qa, qb = [[5, 6, 10, 11], [5, 6, 11, 10], [7, 8, 9, 10]], [[9, 9, 10, 12, 13, 14, 15]]
     la, lb = [[10, 11]] * 3, [[10, 11]]
-    cold = _stub(tmp_path, quant="q8", forward="metal", state_cache_gb=0.25).run_shared(
+    cold = _stub(tmp_path, quant="q8", forward=forward, state_cache_gb=0.25).run_shared(
         [([st + x for x in qb], lb, len(st))])[0]
-    be = _stub(tmp_path, quant="q8", forward="metal", state_cache_gb=0.25)
+    be = _stub(tmp_path, quant="q8", forward=forward, state_cache_gb=0.25)
     be.run_shared([([st + x for x in qa], la, len(st))])
     got = be.run_shared([([st + x for x in qb], lb, len(st))])[0]
-    stats = be.state_cache.stats()
+    return be.state_cache.stats(), got, cold
+
+
+def test_metal_state_cache_reuses_a_state_at_any_row_count(tmp_path):
+    """--mlx-forward metal, 8-bit weights, the state cache (an author decision, for speed): a state cached by a request
+    of another row count (three questions, then one) is reused, one entry per state. Before, the row-count keying
+    computed it afresh for the second request and kept both entries, so that no answer depended on which request
+    cached the state first; on basal-2.0-mini-MLX-8bit that cost 15 misses in 18 cached requests."""
+    pytest.importorskip("mlx.core")
+    stats, got, cold = _state_cache_after_other_questions(tmp_path, "metal")
+    assert (stats["entries"], stats["hits"], stats["misses"]) == (1, 1, 1)
+    assert len(got) == 1 and abs(got[0][0] - cold[0][0]) < 1e-2
+
+
+@pytest.mark.parametrize("forward", ["mlx-lm", "basal"])
+def test_other_mlx_forwards_keep_the_state_cache_keyed_by_row_count_bits(tmp_path, forward):
+    """The mlx-lm and basal forwards keep the row-count keying: a state cached by a request of another row count is
+    computed afresh where the probed kernels give its rows other bits, and both entries are kept, so the answer is the
+    one the request gets alone, bit for bit, whichever request cached the state first."""
+    pytest.importorskip("mlx.core")
+    stats, got, cold = _state_cache_after_other_questions(tmp_path, forward)
     assert (stats["entries"], stats["hits"]) == (2, 0)
     assert got == cold
 

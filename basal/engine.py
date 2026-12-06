@@ -5431,9 +5431,13 @@ class MLXBackend(Capable):
     (state_cache_gb, prefix: --state-cache-gb / --prefix-cache, as on the CUDA graph engine) a group the server cut at
     its state or template prefix takes the keys / values of that root from the cache across requests (_state) and
     computes only the rest; such groups use the KV-cache path, and those forwards run at the row and key counts of
-    the uncached forward (_uncut), so their probabilities equal it bit for bit (with --mlx-forward metal to rounding
-    only: a cached continuation runs other Metal kernels than the uncached packed row). All MLX work runs on one dedicated
-    thread (the server calls the backend from an executor).
+    the uncached forward (_uncut), so their probabilities equal it bit for bit. Not with --mlx-forward metal (an author
+    decision, for speed): its cut forwards run at their own shapes and a cached state is reused at any row count (one
+    entry per state), so an answer over a cached state equals the uncached one to rounding only (a cached continuation
+    runs other Metal kernels than the uncached packed row: up to 0.029 in probability on basal-2.0-mini-MLX-8bit), and
+    a state that continues a cached shorter one depends on which request cached that one first (up to 0.006 there);
+    without the state cache, or with --mlx-forward basal, an answer does not depend on request order. All MLX work runs
+    on one dedicated thread (the server calls the backend from an executor).
 
     forward="mlx-lm" (the default) is mlx-lm's forward, as before 2.5. forward="basal" (opt-in, basal-serve --mlx-forward
     basal, 2.5): Llama and Gemma 4 decoders run through basal/mlx_forward.py, which reads the same modules and weights
@@ -5487,6 +5491,7 @@ class MLXBackend(Capable):
     KEY_CHECKS = (1, 37, 128, 512)
     state_cache = None  # StateCache: keys / values of request states (or template prefixes), reused across requests
     prefix = False
+    _metal = False  # --mlx-forward metal with its forward built (MLXMetalForward)
 
     FORWARDS = ("mlx-lm", "basal", "metal")
     COMPUTES = ("auto", "bf16")
@@ -5628,10 +5633,12 @@ class MLXBackend(Capable):
         if self._metal and self.state_cache is not None:
             # a cached continuation runs the prefix / past-key Metal kernels, the uncached request the packed row
             # (MLX's masked attention up to STEEL_FLAT_TOKENS, flat_soam_attn above): not bit for bit (a 2-layer bf16
-            # test model: up to 9e-4 in probability; float32: 4e-7)
+            # test model: up to 9e-4 in probability; float32: 4e-7; basal-2.0-mini-MLX-8bit: 0.029). A cached state is
+            # reused at any row count (_state): a state continued from a cached shorter one depends on request order
             print("basal: --mlx-forward metal with --state-cache-gb / --prefix-cache: an answer over a cached state can "
-                  "differ from the uncached one by rounding (not bit for bit); --mlx-forward basal keeps it bit for bit",
-                  flush=True)
+                  "differ from the uncached one by rounding (not bit for bit), and over a state that continues a cached "
+                  "shorter one it can depend on which request cached that one first; --mlx-forward basal keeps it bit "
+                  "for bit, and without the state cache answers do not depend on request order", flush=True)
         # Qwen3.5: unrelated prompts run one per forward. Its forward is compute-bound from a few hundred tokens, so a
         # right-padded batch costs its longest prompt for every row (0.8B pico, M4 Pro, 200 held-out prompts of 722
         # tokens on average: 175 ms per prompt in batches of 16, 146 ms one at a time). The suffixes of a group go by
@@ -5888,7 +5895,11 @@ class MLXBackend(Capable):
         queries. The first padded attention of each shape also checks whether its rows depend on the key count
         (KEY_CHECKS; _attn_keys, used by _kernels). mx.quantized_matmul, nn.Linear.__call__ and
         mx.fast.scaled_dot_product_attention are replaced for the duration, for calls from this thread (all MLX work of
-        the backend runs on its one thread)."""
+        the backend runs on its one thread). Not on --mlx-forward metal (an author decision, for speed): its cut
+        forwards run at their own shapes, so a cached state is reused at any row count (_kernels: None)."""
+        if self._metal:
+            yield
+            return
         import mlx.nn as nn
         mx = self.mx
         qmm, linear, sdpa = mx.quantized_matmul, nn.Linear.__call__, mx.fast.scaled_dot_product_attention
@@ -5952,7 +5963,12 @@ class MLXBackend(Capable):
         (and still replaces the entry it extends). The same holds for an entry of exactly this root: one computed at
         other row counts (another request about the same state: a single question, then other questions) is not
         returned; the root's first entry keeps the plain key (StateCache.has, the server's cut), an entry at other
-        bits is keyed by the root and its kernels."""
+        bits is keyed by the root and its kernels. On --mlx-forward metal none of this (an author decision, for speed:
+        _kernels gives None): one entry per root, reused at any row count, and every cached entry a root begins with
+        is continued. A root reused as it is has the bits of its own forward whichever request computed it, but a root
+        that continues a cached shorter one has other bits than when computed whole, so its answers depend on which
+        request cached the shorter one first (basal-2.0-mini-MLX-8bit: up to 0.006 in probability); without the state
+        cache, an answer does not depend on request order."""
         mx, cache = self.mx, self.state_cache
         refs = self.__dict__.setdefault("_refs", {})  # entry key -> the uncached row count its rows were computed for
         bits = self._kernels(ref)
@@ -5984,8 +6000,9 @@ class MLXBackend(Capable):
     def _kernels(self, ref):
         """What decides a cut forward's bits for an uncached forward of ref rows (_uncut): per probed weight shape the
         row count its products run at, and ref itself when an attention's rows depend on the key count. Two row counts
-        with the same give every row the same bits. None: not known."""
-        if ref is None:
+        with the same give every row the same bits. None: not known, and on --mlx-forward metal (no _uncut): one entry
+        per state, reused by every request."""
+        if ref is None or self._metal:
             return None
         rows = tuple(ref if c is None else min(ref, c) for c in self.__dict__.get("_qmm_rows", {}).values())
         return rows + ((ref,) if any(self.__dict__.get("_attn_keys", {}).values()) else ())
@@ -6070,7 +6087,8 @@ class MLXBackend(Capable):
         run their linear layers and attention at the uncached forward's row and key counts (_uncut), so a state
         computed for this request gives the uncached bits; one computed for another request (other questions) can
         differ in the last bits where that request's length picked other kernels
-        (HARDWARE.md#apple-m4-state-cache-on---mode-mlx)."""
+        (HARDWARE.md#apple-m4-state-cache-on---mode-mlx). On --mlx-forward metal the cut forwards run at their own
+        shapes instead (_uncut, _state)."""
         if cut and self.state_cache is not None and len(toks) == 1 and cut < len(toks[0]):
             return [self._cut_single(toks[0], lids[0], cut)]
         P = self._shared_len(toks)
