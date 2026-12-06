@@ -67,3 +67,13 @@ def test_a_capitalised_spending_verb_is_subtracted_from_the_budget():
     assert out[0] == "budżet 10 000,00 zł − wydano 2 000,00 zł − wydano 3 000,00 zł = 5 000,00 zł", out
     assert facts("Budżet wynosi 10 000 zł, wykorzystano 3 000 zł.")[0] == (  # (lower case: as before)
         "budżet 10 000,00 zł − wykorzystano 3 000,00 zł = 7 000,00 zł")
+
+
+def test_a_list_of_spending_sentences_after_the_budget_is_subtracted_whole():
+    """A spending two sentences after the budget was left out when the sentence between also named one: 10 000 − 2 000
+    = 8 000 instead of 5 000. Each next sentence that names a spending continues the list; a sentence without one ends
+    it, as the window of the budget's sentence and the next one did."""
+    out = facts("Budżet projektu wynosi 10 000 zł. Na sprzęt wydano 2 000 zł. Wydano też 3 000 zł na szkolenia.")
+    assert out[0] == "budżet 10 000,00 zł − wydano 2 000,00 zł − wydano 3 000,00 zł = 5 000,00 zł", out
+    out = facts("Budżet projektu wynosi 10 000 zł. Umowę podpisano w marcu. Wydano 3 000 zł.")
+    assert not any(x.startswith("budżet") for x in out), out  # (not after a sentence without one: as before)

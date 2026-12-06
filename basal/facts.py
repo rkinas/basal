@@ -323,8 +323,14 @@ def _money(text, covered):
     b = first_free(m.end(), 80) if m else None
     if b:
         used, taken = [], set()
+        # the budget's sentence and the next one, and then every next sentence that names a spending too, as a list of
+        # spending sentences goes on ("Na sprzęt wydano 2 000 zł. Wydano też 3 000 zł.": the second was left out)
+        spends, sb = {sent(u.start()) for u in USED.finditer(text)}, sent(b["s"])
+        last = sb + 1
+        while last in spends and last + 1 in spends:
+            last += 1
         for u in USED.finditer(text):
-            x = first_free(u.end(), 40) if sent(u.start()) in (sent(b["s"]), sent(b["s"]) + 1) else None
+            x = first_free(u.end(), 40) if sb <= sent(u.start()) <= last else None
             if x and x is not b and x["s"] not in taken:
                 used.append((u.group(1).lower(), x))
                 taken.add(x["s"])
