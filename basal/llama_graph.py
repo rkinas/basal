@@ -85,6 +85,12 @@ def flat_plan(packs, idx, pad_id, T=None, R=None, has_tw=False):
             for b in range(len(par) - 1, 0, -1):
                 sub[par[b]] = max(sub[par[b]], sub[b])
             se[o: o + m] = o + sub[sg_a]
+            for r in range(1, len(par)):
+                if par[r] < 0:  # another root (prompts of the group that begin with another token): its tokens see
+                    # none of the keys before it, which the kernel reads up to prq without checking se
+                    s = int(np.searchsorted(sg_a, r))
+                    start[o + s: o + sub[r]] = o + s
+                    prq[o + s: o + sub[r]] = o + s
         else:
             se[o: o + m] = o + m
             if is_tw:

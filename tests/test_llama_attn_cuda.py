@@ -264,3 +264,26 @@ def test_rope_kernels_take_a_table_shared_by_the_rows(fn):
     for g, w, f in zip(*(t if isinstance(t, tuple) else (t,) for t in (got, want, full))):
         assert torch.allclose(g.float().cpu(), w.float(), atol=2e-2), (g.float().cpu() - w.float()).abs().max()
         assert torch.equal(g, f)
+
+
+@pytest.mark.parametrize("readout", [False, True])
+def test_flat_rows_keep_a_groups_other_roots_apart(ops, readout):
+    """A group whose prompts begin with different tokens packs to a trie of several roots: the kernel read the first
+    root's block as every later token's prefix without the subtree check, so the second root's prompt saw the first
+    one's tokens. flat_plan gives each root its own interval now, and the kernel equals the reference."""
+    torch.manual_seed(3)
+    rng = np.random.default_rng(3)
+    root = _tokens(rng, 300, 1300)
+    grp = [root + _tokens(rng, 200, 1400), root + _tokens(rng, 150, 1401), _tokens(rng, 400, 1301),
+           _tokens(rng, 250, 1302)]
+    pk = _Rows(GraphBackend._pack(grp))
+    Lk = len(pk[0]) + 7
+    host, _ = flat_plan([pk], [0], pad_id=0, T=Lk)
+    t = [torch.from_numpy(a).to(DEV) for a in host]
+    meta = dict(start=t[2], pr=t[3], se=t[4])
+    k, v = _nhd(1, Lk, HKV, 128), _nhd(1, Lk, HKV, 128)
+    if not readout:
+        _check(ops, PLAIN, _nhd(1, Lk, 12, 128), k, v, **meta)
+        return
+    ro = torch.cat([t[5], _positions(1, 32 - len(t[5]), Lk, 5)[0]])[None]
+    _check(ops, SPLIT[1024], _nhd(1, ro.shape[1], 12, 128), k, v, splitk=True, qi=ro, **meta)

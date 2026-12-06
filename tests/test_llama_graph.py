@@ -517,3 +517,43 @@ def test_single_prompt_longer_than_one_forward_runs_in_chunks():
         ref = m.model(input_ids=torch.tensor([tokens])).last_hidden_state[0, -1]
     h = be._plain_hidden([_Rows(GraphBackend._pack([tokens]))], [0])
     assert h.shape[0] == 1 and torch.allclose(h[0], ref, atol=1e-5), (h[0] - ref).abs().max()
+
+
+def _kernel_visible(start, prq, se, T):
+    """[T, T] the keys the Flat SOAM kernel reads for each query (llama_attn_kernels, FLAT without tw): [start,
+    min(i + 1, prq)) unchecked, then hi .. i where i < se[key]."""
+    vis = np.zeros((T, T), dtype=bool)
+    for i in range(T):
+        lo, hi = start[i], min(i + 1, prq[i])
+        vis[i, lo:hi] = True
+        for j in range(max(hi, lo), i + 1):
+            vis[i, j] = i < se[j]
+    return vis
+
+
+def test_flat_plan_keeps_a_groups_other_roots_apart():
+    """A group whose prompts begin with different tokens packs to a trie of several roots. flat_plan gave every token
+    after the first root's block that block as its prefix, which the CUDA kernel reads without the subtree check: the
+    second root's prompt saw the first prompt's tokens (the CPU reference, which checks every key, did not). Each
+    root's tokens now begin their own interval; a single root's plan is as before."""
+    from basal.llama_attn import visible
+    groups = [[[1, 5, 9, 12], [2, 4, 6], [1, 5, 7, 8, 3]],          # roots 1 and 2, the first with two branches
+              [[2, 4, 6, 8, 14], [3, 9], [2, 4, 1]]]                # a root without children, then two roots
+    for grp in groups:
+        pk = GraphBackend._pack(grp)
+        assert sum(p < 0 for p in pk[4]) > 1
+        (_, _, start, prq, se, _), _ = flat_plan([pk], [0], pad_id=0)
+        T, sg, par = len(pk[0]), pk[2], pk[4]
+
+        def anc(b):
+            out = set()
+            while b >= 0:
+                out.add(b)
+                b = par[b]
+            return out
+        truth = np.array([[j <= i and sg[j] in anc(sg[i]) for j in range(T)] for i in range(T)])
+        assert (_kernel_visible(start, prq, se, T) == truth).all()
+        assert (visible(1, T, T, start=torch.from_numpy(start), se=torch.from_numpy(se))[0].numpy() == truth).all()
+    single = GraphBackend._pack([[1, 5, 9, 12, 10], [1, 5, 9, 13], [1, 5, 2]])
+    (_, _, start, prq, se, _), _ = flat_plan([single], [0], pad_id=0)
+    assert start.tolist() == [0] * 7 and prq.tolist() == [1, 2, 2, 2, 2, 2, 2]   # (root [1, 5]: unchecked)
