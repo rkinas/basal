@@ -3349,12 +3349,14 @@ class Server:
     reading = 0  # requests whose body the HTTP routes are reading (not yet in flight)
 
     def overloaded(self, reading=0):
-        """--max-requests: Overloaded when the requests in flight and those whose body is being read (less `reading`,
-        the caller's own) are at the cap."""
+        """--max-requests: Overloaded when the client requests in flight and those whose body is being read (less
+        `reading`, the caller's own) are at the cap. A rank question's own requests are in flight (GET /health) but not
+        counted here: two rank requests filled a cap of 8 with theirs and a third client got 503; rank bounds them
+        itself (rank.shared_gate: half the cap, all its requests together)."""
         if getattr(self, "worker_failure", None):
             raise EngineStalled(self.worker_failure)
         cap = getattr(self, "max_requests", MAX_REQUESTS)
-        n = self.in_flight + self.reading - reading
+        n = self.clients + self.reading - reading
         if n >= cap:
             raise Overloaded(f"this server has {n} requests in flight, the most it takes at once (--max-requests "
                              f"{cap}); retry later")
@@ -5192,7 +5194,8 @@ def parser():
     ap.add_argument("--max-requests", dest="max_requests", type=_positive(int), default=MAX_REQUESTS, metavar="N",
                     help="at most N requests in flight at once (their bodies being read, queued, prepared or in the "
                          "engine); one beyond them answers 503 (code OVERLOADED, Retry-After: 1) before its body is "
-                         "read. Default %(default)s")
+                         "read. A rank question's own requests do not count: at most half of N of them run at once, "
+                         "all rank questions together. Default %(default)s")
     ap.add_argument("--max-prompt-mb", dest="max_prompt_mb", type=_positive(float), default=MAX_PROMPT_MB,
                     metavar="MB", help="a request whose prompts would hold more than MB MiB of text (each prompt holds "
                                        "the state, its question and options; counted in characters before anything is "

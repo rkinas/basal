@@ -377,3 +377,37 @@ def test_rank_candidates_per_request_capped():
     assert srv.calls == []  # refused before any engine request
     out = run(srv, {"state": "Q?", "questions": {"r": dict(q, candidates=["x"] * 100)}})
     assert out["answers"]["r"]["candidates"] == 100 and out["usage"]["requests"] == 2
+
+
+def test_rank_requests_never_fill_the_cap_other_clients_are_admitted_under():
+    """--max-requests 8: each rank request's own requests (up to half the cap) were counted against the cap, so two
+    rank requests in flight (2 + 4 + 4) refused a third client's request with 503, though three client requests were
+    in flight. The cap counts the clients' requests; rank's own requests share one bound on the server, half the cap,
+    so the two rank requests together never have more than 4 of them in flight."""
+    srv = server(lambda t: 1.0)
+    srv.max_requests = 8
+    seen, refused = [], []
+    decide = srv.decide
+
+    async def spy(body, **kw):
+        if not any(rank.is_rank(q) for q in body["questions"].values()):
+            seen.append(srv.in_flight)  # (the rank requests' own requests in flight: decide is called directly)
+            await asyncio.sleep(0.001)
+            try:
+                srv.overloaded()  # (as a third client's request is admitted)
+            except Exception as e:  # noqa: BLE001
+                refused.append(e)
+        return await decide(body, **kw)
+    srv.decide = spy
+    body = {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 1,
+                                                "candidates": [f"c{i}" for i in range(40)]}}}
+
+    async def go():
+        srv.clients = 2  # (the two rank requests, as Server.serve counts them)
+        try:
+            return await asyncio.gather(srv._run(body), srv.decide(body))
+        finally:
+            srv.clients = 0
+    a, b = asyncio.run(go())
+    assert not refused and max(seen) == 4 and srv.in_flight == 0
+    assert a["answers"]["r"]["requests"] == b["answers"]["r"]["requests"] == 40

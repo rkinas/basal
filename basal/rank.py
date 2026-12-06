@@ -248,17 +248,29 @@ async def sub(srv, body, review=None, part=None):
 
 
 def parallel(srv):
-    """How many of a rank request's own requests (of all its rank questions together) run at once: PARALLEL, and at
-    most half the server's --max-requests, so a list in small chunks (10,000 requests at chunk 1) neither starts them
-    all at once nor fills the cap other clients are admitted under."""
+    """How many rank requests' own requests run at once on the server: PARALLEL, and at most half the server's
+    --max-requests, so a list in small chunks (10,000 requests at chunk 1) does not start them all at once."""
     from .server import MAX_REQUESTS  # (basal.server imports this module)
     return max(1, min(PARALLEL, getattr(srv, "max_requests", MAX_REQUESTS) // 2))
 
 
+def shared_gate(srv):
+    """The semaphore of parallel(srv) that the own requests of every rank request on the server share (one per event
+    loop). They are not counted against --max-requests (Server.overloaded counts the clients' requests): counted
+    there, each rank request took half the cap, so two of them filled it and other clients got 503. Shared, they
+    still never hold more than half the cap's number of requests in flight together."""
+    loop = asyncio.get_running_loop()
+    held = getattr(srv, "_rank_gate", None)
+    if held is None or held[0] is not loop:
+        held = (loop, asyncio.Semaphore(parallel(srv)))
+        srv._rank_gate = held
+    return held[1]
+
+
 async def screen(srv, state, spec, fields, review=None, gate=None):
     """Every candidate's P(yes) -> (scores, the body of the one request when the list took one (for the choice step to
-    reuse; else None), the requests' lists, their responses). gate: the semaphore the request's rank questions share
-    (parallel); none: one of this question's own. A request's body, which holds the whole state, is built when it
+    reuse; else None), the requests' lists, their responses). gate: the semaphore every rank request's own requests
+    share on the server (shared_gate, the default). A request's body, which holds the whole state, is built when it
     starts, under the gate: built up front, every chunk's copy of the state was held at once (a large state in small
     chunks could exhaust the server's memory)."""
     if not spec["chunk"] and getattr(srv, "dual", False):
@@ -272,10 +284,10 @@ async def screen(srv, state, spec, fields, review=None, gate=None):
         text, names = listing(spec["cands"], idx, spec["label"], spec["title"])
         texts.append(text)
         parts.append((idx, names))
-    gate = gate or asyncio.Semaphore(parallel(srv))
+    shared = gate or shared_gate(srv)
 
     async def one(n, text):
-        async with gate:
+        async with shared:
             idx, names = parts[n]
             body = dict(fields, state=compose(state, text, spec["order"]), questions=questions(spec, idx, names))
             if len(parts) == 1:
@@ -360,8 +372,8 @@ async def decide(srv, body, review=None):
     fields = {k: v for k, v in body.items() if k not in ("state", "questions")}
     if getattr(srv, "think", "off") != "off":  # (--think auto: a rank question never thinks, docs/THINKING.md; its
         fields["think"] = "off"  # requests took the request's think, and their reasoning tokens went uncounted)
-    gate = asyncio.Semaphore(parallel(srv))  # (one for the request: its rank questions share the bound)
-    jobs = [rank_one(srv, state, s, fields, review, gate) for s in specs]
+    shared = shared_gate(srv)  # (the server's: its rank requests share the bound)
+    jobs = [rank_one(srv, state, s, fields, review, shared) for s in specs]
     if others:
         jobs.append(srv.decide(dict(body, questions=others), review=review))
     res = await every(jobs)

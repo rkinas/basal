@@ -184,9 +184,9 @@ def test_the_counts_of_a_dual_server_stay_numbers(dual):
     assert srv.dual_reading == "prefix" and srv.reading == 0 and srv.in_flight == 0
     with c:
         post(srv, c, requests(ENGINE_SCALE)["five_pl_1500"])
-        srv.in_flight += 1  # one request in flight: the next is over the cap
+        srv.clients += 1  # one client request in flight: the next is over the cap
         r = c.post("/v1/systemone", json=requests(ENGINE_SCALE)["single_pl"])
-        srv.in_flight -= 1
+        srv.clients -= 1
     assert r.status_code == 503 and r.json()["code"] == "OVERLOADED" and srv.reading == 0
 
 
