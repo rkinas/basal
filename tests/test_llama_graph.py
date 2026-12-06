@@ -703,3 +703,16 @@ def test_the_attention_op_gets_its_ancestor_matrix_contiguous(monkeypatch):
         anc = torch.ones(1, 4, 4, dtype=dt).transpose(1, 2)
         llama_attn.attention(q, q, q, sb=torch.zeros(1, 3, dtype=torch.long), anc=anc, nr=0)
         assert seen["anc"].is_contiguous() and seen["anc"].dtype == torch.uint8
+
+
+def test_the_llama_modules_name_their_files_ops_and_rounding():
+    """llama_graph's docstring named basal/attn_meta.py (the file is llama_attn.py), llama_kernels listed an
+    add_rmsnorm_fp8_block op that does not exist and called its CPU fallback exact, though the fused FP8 SwiGLU
+    kernels keep the fp32 product; the looped Llama graph's _quant_rowfp8 said every Coda layer stays bf16, while
+    its caller passes the row end, so Coda layers before it are row FP8."""
+    from pathlib import Path
+    src = {n: (Path(__file__).parents[1] / "basal" / f"{n}.py").read_text()
+           for n in ("llama_graph", "llama_kernels", "varloop_graph")}
+    assert "attn_meta" not in src["llama_graph"] and "add_rmsnorm_fp8_block" not in src["llama_kernels"]
+    rowfp8 = src["varloop_graph"].split("def _quant_rowfp8", 1)[1].split('"""')[1]  # (its docstring)
+    assert "exact PyTorch fallback" not in src["llama_kernels"] and "ALL Coda layers" not in rowfp8
