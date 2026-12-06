@@ -143,11 +143,13 @@ class MLXMetalForward:
             return None
         if not all(type(layer.self_attn.rope) in STATIC_ROPES for layer in lm.model.layers):
             return None
-        # Check head_dim supported by Metal attention kernels (64 or 128; divisible by 32).
-        a0 = lm.model.layers[0].self_attn
-        D = int(a0.q_proj["weight"].shape[0] // a0.n_heads)
-        if D not in (64, 128):
-            return None
+        # Check head_dim supported by Metal attention kernels (64 or 128; divisible by 32) in every layer, and that
+        # RoPE rotates the whole head: the RoPE kernels read inv_freq at every d < D/2 and pair d with d + D/2.
+        for layer in lm.model.layers:
+            a = layer.self_attn
+            D = int(a.q_proj["weight"].shape[0] // a.n_heads)
+            if D not in (64, 128) or getattr(a.rope, "dims", None) != D:
+                return None
         return cls(lm)
 
     def __init__(self, lm):
@@ -261,6 +263,9 @@ class MLXMetalForward:
         if full:
             raise NotImplementedError("MLXMetalForward.hidden(full=True): the Metal forward reads its last layer at the "
                                       "readout rows only; use MLXForward (--mlx-forward basal)")
+        if ro.ndim != 2 or ro.shape[1] != 1:
+            raise NotImplementedError(f"MLXMetalForward.hidden reads one readout per row (ro [B, 1]), not ro of shape "
+                                      f"{tuple(ro.shape)}; use hidden_flat() for several readouts per row")
         ro_1d = ro[:, 0].astype(mx.int32)  # [B] readout index within each row
         if past is not None:
             return self._hidden_past_kv(ids, ro_1d, past)

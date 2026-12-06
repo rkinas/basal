@@ -541,3 +541,34 @@ def test_metal_packed_rows_of_1025_to_2048_tokens_repeat_and_match_basal(tmp_pat
         assert max(abs(x - y) for a, b in zip(ref, first) for pa, pb in zip(a, b) for x, y in zip(pa, pb)) < 0.05
         for _ in range(29):
             assert metal.run_shared(req) == first
+
+
+def test_metal_forward_needs_whole_head_rope_in_every_layer():
+    """MLXMetalForward.build checks every layer: its RoPE kernels rotate the whole head (inv_freq read at every
+    d < D / 2, d paired with d + D / 2), so a RoPE over part of the head in any layer keeps the basal forward (build
+    returns None) instead of rotating the wrong channels and reading inv_freq past its end."""
+    pytest.importorskip("mlx.core")
+    import mlx.nn as nn
+    from mlx_lm.models import llama
+
+    from basal.mlx_metal import MLXMetalForward
+
+    def model():
+        return llama.Model(llama.ModelArgs(model_type="llama", hidden_size=256, num_hidden_layers=2,
+                                           intermediate_size=512, num_attention_heads=4, num_key_value_heads=2,
+                                           head_dim=64, rms_norm_eps=1e-5, vocab_size=64))
+    assert MLXMetalForward.build(model()) is not None
+    lm = model()
+    lm.model.layers[1].self_attn.rope = nn.RoPE(32, base=10000.0)  # half the head, in a later layer
+    assert MLXMetalForward.build(lm) is None
+
+
+def test_metal_hidden_refuses_several_readouts_per_row(tmp_path):
+    """MLXMetalForward.hidden reads one readout per row; ro with more columns is refused (it read the first only)."""
+    mx = pytest.importorskip("mlx.core")
+    _tiny_llama(tmp_path, H=12, Hkv=2, D=64, bias=True)
+    be = _stub(tmp_path, forward="metal")
+    ids = mx.array([[5, 6, 7, 8, 9]])
+    assert be.fwd.hidden(ids, mx.array([[4]])).shape[:2] == (1, 1)
+    with pytest.raises(NotImplementedError, match="one readout per row"):
+        be.fwd.hidden(ids, mx.array([[2, 4]]))
