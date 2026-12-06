@@ -125,3 +125,41 @@ def test_an_extract_second_round_keeps_the_requests_think(server, request_think,
     out = asyncio.run(s._run(body))
     assert (s.thought == ["x::s::seller"]) is reread
     assert out["answers"]["x"]["data"] == {"seller": "Seller: ACME Ltd" if reread else "ACME Ltd"}
+
+
+class Failing(Probe):
+    """Readout 2 fails for the question "bad" (the vLLM server gone, an HTTP error) and answers the others."""
+
+    async def think_one(self, q):
+        if q["name"] == "bad":
+            raise RuntimeError("think server: 503 unavailable")
+        return await super().think_one(q)
+
+
+def test_a_failed_think_call_keeps_readout_1s_answer(capsys):
+    """Readout 1 has answered every question; a think call that fails leaves its question with that answer and
+    "think": {"skipped": "error"}, and the others think (the whole request failed with HTTP 500 before)."""
+    s = Failing()
+    out = asyncio.run(s._run({"state": "text", "think": "force", "questions": {"bad": Q, "good": Q}}))
+    bad, good = out["answers"]["bad"], out["answers"]["good"]
+    assert bad["think"] == {"skipped": "error"} and bad["meta"]["think"] == {"used": False, "tokens": 0}
+    assert bad["probabilities"] == {"a": 0.5, "b": 0.5}  # (readout 1's)
+    assert good["think"]["tokens"] == 1 and out["usage"]["think_questions"] == 1
+    assert "1 think call(s) failed (RuntimeError: think server: 503 unavailable)" in capsys.readouterr().err
+
+
+def test_a_requests_think_calls_run_a_bounded_number_at_once(monkeypatch):
+    """At most PARALLEL think calls of one request run at once (every question of a large request started its own)."""
+    monkeypatch.setattr(T, "PARALLEL", 3)
+    running, most = [0], [0]
+
+    class Slow(Probe):
+        async def think_one(self, q):
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+            await asyncio.sleep(0.01)
+            running[0] -= 1
+            return await super().think_one(q)
+    s = Slow()
+    out = asyncio.run(s._run({"state": "text", "think": "force", "questions": {f"q{i}": Q for i in range(10)}}))
+    assert out["usage"]["think_questions"] == 10 and most[0] == 3

@@ -48,6 +48,7 @@ from .tools import answer as tool_answer
 TYPES = ("choice", "noul", "score", "act", "tool")  # single-readout types
 OPEN, CLOSE = "<think>\n", "</think>"
 MAX_ERROR = 0.05  # a question thinks below its type's certified threshold for this max_error
+PARALLEL = 256  # think calls of one request at once (each holds one of the 512 connections of the sidecar's client)
 
 
 class Sidecar:
@@ -261,8 +262,16 @@ class ThinkServer(Server):
                      if isinstance(q, dict) and not tasks.is_task(q) and not rank.is_rank(q)}
             todo = [q for q in qs if q["name"] in plain and out["answers"].get(q["name"]) is not None
                     and self.routed(q, out["answers"][q["name"]], mode)]
-        n_think = 0
-        for q, (res, why) in zip(todo, await asyncio.gather(*(self.think_one(q) for q in todo))):
+        n_think, gate, failed = 0, asyncio.Semaphore(PARALLEL), []
+
+        async def one(q):
+            async with gate:
+                try:
+                    return await self.think_one(q)
+                except Exception as e:  # noqa: BLE001  (readout 1 answered it: it keeps that answer, as a skip does)
+                    failed.append(e)
+                    return None, "error"
+        for q, (res, why) in zip(todo, await asyncio.gather(*(one(q) for q in todo))):
             old = out["answers"][q["name"]]
             if res is None:
                 old["think"] = {"skipped": why}
@@ -279,6 +288,10 @@ class ThinkServer(Server):
             out["answers"][q["name"]] = ans
             out["usage"]["output_tokens"] += n
             n_think += 1
+        if failed:  # (one line per request: the vLLM server gone, an HTTP error)
+            print(f"basal think: {len(failed)} think call(s) failed ({type(failed[0]).__name__}: {str(failed[0])[:200]});"
+                  " those questions keep readout 1's answer (\"think\": {\"skipped\": \"error\"})", file=sys.stderr,
+                  flush=True)
         out["usage"]["think_questions"] = n_think
         for a in out["answers"].values():  # every answer of a think server says whether it used the reasoning
             if not isinstance(a, dict):  # (null: skipped by ask_if)
