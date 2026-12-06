@@ -1404,10 +1404,6 @@ def _gemma4_rms_ref(x, w, eps):
     return (y * w.float() if w is not None else y).to(x.dtype)
 
 
-def _gemma4_rms(x, w, eps):
-    return vk.gemma4_rms(x, w, eps)
-
-
 def _gemma4_rot(x, cos, sin):
     c, s = cos[:, :, None], sin[:, :, None]
     half = x.shape[-1] // 2
@@ -1542,9 +1538,6 @@ class VarLoopGemma4Graph:
         self.kv_shapes = (phys_kv[: lc.n_prelude]
                           + phys_kv[lc.n_prelude: lc.n_prelude + lc.n_core] * self.num_passes
                           + phys_kv[lc.n_prelude + lc.n_core:])
-        self.logical_types = (self.types[: lc.n_prelude]
-                              + self.types[lc.n_prelude: lc.n_prelude + lc.n_core] * self.num_passes
-                              + self.types[lc.n_prelude + lc.n_core:])
 
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
         self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev)
