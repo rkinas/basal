@@ -20,7 +20,7 @@ from collections import deque
 from contextvars import ContextVar
 
 from .router import POLL_S, key_headers
-from .ui import END, FOLD, MEMO_S, RECENT, RING, Hist, _ms, exact, redact, with_page
+from .ui import END, FOLD, MEMO_S, RECENT, RING, Hist, _ms, exact, owner, redact, with_page
 from .ui import versions as ui_versions
 
 # the router's routes whose requests are recorded: the decision routes, and the chat completions it relays (basal-serve
@@ -79,6 +79,7 @@ class RouterUI:
         from . import __version__
         self.router, self.version = router, __version__
         self.ring = deque(maxlen=RING)  # (end perf_counter, endpoint, status, seconds, replica URL or None, how or None)
+        self.owners = deque(maxlen=RING)  # parallel owner(key) per ring row (for --api-keys filtering)
         self.counts = [0, 0]  # requests answered and failed (status >= 400) since start, whatever the ring kept
         self.wall0, self.perf0 = time.time(), time.perf_counter()
         self.folded, self.seen = self.perf0, 0  # end time of the last request in the totals, and their count
@@ -139,9 +140,11 @@ class RouterUI:
                 PICK.reset(token)
             t1 = clock()
             status = response.status_code
+            key = (getattr(request, "scope", None) or {}).get("basal.api_key")
             counts[0] += 1
-            counts[1] += status >= 400
+            counts[1] += status >= 400 and status != 499
             ring.append((t1, endpoint, status, t1 - t, *(box or (None, None))))
+            self.owners.append(owner(key))
             return response
         recorded.__name__ = f"recorded_{handler.__name__}"
         return recorded
@@ -152,7 +155,7 @@ class RouterUI:
         from starlette.routing import Route
 
         async def state(request):
-            body = await self.state(key_headers(request.headers.raw))
+            body = await self.state(key_headers(request.headers.raw), request.scope.get("basal.api_key"))
             return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
         out = [Route(r.path, self.record(r.endpoint, r.path), methods=sorted(r.methods))
                if isinstance(r, Route) and r.path in DECISIONS else r for r in routes]
@@ -162,15 +165,16 @@ class RouterUI:
         """app with GET /ui (the page) and its fonts (basal-serve's) in front of it."""
         return with_page(app, "router_ui.html")
 
-    async def state(self, keys):
+    async def state(self, keys, api_key=None):
         """GET /ui/state: the JSON snapshot, built at most once per MEMO_S for each set of key headers (the replicas'
         parts depend on the key the page sent), and for at most MEMO_KEYS sets of them per MEMO_S (a client sending a
         new key with each request had every replica read each time). Without key headers, or for one more set of them,
         the snapshot read without key headers (shared), outside that count: the router passes on key headers it does
         not check (without its --api-keys), so a client sending new ones had every other viewer answered 429."""
         if not keys:
-            return await self.shared(False)
-        mk = hashlib.sha256(repr(sorted(keys.items())).encode()).digest()
+            return await self.shared(False, api_key=api_key)
+        scope_id = (owner(api_key), bool(api_key.get("admin", False))) if api_key is not None else None
+        mk = hashlib.sha256(repr((sorted(keys.items()), scope_id)).encode()).digest()
         hit = self.memo.get(mk)
         if hit is not None and time.perf_counter() - hit[0] < MEMO_S:
             return hit[1]
@@ -184,27 +188,32 @@ class RouterUI:
             for k in [k for k, (t, _) in self.memo.items() if now - t >= MEMO_S]:
                 del self.memo[k]
             if len(self.memo) >= MEMO_KEYS:
-                return await self.shared(True, locked=True)
+                return await self.shared(True, locked=True, api_key=api_key)
             reps = await asyncio.gather(*(self.replica(r, keys) for r in self.router.replicas))
-            data = self.build(reps)
+            data = self.build(reps, api_key)
             self.memo[mk] = (time.perf_counter(), data)
             return data
 
-    async def shared(self, busy, locked=False):
+    async def shared(self, busy, locked=False, api_key=None):
         """The snapshot read without key headers, at most once per MEMO_S: a viewer's without them (busy False), or
         one more set of them than MEMO_KEYS allows (busy True), whose replicas that ask for a key are marked "busy"
         (the page asks for no key for them: the next poll may read them with it). locked: the caller holds the lock."""
+        restricted = api_key is not None and not api_key.get("admin", False)
         hit = self.plain
-        if not busy and not locked and hit is not None and time.perf_counter() - hit[0] < MEMO_S:
+        if not busy and not locked and not restricted and hit is not None and time.perf_counter() - hit[0] < MEMO_S:
             return hit[1]
         if self.lock is None:
             self.lock = asyncio.Lock()
         if not locked:
             async with self.lock:
-                return await self.shared(busy, True)
+                return await self.shared(busy, True, api_key=api_key)
         if self.plain is None or time.perf_counter() - self.plain[0] >= MEMO_S:
             reps = await asyncio.gather(*(self.replica(r, {}) for r in self.router.replicas))
             self.plain = (time.perf_counter(), self.build(reps), reps)
+        if restricted:
+            reps = [(st, "busy" if ui == "key" else ui, detail) for st, ui, detail in self.plain[2]] if busy \
+                else self.plain[2]
+            return self.build(reps, api_key)
         if not busy:
             return self.plain[1]
         if self.busy is None or self.busy[0] != self.plain[0]:
@@ -237,7 +246,7 @@ class RouterUI:
         self.folded = new[-1][0]
         self.seen += len(new)
         bin_of, total, endpoints, codes, per = Hist.bin, self.total, self.endpoints, self.codes, self.per
-        for _, ep, status, s, rep, _ in new:
+        for _, ep, status, s, rep, _, *_ in new:
             ms = s * 1000
             i = bin_of(ms)
             total.add(ms, i)
@@ -249,13 +258,18 @@ class RouterUI:
                 if e is None:
                     e = table[name] = {"requests": 0, "failed": 0, "hist": Hist()}
                 e["requests"] += 1
-                e["failed"] += status >= 400
+                e["failed"] += status >= 400 and status != 499
                 e["hist"].add(ms, i)
 
-    def build(self, reps):
+    def build(self, reps, api_key=None):
         rt = self.router
         now = time.perf_counter()
         rows = list(self.ring)  # one copy; the rows are in the order of their end times
+        owners = list(self.owners)
+        if len(owners) < len(rows):
+            owners = [None] * (len(rows) - len(owners)) + owners
+        else:
+            owners = owners[-len(rows):] if rows else []
         self.fold(rows)
         i60 = bisect.bisect_left(rows, now - 60, key=END)
         w60 = [r[3] for r in rows[i60:]]  # seconds of the requests answered in the last 60 and 10 s
@@ -308,6 +322,7 @@ class RouterUI:
             "features": features,
             "config": self.config,
             "recent": [[round(self.wall0 + r[0] - self.perf0, 3), r[1], r[2], _ms(r[3]), index.get(r[4]), r[5]]
-                       for r in reversed(rows[-RECENT:])],
+                       for r, made_by in reversed(list(zip(rows[-RECENT:], owners[-RECENT:])))
+                       if api_key is None or api_key.get("admin", False) or made_by == owner(api_key)],
         }
         return json.dumps(d, separators=(",", ":")).encode()

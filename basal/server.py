@@ -66,8 +66,9 @@ from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warni
                         fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
                         refused as gdn_refused)
 from . import decision_log, decision_rules, rank, tasks
-from .request import (BODY_TIMEOUT_S, CHECKED, MAX_BODY_BYTES, check_json, is_multipart, limit_body, multipart_body,
-                      multipart_key, named_options, read_multipart, request_json, text_of)
+from .request import (BODY_TIMEOUT_S, CHECKED, HEAD_TIMEOUT_S, MAX_BODY_BYTES, bounded_http_protocol, check_json,
+                      is_multipart, json_key, limit_body, multipart_body, multipart_key, named_options, read_multipart,
+                      request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
                      lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
                      model_option_isolation, model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request,
@@ -319,7 +320,7 @@ def listed_options(name, crit):
                            "or a list; give an option's description as criteria {key: description}")
     out, texts = {}, {}
     for k in crit:
-        text = k if isinstance(k, str) else json.dumps(k)  # (the key as the answer's JSON writes it)
+        text = json_key(k)  # (the key as the answer's JSON writes it)
         if k in out or text in texts:
             first = texts.get(text, next((x for x in out if x == k), k))
             raise RequestError(f"question {name!r}: the option keys {json.dumps(first)} and {json.dumps(k)} are one "
@@ -379,6 +380,9 @@ ADMITTED = contextvars.ContextVar("basal_admitted", default=None)  # the Slot of
 #                                                                     serve task copies the route's context)
 READING_CAL = contextvars.ContextVar("basal_reading_cal", default=None)  # the calibration of the reading the request
 #                                                                          being decided took (cal_of), for its trace
+UNCACHEABLE = contextvars.ContextVar("basal_uncacheable", default=None)  # a mutable list: non-empty when the response
+ANSWERED_LANE = contextvars.ContextVar("basal_answered_lane", default=None)  # a mutable 1-item list: lane that ran ask()
+#                                                                          must not be stored in --response-cache-mb
 
 
 class TimedOut(RuntimeError):
@@ -439,16 +443,16 @@ def multi_threshold(q):
 
 
 @reads_request
-def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None):
+def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None, state_pl=None):
     """Questions of a request -> readout items (options as a list) + keys to assemble the answer. Every item has
     `branches` = [(question text, options)]: one for the decision types, one per label for `multi`. max_opts: the
     model's prompt format limit (10 for format 1, 255 for format 2). force_lang: the request's "lang" ("pl" / "en")
     for every question's template, yes/no words and branch text, instead of the language detected from its text.
     langs: {question name: language} of an earlier pass (the questions rebuilt over a truncated state keep the
-    language of the whole state)."""
+    language of the whole state). state_pl: precomputed lang_of(raw_state) == "pl" (before facts injection)."""
     state = _text(state)
     out = []
-    state_pl = not force_lang and lang_of(state) == "pl"  # once per request, not once per question
+    state_pl = (not force_lang and lang_of(state) == "pl") if state_pl is None else (not force_lang and bool(state_pl))
     for name, q in questions.items():
         t = q.get("type", "choice")
         if t not in QUESTION_TYPES:
@@ -484,11 +488,16 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
             if extra["multi"]:
                 instr = instr or TOOL_SET_Q[lang]
                 objective = q.get("objective", "threshold")
-                validate_set(name, objective, keys, q.get("threshold"), q.get("min"), q.get("max"), q.get("exclusive"),
-                             q.get("fallback"), q.get("fallback_threshold"))
                 yn = yes_no(lang)[1]
                 # the extra options can only be chosen alone (an agent either calls tools or does one of them)
-                excl = list(dict.fromkeys([k for k in keys if k not in names] + (q.get("exclusive") or [])))
+                user_excl = q.get("exclusive")
+                if user_excl is not None and (not isinstance(user_excl, list)
+                                              or not all(isinstance(e, str) for e in user_excl)):
+                    excl = user_excl  # let validate_set raise RequestError
+                else:
+                    excl = list(dict.fromkeys([k for k in keys if k not in names] + (user_excl or [])))
+                validate_set(name, objective, keys, q.get("threshold"), q.get("min"), q.get("max"), excl,
+                             q.get("fallback"), q.get("fallback_threshold"))
                 extra.update(base="noul", threshold=multi_threshold(q), max=q.get("max"), min=q.get("min"),
                              labels=opts, objective=objective, exclusive=excl, fallback=q.get("fallback"),
                              fallback_threshold=q.get("fallback_threshold"),
@@ -713,14 +722,22 @@ def rules_block(rules):
 
 def answer_ids(q):
     """The ask_if values that name each answer of a choice / noul / score item -> its canonical answer: noul yes / no
-    (or true / false), a choice option key, a score level key or its text."""
+    (or true / false), a choice option key, a score level key or its text. For score questions, any value that matches
+    both a key and another level's text (or two distinct levels' texts) is omitted so ask_if refuses it as ambiguous."""
     if q["type"] == "noul":
         return {"yes": "true", "true": "true", "no": "false", "false": "false"}
     # (a key given as a number or null, in a list of options: named by its JSON text, as the answer writes it; a
     # mix of such keys and text gave a 500 sorting them for the message, and they could not be named at all)
-    ids = {k if isinstance(k, str) else json.dumps(k): k for k in q["keys"]}
+    ids = {json_key(k): k for k in q["keys"]}
     if q["type"] == "score":
-        ids.update({o: k for k, o in zip(q["keys"], q["options"]) if o not in ids})
+        ambiguous = set()
+        for k, o in zip(q["keys"], q["options"]):
+            if o in ids and ids[o] != k:
+                ambiguous.add(o)
+            elif o not in ambiguous:
+                ids[o] = k
+        for o in ambiguous:
+            ids.pop(o, None)
     return ids
 
 
@@ -863,6 +880,9 @@ def limits(name, q, t):
     plain = t in ("choice", "noul", "score")
     if q.get("coverage") is not None and not plain:
         raise RequestError(f"question {name!r}: coverage is supported on choice, noul and score questions")
+    if q.get("max_error") is not None and t == "multi":
+        raise RequestError(f"question {name!r}: max_error is not supported on multi questions (the certified thresholds "
+                           "are for single decisions)")
     out = {}
     for k in ("coverage", "max_error") if plain else ():
         v = q.get(k)
@@ -1332,6 +1352,11 @@ def start_worker(srv, run, lane):
         if not isinstance(srv, Server):
             return
         srv.worker_failure = f"{lane} worker stopped; restart this server"
+        gate = getattr(srv, "gate", None)
+        if gate is not None:
+            if lane == "main":
+                gate.main_stall(True)
+            gate.hold(False)
         failure = EngineStalled(srv.worker_failure)
         _fail(list(getattr(srv, "waiting", None) or ()), failure)
         _fail(list(getattr(srv, "media_futs", None) or ()), failure)
@@ -1524,7 +1549,8 @@ def response_cache(srv, a):
     from .response_cache import TTL_S, ResponseCache
     adapter = getattr(srv, "adapter", None)
     identity = json.dumps([srv.name, getattr(srv, "revision", None), getattr(srv, "model_files", None),
-                           adapter.identity if adapter else None, srv.cal, getattr(srv, "cal_prefix", None), vars(a)],
+                           adapter.identity if adapter else None, srv.cal, getattr(srv, "cal_prefix", None),
+                           getattr(srv, "think_cal", None), getattr(srv, "think_signature", None), vars(a)],
                           sort_keys=True, default=str)
     ttl = getattr(a, "response_cache_ttl", None)
     return ResponseCache(int(mb * 2**20), TTL_S if ttl is None else ttl, identity)
@@ -2467,7 +2493,20 @@ def context_limit(md, backend):
 
 def temper(p, T):
     """The calibrated temperature of a question type on a probability vector (a float32 tensor), as served."""
-    return torch.softmax(torch.log(p.clamp_min(1e-12)) / T, -1) if T != 1.0 else p
+    if T == 1.0:
+        return p
+    lp = torch.log(p.clamp_min(1e-12))
+    t_val = float(T)
+    scaled = lp / t_val
+    if torch.isfinite(scaled).all():
+        return torch.softmax(scaled, -1)
+    shifted = lp - lp.max(dim=-1, keepdim=True).values
+    if t_val > 0 and torch.tensor(t_val, dtype=p.dtype).item() > 0:
+        out = torch.softmax(shifted / t_val, -1)
+        if torch.isfinite(out).all():
+            return out
+    top = (lp == lp.max(dim=-1, keepdim=True).values).to(p.dtype)
+    return top / top.sum(dim=-1, keepdim=True)
 
 
 def serve_options(a):
@@ -2476,6 +2515,11 @@ def serve_options(a):
     downloaded; testable without weights or a GPU. Resolves --lean / --tree into `a`. -> (engine kind, quantisation,
     compiled) of --mode. Server.__init__ runs it first; the checks that read the model (its config, basal.json,
     calibration) or the adapter follow there."""
+    from .auth import normalize_cors_origins
+    try:
+        normalize_cors_origins(getattr(a, "cors_origins", ""))
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     validate_quant(a.mode, a.quant)
     kind, quant, comp = MODES[a.mode]
     if getattr(a, "compile_scope", "model") == "layer" and (kind != "graph" or not comp):
@@ -3265,8 +3309,15 @@ class Server:
         if mode not in ("request", "per_question"):
             raise RequestError('errors must be "request" or "per_question"')
         rest, t0 = {k: v for k, v in body.items() if k != "errors"}, time.perf_counter()
+
+        async def _decide(sub):
+            fn = getattr(self.decide, "__func__", self.decide)
+            if fn is Server.decide:
+                return await self.decide(sub, request=body)
+            return await self.decide(sub)
+
         try:
-            return await self.decide(rest)
+            return await _decide(rest)
         except RequestError as e:
             if mode == "request" or not isinstance(rest.get("questions"), dict) or not rest["questions"]:
                 raise
@@ -3353,12 +3404,13 @@ class Server:
         out = None
         # the rest, again without the questions each pass found (prompts over the context, refused decision rules):
         # every pass but the last removes at least one question, so there are at most as many as questions
+        left = {}
         for _ in range(len(questions) + 1):
             left = {n: q for n, q in questions.items() if n not in bad}
             if not left:
                 break
             try:
-                out = await self.decide(dict(rest, questions=left))
+                out = await _decide(dict(rest, questions=left))
                 break
             except RequestError as e:
                 over = {n: m for n, m in (getattr(e, "questions", None) or {}).items() if n in left}
@@ -3378,6 +3430,8 @@ class Server:
                           answers.get(n) for n in questions}
         out["usage"]["errors"] = [n for n in questions if n in bad]
         out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)  # (every pass of the request)
+        if not left and (self.log or getattr(self, "think_log", None)):
+            self.log_served(body, body, out["answers"], out, None, None, False)
         return out
 
     reading = 0  # requests whose body the HTTP routes are reading (not yet in flight)
@@ -3683,7 +3737,7 @@ class Server:
                     self.long_running += 1
                 self.queue_seconds += time.perf_counter() - wait[1]
 
-    async def ask(self, branches, pol, cut=None, lane="main"):
+    async def ask(self, branches, pol, cut=None, lane="main", answered_lane=None):
         """Position probabilities of every prompt of every branch: [[probs per prompt] per branch]. cut: the number of
         tokens of the request's state prefix (the state cache's unit), passed to the engine with every entry. lane
         "long": the whole request is one entry of the long lane (--long-lane)."""
@@ -3747,6 +3801,9 @@ class Server:
                     self.long_queued -= 1
             elif wait[2] == "long":
                 self.long_running -= 1
+        target = answered_lane if answered_lane is not None else ANSWERED_LANE.get()
+        if target is not None:
+            target[0] = wait[2]
         return outs
 
     HEADER_K = HEADER_K  # most questions in a header, as the model was trained (a row lists itself and up to 3 others)
@@ -3944,16 +4001,19 @@ class Server:
                 task.add_done_callback(running.discard)
                 continue
             # with the scheduler and long requests waiting, the call starts without waiting for a new request
-            batch = [] if getattr(self, "backlog", None) else [await self.queue.get()]
+            # and reserves a slot so steady short traffic cannot starve the backlog
+            has_backlog = bool(getattr(self, "backlog", None))
+            batch = [] if has_backlog else [await self.queue.get()]
+            room = self.max_batch - (1 if has_backlog else 0)
             # adaptive batching: take everything already waiting (requests queue up while the GPU is busy). An idle
             # server answers immediately; under load (the previous call had several requests) it waits up to
             # --batch-window-ms for as many as before, since concurrent clients send their next requests right after
             # their answers and would otherwise be split into a small and a large forward. --wait-ms > 0: always wait.
-            while len(batch) < self.max_batch and not self.queue.empty():
+            while len(batch) < room and not self.queue.empty():
                 batch.append(self.queue.get_nowait())
             window = getattr(self, "window", 0.0) if last > 1 else 0.0
             t_end = loop.time() + max(self.wait, window)
-            while len(batch) < self.max_batch and (self.wait > 0 or len(batch) < last):
+            while len(batch) < room and (self.wait > 0 or len(batch) < last):
                 left = t_end - loop.time()
                 if left <= 0:
                     break
@@ -4176,7 +4236,7 @@ class Server:
                     cut = live[i][4] if len(live[i]) > 4 else None
                     groups.append((live[i][0], live[i][1]) + ((cut,) if cut else ()))
                 tokens = sum(entry_tokens(live[i]) for i in ix)
-                call = self.engine_started(tokens, [live[i][2] for i in ix])
+                call = self.engine_started(tokens, [b[2] for b in live if not b[2].done()])
                 try:
                     out = await loop.run_in_executor(None, functools.partial(backend.run_shared, groups, pol, **kw))
                 finally:
@@ -4313,20 +4373,21 @@ class Server:
         o2 = await self.ask(again, pol, None, lane)  # (no state-cache cut: the state comes twice)
         return {j: (b2[2], o) for j, b2, o in zip(redo, again, o2)}, n_tok
 
-    async def decide(self, body, log=True, review=None, part=None):
+    async def decide(self, body, log=True, review=None, part=None, request=None):
         """A request's response. log: write its line of --log-decisions (False: a task's second round, whose decisions
         go on the client request's line; one line per request the server is sent). review: the client request's
         draw (decision_log.review_of) for a request a rank question sends, else drawn here; part: such a request's
         place in the rank question ({"question", "step", ...}), on its log line."""
         t0 = time.perf_counter()
         orig = body
+        logged_req = orig if request is None else request
         body, plans, gates = self.admit(body)  # (every check that needs no engine work, before any)
         media_selectors(body)  # (decision rules: refused per question with media, before it is decoded)
         rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
         # (the think server's log is its think_log: its rank requests take this draw and these ids too)
         if review is None and log and (self.log or getattr(self, "think_log", None) or rate):
-            review = decision_log.review_of(orig, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
-                                            self.request_sha256(orig) if rate else None)
+            review = decision_log.review_of(logged_req, REQUEST_ID.get(), rate, getattr(self, "review_key", None),
+                                            self.request_sha256(logged_req) if rate else None)
         if any(rank.is_rank(q) for q in body["questions"].values()):  # ranking beyond 255 options (basal/rank.py)
             out = await rank.decide(self, body, review)  # (its requests take this request's draw)
             self.mark_review(out, review, orig["questions"])
@@ -4334,6 +4395,7 @@ class Server:
         pol = body.get("early_exit")
         pol = None if pol is None else str(pol)
         state = body["state"]
+        state_pl = None
         if body.get("facts") == "auto":  # append computed calendar / arithmetic facts (PL dates, gaps, VAT)
             # (a regex pass over the whole state, linear in its length: off the event loop, which answers /health
             # meanwhile, in the preparation thread: in the default executor, which runs the engine calls, 32 requests
@@ -4342,13 +4404,16 @@ class Server:
             if len(text) > FACTS_MAX_CHARS:
                 raise RequestError(f'facts "auto" reads a state of at most {FACTS_MAX_CHARS} characters, this one has '
                                    f'{len(text)}: send "facts": "off" or a shorter state')
-            state = await asyncio.get_running_loop().run_in_executor(self.prep_pool(), inject_facts, text)
+            # Detect language BEFORE injecting facts so Polish weekday diacritics never flip an English prompt to Polish
+            def _facts_and_lang(t):
+                return (lang_of(t) == "pl") if not body.get("lang") else None, inject_facts(t)
+            state_pl, state = await asyncio.get_running_loop().run_in_executor(self.prep_pool(), _facts_and_lang, text)
         if body.get("images") is not None:  # the alias of vLLM's structured-diffusion example
             body = dict(body, media=images_as_media(body["images"]))
         # (a request with media is decoded off the event loop; without, media_of is None at once)
         m = self.media_of(body, pol) if body.get("media") is None else \
             await asyncio.get_running_loop().run_in_executor(self.prep_pool(), self.media_of, body, pol)
-        qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
+        qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), state_pl=state_pl)
         rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
         self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
         for q in qs:  # (the fitted fallback thresholds of that reading's calibration)
@@ -4404,7 +4469,7 @@ class Server:
             if skipped:
                 out["usage"]["skipped"] = skipped
         if log:  # (after ask_if: a question the client gets as null is logged null)
-            self.log_served(body, orig, decisions, out, review, part, bool(plans))
+            self.log_served(body, logged_req, decisions, out, review, part, bool(plans))
         self.mark_review(out, review, orig["questions"])
         return decisions_last(out)
 
@@ -4541,7 +4606,13 @@ class Server:
         qs, branches, n_tok, longest, truncation, cut = await self.in_prep(big, self.prepare_text, body, qs,
                                                                                  branches)
         lane = self.lane_of(branches, longest, cut[0] if isinstance(cut, dict) else cut)
-        outs = await self.ask(branches, pol, cut, lane)
+        answered = [lane]
+        tok_lane = ANSWERED_LANE.set(answered)
+        try:
+            outs = await self.ask(branches, pol, cut, lane)
+        finally:
+            ANSWERED_LANE.reset(tok_lane)
+        lane = answered[0]
         if lane == "long" and self.long_failed:  # (--long-lane auto: its failed call left this request to the main lane)
             lane = "main"
         return qs, branches, outs, n_tok, longest, truncation, cut, lane
@@ -4715,7 +4786,8 @@ class Server:
         rec = {"ts": time.time(), "model": self.name, "request_sha256": h, "reviewed": None,
                "answers": {k: None if a is None else  # (null: skipped by ask_if, as the client got it)
                            {**{f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
-                                                                   "tools", "probabilities", "confidence")},
+                                                                   "tools", "probabilities", "confidence", "error",
+                                                                   "code")},
                             "review_p": review_p(k, a)}
                            for k, a in out["answers"].items()},
                "request_id": review["request_id"], "id": review["id"], "group": review["group"],
@@ -5322,6 +5394,8 @@ class Starting:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         class H(BaseHTTPRequestHandler):
+            timeout = HEAD_TIMEOUT_S
+
             def _answer(self):
                 body = b'{"status": "starting"}'
                 self.send_response(503)
@@ -5344,12 +5418,15 @@ class Starting:
         class Placeholder(ThreadingHTTPServer):  # (its own class: setting ThreadingHTTPServer's changed it everywhere)
             # an IPv6 host (--host ::) too; HTTPServer already reuses the address
             address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        self.ephemeral = port == 0
+        self.port = None
         try:
             self.httpd = Placeholder((host, port), H)
         except OSError as e:  # the port is taken: start without it (uvicorn reports the port when it binds)
             print(f"basal: warning: no 503 answers during start-up on port {port}: {e}", flush=True)
             self.httpd = None
             return
+        self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         # a process forked during start-up (vLLM's engine core) would hold a copy of this listening socket for its
         # whole life, so the port stayed taken after stop() and the real server's bind failed (address already in
@@ -5357,6 +5434,15 @@ class Starting:
         sock = self.httpd.socket
         if hasattr(os, "register_at_fork"):
             os.register_at_fork(after_in_child=sock.close)
+
+    def handoff(self):
+        """Stop serving 503 responses and return the bound listening socket without closing it (for --port 0)."""
+        if self.httpd is None:
+            return None
+        sock = self.httpd.socket
+        self.httpd.shutdown()
+        self.httpd = None
+        return sock
 
     def stop(self):
         if self.httpd is not None:
@@ -5460,14 +5546,19 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         text stays in the log). The agent got the exception's own text, with local paths or driver messages."""
         t = time.perf_counter()
         counts["requests"] += 1
+        status = 200
         try:
             return await getattr(srv, "serve", srv.decide)(body)
         except Exception as e:  # noqa: BLE001
+            status = http_status(e)
             counts["failed"] += 1
             failures[error_code(e)] += 1
-            raise RuntimeError(reply_message(logged(e), http_status(e))) from None
+            raise RuntimeError(reply_message(logged(e), status)) from None
         finally:
-            counts["seconds"] += time.perf_counter() - t
+            dt = time.perf_counter() - t
+            counts["seconds"] += dt
+            if ui is not None and hasattr(ui, "record_call"):
+                ui.record_call("/mcp", status, dt, body)
     if mcp is not None:
         srv.tool_call = tool_call
 
@@ -5519,12 +5610,13 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                             relog(srv.log or srv.think_log, hit[1], request.scope.get("basal.request_id"))
                         return Response(hit[0], media_type="application/json", headers={"x-basal-cache": "hit"})
                     LOGGED.set([])
+                    UNCACHEABLE.set([])
                 ADMITTED.set(slot)  # (this request's task: its serve task copies it)
                 out = await until_disconnect(request, answer(body))
                 if out is None:
                     return JSONResponse(*CLIENT_GONE)
                 response = JSONResponse(out)
-                if cache is not None:
+                if cache is not None and not UNCACHEABLE.get():
                     cache.put(key, response.body, LOGGED.get())
                     response.headers["x-basal-cache"] = "miss"
                 return response
@@ -5536,6 +5628,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                 return error(e)
             finally:
                 CHECKED.set(None)  # (this request's body: not kept past it)
+                LOGGED.set(None)
+                UNCACHEABLE.set(None)
                 if slot is not None:
                     slot.release()  # (nothing once serve has taken it over)
                 counts["seconds"] += time.perf_counter() - t
@@ -5576,16 +5670,20 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
     async def models(_):
         if not (hasattr(srv, "_model_content") and hasattr(srv, "_model_weights")):  # (the model folder's files,
-            # read once: off the event loop, and the first calls that come together wait for one read; each read the
-            # whole model in the executor the engine calls run in)
+            # read once: off the event loop in read_pool, and the first calls that come together wait for one read)
             if getattr(srv, "_identity_read", None) is None:
-                srv._identity_read = asyncio.get_running_loop().run_in_executor(
-                    None, lambda: (content_of(srv), weights_of(srv)))
-            try:
-                await asyncio.shield(srv._identity_read)  # (a call that ends early leaves the read to the others)
-            finally:
-                if srv._identity_read is not None and srv._identity_read.done():  # (read, or failed: the next call
-                    srv._identity_read = None  # reads again)
+                pool = srv.read_pool() if hasattr(srv, "read_pool") else None
+                fut = asyncio.get_running_loop().run_in_executor(
+                    pool, lambda: (content_of(srv), weights_of(srv)))
+
+                def _clear_identity(f):
+                    if getattr(srv, "_identity_read", None) is f:
+                        srv._identity_read = None
+                    if not f.cancelled():
+                        f.exception()
+                fut.add_done_callback(_clear_identity)
+                srv._identity_read = fut
+            await asyncio.shield(srv._identity_read)  # (a call that ends early leaves the read to the others)
         chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar)
         return JSONResponse({"models": [models_entry(srv, mode)], **({"chat": chat.status()} if chat else {})})
 
@@ -5739,8 +5837,8 @@ def served_app(srv, a, mcp=None, ui=None):
     """The ASGI app basal-serve runs: http_app behind the API keys (protect), request ids, the UI page and the Origin
     check (a page of another site is refused); when auth.allowed_hosts says so (a loopback --host without --api-keys,
     or --allowed-hosts), the Host check too. Bound to the network without --api-keys: a warning at start-up."""
-    from .auth import ApiKeys, allowed_hosts, host_check, loopback, protect, request_ids
-    origins = [origin.strip() for origin in a.cors_origins.split(",") if origin.strip()]
+    from .auth import ApiKeys, allowed_hosts, host_check, loopback, normalize_cors_origins, protect, request_ids
+    origins = normalize_cors_origins(a.cors_origins)
     app = protect(http_app(srv, served_mode(srv, a), mcp, a.error_format, ui),
                   ApiKeys(a.api_keys) if a.api_keys else None, origins)
     app = request_ids(ui.page(app) if ui is not None else app)
@@ -5801,6 +5899,8 @@ def main():
 
     t0 = time.time()
     starting = Starting(a.host, a.port)  # 503 on the port until the model is ready
+    if a.port == 0 and getattr(starting, "port", None):
+        a.port = starting.port
     chat = None
     try:
         if chat_on:  # --chat sidecar: its server started and ready before the engine loads (basal/chat_sidecar.py)
@@ -5815,6 +5915,8 @@ def main():
             srv.chat_sidecar = chat
     except BaseException as e:  # a failed start-up exits (exit 1), the port closes: never a half-started server
         starting.stop()
+        if chat is not None:
+            chat.close()
         if isinstance(e, SystemExit):
             raise
         traceback.print_exc()
@@ -5853,23 +5955,31 @@ def main():
               " (open to whoever reaches this port; --api-keys to require a key)")
               + ("; --ui full keeps the last 200 requests' text in memory for it" if a.ui == "full" else ""), flush=True)
     app = served_app(srv, a, mcp, ui)
-    try:  # uvloop + httptools when available (uvicorn[standard]); plain asyncio otherwise
-        import httptools  # noqa: F401
+    try:  # uvloop when available (uvicorn[standard]); bounded HTTP protocol always
         import uvloop  # noqa: F401
-        fast = dict(loop="uvloop", http="httptools")
+        fast = dict(loop="uvloop")
     except ImportError:
         fast = {}
-    starting.stop()
-    run_http(app, a, **fast)
+    sock = starting.handoff() if getattr(starting, "ephemeral", False) else None
+    if sock is None:
+        starting.stop()
+    run_http(app, a, sockets=[sock] if sock is not None else None, **fast)
 
 
-def run_http(app, a, **kw):
+def run_http(app, a, sockets=None, **kw):
     """uvicorn serving app on --host / --port. Its graceful shutdown is bounded by --shutdown-timeout: it waited
     without bound for every open request (a stream, a slow client), and `docker stop` / systemd then killed the
     process before its exit handlers ran."""
     import uvicorn
-    uvicorn.run(app, host=a.host, port=a.port, log_level="warning",
-                timeout_graceful_shutdown=getattr(a, "shutdown_timeout", SHUTDOWN_S), **kw)
+    if kw.get("http") in (None, "auto", "httptools", "h11"):
+        kw["http"] = bounded_http_protocol()
+    if sockets is not None:
+        config = uvicorn.Config(app, host=a.host, port=a.port, log_level="warning",
+                                timeout_graceful_shutdown=getattr(a, "shutdown_timeout", SHUTDOWN_S), **kw)
+        uvicorn.Server(config).run(sockets=sockets)
+    else:
+        uvicorn.run(app, host=a.host, port=a.port, log_level="warning",
+                    timeout_graceful_shutdown=getattr(a, "shutdown_timeout", SHUTDOWN_S), **kw)
 
 
 if __name__ == "__main__":

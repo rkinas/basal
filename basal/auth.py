@@ -79,14 +79,47 @@ class ApiKeys:
                     return record
         return None
 
-    def touch(self, name):
+    def touch(self, key_id):
         with self._lock:
-            self._usage[name] = time.time()
+            self._usage[key_id] = time.time()
 
     def usage(self):
         with self._lock:
-            return [{"name": key["name"], "last_used": self._usage.get(key["name"])}
+            return [{"name": key["name"], "last_used": self._usage.get(key["sha256"].lower())}
                     for key in self._load()]
+
+
+def normalize_cors_origins(raw):
+    """Parse and validate --cors-origins (comma-separated string or iterable) -> normalized list of "*" or lowercase
+    "scheme://host[:port]". Refuses any entry that is not "*" or http(s)://host[:port]."""
+    from urllib.parse import urlsplit
+    items = raw.split(",") if isinstance(raw, str) else list(raw or ())
+    out = []
+    for item in items:
+        s = item.strip() if isinstance(item, str) else ""
+        if not s:
+            if isinstance(item, str):
+                continue
+            raise ValueError(f"invalid --cors-origins entry {item!r}: expected '*' or scheme://host[:port]")
+        if s == "*":
+            out.append("*")
+            continue
+        try:
+            u = urlsplit(s)
+            port = u.port
+        except ValueError:
+            raise ValueError(f"invalid --cors-origins entry {s!r}: expected '*' or scheme://host[:port]") from None
+        scheme = u.scheme.lower()
+        if (scheme not in ("http", "https") or not u.hostname or u.username is not None or u.password is not None
+                or u.path not in ("", "/") or u.query or u.fragment):
+            raise ValueError(f"invalid --cors-origins entry {s!r}: expected '*' or scheme://host[:port]")
+        host = u.hostname.lower()
+        if ":" in host:
+            host = f"[{host}]"
+        if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+            port = None
+        out.append(f"{scheme}://{host}:{port}" if port is not None else f"{scheme}://{host}")
+    return out
 
 
 async def _json(send, status, body, headers=()):
@@ -117,7 +150,7 @@ def protect(app, keys, cors_origins=()):
                 body = error_object(path, 401, "missing or invalid API key", "UNAUTHORIZED")
                 await _json(send, 401, body, ((b"www-authenticate", b"Bearer"),))
                 return
-            keys.touch(record["name"])
+            keys.touch(record["sha256"].lower())
             scope["basal.api_key"] = record  # routes behind protect() may check admin rights
         if path == "/v1/keys" and method == "GET" and keys is not None:  # without --api-keys: the app's 404
             if record is not None and not record.get("admin", False):
@@ -127,11 +160,12 @@ def protect(app, keys, cors_origins=()):
             return
         await app(scope, receive, send)
 
-    if cors_origins:
+    normalized = normalize_cors_origins(cors_origins)
+    if normalized:
         from starlette.middleware.cors import CORSMiddleware
         # (DELETE: an MCP client ends its session with one at /mcp; a stateless /mcp answers it 405, which a browser
         # client can then read, where the preflight failed)
-        return CORSMiddleware(auth_app, allow_origins=list(cors_origins),
+        return CORSMiddleware(auth_app, allow_origins=normalized,
                               allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
                               allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-Id", "Mcp-Session-Id",
                                              "Mcp-Protocol-Version"],
@@ -292,6 +326,8 @@ def _same_origin(origin, host, scheme=None, names=()):
         ports = {"http": 80, "https": 443}
         if o.scheme.lower() not in ports:
             return False
+        if (scheme or "").lower() == "https" and o.scheme.lower() != "https":
+            return False
         default = ports[o.scheme.lower()]
         own = ports["https"] if (scheme or "").lower() == "https" else default
         name = o.hostname
@@ -311,7 +347,7 @@ def host_check(app, hosts, cors_origins=()):
     act (not GET, HEAD, OPTIONS), as a page of another site cannot read the answers without CORS. A request without
     an Origin (curl, an SDK, another server) is not a page's and passes. GET and HEAD of /health and /health/ stay
     open, as protect leaves them (a load balancer or a proxy probes with a host of its own)."""
-    origins = {o.rstrip("/").lower() for o in cors_origins}
+    origins = set(normalize_cors_origins(cors_origins))
     any_origin = "*" in origins  # (--cors-origins "*": every site's pages may call it, as CORS lets them)
 
     async def checked(scope, receive, send):

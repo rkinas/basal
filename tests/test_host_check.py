@@ -344,11 +344,13 @@ def test_the_router_takes_cors_origins_as_basal_serve_does(tmp_path, monkeypatch
 def test_a_plain_http_page_of_the_host_is_not_the_site_of_a_server_on_https():
     """SF-H-01.2: _same_origin took the Origin's scheme's default port for both sides, so a server on https took a page
     of http://its-host (port 80, plain http that anyone on the network can change) for its own. A request on https
-    now needs an https page (or the same explicit port); an http request (a proxy that ends TLS) is read as before."""
+    now needs an https page (never plain http even on the same port); an http request (a proxy that ends TLS) is read
+    as before."""
     from basal.auth import _same_origin
     assert not _same_origin("http://basal.example", "basal.example", "https")
     assert _same_origin("https://basal.example", "basal.example", "https")
-    assert _same_origin("http://basal.example:8443", "basal.example:8443", "https")
+    assert not _same_origin("http://basal.example:8443", "basal.example:8443", "https")
+    assert _same_origin("https://basal.example:8443", "basal.example:8443", "https")
     assert _same_origin("https://basal.example", "basal.example", "http")  # (behind a proxy that ends TLS)
     assert _same_origin("http://basal.example", "basal.example", "http")
     assert not _same_origin("ws://basal.example", "basal.example", "http")

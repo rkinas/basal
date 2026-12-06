@@ -150,7 +150,7 @@ def test_the_fitters_schema_hash_and_request_conditions_are_the_servers(tmp_path
         h, cond, _ = seen[(d["req"], d["question"])]
         assert (r["schema_hash"], r["request"]) == (h, cond), (names[d["req"]], d["question"])
     langs = {(names[i], q): lang for (i, q), (_, _, lang) in seen.items()}
-    assert langs[("facts", "n")] == "pl" and langs[("lang", "n")] == "en"  # (facts appended; the request's lang)
+    assert langs[("facts", "n")] == "en" and langs[("lang", "n")] == "en"  # (English state before facts; request lang)
     assert langs[("truncated", "s")] == "pl"  # (the whole state's, which the truncated one would not give)
     assert seen[(names.index("facts"), "n")][1] == {"facts": "auto", "early_exit": None, "media": False}
 

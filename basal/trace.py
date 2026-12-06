@@ -35,7 +35,7 @@ def trace(questions, answers, cal, think_cal=None):
         a = answers.get(name)
         thought = isinstance(a, dict) and isinstance(a.get("think"), dict) and "tokens" in a["think"]
         try:
-            out[name] = one(q, a, think_cal if thought and think_cal else cal, certified)
+            out[name] = one(q, a, think_cal if thought and think_cal is not None else cal, certified)
         except (KeyError, TypeError, ValueError, AttributeError):  # (an answer shape this reader does not know)
             out[name] = {"candidates": None, "probabilities": None, "chosen": None, "threshold": None,
                          "action": "answer", "reason": "an answer of a kind the trace does not read"}
@@ -76,8 +76,10 @@ def one(q, a, cal, certified):
     target = q.get("max_error")
     target = float(target) if isinstance(target, (int, float)) and not isinstance(target, bool) else None
     if t in ("choice", "noul", "score"):
-        chosen = a["choice"] if t == "choice" else (
-            ("true" if probs["true"] >= probs["false"] else "false") if t == "noul" else max(probs, key=probs.get))
+        rule = a.get("decision") if isinstance(a.get("decision"), dict) else None
+        chosen = rule["key"] if rule is not None and "key" in rule else (
+            a["choice"] if t == "choice" else (
+                ("true" if probs["true"] >= probs["false"] else "false") if t == "noul" else max(probs, key=probs.get)))
         base["chosen"], conf = chosen, a.get("confidence")
         extra = (f"; coverage {a['coverage']:g}: the answer set {a['answer_set']}" if "answer_set" in a else "")
         if target is None:
@@ -85,7 +87,6 @@ def one(q, a, cal, certified):
                                                           f"max_error){extra}"}
         base["threshold"] = certified(cal, target, t)
         ok, why = _against(conf, base["threshold"], t, target)
-        rule = a.get("decision") if isinstance(a.get("decision"), dict) else None
         if a.get("abstain") and ok and rule is not None:  # (the threshold was reached: the rule's answer abstains)
             why = (f"{why}, but the answer is decision rule {rule.get('rule_id')!r}'s ({rule.get('key')!r}), whose "
                    f"certification is {rule.get('certification')!r}: the certified thresholds hold for the most "
@@ -106,7 +107,9 @@ def one(q, a, cal, certified):
         cheapest = a.get("refused", a["action"])
         why = f"the lowest expected cost is {cheapest!r} ({_f(costs[cheapest])})"
         if target is not None:
-            kind = "noul" if probs and set(probs) == {"true", "false"} else "choice"
+            crit = q.get("criteria") or {}
+            kind = "noul" if (isinstance(crit, dict) and set(crit) <= {"true", "false"}) or q.get("base") == "noul" \
+                else "choice"
             base["threshold"] = certified(cal, target, kind)
             if "refused" in a:  # (the cheapest action was automatic, and the confidence did not allow it)
                 _, below = _against(a.get("confidence"), base["threshold"], kind, target)

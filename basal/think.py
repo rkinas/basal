@@ -31,13 +31,14 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import torch
 
 from . import decision_log, rank, server, tasks
 from .auth import env_certs, proxied, server_url
-from .cli import positive
+from .cli import add_api_key, positive
 from .engine import resolve
 from .jsonl import read_lines, write
 from .prompt import PREFILL, RequestError, render
@@ -52,6 +53,16 @@ MAX_ERROR = 0.05  # a question thinks below its type's certified threshold for t
 PARALLEL = 256  # think calls of one request at once (each holds one of the 512 connections of the sidecar's client)
 
 
+def _join_url(base, suffix):
+    """Join an endpoint suffix onto a server base URL, preserving any query string and avoiding /v1/health or
+    /v1/v1/... when base already ends in /v1."""
+    u = urlsplit(base)
+    p = u.path.rstrip("/")
+    if p.endswith("/v1") and (suffix.startswith("/v1/") or suffix == "/health"):
+        p = p[:-3]
+    return urlunsplit((u.scheme, u.netloc, p + suffix, u.query, ""))
+
+
 class Sidecar:
     """vLLM's OpenAI server in its own process: greedy reasoning, then the readout over the shown codes (processed
     log-probabilities after allowed_token_ids, so the softmax over the codes equals the readout of the other engines)."""
@@ -60,6 +71,7 @@ class Sidecar:
                  url=None, log="basal-think-vllm.log"):
         self.name = "think" if adapter else "base"
         self.max_len, self.proc, self.http, self.log_file, self.log = max_len, None, None, None, log
+        self._closed = False
         self.key = None  # (the started server's key: sent with every request made to it)
         self.lock = asyncio.Lock() if deterministic else None  # --deterministic: one vLLM request at a time
         # the proxy of HTTP_PROXY / ALL_PROXY only for a running server on another host: the one started here is on
@@ -104,20 +116,25 @@ class Sidecar:
 
     def close(self):
         """The vLLM server's process group ends (SIGTERM, then SIGKILL after 30 s for whatever of it is left)."""
-        if self.proc:
-            if self.proc.poll() is None:
-                end_group(self.proc)
+        if self.proc and not getattr(self, "_closed", False):
+            try:
+                if self.proc.poll() is None:
+                    end_group(self.proc)
+                    try:
+                        self.proc.wait(30)
+                    except subprocess.TimeoutExpired:
+                        pass
+                end_group(self.proc, hard=True)
                 try:
-                    self.proc.wait(30)
+                    self.proc.wait(5)
                 except subprocess.TimeoutExpired:
                     pass
-            end_group(self.proc, hard=True)
-            try:
-                self.proc.wait(5)
-            except subprocess.TimeoutExpired:
+            except (AttributeError, TypeError):
                 pass
+            self._closed = True
         if self.log_file is not None:
             self.log_file.close()
+            self.log_file = None
         self.http = None  # (closed by aclose in basal-serve's event loop; one whose loop has ended is let go)
 
     async def aclose(self):
@@ -128,10 +145,15 @@ class Sidecar:
     def kill(self):
         """SIGKILL to the vLLM server's process group, without waiting: before basal-serve ends without its exit
         handlers (signals.hard_exit)."""
-        if self.proc:
-            end_group(self.proc, hard=True)
+        if self.proc and not getattr(self, "_closed", False):
+            try:
+                end_group(self.proc, hard=True)
+            except (AttributeError, TypeError):
+                pass
+            self._closed = True
 
     def wait_ready(self, timeout=1200):
+        from .ui import redact
         t0 = time.time()
         while time.time() - t0 < timeout:
             if self.proc and self.proc.poll() is not None:
@@ -139,36 +161,42 @@ class Sidecar:
                 with open(self.log, "rb") as f:
                     f.seek(self.log_from)
                     out = f.read().decode("utf-8", errors="replace")
-                taken = (f": another process took its port ({self.url}) first; start basal-serve again (it takes "
-                         "another free port), or start the vLLM server yourself and give --think-url"
+                taken = (f": another process took its port ({redact('url', self.url)}) first; start basal-serve again "
+                         "(it takes another free port), or start the vLLM server yourself and give --think-url"
                          if PORT_TAKEN.search(out) else "")  # (vLLM's own error does not name the port)
-                raise SystemExit(f"basal think: the vLLM server exited ({self.proc.returncode}){taken}:\n"
+                code = self.proc.returncode
+                self.close()
+                raise SystemExit(f"basal think: the vLLM server exited ({code}){taken}:\n"
                                  + "\n".join(out.splitlines()[-15:]))
             try:
-                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
+                if httpx.get(_join_url(self.url, "/health"), timeout=5, trust_env=self.trust_env,
                              **env_certs(self.url)).status_code == 200:
                     mine = True if self.proc is None else self.ours()
                     if mine:
                         return
                     if mine is False:
-                        raise SystemExit(f"basal think: another process answers on the vLLM server's port ({self.url}),"
-                                         " not the one started here: start basal-serve again (it takes another free "
-                                         "port), or start the vLLM server yourself and give --think-url (log: "
-                                         f"{self.log})")
+                        self.close()
+                        raise SystemExit(f"basal think: another process answers on the vLLM server's port "
+                                         f"({redact('url', self.url)}), not the one started here: start basal-serve "
+                                         "again (it takes another free port), or start the vLLM server yourself and "
+                                         f"give --think-url (log: {self.log})")
             except httpx.HTTPError:
                 pass
             time.sleep(2)
-        raise SystemExit(f"basal think: the vLLM server at {self.url} was not ready in {timeout}s (log: {self.log})")
+        self.close()
+        raise SystemExit(f"basal think: the vLLM server at {redact('url', self.url)} was not ready in {timeout}s "
+                         f"(log: {self.log})")
 
     def ours(self):
         """Whether the server on the vLLM server's port is the one started here: its GET /v1/models, asked with this
         start's key, lists "base" (a server another process runs on the port answers otherwise, and would get every
         document); None when it does not answer. Asked first without the key, which the server started here answers
         401: one that answers otherwise is another (an open server listing "base" was taken for it, and sent the key)."""
+        models_url = _join_url(self.url, "/v1/models")
         try:
-            if httpx.get(self.url + "/v1/models", timeout=5, trust_env=False).status_code != 401:
+            if httpx.get(models_url, timeout=5, trust_env=False).status_code != 401:
                 return False
-            r = httpx.get(self.url + "/v1/models", timeout=5, trust_env=False, headers=self.auth())
+            r = httpx.get(models_url, timeout=5, trust_env=False, headers=self.auth())
         except httpx.HTTPError:
             return None
         try:
@@ -185,11 +213,12 @@ class Sidecar:
             self.http = httpx.AsyncClient(timeout=600, limits=httpx.Limits(max_connections=512),
                                           trust_env=self.trust_env, headers=self.auth(), **env_certs(self.url))
         body = dict(body, model=self.name, temperature=0.0, seed=0)
+        url = _join_url(self.url, "/v1/completions")
         if self.lock:
             async with self.lock:
-                r = await self.http.post(self.url + "/v1/completions", json=body)
+                r = await self.http.post(url, json=body)
         else:
-            r = await self.http.post(self.url + "/v1/completions", json=body)
+            r = await self.http.post(url, json=body)
         if r.status_code != 200:
             raise RuntimeError(f"think server: {r.status_code} {r.text[:300]}")
         d = r.json()
@@ -274,6 +303,7 @@ class ThinkServer(Server):
         if self.think_cal:
             check_calibration(self.think_cal, self.fmt, self.think_cal_name)
         self.think_tokens = a.think_tokens
+        self.response_cache = server.response_cache(self, a)  # (after think_cal loads; includes think_signature)
         self.think_log, self.log = self.log, None  # the propensity log records the served answers, after think
         print(f"basal think: auto below the certified {MAX_ERROR:.0%} thresholds, <= {a.think_tokens} tokens, "
               f"weights {weights}{f' + adapter {adapter}' if adapter else ''}, readout 2 calibration "
@@ -360,6 +390,9 @@ class ThinkServer(Server):
             out["usage"]["output_tokens"] += n
             n_think += 1
         if failed:  # (one line per request: the vLLM server gone, an HTTP error)
+            skip = server.UNCACHEABLE.get()
+            if skip is not None:
+                skip.append(True)
             print(f"basal think: {len(failed)} think call(s) failed ({type(failed[0]).__name__}: {str(failed[0])[:200]});"
                   " those questions keep readout 1's answer (\"think\": {\"skipped\": \"error\"})", file=sys.stderr,
                   flush=True)
@@ -465,6 +498,7 @@ def rows_main(argv):
     ap.add_argument("--think", choices=["auto", "off", "force"], default="auto")
     ap.add_argument("--text", action="store_true", help="keep the reasoning in the rows")
     ap.add_argument("--concurrency", type=positive, default=32, help="requests in flight (at least 1)")
+    add_api_key(ap)
     a = ap.parse_args(argv)
     bodies, decisions = load(a.data)
     lines = read_lines(a.data)
@@ -473,14 +507,23 @@ def rows_main(argv):
         if a.text:
             b["think_text"] = True
     t0 = time.time()
-    responses = asyncio.run(over_http(a.url.rstrip("/") + "/v1/basal", bodies, a.concurrency))
+    u = urlsplit(a.url)
+    p = u.path.rstrip("/")
+    for sfx in ("/v1/systemone", "/v1/basal"):
+        if p.endswith(sfx):
+            p = p[:-len(sfx)]
+            break
+    endpoint = urlunsplit((u.scheme, u.netloc, p + "/v1/basal", u.query, ""))
+    responses = asyncio.run(over_http(endpoint, bodies, a.concurrency, api_key=a.api_key))
     rows, failed = [], 0
     for d in decisions:
         r = responses[d["req"]]
         if isinstance(r, Exception) or d["prim"] == "multi":
             failed += isinstance(r, Exception)
             continue
-        ans = r["answers"][d["name"]]
+        ans = r["answers"].get(d["name"])
+        if ans is None:
+            continue
         th = ans.get("think") if "tokens" in ans.get("think", {}) else None
         p = [float(ans["probabilities"][k]) for k in d["keys"]]
         p0 = [float(th["no_think"]["probabilities"][k]) for k in d["keys"]] if th else p

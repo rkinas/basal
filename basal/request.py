@@ -18,6 +18,8 @@ from collections import Counter
 from .prompt import RequestError
 
 MAX_BODY_BYTES = 256 * 2**20  # --max-body-mb: a request body (8 media items of 20 MB are ~214 MB in base64)
+MAX_HEAD_BYTES = 64 * 2**10  # maximum total HTTP request line + header bytes before 431
+HEAD_TIMEOUT_S = 30.0  # seconds allowed to finish sending HTTP request headers before 408
 BODY_TIMEOUT_S = 60.0  # --body-timeout: seconds from a request's headers to the end of its body: past them it answers 408 and gives
 #                        back its --max-requests place (a connection that never sent its body held one for good)
 MAX_DEPTH = 256  # objects and arrays nested in a request body (JSON states nest a few levels; Python's parser and
@@ -302,11 +304,24 @@ def multipart_key(parts):
     return out
 
 
+def json_key(k):
+    """Canonical JSON-text form of a scalar option key (used as the key in probabilities maps): None -> "null",
+    bool -> "true"/"false", finite numbers as JSON text, strings unchanged."""
+    if isinstance(k, str):
+        return k
+    if k is None:
+        return "null"
+    if isinstance(k, bool):
+        return "true" if k else "false"
+    return json.dumps(k) if isinstance(k, (int, float)) and math.isfinite(k) else str(k)
+
+
 def parse_body(raw):
     """A request body read once for basal-router (routing, the cascade, the blend, the fallback): the JSON object, or
     None when it is not one basal-serve would take (not JSON, not an object, nested too deeply, a lone surrogate); the
     replica it goes to then answers it with its own error."""
     try:
+        check_values(raw.encode("utf-8", "surrogatepass") if isinstance(raw, str) else raw)
         body = read_json(raw)
         if not isinstance(body, dict):
             return None
@@ -378,7 +393,7 @@ def limit_body(app, max_bytes, timeout=BODY_TIMEOUT_S):
         if length.isdigit() and int(length) > max_bytes:
             await too_large(scope, send)
             return
-        seen, over, late, whole = 0, False, False, False
+        seen, over, late, whole, started = 0, False, False, False, False
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
 
@@ -402,16 +417,177 @@ def limit_body(app, max_bytes, timeout=BODY_TIMEOUT_S):
             return message
 
         async def answer(message):
+            nonlocal started
             if not over and not late:
+                if message["type"] == "http.response.start":
+                    started = True
                 await send(message)
         try:
             await app(scope, counted, answer)
         except Exception:  # noqa: BLE001  (the app's error over a body it never got whole)
             if not over and not late:
                 raise
-        if over:
-            await too_large(scope, send)
-        elif late:
-            await refused(scope, send, 408, f"the request body did not arrive within {timeout:g} s of its "
-                          "headers: send it whole at once, or a smaller one", "REQUEST_TIMEOUT")
+        if not started:
+            if over:
+                await too_large(scope, send)
+            elif late:
+                await refused(scope, send, 408, f"the request body did not arrive within {timeout:g} s of its "
+                              "headers: send it whole at once, or a smaller one", "REQUEST_TIMEOUT")
     return limited
+
+
+class _HeadTooLarge(Exception):
+    """Internal signal to abort header parsing after sending 431."""
+
+
+def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
+    """A uvicorn HTTP protocol class that bounds total request-line + header bytes (431) and caps the time a client
+    may take to finish sending headers (408). Uses HttpToolsProtocol when httptools is installed, else H11Protocol."""
+    try:
+        from uvicorn.protocols.http.httptools_impl import HttpToolsProtocol as Base
+        is_httptools = True
+    except ImportError:
+        from uvicorn.protocols.http.h11_impl import H11Protocol as Base
+        is_httptools = False
+
+    def _find_head_end(window):
+        i1 = window.find(b"\r\n\r\n")
+        i2 = window.find(b"\n\n")
+        if i1 >= 0 and (i2 < 0 or i1 < i2):
+            return i1 + 4
+        if i2 >= 0:
+            return i2 + 2
+        return -1
+
+    class BoundedHttpProtocol(Base):
+        max_head_bytes = max_head
+        head_timeout_s = head_timeout
+
+        def connection_made(self, transport):
+            self._head_bytes = 0
+            self._parsed_head_bytes = 0
+            self._head_tail = b""
+            self._head_done = False
+            self._head_rejected = False
+            self._head_timer = None
+            super().connection_made(transport)
+            self._arm_head_timer()
+
+        def _arm_head_timer(self):
+            if self.head_timeout_s is not None and self.head_timeout_s > 0 and self._head_timer is None:
+                self._head_timer = self.loop.call_later(self.head_timeout_s, self._on_head_timeout)
+
+        def _cancel_head_timer(self):
+            if self._head_timer is not None:
+                self._head_timer.cancel()
+                self._head_timer = None
+
+        def _send_head_error(self, status_line, msg):
+            self._head_rejected = True
+            self._cancel_head_timer()
+            if self.transport is not None and not self.transport.is_closing():
+                content = [status_line]
+                for name, value in self.server_state.default_headers:
+                    content.extend([name, b": ", value, b"\r\n"])
+                body = msg.encode("ascii")
+                content.extend([
+                    b"content-type: text/plain; charset=utf-8\r\n",
+                    b"content-length: " + str(len(body)).encode("ascii") + b"\r\n",
+                    b"connection: close\r\n\r\n",
+                    body,
+                ])
+                self.transport.write(b"".join(content))
+                self.transport.close()
+
+        def _on_head_timeout(self):
+            self._head_timer = None
+            if not self._head_done and not self._head_rejected:
+                self._send_head_error(b"HTTP/1.1 408 Request Timeout\r\n", "Request header timeout.")
+
+        def send_400_response(self, msg):
+            if self._head_rejected:
+                return
+            super().send_400_response(msg)
+
+        def connection_lost(self, exc):
+            self._cancel_head_timer()
+            super().connection_lost(exc)
+
+        def shutdown(self):
+            self._cancel_head_timer()
+            super().shutdown()
+
+        def data_received(self, data):
+            if self._head_rejected:
+                return
+            if not self._head_done:
+                self._arm_head_timer()
+                rem = self.max_head_bytes - self._head_bytes
+                tail_len = len(self._head_tail)
+                window = self._head_tail + data[:max(0, rem) + 4]
+                end = _find_head_end(window)
+                if end < 0:
+                    if len(data) > rem:
+                        self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                              "Request header fields too large.")
+                        return
+                    self._head_bytes += len(data)
+                    self._head_tail = (self._head_tail + data)[-3:]
+                else:
+                    head_in_data = end - tail_len
+                    if self._head_bytes + head_in_data > self.max_head_bytes:
+                        self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                              "Request header fields too large.")
+                        return
+                    self._head_bytes += max(0, head_in_data)
+                    self._head_tail = b""
+                    if not is_httptools:
+                        self._head_done = True
+                        self._cancel_head_timer()
+            super().data_received(data)
+
+        if is_httptools:
+            def on_message_begin(self):
+                self._head_done = False
+                self._head_bytes = 0
+                self._parsed_head_bytes = 0
+                self._head_tail = b""
+                self._arm_head_timer()
+                super().on_message_begin()
+
+            def on_url(self, url):
+                self._parsed_head_bytes += len(url)
+                if self._parsed_head_bytes > self.max_head_bytes:
+                    self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                          "Request header fields too large.")
+                    raise _HeadTooLarge()
+                super().on_url(url)
+
+            def on_header(self, name, value):
+                self._parsed_head_bytes += len(name) + len(value) + 4
+                if self._parsed_head_bytes > self.max_head_bytes:
+                    self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                          "Request header fields too large.")
+                    raise _HeadTooLarge()
+                super().on_header(name, value)
+
+            def on_headers_complete(self):
+                self._head_done = True
+                self._head_tail = b""
+                self._cancel_head_timer()
+                super().on_headers_complete()
+
+            def on_message_complete(self):
+                self._head_done = False
+                self._head_bytes = 0
+                self._parsed_head_bytes = 0
+                self._head_tail = b""
+                super().on_message_complete()
+        else:
+            def on_response_complete(self):
+                self._head_done = False
+                self._head_bytes = 0
+                self._head_tail = b""
+                super().on_response_complete()
+
+    return BoundedHttpProtocol

@@ -35,6 +35,7 @@ RING = 16384  # requests kept (recent rows, the last minute's rates and percenti
 FOLD = 2048  # requests folded into the totals at one read at most (a read's work stays bounded; the rest at the next)
 RECENT = 200  # rows of the recent-requests table
 FULL_BYTES = 256 * 2**20  # --ui full: the kept requests' bodies and answers together (as sent), the oldest dropped first
+PREVIEW_BYTES = 64 * 2**10  # --ui full: maximum bytes kept for an unparsed / invalid raw request body preview
 MEMO_S = 1.0  # GET /ui/state is built at most once per MEMO_S, however many pages poll it
 IDLE_S = 10.0  # telemetry stops sampling this long after the last GET /ui/state
 DECISIONS = ("/v1/systemone", "/v1/basal", "/v1/decisions")  # the routes whose requests are recorded
@@ -53,16 +54,83 @@ HEADERS = {  # the page: nothing from outside this server, never framed, no refe
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
 
 
+def _b64_bytes(data):
+    """Decoded byte count of a base64 string or data:...;base64,... URL."""
+    if data.startswith("data:") and "," in data:
+        data = data.partition(",")[2]
+    data = data.strip()
+    return max(0, len(data) * 3 // 4 - data[-2:].count("="))
+
+
 def without_media(body):
-    """A decision request's body (a multipart one, its files as base64) with each media item's data replaced by its
-    size in bytes."""
-    def item(m):
-        data = m.get("data") if isinstance(m, dict) else None
+    """A decision request's body (multipart or JSON with inline media/images) with each media item's base64 data
+    replaced by its size in bytes."""
+    def media_item(m):
+        if not isinstance(m, dict):
+            return m
+        data = m.get("data")
         if not isinstance(data, str):
             return m
-        return {**{k: v for k, v in m.items() if k != "data"}, "bytes": len(data) * 3 // 4 - data[-2:].count("=")}
-    media = body.get("media")
-    return {**body, "media": [item(m) for m in media]} if isinstance(media, list) else body
+        return {**{k: v for k, v in m.items() if k != "data"}, "bytes": _b64_bytes(data)}
+
+    def image_item(im):
+        if isinstance(im, str):
+            ct = im[5:].partition(";")[0].partition(",")[0] if im.startswith("data:") else None
+            return {**({"content_type": ct} if ct else {}), "bytes": _b64_bytes(im)}
+        if isinstance(im, dict):
+            for field in ("base64", "data"):
+                if isinstance(im.get(field), str):
+                    return {**{k: v for k, v in im.items() if k != field}, "bytes": _b64_bytes(im[field])}
+        return im
+
+    out = body
+    if isinstance(body.get("media"), list):
+        out = {**out, "media": [media_item(m) for m in body["media"]]}
+    if isinstance(body.get("images"), list):
+        out = {**out, "images": [image_item(im) for im in body["images"]]}
+    return out
+
+
+def _sanitize_nonfinite(value):
+    """Iteratively replace non-finite floats (NaN, Infinity, -Infinity) with their string form so allow_nan=False
+    always emits valid JSON without risking RecursionError on deep structures."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else str(value)
+    if not isinstance(value, (dict, list)):
+        return value
+    root = {} if isinstance(value, dict) else []
+    stack = [(value, root)]
+    while stack:
+        src, dst = stack.pop()
+        if isinstance(src, dict):
+            for k, v in src.items():
+                if isinstance(v, float):
+                    dst[k] = v if math.isfinite(v) else str(v)
+                elif isinstance(v, dict):
+                    child = {}
+                    dst[k] = child
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    child = []
+                    dst[k] = child
+                    stack.append((v, child))
+                else:
+                    dst[k] = v
+        else:
+            for v in src:
+                if isinstance(v, float):
+                    dst.append(v if math.isfinite(v) else str(v))
+                elif isinstance(v, dict):
+                    child = {}
+                    dst.append(child)
+                    stack.append((v, child))
+                elif isinstance(v, list):
+                    child = []
+                    dst.append(child)
+                    stack.append((v, child))
+                else:
+                    dst.append(v)
+    return root
 
 
 def owner(key):
@@ -153,12 +221,12 @@ def redact(name, value):
     if "://" in value:
         try:
             u = urlsplit(value)
-            if u.scheme and u.netloc:  # (the host as written: an IPv6 address keeps its brackets; no user, password,
+            if u.scheme and u.netloc and "://" not in u.netloc + u.path and not any(c in value for c in ",; \t\n"):
                 return urlunsplit((u.scheme, u.netloc.rpartition("@")[2], u.path, "", ""))  # query or fragment)
         except ValueError:
             return "(set)"
         # a URL inside another value (a=http://u:p@h/x): each URL's user, password, query and fragment go
-        value = re.sub(r"(://)[^/?#@\s]*@", r"\1", value)
+        value = re.sub(r"(://)[^/?#@\s,;]*@", r"\1", value)
         return re.sub(r"(://[^?#\s,;]*)[?#][^\s,;]*", r"\1", value)
     return value
 
@@ -404,11 +472,18 @@ class UI:
         self.config_open = {**self.config, "options": [[k, "(set)" if k in PASS_ON and v else v, d]
                                                        for k, v, d in self.config["options"]]}  # (a non-admin key's)
 
+    def record_call(self, endpoint, status, seconds, body=None, key=None):
+        """Record a non-HTTP decision call (e.g. MCP tool_call) in the UI ring."""
+        t1 = time.perf_counter()
+        if self.bodies is None:
+            self.ring.append((t1, endpoint, status, seconds, *size(body), owner(key)))
+        else:
+            self.ring.append((t1, endpoint, status, seconds, *size(body), None, owner(key)))
+
     def record(self, handler, endpoint):
         """handler with its request's metadata appended to the ring once it is answered: all the work --ui on adds to
         a request. The body was parsed by the handler (Starlette keeps it on the request); its text is not kept. --ui
         full: also a reference to that body and to the answer's bytes (no copy), under a request id."""
-        from .request import is_multipart
         ring, clock, bodies, ids = self.ring, time.perf_counter, self.bodies, self.ids
 
         async def recorded(request):
@@ -428,16 +503,27 @@ class UI:
             row = (t1, endpoint, response.status_code, t1 - t, *size(body), rid, owner(key))
             ring.append(row)
             raw, answer = getattr(request, "_body", None), getattr(response, "body", None)
-            if raw is not None and isinstance(body, dict) and is_multipart(request.headers.get("content-type", "")):
-                # a multipart request's files are binary: GET /ui/request/<id> decoded them as text on the event loop
-                # (a ~160 MB upload froze the server). Its JSON with each file's type and size is kept instead.
-                raw = json.dumps(without_media(body), ensure_ascii=False).encode("utf-8", "backslashreplace")
-            n = len(raw or b"") + len(answer or b"")
+            if isinstance(body, dict) and ("media" in body or "images" in body):
+                # Strip inline base64 media/images (multipart or JSON) so --ui full never retains raw media bytes
+                stripped = _sanitize_nonfinite(without_media(body))
+                try:
+                    stored = json.dumps(stripped, ensure_ascii=False, allow_nan=False).encode("utf-8", "backslashreplace")
+                except (ValueError, RecursionError):
+                    stored = (raw[:PREVIEW_BYTES].decode("utf-8", "replace")
+                              if isinstance(raw, (bytes, bytearray)) else str(stripped)[:PREVIEW_BYTES])
+            elif body is None and isinstance(raw, (bytes, bytearray)):
+                # Unparsed/invalid body: keep at most a 64 KiB UTF-8 preview instead of up to 256 MiB of raw bytes
+                stored = raw[:PREVIEW_BYTES].decode("utf-8", "replace")
+            else:
+                stored = raw if raw is not None else body
+            stored_len = len(stored) if isinstance(stored, (bytes, bytearray)) else (
+                len(stored.encode("utf-8", "replace")) if isinstance(stored, str) else 0)
+            n = stored_len + len(answer or b"")
             if len(bodies) == bodies.maxlen:
                 self.kept_bytes -= bodies[0][5]
             # the bytes the budget counts, not the parsed body: that one is many times larger in memory (an array of
             # empty objects: ~19x) and would hold several GB within the budget
-            bodies.append((rid, raw if raw is not None else body, answer, row, owner(key), n))
+            bodies.append((rid, stored, answer, row, owner(key), n))
             self.kept_bytes += n
             while self.kept_bytes > FULL_BYTES and len(bodies) > 1:  # (a large body pushes the older ones out)
                 self.kept_bytes -= bodies.popleft()[5]
@@ -449,15 +535,28 @@ class UI:
     def routes(self, routes, counts):
         """http_app's routes with the decision routes recorded, and GET /ui/state. counts: http_app's totals (the
         ones GET /metrics reports)."""
+        import asyncio
+
         from starlette.responses import JSONResponse, Response
         from starlette.routing import Route
+
+        from . import request as req_mod
 
         async def state(request):
             return Response(self.state(counts, request.scope.get("basal.api_key")), media_type="application/json",
                             headers={"Cache-Control": "no-store"})
 
         async def one(request):
-            data = self.request_json(request.path_params["rid"], request.scope.get("basal.api_key"))
+            rid, key = request.path_params["rid"], request.scope.get("basal.api_key")
+            kept = next((b for b in self.bodies if b[0] == rid), None)
+            if kept is not None and kept[5] > req_mod.BIG_BODY:
+                pool = self.srv.read_pool() if hasattr(self.srv, "read_pool") else None
+                if pool is not None:
+                    data = await asyncio.get_running_loop().run_in_executor(pool, self.request_json, rid, key, kept)
+                else:
+                    data = await asyncio.to_thread(self.request_json, rid, key, kept)
+            else:
+                data = self.request_json(rid, key, kept)
             if data is False:
                 return JSONResponse({"error": "this request was made with another API key (an admin key reads every "
                                      "request)", "code": "FORBIDDEN"}, status_code=403)
@@ -473,12 +572,14 @@ class UI:
                if isinstance(r, Route) and r.path in recorded else r for r in routes]
         return out + [Route("/ui/state", state)] + ([Route("/ui/request/{rid:int}", one)] if self.bodies is not None else [])
 
-    def request_json(self, rid, key=None):
+    def request_json(self, rid, key=None, _kept=None):
         """GET /ui/request/<id> (--ui full): the request's metadata, its body as parsed (a body that was not JSON as
         text) and the answer it got (the bytes sent, as JSON), or None when it is no longer kept. key: the caller's API
         key record (--api-keys; None without): False when it is neither the key that made the request nor an admin
         key."""
-        kept = next((b for b in self.bodies if b[0] == rid), None)
+        from .prompt import RequestError
+        from .request import check_values
+        kept = _kept if _kept is not None else next((b for b in list(self.bodies) if b[0] == rid), None)
         if kept is None:
             return None
         _, body, answer, row, made_by, _ = kept
@@ -486,17 +587,23 @@ class UI:
             return False
         if isinstance(body, (bytes, bytearray)):  # (as sent: parsed here, as the route parsed it; else as text)
             try:
-                body = json.loads(body)
-            except (ValueError, RecursionError):
-                body = body.decode("utf-8", "replace")
+                check_values(body)
+                body = json.loads(body, parse_constant=lambda s: s)
+            except (RequestError, ValueError, RecursionError):
+                body = body[:PREVIEW_BYTES].decode("utf-8", "replace")
+        else:
+            body = _sanitize_nonfinite(body)
         meta = {"id": rid, "time": round(self.wall0 + row[0] - self.perf0, 3), "endpoint": row[1], "status": row[2],
                 "ms": _ms(row[3]), "questions": row[4], "options": row[5]}
         try:
-            answer = answer if answer is not None and json.loads(answer) is not None else b"null"
-        except ValueError:
-            answer = json.dumps(answer.decode("utf-8", "replace")).encode()
+            def _no_const(s):
+                raise ValueError(f"non-finite constant {s}")
+            answer = answer if answer is not None and json.loads(answer, parse_constant=_no_const) is not None else b"null"
+        except (ValueError, RecursionError):
+            answer = json.dumps(answer.decode("utf-8", "replace"), allow_nan=False).encode()
         # (a lone surrogate the request held, refused with 422, is written as its \u escape: it is no UTF-8)
-        return (json.dumps(meta)[:-1] + ', "request": ' + json.dumps(body, ensure_ascii=False) + ', "answer": ').encode(
+        return (json.dumps(meta, allow_nan=False)[:-1] + ', "request": '
+                + json.dumps(body, ensure_ascii=False, allow_nan=False) + ', "answer": ').encode(
             "utf-8", "backslashreplace") + answer + b"}"
 
     def page(self, app):
@@ -522,7 +629,7 @@ class UI:
             if e is None:
                 e = endpoints[ep] = {"requests": 0, "failed": 0, "hist": Hist()}
             e["requests"] += 1
-            e["failed"] += status >= 400
+            e["failed"] += status >= 400 and status != 499
             e["hist"].add(ms, i)
             codes[status] = codes.get(status, 0) + 1
 

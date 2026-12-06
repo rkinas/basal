@@ -31,3 +31,6 @@ These matter most:
 - **Files that run as code**: prepared kernels (`--prepared`; see `BASAL_PREPARED_TRUST` and `BASAL_PREPARED_LOCAL` in
   [SERVING](docs/SERVING.md)) and checkpoints that ship code of their own. Load only what you trust.
 - **basal-router**: its API keys, the requests it passes on to replicas, and its `--ui`.
+
+For deployment hardening details (header/body bounds, chat sidecar media URL restrictions, API key isolation, and
+proxy handling), see [Serving security notes](docs/SECURITY.md).

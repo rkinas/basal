@@ -99,7 +99,7 @@ def space_ok(s):
 
 def served_state(rec):
     """The state basal-serve reads the request's questions over: with "facts": "auto", the facts appended (the
-    language of its questions is detected on it)."""
+    language of its questions is detected on the state before facts are appended)."""
     state = rec["state"]
     if rec.get("facts") != "auto":
         return state
@@ -111,6 +111,7 @@ def served_state(rec):
 def read_labelled(path, part):
     """Labelled JSONL -> (requests to send, decisions). Raises FitError listing every problem with its line."""
     from .calibrate import gold_index
+    from .prompt import lang_of
     from .server import to_items
     errors, bodies, decisions = [], [], []
     for n, line in enumerate(read_lines(path), 1):
@@ -137,6 +138,9 @@ def read_labelled(path, part):
             continue
         body = {k: v for k, v in rec.items() if k not in LINE_FIELDS}
         body["questions"] = {}
+        raw_state = rec["state"]
+        raw_text = raw_state if isinstance(raw_state, str) else json.dumps(raw_state, ensure_ascii=False)
+        state_pl = (lang_of(raw_text) == "pl") if not rec.get("lang") else None
         try:
             state = served_state(rec)
         except Exception as e:  # noqa: BLE001 (a state the facts cannot read: the server would refuse it too)
@@ -164,7 +168,7 @@ def read_labelled(path, part):
                 continue
             clean = {k: v for k, v in q.items() if k not in LABELLED}
             try:
-                item = to_items(state, {name: clean}, 255, force_lang=rec.get("lang"))[0]
+                item = to_items(state, {name: clean}, 255, force_lang=rec.get("lang"), state_pl=state_pl)[0]
                 gold = gold_index(q, item)
             except (ValueError, KeyError, TypeError) as e:
                 errors.append(f"{at}: {str(e).removeprefix(f'question {name!r}: ')}")

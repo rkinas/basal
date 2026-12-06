@@ -35,6 +35,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 from starlette.requests import ClientDisconnect
@@ -43,6 +44,8 @@ from starlette.responses import JSONResponse, StreamingResponse
 from .auth import env_certs, proxied, server_url
 from .cli import positive
 from .disconnect import CLIENT_GONE, until_disconnect
+from .prompt import RequestError
+from .request import BIG_BODY, check_values
 from .signals import end_group, on_hard_exit
 
 ROUTE = "/v1/chat/completions"
@@ -190,6 +193,75 @@ def free_port():
         return s.getsockname()[1]
 
 
+def _join_url(base, suffix):
+    """Join an endpoint suffix (/health, /v1/models, /v1/chat/completions) onto a server base URL, preserving any
+    query string and avoiding /v1/health or /v1/v1/... when base already ends in /v1."""
+    u = urlsplit(base)
+    p = u.path.rstrip("/")
+    if p.endswith("/v1") and (suffix.startswith("/v1/") or suffix == "/health"):
+        p = p[:-3]
+    return urlunsplit((u.scheme, u.netloc, p + suffix, u.query, ""))
+
+
+MEDIA_PART_KEYS = ("image_url", "audio_url", "video_url", "input_audio", "input_image", "input_video", "file")
+
+
+def _bad_media_url(value):
+    """True when value is a media URL string that is not an inline data: URL."""
+    return isinstance(value, str) and not value.lstrip().lower().startswith("data:")
+
+
+def _has_external_media_url(body):
+    """Inspect OpenAI chat messages content parts for non-data: media URLs (image_url, audio_url, video_url,
+    input_audio, etc.) to prevent SSRF via the upstream vLLM chat server."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            ptype = part.get("type")
+            if isinstance(ptype, str) and (ptype.endswith("_url") or ptype in ("image", "audio", "video", "input_audio")):
+                if _bad_media_url(part.get("url")):
+                    return True
+            for key in MEDIA_PART_KEYS:
+                if key not in part:
+                    continue
+                val = part[key]
+                if isinstance(val, str):
+                    if key != "input_audio" and _bad_media_url(val):
+                        return True
+                elif isinstance(val, dict):
+                    if _bad_media_url(val.get("url")) or _bad_media_url(val.get("audio_url")):
+                        return True
+                    data = val.get("data")
+                    if isinstance(data, str) and "://" in data and _bad_media_url(data):
+                        return True
+    return False
+
+
+def _prepare_proxy_body(raw, served_model):
+    """Validate and rewrite a chat completion request body -> (content_bytes, error_message)."""
+    try:
+        check_values(raw)
+        body = json.loads(raw)
+        if not isinstance(body, dict):
+            return None, "the request body must be a JSON object"
+        if _has_external_media_url(body):
+            return None, "external media URLs are not allowed in chat messages; send inline data: URLs instead"
+        content = json.dumps(dict(body, model=served_model), ensure_ascii=False, separators=(",", ":"),
+                             allow_nan=False).encode()
+        return content, None
+    except (RequestError, ValueError, RecursionError):
+        return None, "the request body must be a JSON object"
+
+
 def error(message, kind, status, headers=None):
     """A chat route's own error, in OpenAI's shape (an error of the chat server passes through as it gave it)."""
     return JSONResponse({"error": {"message": message, "type": kind, "param": None, "code": status}},
@@ -203,6 +275,7 @@ class ChatSidecar:
                  log="basal-chat-vllm.log", http=None):
         self.model, self.name, self.max_requests, self.log = model, name, max_requests, log
         self.proc, self.log_file, self.ready, self.inflight = None, None, False, 0
+        self._closed = False
         self.http = http  # (an httpx.AsyncClient; made on the first request, in the server's event loop)
         self.key = None  # (the started server's key: sent with every request basal-serve makes to it)
         self.probe, self.probed = None, -PROBE_S  # (--chat-url: the GET /health being read, and when it was last asked)
@@ -214,7 +287,11 @@ class ChatSidecar:
             return
         self.spawn_args, self.ports = (python, mem, max_len, extra), []
         self.log_file = open(log, "ab")  # (vLLM's output, of every start; closed with the sidecar)
-        self.spawn()
+        try:
+            self.spawn()
+        except BaseException:
+            self.close()
+            raise
         atexit.register(self.close)
         on_hard_exit(self.kill)
 
@@ -242,16 +319,18 @@ class ChatSidecar:
         self.proc = subprocess.Popen(command(self.model, self.name, port, python, mem, max_len, extra),
                                      stdout=self.log_file, stderr=subprocess.STDOUT, env=env,
                                      start_new_session=hasattr(os, "killpg"), preexec_fn=_death_signal())
+        self._closed = False
 
     @classmethod
     def start(cls, a, model_dir=None):
         """--chat sidecar's server from basal-serve's arguments, ready (SystemExit when it does not start)."""
+        from .ui import redact
         model = chat_model(a, model_dir)
         name = served_name(model, a.chat_name) if model is not None else a.chat_name
         chat = cls(model, name, a.chat_url, a.chat_python, a.chat_gpu_memory, a.chat_max_len, a.chat_vllm_args,
                    a.chat_max_requests, a.chat_log)
         chat.wait_ready()
-        print(f"basal: chat at POST {ROUTE} from {chat.url}, model {name}"
+        print(f"basal: chat at POST {ROUTE} from {redact('url', chat.url)}, model {name}"
               + (" (a running server)" if a.chat_url else f", {a.chat_gpu_memory:g} of the GPU's memory"), flush=True)
         return chat
 
@@ -260,6 +339,7 @@ class ChatSidecar:
         port: one that exits because another process had the port ("address already in use"), or a port whose server
         does not list the chat model in GET /v1/models with this start's key, is a port taken by another process, and
         the chat server is started again on another port, PORT_TRIES ports in all."""
+        from .ui import redact
         t0 = time.time()
         while time.time() - t0 < timeout:
             if self.proc is not None and self.proc.poll() is not None:
@@ -269,9 +349,11 @@ class ChatSidecar:
                     t0 = time.time()
                     continue
                 tail = out.splitlines()[-15:]
-                raise SystemExit(f"basal chat: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
+                code = self.proc.returncode
+                self.close()
+                raise SystemExit(f"basal chat: the vLLM server exited ({code}):\n" + "\n".join(tail))
             try:
-                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
+                if httpx.get(_join_url(self.url, "/health"), timeout=5, trust_env=self.trust_env,
                              **env_certs(self.url)).status_code == 200:
                     mine = True if self.proc is None else self.ours()
                     if mine:
@@ -284,7 +366,9 @@ class ChatSidecar:
             except httpx.HTTPError:
                 pass
             time.sleep(READY_POLL_S)
-        raise SystemExit(f"basal chat: the chat server at {self.url} was not ready in {timeout}s (log: {self.log})")
+        self.close()
+        raise SystemExit(f"basal chat: the chat server at {redact('url', self.url)} was not ready in {timeout}s "
+                         f"(log: {self.log})")
 
     def ours(self):
         """Whether the server on the chat server's port is the one started here: its GET /v1/models, asked with this
@@ -292,10 +376,11 @@ class ChatSidecar:
         does not answer (asked again: a server that keeps the port without answering makes the one started here exit,
         "address already in use"). Asked first without the key, which the server started here answers 401: one that
         answers otherwise is another (an open server listing the same name was taken for it, and was sent the key)."""
+        models_url = _join_url(self.url, "/v1/models")
         try:
-            if httpx.get(self.url + "/v1/models", timeout=5, trust_env=False).status_code != 401:
+            if httpx.get(models_url, timeout=5, trust_env=False).status_code != 401:
                 return False
-            r = httpx.get(self.url + "/v1/models", timeout=5, trust_env=False, headers=self.auth())
+            r = httpx.get(models_url, timeout=5, trust_env=False, headers=self.auth())
         except httpx.HTTPError:
             return None
         try:
@@ -313,6 +398,7 @@ class ChatSidecar:
         except subprocess.TimeoutExpired:
             pass
         if len(self.ports) >= PORT_TRIES:
+            self.close()
             raise SystemExit(f"basal chat: another process took the port given to the vLLM server each of {PORT_TRIES} "
                              f"times (127.0.0.1 ports {', '.join(map(str, self.ports))}): find what keeps taking new "
                              f"ports on 127.0.0.1, or start the chat server yourself and give --chat-url (log: "
@@ -337,18 +423,23 @@ class ChatSidecar:
     def close(self):
         """The chat server's process group ends (SIGTERM, then SIGKILL after 30 s for whatever of it is left: vLLM's
         engine and GPU workers outlived a SIGKILL of the server alone)."""
-        if self.proc is not None:
-            if self.proc.poll() is None:
-                end_group(self.proc)
+        self.ready = False
+        if self.proc is not None and not getattr(self, "_closed", False):
+            try:
+                if self.proc.poll() is None:
+                    end_group(self.proc)
+                    try:
+                        self.proc.wait(30)
+                    except subprocess.TimeoutExpired:
+                        pass
+                end_group(self.proc, hard=True)
                 try:
-                    self.proc.wait(30)
+                    self.proc.wait(5)
                 except subprocess.TimeoutExpired:
                     pass
-            end_group(self.proc, hard=True)
-            try:
-                self.proc.wait(5)
-            except subprocess.TimeoutExpired:
+            except (AttributeError, TypeError):
                 pass
+            self._closed = True
         if self.log_file is not None:
             self.log_file.close()
             self.log_file = None
@@ -363,8 +454,12 @@ class ChatSidecar:
     def kill(self):
         """SIGKILL to the chat server's process group, without waiting: before basal-serve ends without its exit
         handlers (signals.hard_exit), so that a restarted server finds the GPU memory free."""
-        if self.proc is not None:
-            end_group(self.proc, hard=True)
+        if self.proc is not None and not getattr(self, "_closed", False):
+            try:
+                end_group(self.proc, hard=True)
+            except (AttributeError, TypeError):
+                pass
+            self._closed = True
 
     def alive(self):
         return self.ready and (self.proc is None or self.proc.poll() is None)
@@ -392,7 +487,7 @@ class ChatSidecar:
 
     async def _read_health(self):
         try:
-            r = await self.client().get(self.url + "/health", timeout=PROBE_TIMEOUT_S, headers=self.auth())
+            r = await self.client().get(_join_url(self.url, "/health"), timeout=PROBE_TIMEOUT_S, headers=self.auth())
             self.ready = r.status_code == 200
         except httpx.HTTPError:
             self.ready = False
@@ -415,8 +510,7 @@ class ChatSidecar:
         that leaves before the chat server answers (a generation that is not streamed) cancels the request there."""
         if not self.alive():
             self.check()  # (--chat-url: read its /health again, so that a server back up is found)
-            return error("the chat server is not running" + (f" (log: {self.log})" if self.proc else ""),
-                         "server_error", 503, {"Retry-After": "5"})
+            return error("the chat server is not running", "server_error", 503, {"Retry-After": "5"})
         if self.inflight >= self.max_requests:
             return error(f"{self.max_requests} chat requests in flight (--chat-max-requests): try again", "server_error",
                          503, {"Retry-After": "1"})
@@ -427,17 +521,14 @@ class ChatSidecar:
                 raw = await request.body()
             except ClientDisconnect:  # (the client left while sending it)
                 return JSONResponse(*CLIENT_GONE)
-            try:
-                body = json.loads(raw)
-                # (as httpx would write it, but here, where a body it cannot write is the client's 400, not a 500)
-                content = json.dumps(dict(body, model=self.name), ensure_ascii=False, separators=(",", ":"),
-                                     allow_nan=False).encode() if isinstance(body, dict) else None
-            except (ValueError, RecursionError):  # (not JSON, NaN / Infinity, a lone surrogate, nested too deeply)
-                content = None
+            if len(raw) > BIG_BODY:
+                content, err_msg = await asyncio.to_thread(_prepare_proxy_body, raw, self.name)
+            else:
+                content, err_msg = _prepare_proxy_body(raw, self.name)
             if content is None:
-                return error("the request body must be a JSON object", "invalid_request_error", 400)
+                return error(err_msg or "the request body must be a JSON object", "invalid_request_error", 400)
             # (identity: the chunks are relayed as they come, so the chat server is asked not to compress them)
-            req = self.client().build_request("POST", self.url + ROUTE, content=content,
+            req = self.client().build_request("POST", _join_url(self.url, ROUTE), content=content,
                                               headers={"accept": request.headers.get("accept", "*/*"),
                                                        "accept-encoding": "identity",
                                                        "content-type": "application/json", **self.auth()})
