@@ -166,3 +166,96 @@ def test_lanes_graphs_replayed_at_once_give_their_own_answers():
     torch.cuda.synchronize()
     for g, x in zip(graphs, want):
         assert torch.equal(g[-1], x)
+
+
+class Pool:
+    """torch's CUDA stream pool, as c10 hands it out: 32 streams per device, round robin."""
+
+    def __init__(self):
+        self.n = 0
+        outer = self
+
+        class Stream:
+            def __init__(self, device=None, priority=0):
+                self.cuda_stream = 0x1000 + outer.n % 32
+                outer.n += 1
+        self.Stream = Stream
+
+
+def lanes_over_a_pool(monkeypatch, n, draws, looped=False):
+    """n - 1 lanes of a stub engine whose warm-up draws `draws` streams from the pool (its side stream; compiles and
+    autotuning draw others); torch.cuda.graph's default capture stream is the pool's first."""
+    pool = Pool()
+    monkeypatch.setattr(torch.cuda, "Stream", pool.Stream)
+    monkeypatch.setattr(torch.cuda, "graph_pool_handle", object)
+    monkeypatch.setattr(torch.cuda.graph, "default_capture_stream", pool.Stream())
+    warmed = []
+
+    def warm(self):
+        warmed.append(self)
+        for _ in range(draws):
+            torch.cuda.Stream()
+    monkeypatch.setattr(Engine, "warm", warm, raising=False)
+    monkeypatch.setattr(Engine, "_kv_buffers", lambda self: None, raising=False)
+    base = Engine(dev="cuda")
+    if looped:
+        base.varloop_graph = object()
+    lanes = [base] + [base.lane() for _ in range(n - 1)]
+    return lanes, warmed
+
+
+@pytest.mark.parametrize("n, draws", [(3, 30), (12, 1)])
+def test_lanes_capture_and_run_on_streams_no_other_lane_uses(monkeypatch, n, draws):
+    """torch.cuda.Stream draws from a pool of 32 streams, round robin: lanes drawn after 32 other draws got a stream
+    another lane captured on (the first backend's, torch.cuda.graph's default, too), and shared its cuBLAS workspace
+    again. Every lane now captures on a stream of its own, and runs on another of its own."""
+    lanes, _ = lanes_over_a_pool(monkeypatch, n, draws)
+    capture = [torch.cuda.graph.default_capture_stream] + [x._capture_stream for x in lanes[1:]]
+    own = [x.stream for x in lanes]
+    handles = [x.cuda_stream for x in capture + own]
+    assert len(set(handles)) == len(handles) == 2 * n
+
+
+def test_more_lanes_than_the_pool_holds_are_refused(monkeypatch):
+    with pytest.raises(ValueError, match="serve fewer lanes"):
+        lanes_over_a_pool(monkeypatch, 17, 1)
+
+
+def test_a_looped_gemma4_lane_is_not_warmed_up(monkeypatch):
+    """GraphBackend.__init__ does not warm up a looped Gemma 4 model (its single-prompt units run forward_with_exit
+    eagerly, which a capture cannot hold); lane() warmed up every lane, and so tried to capture it."""
+    lanes, warmed = lanes_over_a_pool(monkeypatch, 3, 1, looped=True)
+    assert warmed == [] and all(x.frozen for x in lanes)
+    lanes, warmed = lanes_over_a_pool(monkeypatch, 3, 1)
+    assert warmed == lanes[1:]
+
+
+def test_lanes_count_a_shared_looped_graphs_exits_exactly():
+    """The lanes share their backend's looped graph and count its exits (VARLOOP_EXIT_STATS_FILE) from their own
+    threads; `totals[k] += n` could lose counts between the read and the write. _count_exits holds one lock."""
+    from basal.varloop_graph import _count_exits
+
+    class Slow(dict):  # (a read that lets another thread run before the write)
+        def __getitem__(self, k):
+            time.sleep(0.0005)
+            return dict.__getitem__(self, k)
+    totals = Slow(exited=0, deep=0, calls=0)
+
+    def count():
+        for _ in range(50):
+            _count_exits(totals, 2, 1)
+    threads = [threading.Thread(target=count) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert dict(totals) == {"exited": 400, "deep": 200, "calls": 200}
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA streams")
+def test_torch_hands_its_streams_out_again_and_lanes_keep_their_own_cuda():
+    """On a GPU: torch.cuda.Stream repeats its pool's streams, and _own_stream still gives each lane its own."""
+    assert len({torch.cuda.Stream().cuda_stream for _ in range(64)}) < 64
+    e = Engine(dev="cuda")
+    own = [e._own_stream().cuda_stream for _ in range(12)]
+    assert len(set(own)) == 12

@@ -782,9 +782,7 @@ class VarLoopLlamaGraph:
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
                 "mode": "core_gate",
             }
-            self.exit_totals["exited"] += n_exit
-            self.exit_totals["deep"] += n_deep
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, n_exit, n_deep)
             if n_deep == 0:
                 h_final_core, coda_passes = h_core, 1
             elif n_deep == B:
@@ -840,9 +838,7 @@ class VarLoopLlamaGraph:
             "mean_passes": ((B - n_deep) * 1 + n_deep * T) / max(1, B),
             "mode": "coda_lens",
         }
-        self.exit_totals["exited"] += B - n_deep
-        self.exit_totals["deep"] += n_deep
-        self.exit_totals["calls"] += 1
+        _count_exits(self.exit_totals, B - n_deep, n_deep)
         if n_deep == 0:
             return h1, p1, passes_used
 
@@ -924,9 +920,7 @@ class VarLoopLlamaGraph:
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, N),
                 "mode": "core_gate",
             }
-            self.exit_totals["exited"] += n_exit
-            self.exit_totals["deep"] += n_deep
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, n_exit, n_deep)
             if n_deep == 0:
                 h_ro = self._run_coda(h_core, 1, cos, sin, meta_all, meta_ro, None, None, ro[None], tw,
                                       step, last_kv, last_ro, None)[0]
@@ -1096,9 +1090,7 @@ class VarLoopLlamaGraph:
             "mean_passes": ((N - n_deep) * 1 + n_deep * T) / max(1, N),
             "mode": "coda_lens",
         }
-        self.exit_totals["exited"] += N - n_deep
-        self.exit_totals["deep"] += n_deep
-        self.exit_totals["calls"] += 1
+        _count_exits(self.exit_totals, N - n_deep, n_deep)
         if n_deep == 0:
             return h1, p1, passes_used
 
@@ -1289,13 +1281,26 @@ def _postcoda_clean_cd(h_deep, h_p1, omega: float, thresh: float = 8.0):
     return out.to(h_deep.dtype)
 
 
+_EXITS = _threading.Lock()
+
+
+def _count_exits(totals, exited, deep):
+    """exit_totals += one call's exits, under one lock: the lanes of --lanes share their backend's looped graph and
+    count from their own threads, where `totals[k] += n` lost counts (VARLOOP_EXIT_STATS_FILE)."""
+    with _EXITS:
+        totals["exited"] += exited
+        totals["deep"] += deep
+        totals["calls"] += 1
+
+
 def _dump_exit_stats(graph_obj):
     sf = getattr(getattr(graph_obj, "rt_cfg", None), "exit_stats_file", "")
     if not sf:
         return
     try:
         dev = graph_obj.lm.norm.weight.device
-        payload = dict(graph_obj.exit_totals)
+        with _EXITS:
+            payload = dict(graph_obj.exit_totals)
         payload["u1_a16_stats"] = getattr(graph_obj, "u1_a16_stats", None)
         if dev.type == "cuda":
             payload["gpu_alloc_bytes"] = int(torch.cuda.memory_allocated(dev))
@@ -2760,9 +2765,7 @@ class VarLoopGemma4Graph:
             n_d = int(need_d.sum().item())
             p_used = torch.ones(B_ws, dtype=torch.long, device=ids.device)
             self.last_exit_stats = {"exited": B_ws - n_d, "deep": n_d, "mean_passes": ((B_ws - n_d) + n_d * T) / max(1, B_ws), "mode": "core_gate_workset" if ws_use_gate else "workset_guard"}
-            self.exit_totals["exited"] += B_ws - n_d
-            self.exit_totals["deep"] += n_d
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, B_ws - n_d, n_d)
             if n_d == 0:
                 hc_out = hc1_ws
                 for ii in range(lc.n_coda):
@@ -2938,9 +2941,7 @@ class VarLoopGemma4Graph:
                 "mean_passes": (n_exit * 1 + n_deep * T) / max(1, B),
                 "mode": "core_gate" if ws_use_gate else "full_guard",
             }
-            self.exit_totals["exited"] += n_exit
-            self.exit_totals["deep"] += n_deep
-            self.exit_totals["calls"] += 1
+            _count_exits(self.exit_totals, n_exit, n_deep)
             if n_deep == 0:
                 h_cd = h_core
                 for i in range(lc.n_coda):
@@ -3065,9 +3066,7 @@ class VarLoopGemma4Graph:
             "mean_passes": ((B - n_deep) * 1 + n_deep * T) / max(1, B),
             "mode": "coda_lens",
         }
-        self.exit_totals["exited"] += B - n_deep
-        self.exit_totals["deep"] += n_deep
-        self.exit_totals["calls"] += 1
+        _count_exits(self.exit_totals, B - n_deep, n_deep)
         if n_deep == 0:
             _dump_exit_stats(self)
             return h1, p1, passes_used

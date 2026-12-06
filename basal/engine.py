@@ -2246,6 +2246,7 @@ class GraphBackend(EagerBackend):
     cold_retries = 0              # warm(): of those, the captures that failed and were warmed up after all
     COLD_CAPTURE = True           # capture shapes past a family's first ones without a warm-up call (_needs_warm_up)
     stream = None                 # a lane's own CUDA stream (lane(); None: every thread's current stream)
+    _lane_streams = None          # the CUDA streams the lanes capture and run on, kept apart (_own_stream)
     _is_lane = False              # a copy made by lane() (it keeps its backend's one_forward)
     frozen = False                # a serving lane: a graph missing at run time runs eagerly instead of being captured
     capture_blocker = None        # why the looped Gemma 4 forwards read on the host (no capture: they run eagerly)
@@ -2951,14 +2952,32 @@ class GraphBackend(EagerBackend):
         # the stream it was captured on; on torch.cuda.graph's one default capture stream every lane's GEMMs shared
         # one workspace, so lanes replayed at once overwrote each other's partial sums (wrong answers on an H100, and
         # split-K kernels waiting forever on another lane's flags)
-        new._capture_stream = torch.cuda.Stream(self.dev)
+        new._capture_stream = self._own_stream()
         new._kv_buffers()
-        new.warm()
+        if not (new.varloop_graph is not None and new.llama is None):  # (as __init__: a looped Gemma 4 model's
+            new.warm()  # single-prompt units run forward_with_exit eagerly, and it captures nothing at start-up)
         self.frozen = new.frozen = True
-        new.stream = torch.cuda.Stream(self.dev)
+        new.stream = self._own_stream()
         if self.stream is None:
-            self.stream = torch.cuda.Stream(self.dev)
+            self.stream = self._own_stream()
         return new
+
+    def _own_stream(self):
+        """A CUDA stream for a lane that no other lane captures or runs on. torch.cuda.Stream draws from torch's pool
+        of 32 streams per device, round robin: after 32 draws (the lanes' and anyone else's) it hands out a stream
+        again, and two lanes captured on one stream would share its cuBLAS workspace once more (lane()). The capture
+        streams and the lanes' own streams are kept apart here, torch.cuda.graph's default (the first backend's
+        captures) included."""
+        if self._lane_streams is None:
+            first = [torch.cuda.graph.default_capture_stream, getattr(self, "_capture_stream", None), self.stream]
+            self._lane_streams = {x.cuda_stream for x in first if x is not None}
+        for _ in range(32):
+            st = torch.cuda.Stream(self.dev)
+            if st.cuda_stream not in self._lane_streams:
+                self._lane_streams.add(st.cuda_stream)
+                return st
+        raise ValueError(f"--lanes: torch's pool of 32 CUDA streams has none left that another lane does not use "
+                         f"({len(self._lane_streams)} in use); serve fewer lanes")
 
     def _lane_copy(self):
         """The copy lane() starts from: the weights, tokenizer, compiled forwards and grid shared; its own graphs, lock
