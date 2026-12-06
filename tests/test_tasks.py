@@ -518,3 +518,36 @@ def test_sole_header_span_offers_missing_as_second_decision():
     spans, q = span_question({"regions": [(0,len(state))], "lang": "en", "pre": ""}, "due_date", {}, state, "L0")
     assert spans == [(0, len(state))]
     assert list(q["criteria"]) == ["S0", MISSING]
+
+
+@pytest.mark.parametrize("q", [{"type": "classify", "labels": ["a", "b"], "max_error": [5, -1]},
+                               {"type": "classify", "labels": ["a", "b"], "max_error": True},
+                               {"type": "verify", "claims": ["c"], "max_error": "nan"},
+                               {"type": "extract", "schema": {"type": "string"}, "max_error": [0.05, 10 ** 400]}])
+def test_a_task_max_error_outside_0_1_is_refused(q):
+    """A task's max_error of 5 or -1 (or true, "nan", a number beyond a float) was taken, and certified nothing; a
+    decision question refuses such a max_error already."""
+    with pytest.raises(ValueError, match="max_error must be a number between 0 and 1"):
+        tasks.expand({"state": "Invoice 12\nTotal 5 EUR", "questions": {"x": q}})
+    ok = dict(q, max_error=[0.01, 0.05])
+    assert tasks.expand({"state": "Invoice 12\nTotal 5 EUR", "questions": {"x": ok}})[1]["x"]["risks"] == [0.01, 0.05]
+
+
+@pytest.mark.parametrize("total, lang, value, ambiguous", [("2.500", "en", 2.5, True), ("2.500", "pl", 2500, True),
+                                                           ("2,500", "en", 2500, True), ("2,500.50", "en", 2500.5, False),
+                                                           ("120.50", "en", 120.5, False), ("0.500", "pl", 0.5, False)])
+def test_a_number_whose_separator_the_language_decided_is_marked_and_not_automated(total, lang, value, ambiguous):
+    """"2.500" is 2500 in a Polish question and 2.5 in an English one: the value came back with nothing saying so,
+    and could be automated. It is marked "ambiguous_separator" and never automated; an unambiguous number as before."""
+    state = f"Invoice no: FV/12\nTotal: {total} EUR"
+
+    def pref(s, o):  # (the line of the total, then exactly its number, in either language's prompt)
+        return 9 if o == total else 5 if "Total" in o else 1
+    srv = FakeServer(by_text(pref))
+    srv.cal = dict(srv.cal or {}, task_thresholds={"extract": {"0.05": 0.1}})
+    schema = {"type": "object", "properties": {"total": {"type": "number"}}}
+    x = run(srv, {"state": state, "lang": lang, "questions": {"x": {"type": "extract", "schema": schema,
+                                                                     "max_error": 0.05}}})["answers"]["x"]
+    f = x["fields"]["total"]
+    assert x["data"] == {"total": value} and f.get("ambiguous_separator", False) is ambiguous
+    assert f["automated"] == {"0.05": not ambiguous}, f

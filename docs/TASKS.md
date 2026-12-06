@@ -128,12 +128,14 @@ same answer there reads `"automated": {"0.01": null, "0.05": true}`.)
   (a `choice` over the line's candidate spans: the parts between separators, the part after a colon, and runs of
   words). A value is therefore always exact text of the document, with `start` / `end` character offsets. Numbers are
   parsed from the span (`1 234,56` and `1,234.56`; `2.500` is 2500 in a Polish question and 2.5 in an English one;
-  `1, 2` is the number 1; integers stay exact). All fields of a request are answered in two packed rounds.
+  `1, 2` is the number 1; integers stay exact). A number that the question's language decided that way (one `.` or
+  `,` before three digits) carries `"ambiguous_separator": true`. All fields of a request are answered in two packed
+  rounds.
 - `confidence` of a text field = P(line) × P(span); each factor is a calibrated decision.
 - `automated[max_error]` per field (2.2), with a threshold certified for `extract` (fitted on the fields of your
   labelled extract questions, see [CALIBRATION.md](CALIBRATION.md#tasks-classify-verify-extract)); `null` without one
-  and for arrays of enum values; `false` for a number that does not parse. `max_error` sets the rates, as for
-  `classify`.
+  and for arrays of enum values; `false` for a number that does not parse or has `ambiguous_separator`. `max_error`
+  sets the rates, as for `classify`: numbers between 0 and 1 (others are refused, 422).
 - List fields (3.0, **experimental**; below, with their measured accuracy): arrays of strings, numbers or objects,
   such as the lines of an invoice or an order.
 - Not supported yet: text fields and list fields from images (enum and boolean fields work with media).

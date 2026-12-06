@@ -68,9 +68,21 @@ def is_task(q):
     return isinstance(q, dict) and q.get("type") in TASKS
 
 
-def _risks(q):
+def _risks(q, name="?"):
+    """A task question's max_error (a number or a list of them, default RISKS) -> the list; each must be a number
+    between 0 and 1, as a decision question's (5 or -1 was taken, and certified nothing)."""
     r = q.get("max_error", list(RISKS))
-    return [float(x) for x in (r if isinstance(r, list) else [r])]
+    out = []
+    for x in (r if isinstance(r, list) else [r]):
+        try:
+            v = None if isinstance(x, bool) else float(x)
+        except (TypeError, ValueError, OverflowError):
+            v = None
+        if v is None or not 0 < v < 1:
+            raise ValueError(f"question {name!r}: max_error must be a number between 0 and 1 (or a list of them), "
+                             f"got {json.dumps(r)}")
+        out.append(v)
+    return out
 
 
 def _labels(spec, name):
@@ -472,6 +484,14 @@ NUM = re.compile(r"[-+]?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*")
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
 
 
+def ambiguous_separator(text, integer=False):
+    """Whether parse_number reads the span as another number in Polish than in English: one "." or "," before three
+    digits (1.234, 1,234), a thousands separator in one language and the decimal point in the other. The question's
+    language decides the value; the answer marks it (ambiguous_separator) and never automates it."""
+    pl, en = parse_number(text, integer, "pl"), parse_number(text, integer, "en")
+    return pl is not None and en is not None and pl != en
+
+
 def parse_number(text, integer=False, lang=None):
     """One numeric value in a source span, allowing units and validated thousands groups."""
     text = (text or "").replace("\u2212", "-")
@@ -551,7 +571,7 @@ def expand(body, max_options=255):
             if multi:
                 spec.update({k: q[k] for k in ("threshold", "min", "max", "objective") if k in q})
             sub["labels"] = spec
-            plans[name] = dict(type=t, multi=multi, risks=_risks(q))
+            plans[name] = dict(type=t, multi=multi, risks=_risks(q, name))
         elif t == "verify":
             claims = q.get("claims")
             claims = {str(i): c for i, c in enumerate(claims)} if isinstance(claims, list) else claims
@@ -567,7 +587,7 @@ def expand(body, max_options=255):
                     sub[f"c{SEP}{k}"] = {"type": "choice", "instructions": pre + w["verify"].format(claim=c),
                                          "criteria": {"supported": w["supported"], "contradicted": w["contradicted"],
                                                       "not_stated": w["not_stated"]}, "option_keys": "hide"}
-            plans[name] = dict(type=t, keys=list(claims), binary=binary, risks=_risks(q))
+            plans[name] = dict(type=t, keys=list(claims), binary=binary, risks=_risks(q, name))
         elif t == "compress":
             if not text:
                 raise ValueError(f"question {name!r}: compress needs a text state")
@@ -642,7 +662,7 @@ def expand(body, max_options=255):
                     crit[MISSING] = w["missing"]
                     sub[f"f{SEP}{path}"] = {"type": "choice", "criteria": crit, "option_keys": "hide",
                                             "instructions": pre + w["line"].format(field=f)}
-            plans[name] = dict(type=t, fields=fields, lang=lang, pre=pre, regions=regions, risks=_risks(q),
+            plans[name] = dict(type=t, fields=fields, lang=lang, pre=pre, regions=regions, risks=_risks(q, name),
                                keys=field_keys(q.get("schema") or {}))
             if regions and any(len(" ".join(text[a:b].split())) > 400 for a, b in regions):
                 plans[name]["partial_candidates"] = True
@@ -698,6 +718,8 @@ def _item_value(name, x, j, k, kind, spec, cands, second, state, lang):
         f["value"] = parse_number(txt, kind == "integer", lang)
         if f["value"] is None:
             f["error"] = f"not a {kind}"
+        elif ambiguous_separator(txt, kind == "integer"):
+            f["ambiguous_separator"] = True
     return f
 
 
@@ -835,10 +857,12 @@ def finish(out, body, plans, cal, second=None):
                                 f["value"] = parse_number(txt, kind == "integer", p["lang"])
                                 if f["value"] is None:
                                     f["error"] = f"not a {kind}"
+                                elif ambiguous_separator(txt, kind == "integer"):
+                                    f["ambiguous_separator"] = True
                             else:
                                 f["value"] = txt
-                if "error" in f:  # a number that does not parse is never used without review
-                    f["automated"] = {str(r): False for r in p["risks"]}
+                if "error" in f or f.get("ambiguous_separator"):  # a number that does not parse, or whose separator
+                    f["automated"] = {str(r): False for r in p["risks"]}  # the language decided: never without review
                 elif kind == "enum_list":  # a label set has no certified threshold
                     f["automated"] = {str(r): None for r in p["risks"]}
                 else:
