@@ -38,6 +38,12 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 - **`--mode tpu` in bf16:** every RMSNorm rounds to bf16 as transformers does, so bf16 answers on TPU move by rounding; fp32 is unchanged.
 - **Security:** an Origin check on every bind refuses cross-site browser requests that change state (403), and basal-serve warns at start-up when it listens on a network address without `--api-keys`. The default `--host` is unchanged.
 - **`basal-run`:** it refuses to start when a file it would write is its input (also through a symlink or hard link), and takes a lock per output, so a second run on the same output stops before it writes anything.
+- **MLX and Metal on Apple Silicon:** on M3 and later Macs, `--mlx-forward metal` now computes the attention of requests packed into one engine call of 1,025 to 2,048 tokens as M1 and M2 Macs do, so those answers move in the last bits. Short suffix rows that MLX read with unfused bf16 attention now take MLX's full attention kernel, or basal's zero-copy kernel on the Metal forward; no request basal-serve builds reaches that case.
+- **Grouped calibration:** new basal-calibrate runs assume that the errors within a group are fully correlated, so one more error never certifies more. Such runs certify the same levels or fewer; decisions whose errors are independent need a `group` of their own per question. The shipped calibration files are unchanged.
+- **Decision provenance:** every `--log-decisions` line carries a `request_key` and the server's signature, and basal-feedback joins a label only to the request it was given for, on the weights and settings it was given on.
+- **Prepared kernels of a local model folder:** `--prepared auto` loads them only with `BASAL_PREPARED_LOCAL=1` or `--prepared <dir>`, since compiled kernels run as code. Models served by their Hugging Face id are unchanged.
+- **Requests and shutdown:** a request body that has not arrived within `--body-timeout` (default 60 s) answers 408 and gives its place back; the new `--shutdown-timeout` (default 25 s) bounds the wait for requests in flight, and SIGHUP stops basal-serve as SIGTERM does. Malformed values that gave HTTP 500 get a 422, and out-of-range flags are refused at start-up.
+- **basal-router:** a replica that refuses a connection no longer costs a 502 (another ready replica takes the request), and `--ui on` can no longer be locked by one client's new key headers.
 
 ## Upgrading from 3.0.3
 
@@ -46,6 +52,10 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 - **`--state-cache-dir` state files are computed again once:** their signature now covers more settings.
 - **HTTP 500 bodies carry a request id** ("internal server error (request id …)") instead of the error's text. The server's log keeps the text and the traceback, with the request id.
 - **`basal-bench --modes mlx` on a two-way model** (such as basal-3.0-mini-MLX-8bit) needs `--mlx-forward metal`.
+- **`--log-decisions`:** a task request's `request_sha256` is now the key of the request as sent, so it differs from 3.0.3's for the same task request, and basal-feedback counts the lines written before 3.0.5 as another serving configuration.
+- **A local model folder that ships prepared kernels** compiles at its first start, as with `--prepared off`, unless you set `BASAL_PREPARED_LOCAL=1` or pass `--prepared <dir>`.
+- **`--adapter` on a basal-cortex model** serves without the early exit after the first pass: the core gate head was fitted on the base model.
+- **The `media` extra** requires Pillow 12.2 or later.
 - **Some configurations that ran wrongly are refused at start-up,** each with what to use instead ([WHATS_NEW](WHATS_NEW.md#refused-at-start-up)).
 
 ## Launch models

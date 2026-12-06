@@ -154,6 +154,23 @@ Each line names the engine and the condition: most of these answers were wrong, 
 - `--mlx-forward metal` (Apple Silicon, Llama / Bielik models): requests packed into one engine call of 1,025 to 2,048
   tokens with two or more groups got wrong answers at random, from a data race in the Metal attention kernel there
   since the Metal forward shipped in 3.0.3. They now get the right ones; answers that were right keep their bits.
+- `--mode mlx` with the mlx-lm or basal forward (`--mlx-forward mlx-lm`, the default, or `basal`), basal-1.x and 2.x
+  models in bf16, 8 or 4 bits: a request whose prompts all end at most 8 tokens after the part they share, where that
+  length times the query heads per KV head is over 32 (basal-1.5 and 2.0 mini: 6 to 8 tokens; the 4.5B models: 5 to 8;
+  never the 11B models, Gemma 4, Qwen3.5 or float32 weights). MLX read such rows with unfused bf16 attention, so an
+  answer depended on the rows batched with it (up to 0.045 in probability on a test model). They are now read with MLX's
+  full attention kernel (largest change on the test models: 0.030). No request basal-serve builds reaches this case:
+  with every shipped model's chat template, prompts that differ do so at least 14 tokens before their end. Only library
+  callers that pass their own token ids can see the change.
+- `--mlx-forward metal`, the same models (the 3.0 two-way models never take this path): 9 to 16 such rows in a request
+  of more than 1,024 tokens, or over a cached state, are now read with basal's zero-copy kernel. MLX's unfused bf16
+  attention read them before, and answered the same rows up to 0.05 apart in different batches (largest change on the
+  test models: 0.067 in bf16, under 6e-6 in float32; the 11B models are unchanged). No basal-serve request reaches this
+  case either.
+- `--mlx-forward metal` on M3 and later Macs, basal-1.x and 2.x models in bf16 or MLX-quantised weights: when one engine
+  call packs two or more requests into 1,025 to 2,048 tokens, the attention now multiplies float probabilities by V.
+  Those answers move in the last bits and now equal what M1 and M2 Macs compute (largest change on the test models:
+  0.011). Single requests, float32 models and M1 / M2 Macs are unchanged; such calls take 1–2% longer.
 - `--llama-graph on` on CUDA: prompts of one group that begin with different tokens could attend to each other. Such
   a group now reads as the CPU does. The models' templates begin every prompt with the same tokens, so their groups
   have one root and are unchanged.
@@ -180,6 +197,18 @@ Each line names the engine and the condition: most of these answers were wrong, 
   accumulate fully, so the answers move by rounding. The default `--fp8-accum fast` is unchanged.
 - Looped models with W4A16 layers (basal-cortex-1.0-edge; CUDA graph engine): a packed layer gives a row the same
   numbers in a forward of 8 rows or fewer as in a larger one, so answers from short pass-2 forwards can move slightly.
+- `--adapter` on a looped model (basal-cortex 1.0): the model's core gate head, fitted on the base model, is not read,
+  so the early exit after the first pass is off and the answers are those of `--varloop-exit-tau off`. A start-up line
+  says so.
+- A V6/V7 controller layer that updates only the MLP's gate projection, or only its up projection, now has that update
+  applied, with `--merge` on and off (it was dropped). Layers that update both, or neither, answer as before.
+- `--mode eager` with a looped model whose `basal.json` `"bidir_layers"` leaves out the first full-attention layer: the
+  listed layers are read both ways, as `--mode fast` reads them (they were read one way).
+- `--varloop-contrast-omega`: prompts longer than the working set answer the same with and without the early exit, and
+  without a core gate the step is no longer scaled by the gate's probability. `VARLOOP_RICCATI_RHO` damps each token by
+  its own scale, and runs in captured CUDA graphs.
+- `VARLOOP_U1_A16_EMBED=1`: a tied output head reads its code rows from the packed embedding, and the dense copy is
+  freed, so the option saves the memory it was meant to. The code probabilities change for this opt-in setting only.
 - `--mode mlx`: a group of long suffixes (more than 8,192 padded tokens in one batch of up to 16) runs in several
   forwards and needs less memory; its answers can move by rounding.
 - `--mode tpu`, Llama models in bf16: every RMSNorm rounds to bf16 as transformers does, so bf16 answers move by
@@ -187,8 +216,7 @@ Each line names the engine and the condition: most of these answers were wrong, 
 - vLLM, SGLang, Ollama, llama.cpp and GGUF: a reply with none of the option codes, or with a NaN or +inf value, is an
   error (the batch fails with the engine's name) instead of a uniform or NaN answer.
 - `--mode nvfp4`: an infinite or NaN activation gives NaN, as bf16 does, instead of a finite answer.
-- `--state-cache-bits 8` or `4`: keys or values beyond ±65504 are cached saturated instead of making the cached state
-  NaN.
+- `--state-cache-bits 8`: keys or values beyond ±65504 are cached saturated instead of making the cached state NaN.
 - Qwen3.5 on the graph engine with `--state-cache-gb`: when a longer, partly different state is also cached, a request
   continues the cached state it begins with; its answers are a continued state's, which can differ from a full run in
   the last bits.
@@ -207,8 +235,46 @@ Each line names the engine and the condition: most of these answers were wrong, 
   the same request written plainly.
 - The TypeScript client's preset(), guard() and route(), and the Python SDK's with a dict or list state: Polish state
   without diacritics gets the Polish questions and template (the Python SDK failed on such a state).
-- New `basal-calibrate` runs certify less, or at a higher threshold, for a type whose grouped FIT decisions hold
-  exactly one error, so answers abstain more under such a file. The shipped calibration files are unchanged.
+- Option keys `null`, `true` and `false` in a list of options are shown to the model as JSON, as the answer writes them,
+  not as `None`, `True` and `False`; those requests' probabilities can move.
+- `--calibration FILE` (or an adapter's file) fitted on another engine family than the one served: only its temperatures
+  apply, the answers are `unvalidated` and `max_error` automation is off; `--strict-calibration` refuses the file.
+- Models whose longrope RoPE switches factors below `max_position_embeddings` (such as Phi-3.5-mini), in `--mode eager`:
+  each prompt is read as one forward of its own, also in a batch and past 2,048 tokens (slower: one prompt per call);
+  those answers were wrong. Dynamic NTK models on the graph, exit, MPS and Qwen3.5 engines keep their starting
+  frequencies, so a prompt packed beside a longer row reads as it does alone.
+- `--orders auto` with `--reread-image`: an image question that is still uncertain is reread in both option orders (only
+  the first was). `--reread`: a question whose second prompt (the state twice) is over the context keeps its first
+  answer, instead of sending the engine a prompt over its context.
+- `--media on` with a Gemma 3 model: the prompt starts with one BOS, as text prompts do (it had two). Gemma 4 is
+  unchanged.
+- basal-omni with `--media on`: a 16-bit grey PNG or TIFF reaches the model as its picture (the high byte of each
+  pixel), not as a white frame, and one wider than 4096 px is accepted. A 32-bit integer or float TIFF within 0..255
+  decodes as before; a float one within 0..1 is scaled by 255 (it was black), and any other is stretched from its own
+  range to 0..255 (it was white or clipped). 8-bit images are unchanged.
+- `"evidence": true`: a state token of no width (a special token broken by a zero-width space, or a token without
+  offsets) no longer gives an empty or inverted span; the next valid span takes its place.
+- `"facts": "auto"`: VAT lines and money comparisons are exact to the grosz for every amount they state, so the facts
+  text changes only for amounts of 24 or more digits, which were rounded. An amount too long to write to the grosz gives
+  no fact instead of an HTTP 500.
+- `--merge on` with an FP8 checkpoint whose merged projections have different input scales: those layers stay unmerged
+  (they shared the largest scale, which quantised the other projections' inputs at a coarser step). `--merge auto` never
+  merges FP8 checkpoints, and equal scales merge as before.
+- `--llama-graph on` with FP8 weights: the static FP8 RMSNorm and SwiGLU kernels, and the block FP8 SwiGLU kernel, keep
+  a NaN activation NaN, as their torch fallbacks do, instead of giving a finite answer.
+- basal-export-gguf `--systemone`: LM Studio options without a description (`{"value": "approve"}`, `{"label": "low"}`)
+  get basal's prompt, as a System One request with no description does, so the GGUF's template text changes; the prompts
+  of every other request shape are unchanged.
+- basal-navigate trees rebuilt with `--split-long`: a section's text is cut at 300 characters, ending with "…", as a
+  page's is. A heading that ends in `#` keeps it ("Intro to C#"; closing `#`s still need a space before them), so
+  rebuilt trees can show other section titles.
+- New `basal-calibrate` runs on data whose decisions share groups: certificates now assume that the errors within a
+  group are fully correlated (the design effect is the mean group size, whatever the errors), so one more error never
+  certifies more, and the estimated ICC is reported only. Such runs certify the same levels or fewer, so answers abstain
+  more under such a file. Decisions whose errors are independent within a group certify less than before (a 1% target on
+  1,000 documents × 10 fields with independent 0.3% errors: 68.5% of runs certified before, none now): give each
+  question its own `group`. Leaving the field out does not help, as the questions of a line then share its `id` or line
+  number. The shipped calibration files are unchanged.
 
 ### Refused at start-up
 
@@ -222,15 +288,31 @@ Each refusal names what to use instead.
 - `--batches compact` with a looped Gemma 4 model (`--batches auto` or `default`).
 - `--llama-graph on`, and looped Llama models on the graph engine, with a head size other than 16, 32, 64 or 128,
   instead of failing at the first request.
-- `--mode eager` with a looped model whose basal.json sets `"prefix_bidir"` (it read the prefix one way), or whose
-  Coda and Core layers differ in attention type (it failed on shared prefixes). `--mode eager --media on` refuses a
-  looped model at load, after the weights download ("Serve it with --media off").
-- `VARLOOP_WORKSET_CODA=1` (the fixed-pass and early-exit forwards answered differently with it), and
+- `--mode eager` with a looped model whose basal.json sets `"prefix_bidir"` (it read the prefix one way), or whose Coda
+  and Core layers differ in attention type, a Coda longer than its Core included (it failed on shared prefixes; the
+  message names both layers). `--mode eager --media on` refuses a looped model at load, after the weights download
+  ("Serve it with --media off").
+- `VARLOOP_WORKSET_CODA=1` (the fixed-pass and early-exit forwards answered differently with it), `VARLOOP_TAPS=1` (its
+  damping ran only in the working-set passes, so a short prompt answered differently beside a long one), and
   `VARLOOP_CD_REF=prev` in `--mode eager` and for looped Llama models, where it did nothing.
 - `VARLOOP_U1_A16_LAYERS`, or a `u1a16_gauge_meta.json`, that names a layer the model does not have; it was ignored,
   or a negative number packed a layer counted from the end.
-- A malformed `varloop.json`, and a pass-2 LoRA with a missing file, a lora_A without its lora_B or tensors for other
-  layers: the start stops and says what is wrong.
+- A malformed `varloop.json`, a pass-2 LoRA with a missing file, a lora_A without its lora_B or tensors for other
+  layers, and a `varloop_gates.safetensors` or `core_gate_head.safetensors` that does not fit the model: the start stops
+  and names the file, the key and the shapes (a gate file failed mid-request, on pass 2).
+- A looped model whose `"bidir_layers"` lists a sliding-window layer ("list full-attention layers only"), and one whose
+  row FP8 layers take rows wider than 65,536 values, which the kernels were not built for (none of the basal models).
+- A longrope model whose RoPE switches factors below `max_position_embeddings` (such as Phi-3.5-mini), before the
+  weights download, on the CUDA graph and exit engines, `--mode mps`, `--mode gguf` and the Qwen3.5 engines
+  (`--mode eager` reads it). `--mode mlx` refuses every longrope model, and every engine refuses a looped or Gemma 4
+  model with longrope.
+- `--mode mlx` with a model whose `config.json` asks for an MLP activation MLX does not compute (a Llama with
+  `hidden_act` relu or gelu, a Gemma 4 with exact gelu), at load, naming `--mode eager` or `--mode mps`; it served them
+  with SiLU or the tanh GELU. `--mlx-forward metal --strict-calibration` when the only calibration was fitted on another
+  engine, as `--llama-graph on` does.
+- `--mode tpu` with a Llama checkpoint whose activation is not SiLU (`--mode eager`); `--global-attn triton` with
+  float32 weights (`--dtype bfloat16`); `--lanes` with more lanes than torch's stream pool holds; `--mode strix` with a
+  projection of more than 2^31 weights.
 - A ModelOpt FP8 export basal cannot read (no static input scales, or extra tensors such as FP8 key / value cache
   scales) fails with a message naming `--mode vllm` or the bf16 model, instead of a KeyError. The refusals of
   `--fp8-scaling block` and `--mode int8` name every engine that serves them and what to use instead.
@@ -238,7 +320,13 @@ Each refusal names what to use instead.
 - A calibration file (also `--think-calibration`) that is not JSON, not a JSON object, or has option orders that are
   not numbers is named, instead of a traceback; two keys that are the same number are refused.
 - `--wait-ms`, `--batch-window-ms`, `--long-slice-ms`, `--long-share` and `--long-tokens` refuse nan, inf and negative
-  values.
+  values. Out of range, each with the range to give: `--state-cache-gb` below 0 or not finite, `--gpu-memory` outside
+  (0, 1], `--max-len`, `--http-parallel`, `--think-tokens`, `--rank-max-candidates` and `--reread-max-tokens` below 1,
+  `--auto-tau` and `--auto-band` outside 0..1 (or a band given high first), `--port` outside 0..65535,
+  `--state-cache-disk-gb` or `--graph-memory-gb` inf, and the chat and think vLLM servers' memory share and lengths; a
+  `--chat-url` or `--think-url` without http(s) and a host.
+- basal-router: a replica URL without a scheme, a repeated `--route SCRIPT=`, a `--port` among the `--replica-port`
+  range, `--escalate-below` outside (0, 1] or without `--escalate`, and an endless `--fallback-timeout`.
 
 ### Server and API
 
@@ -262,14 +350,17 @@ Each refusal names what to use instead.
 - `basal_state_cache_prefix_hits_total` counts only states that were continued. A state too large for the whole
   `--state-cache-gb` budget counts in `basal_state_cache_evictions_total`.
 - W4A16 caches: one made for other weights is no longer accepted when the change keeps the per-chunk sums (swapped
-  weights, for example), and a cache file with a missing or misshapen entry is packed again for that layer instead of
-  failing at start-up.
+  weights, for example). A cache with a missing, misshapen or damaged entry is repaired once and written to the user
+  cache, a shipped one too (the model folder is never written), instead of failing at start-up or packing the missing
+  layers at every start. A stale shipped cache beside a complete user cache gives one line naming both, not a
+  "repacking" warning at every start. The cache file gets the mode your umask gives a new file, as Hugging Face's cache
+  does (0o644 under the usual umask, as before).
 - `VARLOOP_U1_A16_EMBED=1` starts the CUDA graph engine, and the packed embedding returns the model's dtype.
 - A looped Llama model with row FP8 and `--fp8-bf16-layers 0` serves, with its last layer in bf16; before, every
   request failed.
 - Looped models on a CUDA install of torch without Triton run on the PyTorch reference kernels instead of failing with
   an import error.
-- The W4A16 and 512-wide attention kernels no longer overflow 32-bit offsets on very large outputs or very long
+- The W4A16, 512-wide and Llama attention kernels no longer overflow 32-bit offsets on very large outputs or very long
   contiguous rows.
 - Looped models whose last global Core layer is in the first Core block run WorkSet instead of failing.
 - Long requests on a looped Gemma 4 model no longer allocate an unused L×L mask when the fast kernels are off.
@@ -279,12 +370,16 @@ Each refusal names what to use instead.
 - ModelOpt FP8 checkpoints with `model.safetensors.index.json` load only the shards the index names.
 - `--mode fast-exit` reads `exit_heads/heads.pt` as tensors only, even with `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD` set.
 - `--mode ollama` against an Ollama without log-probabilities says "update Ollama, or serve the GGUF file with --mode
-  gguf or llamacpp" instead of `KeyError: 'logprobs'`. Against Ollama or a llama.cpp server, a read timeout is raised
-  at once instead of the prompt being posted up to 3 more times.
+  gguf or llamacpp", and `--mode llamacpp` against a llama-server without them says what to do, instead of a KeyError.
+  Against Ollama or a llama.cpp server, a read timeout is raised at once instead of the prompt being posted up to 3 more
+  times.
 - `--mode tpu`: warm-up compiles only the buckets up to `--max-len`, so a small `--max-len` starts faster. A truncated
   or damaged weights file is named with "download it again".
-- Media (basal-omni): images open only as JPEG, MPO, PNG, WEBP, GIF, BMP, TIFF, AVIF or HEIF, and audio needs a sample
-  rate of 800 to 384,000 Hz; others get a 422 (the image one lists the accepted formats).
+- Media (basal-omni): images open only as JPEG, MPO, PNG, WEBP, GIF, BMP, TIFF, AVIF or HEIF, and audio only as WAV,
+  FLAC, OGG or MP3, at a sample rate of 800 to 384,000 Hz; others get a 422 (the image one lists the accepted formats).
+  An image with NaN or infinite pixels, a clip with a NaN or infinite sample or one beyond ±2^32, and an EXIF or TIFF
+  directory that cannot be read are a 422; an image whose EXIF is damaged but readable is turned and decoded instead of
+  a server error.
 - `multi` under the default objective refuses a negative or fractional `min` / `max` and a `threshold` outside 0..1,
   as under iou and f1; `threshold: null` means the default.
 - HTTP 422 for duplicate option keys in a list (also keys that are one key of the answer: `1` and `"1"`, `true` and
@@ -297,7 +392,8 @@ Each refusal names what to use instead.
   spaces.
 - `--think auto`: a failed think call keeps readout 1's answer with `"think": {"skipped": "error"}` instead of failing
   the request with HTTP 500. A request runs at most 256 think calls at once, so vLLM may batch readout 2 of a larger
-  request differently, as under any concurrent load.
+  request differently, as under any concurrent load. A rank question's own requests never think, as THINKING.md says,
+  and `usage.output_tokens` and `usage.think_questions` count the reasoning of the request's other questions.
 - `"trace": true`: when a decision rule without a certificate abstains above the certified threshold, the reason names
   the rule.
 - A calibration file written before 3.0 for a local folder is told to be refitted (the message said "other model
@@ -307,6 +403,84 @@ Each refusal names what to use instead.
 - A damaged prepared `manifest.json` is skipped with one line instead of stopping the start.
 - `--adapter` on vLLM or SGLang: a merged copy left in `$TMPDIR` by a killed server is removed when the next server
   starts.
+- Request bodies: a body that has not arrived whole within `--body-timeout` seconds of its headers (new; default 60)
+  answers 408 REQUEST_TIMEOUT and gives back its `--max-requests` place, on basal-serve, basal-router and the chat
+  route; `/health` and `/metrics` report `reading`. A body over 1 MiB is parsed and checked off the event loop, so
+  `/health` and other requests no longer wait behind it, and one whose JSON values would take more than 8 times its size
+  and more than 64 MiB in memory gets a 422 before it is parsed.
+- New `--shutdown-timeout S` (default 25) on basal-serve and basal-router: stopping waits at most that long for the
+  requests in flight. SIGHUP stops basal-serve as SIGTERM does.
+- HTTP 422 instead of 500 for a number beyond the largest float, an `act` cost over 1e300 in size (scale the costs
+  down), an object or a list as an option key, and a task question whose name ends in `:`. Also a 422: a multi
+  question's `threshold`, `min` or `max` given as `true` or `false`, and a `min` larger than its labels without the
+  exclusive and fallback ones (lower `min`); a task `max_error` outside (0, 1); an empty, null-only or non-list `enum`,
+  a list item property named `""`, and a `compress` `threshold` or `keep_ratio` of `true` or `"NaN"` (they were misread;
+  enum keys `1`, `"1"` and `'"1"'` stay distinct); a rank question's `"label": null`, `"choice_instructions": null` or
+  `"prior": []`, before any request runs.
+- `ask_if` names a choice key given as a number or null by the number or by its JSON text (`1` or `"1"`, `"null"`), on
+  basal-serve and basal-router; it gave an HTTP 500.
+- A task's extract number whose decimal separator the language decided carries `"ambiguous_separator": true` and is not
+  automated.
+- A prompt too long for any tokenization to fit the context is refused (422, as before) before it is tokenized; under
+  truncate, a state of more than 4 × context × token_chars characters is cut from its start and end without tokenizing
+  all of it. `"errors": "per_question"` with a long dependency chain, `"facts": "auto"`, and `--chat-classify on` with a
+  long prompt no longer hold the server or delay other requests' engine calls.
+- Rank: each of a rank question's requests, which holds the whole state, is built only when it starts, so memory stays
+  bounded by the parallel limit, with the same answers. Its requests no longer count against `--max-requests`: two rank
+  requests in flight no longer refuse a third client's request, and together they take at most half the cap.
+- `--log-decisions`: every line has `"request_key"` (`v2:` and the sha256 of the request as sent, without its `id` and
+  `group`), and `serving` has `"v": 2`, `model_content` and `signature_sha256`. A task request's `request_sha256` is the
+  key of the request as sent, as SERVING.md says, so it differs from 3.0.3's for the same task request. A question
+  `ask_if` skipped is logged as null, as the client got it, and a `--think auto` server's lines keep the client
+  request's audit draw, `request_id`, `id`, `group` and a rank question's `"rank"` part. With a Hugging Face snapshot,
+  the server reads the model files once at start-up to record the signature; without `--log-requests`, each image or
+  audio item is decoded to its digest for the key.
+- `"trace": true` on a media request reports the media reading's calibration, not the text thresholds.
+- `--request-timeout`: a timeout of a request's own work is reported as a server error, not as a 504 request timeout. A
+  failed engine call is logged once per request, not once per branch, and `--stall-s` counts every prompt of a main-lane
+  call, so a large request on a prompt-by-prompt engine is not taken for a stalled call. With `--long-lane`, a long
+  request no longer waits up to 30 s at each slice for a stalled main-lane call, and a split group's root runs once, not
+  once per part. A media call whose event loop stopped before it started no longer holds its thread.
+- `--mcp on`: a tool call's failure is logged, counted in `/metrics` and worded as a route's (a server error names the
+  request id); navigate's searches run in a thread pool of their own; a handler cancelled while its client is still
+  connected ends with that cancellation, not a 499. An out-of-memory 503 names the request id instead of the driver's
+  message.
+- `--state-cache-dir`: a changed shard in a subfolder, or a changed `model.safetensors.index.json`, gives a new
+  signature (existing disk caches miss once), and the disk tier hashes every weight file whole, so start-up reads the
+  weights once more. A second server on the same directory runs without the tier until the first stops, then takes it
+  and says so. Short Gemma 4 states are read back instead of deleted, a file the model cannot use leaves the next
+  shorter one to try, misplaced tensor data counts as damage, and the writer goes on after a failure. The
+  `--state-cache-disk-gb` budget covers every file in the directory: files of other signatures in directories no server
+  holds are removed first, oldest first.
+- `--llama-graph on` or `--lean` with `--state-cache-gb`: a Llama model with a context below 8,192 tokens starts (its
+  graph grid ends at the context), and the padding of flat or compact rows stays inside a short context's RoPE table;
+  both hit a device-side assert. `--llama-graph on` keeps one copy of a ModelOpt FP8 checkpoint's merged projections,
+  and a per-tensor FP8 scale is no longer cut into the row chunks of a long GEMM (the later chunks had no scale).
+- Looped models: a looped Gemma 4 prompt too long for one forward runs in chunks instead of failing; `--lanes` starts
+  with a looped Gemma 4 model, each lane on CUDA streams of its own; looped Gemma 4 models in `--mode fast` on a torch
+  without FlashAttention-2 answer through SDPA instead of failing on every request; a looped Gemma 4 MoE model without a
+  V6/V7 controller on a GPU before sm90 (or FP8 experts before sm89) answers shared prompts, without CUDA graphs. Their
+  Triton kernels build once, and a failed build is reported by its own error on every later call.
+- `VARLOOP_EXIT_STATS_FILE`: a Coda-Lens early exit writes it too; a row the pass-1 confidence guard keeps counts as one
+  pass and exited, and a new `guarded` count says how many exited rows still ran the deep passes; the counts hold with
+  several threads or lanes. Answers are unchanged. basal-cortex 1.0's early-exit passes copy each continuing row's
+  first-pass keys and values once, and not at all when every row continues.
+- `--mode tpu` reads the weights through `model.safetensors.index.json` (shards in subfolders too): a leftover file or a
+  W4A16 cache beside them is not read, and without an index a tensor in two files is refused, naming both.
+- `--mode strix` (AMD Strix): a launch whose 32-bit element offsets would reach 2^31 is refused, naming the tensor and
+  the offset (it would read the wrong memory; on the 4.5B models that takes about 195,000 tokens in one forward, far
+  beyond what the mode runs). Plain multi-head models with 16-row attention tiles run.
+- Qwen3.5: the fla ready line says how many kernel configs a recorded table pinned ("pinned 7 of 30, the others timed if
+  launched"), and `basal-prepare` with several flag sets keeps every set's configs.
+- `--mode vllm --vllm-overlap on`: a failed engine start no longer leaves its event-loop thread running (library and
+  basal-bench callers). A torch without its private Inductor cache module no longer stops the start.
+- Library callers: an engine's refusal at construction is also a ValueError. The exit, MPS and GGUF backends run one
+  call at a time on their own and let a request's media go when it ends; the Qwen3.5 graph engine refuses `lane()`; an
+  unreadable basal.json raises in `bidir_layers_of`; `BlockLinear.part` refuses a part off its blocks; an eager engine
+  on `cuda:N` makes that GPU current, and the int8 GEMM takes that GPU's pipeline stages. A working set holds every
+  readout of a row (with `VARLOOP_WORKSET_V2=0` too), and a looped Gemma 4 early exit gives each set of option codes in
+  a unit a row of its own; basal-serve sends one readout per row and one prompt per unit there, so served answers are
+  unchanged.
 
 ### Security, router and chat sidecar
 
@@ -321,8 +495,9 @@ Each refusal names what to use instead.
 - basal-viz checks Host and Origin as basal-serve does and refuses bodies over the limit (413).
 - `/mcp` accepts `--allowed-hosts` names behind a loopback bind (no more 421), and its decision log line has the HTTP
   request id. basal-mcp's `--api-key` defaults to `$BASAL_API_KEY`.
-- `--api-keys`: a key file being rewritten keeps its last keys for 2 s; a file still unreadable then revokes them,
-  with one warning.
+- `--api-keys`: a key file being rewritten keeps its last keys for 2 s; a file still unreadable then revokes them, with
+  one warning. The file is looked at once a second at most, and an unchanged one is not read again. API keys with
+  characters beyond ASCII authenticate.
 - basal-router never sends replica or health traffic through HTTP_PROXY / ALL_PROXY, and the `--fallback` LLM goes
   through it only on another host; basal-mcp follows the same rule.
 - Think mode, the Ollama and llama.cpp server backends, `basal-calibrate --url`, basal-fit-decisions, basal-loadtest,
@@ -338,12 +513,15 @@ Each refusal names what to use instead.
 - basal-router: a cascade's level counters count returned answers; `--load-factor` must be a finite number above 0; a
   replica URL with a trailing slash becomes ready; replica URL credentials no longer appear in `/metrics` labels or
   error bodies.
-- basal-router `--ui on`: beyond 8 new sets of key headers per second, GET /ui/state answers 429 UI_BUSY with
-  Retry-After: 1. Both UI pages escape the GPU temperature, and the router page says "1 replica".
+- basal-router `--ui on`: beyond 8 new sets of key headers per second, GET /ui/state answers with the shared snapshot
+  that needs no key, marked busy, so no client can lock other viewers out. Both UI pages escape the GPU temperature, and
+  the router page says "1 replica".
 - `--chat sidecar`: the vLLM server gets its own key (VLLM_API_KEY, overriding the environment's) and runs in its own
   session. Stopping basal-serve ends its whole process group, and on Linux it gets SIGTERM if basal-serve dies. It
-  counts as ready only when it lists the chat model under its own key; if another process took its port, it starts
-  again on another port, up to 3 tries. The refusal of `--chat-vllm-args --api-key` names `--api-keys`.
+  counts as ready only when it lists the chat model under its own key; if another process took its port, it starts again
+  on another port, up to 3 tries. The check that the server on the port is basal's asks first without the key, so
+  another server never gets it (the think-mode vLLM server too). The refusal of `--chat-vllm-args --api-key` names
+  `--api-keys`.
 - `--think auto`: the think-mode vLLM server also runs in its own session, and stopping basal-serve, or `--stall-exit`,
   ends its whole process group, so its engine processes do not outlive the server.
 - The chat route: a client that leaves before the answer of a non-streamed request cancels it (499), as does one that
@@ -351,6 +529,44 @@ Each refusal names what to use instead.
 - `--chat-url`: "ready" follows the chat server down and back up (GET /health every 5 s at most).
 - `--stall-exit` first kills the chat vLLM group and the think-mode vLLM, and removes the merged adapter copy. A
   second SIGTERM during shutdown ends basal-serve at once, after killing those children.
+- `--prepared auto` no longer loads the prepared kernels a local model folder ships (a repository fetched with
+  `hf download --local-dir`, for example) unless you set `BASAL_PREPARED_LOCAL=1` or pass `--prepared <dir>`: compiled
+  kernels run as code. Without it the start names the directory it left out and compiles; kernels `basal-prepare` wrote
+  into your user cache still load. "publisher is not trusted" is printed only when that publisher's prepared kernels for
+  this GPU and version are on this disk, decided from local files with no Hub request, and it says that compiled kernels
+  run as code.
+- Special tokens written in a request: a special token that starts inside another one is broken too (with special tokens
+  "ab" and "bc", "abc" kept "bc" whole). Prompts without such overlaps are byte-identical (43,840 texts on 8
+  tokenizers); none of the shipped tokenizers has such a pair.
+- `evidence_head.pt` is always read as tensors and plain values (`weights_only=True`), even with
+  `TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD` set.
+- The Host check answers the bind's own loopback address, reads `--allowed-hosts` and Host strictly, refuses a repeated
+  Host or Origin header, and takes another allowed name's page only as the request's own site; a server on https takes
+  no plain-http page of its host for one of its own site. With `--cors-origins`, the preflight allows DELETE too (a
+  browser MCP client can end its `/mcp` session), and browsers may read Retry-After and x-basal-cache.
+- `/ui`: with `--api-keys`, a client key sees only its own recent requests (an admin key sees all), and a request's
+  owner is its key, not the key's name. The pages' content security policy lets only their own scripts run. The
+  configuration view hides a password inside a composite value and keeps an IPv6 host's brackets; `--ui full` keeps a
+  multipart request as its JSON with each file's type and size; `--chat-classify` decisions show on the page. basal-viz
+  serves its page with the UI's security headers, and its `/api/explain` checks a body as basal-serve does.
+- basal-router: only a replica it cannot reach leaves rotation, and a refused connection goes once to another ready
+  replica instead of a 502; a request it cannot send on answers 400; a replica that breaks a call mid-way answers 502
+  and stays until its next `/health` poll; a body over a replica's own limit answers 413, not 502; `--gpus` replicas get
+  the router's `--max-body-mb`; serving starts after the first poll; a relayed stream cancelled at shutdown gives the
+  replica's connection back. Cascade, blend and gated sub-requests are sent in UTF-8; a `--fallback` answer with
+  malformed logprobs is kept without probabilities instead of a 500; a question whose next cascade level is down, or did
+  not answer it, still goes to the `--fallback` LLM; one whose `ask_if` fails on the final answers leaves the cascade
+  and fallback lists and is not counted as answered. Decision rules read with one client's key are not answered to
+  another's, and `--route` compares the rules of the request's own pool. The `--ui` page is behind the Host check, and a
+  network bind without `--api-keys` warns.
+- The clients of a server on this machine skip the proxy and still verify https with SSL_CERT_FILE / SSL_CERT_DIR, as in
+  3.0.3; 0.0.0.0, `localhost.` and `127.1` count as this machine too (basal and basal-sdk). The container's health check
+  and the examples skip HTTP_PROXY for a local server.
+- `--think`: the vLLM server gets a key of its own, and basal checks that the server on the port is the one it started;
+  a VLLM_API_KEY in the environment no longer makes every question `"skipped": "error"`. The think server gets its
+  Python's tools on its PATH, the clients of the chat and think servers are closed when basal-serve stops, and an
+  unreadable basal.json says what to do. `--chat-classify` refuses a `"basal"` field that is not an object, where it was
+  ignored.
 
 ### Tools
 
@@ -376,8 +592,34 @@ Each refusal names what to use instead.
   its line number; `--from-rows` names the missing fields of a file instead of crashing; `fitted_on.requests` counts
   failed requests, not unanswered questions. On files with such lines, the FIT / CERT split and basal-finetune's holdout
   change for them.
-- `basal-bench` and `--order-check` leave out items with more options than the model's prompt format shows, or only
-  one, instead of crashing after the model loads.
+- `basal-calibrate --url`: a compared file fitted on other weights than the server reports (`model_content`,
+  `model_weights`; without `--model` also the adapter; a file with only a revision, by the server's revision and model
+  files) keeps no thresholds, and with `--keep-shipped` the tool stops and says so. Against a server started with
+  `--quant` (such as `--mode fast --quant int8`), it compares with `CALIBRATION.int8.json` and writes engine `int8`, as
+  the in-process fit does.
+- `basal-calibrate` refuses `--orders auto` and `--reread`, in process and for a `--url` server that runs with them
+  (their picks would use other temperatures). `--conformal` takes levels from 1e-6 to 1 − 1e-6; the answer sets of
+  accepted levels are unchanged (at 1e-12 it took the smallest p(gold), and close to 1 the count took seconds to
+  minutes). A run on labelled multi questions only keeps the compared file's `choice`, `noul` and `score` thresholds and
+  its task thresholds, as a run on task questions only does. The error-correlation estimate is much faster on large
+  groups, with the same results.
+- `basal-attach --force` onto a folder attached to another base removes that base's links, the copies it made and the
+  chat template it wrote, and keeps your own files (`basal.json` `attached` gains `files`); a `chat_template.jinja` in
+  `--out` that is not the base's, and that basal-attach did not write, is refused.
+- `basal-bench` and `--order-check` leave out items with more options than the model's prompt format shows, or only one,
+  instead of crashing after the model loads. basal-bench stops on an unknown `--modes` entry before the download and
+  writes `--out` after every mode, and a vLLM mode that follows `vllm@deterministic` runs its own preset (it inherited
+  `VLLM_BATCH_INVARIANT=1`; a value you set is kept). `--identity`: `reference_s` is right with `--reference-attn`,
+  `-merge` and `-lean`. basal-agree reads a local model folder retrained in place again instead of taking it from its
+  cache.
+- basal-bench, basal-agree and the order check refuse a mode basal-serve refuses for a two-way, prefix-bidirectional or
+  isolated-options model, with the server's reason, and they, the identity gate and basal-finetune refuse an unusable
+  count before the model downloads.
+- `basal-finetune`: bad `--epochs`, `--lr`, `--batch`, `--max-steps`, `--rank`, `--alpha` or `--max-len` stop it at
+  start; an over-limit question is skipped and counted, a header-layout model is refused, and task questions are counted
+  as skipped. basal-selfcheck, adapters and `--order-check` stop with a message on a URL that is no basal server, an
+  `adapter_config.json` that is not JSON, or no usable item. basal-viz compares a question `ask_if` skipped as
+  unanswered instead of crashing, and keeps a server error's text in the terminal.
 - basal-bench, basal-agree and library code that build an engine without a looped forward (`--mode` vllm, sglang,
   gguf, ollama, llamacpp, fast-exit, tpu, strix) refuse a looped model with the server's message, before importing or
   connecting. `--mode tpu` and `strix` built that way also refuse a model read two-way, with isolated options, or with
@@ -389,17 +631,48 @@ Each refusal names what to use instead.
 - basal-export-gguf `--gguf` also downloads `varloop.json` with the tokenizer files; "." and ".." are named after
   their folder; a converter that crashes on `--help` is reported as a crash, with its requirements file named.
   basal-fold-temperature no longer copies the source's MANIFEST.md and SHA256SUMS into the folded folder.
-- basal-selfcheck counts a null, text or boolean probability as the largest change. basal-feedback joins a decision
-  line without `request_id` by its body's id.
+- basal-selfcheck counts a null, text or boolean probability as the largest change. basal-feedback joins a decision line
+  without `request_id` by its body's id, and treats a request with its score levels or options in another order, or sent
+  with other `facts`, `think` or `early_exit`, as a request of its own (it was dropped as a repeat, and its label joined
+  to the other request). A log of an earlier release is keyed from the requests it stored, and a line stored without its
+  request is listed as unmatched. Weights replaced in the same local folder, or another numerical setting under the same
+  name, start another serving configuration, and `--serving latest` keeps only the last start's decisions; in a log that
+  spans the upgrade, the lines written before 3.0.5 are another configuration. A null gold is not labelled, so it no
+  longer conflicts with another reviewer's label.
 - `basal-loadtest` counts failed sequential requests in `sequential_errors` instead of stopping, and warns when its
-  requests repeat. `basal-fit-decisions` refuses a negative `--seed`.
-- `examples/triage`: the webhook answers 502 when basal cannot be reached, and `run.py` refuses `--concurrency 0`.
-  `scripts/check_jsonl.py` accepts files with a BOM and UTF-16 files, as basal-run does.
-  `tools/check_llama_two_way.py` honours `--tol 0` and removes its folder of symlinks.
+  requests repeat; a server that is down or busy is a message, not a traceback; `--determinism` exits 1 when an answer
+  differs, and counts a load request that lost its connection as a load error. `basal-fit-decisions` refuses a negative
+  `--seed`, and a GATE part of a few groups no longer keeps a rule on noise (the gate's p has a floor of 2^-G).
+  basal-loadtest, basal-run, and basal-calibrate / basal-fit-decisions with `--url` keep `--concurrency` requests in
+  flight above 100.
+- `examples/triage`: the webhook answers 502 when basal cannot be reached, `run.py` refuses `--concurrency 0` and an
+  empty input, and a ticket with U+2028 in its text is read whole. `scripts/check_jsonl.py` accepts files with a BOM and
+  UTF-16 files, as basal-run does. `tools/check_llama_two_way.py` honours `--tol 0` and removes its folder of symlinks.
+  `python scripts/ts_presets.py` reads the Python client of its own tree.
+- `basal-fold-temperature`: a calibration file that holds for the source (one option order; for example a file without
+  `fitted_on` in a Hugging Face snapshot) is bound to the folded files, so basal-serve applies its thresholds on the
+  folded model. One fitted on other weights, or with no binding to a local source's weights, keeps its own identity,
+  loses its thresholds (and multi, task thresholds and conformal), is marked `recertification_required`, and the tool
+  warns. A `--calibration` file outside the model folder is written into `--out` too, rescaled, under its own name (a
+  name the model's files already take is refused first); a path that is not a file, or a file that is not JSON, is
+  refused before anything is written. The final norm folded is the one `model.safetensors.index.json` names, shards in
+  subfolders keep their paths, and `--type` takes only choice, noul or score (another name folded temperature 1).
+- `basal-interpolate`: each run stages in a folder of its own and removes only that one; of two runs to the same
+  `--out`, the first to publish wins and the other stops with "another run wrote it meanwhile". A pair whose tensors
+  differ in dtype is refused, naming the tensor, and float64 tensors mix in float64; a read-only `basal.json` and
+  `--out .` no longer fail the run. The interpolation analysis prints no NaN for candidates with no item in common.
+- `basal-export-gguf --systemone` refuses a calibration fitted on more than one option order, or in a layout other than
+  canonical, naming its reading; an output named `converted.gguf` is written correctly (the export stalled).
+  `basal-fuse-adapter` refuses a looped model, from its metadata before the download (serve it with `--adapter`).
+- `basal-navigate build --clusters` on one page, or on pages without terms of their own, ends with a message naming what
+  to do. `search`: nodes of no kind and of kind `"item"` are both ranked (the first group was always pruned);
+  `--per-page` counts passages per page, by the page's rank; a last stage too large for `--split-at` ends with its
+  message; `--keep 0` and an empty `--levels` list are refused.
 
 ### Apple Silicon and MLX
 
-- The Metal forward's data race: under [answers that change](#answers-that-change).
+- The Metal forward's data race, the short suffix rows of the MLX and Metal forwards, and the Metal attention bits on M3
+  and later: under [answers that change](#answers-that-change).
 - `--mode mlx` in basal-bench and library use: a two-way model (basal.json `"two_way"`) on `--mlx-forward mlx-lm` or
   `basal` is refused with a message to use `--mlx-forward metal`; it was read one way. basal-serve already refused it.
   `basal-bench --modes mlx` on basal-3.0-mini-MLX-8bit now needs `--mlx-forward metal`.
@@ -410,6 +683,21 @@ Each refusal names what to use instead.
   in the same engine call.
 - `--mode mps`: the MPS allocator's cache is given back after each shared call, as `--mode eager` does.
 - `--deterministic` with a looped MoE Gemma 4 model in `--mode eager` on an Apple GPU runs; it raised before.
+- `--mlx-forward metal`: a model whose `config.json` quantises the activations runs `--mlx-forward basal`, and the start
+  says so (its first request failed); a model whose query heads are not a multiple of its KV heads runs
+  `--mlx-forward basal`, which refuses it at the first request as every other path does (a pack over 1,024 tokens
+  answered from out-of-range KV heads); a forward of 2^31 or more MLP elements no longer fails in MLX's grid size.
+  Start-up holds one layer's merged projections at a time, not every layer's (a 60-layer, 2048-wide Llama in 8 bits: 51
+  MiB of extra memory instead of 3.0 GiB), with the same answers bit for bit.
+- The Metal attention functions give a key whose score overflows to -inf zero weight, as MLX's attention does (it takes
+  |q·k| > 3.4e38); they answered NaN, or a wrong readout. Finite scores are unchanged bit for bit. The Metal RoPE and
+  attention kernels, and the basal MLX forward, refuse shapes and masks they would read wrongly (direct callers only).
+- `--mode mlx` (library and basal-bench use): an empty prompt raises "an empty prompt: every prompt needs at least one
+  token" instead of answering from padding.
+- On Apple's MPS, a request that runs out of GPU memory releases the allocator's cache, as on CUDA, also when a media
+  forward fails.
+- SERVING.md: an mlx-lm adapter's scale is `lora_parameters.scale`, as mlx-lm 0.15 and later apply it; an adapter
+  trained with mlx-lm 0.14 or earlier needs its scale set to `scale × alpha / rank`.
 
 ### Clients and packaging
 
@@ -429,13 +717,32 @@ Each refusal names what to use instead.
 - Python SDK: the client it makes for itself reaches a server on this machine (the default `http://127.0.0.1:8000`,
   localhost, ::1) directly, without HTTP_PROXY / ALL_PROXY; an http client passed in is used as it is. basal-navigate
   gets the same.
-- basal-sdk's wheel and sdist and basal-client's package include LICENSE and NOTICE. The PyPI pages of basal-engine
-  and basal-sdk link the repository, the docs, this file and the issues.
+- TypeScript client: redirects are never followed and do not fail open; a non-http(s) URL is refused when the client is
+  made; GET sends no Content-Type; a malformed noul is a server error; Retry-After is read as a date only when it is
+  one. Its types name `Capabilities.state_cache`, `Health.reading`, `ModelInfo`'s `model_content`, `model_weights` and a
+  looped model's varloop settings, a multi tool answer as the set it is, objective `"threshold"`, and evidence, ask_if
+  and depends_on on choice, yesNo and score questions. Its README says the types need TypeScript 5.0 or newer.
+- Python SDK: a noul answer without a probability is a ServerError that fail_open answers, and a 503 ENGINE_STALLED
+  raises EngineStalled, not OutOfMemory. Both clients know an AVIF or HEIF / HEIC image given as bytes without a file
+  name, or as an untyped Blob.
+- basal-sdk's wheel and sdist and basal-client's package include LICENSE and NOTICE, and basal-sdk's wheel ships
+  py.typed. The PyPI pages of basal-engine and basal-sdk link the repository, the docs, this file and the issues, and
+  carry classifiers and keywords; basal-client carries keywords on npm.
+- The `media` extra requires Pillow 12.2 or later, which turns a TIFF by its orientation tag as it loads it.
 - README: its links work on PyPI and npm, it lists basal-cortex 1.0, and it asks Python 3.11 to 3.13 on Apple Silicon
   (the mlx extra installs nothing on 3.10). INSTALL describes the basal-3.0, basal-omni-2.0 and basal-cortex 1.0
   repositories; NOTICE names their base models.
 - The release workflow publishes only a tag whose commit is on main, after the whole CPU suite. On a final tag it
   refuses a placeholder left in the release text, or a RELEASE_DATE other than this file's date.
+- Docs: FINETUNE.md no longer shows a RESULTS placeholder; TASKS.md says how an extract without a schema, or with a
+  scalar one, answers (one field at the root, keyed `""`; a labelled question's gold is `{"": value}`); CALIBRATION.md
+  says what certificates on grouped data assume; INSTALL.md says where the W4A16 cache is and how to clear it, and why
+  basal-engine wants a fresh environment (its exact transformers pin).
+- For contributors: CI also runs the whole CPU suite on torch 2.11.0, pyproject.toml's floor and the image's torch, and
+  the TypeScript client's edge checks on Node 18.17, its `engines` floor. Every pull request checks the image's
+  ENTRYPOINT / CMD against the tree's basal-serve, and the image check fails rather than warns. Release dry runs and
+  pull requests build the image with a read-only token. `check_release_text.py`, and a normal CI test, name a
+  placeholder word left in the docs. uv.lock holds vLLM 0.31.0, the version the docs name.
 
 # What is new in basal 3.0.3
 
