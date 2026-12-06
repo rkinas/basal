@@ -577,3 +577,39 @@ def test_core_gate_head_checked_at_load(tmp_path):
     _rewrite(md / vl.CORE_GATE_HEAD_FILE, lambda sd: sd["fc1.bias"].fill_(0.5))
     with pytest.raises(ValueError, match="fc1.bias is not zero"):
         vl.CoreGateProbe.from_dir(md, "cpu", hidden_size=64)
+
+
+def _save_long_coda(tmp_path, types, layout):
+    """A tiny Gemma 4 looped model with the given layer types and (prelude, block 2, block 3, Coda) layout."""
+    import json
+
+    from safetensors.torch import save_file
+
+    model = tv._TinyGemma4Model(types, D=64, window=4, seed=17).eval()
+    _, sd = tv._make_gate_state_dict(layout[1] + layout[2], 64, 16, awaken=True, seed=18)
+    md = tmp_path / "long_coda"
+    md.mkdir(parents=True)
+    (md / vl.VARLOOP_CONFIG_FILE).write_text(json.dumps({
+        "n_prelude": layout[0], "n_block2": layout[1], "n_block3": layout[2], "n_coda": layout[3], "gate_rank": 16,
+        "default_passes": 2, "max_passes": 4, "rms_eps": 1e-6, "arch": "gemma4"}))
+    save_file(sd, str(md / vl.VARLOOP_GATES_FILE))
+    return md, model
+
+
+def test_a_coda_longer_than_the_core_is_refused_where_its_shared_slots_differ_in_type(tmp_path):
+    """Shared prefixes keep Coda pass 1's keys in the logical slots after Core pass 1: with a Coda longer than the Core,
+    past Core pass 2's, in those of later passes or of the last Coda. Where those layers differ in attention type, the
+    eager forward cut a full layer's keys to the window and failed at the first shared-prefix request; it is refused
+    at load, as a Coda layer and its Core layer of different types are. Where they agree, it serves shared prefixes
+    as whole prompts."""
+    S, F = "sliding_attention", "full_attention"
+    md, model = _save_long_coda(tmp_path / "odd", [S, F, S, F, S, S, S, F, F], (1, 1, 1, 6))
+    with pytest.raises(ValueError, match="Coda layer 5 and Coda layer 3 differ in attention type"):
+        VarLoopForward(model, md, num_passes=2)
+    md, model = _save_long_coda(tmp_path / "even", [S, F, S, F, S, F, S], (1, 1, 1, 4))
+    prefix = [4, 15, 29, 31, 42, 51]
+    toks, lids = [prefix + [60, 61, 62], prefix + [70, 71]], [[10, 20, 30]] * 2
+    for T in (2, 3):
+        vf = VarLoopForward(model, md, num_passes=T, exit_tau=0.0)
+        _, whole = vf.forward_batch(toks, lids, two_way=False)
+        assert torch.allclose(torch.tensor(vf._run_soam_group(toks, lids)), torch.tensor(whole), atol=1e-5)

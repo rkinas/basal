@@ -673,13 +673,22 @@ class VarLoopForward:
         self.types = (list(self.tcfg.layer_types[: len(self.layers)]) if self.is_gemma4
                       else ["full_attention"] * len(self.layers))
         lc = self.cfg
-        odd = [i for i in range(min(lc.n_coda, lc.n_core))
-               if self.types[lc.n_prelude + lc.n_core + i] != self.types[lc.n_prelude + i]]
-        if odd:
-            # (shared prefixes keep Coda pass 1's keys in the slots of Core pass 2, and _trim_sliding cuts both alike)
-            raise ValueError(f"{model_dir}: Coda layer {lc.n_prelude + lc.n_core + odd[0]} and Core layer "
-                             f"{lc.n_prelude + odd[0]} differ in attention type (sliding / full), which the eager looped "
-                             "forward does not serve; serve the model with the CUDA graph engine (--mode fast)")
+        # (shared prefixes keep Coda pass 1's keys in the logical slots that follow Core pass 1: Core pass 2's, and,
+        # for a Coda longer than the Core, those of later passes or of the last Coda, by the request's pass count;
+        # _trim_sliding cuts a slot by one attention type)
+        odd = None
+        for t_ in range(2, lc.max_passes + 1):
+            for i in range(lc.n_coda):
+                s_ = lc.n_core + i
+                owner = (lc.n_prelude + s_ % lc.n_core if s_ < t_ * lc.n_core
+                         else lc.n_prelude + lc.n_core + s_ - t_ * lc.n_core)
+                if odd is None and self.types[owner] != self.types[lc.n_prelude + lc.n_core + i]:
+                    odd = (lc.n_prelude + lc.n_core + i, owner)
+        if odd is not None:
+            kind = "Core" if odd[1] < lc.n_prelude + lc.n_core else "Coda"
+            raise ValueError(f"{model_dir}: Coda layer {odd[0]} and {kind} layer {odd[1]} differ in attention type "
+                             "(sliding / full), which the eager looped forward does not serve; serve the model with the "
+                             "CUDA graph engine (--mode fast)")
         self.window = getattr(self.tcfg, "sliding_window", None) if self.is_gemma4 else None
         if bidir_layers is not None:
             bset = set(bidir_layers)
