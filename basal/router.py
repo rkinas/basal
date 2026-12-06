@@ -1113,12 +1113,24 @@ class Router:
         self.routed[(r, how)] += 1
         handed = False  # (a relayed response ends the call's load count when it ends)
         import httpx
+
+        async def call():
+            """The call, sent once more when its connection fails before any answer (a pooled connection the replica
+            closed as it was reused, at its keep-alive: one such error took a sound replica out of rotation)."""
+            for attempt in (0, 1):
+                try:
+                    if stream:  # (identity: the chunks go on as they come, so the replica is asked not to compress them)
+                        return await self.client.send(self.client.build_request(
+                            "POST", r + path, content=body, headers={**headers, "accept-encoding": "identity"}),
+                            stream=True)
+                    return await self.client.post(r + path, content=body, headers=headers)
+                except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+                    if attempt:
+                        raise
         try:
-            if stream:  # (identity: the chunks go on as they come, so the replica is asked not to compress them)
-                resp = await self.client.send(self.client.build_request(
-                    "POST", r + path, content=body, headers={**headers, "accept-encoding": "identity"}), stream=True)
-            else:  # (wait_for: the whole call, however slowly a replica sends its bytes; None: no deadline)
-                resp = await asyncio.wait_for(self.client.post(r + path, content=body, headers=headers), self.timeout)
+            # (wait_for: the whole call, however slowly a replica sends its bytes; None: no deadline. A relayed
+            # response: until its headers, then each wait for its next bytes is bounded by the client's timeout)
+            resp = await (call() if stream else asyncio.wait_for(call(), self.timeout))
             if resp.status_code >= 500:
                 self.failed[r] += 1
             if resp.status_code == 503:  # (starting, perhaps after a restart with another rules file, overloaded or
@@ -1297,10 +1309,14 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
         """GET /v1/models, /v1/capabilities (and /capabilities): the first ready replica's of the main pool; the
         capabilities with the router's own part added ("router", router_info)."""
         caps = request.url.path in ("/v1/capabilities", "/capabilities")
+        last = None  # (a replica's 5xx: the next ready one is asked; the last such answer when none answers)
         for r in main_ready():
             try:
                 resp = await router.client.get(r + request.url.path, timeout=10, headers=key_headers(request.headers.raw))
             except Exception:  # noqa: BLE001
+                continue
+            if resp.status_code >= 500:
+                last = resp
                 continue
             if caps and resp.status_code == 200:
                 try:
@@ -1310,6 +1326,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                 if isinstance(data, dict):
                     return JSONResponse(dict(data, router=router_info()))
             return Response(resp.content, status_code=resp.status_code, media_type="application/json")
+        if last is not None:
+            return Response(last.content, status_code=last.status_code, media_type="application/json")
         return JSONResponse({"error": "no basal replica is ready"}, status_code=503)
 
     async def metrics(_):
