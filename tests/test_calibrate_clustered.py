@@ -110,3 +110,50 @@ def test_documents_with_few_errors_are_not_certified_more_often_than_alpha():
         n, e = effective(len(cs), sum(not ok for _, ok in cs), design_effect(cs, groups)[1])
         wrong += within(e, n, 0.01)
     assert wrong / trials <= 0.05
+
+
+def test_icc_reads_each_group_mean_once_and_gives_the_same_bits(monkeypatch):
+    """The within-group sum of squares summed each group again for every decision in it (quadratic: 8000 decisions in
+    two groups took about 0.1 s per call, and a fit calls it many times); each mean is read once now, and the result is
+    the same float as the per-decision formula's, at the boundaries too."""
+    import builtins
+    import random
+
+    import basal.calibrate as cal
+
+    def reference(cs, groups):  # (the formula as it was, every mean recomputed per decision)
+        from collections import defaultdict
+        by = defaultdict(list)
+        for (_, ok), g in zip(cs, groups):
+            by[g].append(0.0 if ok else 1.0)
+        N, k = len(cs), len(by)
+        if N == k:
+            return 0.0
+        if k < 2 or sum(sum(v) for v in by.values()) < 2:
+            return 1.0
+        y = sum(sum(v) for v in by.values()) / N
+        ssb = sum(len(v) * (sum(v) / len(v) - y) ** 2 for v in by.values())
+        ssw = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) for v in by.values())
+        msb, msw = ssb / (k - 1), ssw / (N - k)
+        n0 = (N - sum(len(v) ** 2 for v in by.values()) / N) / (k - 1)
+        den = msb + (n0 - 1) * msw
+        return min(1.0, max(0.0, (msb - msw) / den)) if den > 0 else 1.0
+    rng = random.Random(3)
+    cases = [([(0.5, True)] * 9, list(range(9))), ([(0.5, False)] * 9, [i % 3 for i in range(9)]),
+             ([(0.5, i != 4) for i in range(9)], [min(i, 4) for i in range(9)]),
+             ([(0.5, i % 2 == 0) for i in range(12)], [0] * 5 + [1] * 4 + [2, 3, 4])]
+    for n in range(2, 40):
+        k = rng.randint(1, n)
+        cases.append(([(0.5, rng.random() > rng.choice([0.05, 0.3, 0.9])) for _ in range(n)],
+                      [rng.randrange(k) for _ in range(n)]))
+    for cs, groups in cases:
+        assert cal.icc(cs, groups) == reference(cs, groups)
+    calls = [0]
+
+    def counted(*a, **k):
+        calls[0] += 1
+        return builtins.sum(*a, **k)
+    monkeypatch.setattr(cal, "sum", counted, raising=False)
+    cs = [(0.5, i % 7 != 0) for i in range(2000)]
+    cal.icc(cs, [i % 2 for i in range(2000)])
+    assert calls[0] < 40, calls[0]  # (a few per group, not one per decision)

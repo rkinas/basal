@@ -699,7 +699,8 @@ def icc(cs, groups):
         return 1.0  # (no two errors that could go together: as above)
     y = sum(sum(v) for v in by.values()) / N
     ssb = sum(len(v) * (sum(v) / len(v) - y) ** 2 for v in by.values())
-    ssw = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) for v in by.values())
+    means = {g: sum(v) / len(v) for g, v in by.items()}  # (once per group: the same means, the same sum)
+    ssw = sum(sum((x - means[g]) ** 2 for x in v) for g, v in by.items())
     msb, msw = ssb / (k - 1), ssw / (N - k)
     n0 = (N - sum(len(v) ** 2 for v in by.values()) / N) / (k - 1)
     den = msb + (n0 - 1) * msw
