@@ -542,6 +542,22 @@ def test_percentage_is_a_vat_rate_only_with_vat_in_its_sentence():   # regressio
     assert facts("Faktura: 1 000,00 zł netto. Stawka podatku od towarów i usług: 8%.")[0].startswith("1 000,00 zł × 1,08")
 
 
+@pytest.mark.parametrize("flag,bad,good", [
+    ("--wait-ms", ["inf", "nan", "-1"], "2.5"),  # (inf: a lightly loaded server waited for more requests forever)
+    ("--batch-window-ms", ["inf", "nan", "-3"], "0"),
+    ("--long-slice-ms", ["inf", "nan", "-10"], "10"),
+    ("--long-share", ["nan", "inf", "-0.1", "1.5"], "1"),
+    ("--long-tokens", ["-1", "2.5", "many"], "0"),
+])
+def test_batching_and_long_lane_flags_refuse_nan_inf_and_negatives(flag, bad, good, capsys):
+    """float() and int() alone take "nan", "inf" and negative numbers, which no check after the parser refused."""
+    for v in bad:
+        with pytest.raises(SystemExit):
+            parser().parse_args([flag, v])
+        assert flag in capsys.readouterr().err
+    assert vars(parser().parse_args([flag, good]))[flag[2:].replace("-", "_")] == float(good)
+
+
 def test_max_len_flag_for_vllm_and_sglang():
     assert parser().parse_args([]).max_len == 4096
     assert parser().parse_args(["--mode", "sglang", "--max-len", "32768"]).max_len == 32768

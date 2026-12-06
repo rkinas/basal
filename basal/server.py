@@ -4796,12 +4796,12 @@ def add_engine_args(ap):
                          "answer as float32 on 99.39%% against eager bf16's 99.51%%; single questions 99.71%%, two option "
                          "orders 99.65%%, both 99.46%%, within 0.1 pt of eager bf16's); no speed measured. No effect on other "
                          "models")
-    ap.add_argument("--long-tokens", dest="long_tokens", type=int, default=2048,
+    ap.add_argument("--long-tokens", dest="long_tokens", type=_whole_nonnegative, default=2048,
                     help="--long-lane: the prompt length (tokens) above which a request is long")
-    ap.add_argument("--long-share", dest="long_share", type=float, default=0.5,
+    ap.add_argument("--long-share", dest="long_share", type=_share_arg, default=0.5,
                     help="--long-lane: the long lane yields to waiting short batches only once its recent share of "
                          "the GPU's busy time reaches this (0: always yield, 1: never)")
-    ap.add_argument("--long-slice-ms", dest="long_slice_ms", type=float, default=10.0,
+    ap.add_argument("--long-slice-ms", dest="long_slice_ms", type=_finite_nonnegative, default=10.0,
                     help="--long-lane: the long lane runs at least this long before it gives the GPU to a waiting "
                          "short batch")
     ap.add_argument("--deterministic", action="store_true",
@@ -4813,9 +4813,9 @@ def add_engine_args(ap):
                          "production in this version (its lanes can return wrong answers under concurrency): needs "
                          "BASAL_EXPERIMENTAL_LANES=1")
     ap.add_argument("--max-batch", dest="max_batch", type=_positive(int), default=64)
-    ap.add_argument("--wait-ms", dest="wait_ms", type=float, default=0.0,
+    ap.add_argument("--wait-ms", dest="wait_ms", type=_finite_nonnegative, default=0.0,
                     help="extra time to wait for more requests before a forward (default 0: adaptive batching)")
-    ap.add_argument("--batch-window-ms", dest="batch_window_ms", type=float, default=3.0,
+    ap.add_argument("--batch-window-ms", dest="batch_window_ms", type=_finite_nonnegative, default=3.0,
                     help="under load, wait up to this long for as many requests as the previous forward had (0: off)")
     return ap
 
@@ -4860,6 +4860,25 @@ def _finite_nonnegative(text):
         raise argparse.ArgumentTypeError(f"{text!r} is not a number") from None
     if not math.isfinite(v) or v < 0:
         raise argparse.ArgumentTypeError(f"{text!r}: give a finite number >= 0")
+    return v
+
+
+def _whole_nonnegative(text):
+    """argparse type: a whole number >= 0 (--long-tokens: a negative one made every request long without a word)."""
+    try:
+        v = int(text)
+    except ValueError:
+        v = -1
+    if v < 0:
+        raise argparse.ArgumentTypeError(f"{text!r}: give a whole number >= 0")
+    return v
+
+
+def _share_arg(text):
+    """argparse type: a finite number from 0 to 1 (--long-share: float() alone takes "nan", "inf" and 5)."""
+    v = _finite_nonnegative(text)
+    if v > 1:
+        raise argparse.ArgumentTypeError(f"{text!r}: give a number from 0 to 1")
     return v
 
 
