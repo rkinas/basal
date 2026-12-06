@@ -5076,13 +5076,21 @@ class _VLLMOverlap:
         from vllm.engine.arg_utils import AsyncEngineArgs
         from vllm.usage.usage_lib import UsageContext
         from vllm.v1.engine.async_llm import AsyncLLM
-        self.loop = asyncio.new_event_loop()
-        threading.Thread(target=self.loop.run_forever, name="basal-vllm", daemon=True).start()
         args = AsyncEngineArgs(**{"seed": 0, "disable_log_stats": True, **kw})
+        self.loop = asyncio.new_event_loop()
+        thread = threading.Thread(target=self.loop.run_forever, name="basal-vllm", daemon=True)
+        thread.start()
 
         async def start():
             return AsyncLLM.from_engine_args(args, usage_context=UsageContext.LLM_CLASS)
-        self.engine = asyncio.run_coroutine_threadsafe(start(), self.loop).result()
+        try:
+            self.engine = asyncio.run_coroutine_threadsafe(start(), self.loop).result()
+        except BaseException:  # the engine did not start: its loop and thread stop too (they ran on, one per failure)
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            thread.join(10)
+            if not thread.is_alive():
+                self.loop.close()
+            raise
         self.ids = itertools.count()
 
     def generate(self, reqs, sps, use_tqdm=False):

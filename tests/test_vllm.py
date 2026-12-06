@@ -293,6 +293,25 @@ def test_overlap_runs_calls_together(tmp_path, fake_async_vllm):
     assert be.llm.collective_rpc("basal_unified_flags") == [(0, 0)]  # (the Gemma 4 Unified media check)
 
 
+def test_overlap_engine_that_fails_to_start_stops_its_loop(fake_async_vllm, monkeypatch):
+    """--vllm-overlap on: an AsyncLLM that raised at its start (out of memory, a bad engine argument) left the event
+    loop of _VLLMOverlap running in its thread, one more per failed start. The loop stops, and the error is raised."""
+    import threading
+
+    from basal.engine import _VLLMOverlap
+
+    def fail(args, usage_context):
+        raise RuntimeError("no memory left for the KV cache")
+    monkeypatch.setattr(sys.modules["vllm.v1.engine.async_llm"].AsyncLLM, "from_engine_args", staticmethod(fail))
+    before = set(threading.enumerate())
+    with pytest.raises(RuntimeError, match="no memory left"):
+        _VLLMOverlap(model="m")
+    left = [t for t in threading.enumerate() if t.name == "basal-vllm" and t not in before]
+    for t in left:
+        t.join(1)
+    assert not [t for t in left if t.is_alive()]
+
+
 def test_overlap_flag():
     assert parser().parse_args([]).vllm_overlap == "off"
     assert parser().parse_args(["--mode", "vllm", "--vllm-overlap", "on"]).vllm_overlap == "on"
