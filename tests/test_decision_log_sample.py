@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from basal import decision_log as D
+from basal import decision_rules
 from basal import server as S
 from basal.auth import request_ids
 from basal.server import Server, http_app, parser
@@ -51,9 +52,11 @@ def test_a_line_names_the_request_the_configuration_and_the_review_probabilities
     assert first["id"] == "t-17" and first["group"] == "customer-3" and first["request_id"].startswith("req_")
     assert second["id"] is None and second["group"] is None and second["request_id"] != first["request_id"]
     cal = engine / "CALIBRATION.json"
-    assert first["serving"] == {"model": srv.name, "revision": srv.revision, "adapter": None, "mode": "eager",
-                                "layout": srv.layout, "orders": srv.orders,
-                                "calibration_sha256": hashlib.sha256(cal.read_bytes()).hexdigest()}
+    signature = decision_rules.inference_signature(S.models_entry(srv, "eager"))
+    assert first["serving"] == {"v": 2, "model": srv.name, "revision": srv.revision, "model_content": None,
+                                "adapter": None, "mode": "eager", "layout": srv.layout, "orders": srv.orders,
+                                "calibration_sha256": hashlib.sha256(cal.read_bytes()).hexdigest(),
+                                "signature_sha256": D.signature_sha256(signature)}
     assert first["answers"]["covered"]["review_p"] == 0.0 and first["answers"]["unsure"]["review_p"] == 1.0
     assert "request" not in first and "review_sample" not in first  # (--log-requests, --review-sample: off)
 
@@ -380,10 +383,11 @@ def dual_serving(tmp_path, model, header=None, *flags):
 def test_a_dual_models_prefix_calibration_is_in_the_serving_configuration(tmp_path, engine):  # noqa: F811
     """A dual model's requests of several questions take their prefix reading's file (CALIBRATION.header.json): two
     servers that differ only in that file, or in --dual-reading, log different serving configurations, which
-    basal-feedback keeps apart; a model that is not dual logs the fields of before."""
+    basal-feedback keeps apart; a model that is not dual logs no dual fields."""
     from basal.feedback import serving_key
     plain = served(tmp_path).log_serving
-    assert set(plain) == {"model", "revision", "adapter", "mode", "layout", "orders", "calibration_sha256"}
+    assert set(plain) == {"v", "model", "revision", "model_content", "adapter", "mode", "layout", "orders",
+                          "calibration_sha256", "signature_sha256"}
     (a, ha), (b, hb) = (dual_serving(tmp_path, engine, {"thresholds": {"0.05": {"confidence": c}}}) for c in (0.4, 0.9))
     none, _ = dual_serving(tmp_path, engine)
     pinned, _ = dual_serving(tmp_path, engine, None, "--dual-reading", "two-way")

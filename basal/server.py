@@ -2893,7 +2893,7 @@ class Server:
         dual = (self.dual_reading, self.cal_prefix_file) if getattr(self, "dual", False) else None  # (its prefix file)
         self.log_serving = decision_log.serving(
             self.name, self.revision, self.adapter.identity if self.adapter else None, self.mode_label or a.mode,
-            self.layout, self.orders, applied, dual) if self.log else None
+            self.layout, self.orders, applied, dual, self.model_content) if self.log else None
         # GET /v1/models' serving_fields: what else makes this server's probabilities (decision rules' signature)
         self.cal_sha256, self.quant = decision_log.calibration_sha256(applied), (
             getattr(self.backend, "resolved_quant", None) or quant
@@ -2926,8 +2926,12 @@ class Server:
         self.long_lane_setup(kind, a)
         self.long_lane_signature = long_lane_signature(a, self.long_tokens)
         self.decision_rules = None
+        entry = models_entry(self, served_mode(self, a)) if rules is not None or self.log_serving is not None else None
+        if self.log_serving is not None:  # (the log's serving: the whole inference signature, every option resolved)
+            self.log_serving["signature_sha256"] = decision_log.signature_sha256(
+                decision_rules.inference_signature(entry))
         if rules is not None:  # (refused at start-up when fitted on another serving: SystemExit)
-            check_rules_signature(rules, a.decision_rules, models_entry(self, served_mode(self, a)))
+            check_rules_signature(rules, a.decision_rules, entry)
             self.decision_rules = rules
             print(f"basal: decision rules {rules.id} (experimental): {len(rules.rules)} rules, applied to the "
                   "questions that select one", flush=True)

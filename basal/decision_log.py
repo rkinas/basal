@@ -13,7 +13,11 @@ A line (one per request, as before) also holds:
 - "serving": what the decisions were served with: model, revision, adapter, mode, layout, orders and the sha256 of
   the calibration file (null without one), and for a dual model also its --dual-reading and the sha256 of its prefix
   reading's file (null when the main file serves both readings), so labels are joined only to decisions of one
-  configuration;
+  configuration. From 3.0.5 (its "v": 2) also "model_content", the content of a local model folder (null for a
+  Hugging Face snapshot, which its revision names), and "signature_sha256", the sha256 of the server's whole
+  inference signature (decision_rules.SIGNATURE_FIELDS: the weights, the engine's numerical settings and how a
+  request is read), so a model replaced in its folder, or served with another numerical setting under the same name,
+  is another configuration;
 - per answer "review_p": the probability that basal-serve sent the decision to a person: 1 when it deferred (abstain;
   an act whose action is the defer action, with or without max_error; a task answer, or one of its claims or fields,
   not automated at one of its max_error targets and automated at none, a decision of a task taking its task answer's;
@@ -154,15 +158,28 @@ def calibration_sha256(path):
     return h.hexdigest()
 
 
-def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=None, calibration=None, dual=None):
+SERVING_VERSION = 2  # 2 (3.0.5): "serving" has model_content and signature_sha256; a line without "v": before
+
+
+def serving(name, revision=None, adapter=None, mode=None, layout=None, orders=None, calibration=None, dual=None,
+            content=None):
     """What a line's decisions were served with (computed once at start). dual: a dual model's (its --dual-reading, the
     file of its prefix reading or None): its requests of several questions take that file's temperatures and
-    certificates, so it is part of the configuration; another model's lines keep the fields of before."""
-    out = {"model": name, "revision": revision, "adapter": adapter, "mode": mode, "layout": layout,
-           "orders": orders, "calibration_sha256": calibration_sha256(calibration)}
+    certificates, so it is part of the configuration; another model's lines keep the fields of before. content: the
+    local model folder's model_content (None for a snapshot of the Hub). The server adds "signature_sha256"
+    (signature_sha256) once every option is resolved, at the end of its start."""
+    out = {"v": SERVING_VERSION, "model": name, "revision": revision, "model_content": content, "adapter": adapter,
+           "mode": mode, "layout": layout, "orders": orders, "calibration_sha256": calibration_sha256(calibration)}
     if dual is not None:
         out["dual_reading"], out["prefix_calibration_sha256"] = dual[0], calibration_sha256(dual[1])
     return out
+
+
+def signature_sha256(signature):
+    """The sha256 hex of an inference signature (decision_rules.inference_signature: {field: value}) in canonical JSON
+    (sorted keys, no spaces)."""
+    text = json.dumps(signature, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 KEY_VERSION = "v2"  # request_key's form; a line without one (before 3.0.5) is keyed from its stored request

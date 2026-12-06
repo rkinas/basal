@@ -15,9 +15,10 @@ What it keeps, and why:
 - only the requests of the audit sample (their line's "review_sample" says "in"): a uniform sample of requests,
   automated and deferred decisions alike. Labels of the decisions basal deferred alone describe the uncertain tail
   and say nothing about the errors among the accepted ones, which is what a threshold certifies;
-- one serving configuration (the line's "serving": model, revision, adapter, mode, layout, orders, calibration file):
-  by default the one of the log's last line (--serving all lists them), since another model or calibration answered
-  other probabilities;
+- one serving configuration (the line's "serving": model, revision, adapter, mode, layout, orders, calibration file,
+  and from 3.0.5 the local model folder's content and the whole inference signature, decision_log.serving): by
+  default the one of the log's last line (--serving all lists them), since another model, setting or calibration
+  answered other probabilities. A line of an earlier release, without those fields, is of another configuration;
 - one line per request: a "cache": "hit" line repeats a decision computed once, and a request logged twice (the same
   request_key: the request as sent, in its order, with its reading settings, its ids aside) is kept once. A line of an
   earlier release, without a request_key, is keyed from the request it stored (decision_log.request_key), and one

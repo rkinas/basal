@@ -248,3 +248,37 @@ def test_an_older_log_is_keyed_by_its_stored_requests(tmp_path):
     assert list(out["r1"]["questions"]["u"]["criteria"]) == ["low", "high"]
     assert list(out["r2"]["questions"]["u"]["criteria"]) == ["high", "low"]
     assert sorted(out) == ["r1", "r2"] and rep["unmatched"] == ["r3"] and rep["dropped"] == {"no_request": 1}
+
+
+def test_a_model_replaced_in_its_folder_starts_another_serving_configuration(tmp_path, engine):  # noqa: F811
+    """Two starts of basal-serve under one name append to one log, the second with other weights in the same local
+    folder: each start's lines carry its own serving configuration (the folder's content and the inference
+    signature), so basal-feedback's latest configuration keeps the second start's requests only (both starts were
+    one configuration, and their decisions were pooled). A start with another numerical setting is another one too."""
+    log = tmp_path / "decisions.jsonl"
+    args = ["--mode", "eager", "--model", "stub", "--log-decisions", str(log), "--log-requests", "--review-sample", "1"]
+    noul = {"type": "noul", "instructions": "Late?", "criteria": {"true": "late ~0.7", "false": "on time ~0.3"}}
+
+    def start(ids, *extra):
+        srv = Server(parser().parse_args(args + list(extra)))
+
+        async def go():
+            w = asyncio.get_running_loop().create_task(srv.worker())
+            try:
+                for i in ids:
+                    await srv.decide({"id": i, "state": f"Invoice {i}.", "questions": {"late": noul}})
+            finally:
+                w.cancel()
+        asyncio.run(go())
+        srv.log.close()
+    (engine / "model.safetensors").write_bytes(b"the first weights")
+    start(["a1", "a2"])
+    (engine / "model.safetensors").write_bytes(b"other weights in the same folder")
+    start(["b1", "b2"])
+    out, rep = labelled_by_id(tmp_path, log, ["a1", "a2", "b1", "b2"], {"late": "yes"})
+    assert sorted(out) == ["b1", "b2"] and rep["dropped"] == {"other_serving": 2}
+    first, second = (json.loads(x)["serving"] for x in log.read_text(encoding="utf-8").splitlines()[1:3])
+    assert first["model"] == second["model"] and first["model_content"] != second["model_content"]
+    start(["c1"], "--dtype", "float32")
+    out, rep = labelled_by_id(tmp_path, log, ["b1", "c1"], {"late": "yes"})
+    assert sorted(out) == ["c1"] and len(rep["servings"]) == 3

@@ -445,8 +445,10 @@ basal-calibrate labelled.jsonl --model ... --mode ... --out CALIBRATION.json
     a request with images or audio is left out, since the log keeps them as their sha256 and size only),
     its `group` when it had one, and its labelled questions with their `gold`;
   - only the decisions of one serving configuration: model, revision, adapter, mode, layout, orders and calibration
-    file. By default that is the log's last line's (`--serving most`: the most frequent one; `--serving all` lists
-    them);
+    file, and from 3.0.5 the content of a local model folder and the server's whole inference signature, so weights
+    replaced in the same folder start another configuration. By default that is the log's last line's
+    (`--serving most`: the most frequent one; `--serving all` lists them). In a log that spans an upgrade to 3.0.5,
+    the lines written before it are another configuration;
   - one line per request: a response-cache hit and a request logged twice are kept once. Twice means the same
     `request_key` (3.0.5): the same request in the same order with the same settings, whatever its ids. A log of an
     earlier release is keyed from the requests it stored, and a line stored without its request is not joined.

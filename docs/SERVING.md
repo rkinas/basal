@@ -341,7 +341,13 @@ benchmarking a GPU.
   - `serving`: `model`, `revision`, `adapter`, `mode`, `layout`, `orders` and `calibration_sha256` (the sha256 of
     the calibration file in use, null without one). A dual model's lines also have `dual_reading` (`--dual-reading`)
     and `prefix_calibration_sha256`, the sha256 of its prefix reading's file (`CALIBRATION[.<engine>].<layout>.json`,
-    whose temperatures and thresholds its requests of several questions take; null when the main file serves both);
+    whose temperatures and thresholds its requests of several questions take; null when the main file serves both).
+    From 3.0.5 it also has `"v": 2`, `model_content` (the content of a local model folder, as `GET /v1/models` shows
+    it; null for a Hugging Face snapshot, which `revision` names) and `signature_sha256`, the sha256 of the server's
+    whole inference signature ([DECISION_RULES.md](DECISION_RULES.md#get-v1models): the weights, the engine's
+    numerical settings and how a request is read). Weights replaced in the same folder, or another numerical setting
+    under the same name, make another configuration. To record the signature, basal-serve reads the model files once
+    at start-up, as `GET /v1/models` does on its first call;
   - per question `review_p`: the probability that basal-serve sent the decision to a person. It is 1 when it
     deferred, the `--review-sample` rate when it was automated, and 0 without that option. Deferred are: `abstain`;
     an `act` whose action is its defer action, deferred by `max_error` or the cheapest without it; and a task answer
