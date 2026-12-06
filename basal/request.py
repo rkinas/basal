@@ -12,6 +12,7 @@ import asyncio
 import contextvars
 import json
 import math
+import re
 from collections import Counter
 
 from .prompt import RequestError
@@ -25,6 +26,26 @@ BIG_BODY = 2**20  # a longer body is parsed and checked off the event loop (requ
 # a body request_json checked off the event loop: {field: (its value, check_json's RequestError or None)}, for
 # check_json(known=...) in the same request (Server.admit), so the event loop does not walk it again
 CHECKED = contextvars.ContextVar("basal_checked", default=None)
+# A body's JSON values in memory once parsed: about VALUE_BYTES each (an empty list is 56 bytes and its place in the
+# list 8 more). A long body is read only if its values fit in PARSE_FACTOR times its size, or in MAX_PARSED whatever
+# its size: 32 MiB of small containers ([[],[],...]) took 730-820 MiB to parse, 23 times the body.
+VALUE_BYTES, PARSE_FACTOR, MAX_PARSED = 64, 8, 64 * 2**20
+STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)  # a JSON string with its escapes (runs of plain bytes at once)
+
+
+def check_values(raw):
+    """A long body's JSON values, counted before it is parsed (its commas, arrays and objects outside its strings): one
+    whose values would take more than PARSE_FACTOR times its size in memory, and more than MAX_PARSED, is refused
+    before json.loads builds them. The count without strings runs only when the plain count is over the bound."""
+    cap = max(PARSE_FACTOR * len(raw), MAX_PARSED) // VALUE_BYTES
+    if raw.count(b",") + raw.count(b"[") + raw.count(b"{") <= cap:
+        return
+    bare = STRING.sub(b'""', raw)
+    n = bare.count(b",") + bare.count(b"[") + bare.count(b"{")
+    if n > cap:
+        raise RequestError(f"the request body holds about {n:,} JSON values in {len(raw) / 2**20:.0f} MiB, more than a "
+                           f"body of its size is read with ({cap:,}): send the values as fewer, longer ones (a text "
+                           "instead of a list of its words) or in several requests")
 
 
 def _text_ok(s, where):
@@ -163,6 +184,7 @@ async def request_json(request, pool=None, check=False):
         raw = await request.body()
         if len(raw) > BIG_BODY:
             def read():
+                check_values(raw)  # (before json.loads builds its values)
                 body = read_json(raw)
                 return body, check_parts(body) if check else None
             body, parts = await asyncio.get_running_loop().run_in_executor(pool, read)

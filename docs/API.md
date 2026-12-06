@@ -129,7 +129,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     `questions`, a wrong field value, too many options, a prompt longer than the context, a field not available in
     the server's mode or model, more branches than `--max-branches`, 4,096 by default, task questions counted as
     the questions they expand to, prompts holding more than `--max-prompt-mb` of text, 512 MiB by default, counted
-    before they are rendered; objects and arrays nested more than 256 levels, a string with a lone surrogate
+    before they are rendered; a body over 1 MiB whose JSON values (its commas, arrays and objects outside strings)
+    would take more than 8 times its size in memory and more than 64 MiB, refused before it is parsed, as 32 MiB of
+    empty arrays; objects and arrays nested more than 256 levels, a string with a lone surrogate
     such as `"\udead"`, a NaN or an infinity among the questions' numbers). Every check that needs no engine work
     runs before any of it (the facts, media decoding, rendering, the queue); the context is checked once the prompts
     are tokenized, before the engine runs;

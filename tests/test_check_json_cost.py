@@ -145,3 +145,40 @@ def test_a_long_body_is_parsed_and_checked_off_the_event_loop(monkeypatch):
     assert bad.status_code == 422 and bad.json()["error"] == _said(check_json, {"state": long_state + ["\udead"]})
     where.clear()
     assert post({"state": "short", "questions": {"q": q}}).status_code == 200 and not where
+
+
+def test_a_long_body_of_many_small_values_is_refused_before_it_is_parsed(monkeypatch):
+    """32 MiB of small containers ([[],[],...]) took 730-820 MiB to parse, 23 times the body. A long body whose JSON
+    values (its commas, arrays and objects outside its strings) would take more than 8 times its size and more than
+    64 MiB is refused (422) before json.loads builds them, with a message that says what to send instead. Commas and
+    brackets inside strings do not count, and a body within the bound is read as before."""
+    import asyncio
+
+    import basal.request as request_module
+    from basal.request import BIG_BODY, check_values
+    from test_calibrate import StubBackend
+    from test_http_status import AppServer, on_app
+
+    parsed = []
+    real_read = request_module.read_json
+    monkeypatch.setattr(request_module, "read_json", lambda raw: parsed.append(len(raw)) or real_read(raw))
+    srv = AppServer(StubBackend())
+    srv.context = (10**9, "test")
+
+    def post(raw):
+        async def go(c):
+            return await c.post("/v1/systemone", content=raw, headers={"content-type": "application/json"})
+        return asyncio.run(on_app(srv, go))
+    small = b"[" + b"[]," * ((16 * 2**20 - 3) // 3) + b"[]]"  # (16 MiB: about 5.6 million arrays)
+    r = post(b'{"state": "x", "questions": {}, "extra": ' + small + b"}")
+    assert r.status_code == 422 and "JSON values in 16 MiB" in r.json()["error"] and not parsed
+    assert "send the values as fewer, longer ones" in r.json()["error"]
+    q = {"type": "noul", "instructions": "Ok?", "criteria": {"true": "Yes ~0.8", "false": "No ~0.2"}}
+    texty = json.dumps({"state": "a, [b], {c}, " * (BIG_BODY // 4), "questions": {"q": q}}).encode()
+    check_values(texty)  # (its commas and brackets are inside a string)
+    r = post(texty)
+    assert r.status_code == 200, r.text[:200]
+    within = json.dumps({"state": [{"k": i} for i in range(2**20 // 8)], "questions": {"q": q}}).encode()
+    check_values(within)
+    with pytest.raises(RequestError, match="JSON values"):
+        check_values(b"[" + b"1," * (2**25) + b"1]")  # (64 MiB of numbers: more than 64 MiB of values)
