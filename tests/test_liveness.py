@@ -219,6 +219,30 @@ def test_a_stalled_long_lane_fails_its_requests_and_refuses_new_long_ones():
     assert main is None and after == {}
 
 
+def test_two_stalled_calls_of_a_lane_keep_it_stalled_until_both_end(capfd):
+    """The CUDA graph engine runs two main-lane calls at once, and both stall: the lane serves again (GET /health 200,
+    new requests admitted) only once both have ended. Before, the lane kept one stalled call, the later one found, and
+    when that one ended it served again with the other still hung."""
+    async def go():
+        loop = asyncio.get_running_loop()
+        srv = AppServer(Engine())
+        srv.stall_s = "auto"
+        first, second = object(), object()
+        srv.watch(first, "main", 2, [loop.create_future()])
+        srv.watch(second, "main", 2, [loop.create_future()])
+        for call in (first, second):                     # (as stall_watch finds them)
+            srv.watched[call][5] = True
+            srv.on_stall(call, srv.watched[call], 400.0)
+        srv.unwatch(second)                              # one of them ends after all
+        during = srv.health()[1], dict(srv.stalled)
+        srv.unwatch(first)                               # and then the other
+        return during, srv.health()[1], dict(srv.stalled), first
+    (status, stalled), after, left, first = asyncio.run(go())
+    assert status == 503 and stalled == {"main": first}
+    assert after == 200 and left == {}
+    assert capfd.readouterr().err.count("serving again") == 1
+
+
 def test_a_main_lane_stall_leaves_no_pending_entries_in_the_lane_gate(capfd):
     """--long-lane with --stall-s: the main-lane entries a stall drains (the queue, the --scheduler backlog) were counted
     pending in the lane gate when they were queued, and no engine call counts them done. They are dropped from it, so

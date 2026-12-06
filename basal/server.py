@@ -3323,6 +3323,11 @@ class Server:
     def unwatch(self, token):
         w = (self.watched or {}).pop(token, None)
         if w is not None and self.stalled.get(w[3]) is token:  # a stalled call ended after all: serving again
+            # (unless another stalled call of its lane still runs: the CUDA graph engine runs two calls at once)
+            other = next((t for t, x in self.watched.items() if x[3] == w[3] and x[5]), None)
+            if other is not None:
+                self.stalled[w[3]] = other
+                return
             del self.stalled[w[3]]
             print(f"basal: the stalled engine call ({w[3]} lane) ended after {time.perf_counter() - w[0]:.0f} s; "
                   "serving again", file=sys.stderr, flush=True)
