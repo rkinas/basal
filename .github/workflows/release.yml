@@ -5,7 +5,9 @@ name: Release
 # (dry_run, on by default: every build and check, no upload). A final version's tag push uploads; a pre-release's
 # (3.0.0rc1) is built and checked only, and uploads only by hand on its tag with dry_run off. Nothing uploads from a
 # branch, a pull request or another repository, and every upload job waits in the `pypi` environment until one of its
-# reviewers approves it.
+# reviewers approves it. Every job needs `check`: the whole CPU test suite on the tag's commit, the release text on a
+# final version's tag (scripts/check_release_text.py) and, for an upload, the tag's commit on main. No GPU job runs
+# here (CI has none): the CUDA and Metal kernel tests are not part of this gate.
 on:
   push:
     tags: ["v3.*"]
@@ -29,7 +31,7 @@ concurrency:
 jobs:
   check:  # the tag is the version everywhere; test_versions (manifests, the Dockerfile's ARG and ENTRYPOINT flags)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     outputs:
       version: ${{ steps.v.outputs.version }}
       upload: ${{ steps.v.outputs.upload }}
@@ -38,6 +40,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           persist-credentials: false
+          fetch-depth: 0  # every branch's history: an upload's commit must be on main (below)
       - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
         with:
           version: "0.10.9"
@@ -68,13 +71,29 @@ jobs:
           fi
           echo "upload=$upload" >> "$GITHUB_OUTPUT"
           echo "basal $version, ref $GITHUB_REF, event $GITHUB_EVENT_NAME, upload $upload, pre-release $pre"
-      # the CI test environment (uv.lock's versions, the CPU build of its torch): test_versions imports basal.server
+      # an upload is of a commit on main: the tag is made on the merge of the release's pull request, never on a
+      # branch that main does not hold
+      - name: the tag's commit is on main
+        if: steps.v.outputs.upload == 'true'
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on main: merge the release into main, tag that commit"
+            exit 1
+          }
+      # on a final version's tag the release text is final: no [[DAY]] left in README.md, WHATS_NEW or the release
+      # notes, and RELEASE_DATE (GET /v1/models) is WHATS_NEW's date. Not on a branch, a pull request or a
+      # pre-release's tag, where the date is still to be filled in
+      - name: the release text is final
+        if: github.ref_type == 'tag' && steps.v.outputs.prerelease == 'false'
+        run: uv run --no-project python scripts/check_release_text.py
+      # the CI test environment (uv.lock's versions, the CPU build of its torch), as ci.yml's test-linux
       - run: uv venv
       - run: uv export --locked --extra test --no-emit-project --no-hashes -o locked.txt
       - run: uv pip install "$(grep -E '^torch==' locked.txt | cut -d' ' -f1)" --index-url https://download.pytorch.org/whl/cpu
       - run: grep -v -E '^(nvidia-|cuda-|triton==|torch==)' locked.txt > deps.txt && uv pip install -r deps.txt
       - run: uv pip install --no-deps -e .
-      - run: uv run --no-sync pytest -q tests/test_versions.py tests/test_check_wheel.py
+      # the whole CPU suite on this commit (ci.yml ran it on the pull request, not necessarily on what is tagged)
+      - run: uv run --no-sync pytest -q -n 2 --dist loadfile  # whole files per worker: module fixtures load once
 
   python:  # the sdists and wheels of both distributions, each checked
     needs: check
