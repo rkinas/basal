@@ -204,3 +204,65 @@ def test_the_router_refuses_a_page_of_another_site_on_any_bind():
         bad = c.post("/v1/systemone", json=BODY, headers={"origin": "http://attacker.example"})
     assert (ok.status_code, own.status_code, bad.status_code) == (200, 200, 403)
     assert "another site" in bad.json()["error"]
+
+
+def test_a_server_bound_to_another_loopback_address_answers_requests_to_it():
+    """--host 127.0.0.2 (or a name under .localhost): the Host its own requests give was not on the list, and every
+    request answered 403. The bind's own name is on it now; --allowed-hosts entries are read as a Host gives them."""
+    assert "127.0.0.2" in allowed_hosts("127.0.0.2") and "basal.localhost" in allowed_hosts("basal.localhost")
+    assert allowed_hosts("127.0.0.1", "basal.lan:8000, [::1], B.example") == {"basal.lan", "::1", "b.example",
+                                                                             *LOOPBACK_NAMES}
+    calls = []
+    assert requests(["--host", "127.0.0.2"], calls)({"host": "127.0.0.2:8000"})[0] == 200
+    assert requests(["--host", "127.0.0.1", "--allowed-hosts", "basal.lan:8000"], calls)({"host": "basal.lan"})[0] == 200
+
+
+@pytest.mark.parametrize("host", ["[::1]evil", "localhost:port", "localhost:", "user@localhost", "[::1"])
+def test_a_host_that_is_no_host_and_port_is_refused(host):
+    """"[::1]evil" was read as ::1 and "localhost:port" as localhost: a Host is a host and an optional port."""
+    calls = []
+    assert requests(["--host", "127.0.0.1"], calls)({"host": host})[0] == 403 and calls == []
+
+
+def test_a_request_with_two_hosts_or_two_origins_is_refused():
+    """The check read the last of two Host (or Origin) headers, the app the first: the request is refused (no
+    browser sends either twice)."""
+    a = parser().parse_args(["--mode", "eager", "--host", "127.0.0.1"])
+    srv = AppServer(Engine())
+    app = served_app(srv, a)
+
+    async def go(headers):
+        sent, body = [], [{"type": "http.request", "body": json.dumps(BODY).encode(), "more_body": False}]
+
+        async def receive():
+            if body:
+                return body.pop()
+            await asyncio.get_running_loop().create_future()  # (the client stays connected)
+
+        async def send(m):
+            sent.append(m)
+        scope = {"type": "http", "method": "POST", "path": "/v1/systemone", "raw_path": b"/v1/systemone",
+                 "query_string": b"", "headers": headers, "http_version": "1.1", "scheme": "http",
+                 "server": ("127.0.0.1", 8000), "client": ("127.0.0.1", 1), "root_path": ""}
+        worker = asyncio.get_running_loop().create_task(srv.worker())
+        try:
+            await asyncio.wait_for(app(scope, receive, send), 10)
+        finally:
+            worker.cancel()
+        return next(m["status"] for m in sent if m["type"] == "http.response.start")
+    for headers in ([(b"host", b"attacker.example"), (b"host", b"127.0.0.1:8000")],
+                    [(b"host", b"127.0.0.1:8000"), (b"origin", b"http://attacker.example"),
+                     (b"origin", b"http://127.0.0.1:8000")]):
+        assert asyncio.run(go([*headers, (b"content-type", b"application/json")])) == 403
+
+
+def test_a_page_of_an_allowed_hosts_name_on_another_port_or_scheme_is_another_site():
+    """--allowed-hosts basal.lan: a page of basal.lan on any port or scheme passed by its name alone (a sibling
+    service's page could make the server act). Only the request's own site passes now; a page of this machine (any
+    port: a loopback name) still does, as SERVING.md says ("an Origin other than a loopback page")."""
+    calls = []
+    post = requests(["--host", "127.0.0.1", "--allowed-hosts", "basal.lan"], calls)
+    assert post({"host": "basal.lan:8000", "origin": "http://basal.lan:8000"})[0] == 200
+    assert post({"host": "basal.lan", "origin": "https://basal.lan"})[0] == 200
+    assert post({"host": "basal.lan:8000", "origin": "http://basal.lan:9000"})[0] == 403
+    assert post({"host": "basal.lan:8000", "origin": "http://localhost:3000"})[0] == 200

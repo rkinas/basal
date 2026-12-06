@@ -249,18 +249,28 @@ def allowed_hosts(bind, allowed=None, api_keys=None):
     and the loopback names; without it, the loopback names when the server is bound to a loopback host and has no
     --api-keys (a web page cannot then reach it through DNS rebinding), else no check (a server bound to the network
     is reached by name or address; one with --api-keys needs a key a page does not have)."""
-    if allowed is not None:
-        names = [h.strip().lower() for h in allowed.split(",") if h.strip()]
-        return None if "*" in names else set(names) | set(LOOPBACK_NAMES)
-    return set(LOOPBACK_NAMES) if loopback(bind) and not api_keys else None
+    own = {_host_of(bind)} if loopback(bind) else set()  # (127.0.0.2, x.localhost: the bind's own name, which a
+    # request to it gives; it was refused)
+    if allowed is not None:  # (an entry as a Host gives it: "basal.lan:8000", "[::1]" are their names)
+        names = [_host_of(h) for h in allowed.split(",") if h.strip()]
+        return None if "*" in names else set(names) | set(LOOPBACK_NAMES) | own
+    return set(LOOPBACK_NAMES) | own if loopback(bind) and not api_keys else None
 
 
 def _host_of(value):
-    """The host part of a Host header value ("127.0.0.1:8000", "[::1]:8000", "localhost")."""
+    """The host part of a Host header value ("127.0.0.1:8000", "[::1]:8000", "localhost"), or "" for one that is not
+    a host and an optional port ("[::1]evil", "localhost:port", "user@host": they were read as the host before them)."""
     value = value.strip().lower()
     if value.startswith("["):
-        return value[1:value.find("]")] if "]" in value else value[1:]
-    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+        end = value.find("]")
+        host, rest = (value[1:end], value[end + 1:]) if end > 0 else ("", "")
+    elif value.count(":") == 1:
+        host, rest = value.split(":")[0], ":" + value.split(":")[1]
+    else:
+        host, rest = value, ""
+    if rest and not (rest[0] == ":" and rest[1:].isdigit() and rest[1:].isascii()) or "@" in host or "/" in host:
+        return ""
+    return host
 
 
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")  # methods a page of another site may send without the Origin check (hosts None)
@@ -296,11 +306,15 @@ def host_check(app, hosts, cors_origins=()):
         if scope["type"] != "http" or (scope["path"] in ("/health", "/health/") and scope["method"] in ("GET", "HEAD")):
             await app(scope, receive, send)
             return
-        headers = dict(scope.get("headers", ()))
+        raw = scope.get("headers", ())
+        headers = dict(raw)
         host = headers.get(b"host", b"").decode("latin1")
         origin = headers.get(b"origin", b"").decode("latin1").strip()
         why = None
-        if hosts is not None and (not host.strip() or _host_of(host) not in hosts):
+        twice = [n.decode("latin1") for n in (b"host", b"origin") if sum(k == n for k, _ in raw) > 1]
+        if twice:  # (this check read the last, the app the first: one request, two hosts)
+            why = f"the request gives its {twice[0].title()} header more than once"
+        elif hosts is not None and (not host.strip() or _host_of(host) not in hosts):
             why = f"Host {host!r} is not one this server answers (--allowed-hosts)"
         elif origin and not any_origin and (hosts is not None or scope["method"] not in SAFE_METHODS) \
                 and origin.rstrip("/").lower() not in origins and not _same_origin(origin, host):
@@ -308,7 +322,9 @@ def host_check(app, hosts, cors_origins=()):
                 name = urlsplit(origin).hostname
             except ValueError:
                 name = None
-            if hosts is None or name is None or name.lower() not in hosts:
+            # (a page of this machine, any port: allowed by its name; one of another --allowed-hosts name only as the
+            # request's own site, _same_origin: a page on another port or scheme of that name is another site)
+            if hosts is None or name is None or name.lower() not in hosts or not loopback(name):
                 why = f"Origin {origin!r} is not allowed: a page of another site (--cors-origins, --allowed-hosts)"
         if why is not None:
             await _json(send, 403, error_object(scope["path"], 403, why, "FORBIDDEN"))
