@@ -34,6 +34,23 @@ from . import adapter as adapter_module
 from .engine import GraphBackend, modelopt_refused, one_way_refused, refuse_looped
 from .prompt import PREFILL
 
+# Every kernel here computes element offsets in 32 bits (Triton's int32 program ids, aranges and integer arguments), so
+# an offset of 2^31 or more wraps. The models this mode runs stay far below it (16,384 tokens x an MLP 11,008 wide is
+# 1.8 x 10^8), and a launch that would reach it is refused (_offsets_fit) rather than run on 64-bit offsets, a kernel
+# change not measured on Strix Halo yet. Projection weights are checked once, in StrixHaloFastBackend.unsupported.
+OFFSET_LIMIT = 2 ** 31
+
+
+def _offsets_fit(what, **tensors):
+    """Refuse a kernel launch that would compute an element offset of OFFSET_LIMIT or more. tensors: name ->
+    (rows, row stride, columns) of each activation the launch indexes."""
+    for name, (rows, stride, cols) in tensors.items():
+        top = (rows - 1) * stride + cols - 1
+        if rows > 0 and top >= OFFSET_LIMIT:
+            raise ValueError(f"--mode strix cannot run {what}: its {name} of {rows} rows x {cols} would need element "
+                             f"offset {top}, and its kernels compute offsets in 32 bits (up to 2^31 - 1). Send fewer "
+                             f"or shorter prompts per request")
+
 
 # -- kernels -------------------------------------------------------------------------------------------------------
 @triton.jit
@@ -243,6 +260,8 @@ class StrixHaloFastBackend(GraphBackend):
             bn, bk = max(c["BN"] for _, c in cfgs), max(c["BK"] for _, c in cfgs)
             if n % bn or k % bk:
                 out.append(f"{name} projection {k} -> {n} (multiples of {bk} -> {bn})")
+            if n * k > OFFSET_LIMIT:
+                out.append(f"{name} projection {k} -> {n} ({n * k} weights: the kernels' 32-bit offsets reach 2^31)")
         return out
 
     def __init__(self, model_dir, dtype="bfloat16", warm=True, adapter=None):
@@ -386,6 +405,7 @@ class StrixHaloFastBackend(GraphBackend):
         """qkv projection -> rotary q, k and v, head-major [heads, L, D]."""
         L = qkv.shape[0]
         H, KV, D = self.H, self.KV, self.D
+        _offsets_fit("rotary", qkv=(L, qkv.stride(0), (H + 2 * KV) * D), q=(H * L, D, D))
         q = torch.empty(H, L, D, device=qkv.device, dtype=qkv.dtype)
         k = torch.empty(KV, L, D, device=qkv.device, dtype=qkv.dtype)
         v = torch.empty(KV, L, D, device=qkv.device, dtype=qkv.dtype)
@@ -407,6 +427,7 @@ class StrixHaloFastBackend(GraphBackend):
         """Attention of every token (tok None) or of the query tokens tok (ascending) -> [n, H * D]."""
         H, L, D = q.shape
         n = L if tok is None else tok.shape[0]
+        _offsets_fit("attention", q=(H * L, D, D), output=(n, H * D, H * D))
         o = torch.empty(n, H * D, device=q.device, dtype=q.dtype)
         c = self.ATTN
         # a program's rows are BT tokens x the query heads of one kv head: at least 16, the smallest tl.dot tile on
@@ -422,6 +443,7 @@ class StrixHaloFastBackend(GraphBackend):
     def _ffn_in(self, x, wg, bg, wu, bu):
         M, K = x.shape
         N = wg.shape[0]
+        _offsets_fit("the gate / up projection", input=(M, x.stride(0), K), output=(M, N, N))
         o = torch.empty(M, N, device=x.device, dtype=x.dtype)
         c = next(c for lim, c in self.FFN if lim is None or M <= lim)
         grid = (triton.cdiv(M, c["BM"]) * (N // c["BN"]),)
@@ -434,6 +456,8 @@ class StrixHaloFastBackend(GraphBackend):
         N = w.shape[0]
         o = r if r is not None else torch.empty(M, N, device=x.device, dtype=x.dtype)
         step = M if kind == "down" else self.LINEAR_ROWS
+        rows = min(M, step)  # (rows of one launch: a row chunk starts at its own pointer)
+        _offsets_fit(f"the {kind} projection", input=(rows, x.stride(0), K), output=(rows, o.stride(0), N))
         for a in range(0, M, step):
             xa, oa = x[a: a + step], o[a: a + step]
             m = xa.shape[0]
@@ -443,6 +467,7 @@ class StrixHaloFastBackend(GraphBackend):
         return o
 
     def _norm(self, h, w):
+        _offsets_fit("RMSNorm", input=(h.shape[0], self.hidden, self.hidden))
         x = torch.empty_like(h)
         _rmsnorm[(h.shape[0],)](h, w, x, self.eps, N=self.hidden, num_warps=4)
         return x
