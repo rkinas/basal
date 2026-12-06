@@ -157,6 +157,7 @@ def test_image_formats_beyond_the_listed_ones_are_refused(fmt, monkeypatch):
 def test_a_decoders_not_implemented_error_is_a_422(monkeypatch):
     from PIL import Image
     raw = _saved("PNG")
+    Image.init()  # (first: a format plugin builds an image when it is imported, which the patched load would refuse)
 
     def unsupported(self):
         raise NotImplementedError("Unimplemented pixel format")
