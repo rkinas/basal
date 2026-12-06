@@ -124,7 +124,7 @@ def _kernel(do_not_specialize=()):
 class BlockFormat:
     """One block-scaled format: values of `dtype` within +-qmax (rounded to the nearest integer, ties to even, when
     `rounded`; else saturated and cast), its GEMM the torch op basal::<op> with `stages` pipeline stages (an int, or a
-    function of the GPU called when the kernel is built)."""
+    function of a CUDA device index, called for each device when the kernel is built)."""
 
     def __init__(self, op, dtype, qmax, rounded, stages):
         self.op, self.dtype, self.qmax, self.rounded, self.stages = op, dtype, qmax, rounded, stages
@@ -163,7 +163,7 @@ class BlockFormat:
     def _build(self):
         from torch.library import triton_op, wrap_triton
         kernel, integer = _kernel(), not self.dtype.is_floating_point
-        stages = self.stages() if callable(self.stages) else self.stages
+        stages = self.stages_per_device()
 
         @triton_op(f"basal::{self.op}", mutates_args=())
         def op(q: torch.Tensor, s: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
@@ -172,10 +172,17 @@ class BlockFormat:
             c = torch.empty((M, N), dtype=dtype, device=q.device)
             if M:
                 wrap_triton(kernel)[grid(M, N)](q, s, w, ws, c, M, N, K, BK=BLOCK, INT=integer,
-                                                ALIGNED=aligned(K, N), num_stages=stages, **TILES)
+                                                ALIGNED=aligned(K, N), num_stages=stages[q.device.index], **TILES)
             return c
 
         return op
+
+    def stages_per_device(self):
+        """The GEMM's pipeline stages for each CUDA device index: a callable `stages` takes the device (int8's follow
+        each GPU's shared memory), so on a host with mixed GPUs a layer on another GPU than the current one gets its own
+        GPU's stages, not the current device's."""
+        n = torch.cuda.device_count()
+        return [self.stages(i) if callable(self.stages) else self.stages for i in range(n)]
 
     def build(self):
         """The Triton kernel as the op basal::<op>, built once (before any layer is compiled; CUDA only)."""

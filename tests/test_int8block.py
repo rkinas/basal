@@ -100,3 +100,39 @@ def test_int8_serves_basal_omni_ultra_only_with_its_own_calibration(tmp_path):
     (ultra / "CALIBRATION.int8.json").write_text("{}")
     assert nvfp4_calibration_refused(ultra, "graph", "int8", a) is None
     assert "CALIBRATION.nvfp4.json" in nvfp4_calibration_refused(ultra, "graph", "nvfp4", a)
+
+
+def test_the_int8_gemm_takes_each_gpus_own_pipeline_stages(monkeypatch):
+    """The int8 GEMM's pipeline stages follow the GPU's shared memory, but were read once from the current device: on
+    a host with mixed GPUs (an A100 and an RTX 3090), a layer on the other GPU got the current one's stages. They are
+    now taken per device index, and the kernel launches with its tensors' device's stages. The fp8 format's fixed 4
+    stages are the same on every device."""
+    from types import SimpleNamespace
+
+    from basal import fp8block
+    smem = {0: 164 * 1024, 1: 99 * 1024}  # (A100, then an sm_86 GPU)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_properties",
+                        lambda d: SimpleNamespace(shared_memory_per_block_optin=smem[d]))
+    assert int8block._stages(1) == 2 and int8block._stages() == int8block._stages(0) == 4
+    assert int8block.FORMAT.stages_per_device() == [4, 2]
+    assert fp8block.FORMAT.stages_per_device() == [4, 4]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA")
+def test_the_int8_gemm_on_every_gpu_equals_the_reference_cuda():
+    """On each GPU of the host (a host with mixed GPUs is the case that matters), with device 0 current, the int8 GEMM
+    runs with that GPU's own stages and gives the dequantised reference's product."""
+    stages = int8block.FORMAT.stages_per_device()
+    for i in range(torch.cuda.device_count()):
+        assert stages[i] == int8block._stages(i)
+        dev = torch.device("cuda", i)
+        g = torch.Generator(device=dev).manual_seed(i)
+        x = torch.randn(64, 256, device=dev, generator=g, dtype=torch.bfloat16)
+        w = torch.randn(256, 256, device=dev, generator=g, dtype=torch.bfloat16)
+        q, s = int8block.act_quant(x)
+        wq, ws = int8block.quantize(w)
+        got = int8block.gemm(q, s, wq, ws, torch.bfloat16)
+        ref = int8block._reference(q.cpu(), s.cpu(), wq.cpu(), ws.cpu(), torch.float32)
+        assert torch.allclose(got.float().cpu(), ref, rtol=1e-2, atol=1e-2)

@@ -34,9 +34,11 @@ def int8_refused():
     return None
 
 
-def _stages():
-    """Pipeline stages from the GPU's shared memory (32 KB a stage: 4 on A100 / H100, 2 on sm86 / sm89)."""
-    smem = torch.cuda.get_device_properties(torch.cuda.current_device()).shared_memory_per_block_optin
+def _stages(device=None):
+    """Pipeline stages from a GPU's shared memory (32 KB a stage: 4 on A100 / H100, 2 on sm86 / sm89); device: its
+    index (BlockFormat.stages_per_device: each GPU of a host its own), the current device by default."""
+    smem = torch.cuda.get_device_properties(torch.cuda.current_device() if device is None else device
+                                            ).shared_memory_per_block_optin
     return max(2, min(4, (smem - 8 * 1024) // (32 * 1024)))
 
 
