@@ -923,6 +923,26 @@ def test_kernels_without_triton_run_their_reference(monkeypatch):
     assert torch.equal(got.as_subclass(torch.Tensor), vk.attn512_twoway(q, k, k, 0.125))
 
 
+def test_row_kernels_refuse_operands_they_would_read_past(monkeypatch):
+    """The CUDA row kernels read every operand as [M, D] rows (a weight as D values) with no broadcasting, where the
+    PyTorch reference broadcasts: a smaller anchor or weight was read past its end. The wrappers raise before the
+    kernel runs. (A tensor that reports is_cuda stands in for a CUDA one; the check comes before the op.)"""
+    class CudaLike(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    monkeypatch.setattr(vk, "prepare", lambda: True)
+    h = torch.randn(4, 64).as_subclass(CudaLike)
+    with pytest.raises(ValueError, match="do not broadcast"):
+        vk.varloop_delta_rms_unit(h, torch.randn(1, 64).as_subclass(CudaLike))
+    v = torch.randn(4, 64).as_subclass(CudaLike)
+    with pytest.raises(ValueError, match="do not broadcast"):
+        vk.varloop_prep_mlp(h, v, v[:1], torch.rand(4, 2).as_subclass(CudaLike))
+    with pytest.raises(ValueError, match="pass 64 values"):
+        vk.add_rmsnorm_rowfp8(h, v, torch.ones(32).as_subclass(CudaLike), 1e-6)
+
+
 def test_rowfp8_mm_follows_fp8_accum(monkeypatch):
     """--fp8-accum full and --deterministic turn cuBLAS fast accumulation off (engine.FP8_FAST_ACCUM); the looped
     models' row FP8 GEMM passed use_fast_accum=True whatever they set. (A stand-in for the CUDA operand: the call

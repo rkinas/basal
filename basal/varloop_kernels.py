@@ -948,6 +948,20 @@ def prepare():
     return bool(_OPS)
 
 
+def _same_rows(x, rows=(), vecs=()):
+    """The CUDA row kernels read each operand in rows as x's [M, D] rows and each in vecs as D values, with no
+    broadcasting (the PyTorch reference broadcasts): a smaller operand would be read past its end. Raises instead."""
+    D = x.shape[-1]
+    for t in rows:
+        if t is not None and t.numel() != x.numel():
+            raise ValueError(f"VarLoop row kernel: an operand of shape {tuple(t.shape)} for rows of shape "
+                             f"{tuple(x.shape)}; expand it to the rows' shape (the CUDA kernels do not broadcast)")
+    for t in vecs:
+        if t is not None and t.numel() != D:
+            raise ValueError(f"VarLoop row kernel: a weight of shape {tuple(t.shape)} for rows of width {D}; pass "
+                             f"{D} values")
+
+
 def varloop_rms_unit(x, eps=1e-6):
     if x.is_cuda and prepare():
         return torch.ops.basal.varloop_rms_unit(x, float(eps))
@@ -956,6 +970,7 @@ def varloop_rms_unit(x, eps=1e-6):
 
 def varloop_delta_rms_unit(h, anchor, eps=1e-6):
     if h.is_cuda and prepare():
+        _same_rows(h, (anchor,))
         return torch.ops.basal.varloop_delta_rms_unit(h, anchor, float(eps))
     return _rms_unit_ref(h - anchor, eps)
 
@@ -963,6 +978,7 @@ def varloop_delta_rms_unit(h, anchor, eps=1e-6):
 def varloop_prep_qkv(x, v2_hat, v3_hat, beta_qkv, eps=1e-6):
     """Returns (x_hat [M, D], m_hat_qkv [3, M, D])."""
     if x.is_cuda and prepare():
+        _same_rows(x, (v2_hat, v3_hat))
         return torch.ops.basal.varloop_prep_qkv(x, v2_hat, v3_hat, beta_qkv, float(eps))
     D = x.shape[-1]
     x2 = x.reshape(-1, D)
@@ -980,6 +996,7 @@ def varloop_prep_qkv(x, v2_hat, v3_hat, beta_qkv, eps=1e-6):
 def varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps=1e-6, gemma_norm=False):
     """Returns stacked [3, M, D] = (h_q, h_k, h_v) after cross-loop gate + input_layernorm."""
     if x.is_cuda and prepare():
+        _same_rows(x, (v2_hat, v3_hat), (ln_w,))
         return torch.ops.basal.varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, float(eps),
                                                        bool(gemma_norm))
     D = x.shape[-1]
@@ -1001,6 +1018,7 @@ def varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps=1e-6,
 def varloop_prep_mlp(x, v2_hat, v3_hat, beta_m, eps=1e-6):
     """Returns cat([x_hat, m_hat], -1) [M, 2*D]."""
     if x.is_cuda and prepare():
+        _same_rows(x, (v2_hat, v3_hat))
         return torch.ops.basal.varloop_prep_mlp(x, v2_hat, v3_hat, beta_m, float(eps))
     D = x.shape[-1]
     x2 = x.reshape(-1, D)
@@ -1013,6 +1031,7 @@ def varloop_prep_mlp(x, v2_hat, v3_hat, beta_m, eps=1e-6):
 
 def varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps=1e-6, gemma_norm=False):
     if x.is_cuda and prepare():
+        _same_rows(x, (v2_hat, v3_hat), (ln_w,))
         return torch.ops.basal.varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, float(eps),
                                                        bool(gemma_norm))
     shape, D = x.shape, x.shape[-1]
@@ -1031,6 +1050,7 @@ def varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps=1e-6, gem
 def varloop_mix_gemma_ff(x, v2_hat, v3_hat, beta_m, fg_m, ln1_w, ln2_w, eps=1e-6):
     """Gemma 4 MoE MLP gate -> (x_ff, pre_ff_ln1(x_ff), pre_ff_ln2(x_ff)) in one fused pass."""
     if x.is_cuda and prepare():
+        _same_rows(x, (v2_hat, v3_hat), (ln1_w, ln2_w))
         return torch.ops.basal.varloop_mix_gemma_ff(x, v2_hat, v3_hat, beta_m, fg_m, ln1_w, ln2_w, float(eps))
     shape, D = x.shape, x.shape[-1]
     x2 = x.reshape(-1, D)
@@ -1115,6 +1135,7 @@ def quant_rowfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 def add_rmsnorm_rowfp8(h: torch.Tensor, res: torch.Tensor | None, w: torch.Tensor, eps: float):
     """Fused residual add + RMSNorm + per-row FP8 quant -> (h_out, q [Mp, D], s [Mp, 1])."""
     if h.is_cuda and prepare():
+        _same_rows(h, (res,), (w,))
         if res is None:
             q, s = torch.ops.basal.varloop_rms_rowfp8(h, w, float(eps))
             return h, q, s
@@ -1135,6 +1156,7 @@ def swiglu_rowfp8(gu: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 def varloop_mix_rmsnorm_qkv_rowfp8(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps=1e-6, gemma_norm=False):
     if x.is_cuda and prepare():
+        _same_rows(x, (v2_hat, v3_hat), (ln_w,))
         return torch.ops.basal.varloop_mix_rmsnorm_qkv_rowfp8(
             x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, float(eps), bool(gemma_norm))
     h_qkv = varloop_mix_rmsnorm_qkv(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, eps, gemma_norm=gemma_norm)
@@ -1148,6 +1170,7 @@ def varloop_mix_rmsnorm_qkv_rowfp8(x, v2_hat, v3_hat, beta_qkv, fg_qkv, ln_w, ep
 
 def varloop_mix_rmsnorm_mlp_rowfp8(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps=1e-6, gemma_norm=False):
     if x.is_cuda and prepare():
+        _same_rows(x, (v2_hat, v3_hat), (ln_w,))
         return torch.ops.basal.varloop_mix_rmsnorm_mlp_rowfp8(
             x, v2_hat, v3_hat, beta_m, fg_m, ln_w, float(eps), bool(gemma_norm))
     y = varloop_mix_rmsnorm_mlp(x, v2_hat, v3_hat, beta_m, fg_m, ln_w, eps, gemma_norm=gemma_norm)
