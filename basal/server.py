@@ -5151,8 +5151,16 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
     async def models(_):
         if not (hasattr(srv, "_model_content") and hasattr(srv, "_model_weights")):  # (the model folder's files,
-            # read once: off the event loop)
-            await asyncio.get_running_loop().run_in_executor(None, lambda: (content_of(srv), weights_of(srv)))
+            # read once: off the event loop, and the first calls that come together wait for one read; each read the
+            # whole model in the executor the engine calls run in)
+            if getattr(srv, "_identity_read", None) is None:
+                srv._identity_read = asyncio.get_running_loop().run_in_executor(
+                    None, lambda: (content_of(srv), weights_of(srv)))
+            try:
+                await asyncio.shield(srv._identity_read)  # (a call that ends early leaves the read to the others)
+            finally:
+                if srv._identity_read is not None and srv._identity_read.done():  # (read, or failed: the next call
+                    srv._identity_read = None  # reads again)
         chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar)
         return JSONResponse({"models": [models_entry(srv, mode)], **({"chat": chat.status()} if chat else {})})
 

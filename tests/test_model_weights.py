@@ -187,3 +187,35 @@ def test_the_default_path_reads_no_weights_until_asked(tmp_path, monkeypatch):
     srv = server_module.Server.__new__(server_module.Server)
     srv.md, srv.kind = tmp_path, "eager"
     assert server_module.weights_of(srv) == server_module.weights_of(srv) and len(calls) == 1
+
+
+def test_first_model_list_calls_that_come_together_read_the_weights_once(tmp_path, monkeypatch):
+    """GET /v1/models calls that come together before the identity is known wait for one read of the model folder:
+    each read the whole model in the executor the engine calls run in."""
+    import asyncio
+    import threading
+    import time
+
+    from test_http_status import AppServer, Engine, on_app
+    reads, lock = [], threading.Lock()
+
+    def slow(kind):
+        def read(md, k=None):
+            with lock:
+                reads.append(kind)
+            time.sleep(0.2)
+            return "0123456789abcdef"
+        return read
+    monkeypatch.setattr(server_module, "model_content_id", slow("content"))
+    monkeypatch.setattr(server_module, "model_weights_id", slow("weights"))
+    srv = AppServer(Engine())
+    srv.md, srv.kind = tmp_path, "eager"
+    for k in ("_model_content", "_model_weights"):
+        srv.__dict__.pop(k, None)
+
+    async def go(c):
+        return await asyncio.gather(*(c.get("/v1/models") for _ in range(6)))
+    out = asyncio.run(on_app(srv, go))
+    assert all(r.status_code == 200 for r in out)
+    assert sorted(reads) == ["content", "weights"]
+    assert all(r.json()["models"][0]["model_weights"] == "0123456789abcdef" for r in out)
