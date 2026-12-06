@@ -118,17 +118,17 @@ def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.arra
 # ---------------------------------------------------------------------------
 
 _SWIGLU_SRC = r"""
-    uint idx = thread_position_in_grid.x;
+    // A 2D grid (columns, rows): MLX takes each grid size as a 32-bit int, so one dimension of rows x I threads
+    // failed from 2^31 elements on.
+    uint col = thread_position_in_grid.x;
+    uint row = thread_position_in_grid.y;
     uint I = gu_shape[gu_ndim - 1] / 2;
-    uint total = gu_shape[0] * I;
-    if (idx >= total) return;
-    uint row = idx / I;
-    uint col = idx - row * I;
+    if (col >= I) return;
     ulong base = ulong(row) * (2 * I);  // 64-bit: the merged input holds twice the output's elements.
     float g = float(gu[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
     float u = float(gu[base + I + col]) + (HAS_BIAS ? float(bias[I + col]) : 0.0f);
     float s = g / (1.0f + metal::exp(-g));
-    out[idx] = T(s * u);
+    out[ulong(row) * I + col] = T(s * u);
 """
 
 
@@ -149,15 +149,13 @@ def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
     shape = gu.shape
     I = shape[-1] // 2
     rows = gu.size // (2 * I)
-    total = rows * I
     tg = 256
-    grid = ((total + tg - 1) // tg) * tg
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(gu.dtype)
     (out,) = _swiglu_kernel()(
         inputs=[gu.reshape(rows, 2 * I), b],
         template=[("T", gu.dtype), ("HAS_BIAS", int(has_bias))],
-        grid=(grid, 1, 1),
+        grid=(((I + tg - 1) // tg) * tg, rows, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(rows, I)],
         output_dtypes=[gu.dtype],
@@ -166,11 +164,11 @@ def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
 
 
 _SWIGLU_SEP_SRC = r"""
-    uint idx = thread_position_in_grid.x;
+    // A 2D grid (columns, rows), as _SWIGLU_SRC.
+    uint col = thread_position_in_grid.x;
     uint I = g_in_shape[g_in_ndim - 1];
-    uint total = g_in_shape[0] * I;
-    if (idx >= total) return;
-    uint col = idx - (idx / I) * I;
+    if (col >= I) return;
+    ulong idx = ulong(thread_position_in_grid.y) * I + col;
     float g = float(g_in[idx]) + (HAS_G_BIAS ? float(g_bias[col]) : 0.0f);
     float u = float(u_in[idx]) + (HAS_U_BIAS ? float(u_bias[col]) : 0.0f);
     float s = g / (1.0f + metal::exp(-g));
@@ -195,16 +193,14 @@ def swiglu_sep(g: mx.array, u: mx.array, g_bias: mx.array | None = None, u_bias:
     shape = g.shape
     I = shape[-1]
     rows = g.size // I
-    total = rows * I
     tg = 256
-    grid = ((total + tg - 1) // tg) * tg
     # Each bias is added on its own: a gate bias without an up bias (or the reverse) is not dropped.
     gb = g_bias if g_bias is not None else _dummy_bias(g.dtype)
     ub = u_bias if u_bias is not None else _dummy_bias(u.dtype)
     (out,) = _swiglu_sep_kernel()(
         inputs=[g.reshape(rows, I), u.reshape(rows, I), gb, ub],
         template=[("T", g.dtype), ("HAS_G_BIAS", int(g_bias is not None)), ("HAS_U_BIAS", int(u_bias is not None))],
-        grid=(grid, 1, 1),
+        grid=(((I + tg - 1) // tg) * tg, rows, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(rows, I)],
         output_dtypes=[g.dtype],

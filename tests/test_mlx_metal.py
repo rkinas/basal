@@ -817,3 +817,32 @@ def test_short_suffix_rows_over_a_prefix_are_read_with_mlx_full_attention_kernel
     assert be._vector_attention(prefix, 6)
     assert not be._vector_attention(prefix, 3)  # (3 queries x 8 heads per KV head: the vector kernel is exact)
     assert not be._vector_attention([(k.astype(be.mx.float32), v) for k, v in prefix], 6)
+
+
+def test_swiglu_kernels_launch_grids_mlx_accepts_at_any_row_count(monkeypatch):
+    """MLX takes each grid size of a Metal kernel as a 32-bit int: swiglu and swiglu_sep launched one dimension of
+    rows x I threads, which raised a TypeError from 2^31 elements on (150,000 rows of an MLP 14,336 wide). They
+    launch (columns, rows) grids now; the launch is recorded here without allocating the arrays."""
+    mx = pytest.importorskip("mlx.core")
+    from basal import mlx_kernels as mk
+
+    class Big:  # (an array of this shape would take 8 GiB)
+        def __init__(self, shape):
+            self.shape, self.dtype = shape, mx.bfloat16
+            self.size = shape[0] * shape[1]
+
+        def reshape(self, *shape):
+            return self
+
+    grids = []
+
+    def kernel(**kw):
+        grids.append(kw["grid"])
+        return (Big(kw["output_shapes"][0]),)
+
+    monkeypatch.setattr(mk, "_swiglu_kernel", lambda: kernel)
+    monkeypatch.setattr(mk, "_swiglu_sep_kernel", lambda: kernel)
+    rows, inter = 150_000, 14_336
+    mk.swiglu(Big((rows, 2 * inter)))
+    mk.swiglu_sep(Big((rows, inter)), Big((rows, inter)))
+    assert len(grids) == 2 and all(max(g) < 2**31 for g in grids), grids
