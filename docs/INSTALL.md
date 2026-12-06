@@ -98,11 +98,13 @@ missing):
 uv venv --python 3.12 --allow-existing ~/basal-env && source ~/basal-env/bin/activate
 uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
 uv pip install "basal-engine[fp8]"
-basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --port 8000
+basal-serve --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off --port 8000
 ```
 
-- **`--template-prefix off` for the 4.5B model** (bf16 and `-FP8`): the prompt-template cache failed this model's
-  check, and its numbers were measured without it. mini and max run with the default (`auto`, on).
+- **`--llama-graph on` for the basal-3.0 models**: they read two-way, which a Llama model does in that forward only,
+  and without it basal-serve refuses them at start-up. **`--template-prefix off` for basal-3.0-mini** (bf16 and
+  `-FP8`); basal-3.0-max and the basal-omni-2.0 models run with the default. basal-serve without `--model` loads
+  basal-3.0-mini, and these flags still need to be given.
 - **A specific release, or no PyPI** (a tag's archive on GitHub): install the client from the same archive, in
   the same command. basal-engine requires basal-sdk at its own version, and an archive install of basal-engine
   alone looks for basal-sdk on PyPI:
@@ -157,7 +159,9 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
   `~/.cache/basal/u1_a16` (`$XDG_CACHE_HOME/basal/u1_a16`): one file per set of weights and packed layers, with the
   mode your umask gives a new file, as Hugging Face's cache does. Nothing removes the old files. To free their space,
   delete the directory, or the files of models you no longer serve; the next start packs again.
-- Other models: `--model Remek/basal-2.0-max` or `--model Remek/basal-2.0-mini`.
+- Other models: `--model Remek/basal-3.0-max --llama-graph on`; the basal-2.0 models `--model Remek/basal-2.0-max`,
+  `--model Remek/basal-2.0-mini`, and `--model Remek/basal-2.0-4.5B --template-prefix off` (the prompt-template
+  cache failed that model's check, and its numbers were measured without it).
 - **basal-omni-pico (Qwen3.5) needs flash-linear-attention** for its Gated DeltaNet layers in `--mode fast` (2.4+):
   `uv pip install "flash-linear-attention==0.5.2"`, then `basal-serve --model Remek/basal-omni-pico`. Without it,
   `--mode fast` refuses the model and says so, and without `--mode` the model runs in `eager` (3-10x slower).
@@ -189,7 +193,7 @@ Each answer has a probability for every option, the chosen key and the confidenc
 
 ```jsonc
 {
- "model": "basal-2.0-4.5B",
+ "model": "basal-3.0-mini",
  "answers": {
   "dept":   {"type": "choice", "choice": "<key>", "probabilities": {"cards": p, "online": p, "loans": p}, "confidence": p},
   "urgent": {"type": "noul", "noul": p_yes, "probabilities": {"true": p, "false": p}, "confidence": p}
@@ -346,7 +350,7 @@ model.
 ```bash
 docker pull ghcr.io/rkinas/basal-serve:3.0.5
 docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.5 \
-    --model Remek/basal-2.0-4.5B --mode fast --template-prefix off
+    --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off
 ```
 
 The [curl request above](#nvidia-gpu-the-basal-engine-recommended) then works as it is. To build the same image
@@ -357,7 +361,7 @@ yourself (no clone needed; the default branch's `Dockerfile` installs the latest
   NVIDIA Container Toolkit, which gives `docker run` its `--gpus` flag. A driver too old for CUDA 12.8 stops the start
   with "unsatisfied condition: cuda>=12.8". DGX Spark and B300 need the cu130 build of torch, which this image does
   not have ([HARDWARE.md](HARDWARE.md)).
-- **What follows the image name are `basal-serve`'s flags**; without any, the image serves the 4.5B model as above.
+- **What follows the image name are `basal-serve`'s flags**; without any, the image serves basal-3.0-mini as above.
   The image itself adds `--host 0.0.0.0 --port 8000 --prepared auto --stall-exit on`: in a container the server
   listens on every interface, where `-p` reaches it (basal-serve's own default is 127.0.0.1). `-p 8000:8000`
   publishes the port on every interface of the host: without `--api-keys`, `-p 127.0.0.1:8000:8000` keeps it to
@@ -383,11 +387,11 @@ yourself (no clone needed; the default branch's `Dockerfile` installs the latest
 - **Size and start:** the image takes 14.8 GB on disk (4.9 GB compressed, what `docker pull` downloads), most of it
   torch's CUDA libraries. Building it yourself took 12.5 minutes, downloads included, and left 24 GB of build cache
   (`docker builder prune` removes it), so leave about 45 GB free for a build. A first start also downloads the model into the volume
-  (basal-2.0-4.5B: about 19 GB, its `think/` weights included) and, in `--mode fast`, compiles it. A later start with
-  the same volume skips the download and most of the compiling. Measured with the image (basal-2.0-4.5B as above, an
-  RTX PRO 6000 Blackwell, the model already downloaded, basal 3.0 development tree, 8 Nov 2026): ready in 265 s with a
-  new volume and in 138 s at the next start with it, and `healthy` in `docker ps` a second or two later; the volume
-  then held 54 MB of compiled code.
+  (basal-3.0-mini: 9.5 GB; basal-2.0-4.5B: about 19 GB, its `think/` weights included) and, in `--mode fast`,
+  compiles it. A later start with the same volume skips the download and most of the compiling. Measured with the
+  image (basal-2.0-4.5B with `--mode fast --template-prefix off`, an RTX PRO 6000 Blackwell, the model already
+  downloaded, basal 3.0 development tree, 8 Nov 2026): ready in 265 s with a new volume and in 138 s at the next start
+  with it, and `healthy` in `docker ps` a second or two later; the volume then held 54 MB of compiled code.
 - **Not in the image:** vLLM, SGLang, llama.cpp and MLX (their sections below).
 
 ### vLLM or SGLang with bf16 weights

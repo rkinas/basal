@@ -327,7 +327,7 @@ def main():
         order_check([x for x in sys.argv[1:] if x != "--order-check"])
         return 0
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="Remek/basal-1.5-4.5B")
+    ap.add_argument("--model", required=True, help="local directory or Hugging Face repo id")
     ap.add_argument("--adapter", default=None, help="LoRA adapter directory, as basal-serve --adapter")
     ap.add_argument("--vllm-model", dest="vllm_model", default=None, help="checkpoint for --modes vllm (e.g. the NVFP4 repo)")
     ap.add_argument("--gguf", default=None, help="GGUF weights for --modes gguf (several files: gguf@<file> per mode)")

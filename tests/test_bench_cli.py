@@ -43,7 +43,7 @@ def fake(tmp_path, monkeypatch):
 
 
 def bench(monkeypatch, *argv):
-    monkeypatch.setattr(sys, "argv", ["basal-bench", "--modes", "eager", *argv])
+    monkeypatch.setattr(sys, "argv", ["basal-bench", "--model", "Remek/basal-1.5-4.5B", "--modes", "eager", *argv])
     return bench_module.main()
 
 

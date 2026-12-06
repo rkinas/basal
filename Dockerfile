@@ -4,7 +4,7 @@
 #
 #   docker build -t basal-serve .
 #   docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache basal-serve \
-#       --model Remek/basal-2.0-4.5B --mode fast --template-prefix off
+#       --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off
 
 FROM ghcr.io/astral-sh/uv:0.10.9@sha256:10902f58a1606787602f303954cea099626a4adb02acbac4c69920fe9d278f82 AS uv
 
@@ -81,4 +81,4 @@ HEALTHCHECK --interval=15s --timeout=5s --start-period=30m --retries=3 \
     CMD ["python", "-c", "import urllib.request as u; u.build_opener(u.ProxyHandler({})).open('http://127.0.0.1:8000/health', timeout=4)"]
 
 ENTRYPOINT ["basal-serve", "--host", "0.0.0.0", "--port", "8000", "--prepared", "auto", "--stall-exit", "on"]
-CMD ["--model", "Remek/basal-2.0-4.5B", "--mode", "fast", "--template-prefix", "off"]
+CMD ["--model", "Remek/basal-3.0-mini", "--mode", "fast", "--llama-graph", "on", "--template-prefix", "off"]

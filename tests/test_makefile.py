@@ -50,7 +50,7 @@ class MakefileTest(unittest.TestCase):
                          ["pip", "install", "--python", str(self.stub), "-e", ".[test,mlx]"])
         self.assertEqual(self.arguments("check"), ["tool", "run", "pre-commit==4.7.0", "run", "--all-files"])
         self.assertEqual(self.arguments("test"), ["-m", "pytest"])
-        # MODEL empty: the CLIs pick their own default model; the server listens on this machine only
+        # MODEL empty: basal-serve picks its default model, basal-bench asks for one; the server listens here only
         self.assertEqual(self.arguments("serve"), ["-m", "basal.server", "--host", "127.0.0.1", "--port", "8000"])
         self.assertEqual(self.arguments("bench"), ["-m", "basal.bench"])
 

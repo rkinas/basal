@@ -342,7 +342,7 @@ def examples():
 
 def main():
     ap = argparse.ArgumentParser(description="basal decision visualiser (local web page)")
-    ap.add_argument("--model", default="Remek/basal-2.0-mini", help="local directory or Hugging Face repo id")
+    ap.add_argument("--model", required=True, help="local directory or Hugging Face repo id")
     ap.add_argument("--mode", default=None, choices=MLX_MODES,
                     help="Apple Silicon: the MLX engine of basal-serve (the -MLX-8bit / -MLX-fp4 exports or bf16 "
                          "weights; mlx-q8: 8-bit weights made at load time); default: the PyTorch engine of --device")

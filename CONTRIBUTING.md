@@ -29,20 +29,20 @@ it brings its own PyTorch requirements. MLX requires Apple Silicon; MPS requires
 torchao modes require compatible NVIDIA hardware. See [Serving modes](docs/SERVING.md#serving-modes) for backend limitations.
 
 ```bash
-make serve                                      # automatic backend selection
+make serve ARGS='--llama-graph on --template-prefix off'   # the default model, basal-3.0-mini, on CUDA
 make serve MODE=mlx MODEL=Remek/basal-2.0-mini-MLX-8bit
-make serve MODE=fast-nocompile PORT=8001
-make serve MODE=fast-exit ARGS='--early-exit 0.99'
+make serve MODE=fast-nocompile PORT=8001 ARGS='--llama-graph on --template-prefix off'
+make serve MODE=fast-exit MODEL=Remek/basal-1.5-4.5B ARGS='--early-exit 0.99'
 make serve MODE=gguf GGUF='/path with spaces/model.gguf'
 make serve MODE=ollama OLLAMA_MODEL=basal         # existing Ollama safetensors import
 make run INPUT=basal/examples/questions.jsonl OUTPUT=answers.jsonl
-make bench                                      # CLI-selected reference and serving modes
-make bench ARGS='--modes eager-fp32 mps mlx --n 44'
+make bench MODEL=Remek/basal-2.0-mini                      # CLI-selected reference and serving modes
+make bench MODEL=Remek/basal-2.0-mini ARGS='--modes eager-fp32 mps mlx --n 44'
 make loadtest INPUT=basal/examples/questions.jsonl ARGS='--n-seq 20 --n-conc 100'
 ```
 
-`MODE` selects one backend for `serve` or `bench`; omit it to retain the CLI's automatic defaults, as an empty `MODEL`
-keeps their default model. The benchmark
+`MODE` selects one backend for `serve` or `bench`; omit it to retain the CLI's automatic defaults. An empty `MODEL`
+keeps basal-serve's default model, basal-3.0-mini; `bench` needs `MODEL`. The benchmark
 also accepts its native modes such as `eager-fp32` and `fast-exit@0.99`. For multiple benchmark modes, use `ARGS`
 as above; provide `GGUF` and `OLLAMA_MODEL` when the list includes those backends. GGUF still uses `MODEL` for
 tokenizer/calibration, and Ollama requires a running service and a compatible import; see [hardware docs](docs/HARDWARE.md).

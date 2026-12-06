@@ -4734,7 +4734,7 @@ class Server:
 
 def add_engine_args(ap):
     """The engine options of basal-serve (basal-calibrate runs the same engine in process with them)."""
-    ap.add_argument("--model", default="Remek/basal-1.5-4.5B", help="local directory or Hugging Face repo id")
+    ap.add_argument("--model", default="Remek/basal-3.0-mini", help="local directory or Hugging Face repo id")
     ap.add_argument("--revision", default=None)
     ap.add_argument("--adapter", default=None,
                     help="a LoRA adapter directory merged into the model's weights at load (mlx-lm: adapter_config.json "

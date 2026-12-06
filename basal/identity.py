@@ -96,7 +96,7 @@ def run_path(be, groups, per_call):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="Remek/basal-1.5-4.5B")
+    ap.add_argument("--model", required=True, help="local directory or Hugging Face repo id")
     ap.add_argument("--dtype", default="float32", choices=["float32", "bfloat16"])
     ap.add_argument("--quant", default=None, choices=["fp8", "nvfp4"])
     ap.add_argument("--nvfp4-amax", dest="nvfp4_amax", default=None,

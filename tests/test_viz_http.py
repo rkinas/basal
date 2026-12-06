@@ -42,7 +42,7 @@ def test_concurrent_http_requests_do_not_overlap_model_work(monkeypatch):
     monkeypatch.setattr(viz, "Explainer", Explainer)
     monkeypatch.setattr(viz, "examples", lambda: [])
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: apps.append(app))
-    monkeypatch.setattr(sys, "argv", ["basal-viz", "--device", "cpu"])
+    monkeypatch.setattr(sys, "argv", ["basal-viz", "--model", "Remek/basal-2.0-mini", "--device", "cpu"])
     viz.main()
 
     async def requests():
@@ -81,7 +81,7 @@ def test_the_page_server_checks_host_origin_and_body_size(monkeypatch):
     monkeypatch.setattr(viz, "Explainer", Explainer)
     monkeypatch.setattr(viz, "examples", lambda: [])
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: apps.append(app))
-    monkeypatch.setattr(sys, "argv", ["basal-viz", "--device", "cpu"])
+    monkeypatch.setattr(sys, "argv", ["basal-viz", "--model", "Remek/basal-2.0-mini", "--device", "cpu"])
     viz.main()
 
     async def requests():
@@ -130,7 +130,7 @@ def explain_app(monkeypatch, explained, answers):
     monkeypatch.setattr(viz, "Explainer", Explainer)
     monkeypatch.setattr(viz, "examples", lambda: [])
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: apps.append(app))
-    monkeypatch.setattr(sys, "argv", ["basal-viz", "--device", "cpu"])
+    monkeypatch.setattr(sys, "argv", ["basal-viz", "--model", "Remek/basal-2.0-mini", "--device", "cpu"])
     viz.main()
     return apps[0]
 

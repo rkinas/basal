@@ -140,7 +140,7 @@ def main(argv=None):
     from .server import default_mode
     ap = argparse.ArgumentParser(prog="basal-bench --order-check", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--model", default="Remek/basal-1.5-4.5B")
+    ap.add_argument("--model", required=True, help="local directory or Hugging Face repo id")
     ap.add_argument("--mode", default=None, help="a basal-bench mode (default: the serving default)")
     ap.add_argument("--questions", nargs="+", default=DEFAULT_QUESTIONS,
                     help="JSONL file(s) with simple items (default: the bundled examples)")

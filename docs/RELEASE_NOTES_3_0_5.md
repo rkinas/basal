@@ -50,6 +50,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 `pip install -U "basal-engine[fp8]"`. Nothing else is needed; these happen once, or only where they apply:
 
 - **basal-serve listens on 127.0.0.1 by default** (it listened on every interface): pass `--host 0.0.0.0`, with `--api-keys`, to serve other machines. A local reverse proxy that passes its public Host needs `--allowed-hosts`. The Docker image is unchanged.
+- **basal-serve without `--model`, and the Docker image, now load Remek/basal-3.0-mini** (they loaded basal-1.5-4.5B and basal-2.0-4.5B). On an NVIDIA GPU it needs `--llama-graph on --template-prefix off`, which the image's default command gives. basal-bench and basal-viz now need `--model`.
 - **`--state-cache-dir` state files are computed again once:** their signature now covers more settings.
 - **HTTP 500 bodies carry a request id** ("internal server error (request id …)") instead of the error's text. The server's log keeps the text and the traceback, with the request id.
 - **`basal-bench --modes mlx` on a two-way model** (such as basal-3.0-mini-MLX-8bit) needs `--mlx-forward metal`.

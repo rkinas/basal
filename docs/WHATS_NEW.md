@@ -97,6 +97,13 @@ follows 3.0.3.
   - torch 2.14.1 and 2.15.0 read every row, and there, on the CPU, on CUDA and for every other model, nothing changes.
     `--mode mlx` reads them whole (MLX 0.32.4). Contributed by Greg Brzezinka (@agentGreg),
     [#153](https://github.com/rkinas/basal/pull/153).
+- **One default model: basal-3.0-mini.** basal-serve without `--model`, and the Docker image, now load
+  Remek/basal-3.0-mini (they loaded basal-1.5-4.5B and basal-2.0-4.5B). On an NVIDIA GPU it runs with `--mode fast
+  --llama-graph on --template-prefix off`, as README's command and the image's default command give it: it reads
+  two-way, and without `--llama-graph on` basal-serve refuses it at start-up. basal-bench (also `--identity` and
+  `--order-check`) and basal-viz no longer have a default model and need `--model`, as basal-agree does: the engines
+  they run by default refuse a two-way Llama model. To keep the image's old model, give
+  `--model Remek/basal-2.0-4.5B --mode fast --template-prefix off` after the image name.
 - **A looped model is no longer served without its loop.** A VarLoop checkpoint's `config.json` and weights are its
   base model's, and only the eager and CUDA graph engines checked for one: `--mode mlx`, the default on a Mac with
   mlx installed, served a looped model as its base model without a word, as did `--mode mps` a looped Llama model.

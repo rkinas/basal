@@ -104,7 +104,7 @@ def viz_page(monkeypatch):
     monkeypatch.setattr(viz, "Explainer", Explainer)
     monkeypatch.setattr(viz, "examples", lambda: [])
     monkeypatch.setattr(uvicorn, "run", lambda app, **kw: apps.append(app))
-    monkeypatch.setattr(sys, "argv", ["basal-viz", "--device", "cpu"])
+    monkeypatch.setattr(sys, "argv", ["basal-viz", "--model", "Remek/basal-2.0-mini", "--device", "cpu"])
     viz.main()
 
     async def go():
