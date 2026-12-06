@@ -105,6 +105,15 @@ def test_cors_preflight_only_allowed_origin(tmp_path):
     assert "access-control-allow-origin" not in response.headers
 
 
+def test_a_browser_client_may_read_retry_after_and_the_cache_header(tmp_path):
+    """A browser's fetch hides every response header CORS does not expose: the TypeScript client could not read the
+    Retry-After of a 429 / 503 or x-basal-cache cross-origin."""
+    client, _, key, _ = fixture(tmp_path, cors=("https://allowed.example",))
+    r = client.get("/data", headers={"Origin": "https://allowed.example", "X-API-Key": key})
+    exposed = {h.strip().lower() for h in r.headers["access-control-expose-headers"].split(",")}
+    assert {"retry-after", "x-basal-cache", "x-request-id"} <= exposed
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 def test_api_key_file_with_or_without_a_bom(tmp_path, encoding):
     secret = "s3cret-key"

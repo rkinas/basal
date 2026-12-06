@@ -119,7 +119,9 @@ def protect(app, keys, cors_origins=()):
         from starlette.middleware.cors import CORSMiddleware
         return CORSMiddleware(auth_app, allow_origins=list(cors_origins), allow_methods=["GET", "POST", "OPTIONS"],
                               allow_headers=["Authorization", "Content-Type", "X-API-Key", "X-Request-Id", "Mcp-Session-Id",
-                                             "Mcp-Protocol-Version"], expose_headers=["Mcp-Session-Id", "x-request-id"])
+                                             "Mcp-Protocol-Version"],
+                              # (a browser client reads when to retry a 429 / 503 and whether the answer was cached)
+                              expose_headers=["Mcp-Session-Id", "x-request-id", "retry-after", "x-basal-cache"])
     return auth_app
 
 
