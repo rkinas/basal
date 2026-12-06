@@ -184,3 +184,27 @@ def test_a_weight_file_edited_in_place_with_its_old_time_gets_a_new_signature(mo
     what = what[: what.index("\n- **", 1)]
     assert "SHA-256 of its whole content" in what and "sampled" not in what and "not noticed" not in what
     assert not hasattr(state_disk, "SAMPLES")
+
+
+def test_start_up_reads_each_weight_file_once(model_dir, monkeypatch):
+    """Start-up's identities of the model (the calibration check's model_content_id, GET /v1/models' model_weights,
+    and the disk tier's signature) each hash the weights in full, through file_identity.verified_file, which keeps a
+    file's digest for its identity (device, inode, size, times): the weights are read once per process, not once per
+    caller. An edited file is read again (test_a_weight_file_edited_in_place_with_its_old_time_gets_a_new_signature)."""
+    import builtins
+
+    from basal import file_identity, server
+    w = os.path.realpath(model_dir / "model.safetensors")
+    file_identity._digest.cache_clear()
+    opened, real = [], builtins.open
+
+    def counting(f, *a, **k):
+        if os.path.realpath(str(f)) == w:
+            opened.append(f)
+        return real(f, *a, **k)
+    monkeypatch.setattr(builtins, "open", counting)
+    first = server.model_content_id(model_dir), server.model_weights_id(model_dir)
+    sig = state_disk.state_signature(model_dir, {"dtype": "float32"})
+    again = server.model_content_id(model_dir), server.model_weights_id(model_dir)
+    assert len(opened) == 1 and first == again and first[0] is not None
+    assert state_disk.state_signature(model_dir, {"dtype": "float32"}) == sig and len(opened) == 1
