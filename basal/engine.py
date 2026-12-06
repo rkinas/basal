@@ -1920,8 +1920,9 @@ class StateCache:
     its token ids is also found by a state that only begins with it (a growing agent trace or chat history, or an edited
     one): longest() finds the cached state sharing the longest prefix, through chained hashes of 256-token blocks.
 
-    bits (--state-cache-bits): 16 keeps the keys and values as computed; 8 or 4 stores them as integers with a scale per
-    group (kv_quant: keys per channel, values per token), 2x / ~3.5x more states per GB, given back in their dtype.
+    bits (--state-cache-bits 16 or 8): 16 keeps the keys and values as computed; 8 stores them as integers with a scale
+    per group (kv_quant: keys per channel, values per token), 2x more states per GB, given back in their dtype. 4 (~3.5x)
+    is kept for library callers only: basal-serve does not offer it, since 4-bit states failed its accuracy check.
 
     disk (--state-cache-dir, basal/state_disk.py): a DiskTier that keeps every state stored with its token ids as a file
     (the keys / values as computed, before any quantisation), read back on a memory miss (get, longest), also by a
@@ -1933,7 +1934,7 @@ class StateCache:
     def __init__(self, budget_bytes, salt=b"", bits=16, disk=None):
         from collections import OrderedDict
         if bits not in (16, 8, 4):
-            raise ValueError(f"--state-cache-bits {bits}: 16, 8 or 4")
+            raise ValueError(f"StateCache bits={bits}: 16, 8 or 4 (basal-serve's --state-cache-bits takes 16 or 8)")
         self.bits = bits
         self.budget, self.used, self.salt = int(budget_bytes), 0, salt
         self.entries, self.lock = OrderedDict(), threading.Lock()

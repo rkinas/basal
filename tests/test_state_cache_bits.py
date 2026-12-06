@@ -226,3 +226,15 @@ def test_values_beyond_the_fp16_range_saturate_instead_of_giving_nan(bits, keys)
     assert torch.isfinite(e[1]).all() and torch.isfinite(e[2]).all()
     assert torch.isfinite(y).all() and y.abs().max() <= 65504
     assert y[1, 5, 3] > 6e4 and y[0, 9, 7] < -6e4
+
+
+def test_the_state_cache_does_not_offer_basal_serve_a_bit_depth_it_refuses():
+    """StateCache keeps 4 bits for library callers, but its docstring and its error named --state-cache-bits 4 among
+    the CLI's values, which basal-serve refuses (4-bit states failed the accuracy check). They now say the CLI takes
+    16 or 8."""
+    import re
+    doc = StateCache.__doc__
+    assert re.search(r"--state-cache-bits 16 or 8", doc) and "8 or 4 stores" not in doc
+    with pytest.raises(ValueError) as e:
+        StateCache(1 << 20, bits=2)
+    assert "--state-cache-bits 2" not in str(e.value) and "takes 16 or 8" in str(e.value)
