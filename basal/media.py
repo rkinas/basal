@@ -9,8 +9,9 @@ with. Images: JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF and HEIF where Pillow reads 
 the other formats Pillow knows, such as EPS, which it reads through Ghostscript), single-frame (an animated or
 multi-page file is refused; an MPO phone photo is read as its photo), turned as its EXIF orientation says, shrunk to
 at most MAX_SIDE px a side, a transparent one composited onto white, then converted to RGB (a 16-bit grey one by
-the high byte of each pixel, as Pillow reads 16-bit colour; a 32-bit integer or float one stretched from its own
-value range); "detail" sets the image's soft tokens (default 280, high 1,120).
+the high byte of each pixel, as Pillow reads 16-bit colour; a 32-bit integer or float one as before when its values
+lie in 0..255, a float one in 0..1 scaled by 255, any other stretched from its own value range); "detail" sets the
+image's soft tokens (default 280, high 1,120).
 Audio: WAV, FLAC, OGG or MP3 (libsndfile; 3.0.5: not its other containers, such as AIFF or AU; no NaN, infinite or
 larger than MAX_AMPLITUDE sample) at a sample rate from MIN_RATE to MAX_RATE Hz, mixed to mono and resampled
 to 16 kHz (a rate whose ratio to 16 kHz does not reduce to a denominator of at most MAX_DOWN, such as 44,101 Hz, by the
@@ -92,18 +93,24 @@ def _high_byte(im):
     return out
 
 
-def _stretched(im, n):
-    """A 32-bit integer or float image (mode I or F, from TIFF) -> 8-bit grey, its own value range [min, max] stretched
-    to 0..255 (convert clips: a 0..1 float image came out black). Non-finite pixels -> ValueError."""
+def _ranged(im, n, lo, hi):
+    """A 32-bit integer or float image (mode I or F, from TIFF), whose values convert clips to 0..255, by the range
+    [lo, hi] of its values as decoded (before thumbnail, whose filter overshoots it): one within 0..255 is returned as
+    it is (converted as before, pixel for pixel); a float one within 0..1 -> 8-bit grey, scaled by 255 (it came out
+    black); any other -> [lo, hi] stretched to 0..255 (one over 0..65535 came out white). Non-finite pixels ->
+    ValueError."""
+    import math
+
     import numpy as np
     from PIL import Image
     a = np.asarray(im, dtype=np.float32)
-    if not np.isfinite(a).all():
+    if not (np.isfinite(a).all() and math.isfinite(lo) and math.isfinite(hi)):
         raise ValueError(f"media {n}: an image with NaN or infinite pixel values")
-    lo, hi = float(a.min()), float(a.max())
-    if hi <= lo:  # (one value everywhere: as before)
-        return im.convert("L")
-    return Image.fromarray(np.rint((a - lo) * np.float32(255 / (hi - lo))).astype(np.uint8), "L")
+    if im.mode == "F" and 0 <= lo and hi <= 1:
+        return Image.fromarray(np.clip(np.rint(a * np.float32(255)), 0, 255).astype(np.uint8), "L")
+    if (0 <= lo and hi <= 255) or hi <= lo:  # (one value everywhere: as before too)
+        return im
+    return Image.fromarray(np.clip(np.rint((a - lo) * np.float32(255 / (hi - lo))), 0, 255).astype(np.uint8), "L")
 
 
 def _image(raw, n):
@@ -126,9 +133,10 @@ def _image(raw, n):
         if alpha or im.mode == "P":  # a palette image is resized by nearest neighbour; do it in colour
             to = "RGBA" if alpha else "RGB"
             im = im if im.mode == to else im.convert(to)  # (convert copies, even to the same mode)
+        span = im.getextrema() if im.mode in ("I", "F") else None  # (before thumbnail, whose filter overshoots it)
         im.thumbnail((MAX_SIDE, MAX_SIDE))  # first, while the image is large: 8 x 50 MP held 1.1 GB RGB per request
-        if im.mode in ("I", "F"):  # (after thumbnail: the range is read on at most MAX_SIDE x MAX_SIDE pixels)
-            im = _stretched(im, n)
+        if span is not None:  # (after thumbnail: the pixels are mapped on at most MAX_SIDE x MAX_SIDE)
+            im = _ranged(im, n, *span)
         # A phone photo is stored sideways with an Orientation tag (a TIFF's own, Pillow applies as it loads): turned
         # as ImageOps.exif_transpose turns it, without rewriting the EXIF, where a damaged one raised struct.error
         im.load()  # (first, as exif_transpose: a TIFF not loaded yet would be turned twice)

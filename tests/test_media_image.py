@@ -165,15 +165,53 @@ def test_a_16_bit_grey_image_with_a_transparent_value_lands_on_white():
     assert [out.getpixel(p) for p in ((0, 0), (1, 0), (0, 1), (1, 1))] == [(0,) * 3, (255,) * 3, (255,) * 3, (3,) * 3]
 
 
-def test_a_float_or_32_bit_image_is_stretched_from_its_own_range():
-    """A 0..1 float TIFF (mode F) came out black, a 32-bit integer one (mode I) over 0..65535 white."""
+def _tiff_grey(a):
     import numpy as np
-    f = np.tile(np.linspace(0, 1, 256, dtype=np.float32), (4, 1))
-    out = np.asarray(media._image(png(Image.fromarray(f), "TIFF"), 0))[..., 0]
-    assert (out == np.arange(256)).all()
+    return np.asarray(media._image(png(Image.fromarray(a), "TIFF"), 0))
+
+
+@pytest.mark.parametrize("values", [[0.0, 0.3, 12.7, 128.5, 200.25, 254.6, 255.0], [1.5, 100.0, 7.49], [0, 3, 128, 255],
+                                    [17, 17, 40]])
+def test_a_float_or_32_bit_image_within_0_to_255_keeps_its_old_pixels(values):
+    """A 32-bit integer or float TIFF whose values lie in 0..255 displayed correctly before: the same pixels now."""
+    import numpy as np
+    a = np.tile(np.array(values, dtype=np.float32 if isinstance(values[0], float) else np.int32), (4, 8))
+    raw = png(Image.fromarray(a), "TIFF")
+    assert Image.open(io.BytesIO(raw)).mode == ("F" if a.dtype == np.float32 else "I")
+    assert media._image(raw, 0).tobytes() == Image.open(io.BytesIO(raw)).convert("RGB").tobytes()
+
+
+
+@pytest.mark.parametrize("dtype", ["float32", "int32"])
+def test_a_wide_float_or_32_bit_image_within_0_to_255_keeps_its_old_pixels_after_shrinking(dtype):
+    """The range is read before thumbnail: its filter overshoots 0..255 (to about -22..273 here), which must not make
+    the image look out of range and be stretched."""
+    import numpy as np
+    a = (np.random.default_rng(3).random((30, media.MAX_SIDE + 904)) * 255).astype(dtype)
+    raw = png(Image.fromarray(a), "TIFF")
+    ref = Image.open(io.BytesIO(raw))
+    ref.thumbnail((media.MAX_SIDE, media.MAX_SIDE))
+    assert media._image(raw, 0).tobytes() == ref.convert("RGB").tobytes()
+
+def test_a_0_to_1_float_image_is_scaled_by_255():
+    """A float TIFF in 0..1 came out black. Its values are scaled by 255, not stretched: 0..0.5 stays 0..128."""
+    import numpy as np
+    out = _tiff_grey(np.tile(np.linspace(0, 1, 256, dtype=np.float32), (4, 1)))
+    assert (out[..., 0] == np.arange(256)).all() and (out[..., 0] == out[..., 2]).all()
+    half = np.tile(np.array([0.0, 0.25, 0.5], dtype=np.float32), (4, 1))
+    assert _tiff_grey(half)[0, :, 0].tolist() == [0, 64, 128]
+
+
+def test_a_float_or_32_bit_image_outside_both_ranges_is_stretched_from_its_own_range():
+    """A 32-bit integer TIFF over 0..65535 came out white, one with negative values or a float depth map clipped. Only
+    then is the image's own [min, max] stretched to 0..255."""
+    import numpy as np
     i = np.tile(np.arange(-1000, 1000 * 255, 1000, dtype=np.int32)[:256], (4, 1))
-    out = np.asarray(media._image(png(Image.fromarray(i), "TIFF"), 0))[..., 0]
-    assert (out == np.arange(256)).all()
+    assert (_tiff_grey(i)[..., 0] == np.arange(256)).all()
+    wide = np.tile(np.array([0, 32768, 65535], dtype=np.int32), (4, 1))
+    assert _tiff_grey(wide)[0, :, 0].tolist() == [0, 128, 255]
+    depth = np.tile(np.array([-5.0, 17.5, 40.0], dtype=np.float32), (4, 1))
+    assert _tiff_grey(depth)[0, :, 0].tolist() == [0, 128, 255]
 
 
 def test_a_float_image_with_nan_pixels_is_refused():
