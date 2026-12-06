@@ -376,7 +376,7 @@ def build(inputs, split_long=0, group_dirs=False, clusters=0, max_children=0, ma
                     sections[path[0]] = f"{p['id']}#s{len(sections) + 1}"
                     subs = list(dict.fromkeys(q[1] for q, _ in p["passages"] if len(q) > 1 and q[0] == path[0]))
                     nodes.append({"id": sections[path[0]], "parent": p["id"], "kind": "section", "title": path[0],
-                                  "text": path[0] + (": " + "; ".join(subs) if subs else "")[:PAGE_CHARS]})
+                                  "text": page_description(path[0], [((s,), "") for s in subs])})
         for n, (path, t) in enumerate(p["passages"], 1):
             x = {"id": f"{p['id']}#{n}", "parent": sections.get(path[0], p["id"]) if path else p["id"],
                  "kind": "passage", "text": t}

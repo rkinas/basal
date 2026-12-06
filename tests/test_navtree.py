@@ -86,6 +86,12 @@ def test_build_pages_sections_and_dirs(tmp_path):
     assert by["d1"]["title"] == "Doc one" and by["d1#1"]["path"] == "A"
     out = tmp_path / "tree.jsonl"
     navigate.main(["build", str(tmp_path / "travel"), "-o", str(out)])
+    # a section's text is bounded like a page's: the whole of it, not only its subheadings (a long heading was whole)
+    long = "## " + "Opłaty konsularne " * 30 + "\n" + "".join(f"### Sub {i} " + "x" * 40 + f"\nText {i}.\n" for i in range(12))
+    (tmp_path / "long.md").write_text(long + "## B\nText b.\n## C\nText c.\n", encoding="utf-8")
+    sec = [n for n in navtree.build([str(tmp_path / "long.md")], split_long=3) if n["kind"] == "section"]
+    assert sec and all(len(n["text"]) <= navtree.PAGE_CHARS for n in sec)
+    assert sec[0]["text"].endswith("…") and sec[0]["text"].startswith("Opłaty konsularne")
     assert Tree.load(out).nodes["passport"]["kind"] == "page"
 
 
