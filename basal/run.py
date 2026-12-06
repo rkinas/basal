@@ -58,7 +58,7 @@ except ImportError:  # (Windows)
     import msvcrt
 
 from .auth import env_certs, proxied
-from .cli import add_api_key, headers, positive, refused
+from .cli import add_api_key, headers, pool, positive, refused
 from .jsonl import dumps, finite
 from .textio import open_text
 
@@ -359,7 +359,7 @@ async def locked_run(a, transport, files):
     lat, graded = [], []
     key = getattr(a, "api_key", None)
     async with httpx.AsyncClient(timeout=300, transport=transport, headers=headers(key), trust_env=proxied(a.url),
-                                 **env_certs(a.url)) as c:
+                                 **env_certs(a.url), limits=pool(a.concurrency)) as c:
         async def one(i, it):
             if isinstance(it, Exception):
                 return failed(i, it)

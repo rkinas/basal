@@ -60,7 +60,7 @@ from pathlib import Path
 from . import __version__
 from . import decision_rules as dr
 from .auth import env_certs, proxied
-from .cli import add_api_key, headers, positive, refused
+from .cli import add_api_key, headers, pool, positive, refused
 from .jsonl import JSONLError, read_lines, write, write_json
 
 ROWS_FORMAT = "basal.decision_rows/1"
@@ -211,7 +211,7 @@ async def post_all(endpoint, bodies, concurrency, api_key):
     import httpx
     sem, done, step = asyncio.Semaphore(concurrency), 0, max(1, len(bodies) // 10)
     async with httpx.AsyncClient(timeout=600, headers=headers(api_key), trust_env=proxied(endpoint),
-                                 **env_certs(endpoint)) as c:
+                                 **env_certs(endpoint), limits=pool(concurrency)) as c:
         async def one(b):
             nonlocal done
             async with sem:

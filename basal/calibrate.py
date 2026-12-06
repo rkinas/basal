@@ -110,7 +110,7 @@ import torch
 from . import __version__
 from . import tasks as task_types
 from .auth import env_certs, proxied
-from .cli import add_api_key, headers, positive, refused
+from .cli import add_api_key, headers, pool, positive, refused
 from .engine import resolve
 from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
@@ -493,7 +493,7 @@ async def two_passes(srv, bodies, task_bodies, concurrency, settle):
 async def over_http(endpoint, bodies, concurrency, api_key=None):
     import httpx
     async with httpx.AsyncClient(timeout=600, headers=headers(api_key), trust_env=proxied(endpoint),
-                                 **env_certs(endpoint)) as c:
+                                 **env_certs(endpoint), limits=pool(concurrency)) as c:
         async def decide(b):
             r = await c.post(endpoint, json=b)
             if r.status_code != 200:

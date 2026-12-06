@@ -122,3 +122,67 @@ def test_repeated_requests_are_named(monkeypatch, capsys):
     monkeypatch.setattr(loadtest.httpx, "AsyncClient", client([]))
     asyncio.run(loadtest.run(args()))
     assert "warning: 4 distinct requests for the 18 of this run" in capsys.readouterr().err
+
+
+def test_concurrency_above_100_is_in_flight_at_the_server(monkeypatch, questions, capsys):
+    """httpx's default pool holds 100 connections: --concurrency 150 kept 100 requests at the server and queued the rest
+    in the client, so the latencies measured the pool. A real socket and a server that holds each request: all 150
+    are in flight at once."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    state = {"now": 0, "most": 0, "seen": 0}
+    lock, full = threading.Lock(), threading.Event()
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):  # (held until 150 are in flight at once, 10 s at most: the 100 of a default pool wait it out)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            with lock:
+                state["now"] += 1
+                state["seen"] += 1
+                concurrent = state["seen"] > 11  # (after 10 warm-up and 1 sequential request)
+                state["most"] = max(state["most"], state["now"])
+                if state["now"] >= 150:
+                    full.set()
+            if concurrent:
+                full.wait(10)
+            with lock:
+                state["now"] -= 1
+            body = b'{"answers": {}}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    srv = type("Backlog", (ThreadingHTTPServer,), {"request_queue_size": 512})(("127.0.0.1", 0), Slow)  # (150 connect
+    srv.daemon_threads = True                                                                 # at once; default 5)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}/v1/systemone"
+        asyncio.run(loadtest.run(args(url=url, n_seq=1, n_conc=150, concurrency=150)))
+    finally:
+        srv.shutdown()
+    assert state["most"] == 150
+
+
+@pytest.mark.parametrize("tool", ["run", "calibrate", "fit_decisions"])
+def test_the_other_clients_size_their_pool_to_the_concurrency(monkeypatch, tool):
+    """basal-run, basal-calibrate --url and basal-fit-decisions --url had httpx's 100-connection pool too."""
+    seen = {}
+
+    class Recorder:
+        def __init__(self, **kw):
+            seen.update(kw)
+            raise RuntimeError("recorded")
+    monkeypatch.setattr(httpx, "AsyncClient", Recorder)
+    from basal import calibrate, fit_decisions, run
+    call = {"calibrate": lambda: calibrate.over_http("http://h/v1/systemone", [{}], 300),
+            "fit_decisions": lambda: fit_decisions.post_all("http://h/v1/systemone", [{}], 300, None),
+            "run": lambda: run.locked_run(argparse.Namespace(concurrency=300, url="http://h/v1/systemone"), None,
+                                          {"the partial output": None, "the record of the run": None})}[tool]
+    with pytest.raises(RuntimeError, match="recorded"):
+        asyncio.run(call())
+    assert seen["limits"].max_connections == 300 and seen["limits"].max_keepalive_connections == 300
+    from basal.cli import pool
+    assert (pool(8).max_connections, pool(8).max_keepalive_connections) == (100, 20)  # httpx's defaults below 100

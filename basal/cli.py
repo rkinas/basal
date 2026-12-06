@@ -61,6 +61,15 @@ def headers(api_key):
     return {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
 
+def pool(concurrency):
+    """httpx connection limits for `concurrency` requests in flight: httpx's default pool holds 100 connections, so a
+    client sending more at once measured (basal-loadtest) or ran (basal-run, basal-calibrate --url) at 100; the
+    defaults (100, 20 kept alive) where they suffice."""
+    import httpx
+    n = int(concurrency or 1)
+    return httpx.Limits(max_connections=max(100, n), max_keepalive_connections=max(20, n))
+
+
 def refused(url, status, api_key):
     """The message for a request the server refused for its key (HTTP 401 / 403), else None."""
     if status not in (401, 403):
