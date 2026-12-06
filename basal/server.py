@@ -5355,7 +5355,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                            "longer one)", "counter", [({}, st["disk_loads"])]),
                           ("basal_state_cache_disk_writes_total", "states written to disk", "counter",
                            [({}, st["disk_writes"])]),
-                          ("basal_state_cache_disk_write_drops_total", "writes dropped (queue full)", "counter",
+                          ("basal_state_cache_disk_write_drops_total", "writes dropped (queue full, or a state over "
+                           "--state-cache-disk-gb)", "counter",
                            [({}, st["disk_write_drops"])]),
                           ("basal_state_cache_disk_errors_total", "state files refused or unreadable", "counter",
                            [({}, st["disk_errors"])]),

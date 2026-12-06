@@ -169,7 +169,9 @@ directly.
 
 - pages are files (or JSONL lines `{"id"?, "title"?, "text" | "markdown" | "html", "group"?}`); a page reads as its
   title and top headings; passages are paragraphs, list items and table rows (HTML: `p`, `li`, `tr`, `dt`, `dd`,
-  `pre`, `blockquote`) with their heading path; longer than `--max-chars` (2,000) they are split at sentence ends; a
+  `pre`, `blockquote`) with their heading path; longer than `--max-chars` (2,000) they are split at sentence ends, and
+  a sentence still longer is cut at whitespace (3.0.5); Markdown and text files with a BOM or in UTF-16 are read as
+  such, and bytes that are not UTF-8 are named on stderr (3.0.5); a
   page's id is its path in its input without the suffix (`guide/install`), with the input's folder in front when two
   inputs give the same id (`docs1/index`, `docs2/index`); the `-o` file is never read as a document, and it is
   written whole or not at all (a build that fails or is interrupted leaves the tree that was there); a JSONL line that

@@ -120,7 +120,9 @@ benchmarking a GPU.
   `--prepared <dir>` loads that directory or refuses to start. Compiled kernels are code the compiler cache runs, so
   the ones a Hugging Face repository ships load only for trusted publishers: `BASAL_PREPARED_TRUST` (comma-separated
   owners, `*` for every one; default `Remek`). A local model directory, `--prepared <dir>` and what `basal-prepare`
-  wrote on this machine are trusted as they are.
+  wrote on this machine are trusted as they are. A repository downloaded into a folder (`hf download ... --local-dir
+  DIR`) is a local model directory: its `prepared/` loads whoever published it, so serve one you do not trust with
+  `--prepared off`.
 - **Batching**: concurrent requests are batched into the same forward passes and every request is answered as soon as
   its passes are read out. Under load the server waits up to `--batch-window-ms` (default 3) for as many requests as
   the previous batch had; an idle server answers at once. `--max-batch` and `--wait-ms` control batching further.
@@ -492,11 +494,13 @@ the files, least recently used out first.
   A model copied again from a snapshot keeps its signature, so its states; a local model directory copied again gets
   a new one. A Hugging Face snapshot's files are trusted to be immutable (known by their blob, the content hash): a
   file of a snapshot edited in place is not noticed.
-- **The budget covers all of DIR.** At start-up a server counts the files of other signatures (another model's
-  files, version or setting: directories of 16 hex digits with a `.basal-state-cache.lock` file; nothing else under
-  DIR is looked at) and prints one line with their total. While DIR is over `--state-cache-disk-gb`, it removes those
-  of directories no running server holds that were not used for 7 days (reading a file counts as a use), oldest
-  first; a model stopped for a while keeps its recent states. Directories and lock files are never removed.
+- **The budget counts all of DIR, but other signatures' files go only when old.** At start-up a server counts the
+  files of other signatures (another model's files, version or setting: directories of 16 hex digits with a
+  `.basal-state-cache.lock` file; nothing else under DIR is looked at) and prints one line with their total. While
+  DIR is over `--state-cache-disk-gb`, it removes those of directories no running server holds that were not used
+  for 7 days (reading a file counts as a use), oldest first; a model stopped for a while keeps its recent states.
+  Recent files of other signatures, and those of directories another server holds, stay, so DIR can stay over the
+  budget. Directories and lock files are never removed.
 - **Clearing it.** Stop the server and delete DIR (or the one subdirectory of a signature); a server started with an
   empty DIR computes every state again.
 - **A full disk.** A write that fails (no space left, DIR removed), or would leave less than 1 GiB free on DIR's
@@ -506,7 +510,8 @@ the files, least recently used out first.
 - **Memory.** The states waiting to be written are copied into a pinned host buffer of 2 GiB allocated at start-up
   (with `--state-cache-dir` only), at most 16 of them; beyond that a write is dropped and the file it would have
   replaced kept (`basal_state_cache_disk_write_drops_total`). A state larger than 2 GiB (about 16k tokens of an 8B
-  Llama in bf16) is written only when nothing else is queued. Reading a state checks a blake2b digest of each tensor
+  Llama in bf16) is written only when nothing else is queued; one larger than `--state-cache-disk-gb` is not written
+  (3.0.5; counted in `basal_state_cache_disk_write_drops_total`). Reading a state checks a blake2b digest of each tensor
   on 4 threads while the next one is read.
 
 ## Several GPUs, metrics and health (2.5)

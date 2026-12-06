@@ -606,10 +606,11 @@ curl -s localhost:8000/v1/systemone -H 'content-type: application/json' -d '{
              "criteria": {"23": "23%", "8": "8%", "5": "5%", "0": "0% lub zwolniony"}}}}'
 ```
 
-- Images: any format Pillow reads, one frame (an animated GIF, PNG or WebP, or a multi-page TIFF, is refused); the
-  EXIF orientation is applied, a transparent image is put on white, and an image is kept at most 4,096 px a side.
+- Images: JPEG (an MPO phone photo as its photo), PNG, WebP, GIF, BMP, TIFF, AVIF or HEIF, where Pillow reads them;
+  since 3.0.5 the other formats Pillow knows (EPS, DDS, ICO, PSD, TGA, PPM, ...) are refused with a 422 that lists
+  these. One frame (an animated GIF, PNG or WebP, or a multi-page TIFF, is refused); the EXIF orientation is applied, a transparent image is put on white, and an image is kept at most 4,096 px a side.
   `"detail": "high"` reads small print (1,120 image tokens instead of 280; slower).
-  Audio: WAV, FLAC, OGG or MP3, at most 30 s a clip (a longer clip is refused after reading 30 s of it). At most 8
+  Audio: WAV, FLAC, OGG or MP3, at a sample rate of 800 to 384,000 Hz (3.0.5: others get a 422), at most 30 s a clip (a longer clip is refused after reading 30 s of it). At most 8
   items and 20 MB each per request.
 - Answers carry `"calibration": "text"`: the temperatures and thresholds were fitted on text, so validate them on your
   own media before automating with them. Text requests to the same server take the usual text path.
