@@ -7,6 +7,7 @@ act with max_error needs a defer action (API.md): a request without one is refus
 the model's confidence (it answered 200 when the decision was confident and 422, the whole response lost, when it was
 not); a defer_action that is not among the cost rows is refused too."""
 import json
+import math
 
 import pytest
 from starlette.testclient import TestClient
@@ -89,3 +90,27 @@ def test_an_act_max_error_outside_0_to_1_is_refused(bad):
         act_spec("q", dict(short, max_error=bad), ["yes", "no"])
     assert act_spec("q", dict(short, max_error="0.05"), ["yes", "no"])["max_error"] == 0.05
     assert act_spec("q", dict(short, max_error=0.05), ["yes", "no"])["max_error"] == 0.05
+
+
+def test_a_cost_whose_expected_cost_can_overflow_is_refused_before_the_engine_runs():
+    """Costs near the largest float gave an infinite expected cost when the probabilities summed to a hair over 1
+    (0.33 and 0.67 on the stub), so the answer was no JSON: an HTTP 500 after the engine's run. A cost over 1e300 in
+    size is refused (422) as the question is read, in both forms; 1e300 itself is taken."""
+    import asyncio
+
+    from test_server import FakeServer
+
+    from basal.prompt import RequestError
+    from basal.server import to_items
+    top = 1.7976931348623157e308
+    for costs in ({"pay": {"true": top, "false": top}, "hold": {"true": 0, "false": 0}}, {"wrong": -top, "defer": 1},
+                  {"wrong": 1, "defer": 2e300}):
+        q = {"type": "act", "instructions": "Pay?", "criteria": {"true": "Yes", "false": "No"}, "costs": costs}
+        with pytest.raises(RequestError, match="at most 1e.300 in size.*scale the costs down"):
+            to_items("x", {"q": q})
+    q = {"type": "act", "instructions": "Pay?", "criteria": {"true": "Yes", "false": "No"},
+         "costs": {"pay": {"true": 1e300, "false": 1e300}, "hold": {"true": 0, "false": 0}}}
+    srv = FakeServer([0.33, 0.67])
+    srv.orders = 1
+    out = asyncio.run(srv._run({"state": "x", "questions": {"q": q}}))
+    assert out["answers"]["q"]["action"] == "hold" and math.isfinite(out["answers"]["q"]["expected_costs"]["pay"])

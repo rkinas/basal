@@ -529,8 +529,13 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
     return out
 
 
+MAX_COST = 1e300  # an act question's costs, in size: their expected costs (sums of p x cost) stay finite
+
+
 def _cost(name, v):
-    """A cost of an act question: a finite number (the legacy coercion of numeric text stays)."""
+    """A cost of an act question: a finite number of at most MAX_COST in size (the legacy coercion of numeric text
+    stays). Costs near the largest float gave an infinite expected cost when the probabilities summed to a hair over
+    1, and the answer could not be written as JSON: an HTTP 500 after the engine's run."""
     try:
         c = float(v)
     except (TypeError, ValueError, OverflowError):  # (OverflowError: an integer beyond the largest float)
@@ -539,6 +544,9 @@ def _cost(name, v):
             raise RequestError(f"question {name!r}: a cost must be a number, got {v!r}") from None
     if not math.isfinite(c):
         raise RequestError(f"question {name!r}: a cost must be a finite number, got {v!r}")
+    if abs(c) > MAX_COST:
+        raise RequestError(f"question {name!r}: a cost must be at most {MAX_COST:g} in size, got {v!r}: scale the "
+                           "costs down (only their ratios decide the action)")
     return c
 
 
