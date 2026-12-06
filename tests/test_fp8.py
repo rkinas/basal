@@ -132,3 +132,20 @@ def test_a_sharded_checkpoint_loads_the_files_of_its_index(tmp_path):
     save_file({"draft.layers.0.weight": torch.zeros(4, 4)}, str(tmp_path / "draft.safetensors"))
     m = load_modelopt_fp8(tmp_path, "cpu", torch.float32)
     assert len([x for x in m.modules() if isinstance(x, FP8Linear)]) == 2 * 7
+
+
+@pytest.mark.parametrize("change", ["no input scale", "kv cache scale"])
+def test_an_export_basal_cannot_read_says_what_serves_it(tmp_path, change):
+    """A ModelOpt FP8 export with a layout basal does not read: a linear without a static input scale raised a bare
+    KeyError, extra tensors (FP8 key / value cache scales) a mismatch that named no way out. Both say what is missing
+    and name --mode vllm now."""
+    fp8_checkpoint(tmp_path)
+    sd = load_file(str(tmp_path / "model.safetensors"))
+    if change == "no input scale":
+        del sd["model.layers.0.self_attn.q_proj.input_scale"]
+    else:
+        sd["model.layers.0.self_attn.k_scale"] = torch.tensor(0.1)
+    save_file(sd, str(tmp_path / "model.safetensors"))
+    with pytest.raises(ValueError, match="input_scale|cache scales") as e:
+        load_modelopt_fp8(tmp_path, "cpu", torch.float32)
+    assert "--mode vllm" in str(e.value)

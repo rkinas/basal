@@ -6376,6 +6376,9 @@ def _as_transformers_names(model, sd):
     return out
 
 
+MODELOPT_ELSE = "Serve it with --mode vllm (which reads every ModelOpt layout), or serve its bf16 model"
+
+
 def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
     """A ModelOpt FP8 checkpoint as a transformers model whose decoder linears are FP8Linear (embeddings, norms and
     the LM head stay in bf16, as in the checkpoint). The model is built with its parameters on the meta device (its
@@ -6406,6 +6409,9 @@ def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
     fp8 = set()
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in sd:
+            if f"{name}.input_scale" not in sd:  # (a KeyError before: an export with dynamic activation scales)
+                raise ValueError(f"{model_dir}: {name} has FP8 weights without a static input_scale; basal reads "
+                                 f"ModelOpt FP8 with per-tensor weight and input scales only. {MODELOPT_ELSE}")
             parent, child = name.rsplit(".", 1)
             setattr(model.get_submodule(parent), child,
                     FP8Linear(sd.pop(f"{name}.weight"), sd.pop(f"{name}.weight_scale"), sd.pop(f"{name}.input_scale"),
@@ -6426,7 +6432,8 @@ def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
         missing.remove("lm_head.weight")
     if missing or unexpected:
         raise ValueError(f"{model_dir}: checkpoint does not match the model (missing {missing[:5]}, unexpected "
-                         f"{unexpected[:5]})")
+                         f"{unexpected[:5]}): basal reads a ModelOpt FP8 export's decoder linears and the model's own "
+                         f"tensors only (not FP8 key / value cache scales or other additions). {MODELOPT_ELSE}")
     return model.eval()
 
 
