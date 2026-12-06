@@ -1,7 +1,11 @@
 # basal-client (TypeScript)
 
-A client for `basal-serve`'s `POST /v1/systemone` ([docs/API.md](../../docs/API.md)). It sends the same requests and
-reads the same answers as the Python client (basal-sdk, `clients/python`), with types for every question type and answer.
+A client for `basal-serve`'s `POST /v1/systemone` ([docs/API.md](https://github.com/rkinas/basal/blob/main/docs/API.md)),
+with types for every question type and answer. It covers less than the Python client (basal-sdk, `clients/python`):
+`choice()`, `yesNo()` and `score()` ask one question, `decide()` and `request()` ask any (`multi`, `act`, `tool`,
+`rank` and the task types included), `preset()`, `guard()` and `route()` ask the ready question sets, and `models()`,
+`capabilities()` and `health()` read the server. The Python client's other helpers (a method for each other question
+type, `decision()`, a client-wide `lang` and the agent-framework adapters) are not in it.
 
 - Web APIs only, no runtime dependencies: Node >= 18.17, Cloudflare Workers, Deno, Bun and browsers (below).
 - Types for questions, answers (`choice`, `noul`, `score`, `multi`, `act`, `tool`), answer sets, abstain, `ask_if`,
@@ -55,7 +59,7 @@ full.usage.skipped;
 The presets' thresholds (the guard policies and `route`'s `minConfidence`) are hand-picked defaults, not certified for
 a model. For a certified decision pass `maxError` (`preset(state, name, lang, maxError)`, `guard` and `route`): it
 uses the model's calibration (`certified` in `GET /v1/models`), which was not fitted on these questions, so check it on
-your own labelled data ([SERVING.md](../../docs/SERVING.md#guardrails-and-routing-25)).
+your own labelled data ([SERVING.md](https://github.com/rkinas/basal/blob/main/docs/SERVING.md#guardrails-and-routing-25)).
 
 Per-request fields (`facts`, `think`, `early_exit`, `lang`, `detail`, `media`, `images`, `trace`, `errors`, and any
 other field, sent as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel, the call's

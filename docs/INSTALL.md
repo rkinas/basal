@@ -5,6 +5,32 @@ Every way to run basal, all behind the same `basal-serve` HTTP API. The short ve
 
 ## What the model repositories contain
 
+basal-3.0 (3.0.3; the [launch models](RELEASE_NOTES_3_0_3.md#launch-models)):
+
+- **bf16** weights of basal-3.0-mini (4.5B) and basal-3.0-max (11B), built on Bielik v3.0, run in this engine with
+  `--llama-graph on` (`--mode fast`; mini also with `--template-prefix off`). They read two-way up to 4,096 prompt
+  tokens, longer prompts causally. Each repository ships `basal.json` and its calibration files.
+- Ports: **`-FP8`** for the basal engine (`--mode fp8`), **`-GGUF`** for Ollama and llama.cpp (which read one way: the
+  file reads the two-way model causally, at a cost its card measures), **`-one-way-GGUF`** (a separately trained
+  one-way model of the same size, with its own scores) and **`-MLX-8bit`** for Apple Silicon.
+- Fine-tuned from Apache-2.0 Bielik v3.0 models (see [NOTICE](../NOTICE)) and released under Apache-2.0.
+
+basal-omni-2.0 (3.0.3):
+
+- **bf16** weights of nano (Gemma 4 E2B), mini (Gemma 4 E4B) and max (Gemma 4 12B), run in this engine with
+  `--mode fast`. They read two-way up to 4,096 prompt tokens. Gemma 4's image and audio encoders are included, but
+  the models were trained and evaluated on text only.
+- Ports of nano and mini: **`-GGUF`** and **`-MLX`**, both experimental: they read the two-way model one way, and their
+  cards measure the cost. max has no ports (bf16 only).
+- Fine-tuned from Apache-2.0 Gemma 4 models (see [NOTICE](../NOTICE)) and released under Apache-2.0.
+
+basal-cortex 1.0 (3.0.5; [release notes](RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10)):
+
+- basal-cortex-1.0-max and basal-cortex-1.0-edge, looped models (`varloop.json`) built on basal-omni-2.0-max:
+  basal-serve sets them up from their own files (an early exit after the first pass, learned controllers for the later
+  passes), with no option to set; edge also ships packed 4.5-bit layers (`u1a16_gauge_meta.json`). They need an NVIDIA
+  GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). No ports.
+
 basal-2.0:
 
 - **bf16** weights run in this engine (`fast`, `eager`, `mps`, `mlx`) and in vLLM / SGLang. Each repository ships
@@ -32,7 +58,8 @@ basal-omni-1.0:
 
 basal runs on seven engines, all behind the same `basal-serve` HTTP API (`POST /v1/systemone`), and in LM Studio,
 which serves that API itself. Commands below use
-basal-2.0 (4.5B); replace the repository name for mini or max.
+basal-2.0 (4.5B); replace the repository name for mini or max. The basal-3.0 and basal-omni-2.0 models start with
+their own flags (the [README's quick start](../README.md#quick-start)), and basal-cortex 1.0 needs an NVIDIA GPU.
 
 <!-- engines -->
 | engine | `basal-serve` mode | hardware | what it is for | quick start |
@@ -56,8 +83,9 @@ renders basal's prompt and reads the calibrated option probabilities itself, for
 Install and first request for each engine: [quick start](#quick-start).
 <!-- /engines -->
 
-The basal-omni models (Gemma 4) run in the basal engine's `eager` mode only, on an NVIDIA GPU; `--media on` adds images
-and audio ([images and audio](#images-and-audio-basal-omni-experimental)).
+The basal-omni models (Gemma 4) run on an NVIDIA GPU in the basal engine's `eager` mode (text, and images and audio
+with `--media on`: [images and audio](#images-and-audio-basal-omni-experimental)), in `fast` (text; the mode of the
+basal-omni-2.0 models) and in `vllm`, and as their GGUF and MLX ports elsewhere ([OMNI.md](OMNI.md#serve)).
 
 ## Quick start
 

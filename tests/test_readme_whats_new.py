@@ -7,7 +7,8 @@ from pathlib import Path
 
 README = Path(__file__).resolve().parent.parent / "README.md"
 HEAD = re.compile(r"(\d+)\.(\d+)\.(\d+) \(\d{1,2} \w+ \d{4}\):")
-LINK = re.compile(r"\[WHATS_NEW\]\(docs/WHATS_NEW\.md#what-is-new-in-basal-(\d+)\)")
+LINK = re.compile(r"\[WHATS_NEW\]\((?:https://github\.com/rkinas/basal/blob/main/)?docs/WHATS_NEW\.md"
+                  r"#what-is-new-in-basal-(\d+)\)")
 
 
 def test_release_paragraphs_link_their_own_section_once():
