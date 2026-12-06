@@ -1665,6 +1665,9 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         raise ValueError(why)
     # the kernel of the causal forwards (--attn; auto keeps FlashAttention 2 for FP8 GEMMs; Gemma 4 picks its own)
     impl = resolve_attention(attn, fp8=ckpt or quant == "fp8" and fp8_scaling != "block")
+    if batches == "compact" and varloop_m and gemma:  # (LlamaGraph, looped too, packs every row flat: flat_plan)
+        raise ValueError("--batches compact: a looped Gemma 4 model (varloop.json) runs its prompts in rows padded to "
+                         "graph lengths in this version; serve it with --batches auto or default")
     if batches == "compact" and impl != "fa3" and llama_graph != "on":
         flex = gemma_attn == "flex" or gemma_attn == "auto" and compile and gemma_fast_kernels() == "flex"
         why = (None if flex else GEMMA_COMPACT) if gemma else torch_varlen_available(getattr(torch, dtype))
@@ -4472,7 +4475,8 @@ class ExitGraphBackend(GraphBackend):
         refuse_looped(model_dir, "fast-exit")  # (its segments run the plain layers: no loop)
         super().__init__(model_dir, dtype, quant, compile=False, shared=True, warm=False, attn=attn, merge=merge)
         hd = Path(heads_dir) if heads_dir else Path(model_dir) / "exit_heads"
-        ck = torch.load(hd / "heads.pt", map_location="cpu")
+        # (explicit: TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD turns off torch's default only where a call does not set it)
+        ck = torch.load(hd / "heads.pt", map_location="cpu", weights_only=True)
         th = json.loads((hd / "thresholds.json").read_text(encoding="utf-8"))
         self.policies = {k: {int(L): t for L, t in v["taus"].items() if t <= 1.0} for k, v in th["levels"].items()}
         self.policies["off"] = {}
@@ -6366,7 +6370,12 @@ def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
     with torch.device(device), init_empty_weights(include_buffers=False), no_init_weights():
         model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
     sd = {}
-    for f in sorted(Path(model_dir).glob("*.safetensors")):
+    # The files of the index when there is one (as transformers loads them): another .safetensors file beside the
+    # shards (a consolidated copy, a draft model's) was loaded into the model as well.
+    index = Path(model_dir) / "model.safetensors.index.json"
+    files = (sorted({Path(model_dir) / f for f in json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()})
+             if index.exists() else sorted(Path(model_dir).glob("*.safetensors")))
+    for f in files:
         sd.update(load_file(str(f), device=str(device)))
     sd = _as_transformers_names(model, sd)
     fp8 = set()

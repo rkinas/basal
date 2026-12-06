@@ -114,3 +114,21 @@ def test_nvfp4_refused_below_blackwell(monkeypatch):
         assert engine.nvfp4_refused() is None
     monkeypatch.setattr(engine.torch.cuda, "is_available", lambda: False)
     assert "needs a CUDA GPU" in engine.nvfp4_refused()
+
+
+def test_a_sharded_checkpoint_loads_the_files_of_its_index(tmp_path):
+    """With model.safetensors.index.json only the shards it names are loaded, as transformers loads them: another
+    .safetensors file beside them (a consolidated copy, a draft model's weights) went into the model too and failed
+    it with "checkpoint does not match the model"."""
+    fp8_checkpoint(tmp_path)
+    sd = load_file(str(tmp_path / "model.safetensors"))
+    keys = sorted(sd)
+    half = len(keys) // 2
+    (tmp_path / "model.safetensors").unlink()
+    save_file({k: sd[k] for k in keys[:half]}, str(tmp_path / "model-00001-of-00002.safetensors"))
+    save_file({k: sd[k] for k in keys[half:]}, str(tmp_path / "model-00002-of-00002.safetensors"))
+    wm = {k: f"model-0000{1 + (i >= half)}-of-00002.safetensors" for i, k in enumerate(keys)}
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}))
+    save_file({"draft.layers.0.weight": torch.zeros(4, 4)}, str(tmp_path / "draft.safetensors"))
+    m = load_modelopt_fp8(tmp_path, "cpu", torch.float32)
+    assert len([x for x in m.modules() if isinstance(x, FP8Linear)]) == 2 * 7

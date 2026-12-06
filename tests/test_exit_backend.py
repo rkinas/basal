@@ -48,3 +48,21 @@ def test_thresholds_without_a_head_are_refused(tmp_path, monkeypatch):
     m, d = exit_dir(tmp_path, layers=(1,), levels={"0.99": {"taus": {"1": 0.9, "0": 0.95}}})
     with pytest.raises(ValueError, match=r"without an exit head in heads.pt: \[0\]"):
         build(monkeypatch, m, d, "off")
+
+
+class _Code:
+    def __reduce__(self):
+        return (print, ("pickled code ran",))
+
+
+def test_exit_heads_load_as_weights_only_whatever_the_environment(tmp_path, monkeypatch, capsys):
+    """heads.pt comes with a model directory: it is read as tensors only, also where TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD
+    is set (which turns torch's weights-only default off for every call that does not ask for it)."""
+    m, d = exit_dir(tmp_path)
+    ck = torch.load(d / "heads.pt", weights_only=True)
+    ck["note"] = _Code()
+    torch.save(ck, d / "heads.pt")
+    monkeypatch.setenv("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", "1")
+    with pytest.raises(Exception, match="(?i)weights.only|unpickl"):
+        build(monkeypatch, m, d, "0.99")
+    assert "pickled code ran" not in capsys.readouterr().out

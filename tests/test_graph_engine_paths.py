@@ -190,3 +190,17 @@ def test_an_empty_prompt_is_refused_by_name():
     with pytest.raises(ValueError, match="empty prompt"):
         GraphBackend._pack([[1, 2, 3], []])
     assert GraphBackend._pack([[1, 2, 3]])[0] == [1, 2, 3]
+
+
+def test_compact_rows_are_refused_for_a_looped_gemma_model(tmp_path):
+    """--batches compact with a looped Gemma 4 model ran rows padded to graph lengths without a word (its graph has
+    no compact rows); it is refused before any weights load. LlamaGraph's rows, looped or not, are flat (prompts back
+    to back) whatever --batches says."""
+    import json
+
+    from basal.engine import graph_options
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": {"hidden_size": 64}}))
+    (tmp_path / "varloop.json").write_text("{}")
+    graph_options(str(tmp_path), batches="auto")
+    with pytest.raises(ValueError, match="--batches compact: a looped Gemma 4 model.*--batches auto or default"):
+        graph_options(str(tmp_path), batches="compact")
