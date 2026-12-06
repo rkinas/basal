@@ -72,3 +72,41 @@ def test_the_report_names_the_correlation_and_the_independent_count():
     w = [x for x in task_warnings(rep) if "per group" in x][0]
     assert "go together within a group (ICC" in w and "fewer independent decisions" in w
     assert 1 + 19 * 0.2 < v["design_effect"] == 1 + 19 * v["icc"]          # groups of 20
+
+
+def test_one_error_cannot_show_that_errors_go_apart():
+    """A single error says nothing on whether errors go together: the ANOVA value depended only on the size of its
+    group (0 in a group of the mean size, 1 in a singleton). Fewer than two errors in grouped decisions: rho 1, as
+    with none (3.0.5)."""
+    docs = [f"d{i // 10}" for i in range(300)]
+    one = [(0.9, i != 57) for i in range(300)]
+    assert calibrate.icc(one, docs) == 1.0
+    assert calibrate.icc([(0.9, True)] * 300, docs) == 1.0
+    assert calibrate.icc(one, [f"g{i}" for i in range(300)]) == 0.0  # (one decision per group: independent)
+    two_apart = [(0.9, i not in (5, 157)) for i in range(300)]
+    assert calibrate.icc(two_apart, docs) == 0.0  # (two errors in two documents: estimated, as before)
+
+
+def test_one_error_no_longer_certifies_where_none_did_not():
+    """300 fields of 30 documents: with no error the bound counts 30 independent decisions and does not certify a 5%
+    target; one error counted all 300 as independent and certified it."""
+    from basal.calibrate import design_effect, effective, within
+    docs = [f"d{i // 10}" for i in range(300)]
+    for errors in (0, 1):
+        cs = [(0.9, i >= errors) for i in range(300)]
+        n, e = effective(300, errors, design_effect(cs, docs)[1])
+        assert n == 30 and not within(e, n, 0.05)
+
+
+def test_documents_with_few_errors_are_not_certified_more_often_than_alpha():
+    """Few errors in clustered documents (60 documents x 10 fields, a mean error of 1.2% that varies strongly by
+    document, a 1% target): a single error certified 9.3% of 1,000 runs, every one of them wrong (above the 5% the bound
+    allows); now none."""
+    from basal.calibrate import design_effect, effective, within
+    rng = np.random.default_rng(7)
+    trials, wrong = 1000, 0
+    for _ in range(trials):
+        cs, groups = documents(rng, 60, 10, 0.012, conc=0.5)
+        n, e = effective(len(cs), sum(not ok for _, ok in cs), design_effect(cs, groups)[1])
+        wrong += within(e, n, 0.01)
+    assert wrong / trials <= 0.05

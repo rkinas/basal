@@ -659,9 +659,14 @@ def levels(cs):
 
 def icc(cs, groups):
     """The intraclass correlation of the errors of decisions (confidence, correct) within their groups (one-way ANOVA
-    estimator, clipped to [0, 1]): 0 for singleton groups; maximal dependence when error variation cannot be estimated. When one claim
-    or field of a document is wrong the others are likelier wrong too; the bound then counts fewer independent
-    decisions (design_effect)."""
+    estimator, clipped to [0, 1]): 0 for singleton groups; maximal dependence (1) when it cannot be estimated: one
+    group, or fewer than two errors. When one claim or field of a document is wrong the others are likelier wrong too;
+    the bound then counts fewer independent decisions (design_effect).
+
+    Fewer than two errors (3.0.5): whether errors go together cannot be seen without two of them. With none the
+    estimator is 0 / 0; with one it gives a number that depends only on the size of the group the error fell in (0 in
+    a group at least the mean size, up to 1 in a singleton), not on the data: a single error used to count every
+    decision as independent, and certified where no error did not."""
     by = defaultdict(list)
     for (_, ok), g in zip(cs, groups):
         by[g].append(0.0 if ok else 1.0)
@@ -670,6 +675,8 @@ def icc(cs, groups):
         return 0.0
     if k < 2:
         return 1.0  # one group gives no information on between-group variance
+    if sum(sum(v) for v in by.values()) < 2:
+        return 1.0  # (no two errors that could go together: as above)
     y = sum(sum(v) for v in by.values()) / N
     ssb = sum(len(v) * (sum(v) / len(v) - y) ** 2 for v in by.values())
     ssw = sum(sum((x - sum(v) / len(v)) ** 2 for x in v) for v in by.values())
