@@ -765,10 +765,10 @@ def test_metal_forward_unmerged_fallback_matches_torch(tmp_path, monkeypatch):
 
 
 def test_metal_past_kv_rows_of_up_to_8_tokens_take_the_zero_copy_kernel_in_any_batch(tmp_path):
-    """MLX's fused attention takes a vector kernel for up to 8 queries per row, which loses bf16 precision when the
-    queries times the query heads per KV head exceed 32. _hidden_past_kv chose its own zero-copy kernel by B * S <= 64,
-    so 9-16 suffix rows of up to 8 tokens over a shared prefix went to MLX's kernel: the same rows answered 0.02-0.05
-    apart in probability in a batch of 12 and in batches of 8. They now take the zero-copy kernel in any batch."""
+    """MLX's fused attention reads up to 8 queries per row with unfused bf16 ops, which lose precision, when the queries
+    times the query heads per KV head exceed 32. _hidden_past_kv chose its own zero-copy kernel by B * S <= 64, so 9-16
+    suffix rows of up to 8 tokens over a shared prefix went to MLX's attention: the same rows answered 0.02-0.05 apart
+    in probability in a batch of 12 and in batches of 8. They now take the zero-copy kernel in any batch."""
     pytest.importorskip("mlx.core")
     import json
     import random
@@ -793,9 +793,9 @@ def test_metal_past_kv_rows_of_up_to_8_tokens_take_the_zero_copy_kernel_in_any_b
 @pytest.mark.parametrize("forward", ["mlx-lm", "basal"])
 def test_short_suffix_rows_over_a_prefix_are_read_with_mlx_full_attention_kernel(tmp_path, forward):
     """The mlx-lm and basal forwards read a group's suffix rows over its cached prefix with MLX's fused attention,
-    whose vector kernel (up to 8 queries per row) loses bf16 precision when the queries times the query heads per KV
-    head exceed 32. Rows of up to 8 tokens are now padded to 9 queries: 8 rows of 6 tokens answer the same with and
-    without a 9-token row in their batch (before, 0.01-0.05 apart). Rows of float32 keys are not padded."""
+    which reads up to 8 queries per row with unfused bf16 ops, losing precision, when the queries times the query heads
+    per KV head exceed 32. Such rows are now padded to 9 queries (MLX's full kernel): 8 rows of 6 tokens answer the same
+    with and without a 9-token row in their batch (before, 0.01-0.05 apart). Rows of float32 keys are not padded."""
     pytest.importorskip("mlx.core")
     import json
     import random
@@ -814,9 +814,84 @@ def test_short_suffix_rows_over_a_prefix_are_read_with_mlx_full_attention_kernel
 
     a, b = probs(sfx), probs(sfx + [[5] * 9])
     assert max(abs(x - y) for r, g in zip(a, b) for x, y in zip(r, g)) < 1e-6
-    assert be._vector_attention(prefix, 6)
-    assert not be._vector_attention(prefix, 3)  # (3 queries x 8 heads per KV head: the vector kernel is exact)
-    assert not be._vector_attention([(k.astype(be.mx.float32), v) for k, v in prefix], 6)
+    assert be._pads_to_full_kernel(prefix, 6)
+    assert not be._pads_to_full_kernel(prefix, 3)  # (3 queries x 8 heads per KV head: MLX's vector kernel, exact)
+    assert not be._pads_to_full_kernel([(k.astype(be.mx.float32), v) for k, v in prefix], 6)
+
+
+def _mlx_attention_is_unfused(mx, D, H, Hkv, S):
+    """Whether MLX's fused attention reads S bf16 queries per row (H query heads over Hkv KV heads of size D) with its
+    unfused ops: its output then equals theirs (scaled q, q @ k^T, precise softmax, @ v) bit for bit."""
+    q = (4 * mx.random.normal((2, H, S, D), key=mx.random.key(1))).astype(mx.bfloat16)
+    k, v = (mx.random.normal((2, Hkv, 96, D), key=mx.random.key(i)).astype(mx.bfloat16) for i in (2, 3))
+    got = mx.fast.scaled_dot_product_attention(q, k, v, scale=D ** -0.5)
+    qs = (q * D ** -0.5).reshape(2, Hkv, H // Hkv, S, D)
+    p = mx.softmax(qs @ mx.swapaxes(k, -1, -2)[:, :, None], axis=-1, precise=True)
+    return mx.array_equal(got, (p @ v[:, :, None]).reshape(2, H, S, D)).item()
+
+
+def test_short_rows_are_padded_only_where_mlx_full_kernel_replaces_its_unfused_attention():
+    """MLX's fused attention reads up to 8 queries per row with its vector kernel while the queries times the query
+    heads per KV head stay within 32 (head sizes 64, 96, 128, 256), else with unfused ops that round the scores to bf16;
+    9 queries take its full kernel for head sizes 64, 80, 96, 128 only. The mlx-lm and basal forwards pad short rows to
+    9 queries exactly when that moves a layer off the unfused ops and none onto them. Gemma 4's head sizes are never
+    padded: on basal-omni-1.0-max's layout (sliding layers 8 KV heads of 256, global layers 1 KV head of 512) the pad
+    took the sliding layers from the vector kernel to the unfused ops at 3-8 queries, and fixed nothing."""
+    mx = pytest.importorskip("mlx.core")
+    from types import SimpleNamespace
+
+    from basal.engine import MLXBackend
+
+    be = MLXBackend.__new__(MLXBackend)
+    be.mx = mx
+
+    def pads(H, *layers):
+        be.model = SimpleNamespace(args=SimpleNamespace(num_attention_heads=H))
+        return [be._pads_to_full_kernel([(mx.zeros((1, kv, 4, d), dtype=mx.bfloat16),) * 2 for d, kv in layers], S)
+                for S in range(1, 9)]
+
+    for D, H, Hkv in ((128, 12, 2), (128, 16, 2), (128, 32, 8), (64, 16, 2), (80, 16, 8), (256, 16, 2), (256, 8, 1),
+                      (512, 16, 1)):
+        helps = [_mlx_attention_is_unfused(mx, D, H, Hkv, S) and not _mlx_attention_is_unfused(mx, D, H, Hkv, 9)
+                 for S in range(1, 9)]
+        assert pads(H, (D, Hkv)) == helps, (D, H, Hkv)
+    assert not any(pads(16, (256, 8), (512, 1)))  # (basal-omni-1.0-max's layer layout)
+    assert pads(12, (128, 2)) == [False] * 5 + [True] * 3  # (basal-2.0-mini: 6-8 tokens)
+    assert pads(16, (128, 2)) == [False] * 4 + [True] * 4  # (the 4.5B models: 5-8 tokens)
+
+
+def test_metal_past_kv_keeps_mlx_attention_for_rows_its_vector_kernel_reads(tmp_path):
+    """The zero-copy kernel takes rows of up to 8 tokens in a large batch only where MLX would read them with its
+    unfused bf16 ops. Rows MLX's vector kernel reads exactly (6 queries x 4 query heads per KV head, the 11B shape)
+    keep MLX's attention, and the bits they had: a batch of 12 rows of 6 tokens runs no zero-copy past-KV kernel."""
+    pytest.importorskip("mlx.core")
+    import json
+    import random
+
+    from basal import mlx_attn_kernels as ma
+
+    m = _tiny_llama(tmp_path, H=16, Hkv=4, D=64, bias=True)
+    m.to(torch.bfloat16).save_pretrained(tmp_path)
+    cfg = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 2048}))
+    be = _stub(tmp_path, forward="metal")
+    be.max_rows = 16
+    rnd = random.Random(2)
+    prefix = [rnd.randrange(3, 64) for _ in range(300)]
+    calls, real = [], ma.past_kv_attn
+
+    def spy(q, *a, **kw):
+        calls.append(tuple(q.shape))
+        return real(q, *a, **kw)
+
+    ma.past_kv_attn = spy
+    try:
+        for rows, slen in ((12, 6), (12, 9), (8, 6)):
+            calls.clear()
+            be._group([prefix + [rnd.randrange(3, 64) for _ in range(slen)] for _ in range(rows)], [[10, 11, 12]] * rows)
+            assert bool(calls) == (rows * slen <= 64), (rows, slen, calls)  # (8 x 6 = 48 queries: zero-copy, as before)
+    finally:
+        ma.past_kv_attn = real
 
 
 def test_swiglu_kernels_launch_grids_mlx_accepts_at_any_row_count(monkeypatch):

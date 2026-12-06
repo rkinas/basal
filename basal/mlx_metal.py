@@ -295,19 +295,21 @@ class MLXMetalForward:
     def _hidden_past_kv(self, ids: mx.array, ro_1d: mx.array, past):
         """B right-padded suffix rows [B, S] continuing shared `past` [1, Hkv, P, D].
 
-        Uses Zero-Copy `past_kv_attn` for rows of up to 8 tokens, whatever their number, and for small query counts
-        (`B * S <= 64`): it skips the KV concat, and MLX's fused attention takes a vector kernel for up to 8 queries
-        per row, which loses bf16 precision when the queries times the query heads per KV head exceed 32 (GQA-6/8;
-        see MLXBackend.MIN_CONTINUE). Longer rows in large batches (`S > 8`, `B * S > 64`) use Steel FlashAttention,
-        where Apple's `simdgroup_matrix` hardware dominates. Layer N-1 always uses Zero-Copy Split-KV FP32
+        Uses Zero-Copy `past_kv_attn` for small query counts (`B * S <= 64`), where it skips the KV concat, and for
+        rows of up to 8 tokens in any batch whose queries times query heads per KV head exceed 32 (GQA-6/8): MLX's
+        fused attention reads those with unfused bf16 ops, which lose precision (MLXBackend.SDPA_VECTOR_DIMS). Other
+        large batches use MLX's attention (Steel FlashAttention from 9 queries per row, where Apple's
+        `simdgroup_matrix` hardware dominates; its vector kernel below). Layer N-1 always uses Zero-Copy Split-KV FP32
         `past_kv_readout_attn` on the B readout tokens only.
         """
         B, S = int(ids.shape[0]), int(ids.shape[1])
         P = int(past[0][0].shape[2])
         T = B * S
-        # The vector kernel is chosen by the queries per row, not by B * S: with B * S > 64 alone, 9-16 rows of up to
-        # 8 tokens went to it and lost precision (up to 0.2 in one layer's output against float64).
-        use_zerocopy = S <= 8 or T <= 64
+        # MLX picks its path by the queries per row, not by B * S: with B * S > 64 alone, 9-16 rows of up to 8 tokens
+        # went to its unfused ops and lost precision (up to 0.2 in one layer's output against float64). Rows its vector
+        # kernel reads (queries x query heads per KV head <= 32: every row of the 11B shape) keep it, and their bits.
+        ly0 = self.layers[0]
+        use_zerocopy = T <= 64 or (S <= 8 and S * ly0.H > 32 * ly0.Hkv)
         pos_1row = mx.arange(P, P + S, dtype=mx.int32)
         pos_flat = mx.broadcast_to(pos_1row[None, :], (B, S)).reshape(T)
         h = self.m.embed_tokens(ids).reshape(T, -1)

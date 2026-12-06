@@ -5266,13 +5266,19 @@ class MLXBackend(Capable):
     PREFIX_SFX = [256]
     PREFIX_GB = 0.25
     # a prefill that continues cached keys / values runs at least this many tokens: MLX's fused attention over a cache
-    # (mx.fast.scaled_dot_product_attention, MLX 0.32.4) takes a vector kernel for up to 8 queries, which loses bf16
-    # precision when the queries times the query heads per KV head exceed 32 (basal-2.0-mini, 6 per KV head: 6-8
-    # queries; 4.5B, 8: 5-8; max error against an fp32 reference 4-6e-2 instead of 5-8e-3, any key length; on
+    # (mx.fast.scaled_dot_product_attention, MLX 0.32) reads up to 8 queries per row with unfused bf16 ops, which lose
+    # precision, when the queries times the query heads per KV head exceed 32 (SDPA_VECTOR_DIMS; basal-2.0-mini, 6 per
+    # KV head: 6-8 queries; 4.5B, 8: 5-8; max error against an fp32 reference 4-6e-2 instead of 5-8e-3, any key length; on
     # basal-2.0-mini a BAN-PL decision went from 0.46 to 0.16 when a state continued a cached one by 8 tokens), and
     # each row has the bits of the uncached forward's same row only from 16 queries on (basal-omni-1.0-mini's
     # sliding-window layers, head size 256, M4 Pro: 9 queries differ in the last bits, 16-1,024 equal)
     MIN_CONTINUE = 16
+    # MLX's fused attention (measured on MLX 0.32.3, M4 Pro, bf16) reads up to 8 queries per row with its vector kernel
+    # while the queries times the query heads per KV head stay within 32, for the head sizes SDPA_VECTOR_DIMS; 9 queries
+    # or more with its full kernel, for SDPA_FULL_DIMS; every other case with unfused ops that round the scores and
+    # probabilities to bf16 (4-6e-2 off against float64 on peaked attention, against one bf16 unit for either kernel)
+    SDPA_VECTOR_DIMS = (64, 96, 128, 256)
+    SDPA_FULL_DIMS = (64, 80, 96, 128)
     # MLX picks its matmul kernel by the row count (quantised: a vector kernel for a few rows, split-K while the output
     # tiles are few, plain tiles above), and each sums in another order: a row's bits depend on how many rows its
     # forward runs. A cut forward (the state, its continuation, the rest of a single prompt) therefore runs every
@@ -5564,7 +5570,7 @@ class MLXBackend(Capable):
         mx = self.mx
         from mlx_lm.models.cache import ArraysCache, KVCache
         B, S = len(rows), max(map(len, rows))
-        if prefix is not None and not self._metal and S <= 8 and self._vector_attention(prefix, S):
+        if prefix is not None and not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
             S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
         pad = self.tok.pad_token_id
         ids = mx.array([list(r) + [pad] * (S - len(r)) for r in rows])
@@ -5585,16 +5591,19 @@ class MLXBackend(Capable):
         h = self.lm.model(ids, cache=cache)
         return h[mx.arange(B), mx.array([len(r) - 1 for r in rows])]
 
-    def _vector_attention(self, prefix, S):
-        """Whether rows of S <= 8 tokens over these cached keys / values would take MLX's vector attention kernel where
-        it loses precision (MIN_CONTINUE: more than 32 queries times query heads per KV head, in bf16 or fp16). The
-        mlx-lm and basal forwards then read the rows padded to 9 queries, which MLX's full kernel reads: rows of a
+    def _pads_to_full_kernel(self, prefix, S):
+        """Whether rows of S <= 8 tokens over these cached keys / values are read padded to 9 queries: when some layer
+        would read them with MLX's unfused bf16 attention (SDPA_VECTOR_DIMS: more than 32 queries times query heads per
+        KV head, in bf16 or fp16) and every layer's head size has MLX's full kernel, which reads 9 queries. Rows of a
         group of up to 8 tokens past its shared prefix moved by up to 0.045 in probability on a two-layer bf16 model
-        (16 query and 2 KV heads). The Metal forward reads them with its own zero-copy kernel."""
+        (16 query and 2 KV heads) with the rows beside them. Gemma 4's head sizes (256, 512) are never padded: 9 queries
+        take the unfused ops there too, and its sliding-window layers would lose their vector kernel. The Metal forward
+        reads such rows with its own zero-copy kernel."""
         if not all(isinstance(p, tuple) for p in prefix) or prefix[0][0].dtype == self.mx.float32:
             return False
         heads = getattr(self.lm.args, "num_attention_heads", 0)
-        return any(S * heads > 32 * k.shape[1] for k, _ in prefix)
+        unfused = [k.shape[-1] not in self.SDPA_VECTOR_DIMS or S * heads > 32 * k.shape[1] for k, _ in prefix]
+        return any(unfused) and all(k.shape[-1] in self.SDPA_FULL_DIMS for k, _ in prefix)
 
     def _prefix(self, toks, initial=None, ref=None):
         """Per-layer (keys, values) [1, kv heads, length, head size] of toks. initial: those of toks[:m], which the

@@ -9,8 +9,8 @@ Designed for native NHD layout `[T, H, D]` (zero `[B, H, L, D]` transposes) and 
       `two_way` / `prefix_bidir` attention.
   - `readout_attn(q, k, v, ro_idx, grp, seg, scale, two_way=False)`:
       Two-stage Split-KV FP32-accumulated readout attention for layer `N-1` (`R` readout queries over
-      `T` keys). Saturates all Apple Silicon GPU cores even for `R=1..12` and eliminates MLX's GQA-6/8
-      BF16 small-Q vector-SDPA precision loss.
+      `T` keys). Saturates all Apple Silicon GPU cores even for `R=1..12` and avoids the bf16 precision
+      loss of MLX's attention on a few queries with GQA-6/8 (its unfused fallback).
 """
 from functools import lru_cache
 
@@ -814,7 +814,8 @@ def suffix_soam_attn(
 # 4. Zero-Copy Shared-Prefix Past-KV Attention (`past_kv_attn` & `past_kv_readout_attn`)
 #    Reads shared `past_k, past_v` [1, Hkv, P, D] directly across ALL B suffix rows and GQA heads
 #    with ZERO `mx.repeat` and ZERO `mx.concatenate`, plus causal local `cur_k, cur_v` [B, S, Hkv, D]!
-#    Also runs in exact FP32 accumulation (eliminating MLX's GQA-6/8 BF16 vector-SDPA precision bug).
+#    Also runs in exact FP32 accumulation (avoiding the bf16 precision loss of MLX's unfused attention on a few
+#    queries with GQA-6/8).
 # ---------------------------------------------------------------------------
 
 _PAST_KV_ATTN_SRC = r"""
