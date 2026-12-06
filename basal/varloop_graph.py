@@ -24,6 +24,7 @@ import json as _json
 import math as _math
 import os as _os
 import sys as _sys
+import threading as _threading
 from collections import namedtuple
 from dataclasses import dataclass as _dataclass
 from pathlib import Path as _Path
@@ -1281,11 +1282,15 @@ def _dump_exit_stats(graph_obj):
         if dev.type == "cuda":
             payload["gpu_alloc_bytes"] = int(torch.cuda.memory_allocated(dev))
             payload["gpu_peak_bytes"] = int(torch.cuda.max_memory_allocated(dev))
-        tmp = sf + ".tmp"
+        # (a temporary file of this process and thread: two writers never replace each other's half-written file)
+        tmp = f"{sf}.{_os.getpid()}.{_threading.get_ident()}.tmp"
         _Path(tmp).write_text(_json.dumps(payload, indent=2))
         _os.replace(tmp, sf)
-    except Exception:
-        pass
+    except Exception as exc:
+        if not getattr(graph_obj, "_exit_stats_warned", False):
+            graph_obj._exit_stats_warned = True
+            print(f"basal: warning: could not write VARLOOP_EXIT_STATS_FILE {sf}: {exc} (answers are not affected; "
+                  "set it to a writable path, or unset it)", file=_sys.stderr, flush=True)
 
 
 def _riccati_step(h_cand, h_prev, d_prev, eps=1e-6, rho: float = 0.0):

@@ -276,3 +276,32 @@ def test_plain_masks_build_no_square_tensor_for_flash_attention(tmp_path, monkey
     assert g._plain_masks(2, 32768, _NoTensors()) == {"sliding_attention": None, "twl": None, "full_attention": None}
     m = g._plain_masks(2, 12, torch.device("cpu"), twl=torch.tensor([5, 7]))  # (a two-way limit: masks as before)
     assert m["full_bidir"].shape == (2, 1, 12, 12)
+
+
+def test_exit_stats_file_written_through_a_private_temporary_file_and_failures_reported(tmp_path, capsys):
+    """VARLOOP_EXIT_STATS_FILE was written through one fixed "<file>.tmp" (two writers could replace each other's
+    half-written file) and a failure was dropped without a word; the temporary file is now this process and thread's,
+    and a failure is reported once."""
+    import json
+    import os
+    import threading
+    from types import SimpleNamespace
+
+    sf = tmp_path / "stats.json"
+    norm = SimpleNamespace(weight=torch.zeros(1))
+    g = SimpleNamespace(rt_cfg=SimpleNamespace(exit_stats_file=str(sf)), lm=SimpleNamespace(norm=norm),
+                        exit_totals={"exited": 1, "deep": 2})
+    seen = []
+    real = os.replace
+    try:
+        os.replace = lambda a, b: seen.append(a) or real(a, b)
+        vg._dump_exit_stats(g)
+    finally:
+        os.replace = real
+    assert seen == [f"{sf}.{os.getpid()}.{threading.get_ident()}.tmp"]
+    assert json.loads(sf.read_text())["deep"] == 2
+    g.rt_cfg.exit_stats_file = str(tmp_path / "missing" / "stats.json")
+    vg._dump_exit_stats(g)
+    vg._dump_exit_stats(g)
+    err = capsys.readouterr().err
+    assert err.count("could not write VARLOOP_EXIT_STATS_FILE") == 1 and "answers are not affected" in err
