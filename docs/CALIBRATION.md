@@ -29,6 +29,8 @@ for prompt-format-2 models; `--orders` changes it, and with `--url` the server's
 other orders, it loads `CALIBRATION.o<N>.json` (or `CALIBRATION.<engine>.o<N>.json`) when the model ships one, and
 otherwise keeps the file's temperatures without its thresholds (`max_error` defers), warns at start-up and marks every
 answer `"calibration": "unvalidated"`. A format-2 model may ship an optional `CALIBRATION.o2.json` for `--orders 2`.
+`--orders auto` and `--reread` are refused, in process and for a server that runs with them: they pick how a question
+is read from its calibrated probability, which the readouts would pick with other temperatures than the fitted ones.
 `--url` refuses a server that applies temperatures (it reports them in `GET /v1/models`). Other options:
 
 - `--targets 0.01,0.05`: any `max_error` values from 1e-6 up to (not including) 1.

@@ -199,3 +199,32 @@ def test_url_mode_reads_the_servers_quantisation_as_in_process(tmp_path, monkeyp
     want = {None: "CALIBRATION.json", "int8": "CALIBRATION.int8.json", "fp8": "CALIBRATION.fp8.json"}[in_process]
     assert c.base_file.name == want
     assert calibrate.engine_name(c.kind, c.quant) == {None: "fast", "int8": "int8", "fp8": "fp8"}[in_process]
+
+
+@pytest.mark.parametrize("extra", [["--orders", "auto"], ["--reread", "0.9"]])
+def test_a_serving_that_picks_its_reading_from_calibrated_probabilities_is_not_fitted(tmp_path, monkeypatch, extra):
+    """--orders auto and --reread pick a question's second order or second read from its calibrated probability: the
+    readouts made that pick at temperature 1 (in process) or with the server's file (--url), basal-serve makes it with
+    the fitted temperatures, so the file certified other probabilities than the served ones. Refused before the model
+    loads, and for a server that runs that way; --orders 1 / 2 as before."""
+    labels = tmp_path / "in.jsonl"
+    labels.write_text(json.dumps({"state": "s", "questions": {"q": {"type": "noul", "instructions": "?",
+                                                                       "gold": True}}}) + "\n", encoding="utf-8")
+    monkeypatch.setattr(calibrate, "local_context", lambda a: pytest.fail("the model was loaded"))
+    flag = {"--orders": "--orders auto", "--reread": "--reread"}[extra[0]]
+    with pytest.raises(SystemExit, match=rf"basal-calibrate {flag}: it picks how a question is read"):
+        main([str(labels), *extra])
+    served = {"--orders": dict(orders="auto"), "--reread": dict(orders=1, reread={"threshold": 0.9})}[extra[0]]
+    for entry, refused in ((dict(name="m", mode="eager", prompt_format=1, temperature_per_prim={}, **served), True),
+                           (dict(name="m", mode="eager", prompt_format=1, orders=2, reread=None,
+                                 temperature_per_prim={}), False)):
+        monkeypatch.setattr(httpx, "get", lambda *_, e=entry, **__: SimpleNamespace(status_code=200,
+                                                                                    json=lambda: {"models": [e]}))
+        monkeypatch.setattr(calibrate, "over_http", lambda *a, **k: pytest.fail("collected"))
+        args = [str(labels), "--url", "http://127.0.0.1:1", "--no-calibration", "--out", str(tmp_path / "o.json")]
+        if refused:
+            with pytest.raises(SystemExit, match=rf"--url .*: the server runs with {flag}: it picks"):
+                main(args)
+        else:
+            with pytest.raises(BaseException, match="collected"):
+                main(args)

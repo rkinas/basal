@@ -2054,6 +2054,7 @@ def http_context(a):
     c.adapter = entry.get("adapter")  # the server's --adapter identity (name@sha256)
     c.engine = f"{c.mode} at {base}" + (f" --adapter {c.adapter.split('@')[0]}" if c.adapter else "")
     c.orders = entry.get("orders")  # the server's option orders (servers before this field: unknown)
+    c.reread = entry.get("reread")  # its --reread settings (null: off; servers before 3.0: unknown)
     c.llama_graph = entry.get("llama_graph") == "on" or str(c.mode or "").startswith("llamagraph")
     c.mlx_metal = entry.get("mlx_forward") == "metal" or str(c.mode or "").startswith("mlx.metal")
     if str(c.mode or "").startswith("llamagraph"):
@@ -2093,6 +2094,19 @@ def http_context(a):
                                                    content=entry.get("model_content"), weights=entry.get("model_weights"),
                                                    remote=(c.model, c.adapter) if md is None else None)
     return c
+
+
+def branch_refused(orders, reread):
+    """Why basal-calibrate does not fit a serving that picks how a question is read from its calibrated probability,
+    or None: --orders auto (a second option order where the first is uncertain) and --reread (a second read below a
+    threshold). The readouts make that pick with the temperatures they are taken with (none in process, the server's
+    file with --url); basal-serve makes it with the fitted ones, so the certified probabilities would not be the served
+    ones for the decisions near the band or the threshold."""
+    what = "--orders auto" if orders == "auto" else "--reread" if reread is not None else None
+    return what and (f"{what}: it picks how a question is read from its calibrated probability, made here with "
+                     "other temperatures than the fitted ones that basal-serve would use, so the file would "
+                     "certify other probabilities than the served ones; fit and serve with --orders 1 or 2 and without "
+                     "--reread")
 
 
 def local_context(a):
@@ -2154,8 +2168,14 @@ def main(argv=None):
                       requests=sum(not isinstance(r, Exception) for r in responses))  # (answered: not per question)
         return cal
 
+    why = None if a.url else branch_refused(a.orders, getattr(a, "reread", None))  # (before the model loads)
+    if why:
+        raise SystemExit(f"basal-calibrate {why}")
     if a.url:
         c = http_context(a)
+        why = branch_refused(c.orders, c.reread)
+        if why:
+            raise SystemExit(f"--url {a.url}: the server runs with {why}")
         settle(asyncio.run(over_http(c.base + "/v1/systemone", bodies, a.concurrency, a.api_key)) if bodies else [])
         task_responses = []
     else:
