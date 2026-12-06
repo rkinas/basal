@@ -684,6 +684,16 @@ def test_unused_gemma4_graph_names_are_gone(tmp_path):
     assert not hasattr(vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True), "logical_types")
 
 
+def test_llama_gated_step_takes_no_unread_gate_rank():
+    """The Llama graph's pass-2+ gated layer step took the gate rank and never read it: the parameter is gone, and the
+    gated forwards (eager and through the step) still run (the rest of this file and tests/test_varloop.py)."""
+    import inspect
+
+    params = list(inspect.signature(vg._llama_gated_layer_step).parameters)
+    assert "gates_rank" not in params
+    assert params[params.index("meta") + 1] == "gate_eps"
+
+
 def test_unread_shared_kv_setting_is_gone(monkeypatch):
     """VARLOOP_SHARED_KV was parsed into the runtime settings and never read; the field is gone, and setting it changes
     nothing (the decision-rules signature is unchanged: tests/test_decision_rules_signature.py)."""

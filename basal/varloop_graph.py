@@ -134,7 +134,7 @@ def _llama_plain_step(h, res, P, C, cos, sin, kb, vb, pk, pv, meta):
 
 
 def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb, vb, pk, pv, meta,
-                            gates_rank, gate_eps, pass2_lora=None, phys_idx: int = -1):
+                            gate_eps, pass2_lora=None, phys_idx: int = -1):
     """Core Llama layer on Pass t >= 2: fused 4-channel cross-loop gates BEFORE LayerNorms + NHD Triton attention.
     Supports fused Rowwise-FP8 (cuBLAS _scaled_mm), Block-FP8/INT8, BF16, and optional Pass2LoRA overlays."""
     shape = h.shape
@@ -599,7 +599,7 @@ class VarLoopLlamaGraph:
 
         # Pass t >= 2: 1 batched FP32 GEMM for ALL n_core*4 reader scores, then fused gated layers!
         betas = self.gates.compute_betas(prev_v2_hat, prev_v3_hat)
-        rank, geps = self.cfg_vl.gate_rank, self.cfg_vl.rms_eps
+        geps = self.cfg_vl.rms_eps
         h = self.gates.pass_anchor(v1, pass_idx)
         p2 = self.pass2_lora
         for j in range(lc.n_block2):
@@ -613,10 +613,10 @@ class VarLoopLlamaGraph:
             m = dict(meta_all, tw=tw) if (tw is not None and C.bidir) else meta_all
             if p2 is not None and p2.has_layer(phys):
                 h = _llama_gated_layer_step(h, prev_v2_hat, prev_v3_hat, betas[:, j], P, self.gates.layers[j], C,
-                                            cos, sin, kb, vb, pk, pv, m, rank, geps, pass2_lora=p2, phys_idx=phys)
+                                            cos, sin, kb, vb, pk, pv, m, geps, pass2_lora=p2, phys_idx=phys)
             else:
                 h = gated_step(h, prev_v2_hat, prev_v3_hat, betas[:, j], P, self.gates.layers[j], C,
-                               cos, sin, kb, vb, pk, pv, m, rank, geps)
+                               cos, sin, kb, vb, pk, pv, m, geps)
         h_b2 = h
         for j in range(lc.n_block3):
             core_j = lc.n_block2 + j
@@ -630,10 +630,10 @@ class VarLoopLlamaGraph:
             m = dict(meta_all, tw=tw) if (tw is not None and C.bidir) else meta_all
             if p2 is not None and p2.has_layer(phys):
                 h = _llama_gated_layer_step(h, prev_v2_hat, prev_v3_hat, betas[:, core_j], P, self.gates.layers[core_j], C,
-                                            cos, sin, kb, vb, pk, pv, m, rank, geps, pass2_lora=p2, phys_idx=phys)
+                                            cos, sin, kb, vb, pk, pv, m, geps, pass2_lora=p2, phys_idx=phys)
             else:
                 h = gated_step(h, prev_v2_hat, prev_v3_hat, betas[:, core_j], P, self.gates.layers[core_j], C,
-                               cos, sin, kb, vb, pk, pv, m, rank, geps)
+                               cos, sin, kb, vb, pk, pv, m, geps)
         return h, h_b2
 
     def _run_coda(self, h, num_passes, cos, sin, meta_all, meta_ro, kv, prefix, ro, tw,
