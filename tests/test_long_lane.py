@@ -598,3 +598,27 @@ def test_short_backend_result_settles_long_request():
     srv.backend.run_long = lambda *args, **kwargs: []
     with pytest.raises(RuntimeError, match="returned 0"):
         asyncio.run(asyncio.wait_for(srv._run({"state": "Long state. " * 80, "questions": {"q": Q}}), 2))
+
+
+def test_requests_moved_from_the_long_lane_to_the_main_lane_leave_no_count_behind():
+    """long_to_main (the long lane failed or ran out of memory): a request's counts are kept on its one wait record,
+    shared by its queue entries, so they move from the long lane's to the main lane's once, whatever its entries do.
+    After the requests are answered, every count is back at zero: the main lane's (load) and the long lane's
+    (lane_load, GET /health "long")."""
+    for fail in (True, "oom"):
+        srv = lane_server("auto" if fail is True else "on", fail=fail)
+
+        async def contended(body):
+            first = asyncio.create_task(srv.serve(SHORT))
+            while srv.clients < 1:
+                await asyncio.sleep(0.001)
+            out = await srv.serve(body)
+            await first
+            return out
+
+        async def go():
+            return [await contended(LONG), await contended(LONG)]
+        asyncio.run(serving(srv, go))
+        assert srv.backend.calls["long"] >= 1, fail
+        assert srv.load() == {"running": 0, "queued": 0} and srv.lane_load() == {"running": 0, "queued": 0}, fail
+        assert srv.gate.pending == 0, fail
