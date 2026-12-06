@@ -39,7 +39,9 @@ for the most probable answer only (below).
    The fitter reads the server's inference signature (`GET /v1/models`) before and after collecting, and fails rather
    than drop a row (`--deterministic` makes the collected probabilities reproducible; without it the fitter warns). It
    splits the data by group into fit, gate and final parts, keeps a rule only when it beats the most probable answer on
-   the gate part, and reports the final part once. `--test` keeps a file of your own for the final part, and
+   the gate part, and reports the final part once. The gate test's p is the larger of a bootstrap of whole groups and
+   a sign-flip test over the groups, so a gate part of a few groups cannot keep a rule (with up to four groups, no p
+   reaches 0.05). `--test` keeps a file of your own for the final part, and
    `--save-rows` / `--from-rows` fit again without a server.
 3. **Serve the rules** with the same setup:
 

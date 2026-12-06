@@ -509,15 +509,42 @@ def bootstrap(delta, groups, draws, seed, label):
     return float(s.sum() / n.sum()), out
 
 
+FLIP_EXACT = 16  # GATE groups up to which every sign pattern is enumerated (2^16); above, `draws` random ones
+
+
+def sign_flip_p(delta, groups, draws, seed, label):
+    """The one-sided p of a group-level sign-flip test of no gain: the share of sign patterns of the groups' summed
+    gains whose total reaches the observed one. Exact (every pattern, 2^-G at the least) up to FLIP_EXACT groups, else
+    (1 + #) / (draws + 1) over seeded random patterns. Valid with few groups, where the bootstrap is not: one or two
+    groups whose gains are all positive give a bootstrap p of 1 / (draws + 1)."""
+    import numpy as np
+    uniq, inv = np.unique(np.array(groups, dtype=object).astype(str), return_inverse=True)
+    s = np.bincount(inv, weights=np.asarray(delta, dtype=float), minlength=len(uniq))
+    G, total = len(uniq), float(s.sum())
+    tol = 1e-9 * max(1.0, float(np.abs(s).sum()))
+    if G <= FLIP_EXACT:
+        signs = 1 - 2 * ((np.arange(2 ** G)[:, None] >> np.arange(G)) & 1)
+        return float(np.mean(signs @ s >= total - tol))
+    rng = np.random.default_rng([seed, zlib.crc32(label.encode("utf-8")), 1])
+    hits, chunk = 0, max(1, min(draws, 2_000_000 // G))
+    for start in range(0, draws, chunk):
+        signs = 1 - 2 * rng.integers(0, 2, size=(min(chunk, draws - start), G))
+        hits += int(np.sum(signs @ s >= total - tol))
+    return (1 + hits) / (draws + 1)
+
+
 def summary_of(delta, groups, draws, seed, label):
-    """The paired gain, its two-sided 95% interval and the one-sided p of no gain, (1 + #{gain* <= 0}) / (B + 1)."""
+    """The paired gain, its two-sided 95% interval and the one-sided p of no gain: the larger of the bootstrap's,
+    (1 + #{gain* <= 0}) / (B + 1), and the group-level sign-flip test's (sign_flip_p), which holds with few GATE groups
+    (the bootstrap alone kept rules on noise there: about 40% of the time with one group at alpha 0.05)."""
     if not delta:
         return {"n": 0, "groups": 0, "gain": None, "ci95": None, "p": 1.0}
     import numpy as np
     gain, boot = bootstrap(delta, groups, draws, seed, label)
     lo, hi = np.percentile(boot, [2.5, 97.5])
+    p_boot = float((1 + int(np.sum(boot <= 0))) / (draws + 1))
     return {"n": len(delta), "groups": len(set(groups)), "gain": gain, "ci95": [float(lo), float(hi)],
-            "p": float((1 + int(np.sum(boot <= 0))) / (draws + 1))}
+            "p": max(p_boot, sign_flip_p(delta, groups, draws, seed, label))}
 
 
 def holm(ps):

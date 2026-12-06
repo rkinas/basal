@@ -758,3 +758,18 @@ def test_a_negative_seed_is_refused_with_the_command_line(capsys):
             fd.main(command + ["--seed", "-1"])
         assert "--seed: -1: must be 0 or more" in capsys.readouterr().err
     assert fd.parser().parse_args(["evaluate", "x.json", "--seed", "0"]).seed == 0
+
+
+def test_a_gate_of_few_groups_cannot_keep_a_rule_on_noise():
+    """The bootstrap p of a GATE whose groups all gained was 1 / (draws + 1) whatever their number: one or two groups
+    kept a rule on noise (about 40% / 16% of the time at alpha 0.05, measured). The group-level sign-flip test sets a
+    floor of 2^-G (exact up to FLIP_EXACT groups); with many groups the bootstrap's p stands."""
+    for G in (1, 2, 3, 4):
+        s = fd.summary_of([1] * (5 * G), [f"g{i // 5}" for i in range(5 * G)], 999, 0, "x")
+        assert s["gain"] == 1.0 and s["p"] == 2.0 ** -G > 0.05
+    assert fd.summary_of([1] * 30, [f"g{i // 5}" for i in range(30)], 999, 0, "x")["p"] == 2.0 ** -6
+    assert fd.sign_flip_p([1, -1, 2, 0], ["a", "b", "c", "d"], 99, 0, "x") == 6 / 16  # 3 of 8 sign patterns, x2 for d
+    assert fd.summary_of([1] * 40, [f"g{i}" for i in range(40)], 999, 0, "x")["p"] == 1 / 1000  # random patterns
+    noise = [(1, 0, 0, -1, 0)[i % 5] for i in range(200)]
+    s = fd.summary_of(noise, [f"g{i // 20}" for i in range(200)], 999, 0, "x")
+    assert s["p"] >= fd.sign_flip_p(noise, [f"g{i // 20}" for i in range(200)], 999, 0, "x")
