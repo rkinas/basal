@@ -64,7 +64,10 @@ MAX_TOTAL, MAX_COMPARE, MAX_PLAIN, MAX_EURO = 12, 6, 3, 3
 AMT = IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})*(?:,\d{2})?"
 STATED = re.compile(r"(?<![\d,.])\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})+(?:,\d{2})?"
                     r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?|\d+(?:,\d{2})?)" + ZS + r"?(?:zł|PLN)\b")
-EURO_AMT = r"(?<![\d,])\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})*(?:,\d{1,2})?)" + ZS + r"?(?:euro\b|EUR\b|€)"
+# (a dot-thousands amount, 14.500 euro, is read whole as STATED reads one in zł; before, the group after its last dot
+# was read alone, 500 euro; a dot before 1, 2 or 4+ digits is no thousands separator, so 14.5 euro gives no amount)
+EURO_AMT = (r"(?<![\d,])(?<!\d\.)\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})*(?:,\d{1,2})?|\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?)"
+            + ZS + r"?(?:euro\b|EUR\b|€)")
 EURO = re.compile(EURO_AMT)
 RATE = r"(\d{1,2},\d{2,4})" + ZS + r"?(?:zł|PLN)\b"
 RATE_ANY = re.compile(r"(?<![\d,])\b" + RATE)
@@ -77,15 +80,25 @@ LABEL = re.compile(ZS + r"?\(?(netto|brutto)\b")
 BUDGET = re.compile(r"\b[Bb]udżet\w*")
 USED = re.compile(r"\b(wykorzystano|wydano|wydatkowano|zużyto|zaangażowano|rozdysponowano)\b")
 UNIT = r"(?:szt\.|sztuk[ia]?|usł\.|godz\.|kg|op\.|opak\.|kpl\.|os\.)"
-PRODUCT = re.compile(r"(?<![\d,])(?<!\d" + ZS + r")\b(\d{1,4})" + ZS + r"?(?:" + UNIT + ZS + r"?)?×" + ZS + r"?(?=\d)")
-TIER = re.compile(r"(?<![\d,])\b(" + AMT + r") zł(?: netto| brutto)?(?: za (?:sztukę|szt\.))?(?: przy (?:zamówieniu|zakupie))?"
+PRODUCT = re.compile(r"(?<![\d,])(?<!\d" + ZS + r")(?<!\d\.)\b(\d{1,4})" + ZS + r"?(?:" + UNIT + ZS + r"?)?×" + ZS + r"?(?=\d)")
+TIER = re.compile(r"(?<![\d,])(?<!\d\.)\b(" + AMT + r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?) zł(?: netto| brutto)?(?: za (?:sztukę|szt\.))?(?: przy (?:zamówieniu|zakupie))?"
                   r" (poniżej|do|od|powyżej|co najmniej|min\.) (\d{1,5})"
                   r"(?: do (\d{1,5})|" + ZS + r"?[–-]" + ZS + r"?(\d{1,5}))? (?:szt\.|sztuk)")
-QTY = re.compile(r"(?<![\d,])(?<!\d" + ZS + r")\b(\d{1,5})" + ZS + r"(?:szt\.|sztuk[ia]?\b)")
+QTY = re.compile(r"(?<![\d,])(?<!\d" + ZS + r")(?<!\d\.)\b(\d{1,5})" + ZS + r"(?:szt\.|sztuk[ia]?\b)")
 QTY_PRE = ("poniżej ", "od ", "do ", "powyżej ", "najmniej ", "min. ", "–", "-")
 EQ_NEXT = re.compile(r"\s*=")  # "1 EUR =": the euro of a rate
 TIMES_NEXT = re.compile(ZS + r"?×")  # "5 szt. × 12,00 zł": a product line, not the ordered quantity
 FEE = re.compile(r"\b(?:[Dd]ostawa|[Ww]ysyłka|[Tt]ransport|[Pp]rzesyłka|[Kk]oszty? (?:dostawy|wysyłki|transportu|przesyłki))\b")
+# the end of a number that the digits right after it continue: "2." or "1," (dot thousands or a decimal part), or
+# space-separated groups ("2 ", "1 000 "), which a group of exactly three digits continues
+NUM_TAIL = re.compile(r"(?:\d[.,]|(?<![\d.,])\d{1,3}(?:" + ZS + r"\d{3})*" + ZS + r")\Z")
+
+
+def _continues(text, a, digits):
+    """Whether the digits at text[a:] are the last group or the decimal part of a longer number ("2.500 dni",
+    "2 500 dni", "1,5 dnia"): the count is not those digits alone."""
+    t = NUM_TAIL.search(text, max(0, a - 48), a)
+    return t is not None and (t.group().endswith((".", ",")) or len(digits) == 3)
 
 
 def _easter(y):
@@ -143,6 +156,8 @@ def _dates(text):
 def _durations(text):
     out = {}  # (n, unit) in order of first appearance
     for m in DURATION.finditer(text):
+        if _continues(text, m.start(1), m.group(1)):  # (2.500 dni was read as 500 dni)
+            continue
         n, u = int(m.group(1)), m.group(2)
         unit = "d" if u.startswith("d") else "w" if u.startswith("ty") else "m" if u.startswith("mie") else "y"
         if not text[m.end():m.end() + 5].startswith(" temu"):
@@ -460,7 +475,8 @@ def facts(text):
     if m:
         today = _dates(text[m.end():m.end() + 40])
         if today:
-            for n in list(dict.fromkeys(int(g.group(1)) for g in AGO.finditer(text)))[:MAX_DURATIONS]:
+            for n in list(dict.fromkeys(int(g.group(1)) for g in AGO.finditer(text)
+                                        if not _continues(text, g.start(1), g.group(1))))[:MAX_DURATIONS]:
                 try:
                     before = today[0] - timedelta(days=n)
                 except OverflowError:  # before year 1: no fact rather than an HTTP 500

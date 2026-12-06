@@ -1,0 +1,43 @@
+"""facts="auto" never injects a wrong number or date. Each case below was read wrong; the fix gives the right value in
+the text format the models were trained on (the same phrases and number formatting), or no fact where the text gives no
+single number. Inputs that were read right keep their injected text byte for byte (test_facts_parity.py)."""
+import pytest
+
+from basal.facts import facts
+
+
+def test_a_dot_thousands_euro_amount_is_read_whole():
+    """2.000.000 euro gave "0 euro × ..." and 14.500 euro "500 euro × ...": the group after the last dot alone. They
+    are read as 2 000 000 and 14 500, with the line the space-thousands amount gives."""
+    for dot, space in (("2.000.000", "2 000 000"), ("14.500", "14 500"), ("14.500,50", "14 500,50")):
+        rate = "(kurs 4,3770 zł)."
+        assert facts(f"Kwota {dot} euro {rate}") == facts(f"Kwota {space} euro {rate}")
+    assert facts("Kwota 14.500 euro (kurs 4,30 zł).") == ["14 500 euro × 4,30 zł = 62 350,00 zł"]
+    for dec in ("14.5", "14.50", "14.5000"):  # a dot before 1, 2 or 4 digits is no thousands separator: no amount
+        assert facts(f"Kwota {dec} euro (kurs 4,30 zł).") == []
+
+
+def test_a_dot_thousands_quantity_or_count_is_not_read_from_its_last_group():
+    """1.500 × 10,00 zł gave "500 × 10,00 zł", "zamawia 1.500 szt." the tier of 500, and 2.500 dni "+ 500 dni" (2 500
+    dni the same). A count that continues a longer number gives no fact, as a space-thousands quantity already did."""
+    assert facts("Zamówiono 1.500 × 10,00 zł.") == facts("Zamówiono 1 500 × 10,00 zł.") == []
+    tiers = ("Cennik: 174,00 zł za sztukę przy zamówieniu poniżej 20 szt.; 156,60 zł od 20 do 99 szt.; 139,20 zł od "
+             "100 szt. Klient zamawia {} szt.")
+    assert facts(tiers.format("1.500")) == facts(tiers.format("1 500"))
+    assert not any("500 ≥ 100" in x for x in facts(tiers.format("1.500")))
+    assert "98 × 156,60 zł = 15 346,80 zł" in facts(tiers.format("98"))[0]  # (a plain quantity: as before)
+    for n in ("2.500", "2 500", "1 000"):
+        out = facts(f"Termin {n} dni od 01.01.2025.")
+        assert out == ["1 stycznia 2025 r. to środa; dzień ustawowo wolny od pracy (Nowy Rok)"], out
+    assert facts("Termin 14 dni od 01.01.2025.")[1] == "1 stycznia 2025 r. + 14 dni (kalendarzowo) = 15 stycznia 2025 r. (środa)"
+    ago = facts("Dziś jest 10 marca 2025 r. Wpłata wpłynęła 1.500 dni temu, zwrot 3 dni temu.")
+    assert "3 dni przed 10 marca 2025 r. to 7 marca 2025 r." in ago and not any("500 dni przed" in x for x in ago)
+
+
+def test_a_dot_thousands_tier_price_is_read_whole():
+    """A tier price 1.174,00 zł was read as 174,00 zł: the tier fact took the group after the dot."""
+    text = ("Cennik: 1.174,00 zł za sztukę przy zamówieniu poniżej 20 szt.; 1.056,60 zł od 20 do 99 szt. "
+            "Klient zamawia 25 szt.")
+    out = facts(text)
+    assert out[0] == "20 ≤ 25 ≤ 99; 25 × 1 056,60 zł = 26 415,00 zł", out
+    assert out == facts(text.replace("1.174", "1 174").replace("1.056", "1 056"))
