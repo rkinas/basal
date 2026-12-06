@@ -1071,3 +1071,49 @@ def test_vllm_deterministic_preset_refused_for_qwen35_before_download(monkeypatc
 def test_recurrent_backend_refuses_whole_root_matching_before_loading():
     with pytest.raises(ValueError, match="attention graph backend"):
         GDNGraphBackend("no-weights-needed", state_cache_match="whole")
+
+
+@pytest.mark.parametrize("kw, match", [(dict(attention_bias=True), "attention projections with biases"),
+                                       (dict(hidden_act="gelu_pytorch_tanh"), "activation 'gelu_pytorch_tanh'")])
+def test_qwen35_graph_refuses_what_its_functions_do_not_compute(kw, match):
+    """The graph forward merges q / k / v without biases and computes SiLU: a Qwen3.5 config with attention biases or
+    another activation answered wrongly without an error (no released model has them); now refused (--mode eager)."""
+    from basal.gdn_graph import Qwen35Graph
+    torch.manual_seed(0)
+    m = Qwen3_5ForCausalLM(Qwen3_5TextConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"], num_attention_heads=2, num_key_value_heads=1, head_dim=16,
+        linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=8, linear_value_head_dim=8,
+        max_position_embeddings=256, rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
+                                                      "partial_rotary_factor": 0.5, "mrope_section": [2, 1, 1],
+                                                      "mrope_interleaved": True}, **kw)).eval()
+    with pytest.raises(ValueError, match=match + r".*--mode eager"):
+        Qwen35Graph(m)
+
+
+def test_state_cache_continuation_out_of_memory_runs_the_state_again(monkeypatch, tmp_path):
+    """A state continued from a cached one attends to the cached keys through a dense mask (up to CONTINUE_MAX rows x
+    the whole state): out of memory, the request failed where it passes without --state-cache-gb; now the state runs
+    again as without the cache, with the same answers."""
+    tiny_qwen35(tmp_path / "tiny")
+    plain = gdn_backend(monkeypatch, tmp_path / "tiny")
+    be = gdn_backend(monkeypatch, tmp_path / "tiny", state_cache_gb=0.01)
+    be.state_cache.BLOCK = 16
+    qs = lambda root: ([root + [20 + q, 30, 31] for q in range(3)], [[40, 41, 42]] * 3, len(root))  # noqa: E731
+    be.run_shared([qs(ROOT)])
+    tried = []
+
+    def oom(*a, **k):
+        tried.append(1)
+        raise torch.OutOfMemoryError("CUDA out of memory (test)")
+    monkeypatch.setattr(be.net, "forward_continue", oom)
+    longer = ROOT + [14, 15]
+    assert max_dp(be.run_shared([qs(longer)]), plain.run_shared([qs(longer)[:2]])) < 1e-5
+    assert tried == [1]
+
+
+def test_gdn_pass1_state_rows_are_a_captured_batch():
+    """The pass-1 state buffers hold TREE_ROWS[-1] roots and the key / value buffers are sized from the captured
+    batches up to it: both grids hold TREE_ROWS[-1] itself, so every root row a captured pass 1 writes has its buffer."""
+    for batches in (GDNGraphBackend.BATCHES, GDNGraphBackend.FINE_BATCHES):
+        assert GDNGraphBackend.TREE_ROWS[-1] in batches

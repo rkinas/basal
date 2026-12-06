@@ -734,6 +734,11 @@ class Qwen35Graph:
         from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
         self.m = model.model
         cfg = self.m.config
+        # the functions above compute SiLU (the MLP, the gated norm) and merge projections without biases: a config with
+        # another activation or attention biases (no released Qwen3.5 has them) would answer wrongly without an error
+        if getattr(cfg, "hidden_act", "silu") != "silu":
+            raise ValueError(f"activation {cfg.hidden_act!r}: the Qwen3.5 graph engine computes SiLU (hidden_act "
+                             "\"silu\"); serve this model with --mode eager")
         self.layers = list(self.m.layers[: cfg.num_hidden_layers])
         self.kinds = [cfg.layer_types[i] for i in range(len(self.layers))]
         self.eps = cfg.rms_norm_eps
@@ -753,6 +758,9 @@ class Qwen35Graph:
                 self.args.append(dict(a=a, nw=lay.input_layernorm.weight, w_in=w_in, sizes=sizes, mlp=mlp))
             else:
                 a = lay.self_attn
+                if any(p.bias is not None for p in (a.q_proj, a.k_proj, a.v_proj, a.o_proj)):
+                    raise ValueError("attention projections with biases (attention_bias): the Qwen3.5 graph engine "
+                                     "merges them without; serve this model with --mode eager")
                 w_qkv, sizes = fuse([a.q_proj, a.k_proj, a.v_proj])
                 self.args.append(dict(a=a, nw=lay.input_layernorm.weight, w_qkv=w_qkv, sizes=sizes, mlp=mlp))
         att = [x["a"] for x, k in zip(self.args, self.kinds) if k == "full_attention"]
@@ -1597,10 +1605,17 @@ class GDNGraphBackend(GraphBackend):
             kv = [tuple(torch.empty((1, H, T, D), dtype=dt, device=dev) for _ in "kv") for H, D in self.kv_shapes]
             st = [(torch.empty((1, *self.net.state_shape), dtype=torch.float32, device=dev),
                    torch.empty((1, *self.net.tail_shape), dtype=dt, device=dev)) for _ in range(self.net.n_gdn)]
-            with self._launch:
-                self.net.forward_continue(self._to_dev(torch.tensor([root[n:]])), n,
-                                          [(ke[None], ve[None]) for ke, ve in e[:na]],
-                                          [(se[None], ce[None]) for se, ce in e[na:]], kv, st)
+            try:
+                with self._launch:
+                    self.net.forward_continue(self._to_dev(torch.tensor([root[n:]])), n,
+                                              [(ke[None], ve[None]) for ke, ve in e[:na]],
+                                              [(se[None], ce[None]) for se, ce in e[na:]], kv, st)
+            except torch.OutOfMemoryError:
+                # its attention reads the cached keys through a dense mask (up to CONTINUE_MAX x the whole state): out
+                # of memory, the state runs again as without the cache (causal attention, no mask), instead of the
+                # request failing where it would pass without --state-cache-gb
+                del kv, st
+                continue
             new = ([(torch.cat([ke, kn[0]], 1), torch.cat([ve, vn[0]], 1)) for (ke, ve), (kn, vn) in zip(e[:na], kv)]
                    + [(s[0], c[0]) for s, c in st])
             self.state_cache.put(key, new, tokens=root, replaces=old)
