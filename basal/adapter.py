@@ -27,6 +27,7 @@ from pathlib import Path
 import numpy as np
 
 from . import derive
+from .signals import on_hard_exit
 from .textio import read_text
 
 MLX_WEIGHTS, PEFT_WEIGHTS, CONFIG = "adapters.safetensors", "adapter_model.safetensors", "adapter_config.json"
@@ -256,6 +257,7 @@ def merge_numpy(weights, ad):
 def _temp_dir():
     out = Path(tempfile.mkdtemp(prefix="basal-adapter-"))
     atexit.register(shutil.rmtree, out, True)  # read by the engine's own process until basal-serve exits
+    on_hard_exit(functools.partial(shutil.rmtree, out, True))  # (also when it exits without atexit: --stall-exit)
     return out
 
 

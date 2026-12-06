@@ -82,3 +82,13 @@ def test_the_temp_dir_of_the_merged_adapter_is_removed_on_sigterm(tmp_path):
     assert note.exists(), r.stderr[-300:]
     assert not Path(note.read_text()).exists()  # the merged copy of the checkpoint is gone
     assert r.returncode == -signal.SIGTERM
+
+
+@posix
+def test_the_temp_dir_of_the_merged_adapter_is_removed_on_a_stall_exit(tmp_path):
+    """--stall-exit ends basal-serve with os._exit, which skips atexit: the merged copy of the checkpoint stayed."""
+    note = tmp_path / "dir"
+    r = run_child(f"from basal import adapter, signals\nopen({str(note)!r}, 'w').write(str(adapter._temp_dir()))\n"
+                  "signals.hard_exit(70)\n")
+    assert note.exists() and r.returncode == 70, r.stderr[-300:]
+    assert not Path(note.read_text()).exists()
