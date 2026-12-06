@@ -1607,6 +1607,23 @@ def rope_length_refused(model_dir, kind="graph"):
             f"{ROPE_LENGTH_ENGINES[kind]}, so a prompt can be read with the frequencies of another length; {instead}")
 
 
+def fix_dynamic_rope(model):
+    """Dynamic NTK RoPE keeps its base for every position below max_position_embeddings and recomputes its
+    frequencies, keeping them for later calls, when a call's last position passes it. The engines that pad or pack
+    rows, or capture graphs, past the context with positions no prompt has (graph, exit, mps, Qwen3.5's) changed the
+    frequencies of every row of such a call and of the calls after it. A prompt is never longer than the context
+    (basal-serve's longest), so these engines keep the starting frequencies, which one transformers forward of any
+    prompt alone reads. -> the number of rotary modules fixed (0 for every other RoPE type)."""
+    n = 0
+    for m in model.modules():
+        rt = getattr(m, "rope_type", None)
+        if isinstance(rt, str) and "dynamic" in rt and hasattr(m, "original_inv_freq"):
+            m.register_buffer("inv_freq", m.original_inv_freq.clone(), persistent=False)
+            m.rope_type = "default"  # (transformers' per-call update then leaves inv_freq as it is)
+            n += 1
+    return n
+
+
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
                           readout_layer="off", template="off", global_attn="flex", llama_graph="off"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
@@ -2292,6 +2309,7 @@ class GraphBackend(EagerBackend):
                 self.model = self.model.eval()
             else:
                 self.model = self.model.cuda().eval()
+        fix_dynamic_rope(self.model)  # (rows padded, and graphs captured, past the context)
         self.quant_load = quant_load
         self.dev = (torch.device("cuda", torch.cuda.current_device()) if quant_load == "cpu"
                     else next(self.model.parameters()).device)
@@ -4777,6 +4795,8 @@ class MPSBackend(GraphBackend):
         mps = getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available()
         device = device or ("mps" if mps else "cpu")
         EagerBackend.__init__(self, model_dir, dtype, device, adapter=adapter)
+        if shared:  # (packed rows padded past the context: fix_dynamic_rope)
+            fix_dynamic_rope(self.model)
         cfg = self.model.config.get_text_config() if hasattr(self.model.config, "get_text_config") else self.model.config
         if shared and self.g4 is None and has_sliding_window(cfg):
             raise ValueError(f"{model_dir}: --mode mps shares prefixes through one mask of the transformers forward, which "

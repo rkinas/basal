@@ -323,7 +323,8 @@ def test_the_device_is_the_one_the_backend_resolved(tmp_path, start, monkeypatch
 
     def no_weights(self, model_dir, dtype, device, **_):  # (EagerBackend's own device, without its weights)
         Kept.__init__(self)
-        self.model, self.g4, self.dev = SimpleNamespace(config=SimpleNamespace()), None, engine.torch.device(device)
+        self.model = SimpleNamespace(config=SimpleNamespace(), modules=lambda: iter(()))
+        self.g4, self.dev = None, engine.torch.device(device)
     monkeypatch.setattr(engine.EagerBackend, "__init__", no_weights)
 
     class MPS(Kept):  # (MPSBackend's resolution of its device)

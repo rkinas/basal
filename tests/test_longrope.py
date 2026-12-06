@@ -1,8 +1,9 @@
-"""longrope rotary embeddings (Phi-3 style): transformers reads a prompt with its short factors up to
-original_max_position_embeddings and with its long ones past it, chosen in each call by the call's last position. The
-eager engine reads such a model as one transformers forward of each prompt alone (one prompt per call, a long prompt's
-parts with the factors of its whole length); every engine that would read a prompt with the factors of another length
-refuses it before any weights load."""
+"""RoPE whose frequencies depend on the call's length. longrope (Phi-3 style): transformers reads a prompt with its
+short factors up to original_max_position_embeddings and with its long ones past it, chosen in each call by the call's
+last position. The eager engine reads such a model as one transformers forward of each prompt alone (one prompt per
+call, a long prompt's parts with the factors of its whole length); every engine that would read a prompt with the
+factors of another length refuses it before any weights load. Dynamic NTK: its base changes only past
+max_position_embeddings, which no prompt reaches; the engines that pad rows past it keep the starting frequencies."""
 import json
 from types import SimpleNamespace
 
@@ -12,11 +13,12 @@ from transformers import LlamaConfig, LlamaForCausalLM
 
 import basal.server as server_module
 from basal import engine, gdn_graph
-from basal.engine import EagerBackend, GGUFBackend, MLXBackend, MPSBackend, rope_length_refused
+from basal.engine import EagerBackend, GGUFBackend, MLXBackend, MPSBackend, fix_dynamic_rope, rope_length_refused
 from basal.server import Server, parser
 
 LONGROPE = {"rope_type": "longrope", "rope_theta": 10000.0, "original_max_position_embeddings": 8,
             "short_factor": [1.0] * 8, "long_factor": [4.0] * 8}
+DYNAMIC = {"rope_type": "dynamic", "rope_theta": 10000.0, "factor": 4.0}
 
 
 def longrope_llama(path, rope=LONGROPE):
@@ -144,3 +146,39 @@ def test_basal_serve_refuses_before_the_download(monkeypatch, tmp_path, mode, re
         with pytest.raises((Downloaded, SystemExit)) as e:  # (past the check: the download, or what is missing here)
             Server(args)
         assert "longrope" not in str(e.value)
+
+
+def test_rows_padded_past_the_context_keep_dynamic_ntk_at_its_start(tmp_path, tok):
+    """mps packs a request into rows padded to the longest of the call: a 68-token unit (a 56-token state, two
+    questions) beside a 5-token prompt padded the short row with positions past max_position_embeddings (64), and
+    transformers recomputed dynamic NTK's frequencies for every row of the call (and kept them). The engines that pad
+    (graph, exit, mps, Qwen3.5's) keep the starting frequencies now, which one forward of any prompt alone reads. The
+    eager engine's positions never pass a prompt's own: the same answers, unchanged."""
+    m = longrope_llama(tmp_path, DYNAMIC)
+    g = torch.Generator().manual_seed(2)
+    state = torch.randint(1, 64, (56,), generator=g).tolist()
+    q1, q2 = torch.randint(1, 64, (6,), generator=g).tolist(), torch.randint(1, 64, (6,), generator=g).tolist()
+    short = torch.randint(1, 64, (5,), generator=g).tolist()
+    groups = [([state + q1, state + q2], [[3, 4, 5]] * 2), ([short], [[3, 4, 5]])]
+    ref = [alone(m, *grp) for grp in groups]
+    for be in (MPSBackend(str(tmp_path), "float32", device="cpu"), EagerBackend(str(tmp_path), "float32", device="cpu")):
+        for got, want in zip(be.run_shared(groups), ref):
+            for x, r in zip(got, want):
+                assert torch.allclose(torch.as_tensor(x).float(), r, atol=1e-6), (type(be).__name__, x, r)
+
+
+def test_only_dynamic_ntk_is_fixed(tmp_path):
+    """fix_dynamic_rope changes the rotary module of a dynamic NTK model only; a 6-token prompt then reads the same
+    alone and padded past the context."""
+    for rope, n in ((DYNAMIC, 1), ({"rope_type": "default", "rope_theta": 10000.0}, 0), (LONGROPE, 0)):
+        m = longrope_llama(tmp_path / rope["rope_type"], rope)
+        assert fix_dynamic_rope(m) == n
+    ids = torch.randint(1, 64, (1, 6))
+    padded = torch.cat([ids, torch.zeros(1, 70, dtype=torch.long)], 1)  # (positions to 75, past 64)
+    m = longrope_llama(tmp_path / "again", DYNAMIC)
+    fix_dynamic_rope(m)
+    with torch.no_grad():
+        a = m.model(input_ids=ids, use_cache=False).last_hidden_state
+        b = m.model(input_ids=padded, use_cache=False).last_hidden_state[:, :6]
+        c = longrope_llama(tmp_path / "fresh", DYNAMIC).model(input_ids=ids, use_cache=False).last_hidden_state
+    assert torch.allclose(a, b, atol=1e-6) and torch.equal(a, c)
