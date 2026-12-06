@@ -640,3 +640,33 @@ def test_the_llama_modules_say_what_they_do():
     assert not [n for n, s in src.items() if "release/3." in s or "import fp8rows" in s]
     from basal import llama_graph
     assert "zero transpose copies" not in llama_graph.__doc__ and "without KV concat" not in llama_graph.__doc__
+
+
+def test_fp8_row_chunks_leave_a_per_tensor_scale_to_torchao(monkeypatch):
+    """install_fp8_row_chunks wraps torchao's FP8 GEMM for per-row scales: a per-tensor scale stored as [1, 1] passed
+    its shape test and was cut by rows (scale_a[i:j], empty past the first row) once a had more rows than a chunk. It
+    takes torchao's own GEMM now; per-row scales keep the row chunks."""
+    import sys
+    import types
+
+    from basal import llama_kernels as lk
+    calls = []
+    f8 = types.ModuleType("float8_tensor")
+    f8.addmm_float8_unwrapped_inference = lambda *a, **k: calls.append("torchao")
+    names = ["torchao", "torchao.quantization", "torchao.quantization.quantize_",
+             "torchao.quantization.quantize_.workflows", "torchao.quantization.quantize_.workflows.float8"]
+    for n in names:
+        monkeypatch.setitem(sys.modules, n, types.ModuleType(n))
+    sys.modules[names[-1]].float8_tensor = f8
+    monkeypatch.setitem(sys.modules, names[-1] + ".float8_tensor", f8)
+    monkeypatch.setattr(lk, "_FP8_ROWS_ORIG", [])
+    monkeypatch.setattr(lk, "_FP8_ROWS_L2", [0])
+    monkeypatch.setattr(lk, "_llama_scaled_mm_rows", lambda *a: calls.append("rows"))
+    K, N = 4096, 4096
+    assert lk.install_fp8_row_chunks((12, 1), 1 << 20, [(K, N)])
+    rows = lk._fp8_rows_for(K, N)
+    M = rows * 3
+    a, b = torch.zeros(M, K), torch.zeros(K, N)
+    f8.addmm_float8_unwrapped_inference(a, torch.ones(1, 1), b, torch.ones(1, 1), torch.bfloat16)
+    f8.addmm_float8_unwrapped_inference(a, torch.ones(M, 1), b, torch.ones(1, N), torch.bfloat16)
+    assert calls == ["torchao", "rows"]

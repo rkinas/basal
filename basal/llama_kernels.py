@@ -589,9 +589,11 @@ def install_fp8_row_chunks(cc, l2, shapes):
         def _wrapped(a_data, a_scale, b_data, b_scale, output_dtype, output_scale=None, bias=None,
                      use_fast_accum=False):
             rows = _fp8_rows_for(*b_data.shape) if a_data.dim() == 2 and b_data.dim() == 2 else 0
+            # (per-row scales only: one per row of a, one per column of b; a per-tensor scale stored as [1, 1] has
+            # no row to cut it at, so it takes torchao's own GEMM)
             if (not rows or output_scale is not None or (output_dtype == torch.float32 and bias is not None)
-                    or a_scale.dim() != 2 or a_scale.shape[-1] != 1
-                    or b_scale.dim() != 2 or b_scale.shape[0] != 1):
+                    or a_scale.dim() != 2 or a_scale.shape != (a_data.shape[0], 1)
+                    or b_scale.dim() != 2 or b_scale.shape != (1, b_data.shape[1])):
                 return _FP8_ROWS_ORIG[0](a_data, a_scale, b_data, b_scale, output_dtype, output_scale=output_scale,
                                          bias=bias, use_fast_accum=use_fast_accum)
             return _llama_scaled_mm_rows(a_data, b_data, a_scale, b_scale, bias, output_dtype, use_fast_accum, rows)
