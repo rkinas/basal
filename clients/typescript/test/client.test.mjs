@@ -257,7 +257,7 @@ describe("request bodies (a recording fetch)", () => {
     const c = new Basal({ url: "http://server/", fetch, earlyExit: "0.99", facts: "auto", apiKey: "k" });
     await c.yesNo("x", "Urgent?");
     assert.equal(seen[0].url, "http://server/v1/systemone");
-    assert.deepEqual(seen[0].body, { state: "x", questions: { q: { type: "noul", instructions: "Urgent?", criteria: {} } }, early_exit: "0.99", facts: "auto" });
+    assert.deepEqual(seen[0].body, { state: "x", questions: { q: { type: "noul", instructions: "Urgent?" } }, early_exit: "0.99", facts: "auto" });
     assert.equal(seen[0].init.headers.authorization, "Bearer k");
     await c.choice("x", "Which team?", ["billing", "tech"]);
     assert.deepEqual(seen[1].body.questions.q.criteria, { billing: null, tech: null });

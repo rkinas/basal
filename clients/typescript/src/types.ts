@@ -172,6 +172,15 @@ interface AnswerExtras {
   /** basal-router --escalate: the level (1 = the first model) and the model that answered. */
   level?: number;
   model?: string;
+  /** basal-router: "first" or "escalated" with --escalate, "fallback" for --fallback's LLM (FallbackChoiceAnswer). */
+  answered_by?: "first" | "escalated" | "fallback";
+  /** basal-router --blend: the models and weights of the blended probabilities, which are not calibrated. */
+  blend?: { models: string[]; weights: number[] };
+  calibrated?: false;
+  /** --review-sample: an automated answer of a request drawn for review by a person. */
+  review?: true;
+  /** --reread: an uncertain answer read a second time, with the state twice, and the two readouts combined. */
+  reread?: true;
 }
 
 export interface ChoiceAnswer extends AnswerExtras {
@@ -179,7 +188,7 @@ export interface ChoiceAnswer extends AnswerExtras {
   choice: string;
   probabilities: Record<string, number>;
   confidence: number;
-  answered_by?: undefined;
+  answered_by?: "first" | "escalated";
 }
 
 /** A choice answered by basal-router's --fallback LLM (when basal's top probability was below --fallback-below): not

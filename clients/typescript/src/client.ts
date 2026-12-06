@@ -48,14 +48,15 @@ export interface BasalOptions {
   backoff?: number;
   /** Off by default: once the retries are spent, decide() and the methods built on it answer `failOpen(error,
    *  questions)` instead of throwing, for failures of the server or the network (HTTP 429 and 5xx, a response that is
-   *  not JSON, a timeout, a network error). A request the server refuses as it is (422, 401 / 403, other 4xx) still
-   *  throws, as do request(), models(), capabilities() and health(). */
+   *  not JSON, a timeout, a network error). A request the server refuses as it is (422, 401 / 403, other 4xx) and a
+   *  redirect fetch did not follow (3xx) still throw, as do request(), models(), capabilities() and health(). */
   failOpen?: FailOpen;
   /** Default early_exit of every request (--mode fast-exit servers, basal-1.0). */
   earlyExit?: RequestOptions["early_exit"];
   /** Default facts of every request: "auto" appends computed calendar / arithmetic facts to a Polish state. */
   facts?: RequestOptions["facts"];
-  /** Extra headers. */
+  /** Extra headers, by name in any case: one replaces the client's own of that name (Content-Type), and `apiKey`
+   *  replaces an Authorization given here. */
   headers?: Record<string, string>;
   /** A fetch implementation (default: the global fetch of Node >= 18, browsers, Deno, Bun). */
   fetch?: typeof fetch;
@@ -292,7 +293,10 @@ export class Basal<C extends BasalOptions = {}> {
     this.retries = retries;
     this.backoff = backoff;
     this.failOpen = options.failOpen || undefined;
-    this.headers = { "content-type": "application/json", ...(options.headers ?? {}) };
+    // names in lower case, as fetch's Headers keeps them: a "Content-Type" or "Authorization" given in another case
+    // replaces the client's own instead of being sent next to it ("application/json, application/json")
+    this.headers = { "content-type": "application/json" };
+    for (const [k, v] of Object.entries(options.headers ?? {})) this.headers[k.toLowerCase()] = v;
     if (options.apiKey) this.headers["authorization"] = `Bearer ${options.apiKey}`;
     // called as a plain function, never as a method of this client: the native fetch of browsers and Cloudflare
     // Workers throws "Illegal invocation" when its `this` is another object
@@ -445,7 +449,9 @@ export class Basal<C extends BasalOptions = {}> {
     const criteria: Record<string, string> = {};
     if (sides.yes) criteria["true"] = sides.yes;
     if (sides.no) criteria["false"] = sides.no;
-    const q = defined({ type: "noul", instructions: question, criteria, coverage, max_error, decision_rule });
+    // (no sides: no criteria, as basal_sdk's yes_no sends it)
+    const q = defined({ type: "noul", instructions: question, criteria: Object.keys(criteria).length ? criteria : undefined,
+      coverage, max_error, decision_rule });
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, NoulAnswer>;
   }
 
@@ -463,7 +469,9 @@ export class Basal<C extends BasalOptions = {}> {
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, ScoreAnswer>;
   }
 
-  /** The answers to a ready question set ("triage", "moderation", "compliance") about `state`. */
+  /** The answers to a ready question set ("triage", "moderation", "compliance") about `state`. The wording is in
+   *  `lang`, else the call's `options.lang`, else the language of the state, and the request says that language
+   *  (`lang`), as basal_sdk's preset() does: the server then reads every question in it, whatever its own detection. */
   async preset(
     state: string,
     name: string,
@@ -471,7 +479,8 @@ export class Basal<C extends BasalOptions = {}> {
     maxError?: number,
     options: DecideOptions = {},
   ): Promise<Record<string, Answer | null>> {
-    return this.decide(state, presetQuestions(name, lang, state, maxError), options);
+    const l = lang ?? (options.lang === "pl" || options.lang === "en" ? options.lang : langOf(state));
+    return this.decide(state, presetQuestions(name, l, state, maxError), { ...options, lang: l });
   }
 
   /** Runs the "guard_input" / "guard_output" battery on `state` and decides pass / review / block / support
@@ -496,7 +505,12 @@ export class Basal<C extends BasalOptions = {}> {
 
   /** GET /v1/models; `options.timeout`: of this call. */
   async models(signal?: AbortSignal, options: { timeout?: number } = {}): Promise<ModelInfo[]> {
-    return ((await this.call("GET", "/v1/models", undefined, signal, options.timeout)) as { models: ModelInfo[] }).models;
+    const res = await this.call("GET", "/v1/models", undefined, signal, options.timeout);
+    const found = res !== null && typeof res === "object" ? (res as { models?: unknown }).models : undefined;
+    // (a 200 of a proxy or gateway with its own JSON: an error, as request()'s without answers)
+    if (!Array.isArray(found))
+      throw new BasalError("server", "the response has no models", { status: 200, body: JSON.stringify(res) });
+    return found as ModelInfo[];
   }
 
   /** GET /v1/capabilities (basal 3.0 servers): question types, options, the values each request field takes (an empty

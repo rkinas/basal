@@ -49,6 +49,16 @@ async function check(b: Basal) {
   // @ts-expect-error a fallback answer may have no probabilities (the LLM gave no log-probabilities)
   const fp: number = (r.c as FallbackChoiceAnswer).confidence;
   void fp;
+  // what basal-router and the server add to an answer: --escalate's answered_by, --blend's blend, --review-sample's
+  // review, --reread's reread
+  if (r.c && (r.c.answered_by === "first" || r.c.answered_by === "escalated")) {
+    const level: number | undefined = r.c.level;
+    const conf: number = r.c.confidence;
+    void [level, conf];
+  }
+  const blend: { models: string[]; weights: number[] } | undefined = r.y?.blend;
+  const flags: [true | undefined, true | undefined, false | undefined] = [r.y?.review, r.y?.reread, r.y?.calibrated];
+  void [blend, flags];
 
   // rank questions (basal/rank.py) and their answers
   const ranked = await b.decide("query", {

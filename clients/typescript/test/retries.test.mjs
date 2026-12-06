@@ -233,7 +233,7 @@ describe("failOpen", () => {
     assert.equal(s.seen.length, 2);
     const [[error, questions]] = calls;
     assert.ok(error instanceof BasalError && error.status === 503 && error.retryAfter === 1);
-    assert.deepEqual(questions, { q: { type: "noul", instructions: "Late?", criteria: {} } });
+    assert.deepEqual(questions, { q: { type: "noul", instructions: "Late?" } });
   });
 
   test("a request JSON cannot hold throws its own TypeError: no request, no retry, no failOpen", async () => {
