@@ -82,8 +82,13 @@ def test_the_page_server_checks_host_origin_and_body_size(monkeypatch):
     async def requests():
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=apps[0]),
                                      base_url="http://127.0.0.1:8080") as c:
-            return [(await c.post("/api/explain", json={}, headers=h)).status_code for h in
-                    ({}, {"host": "attacker.example:8080"}, {"origin": "http://attacker.example"},
-                     {"origin": "http://127.0.0.1:8080"}, {"content-length": str(2**30)})]
-    assert asyncio.run(requests()) == [200, 403, 403, 200, 413]
+            page = await c.get("/")
+            return page, [(await c.post("/api/explain", json={}, headers=h)).status_code for h in
+                          ({}, {"host": "attacker.example:8080"}, {"origin": "http://attacker.example"},
+                           {"origin": "http://127.0.0.1:8080"}, {"content-length": str(2**30)})]
+    page, statuses = asyncio.run(requests())
+    assert statuses == [200, 403, 403, 200, 413]
     assert len(explained) == 2
+    # the page was served with no Content-Security-Policy, nosniff or no-referrer (basal-serve's UI page has them)
+    assert page.status_code == 200 and "frame-ancestors 'none'" in page.headers["content-security-policy"]
+    assert page.headers["x-content-type-options"] == "nosniff" and page.headers["referrer-policy"] == "no-referrer"
