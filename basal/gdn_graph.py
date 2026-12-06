@@ -1592,7 +1592,9 @@ class GDNGraphBackend(GraphBackend):
                 continue
             pk = units[k][0]
             root = list(pk[0][: pk[2].index(1)])
-            found = self.state_cache.longest(root)
+            # Whole cached states only (m == n): a longer one that differs inside its tokens hid a shorter whole one,
+            # and a prefix hit is counted for an entry that is continued only.
+            found = self.state_cache.longest(root, lambda e, m, n: m == n, use=lambda old, key=key: old == key)
             if found is None:
                 continue
             old, e, m, n = found
@@ -1601,6 +1603,7 @@ class GDNGraphBackend(GraphBackend):
                 continue
             if m != n or n >= len(root) or len(root) - n > self.CONTINUE_MAX:
                 continue
+            self.state_cache.prefix_hit()
             T, dt, dev = len(root) - n, self._dtype, self.dev
             kv = [tuple(torch.empty((1, H, T, D), dtype=dt, device=dev) for _ in "kv") for H, D in self.kv_shapes]
             st = [(torch.empty((1, *self.net.state_shape), dtype=torch.float32, device=dev),

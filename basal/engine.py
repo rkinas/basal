@@ -1777,6 +1777,11 @@ class StateCache:
             self.prefix_hits += use is None or bool(use(best[0]))
         return (best[0], best[1] if read else self._unpack(best[1]), best[2], best[3])
 
+    def prefix_hit(self):
+        """Counts a prefix hit for an entry longest(..., use=) found and the caller continued after all."""
+        with self.lock:
+            self.prefix_hits += 1
+
     def _scan(self, t, blocks, usable):
         """longest()'s search of the entries in memory (lock held) -> (key, stored KV, matched, state length) or None."""
         rejected = set() if usable is not None else ()
@@ -1892,7 +1897,9 @@ class StateCache:
             size = sum(t.numel() * t.element_size() for _, kq, vq in kv[1] for x in (kq, vq) for t in x[:3])
         else:
             size = sum(k.nbytes + v.nbytes for k, v in kv)  # torch tensors and MLX arrays alike
-        if size > self.budget:
+        if size > self.budget:  # (counted as evicted for the budget: otherwise nothing showed the state was not kept)
+            with self.lock:
+                self.evictions += 1
             return
         with self.lock:
             if replaces in self.entries:
@@ -3061,7 +3068,8 @@ class GraphBackend(EagerBackend):
                 if getattr(pk, "bidir", 0) or len(root) <= mp:
                     continue
                 usable = lambda kv, m, n, mp=mp: n > mp and self._usable(kv, m, n)  # noqa: E731
-            found = self.state_cache.longest(root, usable)
+            # (a prefix hit counted for an entry that is continued only: one the root ends inside is not)
+            found = self.state_cache.longest(root, usable, use=lambda old, key=key: old == key)
             if found is None:
                 continue
             old, kv, m, n = found
@@ -3070,6 +3078,7 @@ class GraphBackend(EagerBackend):
                 continue
             if m < self.state_cache.BLOCK or m >= len(root):
                 continue
+            self.state_cache.prefix_hit()
             prefix = []
             for (ck, cv), t in zip(kv, self.gemma.kv_lens(n) if self.gemma is not None else [n] * len(kv)):
                 o = n - ck.shape[1]  # position of the entry's first stored token (sliding layers of a long state)

@@ -559,3 +559,57 @@ def test_whole_state_matching_preserves_exact_hits_and_recomputes_edited_roots()
     assert backend.state_cache.stats()["entries"] == 2
     assert backend.run_shared(changed) == actual
     assert backend.state_cache.stats()["hits"] >= 1
+
+
+def test_prefix_hits_count_the_states_that_are_continued():
+    """basal_state_cache_prefix_hits_total counts the states continued from a cached one: a state that ends inside a
+    longer cached one runs whole (nothing to continue) and was counted as well. A state larger than the whole budget
+    is not kept: it counts as evicted for the budget, where nothing showed it before."""
+    rnd = random.Random(5)
+    be = Stub(tiny())
+    be.state_cache = StateCache(1e9)
+    be.state_cache.BLOCK = 4
+    long = [1] + [rnd.randrange(3, 50) for _ in range(40)]
+    check(be, requests(rnd, long, 1))
+    check(be, requests(rnd, long[:20], 1))                              # ends inside the cached state: runs whole
+    assert be.state_cache.stats()["prefix_hits"] == 0
+    check(be, requests(rnd, long + [7, 8, 9, 10, 11], 1))               # continues it
+    assert be.state_cache.stats()["prefix_hits"] == 1
+    kv = [(torch.zeros(1, 2, 16), torch.zeros(1, 2, 16))]
+    small = StateCache(100)
+    small.put(small.key([1, 2]), kv, tokens=[1, 2])
+    assert small.stats()["entries"] == 0 and small.stats()["evictions"] == 1
+
+
+def test_a_recurrent_model_continues_a_whole_cached_state_beside_a_longer_partial_one():
+    """GDNGraphBackend (Qwen3.5) continues a cached state only from its end (a recurrent state cannot be cut). The
+    cache's longest match is now taken among whole cached states: a longer state that differs inside its tokens hid a
+    shorter whole one, so the request ran all its tokens again (and counted a prefix hit)."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    from basal.gdn_graph import GDNGraphBackend
+    calls = []
+    net = SimpleNamespace(state_shape=(2,), tail_shape=(3,), n_gdn=1,
+                          forward_continue=lambda ids, n, kv0, st0, kv, st: calls.append((ids.shape[1], n)))
+    be = SimpleNamespace(state_cache=StateCache(1e9), kv_shapes=[(1, 2)], net=net, _dtype=torch.float32,
+                         dev=torch.device("cpu"), _launch=nullcontext(), _to_dev=lambda t: t,
+                         CONTINUE_MAX=GDNGraphBackend.CONTINUE_MAX)
+    c = be.state_cache
+    c.BLOCK = 4
+
+    def entry(n):
+        return [(torch.zeros(1, n, 2), torch.zeros(1, n, 2)), (torch.zeros(2), torch.zeros(3))]
+    root = list(range(3, 23))
+    other = root[:12] + [99, 98, 97, 96]
+    c.put(c.key(other), entry(16), tokens=other)
+
+    def extend():
+        unit = ((root + [10, 11], None, [0] * len(root) + [1, 1]),)
+        hits = {}
+        GDNGraphBackend._extend_states(be, [unit], [c.key(root)], hits)
+        return hits
+    assert extend() == {} and calls == [] and c.stats()["prefix_hits"] == 0   # differs inside: runs whole
+    c.put(c.key(root[:8]), entry(8), tokens=root[:8])
+    hits = extend()
+    assert calls == [(12, 8)] and list(hits) == [0] and c.stats()["prefix_hits"] == 1
