@@ -1564,8 +1564,10 @@ class GDNGraphBackend(GraphBackend):
     def _leaves(pack, P):
         """The trie of a packed unit below its root (P tokens) as one row per leaf block: the token indices of the
         blocks on the path from the root to the leaf -> (rows, readouts: per prompt (row, column), row None for a
-        readout inside the root, column then its index)."""
+        readout inside the root, column then its index). One root, block 0: a second block without a parent would be
+        read as a block below the root (its tokens attending to the root's), never as a root of its own."""
         t, pp, sg, last, par = pack
+        assert par[0] == -1 and list(par).count(-1) == 1, "a packed unit with one root, block 0"
         start, end = {}, {}
         for i, s in enumerate(sg):
             start.setdefault(s, i)

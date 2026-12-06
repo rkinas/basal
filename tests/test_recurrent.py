@@ -1121,3 +1121,15 @@ def test_gdn_pass1_state_rows_are_a_captured_batch():
     batches up to it: both grids hold TREE_ROWS[-1] itself, so every root row a captured pass 1 writes has its buffer."""
     for batches in (GDNGraphBackend.BATCHES, GDNGraphBackend.FINE_BATCHES):
         assert GDNGraphBackend.TREE_ROWS[-1] in batches
+
+
+def test_leaves_takes_a_unit_with_one_root_only():
+    """GDNGraphBackend._leaves reads block 0 as the unit's only root: a unit with a second block without a parent
+    (two roots) is refused, where its tokens were read as a block below the first root."""
+    # root of 3 tokens (block 0), two leaves of 2 tokens each (blocks 1, 2): one row per leaf
+    pack = ([1, 2, 3, 4, 5, 6, 7], list(range(7)), [0, 0, 0, 1, 1, 2, 2], [2, 4, 6], [-1, 0, 0])
+    rows, reads = GDNGraphBackend._leaves(pack, 3)
+    assert rows == [[3, 4], [5, 6]] and reads == [(None, 2), (0, 1), (1, 1)]
+    two = ([1, 2, 3, 4, 5, 6, 7], list(range(7)), [0, 0, 0, 1, 1, 2, 2], [2, 4, 6], [-1, 0, -1])
+    with pytest.raises(AssertionError, match="one root"):
+        GDNGraphBackend._leaves(two, 3)
