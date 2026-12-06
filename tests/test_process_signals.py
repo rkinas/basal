@@ -69,7 +69,7 @@ def test_a_function_of_the_library_does_not_touch_the_signal_handler(monkeypatch
         monkeypatch.setattr(adapter.atexit, "register", lambda *a, **k: None)
         think.Sidecar("model", log=str(tmp_path / "vllm.log"))
         out = adapter._temp_dir()
-        out.rmdir()
+        __import__("shutil").rmtree(out)  # (it holds its in-use mark, adapter.TEMP_LOCK)
         assert signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
     finally:
         signal.signal(signal.SIGTERM, old)
