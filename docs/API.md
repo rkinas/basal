@@ -147,7 +147,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     default) or beyond `--max-requests-per-key` for its API key;
   - **504**: no answer within `--request-timeout` seconds (off by default; `code` `TIMEOUT`): the request's work
     still queued is dropped, an engine call already running finishes;
-  - **500**: any other server error;
+  - **500**: any other server error. Its `error` names the request id (`x-request-id`) instead of the error's text,
+    which can hold local paths; the server's log has the text and its traceback under that id (3.0.5);
   - **499** (2.6): the client disconnected (a timeout, a closed connection) before its answer. The request is
     cancelled, so its work still waiting for the engine is dropped. Nobody reads this answer (the same body with
     every error format and on `/v1/decisions`); it shows in `--ui` and in the logs of a proxy in front of the server.

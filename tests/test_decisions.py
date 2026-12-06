@@ -143,7 +143,9 @@ def test_invalid_requests_answer_400_in_openai_shape(body, content, param, messa
 def test_server_errors_answer_500_in_openai_shape():
     r = post_decisions(AppServer(Weights(RuntimeError("engine failed"))), OPENAI)
     assert r.status_code == 500
-    assert r.json() == {"error": {"message": "engine failed", "type": "server_error", "param": None, "code": None}}
+    # (a server error's text can hold local paths or driver messages: it stays in the server's log)
+    assert r.json() == {"error": {"message": "internal server error: the server's log has its cause",
+                                  "type": "server_error", "param": None, "code": None}}
 
 
 def test_the_openai_sdk_reads_the_answer():

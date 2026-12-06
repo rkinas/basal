@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import json
 import threading
+import time
 
 import httpx
 import pytest
@@ -143,7 +144,8 @@ def test_invalid_requests_answer_422(body, content, message):
 def test_server_errors_answer_500_and_out_of_memory_503(error, status, code):
     srv = AppServer(Engine(error))
     r = post(srv, BODY)
-    assert r.status_code == status and r.json() == {"error": str(error), "code": code}
+    text = str(error) if status != 500 else "internal server error: the server's log has its cause"
+    assert r.status_code == status and r.json() == {"error": text, "code": code}
     assert srv.load() == {"running": 0, "queued": 0}
 
 
@@ -186,15 +188,16 @@ DECISION = {"model": "basal", "input": "Invoice 1240 PLN.",
 @pytest.mark.parametrize("path,body,status", [("/v1/systemone", BODY, 500), ("/v1/decisions", DECISION, 500)])
 def test_a_server_error_logs_its_traceback_but_answers_without_it(capsys, path, body, status):
     """A 500 prints the traceback on stderr, so its cause shows (the line "request failed: TypeError" alone did not
-    say where); the reply is as before, with no traceback in it."""
+    say where), with the request id; the reply carries neither the traceback nor the error's text (local paths,
+    driver messages), but the request id to find them in the log."""
     async def go(c):
-        return await c.post(path, json=body)
+        return await c.post(path, json=body, headers={"x-request-id": "req-500"})
 
-    r = asyncio.run(on_app(AppServer(Faulty()), go))
+    r = asyncio.run(on_app(AppServer(Faulty()), go, request_ids))
     err = capsys.readouterr().err
-    assert r.status_code == status and "unsupported operand" in r.text
+    assert r.status_code == status and "unsupported operand" not in r.text and "request id req-500" in r.text
     assert "Traceback" not in r.text and "_engine_bug" not in r.text
-    assert "basal: request failed: TypeError: unsupported operand" in err
+    assert "basal: request failed (req-500): TypeError: unsupported operand" in err
     assert "Traceback (most recent call last)" in err and "in _engine_bug" in err and 'return 1 + "layer"' in err
 
 
@@ -206,6 +209,36 @@ def test_a_client_error_or_out_of_memory_logs_one_line(capsys, error, body):
     r = post(AppServer(Engine(error)), body)
     err = capsys.readouterr().err
     assert r.status_code in (422, 503) and err.count("basal: request failed:") == 1 and "Traceback" not in err
+
+
+def test_failed_request_lines_other_than_server_errors_are_throttled(capsys, monkeypatch):
+    """A client that sends invalid requests in a loop printed one stderr line each: at most LOG_BURST of them are
+    printed per LOG_WINDOW_S, the rest counted and the count printed once the window is over. Every server error is
+    printed, with its traceback."""
+    from basal import server as S
+    monkeypatch.setattr(S, "LOG_BURST", 3)
+    clock = [1000.0]
+
+    class Clock:  # (server.py's time module, with a clock of the test's: the event loop keeps the real one)
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def monotonic(self):
+            return clock[0]
+    monkeypatch.setattr(S, "time", Clock())
+    srv = AppServer(Faulty())
+    bad = {"state": "s", "questions": {"q": dict(Q, type="chioce")}}
+
+    async def go(c):
+        for _ in range(5):
+            assert (await c.post("/v1/systemone", json=bad)).status_code == 422
+        assert (await c.post("/v1/systemone", json=BODY)).status_code == 500  # (a server error: always printed)
+        clock[0] += S.LOG_WINDOW_S
+        assert (await c.post("/v1/systemone", json=bad)).status_code == 422
+    asyncio.run(on_app(srv, go))
+    err = capsys.readouterr().err
+    assert err.count("basal: request failed: RequestError") == 4 and err.count("request failed: TypeError") == 1
+    assert "basal: 2 more failed requests in 10 s were not printed" in err
 
 
 def test_a_valid_request_answers_200_without_error_fields():

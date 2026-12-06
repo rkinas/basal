@@ -324,6 +324,7 @@ def listed_options(name, crit):
     return out
 
 
+LOG_BURST, LOG_WINDOW_S = 20, 10.0  # failed requests' stderr lines (other than server errors) per window of seconds
 MAX_BRANCHES = 4096  # --max-branches: questions of a request, a multi question or a tool set one per label
 MAX_REQUESTS = 1024  # --max-requests: requests in flight at once (a request beyond them: 503 with Retry-After)
 MAX_PROMPT_MB = 512  # --max-prompt-mb: the text of a request's prompts (each holds the state), counted before rendering
@@ -5067,19 +5068,29 @@ def error_code(e):
     return {422: "INVALID_REQUEST", 503: "OUT_OF_MEMORY", 500: "INTERNAL_ERROR"}[http_status(e)]
 
 
+def reply_message(e, status):
+    """The message of a failed request's reply: its error's text, except for a server error (HTTP 500), whose text
+    can hold local paths or driver messages. That reply names the request id instead, under which the server's log
+    has the error and its traceback."""
+    if status != 500:
+        return str(e)
+    rid = REQUEST_ID.get()
+    return f"internal server error{f' (request id {rid})' if rid else ''}: the server's log has its cause"
+
+
 def error_body(e, error_format="basal"):
     """The body and status of a failed request: {"error": message, "code": code} (a 422 adds "detail"); with
     --error-format openai {"error": {"message", "type", "code"}}, the shape of OpenAI-style servers (vLLM's
     structured-diffusion example among them). A refused decision rule (DecisionRuleRefused) adds its
-    "decision_rules_code" (in the error object of the openai format)."""
+    "decision_rules_code" (in the error object of the openai format). The message: reply_message."""
     status = http_status(e)
     why = getattr(e, "decision_rules_code", None) if status == 422 else None
     if error_format == "openai":
         kind = "validation_error" if status == 422 else "server_error"
-        err = {"message": str(e), "type": kind, "code": status}
+        err = {"message": reply_message(e, status), "type": kind, "code": status}
         return {"error": {**err, "decision_rules_code": why} if why else err}, status
     code = error_code(e)
-    body = {"error": str(e), "code": code}
+    body = {"error": reply_message(e, status), "code": code}
     if why:
         body["decision_rules_code"] = why
     if status == 422:
@@ -5106,11 +5117,28 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
     failures = dict.fromkeys(ERROR_CODES, 0)  # failed requests by error_code (an invalid request, overload, the engine)
     cache_seen = {"stats": None, "at": 0}  # the last state-cache snapshot /metrics read, and its Unix time
 
+    quiet = {"until": 0.0, "lines": 0, "hidden": 0}  # the failed requests' lines of the current LOG_WINDOW_S
+
     def logged(e):
-        """The failed request on stderr: one line, plus the traceback for a server error (HTTP 500), whose cause is
-        in the server (the line alone hid a TypeError deep in the engine). The reply never carries the traceback."""
-        print(f"basal: request failed: {type(e).__name__}: {str(e)[:300]}", file=sys.stderr, flush=True)
-        if http_status(e) == 500:
+        """The failed request on stderr: one line with its request id, plus the traceback for a server error (HTTP
+        500), whose cause is in the server (the line alone hid a TypeError deep in the engine). The reply never
+        carries the traceback, nor a server error's text (reply_message). Every server error is printed; of the
+        others (an invalid request, an overload) at most LOG_BURST lines per LOG_WINDOW_S, the rest counted and the
+        count printed after the window, so a client that sends invalid requests in a loop cannot flood the log."""
+        status, now = http_status(e), time.monotonic()
+        if now >= quiet["until"]:
+            if quiet["hidden"]:
+                print(f"basal: {quiet['hidden']} more failed requests in {LOG_WINDOW_S:g} s were not printed (GET "
+                      "/metrics counts failed requests by code)", file=sys.stderr, flush=True)
+            quiet.update(until=now + LOG_WINDOW_S, lines=0, hidden=0)
+        if status == 500 or quiet["lines"] < LOG_BURST:
+            quiet["lines"] += 1
+            rid = REQUEST_ID.get()
+            print(f"basal: request failed{f' ({rid})' if rid else ''}: {type(e).__name__}: {str(e)[:300]}",
+                  file=sys.stderr, flush=True)
+        else:
+            quiet["hidden"] += 1
+        if status == 500:
             traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
             sys.stderr.flush()
         if isinstance(e, torch.OutOfMemoryError):  # the failed forward's blocks back to the GPU: kept by the
@@ -5195,7 +5223,9 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
     def decision_failed(e):
         """An error of /v1/decisions in OpenAI's shape (400 for an invalid request)."""
         status = 400 if isinstance(logged(e), RequestError) else http_status(e)
-        return JSONResponse(dec.error_body(e, status), status_code=status, headers=retry(e))
+        body = dec.error_body(e, status)
+        body["error"]["message"] = reply_message(e, status)  # (a server error's text stays in the log)
+        return JSONResponse(body, status_code=status, headers=retry(e))
 
     systemone, decisions = route(lambda body: srv.serve(body), failed, multipart=True), route(as_decision,
                                                                                              decision_failed)
