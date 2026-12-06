@@ -158,9 +158,10 @@ def test_mcp_next_to_the_api():
         async with run():
             yield
 
-    port = free_port()
-    srv = serve(Starlette(routes=[Route("/v1/systemone", systemone, methods=["POST"]), *routes], lifespan=lifespan),
-                port)
+    from basal.auth import allowed_hosts, host_check
+    port = free_port()  # (behind basal-serve's Host / Origin check, as served_app puts it: a loopback bind's names)
+    srv = serve(host_check(Starlette(routes=[Route("/v1/systemone", systemone, methods=["POST"]), *routes],
+                                     lifespan=lifespan), allowed_hosts("127.0.0.1")), port)
     try:
         r = call(f"http://127.0.0.1:{port}/mcp", "decide", {"state": "s", "question": "q?", "options": ["a", "b"]})
         assert not r.is_error and r.structured_content["choice"] == "a"
@@ -170,6 +171,45 @@ def test_mcp_next_to_the_api():
         assert bad.status_code in (400, 403, 421)       # DNS rebinding: a foreign Host is refused on a loopback bind
     finally:
         srv.should_exit = True
+
+
+def test_mcp_takes_the_allowed_hosts_and_logs_the_http_request_id():
+    """Behind a reverse proxy, basal-serve --host 127.0.0.1 --allowed-hosts api.example.com: /mcp answered 421 to the
+    proxy's Host (the SDK's own check knew only the loopback names) while every other route took it. And the tool
+    call's decision log line named an id of its own, not the x-request-id the client got back."""
+    from starlette.applications import Starlette
+
+    from basal.auth import allowed_hosts, host_check, request_ids
+    eng, seen = Engine(), []
+
+    async def decide(body):
+        seen.append(server_module.REQUEST_ID.get())
+        return await eng.decide(body)
+    eng_decide = type("Srv", (), {"decide": staticmethod(decide), "name": "basal-test"})()
+    routes, run = mcp_server.http(eng_decide, "127.0.0.1")
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with run():
+            yield
+
+    port = free_port()
+    hosts = allowed_hosts("127.0.0.1", "api.example.com")
+    srv = serve(host_check(request_ids(Starlette(routes=routes, lifespan=lifespan)), hosts), port)
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "decide", "arguments": {"state": "s", "question": "q?", "type": "noul"}}}
+    head = {"accept": "application/json, text/event-stream", "content-type": "application/json",
+            "mcp-protocol-version": "2025-06-18"}
+    try:
+        r = httpx.post(f"http://127.0.0.1:{port}/mcp", json=msg,
+                       headers=dict(head, host="api.example.com", **{"x-request-id": "req-mcp-1"}))
+        bad = httpx.post(f"http://127.0.0.1:{port}/mcp", json=msg, headers=dict(head, host="attacker.example"))
+    finally:
+        srv.should_exit = True
+    assert r.status_code == 200, r.text
+    assert r.json()["result"]["structuredContent"]["type"] == "noul"
+    assert r.headers["x-request-id"] == "req-mcp-1" and seen == ["req-mcp-1"]
+    assert bad.status_code == 403
 
 
 def test_bridge_forwards_over_http_and_reports_errors():

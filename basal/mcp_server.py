@@ -302,19 +302,34 @@ def add_navigate(srv, tool, ask, ro, ToolError, Field, Model, tree, settings):
 
 def http(server, host, models=None, navigate=None):
     """--mcp on: the MCP tools of a running basal server -> (routes for /mcp, the session manager's lifespan).
-    Stateless JSON responses: every call is one request. Bound to a loopback host, Host / Origin are checked (DNS
-    rebinding). models, navigate: see build. A tool call whose HTTP client disconnects is cancelled, as on POST /v1/systemone:
-    the SDK does not watch the disconnect, but a stateless request's session, and its tool call, end with its
-    handler (basal/disconnect.py)."""
+    Stateless JSON responses: every call is one request. Host and Origin are checked by basal-serve's own check, as
+    on every route (auth.host_check: --allowed-hosts and --cors-origins hold for /mcp too), not by the SDK's, which on
+    a loopback host knew only the loopback names and refused a reverse proxy's host with 421. A tool call's decision
+    log line carries the HTTP request's x-request-id. models, navigate: see build. A tool call whose HTTP client
+    disconnects is cancelled, as on POST /v1/systemone: the SDK does not watch the disconnect, but a stateless
+    request's session, and its tool call, end with its handler (basal/disconnect.py)."""
     import inspect
 
+    from mcp.server.transport_security import TransportSecuritySettings
     from starlette.routing import Route
 
     from .disconnect import CancelOnDisconnect
     m = build(getattr(server, "serve", server.decide), getattr(server, "name", None) or "basal", models, navigate)
-    app = m.streamable_http_app(host=host, stateless_http=True, json_response=True)
-    routes = [Route(r.path, CancelOnDisconnect(r.endpoint), methods=r.methods, name=r.name)  # (the ASGI app at /mcp)
-              if isinstance(r, Route) and not inspect.isroutine(r.endpoint) else r for r in app.routes]
+    app = m.streamable_http_app(host=host, stateless_http=True, json_response=True,
+                                transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+
+    def with_request_id(endpoint):
+        """The endpoint with the request's id (auth.request_ids) in the context its tool calls run in, as a decision
+        route sets it: the --log-decisions line names the id the client got back."""
+        from .server import REQUEST_ID
+
+        async def endpoint_with_id(scope, receive, send):
+            REQUEST_ID.set(scope.get("basal.request_id"))
+            await endpoint(scope, receive, send)
+        return endpoint_with_id
+    routes = [Route(r.path, CancelOnDisconnect(with_request_id(r.endpoint)), methods=r.methods, name=r.name)
+              if isinstance(r, Route) and not inspect.isroutine(r.endpoint) else r  # (the ASGI app at /mcp)
+              for r in app.routes]
     return routes, m.session_manager.run
 
 
