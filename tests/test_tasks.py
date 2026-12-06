@@ -92,7 +92,7 @@ def test_units_splits_a_long_punctuation_run_in_linear_time(unit):
     took over 2 s before, with the event loop held."""
     small, large = (unit * (n // len(unit)) for n in (2_500, 40_000))
     _best_units(small, 1)
-    ratio = _best_units(large, 2) / max(_best_units(small, 5), 1e-4)
+    ratio = _best_units(large, 5) / max(_best_units(small, 5), 1e-4)  # (best of 5: other work on the machine)
     assert ratio < 64, f"{unit!r}: 16 x the text took {ratio:.0f} x as long"
 
 
