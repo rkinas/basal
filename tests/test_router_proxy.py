@@ -181,3 +181,31 @@ def test_a_think_url_that_never_answers_ends_with_its_message(monkeypatch):
     car = think.Sidecar("model", url="http://127.0.0.1:9")
     with pytest.raises(SystemExit, match="was not ready in 0.05s"):
         car.wait_ready(timeout=0.05)
+
+
+# (the proxy rule: basal's clients and basal-sdk's, which keeps its own copy because it does not import basal)
+THIS_MACHINE = ["http://127.0.0.1:8000", "http://localhost:8000/", "http://[::1]:8000", "http://127.0.0.2:8000",
+                "http://basal.localhost", "http://LOCALHOST", "http://0.0.0.0:8000", "http://localhost.:8000",
+                "http://basal.localhost.:8000", "http://127.1:8000", "http://0x7f000001:8000", "http://2130706433:8000",
+                "http://[::]:8000", "http://[::ffff:127.0.0.1]:8000", "http://0:8000"]
+ANOTHER_HOST = ["http://10.0.0.5:8000", "https://basal.example", "http://[::1", "http://", "http://cafe:8000",
+                "http://10.1:8000", "http://localhost.example:8000", "http://[::ffff:10.0.0.5]:8000",
+                "http://127.0.0.1.example:8000"]
+
+
+@pytest.mark.parametrize("url", THIS_MACHINE + ANOTHER_HOST)
+def test_basal_and_basal_sdk_send_the_same_urls_to_the_proxy(url):
+    """0.0.0.0 (copied from --host), localhost. and 127.1 reach this machine but went through the proxy; and the
+    SDK's copy of the rule could drift from basal's. Both now take every name of this machine, the same way."""
+    from basal_sdk.client import _proxied
+
+    from basal.auth import proxied
+    assert proxied(url) is _proxied(url) is (url in ANOTHER_HOST)
+
+
+def test_the_bind_checks_still_count_only_loopback_as_local():
+    """--host 0.0.0.0 listens on every interface: the start-up checks that need a key or allowed hosts for a bind
+    beyond this machine still count it as one (auth.loopback), whatever the proxy rule says."""
+    from basal.auth import loopback
+    assert not loopback("0.0.0.0") and not loopback("::") and loopback("127.0.0.1")
+

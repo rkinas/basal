@@ -84,7 +84,9 @@ def test_an_http_client_of_the_callers_is_used_as_it_is(servers):
 @pytest.mark.parametrize("url,proxied", [
     ("http://127.0.0.1:8000", False), ("http://localhost:8000/", False), ("http://[::1]:8000", False),
     ("http://127.0.0.2:8000", False), ("http://basal.localhost", False), ("http://LOCALHOST", False),
-    ("http://10.0.0.5:8000", True), ("https://basal.example", True), ("http://[::1", True),
+    ("http://0.0.0.0:8000", False), ("http://localhost.:8000", False), ("http://127.1:8000", False),
+    ("http://[::]:8000", False), ("http://[::ffff:127.0.0.1]:8000", False),
+    ("http://10.0.0.5:8000", True), ("https://basal.example", True), ("http://[::1", True), ("http://10.1", True),
 ])
 def test_the_rule_is_basals_own(url, proxied):
     from basal_sdk.client import _proxied

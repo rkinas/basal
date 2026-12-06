@@ -155,13 +155,39 @@ def loopback(host):
         return False
 
 
+def this_machine(host):
+    """A host that a connection reaches on this machine: a loopback host (loopback), also as the socket libraries
+    take it: with a trailing dot (localhost.), the unspecified address (0.0.0.0, ::, copied from --host; a connection
+    to it goes to this machine), IPv4's short forms (127.1) and IPv4 in IPv6 (::ffff:127.0.0.1). For proxied only:
+    loopback, the bind checks' rule, stays as it is."""
+    import ipaddress
+    import socket
+    host = (host or "").strip().strip("[]").lower().rstrip(".")
+    if not host:
+        return False
+    if loopback(host):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if not all(c in "0123456789abcdefx." for c in host):
+            return False
+        try:  # (what getaddrinfo makes of a numeric name: 127.1, 0x7f000001)
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_loopback or ip.is_unspecified
+
+
 def proxied(url):
     """Whether a request to url may go through the proxy of HTTP_PROXY / ALL_PROXY: only one to another host. A server
-    on this machine (a replica, a vLLM server basal started, a basal-serve on 127.0.0.1) is reached directly: a proxy
-    would see the documents and the keys, and one that cannot reach this machine's 127.0.0.1 failed every call."""
+    on this machine (a replica, a vLLM server basal started, a basal-serve on 127.0.0.1 or 0.0.0.0) is reached
+    directly (this_machine): a proxy would see the documents and the keys, and one that cannot reach this machine's
+    127.0.0.1 failed every call."""
     from urllib.parse import urlsplit
     try:
-        return not loopback(urlsplit(url).hostname)
+        return not this_machine(urlsplit(url).hostname)
     except ValueError:
         return True
 

@@ -438,21 +438,33 @@ def _models(reply):
 
 def _proxied(url):
     """Whether the client's own http client may send to url through the proxy of HTTP_PROXY / ALL_PROXY: only for a
-    server on another host. One on this machine (localhost, *.localhost, 127.0.0.0/8, ::1) is reached directly: a proxy
-    would see the documents and the key, and one that cannot reach this machine's 127.0.0.1 failed every call. The
-    same rule as basal's own clients (basal.auth.proxied), kept here: basal-sdk does not import basal."""
+    server on another host. One on this machine (localhost, *.localhost, 127.0.0.0/8, ::1, the unspecified address
+    0.0.0.0 or ::, also with a trailing dot, in IPv4's short forms such as 127.1 or as IPv4 in IPv6) is reached
+    directly: a proxy would see the documents and the key, and one that cannot reach this machine's 127.0.0.1 failed
+    every call. The same rule as basal's own clients (basal.auth.proxied, a test holds them equal), kept here:
+    basal-sdk does not import basal."""
     import ipaddress
+    import socket
     from urllib.parse import urlsplit
     try:
-        host = (urlsplit(url).hostname or "").strip("[]").lower()
+        host = (urlsplit(url).hostname or "").strip().strip("[]").lower().rstrip(".")
     except ValueError:
+        return True
+    if not host:
         return True
     if host == "localhost" or host.endswith(".localhost"):
         return False
     try:
-        return not ipaddress.ip_address(host).is_loopback
+        ip = ipaddress.ip_address(host)
     except ValueError:
-        return True
+        if not all(c in "0123456789abcdefx." for c in host):
+            return True
+        try:  # (what getaddrinfo makes of a numeric name: 127.1, 0x7f000001)
+            ip = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return True
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return not (ip.is_loopback or ip.is_unspecified)
 
 
 def _env_certs(url):
