@@ -127,6 +127,23 @@ def test_the_clients_ship_the_repository_s_license_and_notice():
     assert {"LICENSE", "NOTICE"} <= set(files)
 
 
+def test_the_python_client_s_wheel_says_it_has_type_hints(tmp_path):
+    """basal-sdk shipped no py.typed (PEP 561), so type checkers ignored its hints: the wheel built from
+    clients/python holds basal_sdk/py.typed."""
+    import shutil
+    import subprocess
+    import sys
+    import zipfile
+    src = tmp_path / "src"
+    shutil.copytree(ROOT / "clients" / "python", src, ignore=shutil.ignore_patterns("build", "*.egg-info", "__pycache__",
+                                                                                   "tests"))
+    r = subprocess.run([sys.executable, "-c", f"import setuptools.build_meta as b; print(b.build_wheel({str(tmp_path)!r}))"],
+                       cwd=src, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    with zipfile.ZipFile(tmp_path / r.stdout.strip().splitlines()[-1]) as z:
+        assert "basal_sdk/py.typed" in z.namelist()
+
+
 def test_npm_pack_builds_the_typescript_client_first():
     """basal-client's package is its dist/ folder, which is not in the repository: npm pack and npm publish build it
     first (prepack), so a package packed from a fresh clone is not empty (the release workflow builds it too)."""

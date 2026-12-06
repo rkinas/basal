@@ -37,6 +37,9 @@ Issues = "https://github.com/rkinas/basal/issues"
 [tool.setuptools]
 packages = ["basal_sdk"]
 
+[tool.setuptools.package-data]
+basal_sdk = ["py.typed"]  # (PEP 561: a type checker reads the package's own hints)
+
 [tool.pytest.ini_options]
 # its own, without the root's pythonpath: `pytest clients/python/tests` (CI's client-only job) imports the installed
 # basal_sdk, as a user's code does, and no engine from the tree. In the whole suite (pytest from the root) the root's
