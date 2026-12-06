@@ -20,7 +20,9 @@ import mlx.nn as nn
 
 _ADD_RMSNORM_SRC = r"""
     constexpr uint TG = 256;
-    uint row = threadgroup_position_in_grid.x;
+    // A (256, rows) grid, one threadgroup per row: MLX takes each grid size as a 32-bit int, so one dimension of
+    // rows x 256 threads failed from 2^23 rows on.
+    uint row = threadgroup_position_in_grid.y;
     uint tid = thread_position_in_threadgroup.x;
     uint simd_lane = thread_index_in_simdgroup;
     uint simd_id = simdgroup_index_in_threadgroup;
@@ -105,7 +107,7 @@ def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.arra
     h_out, x_norm = _add_rmsnorm_kernel()(
         inputs=[h2, r2, b, w, _eps_scalar(float(eps))],
         template=[("T", h.dtype), ("HAS_BIAS", int(has_bias))],
-        grid=(rows * 256, 1, 1),
+        grid=(256, rows, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, D), (rows, D)],
         output_dtypes=[h.dtype, h.dtype],

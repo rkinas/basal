@@ -923,6 +923,33 @@ def test_swiglu_kernels_launch_grids_mlx_accepts_at_any_row_count(monkeypatch):
     assert len(grids) == 2 and all(max(g) < 2**31 for g in grids), grids
 
 
+def test_add_rmsnorm_launches_a_grid_mlx_accepts_at_any_row_count(monkeypatch):
+    """add_rmsnorm launched one dimension of rows x 256 threads (one threadgroup of 256 per row), a TypeError in MLX
+    from 2^23 rows on. It launches a (256, rows) grid now, the same threadgroups; recorded without the arrays."""
+    mx = pytest.importorskip("mlx.core")
+    from basal import mlx_kernels as mk
+
+    class Big:  # (an array of this shape would take 8 GiB)
+        def __init__(self, shape):
+            self.shape, self.dtype = shape, mx.bfloat16
+            self.size = shape[0] * shape[1]
+
+        def reshape(self, *shape):
+            return self
+
+    launches = []
+
+    def kernel(**kw):
+        launches.append((kw["grid"], kw["threadgroup"]))
+        return Big(kw["output_shapes"][0]), Big(kw["output_shapes"][1])
+
+    monkeypatch.setattr(mk, "_add_rmsnorm_kernel", lambda: kernel)
+    rows, D = 2**23 + 3, 1024
+    h = Big((rows, D))
+    mk.add_rmsnorm(h, h, mx.ones((D,), dtype=mx.bfloat16), 1e-5)
+    mk.add_rmsnorm(h, h, mx.ones((D,), dtype=mx.bfloat16), 1e-5, bias=mx.zeros((D,), dtype=mx.bfloat16))
+    assert launches == [((256, rows, 1), (256, 1, 1))] * 2 and rows * 256 >= 2**31, launches
+
 
 @pytest.mark.parametrize("forward", ["mlx-lm", "basal", "metal"])
 def test_mlx_refuses_an_empty_prompt(tmp_path, forward):
