@@ -104,6 +104,8 @@ class MLXForward:
     def build(cls, lm, merge=True):
         """The forward of this mlx-lm model, or None when it keeps mlx-lm's (another architecture, sliding windows on
         Llama, a RoPE that depends on the sequence length)."""
+        if not lm.model.layers:
+            return None
         if isinstance(lm, llama.Model):
             if lm.model.swa_idx is not None:
                 return None
@@ -113,9 +115,10 @@ class MLXForward:
             # the forward runs every layer up to the last with its own keys as one that has them: mlx-lm's Gemma 4 shares
             # keys in its last layers only (has_kv = layer_idx < N - num_kv_shared_layers); another layout keeps mlx-lm's
             own = [layer.self_attn.has_kv for layer in lm.model.layers]
-            if not all(own[: max(i for i, o in enumerate(own) if o) + 1]):
+            if not any(own) or not all(own[: max(i for i, o in enumerate(own) if o) + 1]):
                 return None
-        if not all(type(layer.self_attn.rope) in STATIC_ROPES for layer in lm.model.layers):
+        if not all(type(getattr(layer.self_attn.rope, "rope", layer.self_attn.rope)) in STATIC_ROPES
+                   for layer in lm.model.layers):
             return None
         return cls(lm, merge)
 
@@ -165,19 +168,24 @@ class MLXForward:
         """Merges every group of two or more projections whose shape signature passed the self-check (run once per
         signature, on the first layer that has it)."""
         verdict = {}
-        dtype = self.layers[0].input_layernorm.weight.dtype
-        for i, g in [(i, g) for groups in (self.qkv, self.gu) for i, g in enumerate(groups)]:
-            if g is None or len(g.mods) < 2:
-                continue
-            sig = _signature(g.mods)
-            cat = _stacked(g.mods) if verdict.get(sig, "merged") == "merged" else None
-            if sig not in verdict:
-                verdict[sig] = "kept (does not stack)" if cat is None else \
-                    self._check(g.mods, cat, g.cuts, self.layers[i].input_layernorm.weight.shape[0], dtype)
-            if cat is not None and verdict[sig] == "merged":
-                g.merge(cat)
-            if self.checks.get(g.label, "merged") == "merged":
-                self.checks[g.label] = verdict[sig]
+        h_dtype = self.m.embed_tokens(mx.zeros((1,), dtype=mx.int32)).dtype
+        for i, layer in enumerate(self.layers):
+            in_dtype = mx.result_type(h_dtype, layer.input_layernorm.weight.dtype)
+            ff_norm = layer.pre_feedforward_layernorm if self.gemma else layer.post_attention_layernorm
+            ff_dtype = mx.result_type(mx.result_type(h_dtype, in_dtype), ff_norm.weight.dtype)
+            h_dtype = mx.result_type(h_dtype, ff_dtype)
+            for g, dtype in ((self.qkv[i], in_dtype), (self.gu[i], ff_dtype)):
+                if g is None or len(g.mods) < 2:
+                    continue
+                sig = (_signature(g.mods), str(dtype))
+                cat = _stacked(g.mods) if verdict.get(sig, "merged") == "merged" else None
+                if sig not in verdict:
+                    verdict[sig] = "kept (does not stack)" if cat is None else \
+                        self._check(g.mods, cat, g.cuts, layer.input_layernorm.weight.shape[0], dtype)
+                if cat is not None and verdict[sig] == "merged":
+                    g.merge(cat)
+                if self.checks.get(g.label, "merged") == "merged":
+                    self.checks[g.label] = verdict[sig]
 
     def describe(self):
         """One line for the start-up message."""
@@ -226,6 +234,8 @@ class MLXForward:
             h = self._layer(i, layer, h, masks[self.types[i]], past, off, pos, pli[i], kv)
             if i == 0 or (i + 1) % self.ASYNC_EVERY == 0:
                 mx.async_eval(h)
+        if ro is not None:
+            ro = mx.where(ro < 0, ro + L, ro)
         if full:
             return mx.take_along_axis(m.norm(h), ro[..., None], axis=1)
         i = self.last
@@ -233,9 +243,9 @@ class MLXForward:
             self._keys(i, self.layers[i].self_attn, self.layers[i].input_layernorm(h), past, off, pos, kv)
             kv_out += [x[:2] for x in kv[: i + 1]]
             return None
-        # the readout rows: their positions, mask rows and states
+        # the readout rows: their RoPE positions, mask rows (buffer indices ro + P) and states
         rows = mx.take_along_axis(pos, ro, axis=1) if pos is not None else ro + P
-        rmask = {t: self._row_mask(t, rows, P + L, mask, ro) for t in set(self.types)}
+        rmask = {t: self._row_mask(t, ro + P, P + L, mask, ro) for t in set(self.types)}
         x = h
         h = mx.take_along_axis(h, ro[..., None], axis=1)
         for i in range(self.last, len(self.layers)):
@@ -256,9 +266,13 @@ class MLXForward:
         return "causal" if L > 1 else None
 
     def _row_mask(self, t, rows, n, mask, ro):
-        """Boolean mask [B, 1, R, n] of the readout rows (absolute positions rows [B, R]) over n keys: the rows of the
+        """Boolean mask [B, 1, R, n] of the readout rows (buffer indices rows [B, R]) over n keys: the rows of the
         packed block mask, else causal (within the window on a sliding-window layer)."""
-        if mask is not None:
+        if mask is not None and not isinstance(mask, str):
+            if mask.ndim < 4:
+                mask = mask.reshape((1,) * (4 - mask.ndim) + mask.shape)
+            if mask.shape[0] == 1 and ro.shape[0] > 1:
+                mask = mx.broadcast_to(mask, (ro.shape[0], *mask.shape[1:]))
             return mx.take_along_axis(mask, ro[:, None, :, None], axis=2)
         k, q = mx.arange(n)[None, None], rows[..., None]
         out = k <= q

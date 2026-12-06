@@ -97,9 +97,19 @@ def _dummy_bias(dt):
 
 def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.array | None = None):
     """Fused residual add (+ optional linear bias) + RMSNorm -> (h_out, x_norm)."""
+    if len(h.shape) < 1 or h.shape[-1] < 1:
+        raise ValueError(f"add_rmsnorm: expected non-empty last dim, got h={tuple(h.shape)}")
+    if r.shape != h.shape:
+        raise ValueError(f"add_rmsnorm: r shape {tuple(r.shape)} does not match h shape {tuple(h.shape)}")
     shape = h.shape
     D = shape[-1]
+    if w.size != D:
+        raise ValueError(f"add_rmsnorm: weight size {w.size} does not match D={D}")
+    if bias is not None and bias.size != D:
+        raise ValueError(f"add_rmsnorm: bias size {bias.size} does not match D={D}")
     rows = h.size // D
+    if rows == 0:
+        return mx.zeros(shape, dtype=h.dtype), mx.zeros(shape, dtype=h.dtype)
     h2 = h.reshape(rows, D)
     r2 = r.reshape(rows, D)
     has_bias = bias is not None
@@ -148,9 +158,15 @@ def _swiglu_kernel():
 
 def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
     """Fused split (+ optional bias) + SiLU(gate) * up on merged [..., 2*I] -> [..., I]."""
+    if len(gu.shape) < 1 or gu.shape[-1] < 2 or gu.shape[-1] % 2 != 0:
+        raise ValueError(f"swiglu: last dim must be an even integer >= 2, got shape {tuple(gu.shape)}")
     shape = gu.shape
     I = shape[-1] // 2
+    if bias is not None and bias.size != 2 * I:
+        raise ValueError(f"swiglu: bias size {bias.size} does not match 2*I={2 * I}")
     rows = gu.size // (2 * I)
+    if rows == 0:
+        return mx.zeros((*shape[:-1], I), dtype=gu.dtype)
     tg = 256
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(gu.dtype)
@@ -192,9 +208,19 @@ def _swiglu_sep_kernel():
 
 def swiglu_sep(g: mx.array, u: mx.array, g_bias: mx.array | None = None, u_bias: mx.array | None = None) -> mx.array:
     """Fused (+ optional biases) SiLU(g) * u for separate `[..., I]` gate/up outputs -> `[..., I]`."""
+    if len(g.shape) < 1 or g.shape[-1] < 1:
+        raise ValueError(f"swiglu_sep: expected non-empty last dim, got g={tuple(g.shape)}")
+    if u.shape != g.shape:
+        raise ValueError(f"swiglu_sep: u shape {tuple(u.shape)} does not match g shape {tuple(g.shape)}")
     shape = g.shape
     I = shape[-1]
+    if g_bias is not None and g_bias.size != I:
+        raise ValueError(f"swiglu_sep: g_bias size {g_bias.size} does not match I={I}")
+    if u_bias is not None and u_bias.size != I:
+        raise ValueError(f"swiglu_sep: u_bias size {u_bias.size} does not match I={I}")
     rows = g.size // I
+    if rows == 0:
+        return mx.zeros(shape, dtype=g.dtype)
     tg = 256
     # Each bias is added on its own: a gate bias without an up bias (or the reverse) is not dropped.
     gb = g_bias if g_bias is not None else _dummy_bias(g.dtype)
@@ -236,7 +262,7 @@ _QKV_ROPE_SRC = r"""
         uint col1 = h * D + d1;
         float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
         float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
-        ulong o_base = ulong(BHD ? (h * T_len + t) : (t * H + h)) * D;
+        ulong o_base = (BHD ? (ulong(h) * T_len + t) : (ulong(t) * H + h)) * D;
         q_out[o_base + d0] = T(x0 * c - x1 * s);
         q_out[o_base + d1] = T(x0 * s + x1 * c);
     }
@@ -245,7 +271,7 @@ _QKV_ROPE_SRC = r"""
         uint col1 = (H + hk) * D + d1;
         float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
         float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
-        ulong o_base = ulong(BHD ? (hk * T_len + t) : (t * HKV + hk)) * D;
+        ulong o_base = (BHD ? (ulong(hk) * T_len + t) : (ulong(t) * HKV + hk)) * D;
         k_out[o_base + d0] = T(x0 * c - x1 * s);
         k_out[o_base + d1] = T(x0 * s + x1 * c);
     }
@@ -254,7 +280,7 @@ _QKV_ROPE_SRC = r"""
         uint col1 = (H + HKV + hv) * D + d1;
         float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
         float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
-        ulong o_base = ulong(BHD ? (hv * T_len + t) : (t * HKV + hv)) * D;
+        ulong o_base = (BHD ? (ulong(hv) * T_len + t) : (ulong(t) * HKV + hv)) * D;
         v_out[o_base + d0] = T(x0);
         v_out[o_base + d1] = T(x1);
     }
@@ -282,12 +308,12 @@ _KV_ROPE_SRC = r"""
         float angle = float(pos[t]) * inv_freq[d];
         float s, c;
         s = metal::sincos(angle, c);
-        ulong o_base = ulong(BHD ? (h * T_len + t) : (t * HKV + h)) * D;
+        ulong o_base = (BHD ? (ulong(h) * T_len + t) : (ulong(t) * HKV + h)) * D;
         k_out[o_base + d0] = T(x0 * c - x1 * s);
         k_out[o_base + d1] = T(x0 * s + x1 * c);
     } else {
         uint hv = h - HKV;
-        ulong o_base = ulong(BHD ? (hv * T_len + t) : (t * HKV + hv)) * D;
+        ulong o_base = (BHD ? (ulong(hv) * T_len + t) : (ulong(t) * HKV + hv)) * D;
         v_out[o_base + d0] = T(x0);
         v_out[o_base + d1] = T(x1);
     }
@@ -312,7 +338,7 @@ _Q_ROPE_SRC = r"""
     float angle = float(pos[t]) * inv_freq[d];
     float s, c;
     s = metal::sincos(angle, c);
-    ulong o_base = ulong(BHD ? (h * R_len + t) : (t * H + h)) * D;
+    ulong o_base = (BHD ? (ulong(h) * R_len + t) : (ulong(t) * H + h)) * D;
     q_out[o_base + d0] = T(x0 * c - x1 * s);
     q_out[o_base + d1] = T(x0 * s + x1 * c);
 """

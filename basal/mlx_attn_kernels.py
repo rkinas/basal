@@ -383,6 +383,8 @@ def _flat_soam_kernel():
 def compute_block_bounds(grp_list: list[int], seg_list: list[int], two_way: bool = False) -> mx.array:
     """Precompute `[n_qblk, 2]` int32 K-block `[kb_start, kb_end)` bounds for each 32-token Q-block."""
     T = len(grp_list)
+    if T == 0:
+        return mx.zeros((0, 2), dtype=mx.int32)
     n_blk = (T + 31) // 32
     # Group spans in token indices.
     g_min, g_max = {}, {}
@@ -413,8 +415,10 @@ def _check(fn, q, k, v, past=None, rows=False):
     """The attention kernels' preconditions, checked before a launch (a kernel would read out of bounds or skip
     elements otherwise): a head size of 64 or 128 (D / 32 values per lane, D / 8 tiles), query heads a multiple of
     the KV heads (query head h reads KV head h / (H / Hkv)), keys and values of one shape with heads of size D (rows:
-    with q's leading axes, as in flat_soam_attn and past_kv_attn), and past keys and values of one shape
-    [1, Hkv, P, D]. -> Hkv."""
+    with q's leading axes, as in flat_soam_attn and past_kv_attn), matching dtypes across all tensor inputs, and past
+    keys and values of one shape [1, Hkv, P, D]. -> Hkv."""
+    if q.ndim < 2 or k.ndim < 2 or v.ndim < 2:
+        raise ValueError(f"{fn}: expected >=2D tensors, got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}")
     H, D, Hkv = q.shape[-2], q.shape[-1], k.shape[-2]
     why = None
     if D not in (64, 128):
@@ -423,9 +427,13 @@ def _check(fn, q, k, v, past=None, rows=False):
         why = f"{H} query heads over {Hkv} KV heads; the query heads must be a multiple of the KV heads"
     elif k.shape != v.shape or k.shape[-1] != D or (rows and tuple(k.shape[:-2]) != tuple(q.shape[:-2])):
         why = f"keys {tuple(k.shape)} and values {tuple(v.shape)} do not fit queries {tuple(q.shape)}"
+    elif q.dtype != k.dtype or q.dtype != v.dtype:
+        why = f"mismatched dtypes q={q.dtype}, k={k.dtype}, v={v.dtype}"
     elif past is not None and (past[0].shape != past[1].shape or past[0].ndim != 4
                                or (past[0].shape[0], past[0].shape[1], past[0].shape[3]) != (1, Hkv, D)):
         why = f"past keys {tuple(past[0].shape)} and values {tuple(past[1].shape)}, not [1, {Hkv}, P, {D}]"
+    elif past is not None and (past[0].dtype != q.dtype or past[1].dtype != q.dtype):
+        why = f"mismatched past dtypes past_k={past[0].dtype}, past_v={past[1].dtype}, q={q.dtype}"
     if why:
         raise ValueError(f"{fn}: {why}")
     return Hkv
@@ -442,9 +450,19 @@ def flat_soam_attn(
     two_way: bool = False,
 ) -> mx.array:
     """Tiled `simdgroup_matrix` Flat SOAM FlashAttention in native NHD layout `[T, H, D]`."""
+    if q.ndim != 3:
+        raise ValueError(f"flat_soam_attn: expected 3D q [T, H, D], got {tuple(q.shape)}")
     T, H, D = q.shape
     Hkv = _check("flat_soam_attn", q, k, v, rows=True)
     n_qblk = (T + 31) // 32
+    if grp.ndim != 1 or grp.shape[0] < T:
+        raise ValueError(f"flat_soam_attn: grp shape {tuple(grp.shape)} too small for T={T}")
+    if seg.ndim != 1 or seg.shape[0] < T:
+        raise ValueError(f"flat_soam_attn: seg shape {tuple(seg.shape)} too small for T={T}")
+    if blk_bounds.ndim != 2 or blk_bounds.shape[0] < n_qblk or blk_bounds.shape[1] != 2:
+        raise ValueError(f"flat_soam_attn: blk_bounds shape {tuple(blk_bounds.shape)} invalid for {n_qblk} blocks")
+    if T == 0:
+        return mx.zeros((0, H, D), dtype=q.dtype)
     mat_t = _mat_dtype(q.dtype)
     (out,) = _flat_soam_kernel()(
         inputs=[q, k, v, grp.astype(mx.int32), seg.astype(mx.int32), blk_bounds.astype(mx.int32), _scale_scalar(scale)],
@@ -474,15 +492,17 @@ _READOUT_SPLITK_SRC = r"""
     uint hkv = hq / (H / HKV);
     float scale = scale_arr[0];
 
-    uint qi = uint(ro_idx[r]);
-    int gq = grp[qi];
-    int sq = seg[qi];
+    int qi_raw = ro_idx[r];
+    bool valid_qi = (qi_raw >= 0 && uint(qi_raw) < T_len);
+    uint qi = valid_qi ? uint(qi_raw) : 0;
+    int gq = valid_qi ? grp[qi] : -1;
+    int sq = valid_qi ? seg[qi] : -1;
 
     // Key span assigned to this split.
     uint chunk = (T_len + n_splits - 1) / n_splits;
     uint k_start = split_id * chunk;
-    uint k_end = metal::min(T_len, k_start + chunk);
-    if (!HAS_TW || sq != 0) {
+    uint k_end = valid_qi ? metal::min(T_len, k_start + chunk) : 0;
+    if (valid_qi && (!HAS_TW || sq != 0)) {
         k_end = metal::min(k_end, qi + 1);
     }
 
@@ -557,12 +577,13 @@ _READOUT_SPLITK_SRC = r"""
         }
         ulong out_idx = (ulong(r) * H + hq) * n_splits + split_id;
         if (lane == 0) {
-            lse_part[out_idx] = (l_all > 0.0f) ? (m_all + metal::log(l_all)) : -INFINITY;
+            m_part[out_idx] = (l_all > 0.0f) ? m_all : -INFINITY;
+            l_part[out_idx] = l_all;
         }
-        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        float scale_o = (n_splits == 1) ? ((l_all > 0.0f) ? (1.0f / l_all) : 0.0f) : 1.0f;
         ulong o_base = out_idx * D + lane * ELEMS;
         for (uint e = 0; e < ELEMS; ++e) {
-            o_part[o_base + e] = acc[e] * inv_l;
+            o_part[o_base + e] = acc[e] * scale_o;
         }
     }
 """
@@ -573,21 +594,21 @@ _READOUT_REDUCE_SRC = r"""
     uint hq = thread_position_in_grid.z;
     if (d >= D) return;
 
-    uint n_splits = uint(lse_part_shape[2]);
+    uint n_splits = uint(m_part_shape[2]);
     ulong base = (ulong(r) * H + hq) * n_splits;
-    float m_all = -INFINITY;
+    float m_global = -INFINITY;
     for (uint s = 0; s < n_splits; ++s) {
-        m_all = metal::max(m_all, lse_part[base + s]);
+        m_global = metal::max(m_global, m_part[base + s]);
     }
     float denom = 0.0f;
     float acc = 0.0f;
-    if (m_all > -INFINITY) {
+    if (m_global > -INFINITY) {
         for (uint s = 0; s < n_splits; ++s) {
-            float ls = lse_part[base + s];
-            if (ls > -INFINITY) {
-                float w = metal::exp(ls - m_all);
-                denom += w;
-                acc += w * o_part[(base + s) * D + d];
+            float ms = m_part[base + s];
+            if (ms > -INFINITY) {
+                float w = metal::exp(ms - m_global);
+                denom += l_part[base + s] * w;
+                acc += o_part[(base + s) * D + d] * w;
             }
         }
     }
@@ -600,7 +621,7 @@ def _readout_splitk_kernel():
     return mx.fast.metal_kernel(
         name="basal_readout_splitk",
         input_names=["q", "k", "v", "ro_idx", "grp", "seg", "o_part_shape_in", "scale_arr"],
-        output_names=["o_part", "lse_part"],
+        output_names=["o_part", "m_part", "l_part"],
         source=_READOUT_SPLITK_SRC,
         ensure_row_contiguous=True,
         compile_options={"math_mode": "safe"},
@@ -611,7 +632,7 @@ def _readout_splitk_kernel():
 def _readout_reduce_kernel():
     return mx.fast.metal_kernel(
         name="basal_readout_reduce",
-        input_names=["o_part", "lse_part"],
+        input_names=["o_part", "m_part", "l_part"],
         output_names=["out"],
         source=_READOUT_REDUCE_SRC,
         ensure_row_contiguous=True,
@@ -635,9 +656,19 @@ def readout_attn(
     two_way: bool = False,
 ) -> mx.array:
     """Split-KV FP32-accumulated readout attention: `q[R, H, D]` over `k,v[T, Hkv, D]` -> `[R, H, D]`."""
+    if q.ndim != 3 or k.ndim != 3:
+        raise ValueError(f"readout_attn: expected 3D q/k/v, got q={tuple(q.shape)}, k={tuple(k.shape)}")
     R, H, D = q.shape
-    _check("readout_attn", q, k, v)
-    T, Hkv, _ = k.shape
+    Hkv = _check("readout_attn", q, k, v)
+    T = k.shape[0]
+    if ro_idx.ndim != 1 or ro_idx.shape[0] != R:
+        raise ValueError(f"readout_attn: ro_idx shape {tuple(ro_idx.shape)} does not match R={R}")
+    if grp.ndim != 1 or grp.shape[0] < T:
+        raise ValueError(f"readout_attn: grp shape {tuple(grp.shape)} too small for T={T}")
+    if seg.ndim != 1 or seg.shape[0] < T:
+        raise ValueError(f"readout_attn: seg shape {tuple(seg.shape)} too small for T={T}")
+    if R == 0 or T == 0:
+        return mx.zeros((R, H, D), dtype=q.dtype)
     # Choose splits so total threadgroups saturate Apple GPU cores without wasting reduction work.
     if T >= 1024:
         n_splits = 16
@@ -648,21 +679,21 @@ def readout_attn(
     else:
         n_splits = 1
 
-    o_part, lse_part = _readout_splitk_kernel()(
+    o_part, m_part, l_part = _readout_splitk_kernel()(
         inputs=[q, k, v, ro_idx.astype(mx.int32), grp.astype(mx.int32), seg.astype(mx.int32),
                 _int_scalar(n_splits), _scale_scalar(scale)],
         template=[("H", H), ("HKV", Hkv), ("D", D), ("HAS_TW", int(two_way))],
         grid=(128 * n_splits, R, H),
         threadgroup=(128, 1, 1),
-        output_shapes=[(R, H, n_splits, D), (R, H, n_splits)],
-        output_dtypes=[mx.float32, mx.float32],
+        output_shapes=[(R, H, n_splits, D), (R, H, n_splits), (R, H, n_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     if n_splits == 1:
         return o_part[:, :, 0, :].astype(q.dtype)
 
     tg_x = min(D, 128)
     (out,) = _readout_reduce_kernel()(
-        inputs=[o_part, lse_part],
+        inputs=[o_part, m_part, l_part],
         template=[("T", q.dtype), ("H", H), ("D", D)],
         grid=(D, R, H),
         threadgroup=(tg_x, 1, 1),
@@ -757,7 +788,8 @@ _SUFFIX_SOAM_SRC = r"""
     // Phase 2: Attend to OWN suffix branch tokens [b_start .. P_len + s_idx] — zero barriers, zero sibling reads!
     if (valid_q) {
         uint qi = P_len + s_idx;
-        uint b_start = uint(sfx_bstart[s_idx]);
+        int b_raw = sfx_bstart[s_idx];
+        uint b_start = uint(metal::max(b_raw, int(P_len)));
         for (uint kj = b_start; kj <= qi; ++kj) {
             ulong kv_off = (ulong(kj) * HKV + hkv) * D + lane * ELEMS;
             float dot = 0.0f;
@@ -805,11 +837,22 @@ def suffix_soam_attn(
     scale: float,
 ) -> mx.array:
     """Single-group suffix attention over unmasked prefix `[0..p_len)` + own branch `[bstart..qi]` in NHD."""
+    if q_sfx.ndim != 3 or k_all.ndim != 3:
+        raise ValueError(f"suffix_soam_attn: expected 3D tensors, got q_sfx={tuple(q_sfx.shape)}, k_all={tuple(k_all.shape)}")
     S, H, D = q_sfx.shape
     Hkv = _check("suffix_soam_attn", q_sfx, k_all, v_all)
+    p_len = int(p_len)
+    if p_len < 0:
+        raise ValueError(f"suffix_soam_attn: negative p_len={p_len}")
+    if k_all.shape[0] < p_len + S:
+        raise ValueError(f"suffix_soam_attn: k_all length {k_all.shape[0]} < p_len + S ({p_len + S})")
+    if sfx_bstart.ndim != 1 or sfx_bstart.shape[0] < S:
+        raise ValueError(f"suffix_soam_attn: sfx_bstart shape {tuple(sfx_bstart.shape)} too small for S={S}")
+    if S == 0:
+        return mx.zeros((0, H, D), dtype=q_sfx.dtype)
     n_qblk = (S + 7) // 8
     (out,) = _suffix_soam_kernel()(
-        inputs=[q_sfx, k_all, v_all, sfx_bstart.astype(mx.int32), _int_scalar(int(p_len)), _scale_scalar(scale)],
+        inputs=[q_sfx, k_all, v_all, sfx_bstart.astype(mx.int32), _int_scalar(p_len), _scale_scalar(scale)],
         template=[("T", q_sfx.dtype), ("H", H), ("HKV", Hkv), ("D", D)],
         grid=(256 * n_qblk, H, 1),
         threadgroup=(256, 1, 1),
@@ -937,8 +980,9 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
     uint hkv = hq / (H / HKV);
     float scale = scale_arr[0];
 
-    uint ro_s = uint(ro_pos[b]);
-    uint total_k = P_len + ro_s + 1;
+    int ro_raw = ro_pos[b];
+    bool valid_ro = (ro_raw >= 0 && uint(ro_raw) < S_len);
+    uint total_k = valid_ro ? (P_len + uint(ro_raw) + 1) : 0;
 
     uint chunk = (total_k + n_splits - 1) / n_splits;
     uint k_start = split_id * chunk;
@@ -1007,10 +1051,13 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
             }
         }
         ulong out_idx = (ulong(b) * H + hq) * n_splits + split_id;
-        if (lane == 0) lse_part[out_idx] = (l_all > 0.0f) ? (m_all + metal::log(l_all)) : -INFINITY;
-        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        if (lane == 0) {
+            m_part[out_idx] = (l_all > 0.0f) ? m_all : -INFINITY;
+            l_part[out_idx] = l_all;
+        }
+        float scale_o = (n_splits == 1) ? ((l_all > 0.0f) ? (1.0f / l_all) : 0.0f) : 1.0f;
         ulong o_base = out_idx * D + lane * ELEMS;
-        for (uint e = 0; e < ELEMS; ++e) o_part[o_base + e] = acc[e] * inv_l;
+        for (uint e = 0; e < ELEMS; ++e) o_part[o_base + e] = acc[e] * scale_o;
     }
 """
 
@@ -1032,7 +1079,7 @@ def _past_kv_readout_splitk_kernel():
     return mx.fast.metal_kernel(
         name="basal_past_kv_readout_splitk",
         input_names=["q_ro", "k_cur", "v_cur", "past_k", "past_v", "ro_pos", "n_splits_arr", "scale_arr"],
-        output_names=["o_part", "lse_part"],
+        output_names=["o_part", "m_part", "l_part"],
         source=_PAST_KV_READOUT_SPLITK_SRC,
         ensure_row_contiguous=True,
         compile_options={"math_mode": "safe"},
@@ -1048,8 +1095,12 @@ def past_kv_attn(
     scale: float,
 ) -> mx.array:
     """Zero-copy shared-prefix attention: `q_cur[B,S,H,D]`, `k/v_cur[B,S,Hkv,D]`, `past_k/v[1,Hkv,P,D]` -> `[B,S,H,D]`."""
+    if q_cur.ndim != 4 or k_cur.ndim != 4:
+        raise ValueError(f"past_kv_attn: expected 4D q_cur/k_cur, got q={tuple(q_cur.shape)}, k={tuple(k_cur.shape)}")
     B, S, H, D = q_cur.shape
     Hkv = _check("past_kv_attn", q_cur, k_cur, v_cur, (past_k, past_v), rows=True)
+    if B == 0 or S == 0:
+        return mx.zeros((B, S, H, D), dtype=q_cur.dtype)
     n_qblk = (B * S + 7) // 8
     (out,) = _past_kv_attn_kernel()(
         inputs=[q_cur, k_cur, v_cur, past_k, past_v, _scale_scalar(scale)],
@@ -1072,10 +1123,18 @@ def past_kv_readout_attn(
     scale: float,
 ) -> mx.array:
     """Zero-copy Split-KV FP32 readout attention: `q_ro[B,H,D]` over `past_k/v[1,Hkv,P,D]` + `k/v_cur[B,S,Hkv,D]`."""
+    if q_ro.ndim != 3 or k_cur.ndim != 4:
+        raise ValueError(f"past_kv_readout_attn: expected 3D q_ro and 4D k_cur, got q={tuple(q_ro.shape)}, k={tuple(k_cur.shape)}")
     B, H, D = q_ro.shape
     Hkv = _check("past_kv_readout_attn", q_ro, k_cur, v_cur, (past_k, past_v))
+    if k_cur.shape[0] != B:
+        raise ValueError(f"past_kv_readout_attn: k_cur batch {k_cur.shape[0]} does not match q_ro batch {B}")
+    if ro_pos.ndim != 1 or ro_pos.shape[0] != B:
+        raise ValueError(f"past_kv_readout_attn: ro_pos shape {tuple(ro_pos.shape)} does not match batch {B}")
     P = past_k.shape[2]
     total_k = P + k_cur.shape[1]
+    if B == 0 or total_k == 0:
+        return mx.zeros((B, H, D), dtype=q_ro.dtype)
     if total_k >= 1024:
         n_splits = 16
     elif total_k >= 256:
@@ -1085,20 +1144,20 @@ def past_kv_readout_attn(
     else:
         n_splits = 1
 
-    o_part, lse_part = _past_kv_readout_splitk_kernel()(
+    o_part, m_part, l_part = _past_kv_readout_splitk_kernel()(
         inputs=[q_ro, k_cur, v_cur, past_k, past_v, ro_pos.astype(mx.int32),
                 _int_scalar(n_splits), _scale_scalar(scale)],
         template=[("H", H), ("HKV", Hkv), ("D", D)],
         grid=(128 * n_splits, B, H),
         threadgroup=(128, 1, 1),
-        output_shapes=[(B, H, n_splits, D), (B, H, n_splits)],
-        output_dtypes=[mx.float32, mx.float32],
+        output_shapes=[(B, H, n_splits, D), (B, H, n_splits), (B, H, n_splits)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
     )
     if n_splits == 1:
         return o_part[:, :, 0, :].astype(q_ro.dtype)
     tg_x = min(D, 128)
     (out,) = _readout_reduce_kernel()(
-        inputs=[o_part, lse_part],
+        inputs=[o_part, m_part, l_part],
         template=[("T", q_ro.dtype), ("H", H), ("D", D)],
         grid=(D, B, H),
         threadgroup=(tg_x, 1, 1),

@@ -143,16 +143,18 @@ class MLXMetalForward:
 
     @classmethod
     def build(cls, lm):
-        if not isinstance(lm, llama.Model) or lm.model.swa_idx is not None:
+        if not isinstance(lm, llama.Model) or lm.model.swa_idx is not None or not lm.model.layers:
             return None
-        if not all(type(layer.self_attn.rope) in STATIC_ROPES for layer in lm.model.layers):
+        if not all(type(getattr(layer.self_attn.rope, "rope", layer.self_attn.rope)) in STATIC_ROPES
+                   for layer in lm.model.layers):
             return None
         # Check head_dim supported by Metal attention kernels (64 or 128; divisible by 32) in every layer, and that
         # RoPE rotates the whole head: the RoPE kernels read inv_freq at every d < D/2 and pair d with d + D/2.
         for layer in lm.model.layers:
             a = layer.self_attn
+            rope = getattr(a.rope, "rope", a.rope)
             D = int(a.q_proj["weight"].shape[0] // a.n_heads)
-            if D not in (64, 128) or getattr(a.rope, "dims", None) != D:
+            if D not in (64, 128) or getattr(rope, "dims", None) != D:
                 return None
             # the attention kernels map query head h to KV head h / (H / Hkv): with H not a multiple of Hkv they read
             # past the last KV head. MLX's own attention refuses such a model at its first request, on every forward
@@ -225,29 +227,51 @@ class MLXMetalForward:
 
     def prefix(self, ids: mx.array, past=None):
         """ids [1, P] -> per-layer `(k, v)` `[1, Hkv, P_total, D]` BHD; stops after last layer K/V."""
+        if ids.ndim != 2 or ids.shape[0] != 1:
+            raise ValueError(f"MLXMetalForward.prefix expects ids of shape [1, P], got {tuple(ids.shape)}")
         P = int(ids.shape[1])
+        if P < 1:
+            raise ValueError(f"MLXMetalForward.prefix expects P >= 1, got shape {tuple(ids.shape)}")
+        if past is not None and len(past) != len(self.layers):
+            raise ValueError(f"MLXMetalForward.prefix: past has {len(past)} layers, expected {len(self.layers)}")
         off = int(past[0][0].shape[2]) if past is not None else 0
         pos = mx.arange(off, off + P, dtype=mx.int32)
         h = self.m.embed_tokens(ids).reshape(P, -1)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps)
+        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
         kv_out = []
 
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            # Write directly in BHD [1, H, P, D] for zero-transpose Steel FlashAttention!
-            q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
-            if past is not None:
-                pk, pv = past[i]
-                k_all = mx.concatenate([pk, k], axis=2)
-                v_all = mx.concatenate([pv, v], axis=2)
+            if qkv_raw.dtype != mx.float32 and P <= 8 and P * ly.H > 32 * ly.Hkv:
+                # Avoid MLX's unfused bf16/fp16 SDPA fallback on <=8 queries with >32 query rows per KV head.
+                q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
+                k_bhd = k.transpose(1, 0, 2)[None]
+                v_bhd = v.transpose(1, 0, 2)[None]
+                if past is not None:
+                    pk, pv = past[i]
+                    k_all = mx.concatenate([pk, k_bhd], axis=2)
+                    v_all = mx.concatenate([pv, v_bhd], axis=2)
+                else:
+                    pk = mx.zeros((1, ly.Hkv, 0, ly.D), dtype=q.dtype)
+                    pv = pk
+                    k_all, v_all = k_bhd, v_bhd
+                kv_out.append((k_all, v_all))
+                o_2d = ma.past_kv_attn(q[None], k[None], v[None], pk, pv, ly.scale).reshape(P, ly.H * ly.D)
             else:
-                k_all, v_all = k, v
-            kv_out.append((k_all, v_all))
+                # Write directly in BHD [1, H, P, D] for zero-transpose Steel FlashAttention!
+                q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
+                if past is not None:
+                    pk, pv = past[i]
+                    k_all = mx.concatenate([pk, k], axis=2)
+                    v_all = mx.concatenate([pv, v], axis=2)
+                else:
+                    k_all, v_all = k, v
+                kv_out.append((k_all, v_all))
 
-            mask = "causal" if P > 1 else None
-            o = scaled_dot_product_attention(q, k_all, v_all, cache=None, scale=ly.scale, mask=mask)
-            o_2d = o[0].transpose(1, 0, 2).reshape(P, ly.H * ly.D)
+                mask = "causal" if P > 1 else None
+                o = scaled_dot_product_attention(q, k_all, v_all, cache=None, scale=ly.scale, mask=mask)
+                o_2d = o[0].transpose(1, 0, 2).reshape(P, ly.H * ly.D)
             r = ly.o_proj(o_2d)
             h, x2 = mk.add_rmsnorm(h, r, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)
             d_raw = ly.mlp_step(x2)
@@ -281,16 +305,25 @@ class MLXMetalForward:
         if full:
             raise NotImplementedError("MLXMetalForward.hidden(full=True): the Metal forward reads its last layer at the "
                                       "readout rows only; use MLXForward (--mlx-forward basal)")
+        if ids.ndim != 2 or ids.shape[0] < 1 or ids.shape[1] < 1:
+            raise ValueError(f"MLXMetalForward.hidden expects 2D non-empty ids [B, S], got shape {tuple(ids.shape)}")
         if ro.ndim != 2 or ro.shape[1] != 1:
             raise NotImplementedError(f"MLXMetalForward.hidden reads one readout per row (ro [B, 1]), not ro of shape "
                                       f"{tuple(ro.shape)}; use hidden_flat() for several readouts per row")
+        if ro.shape[0] != ids.shape[0]:
+            raise ValueError(f"MLXMetalForward.hidden: ro has {ro.shape[0]} rows for {ids.shape[0]} prompt rows")
+        if pos is not None or mask is not None:
+            raise NotImplementedError("use hidden_flat() for packed/flat sequences")
+        S = int(ids.shape[1])
         ro_1d = ro[:, 0].astype(mx.int32)  # [B] readout index within each row
+        ro_1d = mx.where(ro_1d < 0, ro_1d + S, ro_1d)
+        if int(mx.min(ro_1d).item()) < 0 or int(mx.max(ro_1d).item()) >= S:
+            raise ValueError(f"MLXMetalForward.hidden: readout index out of range [0, {S})")
         if past is not None:
+            if len(past) != len(self.layers):
+                raise ValueError(f"MLXMetalForward.hidden: past has {len(past)} layers, expected {len(self.layers)}")
             return self._hidden_past_kv(ids, ro_1d, past)
-        if pos is None and mask is None:
-            return self._hidden_batched_causal(ids, ro_1d)
-        # Fallback for callers passing explicit pos/mask (e.g., direct unit tests calling .hidden)
-        raise NotImplementedError("use hidden_flat() for packed/flat sequences")
+        return self._hidden_batched_causal(ids, ro_1d)
 
     def _hidden_past_kv(self, ids: mx.array, ro_1d: mx.array, past):
         """B right-padded suffix rows [B, S] continuing shared `past` [1, Hkv, P, D].
@@ -308,12 +341,10 @@ class MLXMetalForward:
         # MLX picks its path by the queries per row, not by B * S: with B * S > 64 alone, 9-16 rows of up to 8 tokens
         # went to its unfused ops and lost precision (up to 0.2 in one layer's output against float64). Rows its vector
         # kernel reads (queries x query heads per KV head <= 32: every row of the 11B shape) keep it, and their bits.
-        ly0 = self.layers[0]
-        use_zerocopy = T <= 64 or (S <= 8 and S * ly0.H > 32 * ly0.Hkv)
         pos_1row = mx.arange(P, P + S, dtype=mx.int32)
         pos_flat = mx.broadcast_to(pos_1row[None, :], (B, S)).reshape(T)
         h = self.m.embed_tokens(ids).reshape(T, -1)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps)
+        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
         mask = "causal" if S > 1 else None
 
         for i in range(self.last):
@@ -321,6 +352,7 @@ class MLXMetalForward:
             qkv_raw, qkv_b = ly.proj_qkv(x)
             q, k, v = mk.qkv_rope(qkv_raw, pos_flat, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
             pk, pv = past[i]
+            use_zerocopy = T <= 64 or (S <= 8 and S * ly.H > 32 * ly.Hkv)
             if use_zerocopy:
                 o = ma.past_kv_attn(
                     q.reshape(B, S, ly.H, ly.D),
@@ -373,13 +405,22 @@ class MLXMetalForward:
         T = B * S
         pos_flat = mx.broadcast_to(mx.arange(S, dtype=mx.int32)[None, :], (B, S)).reshape(T)
         h = self.m.embed_tokens(ids).reshape(T, -1)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps)
+        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
         mask = "causal" if S > 1 else None
 
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            if B == 1:
+            if qkv_raw.dtype != mx.float32 and S <= 8 and S * ly.H > 32 * ly.Hkv:
+                q, k, v = mk.qkv_rope(qkv_raw, pos_flat, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
+                empty_kv = mx.zeros((1, ly.Hkv, 0, ly.D), dtype=q.dtype)
+                o_2d = ma.past_kv_attn(
+                    q.reshape(B, S, ly.H, ly.D),
+                    k.reshape(B, S, ly.Hkv, ly.D),
+                    v.reshape(B, S, ly.Hkv, ly.D),
+                    empty_kv, empty_kv, ly.scale,
+                ).reshape(T, ly.H * ly.D)
+            elif B == 1:
                 q, k, v = mk.qkv_rope(qkv_raw, pos_flat, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
                 o = scaled_dot_product_attention(q, k, v, cache=None, scale=ly.scale, mask=mask)
                 o_2d = o[0].transpose(1, 0, 2).reshape(T, ly.H * ly.D)
@@ -442,7 +483,7 @@ class MLXMetalForward:
         T = int(ids.shape[0])
         R = int(ro_idx.shape[0])
         h = self.m.embed_tokens(ids)  # [T, D_model]
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps)
+        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
 
         use_steel_flat = (T <= self.STEEL_FLAT_TOKENS)
         flat_mask = None
@@ -513,7 +554,7 @@ class MLXMetalForward:
         L = int(ids.shape[0])
         pos = mx.arange(L, dtype=mx.int32)
         h = self.m.embed_tokens(ids)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps)
+        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
 
         for i in range(self.last):
             ly = self.layers[i]
