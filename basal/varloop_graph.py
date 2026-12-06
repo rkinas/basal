@@ -1307,13 +1307,14 @@ def _riccati_step(h_cand, h_prev, d_prev, eps=1e-6, rho: float = 0.0):
     n_cur = df.norm(dim=-1, keepdim=True)
     cap = rho * n_prev
     sc = torch.where(n_prev > 1e-6, (cap / n_cur.clamp_min(1e-6)).clamp(max=1.0), torch.ones_like(n_cur))
-    if float(sc.min().item()) >= 0.999999:
-        return h_cand, df
+    # (token by token: a token within its cap keeps its candidate, whatever the other tokens and rows of the batch do;
+    # no host read, so a captured CUDA graph can run it)
+    keep = sc >= 0.999999
     mixed = h_prev.float() + df * sc
     r_ref = h_cand.float().pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
     r_mix = mixed.pow(2).mean(dim=-1, keepdim=True).add(eps).sqrt()
-    out = (mixed * (r_ref / r_mix)).to(h_cand.dtype)
-    return out, (out.float() - h_prev.float())
+    out = torch.where(keep, h_cand.float(), mixed * (r_ref / r_mix)).to(h_cand.dtype)
+    return out, torch.where(keep, df, out.float() - h_prev.float())
 
 
 def _taps_ws_damp(h_c_new, h_b2_new, h_c_prev, h_b2_prev, d_prev, pass_idx, eta3: float = 0.45, eta4: float = 0.30):

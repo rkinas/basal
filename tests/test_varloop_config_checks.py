@@ -613,3 +613,25 @@ def test_a_coda_longer_than_the_core_is_refused_where_its_shared_slots_differ_in
         vf = VarLoopForward(model, md, num_passes=T, exit_tau=0.0)
         _, whole = vf.forward_batch(toks, lids, two_way=False)
         assert torch.allclose(torch.tensor(vf._run_soam_group(toks, lids)), torch.tensor(whole), atol=1e-5)
+
+
+def test_riccati_step_reads_nothing_on_the_host_and_settles_each_token_alone(monkeypatch):
+    """VARLOOP_RICCATI_RHO's step read the batch's smallest scale on the host (.item(), which a captured CUDA graph
+    cannot run: GraphBackend captures a looped Gemma 4 model's shared-prompt forwards) and branched on it for the whole
+    batch, so a token within its cap went through the mixing (equal up to rounding) whenever any token of any row was
+    past its cap. It now settles each token by its own scale, on the device."""
+    gen = torch.Generator().manual_seed(4)
+    h_prev = torch.randn(2, 5, 16, generator=gen)
+    d_prev = torch.randn(2, 5, 16, generator=gen) * 0.1
+    h_cand = h_prev + torch.randn(2, 5, 16, generator=gen) * 0.01  # (row 0: within its cap)
+    h_cand[1] = h_prev[1] + torch.randn(5, 16, generator=gen) * 5.0  # (row 1: far past it)
+
+    def no_host_read(self):
+        raise AssertionError("a host read in the Riccati step")
+    monkeypatch.setattr(torch.Tensor, "item", no_host_read)
+    out, d = vg._riccati_step(h_cand, h_prev, d_prev, rho=1.0)
+    alone, d_alone = vg._riccati_step(h_cand[:1], h_prev[:1], d_prev[:1], rho=1.0)
+    monkeypatch.undo()
+    assert torch.equal(out[0], h_cand[0]) and torch.equal(alone[0], h_cand[0])
+    assert torch.equal(d[0], d_alone[0]) and torch.equal(d[0], h_cand[0] - h_prev[0])
+    assert not torch.equal(out[1], h_cand[1])  # (row 1 is damped, as before)

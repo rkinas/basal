@@ -341,3 +341,26 @@ def test_varloop_attention_fallback_keeps_the_sliding_window(tmp_path, d):
     o = g._attend(q, k, v, None, d ** -0.5, is_causal_plain=True, sliding_window=64)
     ref = _ref_attention(q, k, v, d ** -0.5, 64)
     assert (o.float() - ref).abs().max().item() < 2e-2
+
+
+def test_riccati_step_runs_in_a_captured_cuda_graph():
+    """VARLOOP_RICCATI_RHO's step read a scale on the host (.item()), which stream capture refuses; it now runs inside a
+    captured graph and replays to the eager result."""
+    from basal import varloop_graph as vg
+
+    gen = torch.Generator(device="cuda").manual_seed(4)
+    h_prev = torch.randn(2, 64, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+    d_prev = torch.randn(2, 64, 256, device="cuda", dtype=torch.float32, generator=gen) * 0.1
+    h_cand = h_prev + torch.randn(2, 64, 256, device="cuda", dtype=torch.bfloat16, generator=gen)
+    want = vg._riccati_step(h_cand, h_prev, d_prev, rho=0.5)
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        vg._riccati_step(h_cand, h_prev, d_prev, rho=0.5)
+    torch.cuda.current_stream().wait_stream(s)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        got = vg._riccati_step(h_cand, h_prev, d_prev, rho=0.5)
+    g.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
