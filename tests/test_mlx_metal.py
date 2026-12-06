@@ -720,3 +720,24 @@ def test_metal_start_up_holds_one_layers_merged_copy_at_a_time(quant):
     assert mx.get_peak_memory() - before < 2 * merged
     assert mx.get_active_memory() - before < merged / 4  # (the originals are views: nothing is held twice afterwards)
     assert mx.get_cache_memory() < merged / 4
+
+
+@pytest.mark.parametrize("D", [64, 128])
+@pytest.mark.parametrize("two_way", [False, True])
+def test_flat_soam_attn_gives_the_float_tile_bits_on_every_chip(monkeypatch, D, two_way):
+    """flat_soam_attn keeps the probabilities in float32 for P @ V: a bfloat16 call on a chip with bfloat simdgroup
+    tiles (M3 and later) equals bit for bit the same call with float tiles, which M1 / M2 run. Rounding P to bfloat
+    first gave other last bits by chip generation, and about a fifth of the elements were not correctly rounded."""
+    mx = pytest.importorskip("mlx.core")
+    from basal import mlx_attn_kernels as ma
+
+    grp_l, seg_l = _flat_layout(3, 300, 3, 96)
+    T = len(grp_l)
+    q, k, v = (mx.random.normal((T, h, D), key=kk).astype(mx.bfloat16)
+               for h, kk in zip((16, 2, 2), mx.random.split(mx.random.key(D), 3)))
+    grp, seg = mx.array(grp_l, dtype=mx.int32), mx.array(seg_l, dtype=mx.int32)
+    bb = ma.compute_block_bounds(grp_l, seg_l, two_way=two_way)
+    chip = ma.flat_soam_attn(q, k, v, grp, seg, bb, D ** -0.5, two_way=two_way)
+    monkeypatch.setattr(ma, "_mat_dtype", lambda dt: mx.float32)  # (the tiles of M1 / M2)
+    tiles_f32 = ma.flat_soam_attn(q, k, v, grp, seg, bb, D ** -0.5, two_way=two_way)
+    assert mx.array_equal(chip, tiles_f32).item()

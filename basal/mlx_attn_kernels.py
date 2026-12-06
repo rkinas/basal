@@ -91,10 +91,14 @@ _FLAT_SOAM_ATTN_SRC = r"""
     float scale = scale_arr[0];
 
     // Shared memory: KV_smem [32, D] in MAT_T (reused for Q load, K, V, and O output staging),
-    // S_smem [32, 32] float32, P_smem [32, 32] MAT_T, plus tiny metadata arrays.
+    // S_smem [32, 32] float32, P_smem [32, 32] float32, plus tiny metadata arrays.
+    // The probabilities P stay float32 for P @ V whatever MAT_T is: with bfloat tiles (M3 and later) they were
+    // rounded to bfloat first, so the same model gave other last bits than on M1 / M2 (float tiles), and about a
+    // fifth of the output elements were not the correctly rounded result. With float P @ V, bfloat tiles give the
+    // bits of float tiles (what M1 / M2 run), for 1-2% more time per call on an M4 Pro.
     threadgroup MAT_T KV_smem[BQ * D];
     threadgroup float S_smem[BQ * BK];
-    threadgroup MAT_T P_smem[BQ * BK];
+    threadgroup float P_smem[BQ * BK];
     threadgroup float Diag_smem[4 * 64]; // 8x8 diagonal tile per simdgroup (1 KB total)
     threadgroup int tg_gq[BQ];
     threadgroup int tg_sq[BQ];
@@ -134,6 +138,10 @@ _FLAT_SOAM_ATTN_SRC = r"""
 
     float m_i = -INFINITY;
     float l_i = 0.0f;
+    // The two elements of an 8x8 simdgroup matrix this lane holds: row v_fm, columns v_fn and v_fn + 1 (Apple's
+    // layout, as MLX's steel BaseMMAFrag). V tiles are loaded through them into float matrices (step 6).
+    const uint v_fm = ((lane / 4) & 4) + ((lane / 2) % 4);
+    const uint v_fn = ((lane / 4) & 2) * 2 + (lane % 2) * 2;
 
     // Quick summary of Q block for O(1) K-block skip & all-visible checks.
     int q_grp0 = tg_gq[0];
@@ -266,7 +274,7 @@ _FLAT_SOAM_ATTN_SRC = r"""
         float row_sum = 0.0f;
         for (uint j = 0; j < 8; ++j) {
             float p = (s_vals[j] > -INFINITY) ? metal::exp(s_vals[j] - m_new) : 0.0f;
-            P_smem[s_row_base + j] = MAT_T(p);
+            P_smem[s_row_base + j] = p;
             row_sum += p;
         }
         row_sum += simd_shuffle_xor(row_sum, 1);
@@ -304,13 +312,15 @@ _FLAT_SOAM_ATTN_SRC = r"""
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // 6. Accumulate O[8, D] += P[8, 32] @ V[32, D].
+        // 6. Accumulate O[8, D] += P[8, 32] @ V[32, D] in float tiles (V converted exactly from MAT_T).
         for (uint kt = 0; kt < 4; ++kt) {
-            simdgroup_matrix<MAT_T, 8, 8> P_reg;
+            simdgroup_matrix<float, 8, 8> P_reg;
             simdgroup_load(P_reg, P_smem + (sg * 8) * BK + kt * 8, BK);
             for (uint dt = 0; dt < D_TILES; ++dt) {
-                simdgroup_matrix<MAT_T, 8, 8> V_reg;
-                simdgroup_load(V_reg, KV_smem + (kt * 8) * D + dt * 8, D);
+                simdgroup_matrix<float, 8, 8> V_reg;
+                threadgroup const MAT_T* vp = KV_smem + (kt * 8 + v_fm) * D + dt * 8 + v_fn;
+                V_reg.thread_elements()[0] = float(vp[0]);
+                V_reg.thread_elements()[1] = float(vp[1]);
                 simdgroup_multiply_accumulate(O_reg[dt], P_reg, V_reg, O_reg[dt]);
             }
         }
