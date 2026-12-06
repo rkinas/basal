@@ -228,3 +228,21 @@ def test_the_ask_if_gates_are_read_once_per_request(ask, monkeypatch):
     out = ask(questions)
     assert len(calls) == 1
     assert out["answers"]["team"] is None and out["answers"]["tone"] is not None and out["usage"]["skipped"] == ["team"]
+
+
+def test_ask_if_names_a_numeric_choice_key_by_a_number_too_and_an_object_key_is_refused_with_a_message():
+    """A choice over the list [1, 2]: ask_if {"q1": [1]} was refused (only text was taken) though the answer's choice
+    is 1. A number names the key of the same JSON text, as "1" does; a number that is no key is refused with the keys
+    listed. An object or a list as an option key failed with "unhashable type: 'dict'"; the message now says to give
+    the description as {key: description}."""
+    from basal.server import ask_gates, to_items
+    choice = {"type": "choice", "instructions": "Which?", "criteria": [1, 2]}
+
+    def gates(ask_if):
+        questions = {"q1": choice, "q2": dict(noul(0.5), ask_if=ask_if)}
+        return ask_gates(questions, to_items("x", questions))
+    assert gates({"q1": [1]}) == gates({"q1": ["1"]}) == [("q2", {"q1": {1}})]
+    with pytest.raises(ValueError, match=r"ask_if values \['3'\] for 'q1' must be among \['1', '2'\]"):
+        gates({"q1": [3]})
+    with pytest.raises(ValueError, match=r"not an object or a list; give an option's description as criteria"):
+        to_items("x", {"q1": {"type": "choice", "instructions": "Which?", "criteria": [{}, "a"]}})

@@ -314,6 +314,9 @@ def listed_options(name, crit):
     Python (true and 1), which were merged without a word or written as one JSON key twice."""
     if any(isinstance(k, float) and not math.isfinite(k) for k in crit):
         raise RequestError(f"question {name!r}: an option key must be a string or a finite number")
+    if any(isinstance(k, (dict, list)) for k in crit):  # (it failed as "unhashable type: 'dict'")
+        raise RequestError(f"question {name!r}: an option key in a list must be a string or a number, not an object "
+                           "or a list; give an option's description as criteria {key: description}")
     out, texts = {}, {}
     for k in crit:
         text = k if isinstance(k, str) else json.dumps(k)  # (the key as the answer's JSON writes it)
@@ -771,7 +774,9 @@ def ask_gates(questions, qs):
             if x not in plain:
                 raise RequestError(f"question {name!r}: ask_if names {x!r}, not a choice, noul or score question")
             ids = answer_ids(plain[x])
-            vals = [("true" if v else "false") if isinstance(v, bool) else v for v in vals]
+            # (true / false: noul's answers; a number: a choice key or score level by its JSON text, as "1" names it)
+            vals = [("true" if v else "false") if isinstance(v, bool) else
+                    json.dumps(v) if isinstance(v, (int, float)) and math.isfinite(v) else v for v in vals]
             bad = [v for v in vals if not isinstance(v, str) or v not in ids]
             if bad:
                 raise RequestError(f"question {name!r}: ask_if values {bad} for {x!r} must be among {sorted(ids)}")
