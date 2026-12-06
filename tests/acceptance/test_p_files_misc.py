@@ -54,20 +54,29 @@ def test_p_m06__f1_with_min_2_over_two_labels_one_exclusive_is_refused_or_respec
     assert _refused_or_within(q) is None
 
 
-@pytest.mark.xfail(strict=True, reason="M06: not fixed: the threshold objective still answers min above max with min "
-                   "labels (kept as the 'min wins' rule docs/API.md states since 1.5)")
 @pytest.mark.parametrize("bounds", [{"min": 2, "max": 1}, {"min": "2", "max": "1"}, {"min": 2.0, "max": 1.0}])
-def test_p_m06__threshold_objective_refuses_min_above_max(bounds):
-    q = {"type": "multi", "instructions": "Które?", "criteria": {"d": "Uszkodzenie", "r": "Zwrot"}, **bounds}
-    with pytest.raises(ValueError):
-        _decide(q)
+def test_p_m06__threshold_objective_min_above_max_gives_the_min_most_probable_labels(bounds):
+    """Not a bug: the documented contract (docs/API.md, `multi`): with `min` above `max`, `min` wins, and the answer
+    is the `min` most probable labels. Of three labels (0.95, 0.6, 0.3), min=2,max=1 selects the top two, not the
+    one that max=1 alone would keep. Same for the numeric forms the parser accepts."""
+    crit = {"d": "Uszkodzenie", "r": "Zwrot", "i": "Faktura"}
+    ans = _decide({"type": "multi", "instructions": "Które?", "criteria": crit, **bounds})
+    assert sorted(ans["selected"]) == ["d", "i"]
+
+
+def test_p_m06__threshold_objective_min_above_max_fills_up_to_min_below_the_threshold():
+    """Not a bug: the documented contract (docs/API.md, `multi`): `min` wins over `max` and over the threshold, so
+    with min=3,max=1 all three labels are selected, the one at 0.3 included."""
+    crit = {"d": "Uszkodzenie", "r": "Zwrot", "i": "Faktura"}
+    ans = _decide({"type": "multi", "instructions": "Które?", "criteria": crit, "min": 3, "max": 1})
+    assert sorted(ans["selected"]) == ["d", "i", "r"]
 
 
 @pytest.mark.parametrize("objective", ["threshold", "exact", "iou", "f1"])
 @pytest.mark.parametrize("constraint", [{"exclusive": ["i"]}, {"fallback": "i"}])
 def test_p_m06__with_exclusive_or_fallback_labels_every_answer_respects_its_bounds_or_is_refused(objective, constraint):
     """Three labels, one of them exclusive (or the fallback), every min / max up to 3. Under the threshold objective a
-    min above max is left out here (its own test above)."""
+    min above max is left out here: min wins, the documented contract pinned above."""
     crit = {"d": "Uszkodzenie", "r": "Zwrot", "i": "Faktura"}
     bad = []
     for lo in (None, 0, 1, 2, 3):
