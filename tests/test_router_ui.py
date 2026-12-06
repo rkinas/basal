@@ -6,6 +6,7 @@ import re
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import httpx
 from starlette.testclient import TestClient
@@ -285,18 +286,42 @@ def test_page_escapes_what_a_replica_reports_and_counts_replicas_right():
 def test_a_new_key_with_each_request_does_not_read_every_replica_each_time(monkeypatch):
     """Each set of key headers had its own snapshot, so a client sending another key with each request (the router
     without --api-keys passes them on) had every replica read for each one; now at most RU.MEMO_KEYS sets of key
-    headers are read per MEMO_S, and one more answers 429 without a read."""
+    headers are read per MEMO_S, and one more is served the snapshot read without key headers, with no read of its
+    own."""
     monkeypatch.setattr(RU, "MEMO_S", 30.0)  # (however slow the machine, the snapshots below stay within one)
     asked = {}
     rt, ui = ui_router(ui={n: "key" for n in NAMES}, asked=asked)
     with TestClient(R.app(rt, poll_s=3600, ui=ui)) as c:
         asyncio.run(rt.poll())
         got = [c.get("/ui/state", headers={"X-API-Key": f"bsl_{i}"}) for i in range(RU.MEMO_KEYS + 3)]
-        assert [r.status_code for r in got] == [200] * RU.MEMO_KEYS + [429] * 3
-        assert got[-1].headers["retry-after"] == "1" and got[-1].json()["code"] == "UI_BUSY"
-        assert asked == {n: RU.MEMO_KEYS for n in NAMES}
+        assert [r.status_code for r in got] == [200] * (RU.MEMO_KEYS + 3)
+        assert [x["ui"] for x in got[-1].json()["replicas"]] == ["busy"] * 3
+        assert asked == {n: RU.MEMO_KEYS + 1 for n in NAMES}  # (the one read without key headers, shared)
         assert c.get("/ui/state", headers={"X-API-Key": "bsl_0"}).status_code == 200  # (its snapshot is still kept)
         monkeypatch.setattr(RU, "MEMO_S", 0.01)
         time.sleep(0.05)
-        assert c.get("/ui/state", headers={"X-API-Key": "bsl_new"}).status_code == 200
+        assert c.get("/ui/state", headers={"X-API-Key": "bsl_new"}).json()["replicas"][0]["ui"] == "key"
+        assert asked == {n: RU.MEMO_KEYS + 2 for n in NAMES}
+
+
+def test_new_keys_beyond_the_limit_lock_no_viewer_out(monkeypatch):
+    """Without the router's --api-keys anyone can send key headers: a client sending RU.MEMO_KEYS new sets of them
+    within MEMO_S had every other viewer of the page answered 429 (UI_BUSY). Now a viewer without key headers keeps
+    its own snapshot, and one whose key the limit leaves out gets the replicas read without key headers (once per
+    MEMO_S for all of them), a replica that asks for a key marked "busy" (the page then asks for no key); there are no
+    more replica reads than RU.MEMO_KEYS + 1 per MEMO_S."""
+    monkeypatch.setattr(RU, "MEMO_S", 30.0)
+    asked = {}
+    rt, ui = ui_router(ui={NAMES[0]: "key", NAMES[1]: "on", NAMES[2]: "on"}, asked=asked)
+    with TestClient(R.app(rt, poll_s=3600, ui=ui)) as c:
+        asyncio.run(rt.poll())
+        assert [c.get("/ui/state", headers={"X-API-Key": f"bsl_{i}"}).status_code
+                for i in range(RU.MEMO_KEYS)] == [200] * RU.MEMO_KEYS
+        plain = c.get("/ui/state")
+        assert plain.status_code == 200 and [x["ui"] for x in plain.json()["replicas"]] == ["key", "on", "on"]
+        for _ in range(3):
+            keyed = c.get("/ui/state", headers={"Authorization": f"Bearer {KEY}"})
+            assert keyed.status_code == 200 and [x["ui"] for x in keyed.json()["replicas"]] == ["busy", "on", "on"]
         assert asked == {n: RU.MEMO_KEYS + 1 for n in NAMES}
+    page = (Path(RU.__file__).parent / "router_ui.html").read_text(encoding="utf-8")
+    assert "busy: [" in page and "x.ui === 'busy'" in page

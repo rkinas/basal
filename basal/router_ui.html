@@ -680,11 +680,12 @@ pre.json{margin:0;padding:14px 16px;background:#0c121a;border:1px solid var(--li
   }
 
   const readyBadge = x => x.ready ? '<span class="badge">ready</span>' : '<span class="badge warn">not ready</span>';
-  const UI_TAG = {on: ['green', '--ui on'], off: ['', 'no --ui'], key: ['purple', 'key needed'], 'not ready': ['', 'no state'],
+  const UI_TAG = {on: ['green', '--ui on'], off: ['', 'no --ui'], key: ['purple', 'key needed'], busy: ['', 'busy'], 'not ready': ['', 'no state'],
                   unreachable: ['', 'unreachable'], error: ['', 'state error']};
   function why(x) {
     if (x.ui === 'off') return 'This replica runs without <code>--ui</code>: start it with <code>--ui on</code> (after <code>--</code> with <code>--gpus</code>) for its traffic, state cache and GPU panels. Above: what the router knows of it.';
     if (x.ui === 'key') return 'This replica was started with <code>--api-keys</code>: give the key (API key, top right) to see its panels. Above: what the router knows of it.';
+    if (x.ui === 'busy') return 'Many other keys asked for this page in the last second, so the router read this replica without your key, which it asks for: the next refresh tries again. Above: what the router knows of it.';
     if (x.ui === 'not ready') return 'Not ready: its <code>/health</code> does not answer 200 (starting, or down). It gets no requests until it does.';
     if (x.ui === 'unreachable') return `The router could not read its state (${esc(x.detail || 'no answer')}).`;
     return `Its state could not be read (${esc(x.detail == null ? 'error' : typeof x.detail === 'number' ? 'HTTP ' + x.detail : x.detail)}).`;

@@ -26,7 +26,8 @@ from .ui import versions as ui_versions
 DECISIONS = ("/v1/systemone", "/v1/basal", "/v1/decisions")  # the router's routes whose requests are recorded
 REPLICA_TIMEOUT = 2.0  # seconds a replica's GET /ui/state may take; then the page shows what the router knows
 MEMO_KEYS = 8  # snapshots kept, one per set of key headers (a viewer's key never reads another key's snapshot); also
-# the most snapshots built in MEMO_S: one more set of key headers waits for the next one (429), unread by the replicas
+# the most built in MEMO_S. One more set of key headers gets the snapshot read without key headers (RouterUI.shared),
+# which a viewer without them always has, outside this count: a client sending new key headers cannot lock one out
 KEEP = ("now", "started", "ready_at", "uptime", "status", "traffic", "cache", "telemetry")  # of a replica's state
 PACKAGES = ("starlette", "uvicorn", "httpx", "uvloop", "httptools")
 UI_BY_STATUS = {404: "off", 401: "key", 403: "key", 503: "not ready"}
@@ -81,6 +82,8 @@ class RouterUI:
         self.folded, self.seen = self.perf0, 0  # end time of the last request in the totals, and their count
         self.total, self.endpoints, self.codes, self.per = Hist(), {}, {}, {}
         self.memo, self.lock = {}, None  # {hash of the key headers: (perf_counter, bytes)}; asyncio.Lock at a read
+        self.plain = self.busy = None  # the snapshot read without key headers (perf_counter, bytes, replicas), and
+        # the same with "busy" for a replica that asks for a key (perf_counter, bytes): RouterUI.shared
         self.pools = {}
         for name, urls in router.pools.items():
             for u in urls:
@@ -148,11 +151,6 @@ class RouterUI:
 
         async def state(request):
             body = await self.state(key_headers(request.headers.raw))
-            if body is None:
-                return Response(json.dumps({"error": f"{MEMO_KEYS} snapshots for other keys were built within the last "
-                                                     f"{MEMO_S:g} s: try again in a second", "code": "UI_BUSY"}),
-                                status_code=429, media_type="application/json",
-                                headers={"Cache-Control": "no-store", "Retry-After": "1"})
             return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
         out = [Route(r.path, self.record(r.endpoint, r.path), methods=sorted(r.methods))
                if isinstance(r, Route) and r.path in DECISIONS else r for r in routes]
@@ -164,8 +162,12 @@ class RouterUI:
 
     async def state(self, keys):
         """GET /ui/state: the JSON snapshot, built at most once per MEMO_S for each set of key headers (the replicas'
-        parts depend on the key the page sent), and for at most MEMO_KEYS sets of them per MEMO_S; None for one more
-        (a client sending a new key with each request had every replica read each time)."""
+        parts depend on the key the page sent), and for at most MEMO_KEYS sets of them per MEMO_S (a client sending a
+        new key with each request had every replica read each time). Without key headers, or for one more set of them,
+        the snapshot read without key headers (shared), outside that count: the router passes on key headers it does
+        not check (without its --api-keys), so a client sending new ones had every other viewer answered 429."""
+        if not keys:
+            return await self.shared(False)
         mk = hashlib.sha256(repr(sorted(keys.items())).encode()).digest()
         hit = self.memo.get(mk)
         if hit is not None and time.perf_counter() - hit[0] < MEMO_S:
@@ -180,11 +182,33 @@ class RouterUI:
             for k in [k for k, (t, _) in self.memo.items() if now - t >= MEMO_S]:
                 del self.memo[k]
             if len(self.memo) >= MEMO_KEYS:
-                return None
+                return await self.shared(True, locked=True)
             reps = await asyncio.gather(*(self.replica(r, keys) for r in self.router.replicas))
             data = self.build(reps)
             self.memo[mk] = (time.perf_counter(), data)
             return data
+
+    async def shared(self, busy, locked=False):
+        """The snapshot read without key headers, at most once per MEMO_S: a viewer's without them (busy False), or
+        one more set of them than MEMO_KEYS allows (busy True), whose replicas that ask for a key are marked "busy"
+        (the page asks for no key for them: the next poll may read them with it). locked: the caller holds the lock."""
+        hit = self.plain
+        if not busy and not locked and hit is not None and time.perf_counter() - hit[0] < MEMO_S:
+            return hit[1]
+        if self.lock is None:
+            self.lock = asyncio.Lock()
+        if not locked:
+            async with self.lock:
+                return await self.shared(busy, True)
+        if self.plain is None or time.perf_counter() - self.plain[0] >= MEMO_S:
+            reps = await asyncio.gather(*(self.replica(r, {}) for r in self.router.replicas))
+            self.plain = (time.perf_counter(), self.build(reps), reps)
+        if not busy:
+            return self.plain[1]
+        if self.busy is None or self.busy[0] != self.plain[0]:
+            reps = [(st, "busy" if ui == "key" else ui, detail) for st, ui, detail in self.plain[2]]
+            self.busy = (self.plain[0], self.build(reps))
+        return self.busy[1]
 
     async def replica(self, url, keys):
         """(a replica's slimmed GET /ui/state or None, what its UI said: on, off, key, not ready, unreachable, error)."""
