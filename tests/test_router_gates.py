@@ -205,8 +205,7 @@ def test_an_ask_if_written_with_escapes_is_the_same_request():
 def test_a_question_whose_gate_fails_at_the_end_is_neither_listed_nor_counted_as_escalated_or_sent_back():
     """SF-H-14: the cascade and the fallback ran before ask_if was applied to the final answers, so a child that ends
     null was still listed in "cascade" and "fallback" and counted in /metrics as answered (by level 2, by the
-    fallback). It leaves the lists now and is not counted as answered; the fallback call made for it counts as
-    skipped."""
+    fallback). It leaves the lists now and is not counted, by a level or by the fallback."""
     asked = {}
     conf = {SMALL: {"p": 0.6, "c": 0.6}, MID: {"p": 0.1, "c": 0.62}}  # p: a, then b at level 2; c gated on p = a
     rt = R.Router([SMALL], transport=replica(conf, asked), escalate=[MID], below=0.8, fallback=dict(FB, below=0.7))
@@ -215,7 +214,7 @@ def test_a_question_whose_gate_fails_at_the_end_is_neither_listed_nor_counted_as
     assert out["cascade"]["escalated"] == ["p"]
     assert out["fallback"]["asked"] == [] and out["fallback"]["answered"] == []  # (p is 0.9 sure at level 2)
     assert rt.answered == {"first": 0, "escalated": 1} and rt.by_level == {1: 0, 2: 1}
-    assert rt.fallback_counts["skipped"] == 1 and rt.fallback_counts["answered"] == 0
+    assert sum(rt.fallback_counts.values()) == 0 and "skipped" not in rt.fallback_counts
 
 
 def test_metrics_of_an_ungated_cascade_are_counted_as_before():

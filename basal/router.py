@@ -418,8 +418,7 @@ def gates_pass(answers, ask):
 
 
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-# (skipped: the LLM answered a question whose ask_if then failed on the final answers, so the answer was not returned)
-FALLBACK_RESULTS = ("answered", "error", "timeout", "unparseable", "not_an_option", "skipped")
+FALLBACK_RESULTS = ("answered", "error", "timeout", "unparseable", "not_an_option")
 POLL_WAIT_S = 5.0  # basal-router starts serving after its first poll of --replicas, or after this many seconds
 RETRY_MIN_S = 1.0  # a fallback call is retried (once) only with at least this much of --fallback-timeout left
 FALLBACK_SYSTEM = ("You answer a question about a document. Read the document, then pick the one option that answers "
@@ -809,21 +808,22 @@ class Router:
         return status, content, ctype
 
     def _count(self, tally, content):
-        """/metrics' counts of a request's stages (tally: Router._stages'), for the answers returned (content: the
-        response; None: the request failed and returned none). A question whose ask_if failed on the final answers is
-        null: it is not counted as answered by a level, and a fallback call that answered it counts as skipped (the
-        call was made; its answer was not returned)."""
+        """/metrics' counts of a request's stages (tally: Router._stages'), once ask_if has decided which answers are
+        returned (content: the response; None: the request failed). A question whose ask_if failed on the final answers
+        (usage.skipped) is null and left out of the response's "cascade" and "fallback": it is not counted either, by
+        a level or by the fallback."""
         try:
-            final = json.loads(content)["answers"] if content is not None else {}
-        except (ValueError, KeyError, TypeError):
-            final = {}
-        final = final if isinstance(final, dict) else {}
+            skipped = json.loads(content)["usage"].get("skipped") if content is not None else None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            skipped = None
+        skipped = set(skipped) if isinstance(skipped, list) and all(isinstance(q, str) for q in skipped) else set()
         for q, (by, lv) in tally["cascade"].items():
-            if final.get(q) is not None:
+            if q not in skipped:
                 self.answered[by] += 1
                 self.by_level[lv] += 1
         for q, result in tally["fallback"]:
-            self.fallback_counts["skipped" if result == "answered" and final.get(q) is None else result] += 1
+            if q not in skipped:
+                self.fallback_counts[result] += 1
 
     async def _stages(self, path, req, content, headers, key, tally=None):
         """The first replica's response (content) to the request req (parse_body) through the cascade, the blend and
