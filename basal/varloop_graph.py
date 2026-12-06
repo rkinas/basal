@@ -2755,9 +2755,11 @@ class VarLoopGemma4Graph:
                     w_idx, s_ro = _select_workset_indices(q_sal[idx_d], k_sal[idx_d], L_ws, w_suf, k_top, ro=ro[idx_d], twl=tw_d)
                 Mq = w_idx.shape[1]
                 D_ws = h0_ws.shape[-1]
-                ckv_d = [[ckv[c][0][idx_d].clone(), ckv[c][1][idx_d].clone()] for c in range(lc.n_core)]
-                f_hb2 = hb2_ws[idx_d].clone()
-                f_hc = hc1_ws[idx_d].clone()
+                # (the passes below write into these. Indexing by rows already copies; when every row continues, the
+                # pass-1 K/V are not read again, so the passes write into them, as the fixed-pass forward does)
+                ckv_d = ckv if n_d == B_ws else [[ckv[c][0][idx_d], ckv[c][1][idx_d]] for c in range(lc.n_core)]
+                f_hb2 = hb2_ws[idx_d]
+                f_hc = hc1_ws[idx_d]
                 need_d_buf = use_taps or rho > 0.0
                 f_d_prev = torch.zeros_like(f_hc, dtype=torch.float32) if need_d_buf else None
                 f_v1_ref = v1_ws[idx_d]

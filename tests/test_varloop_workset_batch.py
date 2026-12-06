@@ -345,3 +345,65 @@ def test_workset_salience_from_the_last_global_core_layer_in_either_block(tmp_pa
     h = g_fixed.forward(ids, ro=ro)[:, 0]
     assert captured == [last, last] and len(spy.take()) == T - 1
     assert torch.isfinite(p).all() and torch.isfinite(h).all()
+
+
+# -- the working-set passes copy each row's pass-1 K/V at most once ---------------------------------------------------
+
+@pytest.mark.parametrize("T", [2, 3])
+@pytest.mark.parametrize("case", ["every row continues", "one row exits"])
+def test_workset_passes_copy_the_pass1_kv_at_most_once(tmp_path, monkeypatch, case, T):
+    """The early-exit forward's working-set passes write the selected tokens' K/V into a copy of the continuing rows'
+    pass-1 K/V. Indexing by rows already copies, and the copy was cloned again; when every row continues, the pass-1
+    K/V are not read again and the passes now write into them. (On a 4-row batch of 1,500 to 2,048 tokens of this tiny
+    model, the K/V copied went from 25.2 MB to none when every row continued, and from 18.9 MB to 9.4 MB when one row
+    exited; the answers, the pass counts and the hidden states stayed identical bit for bit.)"""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    _write_tiny_v6_controller(md, D=64)
+    # (a gate that reads the hidden state: with this seed and bias, row 0 continues and row 1 exits)
+    _write_tiny_core_gate(md, D=64, bias_logit=-3.0 if case == "every row continues" else -1.8, non_constant=True,
+                          seed=3)
+    g = _graph(md, model, T)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    pass1_kv, ws_kv = [], []
+    real_p1, real_ws = g._layer_step_pass1_cache, g._layer_step_workset
+
+    def pass1(phys, h, rope, masks, slot, **k):
+        out = real_p1(phys, h, rope, masks, slot, **k)
+        pass1_kv.extend(slot)
+        return out
+
+    def workset(phys, sh, rope, pos, twl, slot, *a, **k):
+        ws_kv.extend(slot)
+        return real_ws(phys, sh, rope, pos, twl, slot, *a, **k)
+    monkeypatch.setattr(g, "_layer_step_pass1_cache", pass1)
+    monkeypatch.setattr(g, "_layer_step_workset", workset)
+
+    class Clones(TorchDispatchMode):
+        n = 0
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func.overloadpacket.__name__ == "clone" and args[0].dim() == 4:
+                Clones.n += 1
+            return func(*args, **(kwargs or {}))
+
+    gen = torch.Generator().manual_seed(8)
+    ids, ro, twl = _batch([torch.randint(1, 100, (n,), generator=gen).tolist() for n in (20, 18)])
+    with Clones():
+        _, p, passes = g.forward_with_exit(ids, ro, readout, [LIDS] * 2, twl=twl)
+    assert g.last_exit_stats["mode"] == "core_gate_workset"
+    assert passes.tolist() == ([T, T] if case == "every row continues" else [T, 1])
+    assert Clones.n == 0  # (no K/V buffer, nor anything else of four dimensions, cloned)
+    n_ws = len(ws_kv) // (T - 1)
+    for kv in ws_kv[:n_ws]:
+        same = any(kv is t for t in pass1_kv)
+        assert same == (case == "every row continues")
+        if not same:
+            assert kv.shape[0] == 1 and all(kv.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
+                                            for t in pass1_kv)
+    assert torch.isfinite(p).all()
