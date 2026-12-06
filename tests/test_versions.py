@@ -239,3 +239,44 @@ def test_the_packages_carry_keywords_and_classifiers():
         assert {floor, "3.10", "3.13"} <= versions, (path, versions)
     package = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))
     assert package["keywords"] and all(isinstance(k, str) and k for k in package["keywords"])
+
+
+def test_ci_runs_the_suite_on_the_torch_floor_the_image_installs():
+    """pyproject.toml accepts torch from 2.11 and the image installs 2.11.0, while test-linux runs uv.lock's torch only.
+    A CI job runs the whole CPU suite on that floor: the CPU build of the image's torch, on the image's Python, with
+    uv.lock's other versions, and checks before the suite that no later install replaced it."""
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    floor = re.search(r'^  "torch>=(\d+\.\d+),', pyproject, re.M)[1]
+    docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+    image = re.search(r"uv pip install torch==(\d+\.\d+\.\d+) ", docker)[1]
+    image_python = re.search(r"uv venv --python (3\.\d+) ", docker)[1]
+    assert image == f"{floor}.0", (floor, image)
+    job = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))["jobs"]["test-torch-floor"]
+    steps = job["steps"]
+    setup = next(s for s in steps if str(s.get("uses", "")).startswith("astral-sh/setup-uv@"))
+    assert setup["with"]["python-version"] == image_python
+    runs = [str(s.get("run", "")) for s in steps]
+    at = lambda needle: next(i for i, r in enumerate(runs) if needle in r)  # noqa: E731
+    install = at(f"uv pip install torch=={image} ")
+    assert "--index-url https://download.pytorch.org/whl/cpu" in runs[install]
+    assert at("uv export --locked --extra test") < install < at("uv pip install -r deps.txt") < at("pytest")
+    assert at("uv pip install -r deps.txt") < at(f"assert v == '{image}+cpu'") < at("pytest")
+    assert "torch==" in runs[at("deps.txt")]  # (the grep that leaves uv.lock's torch out of the other versions)
+
+
+def test_the_install_guide_names_the_locked_vllm():
+    """docs/INSTALL.md said vLLM 0.31 while uv.lock held vLLM 0.30.0; the GPU runs used vLLM 0.31.0, which uv.lock now
+    holds. Every vLLM version the install guide names is uv.lock's."""
+    lock = re.search(r'^name = "vllm"\nversion = "(\d+\.\d+)\.', (ROOT / "uv.lock").read_text(encoding="utf-8"), re.M)[1]
+    named = set(re.findall(r"vLLM (\d+\.\d+)", (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")))
+    assert named == {lock}, (named, lock)
+
+
+def test_the_install_guide_names_the_exact_transformers_pin_and_an_environment_of_its_own():
+    """transformers is pinned exactly (pyproject.toml), so basal-engine cannot share an environment with a package that
+    needs another transformers. The install guide names the pin and says to install basal-engine in a fresh
+    environment."""
+    pin = re.search(r'^  "transformers==(\d+\.\d+\.\d+)",', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M)[1]
+    install = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
+    item = next((p for p in install.split("\n- ") if f"`transformers=={pin}`" in p), "")
+    assert re.search(r"\bfresh environment\b", " ".join(item.split())), item[:200]

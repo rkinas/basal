@@ -140,6 +140,10 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --por
 - **Use a fresh environment on cloud GPU images.** Their system Python often ships a `torchvision` built for another
   torch, which breaks `transformers` ("operator torchvision::nms does not exist"). The text models do not need
   torchvision (the `basal-engine[media]` extra for basal-omni installs it).
+- **An environment of basal's own.** basal-engine pins `transformers==5.17.0` exactly: the released answers are
+  byte-identical on that version, and a newer transformers is a release of its own, checked on GPUs first. A project
+  that needs another transformers cannot share basal's environment, so install basal-engine in a fresh environment, as
+  above, and reach it over HTTP: the Python client (basal-sdk) needs no transformers.
 - The first start in mode `fast` compiles the model and captures CUDA graphs (several minutes); `--mode
   fast-nocompile` starts in seconds. The compiled code is cached in `~/.cache/basal/torchinductor` (set
   `TORCHINDUCTOR_CACHE_DIR` to put it elsewhere), so later starts, after a reboot too, skip most of the compiling;

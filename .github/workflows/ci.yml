@@ -55,6 +55,27 @@ jobs:
       - run: uv pip install --no-deps -e .
       - run: uv run --no-sync pytest -q -n 2 --dist loadfile  # whole files per worker: module fixtures load once
 
+  test-torch-floor:  # the oldest torch pyproject.toml accepts, the one the image installs (Dockerfile: torch 2.11.0 on
+    # Python 3.12), in its CPU build, with uv.lock's other versions: test-linux runs uv.lock's torch only
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.10.9"
+          python-version: "3.12"
+      - run: uv venv
+      - run: uv export --locked --extra test --no-emit-project --no-hashes -o locked.txt
+      - run: uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: grep -v -E '^(nvidia-|cuda-|triton==|torch==)' locked.txt > deps.txt && uv pip install -r deps.txt
+      - run: uv pip install --no-deps -e .
+      # nothing installed after it replaced the floor
+      - run: uv run --no-sync python -c "import torch; v = torch.__version__; assert v == '2.11.0+cpu', v"
+      - run: uv run --no-sync pytest -q -n 2 --dist loadfile
+
   wheel:  # the wheels an install builds (uv build: the sdist, then the wheel from it) hold the whole packages: basal-engine
     # and its Python client, basal-sdk (clients/python)
     runs-on: ubuntu-latest
