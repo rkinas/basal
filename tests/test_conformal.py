@@ -172,8 +172,8 @@ def test_a_level_too_small_for_the_count_takes_the_largest_p_gold_not_the_smalle
 
 
 def test_the_count_a_level_needs_is_found_without_a_loop_of_one_over_one_minus_level():
-    """conformal_needed counted n up from 1: a level of 1 - 1e-7 took 10^7 steps, 1 - 1e-9 minutes. The search starts
-    just below level / (1 - level), with the same result."""
+    """conformal_needed counted n up from 1: a level of 1 - 1e-7 took 10^7 steps, 1 - 1e-9 minutes. A bisection finds
+    the same n (the condition only turns true as n grows), also where rounding decides it, close to 1."""
     import math
     import time
 
@@ -186,7 +186,16 @@ def test_the_count_a_level_needs_is_found_without_a_loop_of_one_over_one_minus_l
         assert conformal_needed(level) == counted(level), level
     t = time.perf_counter()
     assert conformal_needed(1 - 1e-6) == 999_999
+    assert time.perf_counter() - t < 0.1  # (the count up fails here, before the levels below would take minutes)
+    for level in (1 - 1e-9, 1 - 1e-12, 1 - 1e-15):  # the fewest: enough at n, not at n - 1
+
+        def enough(n):
+            return math.ceil(round((n + 1) * level, 9)) <= n
+        n = conformal_needed(level)
+        assert enough(n) and not enough(n - 1), level
     assert time.perf_counter() - t < 0.1
+    with pytest.raises(ValueError, match="below 1"):  # (no count is enough: the loop went on for ever)
+        conformal_needed(1.0)
 
 
 @pytest.mark.parametrize("levels", ["1e-9", "0.999999999", "0.9,1e-7"])

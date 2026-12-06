@@ -1186,14 +1186,22 @@ def conformal_p_min(p_gold, level):
 
 
 def conformal_needed(level):
-    """The fewest decisions of a type that give a coverage level a p_min (ceil((n + 1) level) <= n). The search starts
-    a few below level / (1 - level), where (n + 1) level - n = level - n (1 - level) is still above 2 (1 - level) and
-    so the condition still fails: the same n as counting up from 1, without a loop of about 1 / (1 - level) steps
-    (a level of 1 - 1e-9 took minutes)."""
-    n = max(1, math.floor(level / (1 - level)) - 2)
-    while math.ceil(round((n + 1) * level, 9)) > n:
-        n += 1
-    return n
+    """The fewest decisions of a type that give a coverage level a p_min (ceil((n + 1) level) <= n). The condition only
+    turns true as n grows (the margin (n + 1) level - n falls, and the rounding never moves it back), so a bisection
+    finds the n that counting up from 1 found, in at most about 2 log2(n) steps instead of a loop of about
+    1 / (1 - level) (a level of 1 - 1e-9 took minutes)."""
+    if level >= 1:  # (no n is enough: the count went on for ever)
+        raise ValueError(f"coverage level {level}: below 1")
+
+    def enough(n):
+        return math.ceil(round((n + 1) * level, 9)) <= n
+    lo, hi = 0, 1  # (lo: no n checked yet; the answer is the fewest n >= 1 that is enough)
+    while not enough(hi):
+        lo, hi = hi, 2 * hi
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (lo, mid) if enough(mid) else (mid, hi)
+    return hi
 
 
 def set_gate(rows, probs, p_min):
