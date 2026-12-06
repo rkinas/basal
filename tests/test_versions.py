@@ -205,6 +205,27 @@ def test_the_release_publishes_only_a_checked_tag_on_main():
         assert "check" in ([needs] if isinstance(needs, str) else needs), name
 
 
+
+def test_npm_publishes_by_trusted_publishing_with_the_token_as_its_fallback():
+    """release.yml's npm job: trusted publishing (OIDC) needs npm 11.5.1 or later on Node 22.14 or later, and Node 22
+    ships npm 10, so the job installs an exact npm after setup-node and before it publishes. It keeps id-token: write
+    (the OIDC token), the pypi environment (the trusted publisher names it), --provenance, and the NPM_TOKEN secret as
+    NODE_AUTH_TOKEN, which npm falls back to while no trusted publisher is set up on npmjs.com."""
+    jobs = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))["jobs"]
+    npm = jobs["npm"]
+    assert npm["permissions"] == {"id-token": "write"} and npm["environment"]["name"] == "pypi"
+    steps = npm["steps"]
+    setup = [i for i, s in enumerate(steps) if s.get("uses", "").startswith("actions/setup-node@")]
+    pin = [(i, m) for i, s in enumerate(steps) if (m := re.fullmatch(r"npm install -g npm@(\d+)\.(\d+)\.(\d+)",
+                                                                     s.get("run", "")))]
+    publish = [i for i, s in enumerate(steps) if "npm publish " in s.get("run", "")]
+    assert len(setup) == len(pin) == len(publish) == 1, (setup, pin, publish)
+    assert setup[0] < pin[0][0] < publish[0]
+    assert tuple(int(x) for x in pin[0][1].groups()) >= (11, 5, 1)
+    assert steps[setup[0]]["with"]["node-version"] == "22"  # (the latest 22.x: 22.14 or later)
+    run = steps[publish[0]]
+    assert "--provenance" in run["run"] and run["env"]["NODE_AUTH_TOKEN"] == "${{ secrets.NPM_TOKEN }}"
+
 def test_the_image_installs_the_measured_torch_within_the_package_s_range():
     """The image pins torch (and torchvision) to the version the release was measured on, from the CUDA 12.8 index,
     before basal, and checks after basal's install that nothing replaced it; that version is inside the range the

@@ -1,15 +1,18 @@
 name: Release
 
 # Publishes a release from its tag: basal-engine and basal-sdk to PyPI (trusted publishing, no token), basal-client to
-# npm (with provenance) and the basal-serve image to ghcr.io. It runs on a v3.* tag pushed to rkinas/basal, and by hand
-# (dry_run, on by default: every build and check, no upload). A final version's tag push uploads; a pre-release's
-# (3.0.0rc1) is built and checked only, and uploads only by hand on its tag with dry_run off. Nothing uploads from a
-# branch, a pull request or another repository, and every upload job waits in the `pypi` environment until one of its
-# reviewers approves it. Every job needs `check`: the whole CPU test suite on the tag's commit, the release text on a
-# final version's tag (scripts/check_release_text.py) and, for an upload, the tag's commit on main. No GPU job runs
-# here (CI has none): the CUDA and Metal kernel tests are not part of this gate.
+# npm (trusted publishing, with provenance; the NPM_TOKEN secret is its fallback for 3.0.5: see the npm job) and the
+# basal-serve image to ghcr.io. It runs on a v3.* tag pushed to rkinas/basal, and by hand (dry_run, on by default: every
+# build and check, no upload). A final version's tag push uploads; a pre-release's (3.0.0rc1) is built and checked only,
+# and uploads only by hand on its tag with dry_run off. Nothing uploads from a branch, a pull request or another
+# repository, and every upload job waits in the `pypi` environment until one of its reviewers approves it. Every job
+# needs `check`: the whole CPU test suite on the tag's commit, the release text on a final version's tag
+# (scripts/check_release_text.py) and, for an upload, the tag's commit on main. No GPU job runs here (CI has none): the
+# CUDA and Metal kernel tests are not part of this gate.
 # By hand, before a final version's tag (nothing here checks it):
 #   - Private vulnerability reporting is on (Settings → Code security), as SECURITY.md says.
+#   - npm: basal-client's trusted publisher is set on npmjs.com (see the npm job); after the first tokenless publish,
+#     delete the NPM_TOKEN secret and the job's NODE_AUTH_TOKEN line.
 on:
   push:
     tags: ["v3.*"]
@@ -185,6 +188,11 @@ jobs:
           if-no-files-found: error
 
   npm:
+    # trusted publishing (OIDC): npm 11.5.1 or later on Node 22.14 or later, with the job's id-token. One-time setting
+    # on npmjs.com: basal-client -> Settings -> Trusted publisher -> GitHub Actions, repository rkinas/basal, workflow
+    # release.yml, environment pypi. npm then uses the OIDC token and falls back to NODE_AUTH_TOKEN (the NPM_TOKEN
+    # secret) without that setting. After the first publish without the token, delete the NPM_TOKEN secret and the
+    # NODE_AUTH_TOKEN line below.
     needs: [check, npm-build]
     if: needs.check.outputs.upload == 'true'
     runs-on: ubuntu-latest
@@ -193,18 +201,19 @@ jobs:
       name: pypi
       url: https://www.npmjs.com/package/basal-client/v/${{ needs.check.outputs.version }}
     permissions:
-      id-token: write  # npm provenance
+      id-token: write  # npm trusted publishing (OIDC) and provenance
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
         with:
           node-version: "22"
           registry-url: https://registry.npmjs.org
+      - run: npm install -g npm@11.21.3  # trusted publishing needs npm 11.5.1 or later; Node 22 ships npm 10
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
         with:
           name: npm-package
       - name: npm publish, skipped when the registry has this version already (a run again after a partial failure)
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}  # the fallback: remove after the first publish without it
           DIST_TAG: ${{ needs.check.outputs.prerelease == 'true' && 'next' || 'latest' }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
