@@ -211,3 +211,26 @@ def test_a_request_admitted_to_read_keeps_its_place_until_it_is_served():
     assert a.status_code == 200 and b.status_code == 503 and b.json()["code"] == "OVERLOADED"
     assert bad.status_code == 400 and after.status_code == 200
     assert srv.reading == 0 and srv.in_flight == 0
+
+
+def test_a_timeout_error_of_the_requests_own_work_is_not_reported_as_the_request_timeout():
+    """With --request-timeout, a TimeoutError raised inside the request (a call of its own that timed out) was taken
+    for the request's timeout: HTTP 504 "no answer within --request-timeout". It goes out as the server error it is
+    (500, its cause in the log); the request's own timeout still answers 504."""
+    import pytest
+
+    srv = AppServer(Counting())
+    srv.request_timeout = 30
+
+    async def own(body, *a, **k):
+        raise TimeoutError("the sidecar did not answer")
+    srv.decide = own
+    with pytest.raises(TimeoutError, match="the sidecar"):
+        asyncio.run(srv.serve(dict(BODY)))
+    assert srv.in_flight == 0
+
+    async def slow(body, *a, **k):
+        await asyncio.sleep(5)
+    srv.decide, srv.request_timeout = slow, 0.05
+    with pytest.raises(S.TimedOut, match="--request-timeout of 0.05 s"):
+        asyncio.run(srv.serve(dict(BODY)))

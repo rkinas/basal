@@ -383,6 +383,10 @@ class TimedOut(RuntimeError):
     code = "TIMEOUT"
 
 
+class _OwnTimeout(Exception):
+    """A TimeoutError raised by a request's own work, carried past Server.serve's --request-timeout (its cause)."""
+
+
 def branch_count(q):
     """What a question of a request costs before it is read: one branch per label of a multi question or a tool set
     ("multi": true), one for any other question (tasks and rank have limits of their own)."""
@@ -3138,8 +3142,16 @@ class Server:
             deciding = self.respond(body) if own else self.decide(body)
             if timeout is None:
                 return await deciding
+
+            async def guarded():  # (a TimeoutError of the request's own work is no --request-timeout: it goes out as
+                try:  # it came, a server error, not a 504)
+                    return await deciding
+                except (TimeoutError, asyncio.TimeoutError) as e:
+                    raise _OwnTimeout() from e
             try:
-                return await asyncio.wait_for(deciding, timeout)
+                return await asyncio.wait_for(guarded(), timeout)
+            except _OwnTimeout as e:
+                raise e.__cause__ from None
             except asyncio.TimeoutError:
                 raise TimedOut(f"no answer within this server's --request-timeout of {timeout:g} s") from None
         finally:
