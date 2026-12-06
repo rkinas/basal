@@ -235,3 +235,32 @@ def test_full_rows_and_tree_readouts_never_split(ops):
     _check(ops, PLAIN, _nhd(2, 4200, 12, 128), k, v, splitk=True)
     B, _, meta, ro = _rows_of("tree", 4200)
     _check(ops, PLAIN, _nhd(B, ro.shape[1], 12, 128), k, v, splitk=True, qi=ro, **meta)
+
+
+def test_a_head_size_the_kernels_cannot_tile_is_refused_by_name():
+    """Head sizes 48 / 80 / 96 / 112 passed the old check (a multiple of 16 up to 128) and failed to compile in Triton
+    (tl.arange needs a power of two); they are refused with the option to use instead."""
+    q = torch.zeros((1, 2, 4, 96), dtype=torch.bfloat16, device=DEV)
+    with pytest.raises(ValueError, match="--llama-graph off"):
+        llama_attn.attention(q, q[:, :1], q[:, :1])
+
+
+@pytest.mark.parametrize("fn", ["qkv_rope", "kv_rope", "q_rope"])
+def test_rope_kernels_take_a_table_shared_by_the_rows(fn):
+    """cos / sin of [1, L, D] (one table for every row, as the reference broadcasts it) with B > 1 rows: the kernels
+    read one table row per token and read past a [1, L, D] table; the wrappers expand it now, and a full [B, L, D]
+    table goes through unchanged."""
+    from basal import llama_kernels as lk
+    torch.manual_seed(0)
+    B, L, H, Hkv, D = 3, 7, 4, 2, 64
+    width = {"qkv_rope": (H + 2 * Hkv) * D, "kv_rope": 2 * Hkv * D, "q_rope": H * D}[fn]
+    x = torch.randn((B, L, width), dtype=torch.bfloat16, device=DEV)
+    ang = torch.randn((1, L, D), device=DEV)
+    cos, sin = ang.cos().bfloat16(), ang.sin().bfloat16()
+    args = {"qkv_rope": (H, Hkv, D), "kv_rope": (Hkv, D), "q_rope": (H, D)}[fn]
+    got = getattr(lk, fn)(x, cos, sin, *args)
+    want = getattr(lk, fn)(x.cpu(), cos.cpu(), sin.cpu(), *args)  # (the reference broadcasts)
+    full = getattr(lk, fn)(x, cos.expand(B, L, D).contiguous(), sin.expand(B, L, D).contiguous(), *args)
+    for g, w, f in zip(*(t if isinstance(t, tuple) else (t,) for t in (got, want, full))):
+        assert torch.allclose(g.float().cpu(), w.float(), atol=2e-2), (g.float().cpu() - w.float()).abs().max()
+        assert torch.equal(g, f)

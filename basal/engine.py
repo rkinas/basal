@@ -1454,6 +1454,27 @@ def is_llama_dir(model_dir):
     return isinstance(cfg, dict) and cfg.get("model_type") == "llama" and not cfg.get("sliding_window")
 
 
+LLAMA_GRAPH_HEADS = (16, 32, 64, 128)  # head sizes of LlamaGraph's Triton attention (tl.arange takes powers of two)
+
+
+def llama_graph_head_refused(model_dir, looped=False):
+    """Why LlamaGraph (--llama-graph on) or the looped Llama graph (looped) cannot run a Llama model's attention, from
+    its config.json, or None: the Triton kernels take head sizes LLAMA_GRAPH_HEADS only (96 or 80 failed to compile at
+    the first forward)."""
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        d = cfg.get("head_dim") or cfg["hidden_size"] // cfg["num_attention_heads"]
+    except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError, AttributeError):
+        return None  # (unknown: the model load reports what is wrong)
+    if d in LLAMA_GRAPH_HEADS:
+        return None
+    sizes = ", ".join(map(str, LLAMA_GRAPH_HEADS))
+    if looped:
+        return (f"a looped Llama model with head size {d}: the CUDA graph engine's Triton attention takes {sizes}; "
+                "serve it with --mode eager")
+    return f"--llama-graph on: head size {d}: its Triton attention takes {sizes}; serve it with --llama-graph off"
+
+
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
                           readout_layer="off", template="off", global_attn="flex", llama_graph="off"):
     """Why the CUDA graph engine cannot serve a two-way model (basal.json "two_way") with these settings, or None:
@@ -1605,6 +1626,10 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         if int8_refused():
             raise ValueError(int8_refused())
     gemma = gemma4_graph.is_gemma4_dir(model_dir)
+    if not gemma and (varloop_m or llama_graph == "on" and is_llama_dir(model_dir)):
+        why = llama_graph_head_refused(model_dir, looped=varloop_m)
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
     ckpt = modelopt_fp8(model_dir)
     if ckpt and (why := graph_fp8_refused(model_dir)):
         raise ValueError(why)

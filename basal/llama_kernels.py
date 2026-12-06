@@ -337,11 +337,18 @@ def add_rmsnorm_fp8(h, res, w, eps, xs):
     return ho, q
 
 
+def _rows(cos, sin, x):
+    """cos / sin [B or 1, L, D] as one row per token of x [B, L, ...]: the kernels read row b * L + l, so a table shared
+    by the rows ([1, L, D], which the reference broadcasts) is expanded (a no-op view when it has every row)."""
+    B, L = x.shape[:2]
+    return cos.expand(B, L, -1), sin.expand(B, L, -1)
+
+
 def qkv_rope(qkv, cos, sin, H, Hkv, D):
     """Merged QKV [B, L, (H + 2*Hkv)*D] -> rotated (q [B,L,H,D], k [B,L,Hkv,D], v [B,L,Hkv,D]) in NHD layout."""
     if qkv.is_cuda and D % 2 == 0 and (D & (D - 1)) == 0:
         prepare()
-        return torch.ops.basal.llama_qkv_rope(qkv, cos, sin, H, Hkv, D)
+        return torch.ops.basal.llama_qkv_rope(qkv, *_rows(cos, sin, qkv), H, Hkv, D)
     B, L, _ = qkv.shape
     q, k, v = qkv.split([H * D, Hkv * D, Hkv * D], -1)
     q = _rot_ref(q.view(B, L, H, D), cos[:, :, None], sin[:, :, None])
@@ -354,7 +361,7 @@ def kv_rope(kv, cos, sin, Hkv, D):
     """Merged KV [B, L, 2*Hkv*D] -> rotated (k [B,L,Hkv,D], v [B,L,Hkv,D]) in NHD layout."""
     if kv.is_cuda and D % 2 == 0 and (D & (D - 1)) == 0:
         prepare()
-        return torch.ops.basal.llama_kv_rope(kv, cos, sin, Hkv, D)
+        return torch.ops.basal.llama_kv_rope(kv, *_rows(cos, sin, kv), Hkv, D)
     B, L, _ = kv.shape
     k, v = kv.split([Hkv * D, Hkv * D], -1)
     k = _rot_ref(k.view(B, L, Hkv, D), cos[:, :, None], sin[:, :, None])
@@ -366,7 +373,7 @@ def q_rope(q, cos, sin, H, D):
     """Q [B, L, H*D] -> rotated q [B, L, H, D] in NHD layout."""
     if q.is_cuda and D % 2 == 0 and (D & (D - 1)) == 0:
         prepare()
-        return torch.ops.basal.llama_q_rope(q, cos, sin, H, D)
+        return torch.ops.basal.llama_q_rope(q, *_rows(cos, sin, q), H, D)
     B, L, _ = q.shape
     return _rot_ref(q.view(B, L, H, D), cos[:, :, None], sin[:, :, None])
 

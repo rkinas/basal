@@ -224,8 +224,9 @@ def attention(q, k, v, scale=1.0, qi=None, pr=None, start=None, sb=None, anc=Non
         return reference(q, k, v, scale, **meta)
     prepare()
     D, group = q.shape[-1], q.shape[1] // k.shape[1]
-    if D % 16 or D > 128:
-        raise ValueError(f"basal::llama_attn: head_dim {D} (expected multiple of 16, <= 128)")
+    if D not in (16, 32, 64, 128):  # (tl.arange(0, D) in every kernel: a power of two)
+        raise ValueError(f"basal::llama_attn: head_dim {D} (expected 16, 32, 64 or 128); serve the model with "
+                         "--llama-graph off")
     if cfg is None:
         smem, major = device_properties(q.device)
         cfg = config("readout" if qi is not None else "rows", D, group, smem, q.dtype == torch.float32, major)

@@ -159,3 +159,26 @@ def test_a_lane_keeps_its_backends_one_forward():
     new = be._lane_copy()
     new.warm()
     assert new.one_forward == 500
+
+
+@pytest.mark.parametrize("d, ok", [(64, True), (128, True), (96, False), (80, False), (48, False)])
+def test_llama_graph_head_sizes_are_checked_before_the_weights(tmp_path, d, ok):
+    """LlamaGraph's Triton attention tiles head sizes 16 / 32 / 64 / 128 only; a Llama model with another (96, 80, 48,
+    112: multiples of 16 the old check let through) failed to compile at its first forward. --llama-graph on and a
+    looped Llama model (its graph shares those kernels) are refused from config.json now, naming what serves it."""
+    import json
+    from basal.engine import graph_options
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama", "hidden_size": 8 * d,
+                                                      "num_attention_heads": 8}))
+    graph_options(str(tmp_path))  # (the transformers forward takes any head size)
+    if ok:
+        graph_options(str(tmp_path), llama_graph="on")
+    else:
+        with pytest.raises(ValueError, match=f"head size {d}.*--llama-graph off"):
+            graph_options(str(tmp_path), llama_graph="on")
+    (tmp_path / "varloop.json").write_text("{}")
+    if ok:
+        graph_options(str(tmp_path))
+    else:
+        with pytest.raises(ValueError, match=f"looped Llama model with head size {d}.*--mode eager"):
+            graph_options(str(tmp_path))
