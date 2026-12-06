@@ -499,8 +499,12 @@ def fallback_parse(data, n):
         return None, None, "unparseable"
     if len(ans["answer"]) != 1 or ans["answer"] not in LETTERS[:n]:
         return None, None, "not_an_option"
-    entries = ((choice.get("logprobs") or {}).get("content") or []) if isinstance(choice, dict) else []
-    return LETTERS.index(ans["answer"]), _letter_probs(entries, ans["answer"], n) if entries else None, "answered"
+    try:  # (logprobs of another shape than OpenAI's: the answer kept without them, as one without logprobs)
+        entries = ((choice.get("logprobs") or {}).get("content") or []) if isinstance(choice, dict) else []
+        probs = _letter_probs(entries, ans["answer"], n) if entries else None
+    except (AttributeError, TypeError, ValueError, KeyError):
+        probs = None
+    return LETTERS.index(ans["answer"]), probs, "answered"
 
 
 KEY_HEADERS = ("authorization", "x-api-key")  # a client's API key, as basal-serve --api-keys reads it
@@ -835,7 +839,8 @@ class Router:
             tried.update(todo)
             sub = dict(req, questions=ungated(qs, todo))
             got = {}
-            st, c2, ct2 = await self._send(pool, path, json.dumps(sub).encode(), headers, key, relayed=got)
+            st, c2, ct2 = await self._send(pool, path, json.dumps(sub, ensure_ascii=False).encode(), headers, key,
+                                           relayed=got)
             if st != 200:
                 if relayed is not None:
                     relayed.update(got)
@@ -952,7 +957,7 @@ class Router:
             return content
         if not want:
             return content
-        sub = json.dumps(dict(req, questions=ungated(qs, want))).encode()
+        sub = json.dumps(dict(req, questions=ungated(qs, want)), ensure_ascii=False).encode()  # (UTF-8, as it came)
         outs = await asyncio.gather(*(self._send(pool, path, sub, headers, key) for pool, _ in self.blends))
         others = []
         for (_, w), (st, c, _) in zip(self.blends, outs):
@@ -1018,7 +1023,7 @@ class Router:
             if not low:
                 break
             sub = dict(req, questions=ungated(req["questions"], low))
-            st, c2, _ = await self._send(pool, path, json.dumps(sub).encode(), headers, key)
+            st, c2, _ = await self._send(pool, path, json.dumps(sub, ensure_ascii=False).encode(), headers, key)
             if st != 200:
                 break
             try:

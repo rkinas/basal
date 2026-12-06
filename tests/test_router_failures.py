@@ -117,3 +117,43 @@ def test_spawned_replicas_take_the_routers_body_limit(monkeypatch):
     R.spawn(["0"], 9100, ["--max-body-mb", "64"], 512.0)
     first, second = (" ".join(a) for a in argvs)
     assert "--max-body-mb 512" in first and "--max-body-mb 512" not in second and second.endswith("--max-body-mb 64")
+
+
+def test_a_cascade_request_goes_on_in_utf8_not_escaped(monkeypatch):
+    """--escalate, --blend and gated questions send the replica a request the router built again: it was written with
+    every non-ASCII character escaped (\\uXXXX), 2 to 3 times the bytes of a Polish or Cyrillic state, so a body the
+    router took could pass a level's --max-body-mb no more. It now goes on in UTF-8, as the client sent it."""
+    small, big, bodies = "http://small", "http://big", []
+
+    def handler(req):
+        base = f"{req.url.scheme}://{req.url.host}"
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        bodies.append((base, req.content))
+        conf = 0.55 if base == small else 0.9
+        return httpx.Response(200, json={"answers": {q: {"type": "choice", "choice": "a", "probabilities": {
+            "a": conf, "b": 1 - conf}} for q in json.loads(req.content)["questions"]}})
+    rt = R.Router([small], transport=httpx.MockTransport(handler), escalate=[big], below=0.8)
+    state = "Umowa zawarta w Łodzi. Договор подписан в Москве."
+    body = json.dumps({"state": state, "questions": {"q": {"type": "choice"}}}, ensure_ascii=False).encode()
+
+    async def go():
+        await rt.poll()
+        return await rt.forward("/v1/systemone", body, {"content-type": "application/json"})
+    assert asyncio.run(go())[0] == 200
+    sent = dict(bodies)[big]
+    assert b"\\u" not in sent and state.encode() in sent and len(sent) <= len(body)
+
+
+def test_a_fallback_answer_with_malformed_logprobs_is_kept_without_them():
+    """--fallback: logprobs of another shape than OpenAI's (a list, a token that is no text, alternatives that are no
+    objects) raised in the parser and the whole request answered 500. The answer is now kept, without probabilities,
+    as one without logprobs."""
+    content = json.dumps({"answer": "B"})
+    shapes = [[1, 2], {"content": [{"token": 7}]},
+              {"content": [{"token": '{"answer": "'}, {"token": "B", "logprob": -0.1, "top_logprobs": ["A"]}]},
+              {"content": [{"token": '{"answer": "'}, {"token": "B", "logprob": -0.1,
+                                                         "top_logprobs": [{"token": 5, "logprob": -1}]}]}]
+    for lp in shapes:
+        data = {"choices": [{"message": {"content": content}, "logprobs": lp}]}
+        assert R.fallback_parse(data, 2) == (1, None, "answered"), lp
