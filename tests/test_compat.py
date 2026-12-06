@@ -75,6 +75,73 @@ def test_ask_if_refusals(ask, questions, message):
         ask(questions)
 
 
+def _old_order(questions):
+    """ask_gates' order (and cycle) before it counted each question down: every layer rescanned every question."""
+    deps = {n: set(q.get("depends_on") or []) | set(q.get("ask_if") or {}) for n, q in questions.items()}
+    order, done = [], set()
+    while len(done) < len(deps):
+        ready = [n for n in deps if n not in done and deps[n] <= done]
+        if not ready:
+            return f"a cycle among {sorted(set(deps) - done)}"
+        done.update(ready)
+        order += [n for n in ready if questions[n].get("ask_if")]
+    return order
+
+
+def test_ask_if_order_and_cycles_are_as_before():
+    """The questions with an ask_if come in the same order as before (each after every question it names, layer by
+    layer in the request's order), and a cycle names the same questions."""
+    import random
+
+    from basal.prompt import RequestError
+    from basal.server import ask_gates, to_items
+    rnd = random.Random(0)
+    for trial in range(400):
+        n = rnd.randint(1, 12)
+        names = [f"q{i}" for i in rnd.sample(range(50), n)]
+        qs = {}
+        for i, name in enumerate(names):
+            q = noul(0.5)
+            pool = names if trial % 3 == 0 else names[:i]  # (a third may hold cycles)
+            pick = [x for x in pool if x != name and rnd.random() < 0.3]
+            if pick and rnd.random() < 0.7:
+                q["ask_if"] = {x: ["yes"] for x in pick[:2]}
+            if len(pick) > 2:
+                q["depends_on"] = pick[2:]
+            qs[name] = q
+        want = _old_order(qs)
+        try:
+            got = [name for name, _ in ask_gates(qs, to_items("", qs))]
+        except RequestError as e:
+            got = str(e).removeprefix("depends_on / ask_if: ")
+        assert got == want, qs
+
+
+def test_a_long_ask_if_chain_is_ordered_in_linear_time():
+    """4 096 questions, each gated on the one before (the --max-branches default): 16 times the chain takes far less
+    than 256 times as long (the layers rescanned every question: 0.4 s, twice per request, on the event loop)."""
+    import time
+
+    from basal.server import ask_gates, to_items
+
+    def chain(n):
+        qs = {"q0": noul(0.5)}
+        qs.update({f"q{i}": noul(0.5, ask_if={f"q{i - 1}": ["yes"]}) for i in range(1, n)})
+        return qs, to_items("", qs)
+
+    def best(qs, items, reps):
+        out = float("inf")
+        for _ in range(reps):
+            t = time.perf_counter()
+            ask_gates(qs, items)
+            out = min(out, time.perf_counter() - t)
+        return out
+    small, large = chain(256), chain(4096)
+    best(*small, 1)
+    ratio = best(*large, 2) / max(best(*small, 5), 1e-4)
+    assert ratio < 64, f"16 x the chain took {ratio:.0f} x as long"
+
+
 def test_images_alias():
     assert images_as_media(["data:image/png;base64,iVBO", {"content_type": "image/jpeg", "base64": "/9j/"}]) == [
         {"type": "image", "data": "data:image/png;base64,iVBO"}, {"type": "image", "data": "/9j/"}]

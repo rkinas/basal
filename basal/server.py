@@ -742,13 +742,26 @@ def ask_gates(questions, qs):
                 raise RequestError(f"question {name!r}: ask_if values {bad} for {x!r} must be among {sorted(ids)}")
             gates.setdefault(name, {})[x] = {ids[v] for v in vals}
         deps[name] = set(d) | set(ask)
-    order, done = [], set()
-    while len(done) < len(deps):
-        ready = [n for n in deps if n not in done and deps[n] <= done]
-        if not ready:
-            raise RequestError(f"depends_on / ask_if: a cycle among {sorted(set(deps) - done)}")
-        done.update(ready)
+    # In layers: every question whose names are all in earlier layers, in the request's order. Each question is
+    # counted down once per name it gives (rescanning every question per layer was quadratic in a chain of them).
+    index = {n: i for i, n in enumerate(deps)}
+    left, named_by = {n: len(ds) for n, ds in deps.items()}, {}
+    for n, ds in deps.items():
+        for x in ds:
+            named_by.setdefault(x, []).append(n)
+    order, done, ready = [], 0, [n for n in deps if not left[n]]
+    while ready:
+        done += len(ready)
         order += [(n, gates[n]) for n in ready if n in gates]
+        nxt = []
+        for x in ready:
+            for n in named_by.get(x, ()):
+                left[n] -= 1
+                if not left[n]:
+                    nxt.append(n)
+        ready = sorted(nxt, key=index.__getitem__)
+    if done < len(deps):
+        raise RequestError(f"depends_on / ask_if: a cycle among {sorted(n for n in deps if left[n])}")
     return order
 
 
