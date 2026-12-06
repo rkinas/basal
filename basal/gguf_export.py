@@ -353,8 +353,10 @@ def model_config(model_dir):
 
 def model_name(spec):
     """The model's name for the GGUF's general.name: the last part of a repo id or folder, the repository's name for
-    a folder in the Hugging Face cache (models--<org>--<name>/snapshots/<commit>)."""
-    m = re.search(r"models--[^/\\]+--([^/\\]+)[/\\]snapshots[/\\][^/\\]+[/\\]?$", str(spec))
+    a folder in the Hugging Face cache (models--<org>--<name>/snapshots/<commit>). A local folder is named by its
+    absolute path, so "." and ".." name the folder they are (their own name was empty)."""
+    spec = os.path.abspath(spec) if Path(spec).exists() else str(spec)
+    m = re.search(r"models--[^/\\]+--([^/\\]+)[/\\]snapshots[/\\][^/\\]+[/\\]?$", spec)
     return m.group(1) if m else Path(spec).name
 
 
@@ -367,6 +369,11 @@ def converter_args(converter, model_dir, name):
     args = ["--model-name", name]
     if any(model_config(model_dir).get(k) for k in MTP_KEYS):
         out = subprocess.run([sys.executable, str(converter), "--help"], capture_output=True, text=True)
+        if out.returncode != 0:  # (a converter that cannot start: its help has no flag either, but updating is no cure)
+            tail = (out.stderr or out.stdout).strip().splitlines()[-1:] or ["no output"]
+            raise ValueError(f"{converter} --help failed (exit {out.returncode}: {tail[0][:300]}); install the "
+                             "converter's requirements (llama.cpp's requirements/requirements-convert_hf_to_gguf.txt) "
+                             "in this Python environment")
         flag = next((f for f in NO_MTP_FLAGS if f in out.stdout), None)
         if flag is None:
             raise ValueError(f"{model_dir}/config.json declares multi-token prediction layers, which basal's checkpoints "

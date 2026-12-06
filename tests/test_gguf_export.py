@@ -315,6 +315,27 @@ def test_model_name_is_the_repository_not_the_snapshot_hash(spec, name):
     assert model_name(spec) == name
 
 
+def test_model_name_of_a_relative_folder_is_its_own_name(tmp_path, monkeypatch):
+    """"." and ".." named the model "" (Path(".").name): --model-name was then empty."""
+    (tmp_path / "my-finetune" / "sub").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path / "my-finetune")
+    assert model_name(".") == model_name("./") == "my-finetune"
+    monkeypatch.chdir(tmp_path / "my-finetune" / "sub")
+    assert model_name("..") == "my-finetune"
+
+
+def test_cli_names_the_crash_of_a_converter_that_cannot_start(tmp_path):
+    """A converter that crashes (a missing requirement of its own) has no --no-mtp in its help either: the message said
+    "update llama.cpp"; now it names the crash and the converter's requirements."""
+    model, llama = mtp_converter(tmp_path)
+    (llama / "convert_hf_to_gguf.py").write_text("import a_missing_requirement\n", encoding="utf-8")
+    with pytest.raises(SystemExit) as e:
+        main([str(model), str(tmp_path / "out.gguf"), "--llama-cpp", str(llama)])
+    msg = str(e.value.code)
+    assert "--help failed (exit 1: ModuleNotFoundError: No module named 'a_missing_requirement')" in msg
+    assert "requirements-convert_hf_to_gguf.txt" in msg and "update llama.cpp" not in msg
+
+
 SYSTEMONE = {"decision.type": ("string", "openjev"), "tokenizer.chat_template.systemone": ("string", "{{- state -}}"),
              "decision.temperature.choice.2": ("float32", 1.5), "decision.temperature.noul.2": ("float32", 2.25)}
 
