@@ -5056,9 +5056,13 @@ class Starting:
 
             def log_message(self, *_):
                 pass
-        ThreadingHTTPServer.allow_reuse_address = True
+        import socket
+
+        class Placeholder(ThreadingHTTPServer):  # (its own class: setting ThreadingHTTPServer's changed it everywhere)
+            # an IPv6 host (--host ::) too; HTTPServer already reuses the address
+            address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         try:
-            self.httpd = ThreadingHTTPServer((host, port), H)
+            self.httpd = Placeholder((host, port), H)
         except OSError as e:  # the port is taken: start without it (uvicorn reports the port when it binds)
             print(f"basal: warning: no 503 answers during start-up on port {port}: {e}", flush=True)
             self.httpd = None

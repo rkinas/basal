@@ -712,3 +712,36 @@ def test_independent_graph_backend_launch_locks():
     a._init_packing("cpu")
     b._init_packing("cpu")
     assert a._launch is not b._launch
+
+
+def test_the_start_up_placeholder_takes_an_ipv6_host_and_leaves_the_standard_library_alone():
+    """basal-serve's 503 placeholder while the model loads (Starting) bound IPv4 only, so --host :: or ::1 had none,
+    and it set ThreadingHTTPServer.allow_reuse_address for every user of the class in the process."""
+    import socket
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from basal.server import Starting
+    if not socket.has_ipv6:
+        pytest.skip("no IPv6 on this machine")
+    try:
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+    except OSError:
+        pytest.skip("no IPv6 loopback on this machine")
+    st = Starting("::1", 0)
+    try:
+        assert st.httpd is not None and "allow_reuse_address" not in vars(ThreadingHTTPServer)
+        port = st.httpd.server_address[1]
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with pytest.raises(urllib.error.HTTPError) as e:
+            opener.open(f"http://[::1]:{port}/health", timeout=10)
+        assert e.value.code == 503 and e.value.headers["Retry-After"] == "5"
+    finally:
+        st.stop()
+    st = Starting("127.0.0.1", 0)  # (IPv4 as before)
+    try:
+        assert st.httpd is not None and st.httpd.address_family == socket.AF_INET
+    finally:
+        st.stop()
