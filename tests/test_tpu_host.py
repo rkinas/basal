@@ -54,3 +54,20 @@ def test_safetensors_reader_refuses_a_truncated_or_damaged_file(tmp_path):
     _rewrite(p, raw, header=header)
     with pytest.raises(ValueError, match="tensor a .*truncated or damaged"):
         load_safetensors(p)
+
+
+@pytest.mark.parametrize("act", ["silu", None, "relu", "gelu"])
+def test_the_config_reader_refuses_an_activation_the_forward_does_not_run(tmp_path, act):
+    """The forward's MLP is SwiGLU (tpu_kernels.swiglu) whatever the config says: a Llama checkpoint with hidden_act
+    "relu" was read as SiLU. Now it is refused, naming --mode eager; "silu" (Llama's default when absent) is served."""
+    from basal.tpu import model_config
+    cfg = {"model_type": "llama", "num_hidden_layers": 2, "hidden_size": 32, "intermediate_size": 64,
+           "num_attention_heads": 4, "max_position_embeddings": 128}
+    if act:
+        cfg["hidden_act"] = act
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    if act in ("silu", None):
+        assert model_config(tmp_path)["ffn"] == 64
+    else:
+        with pytest.raises(ValueError, match=f"hidden_act {act!r}.*--mode eager"):
+            model_config(tmp_path)

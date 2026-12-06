@@ -49,6 +49,10 @@ def model_config(model_dir):
     cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     if cfg.get("model_type") != "llama":
         raise ValueError(f"TPU backend supports Llama-architecture checkpoints, got {cfg.get('model_type')!r}")
+    act = cfg.get("hidden_act", "silu")  # (transformers' LlamaConfig default)
+    if act != "silu":  # the forward's MLP is SwiGLU (tpu_kernels.swiglu): another activation would be read as SiLU
+        raise ValueError(f"TPU backend implements the SiLU-gated MLP (hidden_act 'silu'), got hidden_act {act!r}: "
+                         "serve this checkpoint with --mode eager")
     rope = cfg.get("rope_parameters") or {}
     if rope.get("rope_type", "default") != "default" or cfg.get("rope_scaling"):
         raise ValueError(f"TPU backend supports default RoPE only, got {rope or cfg.get('rope_scaling')}")
