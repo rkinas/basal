@@ -25,7 +25,8 @@ from .ui import versions as ui_versions
 
 DECISIONS = ("/v1/systemone", "/v1/basal", "/v1/decisions")  # the router's routes whose requests are recorded
 REPLICA_TIMEOUT = 2.0  # seconds a replica's GET /ui/state may take; then the page shows what the router knows
-MEMO_KEYS = 8  # snapshots kept, one per set of key headers (a viewer's key never reads another key's snapshot)
+MEMO_KEYS = 8  # snapshots kept, one per set of key headers (a viewer's key never reads another key's snapshot); also
+# the most snapshots built in MEMO_S: one more set of key headers waits for the next one (429), unread by the replicas
 KEEP = ("now", "started", "ready_at", "uptime", "status", "traffic", "cache", "telemetry")  # of a replica's state
 PACKAGES = ("starlette", "uvicorn", "httpx", "uvloop", "httptools")
 UI_BY_STATUS = {404: "off", 401: "key", 403: "key", 503: "not ready"}
@@ -147,6 +148,11 @@ class RouterUI:
 
         async def state(request):
             body = await self.state(key_headers(request.headers.raw))
+            if body is None:
+                return Response(json.dumps({"error": f"{MEMO_KEYS} snapshots for other keys were built within the last "
+                                                     f"{MEMO_S:g} s: try again in a second", "code": "UI_BUSY"}),
+                                status_code=429, media_type="application/json",
+                                headers={"Cache-Control": "no-store", "Retry-After": "1"})
             return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
         out = [Route(r.path, self.record(r.endpoint, r.path), methods=sorted(r.methods))
                if isinstance(r, Route) and r.path in DECISIONS else r for r in routes]
@@ -158,7 +164,8 @@ class RouterUI:
 
     async def state(self, keys):
         """GET /ui/state: the JSON snapshot, built at most once per MEMO_S for each set of key headers (the replicas'
-        parts depend on the key the page sent)."""
+        parts depend on the key the page sent), and for at most MEMO_KEYS sets of them per MEMO_S; None for one more
+        (a client sending a new key with each request had every replica read each time)."""
         mk = hashlib.sha256(repr(sorted(keys.items())).encode()).digest()
         hit = self.memo.get(mk)
         if hit is not None and time.perf_counter() - hit[0] < MEMO_S:
@@ -169,10 +176,13 @@ class RouterUI:
             hit = self.memo.get(mk)
             if hit is not None and time.perf_counter() - hit[0] < MEMO_S:
                 return hit[1]
+            now = time.perf_counter()
+            for k in [k for k, (t, _) in self.memo.items() if now - t >= MEMO_S]:
+                del self.memo[k]
+            if len(self.memo) >= MEMO_KEYS:
+                return None
             reps = await asyncio.gather(*(self.replica(r, keys) for r in self.router.replicas))
             data = self.build(reps)
-            if len(self.memo) >= MEMO_KEYS:
-                self.memo.clear()
             self.memo[mk] = (time.perf_counter(), data)
             return data
 

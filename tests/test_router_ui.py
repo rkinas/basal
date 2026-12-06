@@ -280,3 +280,23 @@ def test_page_escapes_what_a_replica_reports_and_counts_replicas_right():
     assert "esc(g.temp) + ' °C'" in page and "g.temp + ' °C'" not in page
     assert "replicas`]" not in page and "${rt.replicas} replica${rt.replicas === 1 ? '' : 's'}" in page
     assert "${reps.length} replica${reps.length === 1 ? '' : 's'} with --ui" in page
+
+
+def test_a_new_key_with_each_request_does_not_read_every_replica_each_time(monkeypatch):
+    """Each set of key headers had its own snapshot, so a client sending another key with each request (the router
+    without --api-keys passes them on) had every replica read for each one; now at most RU.MEMO_KEYS sets of key
+    headers are read per MEMO_S, and one more answers 429 without a read."""
+    monkeypatch.setattr(RU, "MEMO_S", 30.0)  # (however slow the machine, the snapshots below stay within one)
+    asked = {}
+    rt, ui = ui_router(ui={n: "key" for n in NAMES}, asked=asked)
+    with TestClient(R.app(rt, poll_s=3600, ui=ui)) as c:
+        asyncio.run(rt.poll())
+        got = [c.get("/ui/state", headers={"X-API-Key": f"bsl_{i}"}) for i in range(RU.MEMO_KEYS + 3)]
+        assert [r.status_code for r in got] == [200] * RU.MEMO_KEYS + [429] * 3
+        assert got[-1].headers["retry-after"] == "1" and got[-1].json()["code"] == "UI_BUSY"
+        assert asked == {n: RU.MEMO_KEYS for n in NAMES}
+        assert c.get("/ui/state", headers={"X-API-Key": "bsl_0"}).status_code == 200  # (its snapshot is still kept)
+        monkeypatch.setattr(RU, "MEMO_S", 0.01)
+        time.sleep(0.05)
+        assert c.get("/ui/state", headers={"X-API-Key": "bsl_new"}).status_code == 200
+        assert asked == {n: RU.MEMO_KEYS + 1 for n in NAMES}
