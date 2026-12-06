@@ -741,3 +741,24 @@ def test_flat_soam_attn_gives_the_float_tile_bits_on_every_chip(monkeypatch, D, 
     monkeypatch.setattr(ma, "_mat_dtype", lambda dt: mx.float32)  # (the tiles of M1 / M2)
     tiles_f32 = ma.flat_soam_attn(q, k, v, grp, seg, bb, D ** -0.5, two_way=two_way)
     assert mx.array_equal(chip, tiles_f32).item()
+
+
+def test_metal_forward_unmerged_fallback_matches_torch(tmp_path, monkeypatch):
+    """When the projections of a layer do not stack (_stacked returns None), the Metal forward runs Q, K, V, gate and
+    up as separate products (proj_qkv / proj_kv / swiglu_sep with both biases): its answers on single prompts, a
+    packed group and the 2-pass prefix path still match float32 transformers."""
+    pytest.importorskip("mlx.core")
+    from basal import mlx_metal
+
+    m = _tiny_llama(tmp_path, H=12, Hkv=2, D=64, bias=True)
+    monkeypatch.setattr(mlx_metal, "_stacked", lambda mods: None)
+    be = _stub(tmp_path, forward="metal")
+    assert be._metal and be.fwd.describe().endswith("qkv=sep, kv=sep, gate/up=sep)")
+    assert all(ly.qkv_proj is None and ly.kv_proj is None and ly.gu_proj is None for ly in be.fwd.layers)
+    state = list(range(10, 45)) * 2
+    toks = [state + [5, 6, 10, 11], state + [5, 6, 11, 10], state + [7, 8, 9, 10, 11, 12]]
+    lids = [[10, 11], [10, 11], [10, 11, 12]]
+    ref = _ref_probs(m, toks, lids)
+    for got in (be.run(toks, lids), be.run_shared([(toks, lids)])[0], be._group(toks, lids)):
+        for r, g in zip(ref, got):
+            assert max(abs(x - y) for x, y in zip(r, g)) < 1e-4
