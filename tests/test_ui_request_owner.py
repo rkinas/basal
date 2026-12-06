@@ -85,3 +85,21 @@ def test_two_keys_with_one_name_do_not_read_each_others_requests(tmp_path):
         return [await c.get("/ui/request/1", headers={"Authorization": f"Bearer {s}"}) for s in ("bsl_old", "bsl_new")]
     old, new = asyncio.run(on(srv, app, go))
     assert old.status_code == 200 and new.status_code == 403 and BODY["state"] not in new.text
+
+
+def test_a_kept_multipart_request_keeps_its_json_and_each_files_size_not_its_bytes():
+    """--ui full kept a multipart request's raw bytes, and GET /ui/request/<id> decoded its binary files as text on
+    the event loop (a ~160 MB upload froze the server and answered ~350 MB of JSON). It now keeps the request's JSON
+    with each file's type and size."""
+    srv, u, app = app_of(full=True)
+    png = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 40
+
+    async def go(c):
+        await c.post("/v1/systemone", files=[("request", (None, json.dumps(BODY), "application/json")),
+                                             ("media", ("a.png", png, "image/png"))])
+        return await c.get("/ui/request/1")
+    r = asyncio.run(on(srv, app, go))
+    assert r.status_code == 200
+    got = r.json()["request"]
+    assert got["state"] == BODY["state"] and got["media"] == [{"type": "image", "bytes": len(png)}]
+    assert len(r.content) < 4096 and "�" not in r.text and u.kept_bytes < 4096

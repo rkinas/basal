@@ -51,6 +51,18 @@ HEADERS = {  # the page: nothing from outside this server, never framed, no refe
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
 
 
+def without_media(body):
+    """A decision request's body (a multipart one, its files as base64) with each media item's data replaced by its
+    size in bytes."""
+    def item(m):
+        data = m.get("data") if isinstance(m, dict) else None
+        if not isinstance(data, str):
+            return m
+        return {**{k: v for k, v in m.items() if k != "data"}, "bytes": len(data) * 3 // 4 - data[-2:].count("=")}
+    media = body.get("media")
+    return {**body, "media": [item(m) for m in media]} if isinstance(media, list) else body
+
+
 def owner(key):
     """Who made a request, for the rule that only its key or an admin key sees it: the digest of its API key record
     (None without --api-keys). Not the key's name, which two keys may share (during a rotation, or "")."""
@@ -392,6 +404,7 @@ class UI:
         """handler with its request's metadata appended to the ring once it is answered: all the work --ui on adds to
         a request. The body was parsed by the handler (Starlette keeps it on the request); its text is not kept. --ui
         full: also a reference to that body and to the answer's bytes (no copy), under a request id."""
+        from .request import is_multipart
         ring, clock, bodies, ids = self.ring, time.perf_counter, self.bodies, self.ids
 
         async def recorded(request):
@@ -411,6 +424,10 @@ class UI:
             row = (t1, endpoint, response.status_code, t1 - t, *size(body), rid, owner(key))
             ring.append(row)
             raw, answer = getattr(request, "_body", None), getattr(response, "body", None)
+            if raw is not None and isinstance(body, dict) and is_multipart(request.headers.get("content-type", "")):
+                # a multipart request's files are binary: GET /ui/request/<id> decoded them as text on the event loop
+                # (a ~160 MB upload froze the server). Its JSON with each file's type and size is kept instead.
+                raw = json.dumps(without_media(body), ensure_ascii=False).encode("utf-8", "backslashreplace")
             n = len(raw or b"") + len(answer or b"")
             if len(bodies) == bodies.maxlen:
                 self.kept_bytes -= bodies[0][5]
