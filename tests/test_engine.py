@@ -507,3 +507,43 @@ def test_a_media_prompt_tokenised_with_special_tokens_has_one_bos_on_gemma4():
                                    add_generation_prompt=True, enable_thinking=False)
     ids = tok(text)["input_ids"]
     assert text.startswith(tok.bos_token) and ids[0] == tok.bos_token_id and ids.count(tok.bos_token_id) == 1
+    assert tok(text, add_special_tokens=False)["input_ids"] == ids  # (run_media passes it now: the same ids on Gemma 4)
+
+
+def test_a_media_prompt_has_one_bos_when_the_tokenizer_adds_one(tmp_path, monkeypatch):
+    """A media model whose tokenizer adds BOS itself (Gemma 3's: add_bos_token) got the rendered template, which starts
+    with BOS, tokenised with special tokens: two BOS. The processor gets add_special_tokens=False, as the text path's
+    tokenizer calls do."""
+    import json
+    from types import SimpleNamespace
+
+    import transformers
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from basal.engine import EagerBackend
+    m = LlamaForCausalLM(LlamaConfig(vocab_size=50, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+                                     num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=64))
+    m.save_pretrained(tmp_path)
+    cfg = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**cfg, "vision_config": {"hidden_size": 8}}))
+    tk = Tokenizer(models.WordLevel(vocab={f"t{i}": i for i in range(50)}, unk_token="t0"))
+    tk.pre_tokenizer = pre_tokenizers.Whitespace()
+    tok = PreTrainedTokenizerFast(tokenizer_object=tk, pad_token="t0", eos_token="t1", bos_token="t2")
+    tok.chat_template = "t2 {% for m in messages %}{{ m['content'] }}{% endfor %}"
+    tok.save_pretrained(tmp_path)
+    seen = []
+
+    class Proc:  # a Hugging Face processor's text side: the tokenizer, with its special tokens unless told otherwise
+        image_token_id, audio_token_id = 9, None
+
+        def __call__(self, text, images=None, images_kwargs=None, return_tensors=None, add_special_tokens=True):
+            ids = ([tok.bos_token_id] if add_special_tokens else []) + tok(text[0], add_special_tokens=False).input_ids
+            seen.append(ids)
+            return {"input_ids": torch.tensor([ids]), "attention_mask": torch.ones(1, len(ids), dtype=torch.long)}
+    monkeypatch.setattr(transformers, "AutoProcessor", SimpleNamespace(from_pretrained=lambda *a, **k: Proc()))
+    monkeypatch.setattr(transformers, "AutoModelForImageTextToText", transformers.AutoModelForCausalLM)
+    be = EagerBackend(str(tmp_path), "float32", device="cpu", media=True)
+    (p, n, _), = be.run_media([[{"role": "user", "content": "t5 t6 t7"}]], [[20, 21]], ["img"], [], 280)
+    (ids,) = seen
+    assert ids[0] == tok.bos_token_id and ids.count(tok.bos_token_id) == 1 and n == len(ids)

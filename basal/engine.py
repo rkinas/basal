@@ -422,7 +422,9 @@ class EagerBackend(Capable):
             for msgs in msgs_list:
                 text = self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
                                                     enable_thinking=False) + self.prefill
-                kw = dict(text=[text], return_tensors="pt")
+                # the template's text has its special tokens already, as the text path reads it (encode): a tokenizer
+                # that adds BOS itself (Gemma 3's) started the prompt with two; Gemma 4's adds none (the same ids)
+                kw = dict(text=[text], return_tensors="pt", add_special_tokens=False)
                 if images:
                     kw.update(images=[images], images_kwargs=dict(max_soft_tokens=max_soft_tokens))
                 if audio:
