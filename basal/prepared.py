@@ -149,23 +149,24 @@ def trusted(repo):
 
 
 def ships(repo, model_dir, revision, fields):
-    """Whether a Hugging Face repository holds prepared kernels for these fields: in its snapshot, or on the Hub (one
-    metadata request, nothing downloaded; offline or unreachable: False)."""
+    """Whether a Hugging Face repository's prepared kernels for these fields are on this disk: in the model's snapshot,
+    or in the local Hugging Face cache (another revision's snapshot). No request goes to the Hub: a start does not wait
+    on it; nothing local -> False."""
     k = key(fields)
     if (Path(model_dir) / "prepared" / k / "manifest.json").exists():
         return True
     try:
-        from huggingface_hub import file_exists
-        return bool(file_exists(repo, f"prepared/{k}/manifest.json", revision=revision))
-    except Exception:  # (offline, no network, no such repository)
+        from huggingface_hub import try_to_load_from_cache  # (reads the cache folder only)
+        return isinstance(try_to_load_from_cache(repo, f"prepared/{k}/manifest.json", revision=revision), str)
+    except Exception:  # (no huggingface_hub, a repository name it does not take)
         return False
 
 
 def startup(model_dir, fields, spec="auto", model=None, revision=None):
     """basal-serve's prepared start-up -> what was loaded (load), or None: the directory locate finds, else with spec
     "auto" and a Hugging Face model (`model` not a local path) the one fetched from its repository. A Hugging Face
-    model of an untrusted publisher (trusted) loads neither: only the user cache, with one line when its repository
-    ships kernels for these fields (ships). A given path that holds none for these fields stops the start."""
+    model of an untrusted publisher (trusted) loads neither: only the user cache, with one line when its kernels for
+    these fields are on this disk (ships; no Hub request). A given path that holds none for these fields stops the start."""
     hub = spec == "auto" and model is not None and not Path(model).exists()
     if hub and not trusted(model):
         d = locate(None, fields, str(cache_root() / key(fields)))  # (basal-prepare's own, on this machine)
