@@ -98,3 +98,25 @@ def test_fused_merge_gives_the_merge_bit_for_bit():
         op_by_op = _cascade_varlen(q, k, v, kp, vp, tree, D ** -0.5)
         fused = _cascade_varlen(q, k, v, kp, vp, tree._replace(fused=True), D ** -0.5)
         assert tree.full == (seg is full) and torch.equal(fused, op_by_op)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+@pytest.mark.parametrize("L", [7, 64, 300])
+def test_cudnn_direct_kernel_is_sdpas_cudnn_kernel(L):
+    """--attn cudnn calls torch's cuDNN attention op itself (engine._cudnn_causal) instead of SDPA under sdpa_kernel,
+    whose switches are process-wide: the same bits as SDPA restricted to cuDNN, grouped-query heads included, and
+    the switches untouched."""
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    from basal.engine import _cudnn_causal
+    torch.manual_seed(0)
+    q = torch.randn(2, H, L, D, dtype=torch.bfloat16, device="cuda")
+    k, v = (torch.randn(2, HKV, L, D, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    before = (torch.backends.cuda.flash_sdp_enabled(), torch.backends.cuda.math_sdp_enabled())
+    with torch.inference_mode():
+        got = _cudnn_causal(q, k, v, D ** -0.5)
+        assert (torch.backends.cuda.flash_sdp_enabled(), torch.backends.cuda.math_sdp_enabled()) == before
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
+            want = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True, scale=D ** -0.5,
+                                                                    enable_gqa=True)
+    assert torch.equal(got, want)

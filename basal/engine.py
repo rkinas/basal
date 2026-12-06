@@ -617,16 +617,21 @@ def _direct_attention(impl):
             return o[0] if isinstance(o, (tuple, list)) else o
         return run
     if impl == "cudnn":
-        from torch.nn.attention import SDPBackend, sdpa_kernel
-
         @torch.compiler.disable
         def run(q, k, v, scale):
-            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
-                o = torch.nn.functional.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale,
-                                                                     enable_gqa=True)
-            return o.transpose(1, 2).contiguous()
+            return _cudnn_causal(q, k, v, scale).transpose(1, 2).contiguous()
         return run
     return None
+
+
+def _cudnn_causal(q, k, v, scale):
+    """torch's cuDNN attention op, called as SDPA calls it once it chose cuDNN (the inputs as given, no mask; the
+    log-sum-exp only for a gradient), so the same kernel and bits as SDPA under sdpa_kernel([CUDNN_ATTENTION]).
+    sdpa_kernel's backend switches are process-wide: with the long lane's call in flight beside the main lane's, one
+    call's exit restored the switches the other had set (flash, memory-efficient and math attention off for every later
+    masked call), and a masked call in between saw cuDNN only."""
+    lse = torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+    return torch.ops.aten._scaled_dot_product_cudnn_attention(q, k, v, None, lse, 0.0, True, False, scale=scale)[0]
 
 
 def torch_varlen_available(dtype):

@@ -89,6 +89,23 @@ def test_direct_kernel_only_for_causal_unmasked_half_precision(monkeypatch):
     assert len(calls) == 1
 
 
+def test_cudnn_leaves_the_process_wide_sdpa_switches_alone(monkeypatch):
+    """--attn cudnn: the direct kernel calls torch's cuDNN attention op itself. Through sdpa_kernel it switched flash,
+    memory-efficient and math attention off for the whole process during the call, so a masked call of the other lane
+    in flight saw cuDNN only, and two calls' interleaved exits left them off for good."""
+    seen = []
+
+    def spy(*a, **kw):
+        b = torch.backends.cuda
+        seen.append((b.flash_sdp_enabled(), b.mem_efficient_sdp_enabled(), b.math_sdp_enabled()))
+        return a[0].clone()
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", spy)  # (the old path; no CUDA here)
+    monkeypatch.setattr(E, "_cudnn_causal", lambda q, k, v, scale: spy(q))
+    q, k, v = qkv()
+    out = E._direct_attention("cudnn")(q, k, v, 0.25)
+    assert out.shape == (1, 8, 2, 16) and seen == [(True, True, True)]
+
+
 def test_server_refuses_a_kernel_outside_the_graph_engine(monkeypatch):
     with pytest.raises(SystemExit, match="--attn fa3 needs the CUDA graph engine"):
         Server(parser().parse_args(["--mode", "eager", "--attn", "fa3"]))
