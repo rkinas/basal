@@ -310,7 +310,8 @@ def named_options(crit, option_keys="show"):
     question still get their key, otherwise the options could not be told apart."""
     if option_keys not in ("show", "hide"):
         raise RequestError(f'option_keys must be "show" or "hide", got {option_keys!r}')
-    texts = [str(k) if v is None else text_of(v) for k, v in crit.items()]
+    # (a key without a description as its JSON text, as the answer writes it: null, true, not Python's None, True)
+    texts = [text_of(k) if v is None else text_of(v) for k, v in crit.items()]
     dup = {t for t, n in Counter(texts).items() if n > 1}  # (once: texts.count per option took 4.5 s for 32,000)
     shown = [t if v is None or (option_keys == "hide" and t not in dup) else f"{k}: {t}"
              for (k, v), t in zip(crit.items(), texts)]

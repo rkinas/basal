@@ -457,7 +457,7 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
             if not crit:
                 raise RequestError(f"question {name!r}: multi needs criteria")
             keys = list(crit)
-            labels = [str(k) if v is None else _text(v) for k, v in crit.items()]
+            labels = [_text(k) if v is None else _text(v) for k, v in crit.items()]  # (null, true: as JSON)
             yn = yes_no(lang)[1]
             branches = [(MULTI_Q[lang].format(q=instr, label=lab), yn) for lab in labels]
             objective = q.get("objective", "threshold")

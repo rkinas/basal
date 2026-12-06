@@ -202,3 +202,15 @@ def test_ask_if_names_a_choice_key_given_as_a_number_or_null_by_its_json_text():
     out = asyncio.run(srv._run({"state": "x", "questions": {"c": choice, "d": dict(noul(0.5), ask_if={"c": ["1"]}),
                                                             "e": dict(noul(0.5), ask_if={"c": ["null"]})}}))
     assert out["answers"]["c"]["choice"] == 1 and out["answers"]["d"] is not None and out["answers"]["e"] is None
+
+
+def test_option_keys_given_as_null_or_true_are_shown_to_the_model_as_the_answer_writes_them():
+    """A list of option keys without descriptions: a key that is not text was shown to the model as Python writes it
+    (None, True), while the answer's keys are JSON (null, true). It is shown as JSON text, for choice options and for
+    multi labels; text and numbers are shown as before."""
+    from basal.server import to_items
+    crit = [None, True, 2.5, 1e16, "x"]
+    choice = to_items("s", {"c": {"type": "choice", "instructions": "Which?", "criteria": crit}})[0]
+    assert choice["branches"][0][1] == ["null", "true", "2.5", "1e+16", "x"]
+    multi = to_items("s", {"m": {"type": "multi", "instructions": "Which?", "criteria": crit}})[0]
+    assert multi["labels"] == ["null", "true", "2.5", "1e+16", "x"]
