@@ -3652,6 +3652,8 @@ class Server:
                 self.waiting.pop(fut, None)
                 if not fut.done():  # cancelled, or another entry failed: its queued work is dropped (forward)
                     fut.cancel()
+                elif not fut.cancelled():  # (read: the error of the engine call that failed this request's other
+                    fut.exception()  # entries too is raised once, not logged again for each as never retrieved)
             if wait[0]:
                 self.queued -= 1
                 if wait[2] == "long":

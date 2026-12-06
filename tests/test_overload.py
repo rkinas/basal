@@ -234,3 +234,31 @@ def test_a_timeout_error_of_the_requests_own_work_is_not_reported_as_the_request
     srv.decide, srv.request_timeout = slow, 0.05
     with pytest.raises(S.TimedOut, match="--request-timeout of 0.05 s"):
         asyncio.run(srv.serve(dict(BODY)))
+
+
+def test_a_failed_engine_call_leaves_no_unretrieved_error_for_each_other_branch():
+    """Without SOAM each branch of a request is its own queue entry. When their engine call failed, the request took
+    the first entry's error and left the others' unread, and asyncio logged "Future exception was never retrieved"
+    with a traceback for every other branch (4,095 for a request of 4,096 branches). The request fails once, and
+    nothing else is logged."""
+    import gc
+    box = [AppServer(Engine(RuntimeError("the engine failed")))]
+    box[0].soam = False
+    unread, failed = [], []
+
+    async def go():
+        asyncio.get_running_loop().set_exception_handler(lambda loop, ctx: unread.append(ctx.get("message")))
+        srv = box[0]
+        worker = asyncio.create_task(srv.worker())
+        questions = {f"q{i}": {"type": "noul", "instructions": f"Is it {i}?"} for i in range(6)}
+        try:
+            await srv.decide({"state": "x", "questions": questions})
+        except RuntimeError as e:
+            failed.append(str(e))
+        worker.cancel()
+        await asyncio.sleep(0.05)
+    asyncio.run(go())
+    box.clear()  # (the futures go with the server and the request's frames: a cycle through the error's traceback)
+    gc.collect()
+    assert failed == ["the engine failed"]
+    assert not [m for m in unread if "never retrieved" in str(m)], unread
