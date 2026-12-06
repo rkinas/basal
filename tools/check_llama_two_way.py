@@ -24,8 +24,10 @@ forward; a model trained two-way should pass within --tol.
 Exit status 0 when every check passes; the table and a JSON report (--out) either way.
 """
 import argparse
+import atexit
 import gc
 import json
+import shutil
 import sys
 import tempfile
 import time
@@ -132,7 +134,7 @@ def main():
     ap.add_argument("--out", help="JSON report")
     ap.add_argument("--work", default=".", help="where the folders of symlinks go (default: here)")
     args = ap.parse_args()
-    tol = args.tol or (0.08 if args.quant or args.engine_model else 0.03)
+    tol = args.tol if args.tol is not None else (0.08 if args.quant or args.engine_model else 0.03)  # (0: exact)
     from basal.engine import two_way_rows
     from basal.prompt import TWO_WAY
     from transformers import AutoTokenizer
@@ -158,6 +160,7 @@ def main():
     }
     # the engine tokenises: its token ids are the reference's (one tokenizer, the same special tokens)
     root = tempfile.mkdtemp(prefix="basal-two-way-", dir=args.work)
+    atexit.register(shutil.rmtree, root, True)  # (the folders of symlinks: read by the engines until the end)
     src = args.engine_model or args.model
     tw_dir = folder(src, root, "two-way", {"prompt": 2, "two_way": limits})
     ow_dir = folder(src, root, "one-way", {"prompt": 2})
