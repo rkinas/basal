@@ -62,10 +62,9 @@ def llama_attn_kernel(Q, K, V, O, QI, PR, ST, SB, ANC, SE, TW,
                       TREE: tl.constexpr, FLAT: tl.constexpr, HAS_TW: tl.constexpr,
                       IEEE: tl.constexpr, QK_SCALE: tl.constexpr):
     qk_scale = QK_SCALE
-    sq_b, sq_h, sq_l = sq_b16 * 16, sq_h16 * 16, sq_l16 * 16
-    sk_b, sk_h, sk_l = sk_b16 * 16, sk_h16 * 16, sk_l16 * 16
-    sv_b, sv_h, sv_l = sv_b16 * 16, sv_h16 * 16, sv_l16 * 16
-    so_b, so_l, so_h = so_b16 * 16, so_l16 * 16, so_h16 * 16
+    # (the strides / 16 arrive as int32 below 2^31: each offset is an int64 index times stride16, then times 16, so a
+    # stride past 2^31 elements never wraps in int32; the factor 16 keeps the offsets' known alignment)
+    sk_l, sv_l = sk_l16 * 16, sv_l16 * 16
     MQT: tl.constexpr = BLOCK_M // HP
     HG: tl.constexpr = H // HP
     pid_t = tl.num_programs(0) - 1 - tl.program_id(0)  # longest causal rows first
@@ -79,7 +78,8 @@ def llama_attn_kernel(Q, K, V, O, QI, PR, ST, SB, ANC, SE, TW,
     qv = i < Mq
     offs_d = tl.arange(0, D)
     offs_n = tl.arange(0, BLOCK_N)
-    q = tl.load(Q + b * sq_b + h[:, None].to(tl.int64) * sq_h + i[:, None].to(tl.int64) * sq_l + offs_d[None, :],
+    q = tl.load(Q + b * sq_b16 * 16 + h[:, None].to(tl.int64) * sq_h16 * 16 + i[:, None].to(tl.int64) * sq_l16 * 16
+                + offs_d[None, :],
                 mask=qv[:, None], other=0.0)
     qi = tl.load(QI + b * s_qi + i, mask=qv, other=0) if HAS_QI else i
     # Root / prefix key interval [lo, hi)
@@ -115,8 +115,8 @@ def llama_attn_kernel(Q, K, V, O, QI, PR, ST, SB, ANC, SE, TW,
     ok = has & (tl.max((qv & empty).to(tl.int32), 0) == 0) & (a1 > a0)
     a0 = tl.where(ok, a0, uhi)
     a1 = tl.where(ok, a1, uhi)
-    kb = K + b * sk_b + hk * sk_h
-    vb = V + b * sv_b + hk * sv_h
+    kb = K + b * sk_b16 * 16 + hk.to(tl.int64) * sk_h16 * 16
+    vb = V + b * sv_b16 * 16 + hk.to(tl.int64) * sv_h16 * 16
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
@@ -158,7 +158,8 @@ def llama_attn_kernel(Q, K, V, O, QI, PR, ST, SB, ANC, SE, TW,
             acc, m_i, l_i = _step(acc, m_i, l_i, q, kb, vb, sk_l, sv_l, keys.to(tl.int64), kin, vis,
                                   offs_d, qk_scale, True, D, BLOCK_M, BLOCK_N, IEEE)
     out = acc / tl.where(l_i > 0, l_i, 1.0)[:, None]
-    tl.store(O + b * so_b + i[:, None].to(tl.int64) * so_l + h[:, None].to(tl.int64) * so_h + offs_d[None, :],
+    tl.store(O + b * so_b16 * 16 + i[:, None].to(tl.int64) * so_l16 * 16 + h[:, None].to(tl.int64) * so_h16 * 16
+             + offs_d[None, :],
              out.to(O.dtype.element_ty), mask=qv[:, None])
 
 
@@ -171,9 +172,7 @@ def readout_splitk_kernel(Q, K, V, OP, LP, QI, PR, ST, SE, TW,
                           HAS_QI: tl.constexpr, HAS_PR: tl.constexpr, HAS_ST: tl.constexpr,
                           FLAT: tl.constexpr, HAS_TW: tl.constexpr, IEEE: tl.constexpr, QK_SCALE: tl.constexpr):
     qk_scale = QK_SCALE
-    sq_b, sq_h, sq_l = sq_b16 * 16, sq_h16 * 16, sq_l16 * 16
-    sk_b, sk_h, sk_l = sk_b16 * 16, sk_h16 * 16, sk_l16 * 16
-    sv_b, sv_h, sv_l = sv_b16 * 16, sv_h16 * 16, sv_l16 * 16
+    sk_l, sv_l = sk_l16 * 16, sv_l16 * 16  # (the other strides as in llama_attn_kernel)
     MQT: tl.constexpr = BLOCK_M // HP
     HG: tl.constexpr = H // HP
     pid_t = tl.program_id(0)
@@ -188,7 +187,8 @@ def readout_splitk_kernel(Q, K, V, OP, LP, QI, PR, ST, SE, TW,
     qv = i < Mq
     offs_d = tl.arange(0, D)
     offs_n = tl.arange(0, BLOCK_N)
-    q = tl.load(Q + b * sq_b + h[:, None].to(tl.int64) * sq_h + i[:, None].to(tl.int64) * sq_l + offs_d[None, :],
+    q = tl.load(Q + b * sq_b16 * 16 + h[:, None].to(tl.int64) * sq_h16 * 16 + i[:, None].to(tl.int64) * sq_l16 * 16
+                + offs_d[None, :],
                 mask=qv[:, None], other=0.0)
     qi = tl.load(QI + b * s_qi + i, mask=qv, other=0) if HAS_QI else i
     hi = tl.minimum(qi + 1, NR)
@@ -211,8 +211,8 @@ def readout_splitk_kernel(Q, K, V, OP, LP, QI, PR, ST, SE, TW,
     per = tl.cdiv(total_blks, NSPLITS)
     k0 = ulo + sp * per * BLOCK_N
     k1 = tl.minimum(ulo + (sp + 1) * per * BLOCK_N, uhi)
-    kb = K + b * sk_b + hk * sk_h
-    vb = V + b * sv_b + hk * sv_h
+    kb = K + b * sk_b16 * 16 + hk.to(tl.int64) * sk_h16 * 16
+    vb = V + b * sv_b16 * 16 + hk.to(tl.int64) * sv_h16 * 16
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)

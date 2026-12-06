@@ -288,3 +288,22 @@ def test_flat_rows_keep_a_groups_other_roots_apart(ops, readout):
         return
     ro = torch.cat([t[5], _positions(1, 32 - len(t[5]), Lk, 5)[0]])[None]
     _check(ops, SPLIT[1024], _nhd(1, ro.shape[1], 12, 128), k, v, splitk=True, qi=ro, **meta)
+
+
+def test_key_value_offsets_past_2_31():
+    """The kernels take each stride / 16, which arrives as int32 below 2^31, and multiplied it by 16 in int32: a
+    batch stride of 2^31 elements (keys / values in a view of a buffer that large) wrapped to -2^31 and the second
+    row read before the buffer. The offsets are int64 now: the view reads the same numbers as a contiguous copy."""
+    free, _ = torch.cuda.mem_get_info()
+    B, Hkv, H, L, D = 2, 2, 8, 64, 128
+    need = (2 ** 31 + Hkv * L * D) * 2
+    if free < need + (1 << 30):
+        pytest.skip(f"needs {need / 2 ** 30:.1f} GiB free on the GPU")
+    flat = torch.empty(2 ** 31 + Hkv * L * D, device=DEV, dtype=torch.bfloat16)
+    k = flat.as_strided((B, Hkv, L, D), (2 ** 31, L * D, D, 1))
+    k.copy_(torch.randn(B, Hkv, L, D, device=DEV, dtype=torch.bfloat16))
+    q = _nhd(B, L, H, D)
+    got = llama_attn.attention(q, k, k, scale=D ** -0.5)
+    want = llama_attn.attention(q, k.contiguous(), k.contiguous(), scale=D ** -0.5)
+    assert torch.equal(got, want)
+    del flat, k
