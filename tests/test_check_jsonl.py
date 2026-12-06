@@ -34,6 +34,21 @@ class CheckJsonlTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, constant)
                 self.assertIn(f"{path}:1: {constant} is not valid JSON", result.stdout)
 
+    def test_a_byte_order_mark_is_read_as_basal_run_reads_it(self):
+        """A UTF-8 file with a byte order mark, or a UTF-16 one, failed on line 1 though basal-run reads both."""
+        with tempfile.TemporaryDirectory() as directory:
+            for name, raw in (("bom.jsonl", '{"state": "Zażółć"}\n'.encode("utf-8-sig")),
+                              ("utf16.jsonl", '{"state": "Zażółć"}\n{"questions": {}}\n'.encode("utf-16"))):
+                path = Path(directory) / name
+                path.write_bytes(raw)
+                result = subprocess.run([sys.executable, str(HOOK), str(path)], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, name + ": " + result.stdout + result.stderr)
+            bad = Path(directory) / "bad16.jsonl"
+            bad.write_bytes('{}\n{"broken":\n'.encode("utf-16"))
+            result = subprocess.run([sys.executable, str(HOOK), str(bad)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(f"{bad}:2:", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
