@@ -894,6 +894,14 @@ def probability(s):
     return v
 
 
+def nonnegative(s):
+    """An argparse type: an integer >= 0 (numpy's generator, the bootstrap's, takes no negative seed)."""
+    v = int(s)
+    if v < 0:
+        raise argparse.ArgumentTypeError(f"{s}: must be 0 or more")
+    return v
+
+
 def parser():
     ap = argparse.ArgumentParser(prog="basal-fit-decisions", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -906,7 +914,7 @@ def parser():
         p.add_argument("--report", help="REPORT.json: the full report")
         p.add_argument("--concurrency", type=positive, default=1, help="requests in flight (default 1)")
         p.add_argument("--draws", type=positive, default=DRAWS, help=f"bootstrap resamples (default {DRAWS})")
-        p.add_argument("--seed", type=int, default=0, help="the bootstrap's seed (default 0)")
+        p.add_argument("--seed", type=nonnegative, default=0, help="the bootstrap's seed (default 0)")
         add_api_key(p)
 
     f = sub.add_parser("fit", help="fit rules on labelled requests and report them on FINAL",

@@ -748,3 +748,13 @@ def test_serving_numerics_are_recorded_and_evaluate_warns_when_they_differ(tmp_p
     assert "serving numerics differ from the fit's (unknown)" in capsys.readouterr().err
     assert "graph" in dr.NOT_IN_SIGNATURE["graph_memory_gb"] and "serving_numerics" in \
         dr.NOT_IN_SIGNATURE["graph_memory_gb"]
+
+
+def test_a_negative_seed_is_refused_with_the_command_line(capsys):
+    """--seed -1 reached numpy's generator after the rows were read (ValueError: expected non-negative integer, a
+    traceback); it is refused by the argument parser."""
+    for command in (["fit", "--from-rows", "r.jsonl", "--out", "x.json"], ["evaluate", "x.json", "--from-rows", "r.jsonl"]):
+        with pytest.raises(SystemExit):
+            fd.main(command + ["--seed", "-1"])
+        assert "--seed: -1: must be 0 or more" in capsys.readouterr().err
+    assert fd.parser().parse_args(["evaluate", "x.json", "--seed", "0"]).seed == 0
