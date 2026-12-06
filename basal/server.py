@@ -5790,6 +5790,9 @@ def main():
         why = chat_refused(a, MODES[a.mode][0])
         if why:
             raise SystemExit(why)
+    # every check that needs no model, also before --think auto's or --chat sidecar's vLLM server starts: those ran in
+    # Server.__init__ only (again there), after the vLLM server was started and ready, which takes minutes
+    serve_options(a)
     import uvicorn  # noqa: F401  (missing: an ImportError now, before the model loads; run_http serves with it)
 
     t0 = time.time()
