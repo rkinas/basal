@@ -21,10 +21,10 @@ class Tok:
     pad_token, eos_token, pad_token_id = "<pad>", "</s>", 0
 
 
-def tiny(layers=2):
+def tiny(layers=2, kv=2):
     torch.manual_seed(0)
     cfg = LlamaConfig(vocab_size=64, hidden_size=128, intermediate_size=256, num_hidden_layers=layers,
-                      num_attention_heads=4, num_key_value_heads=2, max_position_embeddings=1024, attention_bias=True,
+                      num_attention_heads=4, num_key_value_heads=kv, max_position_embeddings=1024, attention_bias=True,
                       mlp_bias=True)
     m = LlamaForCausalLM(cfg).eval()
     m.config._attn_implementation = "sdpa"
@@ -96,8 +96,17 @@ def test_interval_mask_is_the_block_mask(be):
     assert torch.equal((k <= q) & (q < torch.tensor(sub)[None, :]), mask)
 
 
+@pytest.fixture(scope="module")
+def mha():
+    """Plain multi-head attention (as many kv heads as query heads): one query head per program row group."""
+    return make(tiny(kv=4))
+
+
 @gpu
-def test_attention_kernel_matches_masked_softmax(be):
+@pytest.mark.parametrize("which", ["be", "mha"])
+def test_attention_kernel_matches_masked_softmax(which, request):
+    """GQA and plain multi-head attention (whose programs had 8 rows, below tl.dot's smallest tile of 16)."""
+    be = request.getfixturevalue(which)
     ids, pos, sub, mask = packed(be, groups_mixed())
     L, H, KV, D = len(ids), be.H, be.KV, be.D
     torch.manual_seed(0)

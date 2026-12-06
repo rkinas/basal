@@ -409,10 +409,14 @@ class StrixHaloFastBackend(GraphBackend):
         n = L if tok is None else tok.shape[0]
         o = torch.empty(n, H * D, device=q.device, dtype=q.dtype)
         c = self.ATTN
-        _attn_fwd[(triton.cdiv(n, c["BT"]), self.KV)](q, k, v, o, sub, kmin, kmax, tok if tok is not None else sub,
-                                                      L, n, o.stride(0), 1.0 / math.sqrt(D), HPG=H // self.KV, D=D,
-                                                      BT=c["BT"], BN=c["BN"], GATHER=tok is not None,
-                                                      num_warps=c["num_warps"], num_stages=c["num_stages"])
+        # a program's rows are BT tokens x the query heads of one kv head: at least 16, the smallest tl.dot tile on
+        # every backend (one query head per kv head, plain multi-head attention, gave 8); each row's sums are those of
+        # the smaller tile, its extra key tiles all masked for it
+        bt = max(c["BT"], 16 // (H // self.KV))
+        _attn_fwd[(triton.cdiv(n, bt), self.KV)](q, k, v, o, sub, kmin, kmax, tok if tok is not None else sub,
+                                                 L, n, o.stride(0), 1.0 / math.sqrt(D), HPG=H // self.KV, D=D,
+                                                 BT=bt, BN=c["BN"], GATHER=tok is not None,
+                                                 num_warps=c["num_warps"], num_stages=c["num_stages"])
         return o
 
     def _ffn_in(self, x, wg, bg, wu, bu):
