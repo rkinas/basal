@@ -280,3 +280,20 @@ def test_the_install_guide_names_the_exact_transformers_pin_and_an_environment_o
     install = (ROOT / "docs" / "INSTALL.md").read_text(encoding="utf-8")
     item = next((p for p in install.split("\n- ") if f"`transformers=={pin}`" in p), "")
     assert re.search(r"\bfresh environment\b", " ".join(item.split())), item[:200]
+
+
+def test_the_three_packages_name_the_author_of_notice_without_an_email():
+    """basal-engine, basal-sdk and basal-client name their author as NOTICE does, with the name only (no e-mail
+    address in the metadata PyPI and npm publish)."""
+    name = re.search(r"^Copyright \d{4} (.+)$", (ROOT / "NOTICE").read_text(encoding="utf-8"), re.M)[1].strip()
+    assert name == "Remigiusz Kinas"
+    for path in (ROOT / "pyproject.toml", ROOT / "clients" / "python" / "pyproject.toml"):
+        text = path.read_text(encoding="utf-8")
+        project = text[text.index("[project]"):]
+        project = project[:project.index("\n[", 1)]
+        authors = re.findall(r"^authors = (.+?)(?:\s+#.*)?$", project, re.M)
+        assert authors == [f'[{{name = "{name}"}}]'], (path, authors)
+        assert "email" not in project and "maintainers" not in project, path
+    package = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))
+    assert package["author"] == name
+    assert not {"contributors", "maintainers"} & set(package) and "@" not in json.dumps(package.get("author"))

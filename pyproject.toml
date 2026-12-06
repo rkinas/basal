@@ -8,6 +8,7 @@ version = "3.0.5"
 description = "Inference engine for basal: fast, calibrated typed decisions (choice / yes-no / score) for Polish and English"
 readme = "README.md"
 license = "Apache-2.0"
+authors = [{name = "Remigiusz Kinas"}]  # (the name only, as NOTICE has it: tests/test_versions.py)
 requires-python = ">=3.10"
 keywords = ["llm", "inference", "classification", "calibration", "decisions", "polish"]
 classifiers = [

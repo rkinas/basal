@@ -3,6 +3,7 @@
   "version": "3.0.5",
   "description": "TypeScript client for basal-serve (POST /v1/systemone): typed decisions with calibrated probabilities",
   "license": "Apache-2.0",
+  "author": "Remigiusz Kinas",
   "keywords": ["llm", "client", "classification", "calibration", "decisions", "polish"],
   "repository": {"type": "git", "url": "git+https://github.com/rkinas/basal.git", "directory": "clients/typescript"},
   "type": "module",
