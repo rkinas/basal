@@ -182,6 +182,21 @@ def test_a_shared_beginning_shorter_than_the_rest_does_not_pin():
     assert rt._prefix(R.key_blocks(grown), "main", len(grown)) == NAMES[2]
 
 
+def test_an_edited_ending_follows_the_longest_recorded_beginning_by_design():
+    """Not a bug (by design, docs/SERVING.md "State holders and prefix affinity"): a state keeps blocks 1, 2, 4, ...
+    and its last (a bounded number of entries per state), and a later one follows the longest recorded beginning it
+    shares when that beginning is at least as long as the rest. A 17-block state edited after its 16th block follows
+    it (block 16 is recorded); one edited after its 15th shares 8 recorded blocks, fewer than the 9 after them, and
+    goes by the ring; a growing one (its last block shared) follows it."""
+    rt = router(Fleet(), prefix_affinity=True)
+    rng = random.Random(1)
+    first = "".join(rng.choice("abcdefghij") for _ in range(17 * R.BLOCK))
+    rt._remember(first, R.key_blocks(first), "main", NAMES[2])
+    for shared, want in ((16, NAMES[2]), (15, None), (17, NAMES[2])):
+        later = first[: shared * R.BLOCK] + "z" * ((17 - shared) * R.BLOCK) if shared < 17 else first + "z" * 100
+        assert rt._prefix(R.key_blocks(later), "main", len(later)) == want, shared
+
+
 def test_only_answered_states_are_remembered():
     fleet = Fleet(status=422)
     rt = router(fleet, prefix_affinity=True, state_holders=True)
