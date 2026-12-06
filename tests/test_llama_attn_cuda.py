@@ -255,7 +255,8 @@ def test_rope_kernels_take_a_table_shared_by_the_rows(fn):
     B, L, H, Hkv, D = 3, 7, 4, 2, 64
     width = {"qkv_rope": (H + 2 * Hkv) * D, "kv_rope": 2 * Hkv * D, "q_rope": H * D}[fn]
     x = torch.randn((B, L, width), dtype=torch.bfloat16, device=DEV)
-    ang = torch.randn((1, L, D), device=DEV)
+    f = torch.randn((1, L, D // 2), device=DEV)
+    ang = torch.cat([f, f], -1)  # (as a Llama table: both halves of a row the same, which the kernels rely on)
     cos, sin = ang.cos().bfloat16(), ang.sin().bfloat16()
     args = {"qkv_rope": (H, Hkv, D), "kv_rope": (Hkv, D), "q_rope": (H, D)}[fn]
     got = getattr(lk, fn)(x, cos, sin, *args)
