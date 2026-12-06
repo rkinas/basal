@@ -55,8 +55,8 @@ from .blockquant import fuse
 from .fp8block import E4M3, FP8_MAX
 from .engine import (FP8_FAST_ACCUM, GraphBackend, MPSBackend, PREFILL, StateCache, _copy_same, _varlen_attention,
                      compact_refused, compile_set, compile_untimed, compiled_calls_beside_compiles, fp8_refused,
-                     graph_memory_bytes, modelopt_refused, mps_host_tables, persist_compile_cache, set_attention,
-                     torch_varlen_available)
+                     graph_memory_bytes, modelopt_refused, mps_host_tables, persist_compile_cache, rope_length_refused,
+                     set_attention, torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
@@ -1120,6 +1120,9 @@ class GDNGraphBackend(GraphBackend):
             raise ValueError(f"{model_dir}: --compile-scope layer: the bf16 Llama forward only (Qwen3.5's compiled "
                              "code is per layer kind already)")
         why = modelopt_refused(model_dir, "graph", gdn=True)  # (it loads with transformers, never load_modelopt_fp8)
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
+        why = rope_length_refused(model_dir, "mps" if self.KIND == "mps" else "graph")  # (padded rows, as GraphBackend)
         if why:
             raise ValueError(f"{model_dir}: {why}")
         if compile:

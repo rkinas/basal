@@ -55,8 +55,8 @@ from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFB
                      FP8_BF16_LAYERS, MLXBackend, MPSBackend, OllamaBackend, SGLangBackend,
                      VLLM_PRESETS, VLLMBackend, default_device, fp8_refused, gdn_mps_refused, gemma_fast_kernels,
                      graph_options, modelopt_algo, modelopt_message, modelopt_refused, nvfp4_refused, recurrent_layers,
-                     recurrent_refused, resolve, set_fp8_fast_accum, VARLOOP_KINDS, varloop_nvfp4_refused,
-                     varloop_refused)
+                     recurrent_refused, resolve, rope_length_refused, set_fp8_fast_accum, VARLOOP_KINDS,
+                     varloop_nvfp4_refused, varloop_refused)
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
@@ -2634,6 +2634,11 @@ class Server:
         why = chat_template_refused(a.model, resolve(a.model, a.revision, metadata_only=True))
         if why:  # (from the tokenizer's files alone: before any weights are downloaded or loaded)
             raise SystemExit(why)
+        # longrope in an engine that would read a prompt with the factors of another length (the graph engines, mps,
+        # mlx, gguf; eager reads one prompt per call): refused from config.json, before any weights are downloaded
+        why = rope_length_refused(resolve(a.model, a.revision, metadata_only=True), kind)
+        if why:
+            raise SystemExit(f"{a.model}: {why}")
         # GGUF modes: the engine serves the GGUF weights, so only tokenizer, template and calibration are downloaded
         md = resolve(a.model, a.revision, metadata_only=kind in WEIGHTS_ELSEWHERE)
         self.fmt = model_format(md)  # prompt format of the model (basal.json "prompt"; 1 when absent)

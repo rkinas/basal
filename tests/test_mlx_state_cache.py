@@ -363,7 +363,10 @@ def test_the_cache_needs_a_static_rope(tmp_path, monkeypatch, rope, ok):
     assert mlx_stub(tmp_path)._cache_rope_ok() is ok
     tok = SimpleNamespace(pad_token="<pad>", eos_token="</s>", pad_token_id=0)  # no tokenizer files here
     monkeypatch.setattr(engine.AutoTokenizer, "from_pretrained", lambda *a, **k: tok)
-    if ok:
+    if rope and rope["rope_type"] == "longrope":  # (mlx-lm reads every prompt with the long factors: refused at
+        with pytest.raises(ValueError, match="longrope"):  # start-up, tests/test_longrope.py)
+            engine.MLXBackend(tmp_path, state_cache_gb=0.1)
+    elif ok:
         assert engine.MLXBackend(tmp_path, state_cache_gb=0.1).state_cache is not None
     else:
         with pytest.raises(SystemExit, match="RoPE"):

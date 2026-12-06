@@ -223,11 +223,15 @@ class EagerBackend(Capable):
     varloop = None  # basal/varloop.py: VarLoop looped transformer forward (Llama or Gemma 4 MoE)
     sdpa_kernels = None  # eager_sdpa_kernels: the SDPA kernels of the transformers forward (None: every enabled one)
     fla_configs = None  # Qwen3.5 on CUDA: fla's kernel configs "pinned" or "timed" (gdn_graph.eager_fla_configs)
+    rope_limit = None  # longrope's original_max_position_embeddings (longrope_limit): one prompt per call
 
     def __init__(self, model_dir, dtype="bfloat16", device=None, media=False, forward=None, ple_offload=False,
                  attn="math", adapter=None, varloop_passes=None, varloop_exit_tau=None, varloop_contrast_omega=None,
                  varloop_auto="auto"):
         why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
+        why = rope_length_refused(model_dir, "eager")  # (a looped or Gemma 4 model with longrope: its own forwards)
         if why:
             raise ValueError(f"{model_dir}: {why}")
         from .varloop import is_varloop_dir
@@ -337,6 +341,10 @@ class EagerBackend(Capable):
         self.softcap = getattr(cfg, "final_logit_softcapping", None)
         self._head_in = None
         self.head.register_forward_hook(self._grab)
+        # longrope: transformers chooses its short or long factors in each call by the call's last position, so a
+        # prompt batched with a longer one, or a long prompt's later parts, read with the factors of another length.
+        # Such a model runs one prompt per call (_run), and a long prompt's parts with its whole length's (_rope_pinned)
+        self.rope_limit = longrope_limit(model_dir)
 
     def varloop_resolved(self):
         if self.varloop is None:
@@ -448,7 +456,7 @@ class EagerBackend(Capable):
             if len(enc[k]) > self.CHUNK:
                 out[k] = self._chunked(enc[k], ids_list[k])
                 continue
-            if cur and (len(cur) + 1) * len(enc[k]) > self.MAX_BATCH_TOKENS:
+            if cur and ((len(cur) + 1) * len(enc[k]) > self.MAX_BATCH_TOKENS or self.rope_limit is not None):
                 for j, p in zip(cur, self._batch([enc[j] for j in cur], [ids_list[j] for j in cur])):
                     out[j] = p
                 cur = []
@@ -468,12 +476,39 @@ class EagerBackend(Capable):
         types = getattr(cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg, "layer_types", None) or ()
         cache = DynamicCache(config=cfg) if "linear_attention" in types else DynamicCache()
         ids = torch.tensor([list(e)], device=self.dev)
-        for s0 in range(0, ids.shape[1], self.CHUNK):
-            part = ids[:, s0:s0 + self.CHUNK]
-            pos = torch.arange(s0, s0 + part.shape[1], device=self.dev)[None]
-            cache = self._forward(input_ids=part, position_ids=pos, past_key_values=cache, use_cache=True,
-                                  logits_to_keep=1).past_key_values
+        with self._rope_pinned(ids.shape[1]):
+            for s0 in range(0, ids.shape[1], self.CHUNK):
+                part = ids[:, s0:s0 + self.CHUNK]
+                pos = torch.arange(s0, s0 + part.shape[1], device=self.dev)[None]
+                cache = self._forward(input_ids=part, position_ids=pos, past_key_values=cache, use_cache=True,
+                                      logits_to_keep=1).past_key_values
         return self._codes(self._head_in[:, -1, :].float(), [lid])[0]
+
+    @contextmanager
+    def _rope_pinned(self, n):
+        """longrope (rope_limit): every call inside reads the factors of a prompt of n tokens, the short ones up to the
+        limit and the long ones past it, as one forward of the whole prompt does (transformers would choose them by each
+        part's last position). Any other model: nothing changes."""
+        mods = [m for m in self.model.modules() if getattr(m, "rope_type", None) == "longrope"] \
+            if self.rope_limit is not None else []
+        if not mods:
+            yield
+            return
+        from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
+        saved = [m.inv_freq for m in mods]
+        try:
+            for m in mods:
+                if n > self.rope_limit:  # (the long factors as transformers computes them past the limit)
+                    inv = ROPE_INIT_FUNCTIONS["longrope"](m.config, m.inv_freq.device, seq_len=self.rope_limit + 1)[0]
+                else:
+                    inv = m.original_inv_freq.to(m.inv_freq.device)
+                m.register_buffer("inv_freq", inv, persistent=False)
+                m.rope_type = "default"  # (transformers' per-call update then leaves inv_freq as set)
+            yield
+        finally:
+            for m, inv in zip(mods, saved):
+                m.register_buffer("inv_freq", inv, persistent=False)
+                m.rope_type = "longrope"
 
     def _batch(self, enc, ids_list):
         L = max(map(len, enc))
@@ -1501,14 +1536,9 @@ def llama_graph_head_refused(model_dir, looped=False):
     return f"--llama-graph on: head size {d}: its Triton attention takes {sizes}; serve it with --llama-graph off"
 
 
-def rope_length_refused(model_dir):
-    """Why the CUDA graph engine cannot serve a model whose rotary frequencies depend on the sequence's length, from
-    its config.json, or None. longrope ("su" in older configs) uses its short factors up to
-    original_max_position_embeddings and its long ones past it, chosen in each transformers call by the call's last
-    position. The engine reads every position with one set: LlamaGraph, the lean layer and the looped Llama graph build
-    one table at start-up (the short factors), and the transformers forward chooses by a padded batch's length. A model
-    whose original limit is max_position_embeddings or more never switches, and dynamic NTK keeps its base for every
-    position below max_position_embeddings (the tables' rows): both are served."""
+def _longrope(model_dir):
+    """(original_max_position_embeddings, max_position_embeddings) of a model with longrope rotary embeddings ("su" in
+    older configs), from its config.json (either may be None when it gives none), else None."""
     try:
         cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1519,17 +1549,62 @@ def rope_length_refused(model_dir):
         ropes = [c.get("rope_scaling"), c.get("rope_parameters")]
         ropes += [v for r in ropes if isinstance(r, dict) for v in r.values() if isinstance(v, dict)]  # (per layer type)
         for r in ropes:
-            if not isinstance(r, dict) or (r.get("rope_type") or r.get("type")) not in ("longrope", "su"):
-                continue
-            n = c.get("max_position_embeddings")
-            orig = r.get("original_max_position_embeddings", c.get("original_max_position_embeddings"))
-            if isinstance(n, int) and isinstance(orig, int) and orig >= n:
-                continue
-            return (f"longrope rotary embeddings (short factors up to {orig} positions, long ones past them): the CUDA "
-                    "graph engine reads every prompt with one set of factors (one rotary table in its Llama forwards, "
-                    "chosen by a padded batch's length in the transformers forward), so a prompt can be read with the "
-                    "frequencies of another length; serve it with --mode eager")
+            if isinstance(r, dict) and (r.get("rope_type") or r.get("type")) in ("longrope", "su"):
+                return (r.get("original_max_position_embeddings", c.get("original_max_position_embeddings")),
+                        c.get("max_position_embeddings"))
     return None
+
+
+def longrope_limit(model_dir):
+    """original_max_position_embeddings of a model whose rotary frequencies depend on the sequence's length, from its
+    config.json, else None. longrope uses its short factors up to that limit and its long ones past it, chosen in each
+    transformers call by the call's last position. A model whose original limit is max_position_embeddings or more
+    never switches within its context (basal-serve's longest prompt), and dynamic NTK keeps its base for every
+    position below max_position_embeddings: None for both."""
+    lr = _longrope(model_dir)
+    if lr is None:
+        return None
+    orig, n = lr
+    return orig if isinstance(orig, int) and not (isinstance(n, int) and orig >= n) else None
+
+
+# Why an engine cannot read longrope exactly (rope_length_refused): it would read a prompt with the factors of another
+# length. The eager engine's transformers forward reads one prompt per call (EagerBackend._run): its entry is for its
+# own looped and Gemma 4 forwards only.
+ROPE_LENGTH_ENGINES = {
+    "graph": "the CUDA graph engine reads every prompt with one set of factors (one rotary table in its Llama forwards, "
+             "chosen by a padded batch's length in the transformers forward)",
+    "exit": "the early-exit engine reads every prompt with the factors of its padded batch's length",
+    "mps": "--mode mps reads prompts packed into padded rows with the factors of the rows' length",
+    "mlx": "mlx-lm reads every prompt with the long factors",
+    "gguf": "llama.cpp chooses the factors by its context size, not by the prompt's length",
+    "eager": "the engine's own looped and Gemma 4 forwards read a batch of prompts with the factors of its longest",
+}
+
+
+def rope_length_refused(model_dir, kind="graph"):
+    """Why engine `kind` cannot serve a model with longrope rotary embeddings (longrope_limit), from its config.json,
+    or None. LlamaGraph, the lean layer and the looped Llama graph build one table at start-up (the short factors);
+    every engine that runs the transformers forward over padded or packed rows (the graph engine's, exit, mps, Qwen3.5's
+    graph engine) chooses them by the rows' length. The eager engine reads a plain model exactly: one prompt per call,
+    a long prompt's parts with the factors of its whole length (EagerBackend._rope_pinned). Engines of other programs
+    (vLLM, SGLang, Ollama, llama-server) are not checked here."""
+    if kind not in ROPE_LENGTH_ENGINES:
+        return None
+    orig = longrope_limit(model_dir)
+    if kind == "mlx" and _longrope(model_dir):  # (mlx-lm's long factors also where transformers never switches)
+        orig = _longrope(model_dir)[0]
+    elif orig is None:
+        return None
+    from .gemma4_graph import is_gemma4_dir
+    from .varloop import is_varloop_dir
+    own = is_varloop_dir(model_dir) or is_gemma4_dir(model_dir)
+    if kind == "eager" and not own:
+        return None
+    instead = ("no basal engine reads a looped or Gemma 4 model with longrope exactly in this version" if own
+               else "serve it with --mode eager")
+    return (f"longrope rotary embeddings (short factors up to {orig} positions, long ones past them): "
+            f"{ROPE_LENGTH_ENGINES[kind]}, so a prompt can be read with the frequencies of another length; {instead}")
 
 
 def graph_two_way_refused(model_dir, state_cache_gb=0, prefix=False, batches="default", lean=False, tree="dense",
@@ -4677,6 +4752,9 @@ class MPSBackend(GraphBackend):
         from .varloop import is_varloop_dir
         if is_varloop_dir(model_dir):
             raise ValueError(varloop_refused(model_dir, "mps"))
+        why = rope_length_refused(model_dir, "mps")
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
         what = recurrent_layers(model_dir) if shared else None  # without sharing: EagerBackend's forwards (exact)
         if what:
             from .gdn_graph import is_gdn
@@ -5135,6 +5213,9 @@ class MLXBackend(Capable):
         from .varloop import is_varloop_dir
         if is_varloop_dir(model_dir):
             raise ValueError(varloop_refused(model_dir, "mlx"))
+        why = rope_length_refused(model_dir, "mlx")
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
         self.prefix = bool(prefix)
         gb = max(state_cache_gb, self.PREFIX_GB if self.prefix else 0)
         self.state_cache = StateCache(gb * 2 ** 30) if gb else None
@@ -5882,6 +5963,9 @@ class GGUFBackend(GraphBackend):
         import logging
 
         refuse_looped(model_dir, "gguf")  # (a -GGUF repository of a looped model: llama.cpp has no loop either)
+        why = rope_length_refused(model_dir, "gguf")
+        if why:
+            raise ValueError(f"{model_dir}: {why}")
         import llama_cpp as C
         logging.getLogger("llama-cpp-python").setLevel(logging.ERROR)  # llama.cpp load / Metal info lines
         self.C = C
