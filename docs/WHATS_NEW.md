@@ -478,6 +478,9 @@ Each refusal names what to use instead.
   pass and exited, and a new `guarded` count says how many exited rows still ran the deep passes; the counts hold with
   several threads or lanes. Answers are unchanged. basal-cortex 1.0's early-exit passes copy each continuing row's
   first-pass keys and values once, and not at all when every row continues.
+- Library code calling one eager looped Gemma 4 model (`basal.varloop.VarLoopForward`) from two threads: each call
+  gets its own answer. A shared-prefix call running beside one with another pass count could fail on keys longer than
+  its mask. Answers of calls made one at a time are unchanged.
 - `--mode tpu` reads the weights through `model.safetensors.index.json` (shards in subfolders too): a leftover file or a
   W4A16 cache beside them is not read, and without an index a tensor in two files is refused, naming both.
 - `--mode strix` (AMD Strix): a launch whose 32-bit element offsets would reach 2^31 is refused, naming the tensor and
