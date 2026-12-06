@@ -58,3 +58,15 @@ def test_two_token_state_has_no_inverted_span():
     ls = le = torch.tensor([0.9, 0.1]).log()
     got = best_spans(ls, le, [(0, 2), (3, 5)], "ab cd", top=3)
     assert [(x["start"], x["end"]) for x in got] == [(0, 2), (3, 5)]
+
+
+def test_zero_width_and_offsetless_tokens_give_no_empty_or_inverted_span():
+    """Character offsets, not token indices, decide: a zero-width space prompt.defang inserted maps to (i, i)
+    (shown_to_state), and an interior token without offsets to (0, 0). Spans on them were empty ("") or inverted (start
+    after end); they are skipped, and the next valid candidates fill the place."""
+    state = "Umowa nr 5 trwa"
+    rel = [(0, 5), (5, 5), (6, 8), (0, 0), (9, 10), (11, 15)]
+    ls = le = torch.tensor([0.05, 0.5, 0.05, 0.3, 0.05, 0.05]).log()
+    got = best_spans(ls, le, rel, state, top=3)
+    assert got and all(x["end"] > x["start"] and x["text"] == state[x["start"]:x["end"]] for x in got)
+    assert all(not (a["start"] < b["end"] and b["start"] < a["end"]) for a in got for b in got if a is not b)

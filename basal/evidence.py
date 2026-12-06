@@ -42,7 +42,7 @@ def best_spans(ls, le, rel, state, top=3):
     """The top non-overlapping spans (start token i <= end token j < i + MAX_SPAN) by log p_start + log p_end, from
     the top * 4 best candidates. Only the band of MAX_SPAN ends per start is scored ([n, MAX_SPAN], not [n, n]: a
     32k-token state took 4 GB per score matrix), and only valid spans are candidates (a state of a few tokens has fewer
-    than top * 4: no inverted or empty span is returned)."""
+    than top * 4: no inverted or empty span is returned), also by their character offsets (a zero-width token)."""
     n = ls.shape[0]
     w = min(MAX_SPAN, n)
     end = torch.arange(n, device=ls.device)[:, None] + torch.arange(w, device=ls.device)[None]  # [n, w]
@@ -52,6 +52,8 @@ def best_spans(ls, le, rel, state, top=3):
     for v, k in zip(flat.values.tolist(), flat.indices.tolist()):
         i, d = divmod(k, w)
         a, b = rel[i][0], rel[i + d][1]
+        if b <= a:  # a zero-width token (a space prompt.defang inserted, (i, i)) or one without offsets ((0, 0))
+            continue  # gave an empty or inverted span: the offsets decide, not the token indices
         if any(not (b <= x["start"] or a >= x["end"]) for x in out):
             continue  # no overlapping spans
         out.append(dict(text=state[a:b], start=a, end=b, probability=math.exp(v)))
