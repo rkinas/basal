@@ -121,3 +121,24 @@ def test_trace_false_is_as_without_it():
     plain = post({"state": "s", "questions": {"team": CHOICE}}).json()
     off = post({"state": "s", "questions": {"team": CHOICE}, "trace": False}).json()
     assert "trace" not in off and off["answers"] == plain["answers"]
+
+
+def test_a_media_requests_trace_reads_the_media_readings_empty_calibration():
+    """A request with media is read with no calibration (decide sets the reading's calibration to {}): its answers
+    certify nothing. The trace took `{} or self.cal`, the server's text calibration, so it showed a certified
+    threshold the answer was never held to, and a reason that contradicted the answer's abstain. It reads the media
+    reading's {}."""
+    from basal.server import READING_CAL
+    srv = AppServer(Backend())
+    srv.cal = CAL
+
+    async def as_media(body, *a, **k):  # (decide of a request with media: the reading's calibration is {})
+        READING_CAL.set({})
+        return {"model": "m", "answers": {"team": {"type": "choice", "choice": "a", "confidence": 0.6,
+                                                   "probabilities": {"a": 0.6, "b": 0.3, "c": 0.1}, "abstain": True,
+                                                   "max_error": {"target": 0.05, "certified": False}}},
+                "usage": {}}
+    srv.decide = as_media
+    out = asyncio.run(srv.respond({"state": "x", "questions": {"team": dict(CHOICE, max_error=0.05)}, "trace": True}))
+    t = out["trace"]["team"]
+    assert t["threshold"] is None and t["action"] == "abstain" and "no threshold is certified" in t["reason"]

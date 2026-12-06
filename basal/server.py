@@ -3219,7 +3219,8 @@ class Server:
         out = await (self.decide_each(rest) if "errors" in rest else self.decide(rest))
         if want and isinstance(rest.get("questions"), dict):
             from .trace import trace
-            out["trace"] = trace(rest["questions"], out["answers"], READING_CAL.get() or self.cal,
+            cal = READING_CAL.get()  # (a media request's reading has no calibration: {}, not this server's text one)
+            out["trace"] = trace(rest["questions"], out["answers"], self.cal if cal is None else cal,
                                  getattr(self, "think_cal", None))
         return out
 
