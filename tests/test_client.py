@@ -131,7 +131,7 @@ def test_async_client_through_the_server():
     one, both, health = on_app(AppServer(Engine()), go)
     assert one["type"] == "choice" and one["choice"] in ("a", "b") and set(one["probabilities"]) == {"a", "b"}
     assert both["dept"]["type"] == "choice" and both["late"]["type"] == "noul"
-    assert health == {"status": "ok", "running": 0, "queued": 0}
+    assert health == {"status": "ok", "running": 0, "queued": 0, "reading": 0}
 
 
 EVERY_TYPE = {

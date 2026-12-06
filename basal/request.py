@@ -8,6 +8,7 @@ written). Each is the request's fault, answered 422 (400 on /v1/decisions) befor
 
 Also the request helpers both read alike: a value as text (text_of), the options as the model sees them
 (named_options) and a body read once (read_json for basal-serve, parse_body for the router)."""
+import asyncio
 import json
 import math
 from collections import Counter
@@ -15,6 +16,8 @@ from collections import Counter
 from .prompt import RequestError
 
 MAX_BODY_BYTES = 256 * 2**20  # --max-body-mb: a request body (8 media items of 20 MB are ~214 MB in base64)
+BODY_TIMEOUT_S = 60.0  # seconds from a request's headers to the end of its body: past them it answers 408 and gives
+#                        back its --max-requests place (a connection that never sent its body held one for good)
 MAX_DEPTH = 256  # objects and arrays nested in a request body (JSON states nest a few levels; Python's parser and
 #                  the recursive readers after it stop near 1,000, with a 500)
 
@@ -284,13 +287,19 @@ def error_object(path, status, message, code=None):
 
 def limit_body(app, max_bytes):
     """ASGI: a request body over max_bytes answers 413 before the app reads it (its Content-Length), or as soon as more
-    of it arrived (a body sent without one: the app sees the client gone, and its answer is replaced by the 413)."""
-    async def too_large(scope, send):
-        msg = f"the request body is larger than this server's limit of {max_bytes} bytes (--max-body-mb)"
-        body = error_object(scope["path"], 413, msg, "PAYLOAD_TOO_LARGE")
-        await send({"type": "http.response.start", "status": 413,
+    of it arrived (a body sent without one: the app sees the client gone, and its answer is replaced by the 413). A
+    body not whole within BODY_TIMEOUT_S of the request answers 408 the same way: the app sees the client gone, so
+    its place under --max-requests is given back (a client opening that many connections that never send their body
+    had every other request answered 503). Once the body is whole, the app's wait for a disconnect has no deadline."""
+    async def refused(scope, send, status, msg, code):
+        body = error_object(scope["path"], status, msg, code)
+        await send({"type": "http.response.start", "status": status,
                     "headers": [(b"content-type", b"application/json"), (b"connection", b"close")]})
         await send({"type": "http.response.body", "body": json.dumps(body).encode()})
+
+    async def too_large(scope, send):
+        await refused(scope, send, 413, f"the request body is larger than this server's limit of {max_bytes} bytes "
+                      "(--max-body-mb)", "PAYLOAD_TOO_LARGE")
 
     async def limited(scope, receive, send):
         if scope["type"] != "http":
@@ -300,28 +309,40 @@ def limit_body(app, max_bytes):
         if length.isdigit() and int(length) > max_bytes:
             await too_large(scope, send)
             return
-        seen, over = 0, False
+        seen, over, late, whole = 0, False, False, False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + BODY_TIMEOUT_S
 
         async def counted():
-            nonlocal seen, over
-            if over:
+            nonlocal seen, over, late, whole
+            if over or late:
                 return {"type": "http.disconnect"}
-            message = await receive()
+            if whole:  # (the app waits for a disconnect: as long as it likes)
+                return await receive()
+            try:
+                message = await asyncio.wait_for(receive(), max(0.0, deadline - loop.time()))
+            except asyncio.TimeoutError:
+                late = True
+                return {"type": "http.disconnect"}
             if message["type"] == "http.request":
                 seen += len(message.get("body", b""))
+                whole = not message.get("more_body", False)
                 if seen > max_bytes:
                     over = True
                     return {"type": "http.disconnect"}
             return message
 
         async def answer(message):
-            if not over:
+            if not over and not late:
                 await send(message)
         try:
             await app(scope, counted, answer)
         except Exception:  # noqa: BLE001  (the app's error over a body it never got whole)
-            if not over:
+            if not over and not late:
                 raise
         if over:
             await too_large(scope, send)
+        elif late:
+            await refused(scope, send, 408, f"the request body did not arrive within {BODY_TIMEOUT_S:g} s of its "
+                          "headers: send it whole at once, or a smaller one", "REQUEST_TIMEOUT")
     return limited

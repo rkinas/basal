@@ -329,7 +329,7 @@ def test_health_counts_running_and_queued_requests():
                       for line in response.text.splitlines() if line.startswith("basal_requests_")}
             return values["basal_requests_running"], values["basal_requests_waiting"]
 
-        assert (await c.get("/health")).json() == {"status": "ok", "running": 0, "queued": 0}
+        assert (await c.get("/health")).json() == {"status": "ok", "running": 0, "queued": 0, "reading": 0}
         assert await load_from_metrics() == (0, 0)
         first = asyncio.get_running_loop().create_task(c.post("/v1/systemone", json=BODY))
         await until(engine.entered.is_set)
@@ -347,5 +347,6 @@ def test_health_counts_running_and_queued_requests():
 
     health, codes = asyncio.run(on_app(srv, go))
     assert codes == [200, 200]
-    assert health == [{"status": "ok", "running": 1, "queued": 0}, {"status": "ok", "running": 1, "queued": 1},
-                      {"status": "ok", "running": 0, "queued": 0}]
+    assert health == [{"status": "ok", "running": 1, "queued": 0, "reading": 0},
+                      {"status": "ok", "running": 1, "queued": 1, "reading": 0},
+                      {"status": "ok", "running": 0, "queued": 0, "reading": 0}]

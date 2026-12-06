@@ -3447,8 +3447,9 @@ class Server:
         """GET /health -> (body, status): 200 {"status": "ok", running, queued}; 503 {"status": "stalled", ...} while
         an engine call is stalled (--stall-s auto, the default: past its limit, Server.stall_limit), and with --stall-s
         S also while one has run longer than S seconds (a hung GPU call: a router stops sending this replica requests
-        until it answers 200 again)."""
-        body = {"status": "ok", **self.load()}
+        until it answers 200 again). "reading": the requests whose body is being read, which hold a --max-requests
+        place too (request.BODY_TIMEOUT_S bounds how long)."""
+        body = {"status": "ok", **self.load(), "reading": getattr(self, "reading", 0)}
         if getattr(self, "worker_failure", None):
             return dict(body, status="worker_failed", reason=self.worker_failure), 503
         long = self.lane_load()
@@ -5350,6 +5351,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         m = [("basal_build_info", "engine version, served model, mode and prompt layout", "gauge", [(info, 1)]),
              ("basal_requests_waiting", "requests waiting for the engine", "gauge", [({}, load["queued"])]),
              ("basal_requests_running", "requests in flight, not waiting", "gauge", [({}, load["running"])]),
+             ("basal_requests_reading", "requests whose body is being read (they hold a --max-requests place)",
+              "gauge", [({}, getattr(srv, "reading", 0))]),
              ("vllm:num_requests_waiting", "as basal_requests_waiting (vLLM's name)", "gauge", [({}, load["queued"])]),
              ("vllm:num_requests_running", "as basal_requests_running (vLLM's name)", "gauge", [({}, load["running"])]),
              *lanes(load, getattr(srv, "lane_load", lambda: None)()),

@@ -43,7 +43,7 @@ def test_health_says_stalled_while_an_engine_call_runs_past_stall_s():
     assert parser().parse_args(["--stall-s", "60"]).stall_s == 60
     during, after = held_health(0.2)
     assert during.status_code == 503 and during.json()["status"] == "stalled" and during.json()["engine_call_s"] > 0.2
-    assert after.status_code == 200 and after.json() == {"status": "ok", "running": 0, "queued": 0}
+    assert after.status_code == 200 and after.json() == {"status": "ok", "running": 0, "queued": 0, "reading": 0}
 
 
 def test_without_stall_s_health_stays_as_it_was():

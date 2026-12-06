@@ -255,7 +255,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   the engine: all their queue entries are still in the server's queue (the main queue, the `--scheduler` backlog or
   the `--long-lane` queue). `running` counts the others: in an
   engine call, or in the server's own work before or after one (a request with a second pass, such as `--orders auto`,
-  can be queued again). `running` and `queued` both 0 means that the server is idle. It answers 503 `{"status":
+  can be queued again). `running` and `queued` both 0 means that the server is idle. `"reading"` (3.0.5) counts the
+  requests whose body is still arriving: they hold a `--max-requests` place too, for at most 60 s (a body not whole
+  by then answers 408 `REQUEST_TIMEOUT`, on basal-router too). It answers 503 `{"status":
   "stalled", ..., "engine_call_s": T}` while an engine call is stalled (3.0, `--stall-s auto`, the default: past 20
   times its expected time, at least 300 s; its requests and those waiting get 503 `ENGINE_STALLED`), and with
   `basal-serve --stall-s S` also while an engine call (main lane) has run longer than S seconds, so a router stops

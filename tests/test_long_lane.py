@@ -508,8 +508,8 @@ def test_health_and_metrics_report_the_long_lane_apart():
         return idle, busy, text, after
 
     idle, busy, text, after = asyncio.run(serving(srv, go))
-    assert idle == after == {"status": "ok", "running": 0, "queued": 0, "long": {"running": 0, "queued": 0}}
-    assert busy == {"status": "ok", "running": 1, "queued": 1, "long": {"running": 1, "queued": 1}}
+    assert idle == after == {"status": "ok", "running": 0, "queued": 0, "reading": 0, "long": {"running": 0, "queued": 0}}
+    assert busy == {"status": "ok", "running": 1, "queued": 1, "reading": 0, "long": {"running": 1, "queued": 1}}
     assert metric(text, "basal_lane_requests_waiting", "long") == 1 and metric(
         text, "basal_lane_requests_waiting", "main") == 0
     assert metric(text, "basal_lane_requests_running", "long") == 1 and metric(
@@ -529,7 +529,7 @@ def test_without_a_long_lane_health_and_metrics_are_as_before():
             return (await c.get("/health")).json(), (await c.get("/metrics")).text
 
     health, text = asyncio.run(serving(srv, go))
-    assert health == {"status": "ok", "running": 0, "queued": 0}
+    assert health == {"status": "ok", "running": 0, "queued": 0, "reading": 0}
     assert "basal_lane_" not in text
 
 
@@ -549,7 +549,7 @@ def test_the_lane_counts_come_back_to_zero_when_a_long_request_is_cancelled():
         await until(lambda: srv.in_flight == 0 and srv.queued == 0)
         return srv.health()[0]
 
-    assert asyncio.run(serving(srv, go)) == {"status": "ok", "running": 0, "queued": 0,
+    assert asyncio.run(serving(srv, go)) == {"status": "ok", "running": 0, "queued": 0, "reading": 0,
                                              "long": {"running": 0, "queued": 0}}
 
 
