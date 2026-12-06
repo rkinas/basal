@@ -338,6 +338,13 @@ def _weight_names(ad, md):
     return found
 
 
+# a looped model's gates, controllers and core gate head (an early-exit probe) were fitted on the unmerged weights, and
+# the engines that need a fused copy (GGUF, Ollama, llama.cpp, vLLM, SGLang) have no loop
+LOOPED_FUSE = ("would merge into its base layers while its loop's files (gates, controllers, the core gate head) "
+               "were fitted on the unmerged ones, and the engines that need a fused copy have no loop: serve it with "
+               "--adapter instead (--mode eager or fast)")
+
+
 def fuse_checkpoint(md, ad, out):
     """Write checkpoint md with the adapter merged into `out` (a new or empty directory): every safetensors file again,
     with the same tensor names, dtypes and metadata, its decoder layers' weights merged as merge_torch merges them
@@ -350,6 +357,8 @@ def fuse_checkpoint(md, ad, out):
     from safetensors import safe_open
     from safetensors.torch import save_file
     md, out = Path(md), Path(out)
+    if why := derive.varloop_refused(md, md, "basal-fuse-adapter", LOOPED_FUSE):  # (before anything is written)
+        raise SystemExit(why)
     names = _weight_names(ad, md)
     by_file = {}
     for key, (f, name) in names.items():
@@ -459,6 +468,10 @@ def main():
     why = derive.modelopt_refused(resolve(a.model, a.revision, metadata_only=True), a.model, "basal-fuse-adapter",
                                   "merge the adapter into")
     if why:  # (before the weights download; --adapter's merged copy for vLLM / SGLang runs this too)
+        raise SystemExit(why)
+    why = derive.varloop_refused(resolve(a.model, a.revision, metadata_only=True), a.model, "basal-fuse-adapter",
+                                 LOOPED_FUSE)
+    if why:
         raise SystemExit(why)
     ad = read(a.adapter)
     md = resolve(a.model, a.revision)

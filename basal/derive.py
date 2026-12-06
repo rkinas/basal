@@ -3,8 +3,8 @@ the plain causal forward refuses: one rule set for basal-finetune (a merged LoRA
 copy --adapter makes for vLLM / SGLang), basal-interpolate and basal-export-gguf --systemone.
 
 - FITTED: what was measured or trained on the source weights' activations and hidden states: the NVFP4 activation
-  scales, the evidence head, the early-exit heads and the thinking folder (its LoRA adapter was trained on the source
-  weights). A model with other weights never takes them over (basal-serve refuses the first three under --adapter for
+  scales, the evidence head, the early-exit heads (exit_heads, and a looped model's core gate head) and the thinking
+  folder (its LoRA adapter was trained on the source weights). A model with other weights never takes them over (basal-serve refuses the first three under --adapter for
   the same reason).
 - CALIBRATIONS: fitted to the source's answers. basal-finetune and basal-fuse-adapter drop them (a fused model takes
   the adapter's own, adapter.fused_calibration); basal-interpolate keeps --meta-from's as a starting point
@@ -15,8 +15,8 @@ copy --adapter makes for vLLM / SGLang), basal-interpolate and basal-export-gguf
   forward only; a tool that reads it with the plain causal forward, one prompt per
   question (fine-tuning, llama.cpp's decision template), would train or describe another reading than the served one.
 - varloop_refused: a looped model (varloop.json) keeps its base model's config.json and weights, its loop in files of
-  its own; the tools that read or write the weights as a plain model (fine-tuning, interpolation, GGUF conversion,
-  folding a temperature, the visualiser's lens) refuse it before any weights are read.
+  its own; the tools that read or write the weights as a plain model (fine-tuning, fusing an adapter, interpolation,
+  GGUF conversion, folding a temperature, the visualiser's lens) refuse it before any weights are read.
 - modelopt_refused: a ModelOpt checkpoint (the -FP8 and -NVFP4 repositories) keeps its quantised weights' scales
   in tensors of their own, which transformers 5.17 and the safetensors readers of these tools do not apply: a LoRA
   trained on it, an adapter fused into it, a GGUF converted from it or an interpolation of it would take the FP8
@@ -38,6 +38,7 @@ from .prompt import model_option_isolation, model_prefix_bidir, model_two_way
 FITTED = (
     "NVFP4_AMAX.json", "evidence_head.pt", "exit_heads", "think",
     "u1a16_gauge_meta.json", "u1_a16_cache_*.safetensors",
+    "core_gate_head.safetensors", "core_gate_head.json",  # (a looped model's early-exit probe on its hidden states)
 )
 CALIBRATIONS = ("CALIBRATION*",)
 DESCRIBES = ("README.md", "MANIFEST.md", "SHA256SUMS")

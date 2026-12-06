@@ -16,7 +16,8 @@ from tests.test_interpolate import make_ckpt
 # a source folder's files under every rule (folders: a file inside them)
 FITTED = ["NVFP4_AMAX.json", "evidence_head.pt", "exit_heads/heads.pt", "exit_heads/thresholds.json",
           "think/adapter/adapter_config.json", "think/config.json",
-          "u1a16_gauge_meta.json", "u1_a16_cache_outer17_emb0.safetensors"]
+          "u1a16_gauge_meta.json", "u1_a16_cache_outer17_emb0.safetensors",
+          "core_gate_head.safetensors", "core_gate_head.json"]
 DESCRIBES = ["README.md", "MANIFEST.md", "SHA256SUMS"]
 CALIBRATIONS = ["CALIBRATION.json", "CALIBRATION.nvfp4.json", "CALIBRATION.think.json"]
 KEPT = ["tokenizer.json", "chat_template.jinja", "processor_config.json"]
@@ -127,6 +128,22 @@ def test_interpolate_refuses_a_looped_model(tmp_path, looped, monkeypatch):
     monkeypatch.setattr("basal.engine.resolve", metadata_only(looped))
     with pytest.raises(SystemExit, match="Remek/looped: a looped model"):
         interpolate_module.main(["Remek/looped", "Remek/looped", "--alpha", "0.5", "--out", str(tmp_path / "o")])
+
+
+def test_fuse_adapter_refuses_a_looped_model(tmp_path, looped, monkeypatch):
+    """It copied the loop's files (varloop_gates, the controllers, the core gate head: an early-exit probe on the
+    source's hidden states) beside the merged base layers; the engines that need a fused copy have no loop."""
+    import sys
+    ad = write_adapter(tmp_path / "edu", "peft", deltas())
+    with pytest.raises(SystemExit, match=f"{re.escape(LOOPED)}; basal-fuse-adapter would merge"):
+        adapter_module.fuse_checkpoint(looped, adapter_module.read(ad), tmp_path / "fused")
+    assert not (tmp_path / "fused").exists()
+    monkeypatch.setattr("basal.engine.resolve", metadata_only(looped))
+    monkeypatch.setattr(sys, "argv", ["basal-fuse-adapter", "--model", "Remek/looped", "--adapter", str(ad),
+                                      "--out", str(tmp_path / "fused")])
+    with pytest.raises(SystemExit, match="Remek/looped: a looped model .*serve it with --adapter instead"):
+        adapter_module.main()
+    assert not (tmp_path / "fused").exists()
 
 
 def test_gguf_export_refuses_a_looped_model(tmp_path, looped, monkeypatch):
