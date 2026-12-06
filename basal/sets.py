@@ -181,6 +181,9 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
                 or not 0 <= fallback_threshold <= 1:
             raise ValueError(f"question {name!r}: fallback_threshold must be a number in 0..1")
     if objective == "threshold":
+        for k, v in (("threshold", threshold), ("min", min), ("max", max)):
+            if isinstance(v, bool):  # (true was read as 1: as every other reader, a boolean is no number here)
+                raise ValueError(f"question {name!r}: {k} must be a number, got {v!r}")
         if threshold is not None:
             x = None
             try:

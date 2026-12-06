@@ -301,3 +301,13 @@ def test_every_accepted_set_meets_its_bounds():
         over = objective == "threshold" and lo is not None and hi is not None and lo > hi
         assert (want_lo is None or len(sel) >= want_lo) and (hi is None or over or len(sel) <= hi), \
             (objective, kw, probs, sel)
+
+
+@pytest.mark.parametrize("field", ["threshold", "min", "max"])
+def test_a_boolean_bound_of_the_threshold_objective_is_refused(field):
+    """Under the threshold objective "threshold": true was read as 1.0 (and min / max true as 1); every other reader
+    refuses a boolean where a number goes. It is refused with 422 through the request parser."""
+    from basal.server import to_items
+    question = {"type": "multi", "instructions": "Which?", "criteria": {"a": "A", "b": "B"}, field: True}
+    with pytest.raises(ValueError, match=f"{field} must be a number, got True"):
+        to_items("x", {"q": question})
