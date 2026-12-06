@@ -94,7 +94,8 @@ def locate(model_dir, fields, spec="auto"):
     """The prepared directory to load: spec "off" -> None; a path -> that directory if its manifest has these fields;
     "auto" -> <model_dir>/prepared/<key>, then <cache_root>/<key>, the first whose manifest matches. A directory
     counts only when every file its manifest lists is there: one that holds its manifest alone (as a metadata download
-    of basal 2.5.0 left it in a model's snapshot) is not loaded, so --prepared auto fetches the rest (fetch)."""
+    of basal 2.5.0 left it in a model's snapshot) is not loaded, so --prepared auto fetches the rest (fetch). A
+    manifest that cannot be read (damaged, cut short) is skipped with one line: the engine compiles as without it."""
     if spec in (None, "off"):
         return None
     k = key(fields)
@@ -102,8 +103,12 @@ def locate(model_dir, fields, spec="auto"):
     for d in cands:
         m = d / "manifest.json"
         if m.exists():
-            man = json.loads(m.read_text(encoding="utf-8"))
-            if man.get("fields") == fields and all((d / f).exists() for f in man.get("files", ())):
+            try:
+                man = json.loads(m.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as e:
+                print(f"basal: prepared start-up: {m} not read ({type(e).__name__}): not loaded", flush=True)
+                continue
+            if isinstance(man, dict) and man.get("fields") == fields and all((d / f).exists() for f in man.get("files", ())):
                 return d
     return None
 
@@ -119,7 +124,7 @@ def fetch(repo, revision, fields):
         man = json.loads(m.read_text(encoding="utf-8"))
     except Exception:  # (no such file, offline, no network)
         return None
-    if man.get("fields") != fields:
+    if not isinstance(man, dict) or man.get("fields") != fields:
         return None
     for f in man.get("files", FILES):
         if f != "manifest.json":

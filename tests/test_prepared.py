@@ -59,6 +59,22 @@ def test_locate_model_dir_then_cache(tmp_path, monkeypatch):
     assert prepared.locate(m, f, str(tmp_path / "x")) is None  # a directory for other fields is not loaded
 
 
+@pytest.mark.parametrize("raw", [b"{\"fields\": {", b"\xff\xfe\x00", b"[]"])
+def test_a_damaged_manifest_is_skipped_not_a_failed_start(tmp_path, monkeypatch, capsys, raw):
+    """A manifest cut short, not UTF-8 or not an object stopped basal-serve's start with a traceback; it is skipped
+    (named in one line) and the next candidate is looked at."""
+    monkeypatch.setenv("BASAL_PREPARED_DIR", str(tmp_path / "cache"))
+    m = model(tmp_path / "m")
+    f = prepared.key_fields(m, "fast", "bfloat16", "sdpa", env=ENV)
+    shipped = m / "prepared" / prepared.key(f)
+    shipped.mkdir(parents=True)
+    (shipped / "manifest.json").write_bytes(raw)
+    assert prepared.locate(m, f) is None
+    c = write(tmp_path / "cache" / prepared.key(f), f)
+    assert prepared.locate(m, f) == c  # (the user cache's, after the damaged one)
+    assert ("manifest.json not read" in capsys.readouterr().out) is (raw != b"[]")
+
+
 def test_save_and_load(tmp_path, monkeypatch):
     """Loading writes the artifacts into the compile cache the engine then reads: ~/.cache/basal/torchinductor when
     TORCHINDUCTOR_CACHE_DIR holds Inductor's /tmp default (engine.persist_compile_cache, which the engine calls only
