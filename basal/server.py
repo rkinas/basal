@@ -3412,7 +3412,7 @@ class Server:
         expanded within --max-branches, rank questions (rank.admit), every question read as to_items reads it (without
         the state), ask_if / depends_on, the engine's option cap and evidence. Server.decide admits every request it
         decides (rank's and tasks' own requests too). -> (the request with its task questions expanded, the task
-        plans or None)."""
+        plans or None, its ask_if gates: ask_gates, read here once for decide; None for a rank request)."""
         max_branches = getattr(self, "max_branches", MAX_BRANCHES)
         check_body(body, max_branches)
         check_json(body, known=CHECKED.get())  # (the fields of a long body were checked as it was read)
@@ -3436,7 +3436,7 @@ class Server:
             self.media_refused(body, pol)
         if any(rank.is_rank(q) for q in body["questions"].values()):
             rank.admit(self, body)  # (its own requests are admitted as they are made)
-            return body, None
+            return body, None, None
         orig, plans = body, None
         if any(tasks.is_task(q) for q in body["questions"].values()):  # classify / verify / compress / extract
             # (each claim, unit or field: a question of its own; a text field's lines grouped within the option cap)
@@ -3444,7 +3444,9 @@ class Server:
             check_branches(body["questions"], max_branches, tasks_of=plans,
                            later=sum(p.get("later", 0) for p in plans.values()))
         qs = to_items("", body["questions"], self.max_options, force_lang=lang or "en")  # (read, nothing rendered)
-        ask_gates(orig["questions"], qs)
+        # (the gates name question keys, noul's yes / no and score levels as the client gave them, never the state's
+        # language or text: decide takes them from here, the check of a long chain no longer run twice)
+        gates = ask_gates(orig["questions"], qs)
         cap = getattr(self.backend, "max_codes", None)  # an engine that reads fewer option codes (Ollama: 20)
         for q in qs:
             if cap is not None and len(q["options"]) > cap:
@@ -3463,7 +3465,7 @@ class Server:
             for q in ev_q:
                 if q["type"] == "multi" or q.get("multi"):
                     raise RequestError(f"question {q['name']!r}: evidence is not supported for multi")
-        return body, plans
+        return body, plans, gates
 
     def media_refused(self, body, pol):
         """A request with media that this server or the request's other fields rule out -> RequestError, before any
@@ -4277,7 +4279,7 @@ class Server:
         place in the rank question ({"question", "step", ...}), on its log line."""
         t0 = time.perf_counter()
         orig = body
-        body, plans = self.admit(body)  # (every check that needs no engine work, before any)
+        body, plans, gates = self.admit(body)  # (every check that needs no engine work, before any)
         media_selectors(body)  # (decision rules: refused per question with media, before it is decoded)
         rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
         # (the think server's log is its think_log: its rank requests take this draw and these ids too)
@@ -4306,7 +4308,6 @@ class Server:
         m = self.media_of(body, pol) if body.get("media") is None else \
             await asyncio.get_running_loop().run_in_executor(self.prep_pool(), self.media_of, body, pol)
         qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
-        gates = ask_gates(orig["questions"], qs)
         rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
         self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
         for q in qs:  # (the fitted fallback thresholds of that reading's calibration)

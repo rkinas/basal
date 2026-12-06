@@ -214,3 +214,17 @@ def test_option_keys_given_as_null_or_true_are_shown_to_the_model_as_the_answer_
     assert choice["branches"][0][1] == ["null", "true", "2.5", "1e+16", "x"]
     multi = to_items("s", {"m": {"type": "multi", "instructions": "Which?", "criteria": crit}})[0]
     assert multi["labels"] == ["null", "true", "2.5", "1e+16", "x"]
+
+
+def test_the_ask_if_gates_are_read_once_per_request(ask, monkeypatch):
+    """ask_gates (the order, the cycle check and the values of ask_if) ran twice per request: in admit, then again in
+    decide on the same questions. decide takes admit's gates; the answers and the skipped questions are as before."""
+    from basal import server as S
+    calls = []
+    real = S.ask_gates
+    monkeypatch.setattr(S, "ask_gates", lambda *a, **k: calls.append(1) or real(*a, **k))
+    questions = {"urgent": noul(0.2), "team": dict(CHOICE, ask_if={"urgent": ["yes"]}),
+                 "tone": dict(SCORE, ask_if={"urgent": ["no"]})}
+    out = ask(questions)
+    assert len(calls) == 1
+    assert out["answers"]["team"] is None and out["answers"]["tone"] is not None and out["usage"]["skipped"] == ["team"]
