@@ -1133,3 +1133,14 @@ def test_leaves_takes_a_unit_with_one_root_only():
     two = ([1, 2, 3, 4, 5, 6, 7], list(range(7)), [0, 0, 0, 1, 1, 2, 2], [2, 4, 6], [-1, 0, -1])
     with pytest.raises(AssertionError, match="one root"):
         GDNGraphBackend._leaves(two, 3)
+
+
+def test_the_qwen35_graph_engine_refuses_a_lane_by_name():
+    """GDNGraphBackend inherited GraphBackend.lane(), which copies the graph engine's buffers but not the recurrent
+    state buffers: lanes would share them. basal-serve refuses --lanes for these models before loading; a library
+    caller asking for a lane is refused too, naming the model kind, before any CUDA work."""
+    from basal.gdn_graph import GDNGraphBackend
+    be = GDNGraphBackend.__new__(GDNGraphBackend)
+    be.dev = torch.device("cuda")
+    with pytest.raises(ValueError, match="Qwen3.5 .Gated DeltaNet."):
+        be.lane()

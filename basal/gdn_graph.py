@@ -1232,6 +1232,12 @@ class GDNGraphBackend(GraphBackend):
         self._shape_line()
 
     # -- buffers -------------------------------------------------------------------------------------------------
+    def lane(self):
+        """Refused: a lane copies GraphBackend's buffers, not this engine's recurrent state buffers, so lanes would
+        share them (basal-serve refuses --lanes for these models before loading; a library caller is told here)."""
+        raise ValueError("--lanes is not available for Qwen3.5 (Gated DeltaNet) models: a lane would share the "
+                         "engine's recurrent state buffers with the other lanes")
+
     def _root_len(self, L):
         """The pass-2 root bucket of a pass-1 length."""
         return self._bucket(L, self.ROOT_LENS)
