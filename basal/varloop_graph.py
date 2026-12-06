@@ -1184,7 +1184,6 @@ class VarLoopRuntimeConfig:
     workset_suffix: int = 192
     workset_topk: int = 128
     workset_coda: bool = False
-    shared_kv: bool = False
     taps: bool = False
     taps_eta3: float = 0.45
     taps_eta4: float = 0.30
@@ -1217,7 +1216,6 @@ def parse_varloop_runtime_config(default_v6: bool = False, auto_mode: str = "aut
         # two answered differently)
         raise ValueError("VARLOOP_WORKSET_CODA=1 is not supported: the early-exit forward always runs the Coda over "
                          "every token; unset VARLOOP_WORKSET_CODA")
-    shared_kv = workset or vl.parse_bool_env("VARLOOP_SHARED_KV", False)
     taps = vl.parse_bool_env("VARLOOP_TAPS", False)
     if taps:
         # (its damping ran in the working-set passes only, which a batch takes when its longest prompt is longer than
@@ -1243,7 +1241,7 @@ def parse_varloop_runtime_config(default_v6: bool = False, auto_mode: str = "aut
     return VarLoopRuntimeConfig(
         auto_mode=am, workset=workset, workset_v2=workset_v2,
         workset_suffix=workset_suffix, workset_topk=workset_topk, workset_coda=workset_coda,
-        shared_kv=shared_kv, taps=taps, taps_eta3=taps_eta3, taps_eta4=taps_eta4,
+        taps=taps, taps_eta3=taps_eta3, taps_eta4=taps_eta4,
         riccati_rho=riccati_rho, postcoda_clean_cd=postcoda_clean_cd, p1_conf_guard=p1_conf_guard,
         max_passes_override=max_passes_override, u1_a16_layers=u1_a16_layers, u1_a16_embed=u1_a16_embed,
         fp8_experts=fp8_experts, fast_kernels=fast_kernels, skip_pad=skip_pad,
@@ -1254,7 +1252,7 @@ def parse_varloop_runtime_config(default_v6: bool = False, auto_mode: str = "aut
 
 def _workset_cfg(default_v6: bool = False):
     c = parse_varloop_runtime_config(default_v6=default_v6)
-    return c.workset, c.workset_suffix, c.workset_topk, c.workset_coda, c.shared_kv, c.taps
+    return c.workset, c.workset_suffix, c.workset_topk, c.workset_coda, c.taps
 
 
 def _postcoda_cd_cfg(default_v6: bool = False):
@@ -2394,9 +2392,7 @@ class VarLoopGemma4Graph:
         T = self.num_passes if num_passes is None else int(num_passes)
         lc = self.cfg_vl
         rc = self.rt_cfg
-        w_suf, k_top, ws_coda, use_taps, ws_v2 = (
-            rc.workset_suffix, rc.workset_topk, rc.workset_coda, rc.taps, rc.workset_v2,
-        )
+        w_suf, k_top, use_taps, ws_v2 = rc.workset_suffix, rc.workset_topk, rc.taps, rc.workset_v2
         rho = rc.riccati_rho
         B, L, D = h0.shape
         twl = masks.get("twl")
@@ -2531,27 +2527,6 @@ class VarLoopGemma4Graph:
                 sub_hcore_fin, sub_hcore_1_fin, self.contrast_omega, h_prev=sub_hc_prev_fin, **self._cd_kw,
             )
             full_hcore.scatter_(1, w_exp_fin, sub_hcore_fin)
-            sub_hcore = sub_hcore_fin
-
-        if ws_coda:
-            sub_pos_f = pos.gather(1, w_idx)
-            sub_rope_f = {t: self.lm.rotary_emb(sub_hcore, sub_pos_f, t) for t in set(self.types)}
-            qp_d = sub_pos_f[:, :, None] - sub_pos_f[:, None, :]
-            m_caus = (qp_d >= 0)[:, None]
-            m_slid = (m_caus & ((qp_d[:, None]) < self.window))
-            if twl is not None:
-                in_tw = ((sub_pos_f[:, :, None] <= twl[:, None, None]) & (sub_pos_f[:, None, :] <= twl[:, None, None]))[:, None]
-                c_masks = {"sliding_attention": m_slid, "full_attention": m_caus, "full_bidir": m_caus | in_tw, "twl": None}
-            else:
-                c_masks = {"sliding_attention": m_slid, "full_attention": m_caus, "twl": None}
-            hist_sub = [st.gather(1, w_exp_fin) for st in hist_full]
-            hc = self.v6v7.format_for_coda(sub_hcore, hist_sub, coda_p) if self.v6v7 is not None else sub_hcore
-            for i in range(lc.n_coda):
-                phys = lc.n_prelude + lc.n_core + i
-                isl = i == lc.n_coda - 1
-                hc = self._layer_step(phys, 0, hc, sub_rope_f, c_masks, None, None,
-                                      ro=sub_ro if isl else None, active_idx=None, coda_p_idx=coda_p)
-            return self._rms(hc, self.lm.norm.weight, self.lm.norm.eps)
 
         hc = self.v6v7.format_for_coda(full_hcore, hist_full, coda_p) if self.v6v7 is not None else full_hcore
         for i in range(lc.n_coda):
