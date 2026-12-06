@@ -62,8 +62,6 @@ def reference(m, toks, lids):
     return out
 
 
-@pytest.mark.xfail(strict=True, reason="M12: not fixed: MLXMetalForward still builds every layer's merged "
-                                      "projections before it rebinds the originals to views")
 def test_p_m12__metal_start_up_peak_holds_at_most_a_few_layers_of_merged_projections(tmp_path, monkeypatch):
     mx = pytest.importorskip("mlx.core")
     pytest.importorskip("mlx_lm")

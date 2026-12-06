@@ -72,8 +72,6 @@ def start_mlx(path, forward):
         return None, str(e)
 
 
-@pytest.mark.xfail(strict=True, reason="H08: not fixed: --mode mlx loads a hidden_act='relu' Llama and computes SwiGLU "
-                                      "on every MLX forward (only the TPU config reader refuses it)")
 @pytest.mark.parametrize("forward", ["mlx-lm", "basal", "metal"])
 def test_p_h08__mlx_reads_a_relu_llama_as_transformers_or_refuses_it(tmp_path, forward):
     pytest.importorskip("mlx.core")
