@@ -53,7 +53,10 @@ def requests(args, calls):
     ({"host": "attacker.example:8000"}, 403),
     ({"origin": "http://attacker.example"}, 403),                            # another site's page
     ({"origin": "null"}, 403),
-    ({"origin": "http://localhost:3000"}, 200),                              # a local page
+    ({"origin": "http://127.0.0.1:8000"}, 200),                              # its own page
+    ({"origin": "http://localhost:8000"}, 200),                              # its own page, another loopback name
+    ({"origin": "http://localhost:3000"}, 403),                              # a page of another local port
+    ({"origin": "http://127.0.0.1:8888"}, 403),
 ])
 def test_a_loopback_server_without_keys_answers_only_its_own_host(headers, status):
     calls = []
@@ -269,14 +272,40 @@ def test_a_request_with_two_hosts_or_two_origins_is_refused():
 
 def test_a_page_of_an_allowed_hosts_name_on_another_port_or_scheme_is_another_site():
     """--allowed-hosts basal.lan: a page of basal.lan on any port or scheme passed by its name alone (a sibling
-    service's page could make the server act). Only the request's own site passes now; a page of this machine (any
-    port: a loopback name) still does, as SERVING.md says ("an Origin other than a loopback page")."""
+    service's page could make the server act). Only the server's own site passes now: its port and scheme, on any of
+    the names the Host check takes; a page of this machine on another port is another site too (SF-H-01.1)."""
     calls = []
     post = requests(["--host", "127.0.0.1", "--allowed-hosts", "basal.lan"], calls)
     assert post({"host": "basal.lan:8000", "origin": "http://basal.lan:8000"})[0] == 200
     assert post({"host": "basal.lan", "origin": "https://basal.lan"})[0] == 200
     assert post({"host": "basal.lan:8000", "origin": "http://basal.lan:9000"})[0] == 403
-    assert post({"host": "basal.lan:8000", "origin": "http://localhost:3000"})[0] == 200
+    assert post({"host": "basal.lan:8000", "origin": "http://localhost:3000"})[0] == 403
+    assert post({"host": "basal.lan:8000", "origin": "http://localhost:8000"})[0] == 200  # (its port, another name)
+    assert post({"host": "127.0.0.1:8000", "origin": "http://basal.lan:8000"})[0] == 200
+
+
+def test_a_page_of_this_machine_on_another_port_passes_only_through_cors_origins():
+    """SF-H-01.1: a loopback server without keys took a page of any local port for its own (a dev server's page on
+    localhost:3000, or any other local web app, could make it act). Now the Origin passes when it is the server's own
+    site (scheme, host and port, on any of the names the Host check takes) or when --cors-origins lists it, as
+    SERVING.md says; the router checks the same way."""
+    calls = []
+    post = requests(["--host", "127.0.0.1"], calls)
+    assert [post({"origin": o})[0] for o in ("http://localhost:3000", "http://127.0.0.1:8888", "http://[::1]:5173",
+                                              "http://localhost.:3000")] == [403] * 4
+    assert [post({"origin": o})[0] for o in ("http://127.0.0.1:8000", "http://localhost:8000", "http://[::1]:8000",
+                                              "http://localhost.:8000")] == [200] * 4
+    listed = requests(["--host", "127.0.0.1", "--cors-origins", "http://localhost:3000"], calls)
+    assert listed({"origin": "http://localhost:3000"})[0] == 200 and listed({"origin": "http://localhost:3001"})[0] == 403
+    assert len(calls) == 5
+
+    def handler(req):
+        return httpx.Response(200, json={"status": "ok"} if req.url.path == "/health" else {"answers": {}})
+    rt = R.Router(["http://main"], transport=httpx.MockTransport(handler))
+    with TestClient(R.app(rt, poll_s=0.05, hosts=allowed_hosts("127.0.0.1")), base_url="http://127.0.0.1:8100") as c:
+        asyncio.run(rt.poll())
+        assert c.post("/v1/systemone", json=BODY, headers={"origin": "http://localhost:3000"}).status_code == 403
+        assert c.post("/v1/systemone", json=BODY, headers={"origin": "http://localhost:8100"}).status_code == 200
 
 
 def test_a_plain_http_page_of_the_host_is_not_the_site_of_a_server_on_https():
