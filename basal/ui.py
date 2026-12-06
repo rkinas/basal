@@ -51,6 +51,19 @@ HEADERS = {  # the page: nothing from outside this server, never framed, no refe
     "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache"}
 
 
+def page_headers(html):
+    """HEADERS for the page html (its bytes): its own inline scripts run, named by their sha256, and no other (the
+    policy had script-src 'unsafe-inline', under which a script injected into the page would run too)."""
+    import base64
+    import hashlib
+    text = html.replace(b"\r\n", b"\n").replace(b"\r", b"\n")  # (a browser hashes the script as it parsed it)
+    scripts = [body for attrs, body in re.findall(rb"<script([^>]*)>(.*?)</script>", text, flags=re.S | re.I)
+               if b"src=" not in attrs]
+    allowed = " ".join("'sha256-" + base64.b64encode(hashlib.sha256(s).digest()).decode() + "'" for s in scripts)
+    csp = HEADERS["Content-Security-Policy"].replace("script-src 'unsafe-inline'", "script-src " + (allowed or "'none'"))
+    return {**HEADERS, "Content-Security-Policy": csp}
+
+
 def size(body):
     """(questions, options) of a decision request body for the recent-requests table: the options of a question are its
     criteria, choices, levels or tools (2 for a yes / no question without them). Never raises: (None, None) for a body
@@ -327,7 +340,8 @@ def with_page(app, html):
     """app with GET /ui (html, a page next to this module) and its fonts in front of it, for basal-serve's UI and
     basal-router's. The files are read once, here."""
     from starlette.responses import Response
-    files = {"/ui": ((HERE / html).read_bytes(), "text/html; charset=utf-8", HEADERS)}
+    page_bytes = (HERE / html).read_bytes()
+    files = {"/ui": (page_bytes, "text/html; charset=utf-8", page_headers(page_bytes))}
     for name in FONTS:
         kind = "font/woff2" if name.endswith(".woff2") else "text/plain; charset=utf-8"
         files[f"/ui/fonts/{name}"] = ((HERE / "fonts" / name).read_bytes(), kind,

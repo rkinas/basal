@@ -380,9 +380,10 @@ def main():
 
     from .auth import allowed_hosts, host_check
     from .request import MAX_BODY_BYTES, limit_body
-    from .ui import HEADERS  # (the page as basal-serve's UI page: nothing from outside, never framed, no referrer)
+    from .ui import page_headers  # (as basal-serve's UI page: nothing from outside, never framed, no referrer)
+    page = page_headers((HERE / "viz.html").read_bytes())
     app = Starlette(routes=[
-        Route("/", lambda _: FileResponse(HERE / "viz.html", headers=HEADERS)),
+        Route("/", lambda _: FileResponse(HERE / "viz.html", headers=page)),
         Route("/api/info", lambda _: JSONResponse(ex.info)),
         Route("/api/examples", lambda _: JSONResponse(exs)),
         Route("/api/explain", explain, methods=["POST"]),

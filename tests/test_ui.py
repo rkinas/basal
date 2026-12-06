@@ -442,3 +442,23 @@ def test_full_keeps_200_requests(monkeypatch):
 def test_page_escapes_the_gpu_temperature():
     page = (ROOT / "basal/ui.html").read_text(encoding="utf-8")
     assert "esc(g.temp) + ' °C'" in page and "g.temp + ' °C'" not in page
+
+
+def test_the_pages_run_only_their_own_scripts():
+    """The pages' policy had script-src 'unsafe-inline': a script injected into a page would have run. Each page's
+    policy now names its own inline scripts by their sha256, and no other (basal-serve's and basal-router's UI pages,
+    and basal-viz's)."""
+    import base64
+    for name in ("ui.html", "router_ui.html", "viz.html"):
+        html = (Path(ui_module.__file__).parent / name).read_bytes()
+        csp = ui_module.page_headers(html)["Content-Security-Policy"]
+        script_src = next(p.split()[1:] for p in csp.split(";") if p.split()[:1] == ["script-src"])
+        scripts = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
+        assert scripts and "'unsafe-inline'" not in script_src, (name, csp)
+        assert script_src == ["'sha256-" + base64.b64encode(hashlib.sha256(s).digest()).decode() + "'"
+                              for s in scripts], name
+        assert ui_module.page_headers(html.replace(b"<script>", b"<script>alert(1);"))["Content-Security-Policy"] != csp
+    from starlette.responses import PlainTextResponse
+    from starlette.testclient import TestClient
+    served = TestClient(ui_module.with_page(PlainTextResponse("next"), "ui.html")).get("/ui")
+    assert served.headers["content-security-policy"] == ui_module.page_headers(served.content)["Content-Security-Policy"]
