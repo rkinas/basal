@@ -157,8 +157,8 @@ const FTYP: Record<string, string> = {
   hevc: "image/heic", hevx: "image/heic", mif1: "image/heif", msf1: "image/heif",
 };
 
-/** The content type of media bytes from their first bytes (PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIF, WAV, FLAC,
- *  Ogg, MP3); undefined when they do not tell. */
+/** The content type of media bytes from their first bytes (PNG, JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIC, HEIF, WAV,
+ *  FLAC, Ogg, MP3); undefined when they do not tell. */
 export function mediaTypeOf(bytes: Uint8Array): string | undefined {
   const at = (from: number, magic: number[]) => magic.every((b, i) => bytes[from + i] === b);
   for (const [from, magic, type] of SIGNATURES) if (at(from, magic) && (from !== 8 || at(0, RIFF))) return type;

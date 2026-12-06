@@ -152,6 +152,16 @@ describe("retries", () => {
     const later = retryAfterOf(new Date(Date.now() + 30000).toUTCString());
     assert.ok(later > 25 && later <= 30, String(later));
     assert.equal(retryAfterOf(new Date(Date.now() - 30000).toUTCString()), 0);
+    // (SF-M-06: Date.parse read any text with a year, "foo 2099" a wait of 73 years that ended the retries, and an
+    // asctime date in the local zone; basal_sdk reads neither so)
+    for (const v of ["foo 2099", "x 1", "Sun, 31 Foo 2099 08:49:37 GMT"]) assert.equal(retryAfterOf(v), undefined, v);
+    const t = new Date(Date.now() + 30000);
+    const asctime = t.toUTCString().replace(/^(\w{3}), (\d{2}) (\w{3}) (\d{4}) ([\d:]{8}) GMT$/,
+      (_, d, day, mon, y, hms) => `${d} ${mon} ${day.replace(/^0/, " ")} ${hms} ${y}`);
+    const inAsctime = retryAfterOf(asctime);
+    assert.ok(inAsctime > 25 && inAsctime <= 30, `${asctime}: ${inAsctime}`);
+    const rfc850 = retryAfterOf(t.toUTCString().replace(/^(\w{3}), (\d{2}) (\w{3}) \d{2}(\d{2})/, "$1day, $2-$3-$4"));
+    assert.ok(rfc850 > 25 && rfc850 <= 30, String(rfc850));
   });
 
   test("the caller's abort ends a backoff wait", async () => {

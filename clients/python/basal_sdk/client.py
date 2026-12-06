@@ -174,14 +174,14 @@ FTYP = {b"avif": "image/avif", b"avis": "image/avif", b"heic": "image/heic", b"h
 
 def media_type(name, data):
     """The content type of a media file: image/... or audio/... from its file name, else from its first bytes (PNG,
-    JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIF, WAV, FLAC, Ogg, MP3); None when neither tells."""
+    JPEG, GIF, WebP, BMP, TIFF, AVIF, HEIC, HEIF, WAV, FLAC, Ogg, MP3); None when neither tells."""
     guess = mimetypes.guess_type(name)[0] if name else None
     if guess and guess.split("/")[0] in ("image", "audio"):
         return guess
     for at, magic, ctype in SIGNATURES:
         if data[at:at + len(magic)] == magic and (at != 8 or data[:4] == b"RIFF"):
             return ctype
-    return FTYP.get(data[8:12]) if data[4:8] == b"ftyp" else None
+    return FTYP.get(bytes(data[8:12])) if data[4:8] == b"ftyp" else None
 
 
 def _media_part(n, item):

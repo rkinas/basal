@@ -70,8 +70,19 @@ export function failsOpen(e: BasalError): boolean {
 export function retryAfterOf(value: string | null | undefined): number | undefined {
   const v = (value ?? "").trim();
   if (!v) return undefined;
-  const s = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v) ? Number(v) : (Date.parse(v) - Date.now()) / 1000;
+  const s = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v) ? Number(v) : (dateOf(v) - Date.now()) / 1000;
   return Number.isFinite(s) ? Math.max(0, s) : undefined;
+}
+
+// An HTTP date (IMF-fixdate, RFC 850, or RFC 2822's with a zone) and asctime's (no zone: UTC), the dates basal_sdk
+// reads. Date.parse alone read any text with a year in it ("foo 2099": 73 years, which ended the retries) and asctime
+// in the local zone.
+const HTTP_DATE = /^(?:[A-Za-z]{3,9}, )?\d{1,2}[ -][A-Za-z]{3}[ -]\d{2,4} \d{2}:\d{2}(?::\d{2})? (?:GMT|UTC|UT|[+-]\d{4})$/;
+const ASCTIME = /^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+
+function dateOf(v: string): number {
+  if (HTTP_DATE.test(v)) return Date.parse(v);
+  return ASCTIME.test(v) ? Date.parse(v + " GMT") : NaN;
 }
 
 /** The error of a non-200 response; retryAfter: its Retry-After in seconds. */

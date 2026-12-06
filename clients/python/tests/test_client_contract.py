@@ -199,3 +199,19 @@ def test_async_files_are_read_off_the_event_loop():
     assert answers["q"]["noul"] == 0.9 and len(sent) == 1 and b"receipt.png" in sent[0].content
     start, end = f.span
     assert sum(start < t < end for t in beats) >= 5, (len(beats), end - start)
+
+
+@pytest.mark.parametrize("brand,ctype", [(b"avif", "image/avif"), (b"heic", "image/heic"), (b"mif1", "image/heif"),
+                                         (b"isom", None)])
+def test_an_avif_or_heif_file_is_known_by_its_bytes(brand, ctype):
+    """SF-M-06: a photo from a phone (HEIC) or an AVIF given as bytes, without a file name, was refused ("its type is not
+    known"): its "ftyp" box names its brand. An MP4's brand (isom) is no image."""
+    data = b"\x00\x00\x00\x1cftyp" + brand + b"\x00" * 16
+    assert C.media_type(None, data) == ctype
+    if ctype is not None:
+        assert C._media_part(0, data)[1][2] == ctype
+
+
+def test_a_retry_after_that_is_no_date_is_ignored():
+    """The TypeScript client read "foo 2099" as a date 73 years ahead (which ended its retries); this one never did."""
+    assert C._retry_after(httpx.Response(503, headers={"Retry-After": "foo 2099"})) is None
