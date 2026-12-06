@@ -44,6 +44,11 @@ about 5 points. Evidence spans never point into the facts block.
 Polish only (dates in Polish formats, amounts in zł / PLN / euro). The same code is importable:
 `from basal.facts import inject`.
 
+Amounts may use space or dot thousands separators ("14 500", "14.500") and a decimal comma, and a minus right before an
+amount is kept. A fraction of a duration ("1,5 roku", "pół roku") gives no duration fact. A duration's plural is written
+as the models were trained on it ("+ 6 miesiące", "+ 5 lata"): the numbers are right, and the wording changes with the
+next training.
+
 The facts are computed from the state only. Dates, durations and amounts written in a question's `instructions` or
 `criteria`, such as a rule "zwrot w ciągu 14 dni od doręczenia" placed in the question, are not seen, so the block
 cannot relate them to the dates of the state. Put such a rule in the state, after the facts of the case: the block

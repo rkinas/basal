@@ -270,6 +270,17 @@ Each line names the engine and the condition: most of these answers were wrong, 
 - `"facts": "auto"`: VAT lines and money comparisons are exact to the grosz for every amount they state, so the facts
   text changes only for amounts of 24 or more digits, which were rounded. An amount too long to write to the grosz gives
   no fact instead of an HTTP 500.
+- `"facts": "auto"` (Polish states, every engine; also the training-time function) reads dot-thousands amounts,
+  decimal durations, a capitalised verb, negative amounts and the 2011 / 2018 day-off rules right:
+  - "14.500 euro" was read as 500 euro and "2.000.000 euro" as 0;
+  - "1,5 roku" or "pół roku" was "+ 1 rok", and now gives no duration fact;
+  - "Wykorzystano 3 000 zł." at the start of a sentence, or a list of spending sentences, was left out of the budget
+    remainder;
+  - "-500 zł" lost its minus;
+  - 6 January was a day off in every year, not only from 2011, and 12 November 2018 was missing.
+
+  Every other state gets the same facts text, byte for byte: 480 generated snippets and every facts input of the test
+  suite were checked against 3.0.3's code.
 - `--merge on` with an FP8 checkpoint whose merged projections have different input scales: those layers stay unmerged
   (they shared the largest scale, which quantised the other projections' inputs at a coarser step). `--merge auto` never
   merges FP8 checkpoints, and equal scales merge as before.
