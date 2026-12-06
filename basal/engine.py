@@ -1650,7 +1650,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
             raise ValueError(f"--compile-scope layer: the bf16 Llama forward only, not {what}")
     fp8_scaling = fp8_scaling_of(fp8_scaling, quant, gemma, ckpt)
     if fp8_scaling == "block" and (quant != "fp8" or (not gemma and llama_graph != "on" and not varloop_m)):
-        raise ValueError("--fp8-scaling block: --mode fp8 with basal-omni (Gemma 4) only")
+        raise ValueError("--fp8-scaling block: --mode fp8 with basal-omni (Gemma 4), a looped model or a Llama model "
+                         "with --llama-graph on only; leave --fp8-scaling at auto for this one")
     if fp8_bf16_layers is not None and fp8_bf16_layers < 0:
         raise ValueError(f"--fp8-bf16-layers {fp8_bf16_layers}: give 0 or more layers")
     if gemma and not varloop_m and (fp8_scaling == "block" or quant in ("nvfp4", "int8")):
@@ -1658,7 +1659,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         if why:
             raise ValueError(why)
     if quant == "int8" and not gemma and llama_graph != "on" and not varloop_m:
-        raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4)")
+        raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4), looped "
+                         "models and Llama models with --llama-graph on; serve this one with --mode fast (bf16)")
     why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma or varloop_m, ckpt, llama_graph,
                              looped_gemma=gemma and varloop_m)
     if why:

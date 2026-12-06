@@ -203,3 +203,20 @@ def test_compact_rows_are_refused_for_a_looped_gemma_model(tmp_path):
     graph_options(str(tmp_path), batches="auto")
     with pytest.raises(ValueError, match="--batches compact: a looped Gemma 4 model.*--batches auto or default"):
         graph_options(str(tmp_path), batches="compact")
+
+
+def test_block_fp8_and_int8_refusals_name_every_engine_that_serves_them(tmp_path, monkeypatch):
+    """Block FP8 and int8 at load time serve basal-omni, looped models and Llama models with --llama-graph on; their
+    refusals for other models said basal-omni only (from before LlamaGraph took them) and named nothing to use."""
+    import json
+
+    from basal import engine, int8block
+    monkeypatch.setattr(engine, "fp8_refused", lambda: None)
+    monkeypatch.setattr(int8block, "int8_refused", lambda: None)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama", "hidden_size": 2048,
+                                                      "num_attention_heads": 16}))
+    with pytest.raises(ValueError, match="--llama-graph on only; leave --fp8-scaling at auto"):
+        engine.graph_options(str(tmp_path), quant="fp8", fp8_scaling="block")
+    with pytest.raises(ValueError, match="--llama-graph on; serve this one with --mode fast"):
+        engine.graph_options(str(tmp_path), quant="int8")
+    engine.graph_options(str(tmp_path), quant="fp8", fp8_scaling="block", llama_graph="on")
