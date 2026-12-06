@@ -1219,6 +1219,12 @@ def parse_varloop_runtime_config(default_v6: bool = False, auto_mode: str = "aut
                          "every token; unset VARLOOP_WORKSET_CODA")
     shared_kv = workset or vl.parse_bool_env("VARLOOP_SHARED_KV", False)
     taps = vl.parse_bool_env("VARLOOP_TAPS", False)
+    if taps:
+        # (its damping ran in the working-set passes only, which a batch takes when its longest prompt is longer than
+        # the working set: from the third pass, a short prompt answered differently beside a long one than alone)
+        raise ValueError("VARLOOP_TAPS=1 is not supported: its damping ran only in the working-set passes, which a "
+                         "batch takes by its longest prompt, so a short prompt's answer depended on the prompts beside "
+                         "it; unset VARLOOP_TAPS")
     taps_eta3 = vl.parse_float_env("VARLOOP_TAPS_ETA3", 0.45, lo=0.0, hi=1.0)
     taps_eta4 = vl.parse_float_env("VARLOOP_TAPS_ETA4", 0.30, lo=0.0, hi=1.0)
     riccati_rho = vl.parse_float_env("VARLOOP_RICCATI_RHO", 0.0, lo=0.0)

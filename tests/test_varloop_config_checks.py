@@ -28,6 +28,48 @@ def test_workset_coda_refused(tmp_path, monkeypatch):
     assert vg.parse_varloop_runtime_config(default_v6=True).workset_coda is False
 
 
+def test_taps_refused(tmp_path, monkeypatch):
+    """VARLOOP_TAPS=1 damped the third and later passes in the working-set passes only, and a batch takes those when
+    its longest prompt is longer than the working set. On this tiny model at three passes, with a working set of 4 + 4
+    tokens, an 8-token prompt gave its first option 0.323520 alone and 0.545857 beside an 18-token prompt, in either
+    order (with VARLOOP_TAPS off, 0.323520 in all three). Refused when the forward is built."""
+    monkeypatch.setenv("VARLOOP_TAPS", "1")
+    with pytest.raises(ValueError, match="VARLOOP_TAPS=1 is not supported"):
+        vg.parse_varloop_runtime_config(default_v6=True)
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    wb._write_tiny_v6_controller(md, D=64)
+    with pytest.raises(ValueError, match="unset VARLOOP_TAPS"):
+        vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=3, merge=True)
+    monkeypatch.setenv("VARLOOP_TAPS", "0")
+    assert vg.parse_varloop_runtime_config(default_v6=True).taps is False
+
+
+def test_short_prompt_answers_alike_alone_and_beside_a_long_one_at_three_passes(tmp_path, monkeypatch):
+    """Without TAPS, the 8-token prompt of test_taps_refused answers alike alone (every token, pass by pass) and beside
+    the 18-token prompt (the working-set passes, all its tokens selected), up to rounding."""
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    wb._write_tiny_v6_controller(md, D=64)
+    wb._write_tiny_core_gate(md, D=64, bias_logit=-3.0)
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=3, merge=True)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    gen = torch.Generator().manual_seed(5)
+    short = torch.randint(1, 100, (8,), generator=gen).tolist()
+    long_ = torch.randint(1, 100, (18,), generator=gen).tolist()
+    got = {}
+    for name, rows, k in (("alone", [short], 0), ("first", [short, long_], 0), ("second", [long_, short], 1)):
+        ids, ro, twl = wb._batch(rows)
+        _, p, passes = g.forward_with_exit(ids, ro, readout, [wb.LIDS] * len(rows), twl=twl)
+        assert int(passes[k]) == 3
+        got[name] = (g.last_exit_stats["mode"], p[k])
+    assert got["alone"][0] == "core_gate" and got["first"][0] == got["second"][0] == "core_gate_workset"
+    for name in ("first", "second"):
+        assert torch.allclose(got[name][1], got["alone"][1], atol=1e-5, rtol=0), f"{name}: {got[name][1].tolist()}"
+
+
 def test_cd_ref_prev_refused_where_not_applied(tmp_path, monkeypatch):
     """VARLOOP_CD_REF=prev contrasts with the previous pass in the Gemma 4 looped graph forward; the eager looped forward
     and the Llama looped graph forward contrasted with pass 1 whatever it said: refused there."""
