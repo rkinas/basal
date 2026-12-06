@@ -1017,6 +1017,20 @@ def test_rowfp8_mm_follows_fp8_accum(monkeypatch):
     assert seen == [True, False]
 
 
+
+def test_rowfp8_quantises_the_widest_looped_row_exactly_per_row():
+    """The widest row the looped models quantise to row FP8 is the MLP intermediate, 15,360 (basal-cortex-1.0-edge and
+    -max). The kernel loads it as one tile (BLOCK_D 16,384) and computes the same maths as this reference: scale =
+    row amax / 448, codes within half an e4m3 step (tests/test_varloop_row_kernels_cuda.py checks the kernel)."""
+    torch.manual_seed(0)
+    x = torch.randn(3, 15360) * torch.tensor([[0.01], [1.0], [300.0]])
+    q, s = vk.quant_rowfp8(x)
+    assert q.shape == (16, 15360) and s.shape == (16, 1)
+    assert torch.equal(s[:3, 0], x.abs().amax(dim=1) / 448.0)
+    back = q[:3].float() * s[:3]
+    assert ((back - x).abs() <= x.abs() * 2.0**-4 + s[:3] * 2.0**-9).all()  # (e4m3: 3 mantissa bits; subnormals)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_moe_fallback_answers_as_with_index_add(dtype):
     """The MoE fallback adds each expert's rows by reading, adding and writing back (a token picks an expert once):

@@ -131,6 +131,12 @@ def test_quant_rowfp8(M, D):
     _assert_fp8_close(q[:M], q_ref[:M])
 
 
+
+def test_quant_rowfp8_on_the_widest_looped_row():
+    """15,360: the MLP intermediate of basal-cortex-1.0-edge and -max, the widest row the looped models quantise (one
+    BLOCK_D = 16,384 tile)."""
+    test_quant_rowfp8(2048, 15360)
+
 @pytest.mark.parametrize("res", [True, False])
 @pytest.mark.parametrize("D", HIDDEN)
 @pytest.mark.parametrize("M", ROWS)
