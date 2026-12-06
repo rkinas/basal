@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 import numpy as np
+import pytest
 
 import basal.server as server_module
 from basal import calibrate
@@ -173,3 +174,28 @@ def test_a_compared_file_of_another_adapter_keeps_no_threshold_without_model(tmp
         c = calibrate.http_context(a)
         assert ("thresholds" in c.baseline) is kept, served_adapter
         assert ("it was fitted with adapter ad@sha256:abc" in capsys.readouterr().err) is not kept
+
+
+@pytest.mark.parametrize("mode, quant, args_quant", [("fast", "int8", "int8"), ("fp8", "fp8", None), ("fast", None, None),
+                                                     ("fast", "absent", None), ("fast", "int8+u1a16:x", "int8"),
+                                                     ("fast", "u1a16:x", None)])
+def test_url_mode_reads_the_servers_quantisation_as_in_process(tmp_path, monkeypatch, mode, quant, args_quant):
+    """--url read the quantisation from the mode's name only, so a server run with --mode fast --quant int8 was fitted
+    as the bf16 engine: compared with CALIBRATION.json, not CALIBRATION.int8.json, and written as engine "fast". The
+    server's reported quant decides (its VarLoop tag after "+" left out), as a.quant does in process; a server that does
+    not report it, the mode's."""
+    md = tmp_path / "m"
+    md.mkdir()
+    for name, T in (("CALIBRATION.json", 1.11), ("CALIBRATION.int8.json", 1.22), ("CALIBRATION.fp8.json", 1.33)):
+        (md / name).write_text(json.dumps({"temperature_per_prim": {"choice": T}}), encoding="utf-8")
+    entry = dict(name="m", mode=mode, prompt_format=1, orders=1, temperature_per_prim={})
+    if quant != "absent":
+        entry["quant"] = quant
+    monkeypatch.setattr(httpx, "get", lambda *_, **__: SimpleNamespace(status_code=200, json=lambda: {"models": [entry]}))
+    monkeypatch.setattr(calibrate, "resolve", lambda *a, **k: md)
+    c = calibrate.http_context(calibrate.parser().parse_args(["in.jsonl", "--url", "http://127.0.0.1:1", "--model", "m"]))
+    in_process = args_quant or calibrate.MODES[mode][1]  # (local_context: a.quant or the mode's)
+    assert c.quant == in_process
+    want = {None: "CALIBRATION.json", "int8": "CALIBRATION.int8.json", "fp8": "CALIBRATION.fp8.json"}[in_process]
+    assert c.base_file.name == want
+    assert calibrate.engine_name(c.kind, c.quant) == {None: "fast", "int8": "int8", "fp8": "fp8"}[in_process]

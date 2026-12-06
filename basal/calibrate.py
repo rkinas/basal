@@ -2046,6 +2046,9 @@ def server_identity(c, entry, a):
               f"cache's (--revision {c.revision} compares with the server's own)", file=sys.stderr)
 
 
+QUANTS = ("fp8", "nvfp4", "int8", "q8")  # basal-serve --quant's choices
+
+
 def http_context(a):
     """--url: the running server (it must serve raw probabilities) and the calibration to compare with -> the engine
     context (base URL, mode, engine text, adapter identity, orders, kind, quant, preset, model, revision, model files,
@@ -2075,8 +2078,12 @@ def http_context(a):
         c.kind = "mlx"
         parts = c.mode.split(".")
         c.quant = parts[2] if len(parts) >= 3 else entry.get("quant")
-    else:
+    else:  # the server's quantisation (its --quant, or the mode's: in process, a.quant or the mode's), the mode's for a
+        # server that does not report it; a VarLoop tag after "+" is no quantisation of the file's name
         c.kind, c.quant = MODES.get(c.mode, ("", None, False))[:2]
+        served_quant = str(entry.get("quant") or "").split("+", 1)[0]
+        if served_quant in QUANTS:
+            c.quant = served_quant
     c.preset = entry.get("vllm_preset")  # --mode vllm: the server's preset (servers before 2.2.1: none)
     md = resolve(a.model, a.revision, metadata_only=True) if a.model else None
     c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
