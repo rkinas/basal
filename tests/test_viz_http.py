@@ -92,3 +92,12 @@ def test_the_page_server_checks_host_origin_and_body_size(monkeypatch):
     # the page was served with no Content-Security-Policy, nosniff or no-referrer (basal-serve's UI page has them)
     assert page.status_code == 200 and "frame-ancestors 'none'" in page.headers["content-security-policy"]
     assert page.headers["x-content-type-options"] == "nosniff" and page.headers["referrer-policy"] == "no-referrer"
+
+
+def test_a_question_skipped_by_ask_if_is_compared_as_unanswered():
+    """basal-serve answers null for a question its ask_if skips: basal-viz's comparison raised AttributeError on it."""
+    from basal.viz import compare_served
+    res = {"questions": [{"qname": "dept", "label_key": None, "keys": ["it", "hr"], "calibrated": [0.75, 0.25]},
+                         {"qname": "why", "label_key": None, "keys": ["a", "b"], "calibrated": [0.5, 0.5]}]}
+    out = compare_served(res, {"answers": {"dept": {"probabilities": {"it": 0.7, "hr": 0.3}}, "why": None}})
+    assert abs(out["questions"][0]["served_max_diff"] - 0.05) < 1e-9 and out["questions"][1]["served_max_diff"] is None

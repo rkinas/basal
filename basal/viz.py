@@ -313,7 +313,7 @@ class Explainer:
 def compare_served(res, served):
     """Largest difference between each explained distribution and the probabilities basal-serve returns."""
     for q in res["questions"]:
-        a = served["answers"].get(q["qname"], {}).get("probabilities") or {}
+        a = (served["answers"].get(q["qname"]) or {}).get("probabilities") or {}  # (null: skipped by its ask_if)
         if q["label_key"] is not None:
             ours = {q["label_key"]: q["calibrated"][0]}  # multi: P(yes) per label
         else:
