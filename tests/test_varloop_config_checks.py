@@ -139,3 +139,34 @@ def test_looped_early_exit_served_on_the_rows_that_apply_it(tmp_path, monkeypatc
     # (before: shared, the two questions formed one branched row, which runs every pass without an exit decision)
     be_shared = _graph_backend(model, g, shared=True, v6v7_op=False)
     assert {kind for _, kind in be_shared._forwards(be_shared._units([(qs, lids)]))} == {"tree"}
+
+
+def test_eager_looped_whole_rows_batched_within_the_eager_memory_bounds(tmp_path, monkeypatch):
+    """The eager looped forward ran all of a request's whole rows (two-way questions) in one batch; it now batches
+    them as the eager engine does: a prompt longer than CHUNK alone, the others by length within MAX_BATCH_TOKENS
+    padded tokens. A request that fits runs in one batch, as before."""
+    md, model, _, _ = tv._save_varloop_llama(tmp_path, n_layers=4, awaken=True)
+    vf = VarLoopForward(model, md, num_passes=2, two_way={"max_record": 1 << 20, "max_prompt": 1 << 20})
+    g = torch.Generator().manual_seed(9)
+    toks = [torch.randint(2, 120, (n,), generator=g).tolist() for n in (12, 30, 7, 18, 9, 25)]
+    lids = [[10, 20, 30, 40]] * len(toks)
+    calls = []
+    real = vf.forward_batch
+
+    def spy(seqs, *a, **k):
+        calls.append((len(seqs), max(map(len, seqs))))
+        return real(seqs, *a, **k)
+    monkeypatch.setattr(vf, "forward_batch", spy)
+    whole = vf.run_groups([(toks, lids)])[0]
+    assert calls == [(6, 30)]
+    calls.clear()
+    vf.CHUNK, vf.MAX_BATCH_TOKENS = 20, 40
+    split = vf.run_groups([(toks, lids)])[0]
+    assert sorted(calls) == sorted([(3, 12), (1, 18), (1, 25), (1, 30)])  # 7, 9, 12 | 18 | 25 and 30 alone
+    for n, m in calls:
+        assert m > vf.CHUNK and n == 1 or n * m <= vf.MAX_BATCH_TOKENS
+    for a, b in zip(whole, split):
+        assert torch.allclose(torch.tensor(a), torch.tensor(b), atol=1e-5, rtol=0)
+    calls.clear()
+    vf.run_groups([([toks[1]], [lids[1]])])  # one prompt longer than CHUNK: alone, as before
+    assert calls == [(1, 30)]

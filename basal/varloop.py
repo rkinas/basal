@@ -513,6 +513,8 @@ class VarLoopForward:
     - Coda-Lens early exit (`exit_tau`) with batch compaction on hard items
     """
 
+    # memory bounds of the whole-row forwards, as EagerBackend's (the attention scores are B x heads x L x L): prompts
+    # longer than CHUNK run alone, shorter ones in batches of up to MAX_BATCH_TOKENS padded tokens (_whole_rows)
     CHUNK = 2048
     MAX_BATCH_TOKENS = 16384
 
@@ -1273,6 +1275,31 @@ class VarLoopForward:
         return [record <= self.two_way["max_record"] and len(t) <= self.two_way["max_prompt"] for t in toks]
 
     @torch.no_grad()
+    def _whole_rows(self, toks, ids_list, two_way):
+        """forward_batch's probabilities, in batches within CHUNK and MAX_BATCH_TOKENS (by length, as EagerBackend._run
+        batches): prompts that fit run in one batch, as before."""
+        if len(toks) == 1 or (max(map(len, toks)) <= self.CHUNK
+                              and len(toks) * max(map(len, toks)) <= self.MAX_BATCH_TOKENS):
+            return self.forward_batch(toks, ids_list, two_way=two_way)[1]
+        out, cur = [None] * len(toks), []
+
+        def run(rows):
+            for j, p in zip(rows, self.forward_batch([toks[j] for j in rows], [ids_list[j] for j in rows],
+                                                     two_way=two_way)[1]):
+                out[j] = p
+        for k in sorted(range(len(toks)), key=lambda k: len(toks[k])):
+            if len(toks[k]) > self.CHUNK:
+                run([k])
+                continue
+            if cur and (len(cur) + 1) * len(toks[k]) > self.MAX_BATCH_TOKENS:
+                run(cur)
+                cur = []
+            cur.append(k)
+        if cur:
+            run(cur)
+        return out
+
+    @torch.no_grad()
     def run_groups(self, groups: list[tuple[list[list[int]], list[list[int]]]]) -> list[list[list[float]]]:
         """Run [(toks_list, ids_list), ...] -> [[probs per prompt], ...]."""
         out = []
@@ -1280,14 +1307,13 @@ class VarLoopForward:
             if self.two_way:
                 ok = self.two_way_rows(toks)
                 if all(ok):
-                    _, probs = self.forward_batch(toks, ids_list, two_way=True)
-                    out.append(probs)
+                    out.append(self._whole_rows(toks, ids_list, True))
                     continue
                 if any(ok):
                     res = [None] * len(toks)
                     tw_idx = [i for i, f in enumerate(ok) if f]
                     cw_idx = [i for i, f in enumerate(ok) if not f]
-                    _, tw_p = self.forward_batch([toks[i] for i in tw_idx], [ids_list[i] for i in tw_idx], two_way=True)
+                    tw_p = self._whole_rows([toks[i] for i in tw_idx], [ids_list[i] for i in tw_idx], True)
                     for i, p in zip(tw_idx, tw_p):
                         res[i] = p
                     cw_p = self._run_soam_group([toks[i] for i in cw_idx], [ids_list[i] for i in cw_idx])
