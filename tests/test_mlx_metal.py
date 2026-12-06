@@ -913,3 +913,29 @@ def test_metal_forward_leaves_activation_quantised_checkpoints_to_basals_forward
     assert not be._metal and be.forward.startswith("basal")
     assert "not quantised activations); this model runs --mlx-forward basal instead" in capsys.readouterr().out
     assert be.run(prompts, lids) == ref
+
+
+def _groups(rnd, *shapes):
+    """(prefix tokens, suffix tokens, prompts) -> run_shared groups: each group's prompts share a random prefix."""
+    out = []
+    for prefix, sfx, n in shapes:
+        pre = [rnd.randrange(3, 64) for _ in range(prefix)]
+        out.append(([pre + [rnd.randrange(3, 64) for _ in range(sfx)] for _ in range(n)], [[10, 11]] * n))
+    return out
+
+
+def test_metal_forward_does_not_serve_query_heads_that_are_not_a_multiple_of_kv_heads(tmp_path):
+    """The Metal attention kernels map query head h to KV head h / (H / Hkv). With 12 query heads over 5 KV heads, a
+    pack of two groups above 1,024 tokens (flat_soam_attn, which no MLX attention call precedes) read past the last KV
+    head and returned an answer, while every other forward and path refuses the model at its first request in MLX's
+    attention. The Metal forward is not built for it now, so the pack is refused too."""
+    import random
+
+    pytest.importorskip("mlx.core")
+    _tiny_llama(tmp_path, H=12, Hkv=5, D=64)
+    be = _stub(tmp_path, forward="metal")
+    be.max_rows = 16
+    assert not be._metal
+    with pytest.raises(ValueError, match="multiple of n_kv_heads"):
+        be.run_shared(_groups(random.Random(0), (500, 50, 2), (500, 50, 2)))
+

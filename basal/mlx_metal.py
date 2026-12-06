@@ -154,6 +154,10 @@ class MLXMetalForward:
             D = int(a.q_proj["weight"].shape[0] // a.n_heads)
             if D not in (64, 128) or getattr(a.rope, "dims", None) != D:
                 return None
+            # the attention kernels map query head h to KV head h / (H / Hkv): with H not a multiple of Hkv they read
+            # past the last KV head. MLX's own attention refuses such a model at its first request, on every forward
+            if a.n_heads % a.n_kv_heads:
+                return None
             # _NoBiasLinear computes a Linear or a QuantizedLinear only: a checkpoint whose config asks mlx-lm to
             # quantise the activations too ("quantize_activations", nn.QQLinear) would fail at its first request
             mlp = layer.mlp
