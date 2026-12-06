@@ -4407,14 +4407,16 @@ class GraphBackend(EagerBackend):
 
     def _cache_keys(self, groups, units):
         """Per unit, the state-cache key of its root when the root is the state prefix its group was cut at (None
-        otherwise), and the cached keys / values of the units whose root is in the cache."""
+        otherwise), and the cached keys / values of the units whose root is in the cache. A unit with a prompt that ends
+        at the cut (the state itself asked, library use: basal-serve adds a question) reads out inside its root, which a
+        hit does not compute: no key."""
         if self.state_cache is None:
             return None, {}
         keys, hits = [], {}
         for k, (pk, _, g, _) in enumerate(units):
             cut = groups[g][2] if len(groups[g]) > 2 else None
             root = pk[2].index(1) if len(pk[4]) > 1 else None
-            key = self.state_cache.key(pk[0][:root]) if cut and root == cut else None
+            key = self.state_cache.key(pk[0][:root]) if cut and root == cut and min(pk[3]) >= root else None
             keys.append(key)
             if key is not None:
                 e = self.state_cache.get(key)

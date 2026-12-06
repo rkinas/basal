@@ -613,3 +613,17 @@ def test_a_recurrent_model_continues_a_whole_cached_state_beside_a_longer_partia
     c.put(c.key(root[:8]), entry(8), tokens=root[:8])
     hits = extend()
     assert calls == [(12, 8)] and list(hits) == [0] and c.stats()["prefix_hits"] == 1
+
+
+def test_a_prompt_that_ends_at_the_cut_is_answered_again(monkeypatch):
+    """Library use (basal-serve adds a question to every state): a group cut at its state with a prompt that is the
+    state itself reads out at the root's last token. Its root was cached, and the next call took the hit, skipped
+    pass 1 and failed on the readout inside the root. Such a unit is not cached now: both calls answer the same."""
+    monkeypatch.setattr(StateCache, "BLOCK", 4)
+    be = Stub(tiny())
+    be.state_cache = StateCache(1 << 30)
+    rnd = random.Random(3)
+    state = [1] + [rnd.randrange(3, 50) for _ in range(11)]
+    g = [([state, state + [rnd.randrange(3, 50) for _ in range(4)]], [[7, 8], [7, 8]], len(state))]
+    first = be.run_shared(g)
+    assert be.run_shared(g) == first and be.state_cache.stats()["entries"] == 0
