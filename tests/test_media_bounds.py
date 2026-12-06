@@ -76,3 +76,95 @@ def test_media_is_decoded_and_read_off_the_event_loop():
     asyncio.run(srv._run(body))
     main = threading.main_thread().name
     assert threads["decode"] != main and threads["engine"].startswith("basal-media")
+
+
+# -- a header's sample rate, and the image formats an untrusted request may reach (3.0.5) -----------------------------
+def wav_at(rate, frames=1000):
+    """A WAV of `frames` frames whose header says `rate` Hz (libsndfile writes any rate a header holds)."""
+    import struct
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
+    buf = io.BytesIO()
+    sf.write(buf, (np.arange(frames) % 50 / 50).astype("float32"), 16000, format="WAV", subtype="PCM_16")
+    raw = bytearray(buf.getvalue())
+    struct.pack_into("<II", raw, 24, rate, rate * 2)  # (the fmt chunk: sample rate, byte rate)
+    return bytes(raw)
+
+
+@pytest.mark.parametrize("rate", [999_983, 2_000_003, 50_000_003, 384_001, 799, 1])
+def test_a_sample_rate_outside_800_to_384000_hz_is_refused_before_resampling(rate, monkeypatch):
+    """A 2 KB WAV whose header said 999,983 Hz (a prime) cost about a second and a GB in resample_poly's filter (2 MHz:
+    2 GB); a rate outside 800..384,000 Hz is refused (HTTP 422) before anything divides or filters by it."""
+    import scipy.signal
+    monkeypatch.setattr(scipy.signal, "resample_poly", lambda *a, **k: pytest.fail("resampled"))
+    with pytest.raises(ValueError, match=f"a sample rate of {rate} Hz; send audio at 800 to 384,000 Hz"):
+        media._audio(wav_at(rate), 0, 30.0)
+
+
+@pytest.mark.parametrize("rate", [8000, 11025, 22050, 24000, 32000, 44100, 48000, 96000, 192000])
+def test_the_usual_rates_are_resampled_exactly_as_before(rate):
+    from math import gcd
+
+    from scipy.signal import resample_poly
+    sf = pytest.importorskip("soundfile")
+    raw = wav_at(rate, frames=rate // 10)
+    x = sf.read(io.BytesIO(raw), dtype="float32", always_2d=True)[0].mean(axis=1)
+    g = gcd(rate, 16000)
+    want = resample_poly(x, 16000 // g, rate // g).astype("float32")
+    assert media._audio(raw, 0, 30.0).tobytes() == want.tobytes()
+
+
+@pytest.mark.parametrize("rate", [383_987, 44_101, 303_849, 801])
+def test_an_odd_rate_is_resampled_with_a_bounded_filter(rate, monkeypatch):
+    """A rate whose exact ratio to 16 kHz has a large denominator (a prime: 383,987 Hz built a 400 MB filter for a
+    clip of 1,000 frames) is resampled by the nearest ratio with a denominator of at most MAX_DOWN, within 0.003 %."""
+    import scipy.signal
+    seen, real = [], scipy.signal.resample_poly
+
+    def spy(x, up, down, **kw):
+        seen.append((up, down))
+        return real(x, up, down, **kw)
+    monkeypatch.setattr(scipy.signal, "resample_poly", spy)
+    out = media._audio(wav_at(rate), 0, 30.0)
+    (up, down), = seen
+    assert down <= media.MAX_DOWN and up <= 16000 * 2 and abs(up / down / (16000 / rate) - 1) < 3e-5
+    assert out.dtype.name == "float32" and len(out) > 0
+
+
+def _saved(fmt, **kw):
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGBA" if fmt == "DDS" else "RGB", (8, 8), (10, 20, 30, 255) if fmt == "DDS" else (10, 20, 30)).save(
+        buf, fmt, **kw)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["EPS", "DDS", "ICNS", "PCX", "SGI", "TGA"])
+def test_image_formats_beyond_the_listed_ones_are_refused(fmt, monkeypatch):
+    """Pillow opened every format it knows: EPS through Ghostscript (a subprocess on untrusted input), and a DDS of an
+    unsupported pixel format raised NotImplementedError (HTTP 500). Only the listed photo formats are opened."""
+    import subprocess
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("a subprocess was started"))
+    monkeypatch.setattr(subprocess, "check_call", lambda *a, **k: pytest.fail("a subprocess was started"))
+    try:
+        raw = _saved(fmt)
+    except (OSError, KeyError, ValueError) as e:  # (a Pillow without that writer)
+        pytest.skip(f"Pillow cannot write {fmt} here: {e}")
+    with pytest.raises(ValueError, match="not a readable image \\(one of JPEG, PNG"):
+        media._image(raw, 0)
+
+
+def test_a_decoders_not_implemented_error_is_a_422(monkeypatch):
+    from PIL import Image
+    raw = _saved("PNG")
+
+    def unsupported(self):
+        raise NotImplementedError("Unimplemented pixel format")
+    monkeypatch.setattr(Image.Image, "load", unsupported)
+    with pytest.raises(ValueError, match="not a readable image \\(NotImplementedError\\)"):
+        media._image(raw, 0)
+
+
+@pytest.mark.parametrize("fmt", ["JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF"])
+def test_the_listed_image_formats_are_read(fmt):
+    assert media._image(_saved(fmt), 0).size == (8, 8)

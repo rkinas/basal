@@ -5,10 +5,14 @@ A request carries its media with the state:
   "media": [{"type": "image" | "audio", "data": "<base64>"}, ...], "detail": "default" | "high" (optional)
 
 The items go where the state text goes, before it, in the order given: the prompt the basal-omni evaluation reads them
-with. Images: any single-frame format Pillow opens (an animated or multi-page file is refused; an MPO phone photo is
-read as its photo), turned as its EXIF orientation says, shrunk to at most MAX_SIDE px a side, a transparent one
-composited onto white, then converted to RGB; "detail" sets the image's soft tokens (default 280, high 1,120).
-Audio: WAV, FLAC, OGG or MP3 (libsndfile), mixed to mono and resampled to 16 kHz; at most the model's audio window
+with. Images: JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF and HEIF where Pillow reads them (IMAGE_FORMATS, 3.0.5: not
+the other formats Pillow knows, such as EPS, which it reads through Ghostscript), single-frame (an animated or
+multi-page file is refused; an MPO phone photo is read as its photo), turned as its EXIF orientation says, shrunk to
+at most MAX_SIDE px a side, a transparent one composited onto white, then converted to RGB; "detail" sets the image's
+soft tokens (default 280, high 1,120).
+Audio: WAV, FLAC, OGG or MP3 (libsndfile) at a sample rate from MIN_RATE to MAX_RATE Hz, mixed to mono and resampled
+to 16 kHz (a rate whose ratio to 16 kHz does not reduce to a denominator of at most MAX_DOWN, such as 44,101 Hz, by the
+nearest ratio that does: within 0.003 %; the usual rates exactly, as before); at most the model's audio window
 (Gemma 4: 750 tokens x 40 ms = 30 s). One request holds at most MAX_ITEMS items of at most MAX_BYTES each; an image
 may have at most MAX_PIXELS pixels (decompression bombs are refused before decoding); a clip is read up to the window
 (one frame more shows it is longer), and a clip of a model without a known window up to MAX_AUDIO_SAMPLES samples, so
@@ -17,7 +21,7 @@ a long clip that compresses well is refused without decoding it whole. Errors ar
 import base64
 import binascii
 import io
-from math import gcd
+from fractions import Fraction
 
 MAX_ITEMS = 8
 MAX_BYTES = 20 * 1024 * 1024
@@ -25,6 +29,10 @@ MAX_PIXELS = 50_000_000
 MAX_SIDE = 4096  # a decoded image is kept at most this long a side (the model's soft tokens need far less)
 MAX_AUDIO_SAMPLES = 1 << 26  # decoded samples of one clip, every channel (256 MB of float32; 30 s at 192 kHz x 8 is 46 M)
 SAMPLE_RATE = 16000
+MIN_RATE, MAX_RATE = 800, 384_000  # Hz: the sample rates taken (a header's rate is not trusted: 0, or 50 MHz)
+MAX_DOWN = 16384  # the largest denominator of the resampling ratio: its filter is about 20 x max(up, down) taps (a
+# prime rate of 2 MHz, as an exact ratio, built a 320 MB filter for a clip of 1,000 frames; 383,987 Hz, 400 MB)
+IMAGE_FORMATS = ("JPEG", "MPO", "PNG", "WEBP", "GIF", "BMP", "TIFF", "AVIF", "HEIF")  # those of them Pillow has
 DETAIL = {"default": 280, "high": 1120}
 
 
@@ -67,8 +75,9 @@ ANIMATED = {"GIF", "PNG", "WEBP", "TIFF"}  # formats whose second frame means an
 def _image(raw, n):
     from PIL import Image, ImageOps, UnidentifiedImageError
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+    Image.init()  # (the format plugins, HEIF's too when pillow-heif registered it)
     try:
-        im = Image.open(io.BytesIO(raw))
+        im = Image.open(io.BytesIO(raw), formats=[f for f in IMAGE_FORMATS if f in Image.OPEN])
         w, h = im.size
         if w * h > MAX_PIXELS:
             raise ValueError(f"media {n}: {w}x{h} pixels, more than {MAX_PIXELS:,}")
@@ -84,7 +93,10 @@ def _image(raw, n):
         if alpha:  # onto white, not onto black
             im = Image.alpha_composite(Image.new("RGBA", im.size, (255, 255, 255, 255)), im.convert("RGBA"))
         return im.convert("RGB")
-    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as e:
+    except UnidentifiedImageError:
+        raise ValueError(f"media {n}: not a readable image (one of JPEG, PNG, WebP, GIF, BMP, TIFF, AVIF or "
+                         "HEIF)") from None
+    except (Image.DecompressionBombError, OSError, SyntaxError, NotImplementedError) as e:  # (a decoder's own refusal)
         raise ValueError(f"media {n}: not a readable image ({type(e).__name__})") from None
 
 
@@ -100,6 +112,8 @@ def _audio(raw, n, max_seconds):
             x = f.read(keep + 1, dtype="float32", always_2d=True)  # one frame more shows the clip is longer
     except (RuntimeError, TypeError, ValueError) as e:  # soundfile's LibsndfileError is a RuntimeError
         raise ValueError(f"media {n}: not readable audio (WAV, FLAC, OGG or MP3; {type(e).__name__})") from None
+    if not MIN_RATE <= sr <= MAX_RATE:  # (before any division or filter by it)
+        raise ValueError(f"media {n}: a sample rate of {sr} Hz; send audio at {MIN_RATE:,} to {MAX_RATE:,} Hz")
     if x.shape[0] == 0:
         raise ValueError(f"media {n}: empty audio")
     seconds = max(x.shape[0], frames if frames > 0 else 0) / sr  # (the header's length when the read stopped early)
@@ -111,8 +125,8 @@ def _audio(raw, n, max_seconds):
     x = x.mean(axis=1)
     if sr != SAMPLE_RATE:
         from scipy.signal import resample_poly
-        g = gcd(int(sr), SAMPLE_RATE)
-        x = resample_poly(x, SAMPLE_RATE // g, int(sr) // g)
+        ratio = Fraction(SAMPLE_RATE, int(sr)).limit_denominator(MAX_DOWN)  # (exact for the usual rates: 16000 /
+        x = resample_poly(x, ratio.numerator, ratio.denominator)  # 44100 = 160 / 441)
     return np.ascontiguousarray(x, dtype=np.float32)
 
 
