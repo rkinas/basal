@@ -42,13 +42,13 @@ on these prompts. Check the quality on your own data.
 |---|---|---|
 | `instructions` | (required) | the yes / no question; `{candidate}` names the candidate (`Passage 7`) |
 | `candidates` | (required) | `{key: text}`, `[text, ...]` (keys `"0"`, `"1"`, ...) or `[{"key", "text", "group"}]`; at most 10,000 per request, all its rank questions together (`basal-serve --rank-max-candidates N`) |
-| `label`, `list_title` | `Candidate`, none | how the list names its entries, and its heading line |
+| `label`, `list_title` | `Candidate`, none | how the list names its entries, and its heading line (non-empty strings; `list_title` may be null) |
 | `chunk` | 50 | candidates per request; 0 = all in one request when it fits the model's context and the server's `--max-branches`, else 50 |
 | `top` | 20 | the final choice's shortlist, at most the model's options per question; 0 = no choice |
 | `choice_instructions` | `Which candidate is the best match?` | the final choice's question |
 | `choice_context` | `auto` | `screen` (the screening state; needs one request), `shortlist`, or `auto` (screen when it can) |
 | `order` | `state_first` | `candidates_first` puts the list before your state, so requests about the same candidates share a cached prefix (`--state-cache-gb`) across different states |
-| `prior` | none | `{key: weight}`: a candidate's score is P(yes) x weight (e.g. its page's probability) |
+| `prior` | none | `{key: weight}` (or null): a candidate's score is P(yes) x weight (e.g. its page's probability) |
 | `limit` | all | ranking entries returned |
 
 The answer: `{"type": "rank", "ranking": [{"key", "score", "choice"?, "yes"?}, ...], "top": "<key>", "candidates": n,

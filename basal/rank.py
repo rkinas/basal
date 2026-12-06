@@ -115,7 +115,8 @@ def parse(name, q, max_options, lang, max_candidates=MAX_CANDIDATES):
         raise RequestError(f"question {name!r}: choice_context must be one of {', '.join(CONTEXTS)}")
     if order not in ORDERS:
         raise RequestError(f"question {name!r}: order must be one of {', '.join(ORDERS)}")
-    prior = q.get("prior") or {}
+    prior = q.get("prior")
+    prior = {} if prior is None else prior  # (null is no prior; [] was read as none too, and is refused)
     if not isinstance(prior, dict) or not all(_weight(v) for v in prior.values()):
         raise RequestError(f"question {name!r}: prior must be an object {{key: finite weight >= 0}}")
     unknown = set(map(str, prior)) - set(keys)
@@ -124,8 +125,10 @@ def parse(name, q, max_options, lang, max_candidates=MAX_CANDIDATES):
     label = q.get("label", LABEL[lang])
     title = q.get("list_title")
     choice = q.get("choice_instructions", CHOICE[lang].format(label=str(label).lower()))
+    # (list_title alone may be null, no heading: a null label made the list "None 1" and the choice "Which none is
+    # the best match?", and a null choice_instructions passed admission and failed the final choice after screening)
     for k, v in (("label", label), ("list_title", title), ("choice_instructions", choice)):
-        if v is not None and (not isinstance(v, str) or not v.strip()):
+        if (v is not None or k != "list_title") and (not isinstance(v, str) or not v.strip()):
             raise RequestError(f"question {name!r}: {k} must be a non-empty string")
     return dict(name=name, instructions=instr, cands=cands, label=label, title=title, choice=choice, top=top,
                 chunk=_int(name, q, "chunk", CHUNK, 0, MAX_CHUNK), context=ctx, order=order,

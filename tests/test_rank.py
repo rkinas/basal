@@ -353,6 +353,26 @@ def test_rank_refusals(q, msg):
         run(server(lambda t: 1.0), body)
 
 
+@pytest.mark.parametrize("q, msg", [
+    pytest.param({"label": None}, "label must be", id="label-null"),  # (not "None 1", "Which none is the best match?")
+    pytest.param({"choice_instructions": None}, "choice_instructions must be", id="choice-null"),  # (failed after
+    pytest.param({"prior": []}, "prior must be", id="prior-list"),  # every screening request) (not read as no prior)
+])
+def test_rank_null_label_or_question_and_a_list_prior_are_refused(q, msg):
+    body = {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "candidates": ["a", "b"], **q}}}
+    with pytest.raises(RequestError, match=re.escape(msg)):
+        run(server(lambda t: 1.0), body)
+
+
+def test_rank_null_title_and_prior_stay_none():
+    """A null list_title is no heading and a null prior no prior, as before; only label, choice_instructions and a
+    prior that is no object are refused (test_rank_refusals)."""
+    spec = rank.parse("r", {"instructions": INSTR, "candidates": ["a", "b"], "list_title": None, "prior": None}, 255,
+                      "en")
+    assert spec["title"] is None and spec["prior"] == {} and spec["label"] == "Candidate"
+    assert spec["choice"] == "Which candidate is the best match?"
+
+
 def test_rank_media_refused_and_polish_defaults():
     with pytest.raises(RequestError, match="media"):
         run(server(lambda t: 1.0), {"state": "Q?", "media": [], "questions": {"r": {
