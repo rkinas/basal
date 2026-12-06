@@ -292,7 +292,7 @@ class VarLoopLlamaGraph:
 
         # Load packed FP32-reader / BF16-projection cross-loop gates (NEVER quantized to INT8/NVFP4)
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
-        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev)
+        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size)
         self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt)
         self.v6v7 = None
         self.uses_v6v7_operating_point = False
@@ -1545,7 +1545,7 @@ class VarLoopGemma4Graph:
                           + phys_kv[lc.n_prelude + lc.n_core:])
 
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
-        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev)
+        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size)
         self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt)
         if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
                 and self.core_gate is not None and self.v6v7 is not None and self.num_passes > 1):

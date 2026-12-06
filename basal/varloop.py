@@ -139,6 +139,30 @@ class PackedPass2LoRA:
         return gu_out + (dgu if dgu.dtype == gu_out.dtype else dgu.to(gu_out.dtype))
 
 
+def _shape_error(path, key, got, want) -> ValueError:
+    return ValueError(f"{path}: {key} has shape {tuple(got)}, expected {want}; the file does not match this model "
+                      "(replace it with the one trained for this checkpoint)")
+
+
+def _check_core_gate(path, sd: dict, hidden_size: int | None) -> None:
+    """The core gate head's tensors, checked when it loads: a file for another model failed at the first request that
+    reached pass 2, so with early exit only the hard items of a request failed."""
+    for key in ("norm.weight", "fc1.weight", "fc2.weight", "fc2.bias"):
+        if key not in sd:
+            raise ValueError(f"{path}: no {key}; the core gate head needs norm.weight, fc1.weight, fc2.weight and "
+                             "fc2.bias")
+    D = int(hidden_size) if hidden_size is not None else int(sd["norm.weight"].shape[-1])
+    R = int(sd["fc1.weight"].shape[0])
+    for key, want in (("norm.weight", (D,)), ("fc1.weight", (R, D)), ("fc2.weight", (1, R)), ("fc2.bias", (1,))):
+        if tuple(sd[key].shape) != want:
+            raise _shape_error(path, key, sd[key].shape, want)
+    b1 = sd.get("fc1.bias")
+    if b1 is not None and bool((b1 != 0).any()):
+        # (the probe has no first-layer bias: it would be left out)
+        raise ValueError(f"{path}: fc1.bias is not zero, and the core gate head adds no bias to its first layer; "
+                         "remove it, or retrain the head without it")
+
+
 class CoreGateProbe:
     """Zero-waste pre-Coda early-exit probe (`core_gate_head.safetensors` + `core_gate_head.json`).
 
@@ -157,7 +181,7 @@ class CoreGateProbe:
         self.meta = dict(meta or {})
 
     @classmethod
-    def from_dir(cls, model_dir, device) -> "CoreGateProbe | None":
+    def from_dir(cls, model_dir, device, hidden_size: int | None = None) -> "CoreGateProbe | None":
         if model_dir is None:
             return None
         p = Path(model_dir) / CORE_GATE_HEAD_FILE
@@ -169,6 +193,7 @@ class CoreGateProbe:
         if cfg_p.exists():
             meta = json.loads(cfg_p.read_text(encoding="utf-8"))
         sd = load_file(str(p), device="cpu")
+        _check_core_gate(p, sd, hidden_size)
         dev = torch.device(device)
         return cls(
             norm_w=sd["norm.weight"].to(dev),
@@ -279,6 +304,34 @@ def is_gemma4_varloop(model) -> bool:
     return str(getattr(model.config, "model_type", "")).startswith("gemma4")
 
 
+def _check_core_gates(sd: dict, n_core: int, hidden_size: int) -> None:
+    """The cross-loop gates' tensors (varloop_gates.safetensors), checked when they load: a file for another model, or
+    for more Core layers, failed only from pass 2 on (with early exit, on the hard items of a request), or was partly
+    left out."""
+    path, D = VARLOOP_GATES_FILE, int(hidden_size)
+    layers = {int(k.split(".", 1)[0]) for k in sd if k.split(".", 1)[0].isdigit()}
+    extra = sorted(j for j in layers if j >= n_core)
+    if extra:
+        raise ValueError(f"{path}: gates for Core layer {extra[0]}, and varloop.json has {n_core} Core layers "
+                         f"(n_block2 + n_block3); the file does not match this model")
+    for j in range(n_core):
+        for ch in ("q", "k", "v", "mlp"):
+            pref = f"{j}.{ch}"
+            for name in ("reader", "proj.weight", "keep.weight", "gain.weight"):
+                if f"{pref}.{name}" not in sd:
+                    raise ValueError(f"{path}: no {pref}.{name}; the file does not match this model "
+                                     f"({n_core} Core layers)")
+            R = int(sd[f"{pref}.proj.weight"].shape[0])
+            for name, want in (("reader", (D,)), ("proj.weight", (R, 2 * D)), ("keep.weight", (D, R)),
+                               ("gain.weight", (D, R))):
+                t = sd[f"{pref}.{name}"]
+                if tuple(t.shape) != want:
+                    raise _shape_error(path, f"{pref}.{name}", t.shape, want)
+    pe = sd.get("pass_embed")
+    if pe is not None and (pe.dim() != 2 or int(pe.shape[1]) != D or int(pe.shape[0]) < 1):
+        raise _shape_error(path, "pass_embed", pe.shape, f"(passes, {D})")
+
+
 class PackedCoreGates:
     """Packed, GPU-optimized cross-loop gate weights for all `n_core` layers.
 
@@ -299,6 +352,7 @@ class PackedCoreGates:
         self.dtype = dtype
         self.device = torch.device(device)
 
+        _check_core_gates(state_dict, cfg.n_core, hidden_size)
         readers = []
         self.layers = []
         for j in range(cfg.n_core):
@@ -643,7 +697,7 @@ class VarLoopForward:
         emb = self.lm.embed_tokens.weight
         self.dev, self.dtype = emb.device, emb.dtype
         self.gates = PackedCoreGates.from_dir(model_dir, self.cfg, self.tcfg.hidden_size, self.dev, self.dtype)
-        self.core_gate = CoreGateProbe.from_dir(model_dir, self.dev)
+        self.core_gate = CoreGateProbe.from_dir(model_dir, self.dev, hidden_size=self.tcfg.hidden_size)
         self.pass2_lora = PackedPass2LoRA.from_dir(model_dir, self.dev, self.dtype)
         self.head = model.get_output_embeddings()
         self._wrows = {}

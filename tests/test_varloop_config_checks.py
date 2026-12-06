@@ -7,6 +7,7 @@ import copy
 import pytest
 import torch
 
+from basal import varloop as vl
 from basal import varloop_graph as vg
 from basal.readout import CodeReadout
 from basal.varloop import VarLoopForward
@@ -529,3 +530,50 @@ def test_looped_exit_decided_by_each_question_codes_for_repeated_prompts(tmp_pat
         assert torch.allclose(torch.tensor(q), torch.tensor(alone), atol=1e-5, rtol=0)
     old = _graph_backend(model, g, shared=True, v6v7_op=False)  # (before: one row, the first question's codes decide)
     assert [len(u[1]) for u in old._units([([prompt, prompt], lids)])] == [2]
+
+
+def _rewrite(path, edit):
+    from safetensors.torch import load_file, save_file
+    sd = load_file(str(path))
+    edit(sd)
+    save_file({k: v.contiguous() for k, v in sd.items()}, str(path))
+
+
+@pytest.mark.parametrize("edit,msg", [
+    (lambda sd: [sd.__setitem__(k, sd[k][..., :-1].clone()) for k in list(sd) if k.endswith(".reader")],
+     r"0\.q\.reader has shape \(63,\), expected \(64,\)"),
+    (lambda sd: sd.__setitem__("1.mlp.keep.weight", sd["1.mlp.keep.weight"][:32].clone()),
+     r"1\.mlp\.keep\.weight has shape"),
+    (lambda sd: sd.__setitem__("2.q.reader", sd["0.q.reader"].clone()),
+     r"gates for Core layer 2, and varloop\.json has 2 Core layers"),
+    (lambda sd: sd.pop("1.v.gain.weight"), r"no 1\.v\.gain\.weight"),
+], ids=["another hidden size", "a projection of another width", "gates for more Core layers", "a missing tensor"])
+def test_cross_loop_gates_checked_at_load(tmp_path, edit, msg):
+    """varloop_gates.safetensors is checked against the model and varloop.json when it loads: a file for another model
+    loaded and failed only at pass 2 or later (with early exit, on a request's hard items only), and gates for layers
+    the Core does not have were left out."""
+    md, model, _, _ = tv._save_varloop_llama(tmp_path, n_layers=4, awaken=True)
+    VarLoopForward(model, md, num_passes=2)  # (the file as written loads)
+    _rewrite(md / vl.VARLOOP_GATES_FILE, edit)
+    for make in (lambda: VarLoopForward(model, md, num_passes=2),
+                 lambda: vg.VarLoopLlamaGraph(model, md, num_passes=2, compile=False, merge=True)):
+        with pytest.raises(ValueError, match=msg):
+            make()
+
+
+def test_core_gate_head_checked_at_load(tmp_path):
+    """core_gate_head.safetensors is checked against the model's hidden size when it loads (a head for another model
+    failed at the first request that reached the gate), and a first-layer bias, which the probe does not add, is
+    refused unless it is zero."""
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    wb._write_tiny_core_gate(md, D=64, non_constant=True)
+    assert vl.CoreGateProbe.from_dir(md, "cpu", hidden_size=64) is not None  # (with a zero fc1.bias)
+    wb._write_tiny_core_gate(md, D=32, non_constant=True)
+    with pytest.raises(ValueError, match=r"norm\.weight has shape \(32,\), expected \(64,\)"):
+        VarLoopForward(model, md, num_passes=2)
+    with pytest.raises(ValueError, match=r"norm\.weight has shape \(32,\), expected \(64,\)"):
+        vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    wb._write_tiny_core_gate(md, D=64, non_constant=True)
+    _rewrite(md / vl.CORE_GATE_HEAD_FILE, lambda sd: sd["fc1.bias"].fill_(0.5))
+    with pytest.raises(ValueError, match="fc1.bias is not zero"):
+        vl.CoreGateProbe.from_dir(md, "cpu", hidden_size=64)
