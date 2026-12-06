@@ -89,6 +89,26 @@ def test_llamacpp_backend(engine_url):
     assert body["n_probs"] >= 10 and body["post_sampling_probs"] is False
 
 
+def test_ollama_parallel_requests_answer_as_sequential_ones(engine_url):
+    """parallel > 1: the pool's threads fill letter_text and run the first-request check without a lock. Each
+    letter_text entry is the tokenizer's text of its code, the same whichever thread writes it (a dict item is set
+    atomically), and checked gates only the token-count warning, so the answers are the sequential ones."""
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    class Tok(_Tok):
+        def __call__(self, text, add_special_tokens=True):
+            return SimpleNamespace(input_ids=text.split())
+
+    prompts, codes = [f"prompt {i}" for i in range(48)], [[10, 11, 12], [12, 10], [11, 12, 10, 13]] * 16
+    kw = dict(name="basal-test", num_ctx=4096, keep_alive="5m", letter_text={}, checked=False, tok=Tok())
+    seq = http_stub(OllamaBackend, engine_url, **kw)
+    par = http_stub(OllamaBackend, engine_url, **{**kw, "letter_text": {}}, parallel=8, pool=ThreadPoolExecutor(8))
+    assert par.run(prompts, codes) == seq.run(prompts, codes)
+    assert par.letter_text == seq.letter_text == {10: "A", 11: "B", 12: "C", 13: "D"} and par.checked
+    par.pool.shutdown()
+
+
 def test_server_modes_registered():
     from basal.server import MODES, parser
     assert {"mlx", "mlx-q8", "mps", "gguf", "ollama", "llamacpp"} <= set(MODES)
