@@ -84,9 +84,14 @@ def test_long_lane_runs_a_branched_unit_with_llama_graph():
 def test_no_cascade_with_llama_graph_or_a_looped_model(monkeypatch, tmp_path):
     """The cascade (_forward_cascade) is the transformers forward with basal's attention, which LlamaGraph and the
     looped graphs do not install: with them it dropped the roots' keys / values (the long lane, 1024+ tokens below the
-    root). Its gate now says no for them, and still yes for the transformers Llama forward."""
+    root). Its gate now says no for them, and still yes for the transformers Llama forward. The torch it asks about is
+    stubbed: a varlen_attn that takes per-sequence key counts (torch 2.11's, the floor CI also runs, takes none, and
+    there the gate rightly says no to every model)."""
+    import torch.nn.attention.varlen
+
     from basal import engine
     monkeypatch.setattr(engine, "torch_varlen_available", lambda dt: None)
+    monkeypatch.setattr(torch.nn.attention.varlen, "varlen_attn", lambda q, k, v, *a, seqused_k=None, **kw: None)
     be, m = _llama_backend()
     be.dev = torch.device("cuda")  # (the gate's question only: nothing runs)
     assert be._cascade_why is not None and "LlamaGraph" in be._cascade_why
