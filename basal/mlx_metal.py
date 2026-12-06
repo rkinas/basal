@@ -15,8 +15,11 @@ Key optimizations over `basal/mlx_forward.py`:
   4. Complete last-layer readout slicing with Split-KV FP32 readout attention (`readout_attn` /
      `past_kv_readout_attn`), executing layer N-1's Q projection, attention, O projection, MLP, and final
      norm strictly on the R readout tokens.
-  5. Single-Pass Flat SOAM (`hidden_flat`) without dense `[T, T]` boolean masks (supports causal single
-     prompts, multi-group packed batches, single-group hybrid Steel+Metal SOAM, and `two_way` / `prefix_bidir`).
+  5. Single-Pass Flat SOAM (`hidden_flat`): groups packed into one flat row without padding. A row of up to
+     1,024 tokens runs MLX's Steel attention with a `[1, 1, T, T]` block mask; a longer row runs `flat_soam_attn`,
+     which reads per-block bounds and builds no mask (in serving: packs of 1,025 to 2,048 tokens with two or more
+     groups). The single-group hybrid path (Steel on the prefix, `suffix_soam_attn` on the suffixes) is for direct
+     callers only: serving never sends one group of more than 1,024 tokens to `hidden_flat`.
 """
 import mlx.core as mx
 import mlx.nn as nn
@@ -131,7 +134,8 @@ class MLXMetalForward:
     """Pure-Metal forward engine for mlx-lm Llama/Bielik decoders."""
 
     ASYNC_EVERY = 4
-    # Enable flat packing up to 1024 tokens for multi-group / short SOAM (zero dense mask!).
+    # A group of up to this many tokens is packed into the flat row of hidden_flat; a longer one runs the 2-pass
+    # prefix-KV path (MLXBackend._group).
     FLAT_PACK_TOKENS = 1024
     # a packed row up to this many tokens runs MLX's attention with a mask; above it, the mask-free Metal kernels
     # (flat_soam_attn, which reads the block bounds; suffix_soam_attn for one group, which reads sfx_bstart)
@@ -396,7 +400,7 @@ class MLXMetalForward:
         _, out_ro = mk.add_rmsnorm(h_ro, d_ro, self.norm_w, self.norm_eps, bias=ly.down_proj.bias)
         return out_ro[:, None, :]
 
-    # ---- Path 3: Single-Pass Flat SOAM / Multi-Group Packed Forward (zero dense mask!) --------
+    # ---- Path 3: Single-Pass Flat SOAM / Multi-Group Packed Forward (block mask up to 1,024 tokens) --------
 
     def hidden_flat(
         self,

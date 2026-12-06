@@ -5762,8 +5762,9 @@ class MLXBackend(Capable):
     def _packed(self, groups):
         """Groups -> hidden states at every prompt's last token, one forward: each group is one row (its shared prefix
         once, then every suffix; each suffix's positions continue from the end of the prefix, and the mask lets it see
-        the prefix and its own earlier tokens only), the rows right-padded into one batch (or packed 1D flat with
-        zero padding and zero dense mask under --mlx-forward metal)."""
+        the prefix and its own earlier tokens only), the rows right-padded into one batch. Under --mlx-forward metal
+        the groups are packed into one flat row without padding: up to STEEL_FLAT_TOKENS (1,024) MLX's attention with
+        a [1, 1, T, T] block mask, above it flat_soam_attn, which builds no mask."""
         mx = self.mx
         if self._metal:
             from . import mlx_attn_kernels as ma

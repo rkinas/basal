@@ -130,7 +130,7 @@ def test_metal_forward_matches_torch_fp32(tmp_path, H, Hkv, D, bias):
     soam_lids = [[10, 11], [10, 11], [10, 11, 12], [10, 11, 12, 13]]
     ref_soam = _ref_probs(m, soam_toks, soam_lids)
 
-    # 1. Single-pass flat SOAM (hybrid Steel prefix + Metal suffix + Split-KV readout)
+    # 1. One group packed into a flat row (up to 1,024 tokens: MLX's attention with a block mask) + Split-KV readout
     got_flat = be.run_shared([(soam_toks, soam_lids)])[0]
     for r, g in zip(ref_soam, got_flat):
         assert max(abs(x - y) for x, y in zip(r, g)) < 1e-3
