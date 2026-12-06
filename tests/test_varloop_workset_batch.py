@@ -780,3 +780,49 @@ def test_guarded_rows_counted_from_two_lanes_lose_none(tmp_path, monkeypatch, mo
     assert len(got) == 4 and all(torch.equal(p, want) for p in got)
     tot = dict(g.exit_totals)
     assert tot == {"exited": 4 * n_kept, "deep": 4 * (n - n_kept), "calls": 4, "guarded": 4 * n_kept}, tot
+
+
+def test_eager_shared_prefix_forwards_from_two_threads_answer_as_alone(tmp_path):
+    """A library caller runs the shared-prefix forward of one eager looped Gemma 4 model from two threads, with 3 and
+    2 passes: each answers as it does alone. The set of sliding layers to cut to the window was one attribute on the
+    model, rebuilt by every call: a 3-pass call that read it after a 2-pass call had rebuilt it left its third Core
+    pass and its last Coda uncut, and failed on keys longer than its mask (the order is forced here: the 2-pass call
+    builds its set after the 3-pass call has built its own, and the 3-pass call trims after that)."""
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, awaken=True)
+    vf = vl.VarLoopForward(model, md, num_passes=3)
+    prefix = [3, 6, 9, 12, 15, 18]  # (longer than the window, 4: the trim cuts)
+    toks = [prefix + [30, 31, 32], prefix + [50, 51], prefix + [70, 71, 72, 73]]
+    lids = [[4, 14, 24]] * len(toks)
+    alone = {T: vf._run_soam_group(toks, lids, num_passes=T) for T in (3, 2)}
+    assert alone[3] != alone[2]
+    trim, first = vf._trim_sliding, set()
+    at3, at2 = threading.Event(), threading.Event()
+
+    def meet(*a):
+        me = threading.current_thread().name
+        if me not in first:
+            first.add(me)
+            if me == "T3":
+                at3.set()
+                at2.wait(5)
+            else:
+                at2.set()
+        return trim(*a)
+    vf._trim_sliding = meet
+    got, errors = {}, []
+
+    def run(T):
+        try:
+            if T == 2:
+                at3.wait(5)
+            got[T] = vf._run_soam_group(toks, lids, num_passes=T)
+        except BaseException as e:  # (reported below)
+            errors.append(e)
+    threads = [threading.Thread(target=run, args=(T,), name=f"T{T}") for T in (3, 2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert not errors, errors
+    assert first == {"T3", "T2"}
+    assert got == alone

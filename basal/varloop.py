@@ -735,6 +735,7 @@ class VarLoopForward:
         self.pass2_lora = PackedPass2LoRA.from_dir(model_dir, self.dev, self.dtype)
         self.head = model.get_output_embeddings()
         self._wrows = {}
+        self._sliding_by_passes = {}  # pass count -> _sliding_lids
         self.last_exit_stats = None  # updated on each exit-enabled call
         self.exit_totals = {
             "exited": 0, "deep": 0, "calls": 0,
@@ -1150,7 +1151,32 @@ class VarLoopForward:
         probs = self._code_readout().probs_each(final_h.float(), ids_list) if ids_list is not None else None
         return final_h, probs
 
-    def _trim_sliding(self, kv: dict, kpos: dict):
+    def _sliding_lids(self, T: int) -> frozenset:
+        """The logical layers of sliding layers in a T-pass shared-prefix forward (Gemma 4 window trim, _trim_sliding):
+        the Prelude's, every Core pass's, and the Coda's after pass 1 and after pass T. Made once per pass count and
+        never changed, so calls running at once from two threads each read their own pass count's set (one set on
+        self, rebuilt by every call, let a call trim with another's set, or with a half-built one)."""
+        got = self._sliding_by_passes.get(T)
+        if got is not None:
+            return got
+        lc, s = self.cfg, set()
+        if self.is_gemma4:
+            for i in range(lc.n_prelude):
+                if self.types[i] == "sliding_attention":
+                    s.add(i)
+            for p in range(T):
+                for j in range(lc.n_core):
+                    if self.types[lc.n_prelude + j] == "sliding_attention":
+                        s.add(lc.n_prelude + p * lc.n_core + j)
+            for p_count in (1, T):
+                base = lc.n_prelude + p_count * lc.n_core
+                for i in range(lc.n_coda):
+                    if self.types[lc.n_prelude + lc.n_core + i] == "sliding_attention":
+                        s.add(base + i)
+        return self._sliding_by_passes.setdefault(T, frozenset(s))
+
+    def _trim_sliding(self, kv: dict, kpos: dict, sliding: frozenset):
+        """Cut the sliding layers' keys / values (`sliding`: their logical layers, _sliding_lids) to the window."""
         if not self.is_gemma4 or not self.window:
             return kv, kpos
         t, keep = "sliding_attention", self.window - 1
@@ -1161,11 +1187,11 @@ class VarLoopForward:
         ok = idx < n[:, None]
         idx = idx.clamp_max(kpos[t].shape[1] - 1)
         kpos = dict(kpos, **{t: torch.where(ok, kpos[t].gather(1, idx), -1)})
-        # (the logical layers of sliding layers, _run_soam_group; Coda pass 1 shares Core pass 2's slots, and their
+        # (the logical layers of sliding layers, _sliding_lids; Coda pass 1 shares Core pass 2's slots, and their
         # types agree: __init__)
         out = {}
         for lid, (K, V) in kv.items():
-            if lid in self._logical_sliding:
+            if lid in sliding:
                 g = idx[:, None, :, None].expand(-1, K.shape[1], -1, K.shape[3])
                 K, V = K.gather(2, g), V.gather(2, g)
             out[lid] = (K, V)
@@ -1187,22 +1213,7 @@ class VarLoopForward:
                                           contrast_omega=omega)
             return probs
 
-        lc = self.cfg
-        # Precompute which logical indices are sliding layers (for Gemma 4 window trim)
-        self._logical_sliding = set()
-        if self.is_gemma4:
-            for i in range(lc.n_prelude):
-                if self.types[i] == "sliding_attention":
-                    self._logical_sliding.add(i)
-            for p in range(T):
-                for j in range(lc.n_core):
-                    if self.types[lc.n_prelude + j] == "sliding_attention":
-                        self._logical_sliding.add(lc.n_prelude + p * lc.n_core + j)
-            for p_count in (1, T):
-                base = lc.n_prelude + p_count * lc.n_core
-                for i in range(lc.n_coda):
-                    if self.types[lc.n_prelude + lc.n_core + i] == "sliding_attention":
-                        self._logical_sliding.add(base + i)
+        sliding = self._sliding_lids(T)  # (the logical layers of sliding layers, for the Gemma 4 window trim)
 
         # 1. Prefix forward: Prelude + Core Pass 1 (+ Coda Pass 1 if exit_tau else Core Passes 2..T + Coda T)
         p_ids = torch.tensor([list(toks[0][:P])], device=self.dev)
@@ -1235,7 +1246,7 @@ class VarLoopForward:
         if tau is not None and T > 1 and self.core_gate is not None:
             # Zero-Waste Pre-Coda CoreGateHead SOAM: run suffixes through Prelude + Core Pass 1 FIRST (NO Coda 1!),
             # gate on s_hcore[b, s_read[b]], and execute Coda strictly ONCE per suffix!
-            kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
+            kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full, sliding)
             s_rope, s_masks = self._build_rope_masks(s_h0, s_pos, s_valid, kpos=kpos_use, grp=grp, two_way=False)
             s_v1 = self._run_prelude(s_h0, s_rope, s_masks, kv_use, grp, None)
             s_hcore, s_hb2 = self._run_core_pass(s_v1, None, None, 0, s_rope, s_masks, kv_use, grp, None)
@@ -1253,13 +1264,13 @@ class VarLoopForward:
             _count_exits(self.exit_totals, n_exit, n_deep)
             if n_deep == 0:
                 self._run_coda(p_hcore, 1, p_rope, p_masks, None, None, kv_pre, kv_only=True)
-                kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
+                kv_use, _ = self._trim_sliding(kv_pre, kpos_full, sliding)
                 h1 = self._run_coda(s_hcore, 1, s_rope, s_masks, kv_use, grp, None, read=s_read)
                 return self._code_readout().probs_each(h1.float(), ids_list)
             out_p: list[list[float] | None] = [None] * B
             if easy_list:
                 self._run_coda(p_hcore, 1, p_rope, p_masks, None, None, kv_pre, kv_only=True)
-                kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
+                kv_use, _ = self._trim_sliding(kv_pre, kpos_full, sliding)
                 e_idx = torch.tensor(easy_list, dtype=torch.long, device=self.dev)
                 e_rope, e_masks = self._slice_rope_masks(s_rope, s_masks, e_idx)
                 h_easy = self._run_coda(s_hcore[e_idx], 1, e_rope, e_masks, kv_use, grp[e_idx], None, read=s_read[e_idx])
@@ -1275,7 +1286,7 @@ class VarLoopForward:
                     p_v2h = vk.varloop_delta_rms_unit(p_hb2, p_v1, self.cfg.rms_eps)
                     p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
             idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
-            kv_use, _ = self._trim_sliding(kv_pre, kpos_full)
+            kv_use, _ = self._trim_sliding(kv_pre, kpos_full, sliding)
             sub_v1 = s_v1[idx]
             sub_v2h = vk.varloop_delta_rms_unit(s_hb2[idx], sub_v1, self.cfg.rms_eps)
             sub_v3h = vk.varloop_delta_rms_unit(s_hcore[idx], s_hb2[idx], self.cfg.rms_eps)
@@ -1300,13 +1311,13 @@ class VarLoopForward:
                 kv_coda = {}
                 self._run_coda(p_hcore_c, T, p_rope_d, p_masks_d, None, None, kv_coda, kv_only=True)
                 kpos_d = {t: kpos_full[t].expand(n_deep, -1) for t in kpos_full}
-                kv_coda_use, _ = self._trim_sliding(kv_coda, kpos_d)
+                kv_coda_use, _ = self._trim_sliding(kv_coda, kpos_d, sliding)
                 coda_grp = torch.arange(n_deep, device=self.dev)
             else:
                 p_hcore_c = (apply_loopcd_hidden(p_hcore, p_hcore_1, omega, p_gate=p_gate[idx], **self._cd_kw)
                              if omega > 0.0 else p_hcore)
                 self._run_coda(p_hcore_c, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
-                kv_coda_use, _ = self._trim_sliding(kv_pre, kpos_full)
+                kv_coda_use, _ = self._trim_sliding(kv_pre, kpos_full, sliding)
                 coda_grp = sub_grp
             h_deep = self._run_coda(sub_h, T, sub_rope, sub_masks, kv_coda_use, coda_grp, None, read=sub_read)
             probs_deep = self._code_readout().probs_each(h_deep.float(), [ids_list[b] for b in need_deep])
@@ -1317,7 +1328,7 @@ class VarLoopForward:
         if tau is not None and T > 1:
             # Lazy Coda-Lens SOAM: finish Pass-1 Coda prefix KV first, test all suffixes at T=1!
             self._run_coda(p_hcore, 1, p_rope, p_masks, None, None, kv_pre, kv_only=True)
-            kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
+            kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full, sliding)
             s_rope, s_masks = self._build_rope_masks(s_h0, s_pos, s_valid, kpos=kpos_use, grp=grp, two_way=False)
             s_v1 = self._run_prelude(s_h0, s_rope, s_masks, kv_use, grp, None)
             s_hcore, s_hb2 = self._run_core_pass(s_v1, None, None, 0, s_rope, s_masks, kv_use, grp, None)
@@ -1345,7 +1356,7 @@ class VarLoopForward:
                     p_v3h = vk.varloop_delta_rms_unit(p_hcore, p_hb2, self.cfg.rms_eps)
             p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega, **self._cd_kw)
             self._run_coda(p_hcore, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
-            kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
+            kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full, sliding)
 
             # Compact suffixes to hard items only
             idx = torch.tensor(need_deep, dtype=torch.long, device=self.dev)
@@ -1378,7 +1389,7 @@ class VarLoopForward:
         if T > 1:
             p_hcore = apply_loopcd_hidden(p_hcore, p_hcore_1, omega, **self._cd_kw)
         self._run_coda(p_hcore, T, p_rope, p_masks, None, None, kv_pre, kv_only=True)
-        kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full)
+        kv_use, kpos_use = self._trim_sliding(kv_pre, kpos_full, sliding)
 
         s_rope, s_masks = self._build_rope_masks(s_h0, s_pos, s_valid, kpos=kpos_use, grp=grp, two_way=False)
         s_v1 = self._run_prelude(s_h0, s_rope, s_masks, kv_use, grp, None)
