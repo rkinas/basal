@@ -181,11 +181,22 @@ class CoreGateProbe:
         self.meta = dict(meta or {})
 
     @classmethod
-    def from_dir(cls, model_dir, device, hidden_size: int | None = None) -> "CoreGateProbe | None":
+    def from_dir(cls, model_dir, device, hidden_size: int | None = None,
+                 has_adapter: bool = False) -> "CoreGateProbe | None":
+        """The probe of model_dir, or None without one. Under --adapter (`has_adapter`) it is not read, with one line
+        on stderr: it was fitted on the base model's hidden states, as the evidence head (not read under --adapter)
+        and the exit heads (--mode exit refuses --adapter). The early exit it drives is then off, and with it the
+        default exit of a V6/V7 checkpoint and the gate-scaled LoopCD step."""
         if model_dir is None:
             return None
         p = Path(model_dir) / CORE_GATE_HEAD_FILE
         if not p.exists():
+            return None
+        if has_adapter:
+            import sys
+            print(f"basal: --adapter: {CORE_GATE_HEAD_FILE} is not read (it was fitted on the base model's hidden "
+                  "states): no early exit after pass 1 by the core gate, every question takes every pass unless "
+                  "--varloop-exit-tau is set", file=sys.stderr, flush=True)
             return None
         from safetensors.torch import load_file
         meta = {}
@@ -628,7 +639,7 @@ class VarLoopForward:
 
     def __init__(self, model, model_dir, num_passes: int | None = None, exit_tau: float | str | None = None,
                  two_way: dict | None = None, prefix: dict | None = None, bidir_layers: list[int] | None = None,
-                 contrast_omega: float | None = None, auto_mode: str = "auto"):
+                 contrast_omega: float | None = None, auto_mode: str = "auto", has_adapter: bool = False):
         from . import v6v7_ext as v67
         if v67.has_v6v7_controller(model_dir):
             raise ValueError(
@@ -706,7 +717,8 @@ class VarLoopForward:
         emb = self.lm.embed_tokens.weight
         self.dev, self.dtype = emb.device, emb.dtype
         self.gates = PackedCoreGates.from_dir(model_dir, self.cfg, self.tcfg.hidden_size, self.dev, self.dtype)
-        self.core_gate = CoreGateProbe.from_dir(model_dir, self.dev, hidden_size=self.tcfg.hidden_size)
+        self.core_gate = CoreGateProbe.from_dir(model_dir, self.dev, hidden_size=self.tcfg.hidden_size,
+                                                has_adapter=has_adapter)  # (not read under --adapter)
         self.pass2_lora = PackedPass2LoRA.from_dir(model_dir, self.dev, self.dtype)
         self.head = model.get_output_embeddings()
         self._wrows = {}

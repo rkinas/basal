@@ -361,7 +361,7 @@ class EagerBackend(Capable):
                                           exit_tau=varloop_exit_tau, two_way=two_way, prefix=prefix,
                                           bidir_layers=bidir_layers_of(model_dir),
                                           contrast_omega=varloop_contrast_omega,
-                                          auto_mode=varloop_auto)
+                                          auto_mode=varloop_auto, has_adapter=bool(adapter))
         elif is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni
             # kernel check 2026-10-07: expanded keys / values at query lengths = 1 mod 32, pytorch/pytorch#191937, as
@@ -2682,7 +2682,7 @@ class GraphBackend(EagerBackend):
                 fp8=vl_fp8,
                 fp8_bf16_layers=fp8_bf16_layers, bidir_layers=bidir_layers,
                 stream=stream, deterministic=quant == "fp8",
-                contrast_omega=varloop_contrast_omega, auto_mode=varloop_auto)
+                contrast_omega=varloop_contrast_omega, auto_mode=varloop_auto, has_adapter=has_adapter)
             self.llama = self.varloop_graph
             self.merged = self.varloop_graph.merged
             self.lean = None

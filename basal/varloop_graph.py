@@ -243,7 +243,7 @@ class VarLoopLlamaGraph:
     def __init__(self, model, model_dir, num_passes: int | None = None, exit_tau: float | str | None = None,
                  compile: bool = False, merge: bool = True, fp8=None, fp8_bf16_layers: int = 2,
                  bidir_layers=None, stream=None, deterministic: bool = False,
-                 contrast_omega: float | None = None, auto_mode: str = "auto"):
+                 contrast_omega: float | None = None, auto_mode: str = "auto", has_adapter: bool = False):
         if not is_llama(model):
             raise ValueError("VarLoopLlamaGraph requires a standard LlamaForCausalLM decoder with SiLU MLP")
         if v67.has_v6v7_controller(model_dir):
@@ -304,7 +304,8 @@ class VarLoopLlamaGraph:
 
         # Load packed FP32-reader / BF16-projection cross-loop gates (NEVER quantized to INT8/NVFP4)
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
-        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size)
+        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size,
+                                                   has_adapter=has_adapter)  # (not read under --adapter)
         self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt)
         self.v6v7 = None
         self.uses_v6v7_operating_point = False
@@ -1565,7 +1566,8 @@ class VarLoopGemma4Graph:
                           + phys_kv[lc.n_prelude + lc.n_core:])
 
         self.gates = vl.PackedCoreGates.from_dir(model_dir, self.cfg_vl, cfg.hidden_size, dev, dt)
-        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size)
+        self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size,
+                                                   has_adapter=has_adapter)  # (not read under --adapter)
         self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt)
         if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
                 and self.core_gate is not None and self.v6v7 is not None and self.num_passes > 1):

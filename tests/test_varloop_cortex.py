@@ -1042,3 +1042,72 @@ def test_u1_a16_stale_shipped_cache_beside_a_user_cache_is_not_reported_as_repac
     n, used, err = start()
     assert n == 5 and used == user_p
     assert err.count(f"ignoring stale or unverified W4A16 cache {shipped} (repacking from live weights)") == 1
+
+
+def test_core_gate_head_not_read_under_adapter(tmp_path, capsys):
+    """basal-serve --adapter: the core gate head was fitted on the base model's hidden states, as the evidence head
+    (not read under --adapter) and the exit heads (--mode exit refuses --adapter). It was still read: on a V6/V7
+    checkpoint it also turned on the default 0.88 exit. Under --adapter it is now not read, with one line on stderr;
+    the answers are those of the same checkpoint with the exit off (--varloop-exit-tau off). Without --adapter
+    nothing changes. Every looped forward: the Gemma 4 graph, the Llama graph and the eager forward."""
+    import copy
+
+    from basal.readout import CodeReadout
+    from tests.test_varloop import _save_varloop_gemma4_files, _save_varloop_llama
+
+    md, model, _, _ = _save_varloop_gemma4_files(tmp_path / "g", n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    _write_tiny_v6_controller(md, D=64)
+    _write_tiny_core_gate(md, D=64, bias_logit=3.0)  # P(pass 1 correct) = 0.95 >= 0.88: every row exits after pass 1
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    assert g.core_gate is not None and g.exit_tau == 0.88
+    assert "--adapter" not in capsys.readouterr().err
+    g_ad = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, has_adapter=True)
+    err = capsys.readouterr().err
+    assert g_ad.core_gate is None and g_ad.exit_tau is None
+    assert err.count(f"--adapter: {vl.CORE_GATE_HEAD_FILE} is not read") == 1, err
+    g_off = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, exit_tau="off")
+    gen = torch.Generator().manual_seed(4)
+    rows = [torch.randint(1, 100, (n,), generator=gen).tolist() for n in (600, 540)]
+    L = max(map(len, rows))
+    ids = torch.tensor([r + [0] * (L - len(r)) for r in rows])
+    last = torch.tensor([len(r) - 1 for r in rows])
+    rd = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    lids = [[4, 14, 24]] * 2
+    _, p, passes = g.forward_with_exit(ids, last[:, None], rd, lids, twl=last)
+    assert passes.tolist() == [1, 1]
+    _, p_ad, passes_ad = g_ad.forward_with_exit(ids, last[:, None], rd, lids, twl=last)
+    _, p_off, _ = g_off.forward_with_exit(ids, last[:, None], rd, lids, twl=last)
+    assert g_ad.last_exit_stats["mode"] == "workset_guard"
+    assert torch.equal(p_ad, p_off) and not torch.equal(p_ad, p)
+
+    ml, lmodel, _, _ = _save_varloop_llama(tmp_path / "l", n_layers=4, awaken=True)
+    _write_tiny_core_gate(ml, D=64, bias_logit=3.0)
+    assert vl.VarLoopForward(copy.deepcopy(lmodel), ml, num_passes=2).core_gate is not None
+    assert vl.VarLoopForward(copy.deepcopy(lmodel), ml, num_passes=2, has_adapter=True).core_gate is None
+    assert vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml, num_passes=2).core_gate is not None
+    assert vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml, num_passes=2, has_adapter=True).core_gate is None
+    assert capsys.readouterr().err.count("is not read") == 2
+
+
+def test_eager_backend_passes_the_adapter_to_the_looped_forward(tmp_path):
+    """basal-serve --adapter --mode eager on a looped model: EagerBackend tells the looped forward, which then does not
+    read the core gate head (above)."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from basal import adapter as adapter_module
+    from basal.engine import EagerBackend
+    from tests.test_adapter import deltas, write_adapter
+    from tests.test_varloop import _save_varloop_llama
+
+    md, _, _, _ = _save_varloop_llama(tmp_path / "m", n_layers=4, awaken=True)
+    _write_tiny_core_gate(md, D=64, bias_logit=3.0)
+    tk = Tokenizer(models.WordLevel(vocab={f"t{i}": i for i in range(128)}, unk_token="t0"))
+    tk.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=tk, pad_token="t0", eos_token="t1").save_pretrained(md)
+    assert EagerBackend(str(md), dtype="float32", device="cpu").varloop.core_gate is not None
+    ad = adapter_module.read(write_adapter(tmp_path / "a", "peft", deltas()))
+    be = EagerBackend(str(md), dtype="float32", device="cpu", adapter=ad)
+    assert be.adapter_modules == 2 and be.varloop.core_gate is None
