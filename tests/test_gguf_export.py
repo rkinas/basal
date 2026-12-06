@@ -19,10 +19,14 @@ TOKENIZER = {"model": {"merges": [["▁", "a"], ["b", "c"], ["▁a", "bc"], ["b"
              "added_tokens": [{"id": 0, "content": "<s>", "special": True}]}
 
 
-def write_model(d, tokenizer=TOKENIZER, scores=(-1000.0,) * 5, decision=False, blocks=2, name="raw.gguf"):
-    """A tiny stock conversion (one score for every token, no special types) and its model folder."""
+def write_model(d, tokenizer=TOKENIZER, scores=(-1000.0,) * 5, decision=False, blocks=2, name="raw.gguf",
+                tensor=None):
+    """A tiny stock conversion (one score for every token, no special types; one tensor when given) and its model
+    folder."""
     d.mkdir(parents=True, exist_ok=True)
     w = gguf.GGUFWriter(str(d / name), arch="llama")
+    if tensor is not None:
+        w.add_tensor("token_embd.weight", tensor)
     w.add_block_count(blocks)
     w.add_embedding_length(8)
     w.add_tokenizer_model("llama")
@@ -335,6 +339,35 @@ def test_cli_names_the_crash_of_a_converter_that_cannot_start(tmp_path):
     msg = str(e.value.code)
     assert "--help failed (exit 1: ModuleNotFoundError: No module named 'a_missing_requirement')" in msg
     assert "requirements-convert_hf_to_gguf.txt" in msg and "update llama.cpp" not in msg
+
+
+@pytest.mark.parametrize("name", ["valid.gguf", "converted.gguf"])
+def test_an_export_keeps_its_tensors_whatever_the_output_is_called(tmp_path, monkeypatch, name):
+    """The converter writes converted.gguf in the temporary folder, and the rewrite wrote <output name> there: an
+    output called converted.gguf was read and written at once (the reader's mapping truncated under it; the export
+    stalled in the kernel). The two now have names of their own. The guard fails the old code before that happens."""
+    import numpy as np
+
+    import basal.gguf_export as G
+    x = np.arange(1024, dtype=np.float32)
+    model = tmp_path / "model"
+    raw = write_model(model, tensor=x)
+    (model / "config.json").write_text(json.dumps({"num_hidden_layers": 2}), encoding="utf-8")
+    llama = tmp_path / "llama.cpp"
+    llama.mkdir()
+    (llama / "convert_hf_to_gguf.py").write_text(
+        f"import shutil, sys; shutil.copy({str(raw)!r}, sys.argv[sys.argv.index('--outfile') + 1])\n", encoding="utf-8")
+    real = G.fix_gguf
+
+    def guarded(src, dst, *args, **kw):
+        assert Path(src).resolve() != Path(dst).resolve(), "the rewrite reads and writes the same file"
+        return real(src, dst, *args, **kw)
+    monkeypatch.setattr(G, "fix_gguf", guarded)
+    out = tmp_path / "out" / name
+    G.main([str(model), str(out), "--llama-cpp", str(llama)])
+    t = gguf.GGUFReader(out).get_tensor(0)
+    assert t.name == "token_embd.weight" and np.array_equal(np.asarray(t.data).reshape(-1), x)
+    assert sorted(p.name for p in out.parent.iterdir()) == [name]
 
 
 SYSTEMONE = {"decision.type": ("string", "openjev"), "tokenizer.chat_template.systemone": ("string", "{{- state -}}"),

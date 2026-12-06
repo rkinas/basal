@@ -498,8 +498,11 @@ def main(argv=None):
                 check_block_count(raw, model_dir)
             except ValueError as e:
                 sys.exit(f"basal-export-gguf: {e}")
-        part = Path(tmp) / out.name  # written in full first, then renamed: an interrupted export leaves no
-        try:  # truncated file under the output's name (nor overwrites an older one)
+        # written in full first, then renamed: an interrupted export leaves no truncated file under the output's name
+        # (nor overwrites an older one). Its own name, not the output's: an output called converted.gguf was the
+        # converter's file, read and written at once
+        part = Path(tmp) / "rewritten.gguf"
+        try:
             ranked, total = fix_gguf(raw, part, model_dir, decision)
         except ValueError as e:
             sys.exit(f"basal-export-gguf: {e}")
