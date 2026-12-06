@@ -143,3 +143,19 @@ def test_pass2_padding_near_the_context_limit_stays_in_the_rope_table():
     lg.cos, lg.sin = torch.cat([cos, cos[:64]]), torch.cat([sin, sin[:64]])  # rows for the old padding positions
     be._max_pos = limit + 64
     assert torch.equal(be._tree_hidden(packs, [0]), got)
+
+
+def test_a_lane_keeps_its_backends_one_forward():
+    """--lanes N (experimental): every lane prefills a long state the way its backend does. A lane's warm-up computed
+    one_forward again from the memory left after the other lanes' graphs, so the same long state ran as one forward
+    in one lane and in chunks in another, and its answers depended on the lane."""
+    from test_engine import tiny
+    from test_engine16 import Stub
+    be = Stub(tiny())
+    left = iter([500, 300])  # the free memory shrinks with every lane's graphs
+    be._one_forward_tokens = lambda: next(left)
+    be.warm()
+    assert be.one_forward == 500
+    new = be._lane_copy()
+    new.warm()
+    assert new.one_forward == 500

@@ -2036,6 +2036,7 @@ class GraphBackend(EagerBackend):
     cold_retries = 0              # warm(): of those, the captures that failed and were warmed up after all
     COLD_CAPTURE = True           # capture shapes past a family's first ones without a warm-up call (_needs_warm_up)
     stream = None                 # a lane's own CUDA stream (lane(); None: every thread's current stream)
+    _is_lane = False              # a copy made by lane() (it keeps its backend's one_forward)
     frozen = False                # a serving lane: a graph missing at run time runs eagerly instead of being captured
     state_cache_off = False       # --state-cache-gb given but not used (state_cache_used): requests are not cut
     state_cache_match = "prefix"   # whole: reuse identical roots only
@@ -2683,8 +2684,10 @@ class GraphBackend(EagerBackend):
         cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg  # Gemma 4: the decoder's settings
         if getattr(cfg, "max_position_embeddings", 0) >= n + 8:
             # the longest state run as one forward, from the memory the graphs left: set first, so the long shapes warm
-            # up the path a request of their length takes (one forward, not chunks)
-            self.one_forward = self._one_forward_tokens()
+            # up the path a request of their length takes (one forward, not chunks). A lane keeps its backend's: with
+            # the memory left after the other lanes' graphs, a long state ran in chunks in one lane, whole in another
+            if not self._is_lane:
+                self.one_forward = self._one_forward_tokens()
             root = [self.tok.pad_token_id] * n
             self.run_shared([([root + [5]], [[10, 11]])] + ([([root + [5, 6], root + [6, 5]], [[10, 11], [10, 11]])]
                                                              if self.shared else []))
@@ -2737,7 +2740,7 @@ class GraphBackend(EagerBackend):
         new = copy.copy(self)
         new.graphs, new.pool, new._wrows = {}, None, {}
         new._out, new._side, new._deferred = None, None, None
-        new._launch, new.frozen, new.stream = threading.Lock(), False, None
+        new._launch, new.frozen, new.stream, new._is_lane = threading.Lock(), False, None, True
         if self._staging is not None:
             from .llama_kernels import HostStaging
             new._staging = HostStaging(self.dev)
