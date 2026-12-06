@@ -84,9 +84,9 @@ class Tok:
         return type("E", (), {"input_ids": ids})()
 
 
-def tiny(path):
+def tiny(path, seed=0):
     from transformers import LlamaConfig, LlamaForCausalLM
-    torch.manual_seed(0)
+    torch.manual_seed(seed)
     cfg = LlamaConfig(vocab_size=256, hidden_size=64, intermediate_size=128, num_hidden_layers=2, num_attention_heads=4,
                       num_key_value_heads=2, head_dim=16, max_position_embeddings=16384, tie_word_embeddings=False)
     LlamaForCausalLM(cfg).eval().save_pretrained(path)
@@ -122,6 +122,10 @@ def test_agree_on_a_tiny_llama(monkeypatch, tmp_path, capsys):
     assert agree.main(args[:3] + ["eager-fp32"] + args[5:]) == 0
     assert built == ["eager-fp32"]  # the reference rows came from the cache
     assert '"cached": true' in capsys.readouterr().out
+    tiny(tmp_path / "m", seed=1)  # retrained in place: no revision names the folder, its content does
+    built.clear()
+    assert agree.main(args[:3] + ["eager-fp32"] + args[5:]) == 0
+    assert built == ["eager-fp32", "eager-fp32"] and '"cached": false' in capsys.readouterr().out
 
 
 def test_identity_runs_through_agree(monkeypatch):

@@ -193,13 +193,32 @@ def gate(row, g=GATE):
     return "pass" if ok else "FAIL"
 
 
-def cache_key(model, revision, version, reference, sets, weights=None):
+def cache_key(model, revision, version, reference, sets, weights=None, content=None):
     """`weights` holds only what the reference reads and what differs from the default; with none, the key is the
-    one of earlier versions, so the cached rows of the default reference stay valid."""
+    one of earlier versions, so the cached rows of the default reference stay valid. `content`: the files of a local
+    model folder (no revision names them: local_content), so a folder retrained in place is another entry."""
     parts = dict(model=model, revision=revision, version=version, reference=reference, sets=sets)
     if weights:
         parts["weights"] = weights
+    if content:
+        parts["content"] = content
     return hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]
+
+
+def local_content(md, revision, reference=""):
+    """What the cache key names of the reference's weights when no Hugging Face revision does: the model folder's
+    content digest (server.model_content_id: its files' sizes and sampled bytes), and that of the folder of a
+    MODE=WEIGHTS reference; None for a snapshot of the hub (its revision names it)."""
+    from .engine import resolve
+    from .server import model_content_id
+    out = {}
+    if revision is None:
+        out["model"] = model_content_id(md)
+    weights = reference.partition("=")[2]
+    if weights:
+        wd = resolve(weights)
+        out["reference"] = model_content_id(wd) if Path(wd).parent.name != "snapshots" else Path(wd).name
+    return {k: v for k, v in out.items() if v} or None
 
 
 def file_id(path):
@@ -345,7 +364,8 @@ def main(argv=None):
     sets = {"single": single, "multi": multi, "long": long}
     gold = gold_items(qs, a.n_single)
     model, revision = model_identity(a.model, md)
-    key = cache_key(model, revision, __version__, a.reference, sets, reference_weights(a))
+    key = cache_key(model, revision, __version__, a.reference, sets, reference_weights(a),
+                    local_content(md, revision, a.reference))
     path = Path(a.cache) / f"{key}.json" if a.cache else None
     t0 = time.time()
     ref, hit = cached_reference(path, backend_factory(a.reference, md, a, fmt), sets)
