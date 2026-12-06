@@ -977,3 +977,40 @@ def test_u1_a16_incomplete_cache_is_repaired_once(tmp_path, monkeypatch):
     assert start() == (1, cache_p)
     assert start() == (0, cache_p)  # (the shipped cache is incomplete: the complete user cache is read)
     assert sorted(p.name for p in md.iterdir()) == in_model_dir
+
+
+def test_u1_a16_stale_shipped_cache_beside_a_user_cache_is_not_reported_as_repacking(tmp_path, monkeypatch, capsys):
+    """A stale shipped cache (an older fingerprint) beside a complete user cache: every start printed "ignoring stale or
+    unverified W4A16 cache ... (repacking from live weights)" and then loaded the user cache, packing nothing. It now
+    prints one line that names the cache used and the stale one; the repacking warning comes only when a start packs."""
+    import copy
+    from pathlib import Path
+    from safetensors.torch import load_file, save_file
+    from tests import test_varloop as tv
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=71)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("VARLOOP_U1_A16_LAYERS", "1")
+    calls, real = [], u1a.pack_u1_had16_a16
+    monkeypatch.setattr(u1a, "pack_u1_had16_a16", lambda w, r: calls.append(1) or real(w, r))
+
+    def start():
+        calls.clear()
+        capsys.readouterr()
+        g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+        return len(calls), g.u1_a16_stats["cache_file"], capsys.readouterr().err
+
+    _, user_p, _ = start()  # (writes the user cache)
+    shipped = md / "u1_a16_cache_1_emb0.safetensors"
+    save_file(load_file(user_p), str(shipped), metadata={  # (a shipped cache stamped with another fingerprint)
+        "weight_fingerprint": "0" * 24, "packer_version": u1a.U1A16_PACKER_VERSION, "spec": "1", "pack_emb": "0"})
+
+    n, used, err = start()
+    assert (n, used) == (0, user_p)
+    assert "repacking" not in err and "warning" not in err
+    assert err.count("basal: W4A16 cache") == 1 and f"{user_p} used" in err and f"{shipped} is stale" in err
+
+    Path(user_p).unlink()  # (no user cache: this start packs, and says why)
+    n, used, err = start()
+    assert n == 5 and used == user_p
+    assert err.count(f"ignoring stale or unverified W4A16 cache {shipped} (repacking from live weights)") == 1

@@ -1759,23 +1759,20 @@ class VarLoopGemma4Graph:
         cache_root = agree.cache_home() / "basal" / "u1_a16"
         user_cache_p = cache_root / f"u1_a16_{safe_spec}_emb{int(pack_emb)}_{u1a.U1A16_PACKER_VERSION}_{fp}.safetensors"
 
+        # caches found but not used, reported once it is known whether this start packs: a stale shipped cache beside
+        # a complete user cache was reported as "repacking" at every start, though nothing was packed
+        rejected = []
+
         def _load_verified_cache(path: _Path):
             try:
                 with _st_open(str(path), framework="pt", device="cpu") as sf:
                     meta = sf.metadata() or {}
                     if any(meta.get(k) != v for k, v in expected_meta.items()):
-                        print(
-                            f"basal: warning: ignoring stale or unverified W4A16 cache {path} "
-                            "(repacking from live weights)",
-                            file=_sys.stderr, flush=True,
-                        )
+                        rejected.append((f"ignoring stale or unverified W4A16 cache {path}", f"{path} is stale or unverified"))
                         return None
                     return {k: sf.get_tensor(k) for k in sf.keys()}
             except Exception as exc:
-                print(
-                    f"basal: warning: could not read W4A16 cache {path}: {exc} (repacking from live weights)",
-                    file=_sys.stderr, flush=True,
-                )
+                rejected.append((f"could not read W4A16 cache {path}: {exc}", f"{path} could not be read ({exc})"))
                 return None
 
         def _entry(c, key, n_out, k_in):
@@ -1873,6 +1870,12 @@ class VarLoopGemma4Graph:
             del old_emb, head
         if n_mod == 0 and not pack_emb:
             return None
+        if repacked:
+            for warning, _ in rejected:
+                print(f"basal: warning: {warning} (repacking from live weights)", file=_sys.stderr, flush=True)
+        elif rejected:
+            print(f"basal: W4A16 cache {cache_source} used; " + "; ".join(why for _, why in rejected),
+                  file=_sys.stderr, flush=True)
         if repacked and len(to_save) > 0:
             tmp_p = None
             try:
