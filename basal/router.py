@@ -509,6 +509,16 @@ RELAYED = ("retry-after", "www-authenticate", "x-basal-cache", "cache-control")
 STREAMED = RELAYED + ("content-type", "content-encoding")
 
 
+class Denied:
+    """A replica's 401 / 403 to the key a request came with, met as the router read its decision rules for the
+    request: the request gets it as the replica gave it (not 422 rules_mismatch: the key, not the rules, was wrong)."""
+
+    def __init__(self, resp):
+        self.status, self.content = resp.status_code, resp.content
+        self.ctype = resp.headers.get("content-type", "application/json")
+        self.headers = {k: v for k, v in resp.headers.items() if k.lower() in RELAYED}
+
+
 class Upstream:
     """A replica's response the router relays as it comes (Router._send with stream=True): aiter_raw() its bytes as
     sent; aclose(), once however the relay ends, closes it (a chat server stops the generation) and ends the call's
@@ -745,6 +755,10 @@ class Router:
                                                       request_part(body, headers.get("content-type")))
         if selecting:
             why, only = await self.rules_refused(headers)
+            if isinstance(why, Denied):
+                if relayed is not None:
+                    relayed.update(why.headers)
+                return why.status, why.content, why.ctype
             if why is not None:
                 code, message = why
                 out = dict(error_object(path, 422, message, "INVALID_REQUEST"), decision_rules_code=code)
@@ -1054,13 +1068,16 @@ class Router:
 
     async def rules_of(self, r, headers):
         """Replica r's decision rules: its GET /v1/models entry's "decision_rules" (None: none loaded), read once per
-        readiness generation; UNREAD when the entry has no such field (a basal-serve before 3.0) or cannot be read."""
+        readiness generation; UNREAD when the entry has no such field (a basal-serve before 3.0) or cannot be read;
+        Denied when the replica refuses the request's key (401 / 403)."""
         gen = self.gen.get(r, 0)
         cached = self.rules.get(r)
         if cached is not None and cached[0] == gen:
             return cached[1]
         try:
             resp = await self.client.get(r + "/v1/models", timeout=10, headers=headers)
+            if resp.status_code in (401, 403):  # (the client's key: never kept, the next request has its own)
+                return Denied(resp)
             entry = resp.json()["models"][0] if resp.status_code == 200 else {}
         except Exception:  # noqa: BLE001  (down, not JSON, another shape: asked again next time)
             return UNREAD
@@ -1072,12 +1089,12 @@ class Router:
 
     async def rules_refused(self, headers):
         """For a request whose questions select a decision rule -> (why it is refused here: (decision_rules_code,
-        message), or None to pass it on; the replicas it may go to). Never under --blend, --escalate or --fallback,
-        which replace a plain answer (its decision would no longer be the rule's on the probabilities it gives);
-        otherwise only when every ready replica reports the same decision rules (the same file's id and sha256, or
-        none), so it is decided alike whichever replica it reaches. It goes only to the replicas whose rules were read
-        for it and that stayed ready meanwhile (one that became ready during the reading is checked by the next
-        request)."""
+        message), or None to pass it on, or the Denied of a replica that refused its key; the replicas it may go to).
+        Never under --blend, --escalate or --fallback, which replace a plain answer (its decision would no longer be
+        the rule's on the probabilities it gives); otherwise only when every ready replica reports the same decision
+        rules (the same file's id and sha256, or none), so it is decided alike whichever replica it reaches. It goes
+        only to the replicas whose rules were read for it and that stayed ready meanwhile (one that became ready during
+        the reading is checked by the next request)."""
         if self.levels or self.blends or self.fallback:
             what = ", ".join(f for f, on in (("--escalate", self.levels), ("--blend", self.blends),
                                               ("--fallback", self.fallback)) if on)
@@ -1088,6 +1105,8 @@ class Router:
         got = await asyncio.gather(*(self.rules_of(r, ask) for r in gens))
         seen = set()
         for r, block in zip(gens, got):
+            if isinstance(block, Denied):  # (the key the request came with: its answer is the replica's 401 / 403)
+                return block, None
             if block is UNREAD:
                 return ("rules_mismatch", f"replica {r} does not report its decision rules (GET /v1/models): every "
                                           "replica must be basal-serve 3.0 or later for a request that selects a "

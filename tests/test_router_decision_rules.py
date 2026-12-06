@@ -247,3 +247,39 @@ def test_a_replica_that_answered_503_is_read_again():
     first, during, after, ready = asyncio.run(go())
     assert first[0] == 200 and during[0] == 503 and ready == {A, B}
     assert after[0] == 422 and json.loads(after[1])["decision_rules_code"] == "rules_mismatch"
+
+
+def test_a_key_the_replicas_refuse_answers_their_401_not_rules_mismatch(tmp_path):
+    """A router without --api-keys in front of replicas with them: reading the decision rules with a wrong key got the
+    replica's 401, which the router read as a replica that does not report its rules (422 rules_mismatch)."""
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    from test_router import KEY, Hosts
+
+    from basal.auth import ApiKeys, protect
+
+    def stub():
+        path = tmp_path / "keys.json"
+        path.write_text(json.dumps({"keys": [{"name": "c", "sha256": hashlib.sha256(KEY.encode()).hexdigest()}]}))
+
+        async def health(_):
+            return JSONResponse({"status": "ok"})
+
+        async def models(_):
+            return JSONResponse({"models": [{"name": "m", "decision_rules": RULES}]})
+
+        async def decide(request):
+            qs = (await request.json())["questions"]
+            return JSONResponse({"model": "m", "answers": {q: {"type": "noul", "noul": 0.3} for q in qs}})
+        return protect(Starlette(routes=[Route("/health", health), Route("/v1/models", models),
+                                         Route("/v1/systemone", decide, methods=["POST"])]), ApiKeys(path))
+    rt = R.Router([A], transport=Hosts({"a": stub()}))
+    with TestClient(R.app(rt, poll_s=60)) as c:
+        asyncio.run(rt.poll())
+        bad = c.post("/v1/systemone", json=SELECTS, headers={"X-API-Key": "bsl_wrong"})
+        good = c.post("/v1/systemone", json=SELECTS, headers={"X-API-Key": KEY})
+    assert bad.status_code == 401 and bad.json()["code"] == "UNAUTHORIZED"
+    assert bad.headers["www-authenticate"] == "Bearer"
+    assert good.status_code == 200
