@@ -17,6 +17,16 @@ def test_min_above_max_returns_the_min_most_probable_labels():
     assert sorted(select(probs, "threshold", 0.5, min=3, max=1)[0]) == ["a", "b", "c"]
 
 
+
+def test_min_above_the_labels_returns_every_label_under_the_threshold_objective():
+    """Under the threshold objective min wins over max and over the number of labels (docs/API.md, multi: "with min
+    above max, min wins: the min most probable labels, as since 1.5"): min 3 of 2 labels is accepted and returns both.
+    Only a min that exclusive or fallback labels would have to make up is refused (they are selected alone)."""
+    probs = {"a": 0.9, "b": 0.2}
+    validate("q", "threshold", list(probs), 0.5, 3, None)  # (accepted, as since 1.5)
+    assert sorted(select(probs, "threshold", 0.5, min=3)[0]) == ["a", "b"]
+
+
 class Sidecar:
     max_len = 10**6
 
