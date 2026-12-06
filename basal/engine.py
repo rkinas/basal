@@ -5547,6 +5547,8 @@ class MLXBackend(Capable):
         mx = self.mx
         from mlx_lm.models.cache import ArraysCache, KVCache
         B, S = len(rows), max(map(len, rows))
+        if prefix is not None and not self._metal and S <= 8 and self._vector_attention(prefix, S):
+            S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
         pad = self.tok.pad_token_id
         ids = mx.array([list(r) + [pad] * (S - len(r)) for r in rows])
         if self.fwd is not None:
@@ -5565,6 +5567,17 @@ class MLXBackend(Capable):
                 cache.append(c)
         h = self.lm.model(ids, cache=cache)
         return h[mx.arange(B), mx.array([len(r) - 1 for r in rows])]
+
+    def _vector_attention(self, prefix, S):
+        """Whether rows of S <= 8 tokens over these cached keys / values would take MLX's vector attention kernel where
+        it loses precision (MIN_CONTINUE: more than 32 queries times query heads per KV head, in bf16 or fp16). The
+        mlx-lm and basal forwards then read the rows padded to 9 queries, which MLX's full kernel reads: rows of a
+        group of up to 8 tokens past its shared prefix moved by up to 0.045 in probability on a two-layer bf16 model
+        (16 query and 2 KV heads). The Metal forward reads them with its own zero-copy kernel."""
+        if not all(isinstance(p, tuple) for p in prefix) or prefix[0][0].dtype == self.mx.float32:
+            return False
+        heads = getattr(self.lm.args, "num_attention_heads", 0)
+        return any(S * heads > 32 * k.shape[1] for k, _ in prefix)
 
     def _prefix(self, toks, initial=None, ref=None):
         """Per-layer (keys, values) [1, kv heads, length, head size] of toks. initial: those of toks[:m], which the

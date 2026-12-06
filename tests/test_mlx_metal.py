@@ -788,3 +788,32 @@ def test_metal_past_kv_rows_of_up_to_8_tokens_take_the_zero_copy_kernel_in_any_b
         be.max_rows = 8  # (batches of 8 rows: B * S <= 64, the zero-copy kernel before and after)
         split = be._group(toks, lids)
         assert max(abs(x - y) for a, b in zip(whole, split) for x, y in zip(a, b)) < 5e-3, f"{rows} x {slen}"
+
+
+@pytest.mark.parametrize("forward", ["mlx-lm", "basal"])
+def test_short_suffix_rows_over_a_prefix_are_read_with_mlx_full_attention_kernel(tmp_path, forward):
+    """The mlx-lm and basal forwards read a group's suffix rows over its cached prefix with MLX's fused attention,
+    whose vector kernel (up to 8 queries per row) loses bf16 precision when the queries times the query heads per KV
+    head exceed 32. Rows of up to 8 tokens are now padded to 9 queries: 8 rows of 6 tokens answer the same with and
+    without a 9-token row in their batch (before, 0.01-0.05 apart). Rows of float32 keys are not padded."""
+    pytest.importorskip("mlx.core")
+    import json
+    import random
+
+    m = _tiny_llama(tmp_path, H=16, Hkv=2, D=128, bias=True)
+    m.to(torch.bfloat16).save_pretrained(tmp_path)
+    cfg = json.loads((tmp_path / "config.json").read_text())
+    (tmp_path / "config.json").write_text(json.dumps({**cfg, "max_position_embeddings": 2048}))
+    be = _stub(tmp_path, forward=forward)
+    rnd = random.Random(1)
+    prefix = be._prefix([rnd.randrange(3, 64) for _ in range(300)])
+    sfx = [[rnd.randrange(3, 64) for _ in range(6)] for _ in range(8)]
+
+    def probs(rows):
+        return be._letters(be._forward(rows, prefix), [[10, 11, 12]] * len(rows))[:8]
+
+    a, b = probs(sfx), probs(sfx + [[5] * 9])
+    assert max(abs(x - y) for r, g in zip(a, b) for x, y in zip(r, g)) < 1e-6
+    assert be._vector_attention(prefix, 6)
+    assert not be._vector_attention(prefix, 3)  # (3 queries x 8 heads per KV head: the vector kernel is exact)
+    assert not be._vector_attention([(k.astype(be.mx.float32), v) for k, v in prefix], 6)
