@@ -497,3 +497,39 @@ def test_a_long_lane_call_does_not_wait_for_a_stalled_main_lane_call(capfd):
     before, woke, during, after = asyncio.run(go())
     assert not before and woke and during and after is False
     capfd.readouterr()
+
+
+def test_a_media_call_whose_loop_stopped_before_it_started_does_not_hold_its_thread(capfd):
+    """ask_media's thread hands the start of its call to the event loop and waits for it. If the loop stops first (at
+    shutdown) but is not closed yet, the hand-over is taken and never run, and the thread waited for ever: the
+    interpreter's exit, which joins the media thread, hung. The thread sees that the loop stopped and returns."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from test_media import MediaServer, png
+
+    release = threading.Event()
+
+    class Late(ThreadPoolExecutor):  # (the media thread starts the job only once the loop has stopped)
+        def submit(self, fn, *a, **k):
+            return super().submit(lambda: (release.wait(10), fn(*a, **k))[1])
+    srv = MediaServer([0.8, 0.2])
+    pool = Late(1)
+    srv._media_pool = pool
+    body = {"state": "", "lang": "pl", "media": [{"type": "image", "data": png()}],
+            "questions": {"q": {"type": "noul", "instructions": "Czy?"}}}
+    loop = asyncio.new_event_loop()
+    try:
+        task = loop.create_task(srv._run(body))
+        loop.run_until_complete(asyncio.sleep(0.3))  # (the media job is submitted, waiting for the thread)
+        assert not task.done()
+        release.set()  # the loop is stopped (not running), not closed
+        done = threading.Event()
+        threading.Thread(target=lambda: (pool.shutdown(wait=True), done.set()), daemon=True).start()
+        assert done.wait(5.0), "the media thread waits for a loop that stopped"
+    finally:
+        release.set()
+        task.cancel()
+        loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+        loop.close()
+    capfd.readouterr()

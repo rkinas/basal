@@ -4469,7 +4469,9 @@ class Server:
 
         def run():
             loop.call_soon_threadsafe(start)
-            started.wait()
+            while not started.wait(1.0):  # (a loop that stopped before start ran, at shutdown: no wait for ever, which
+                if loop.is_closed() or not loop.is_running():  # held the interpreter's exit joining this thread)
+                    return None
             if "token" not in call:
                 return None
             return self.backend.run_media(msgs, ids, m["images"], m["audio"], m["max_soft_tokens"],
