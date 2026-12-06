@@ -131,8 +131,10 @@ def looped_refused(model_dir, given):
 
 def fold_checkpoint(md, out, T):
     """Write checkpoint md with temperature T folded in to `out` (a new or empty directory): the final norm's scale
-    divided by T (folded_norm, in the weight's dtype) in the safetensors file that holds it, every other tensor and file
-    as it is (but MANIFEST.md and SHA256SUMS, the source's checksums), config.json with the soft cap divided by T,
+    divided by T (folded_norm, in the weight's dtype) in the safetensors file that holds it (the one
+    model.safetensors.index.json names, its shards at their paths; without an index the one top-level file that holds
+    it, refused when several do), every other tensor and file as it is (but MANIFEST.md and SHA256SUMS, the source's
+    checksums), config.json with the soft cap divided by T,
     basal.json with "temperature_folded". A decoder whose norm folding does not know (norm_kind) and a looped model
     (looped_refused) are refused before anything is written. -> (norm tensor name, soft cap before or None, norm
     kind)."""
@@ -144,23 +146,31 @@ def fold_checkpoint(md, out, T):
         raise SystemExit(why)
     cfg = json.loads((md / "config.json").read_text(encoding="utf-8"))
     kind = norm_kind(cfg)
-    files = sorted(md.glob("*.safetensors"))
-    where = {}
-    for f in files:
-        with safe_open(f, "pt") as st:
-            for name in st.keys():
-                where[name] = f
+    from .interpolate import shards
+    where = shards(md)  # (the index's weight map when there is one: the shards the loader reads, at their paths)
     name = norm_name(list(where))
+    if not (md / "model.safetensors.index.json").exists():  # no index: one top-level file must hold the norm
+        held = []
+        for f in sorted(set(where.values())):
+            with safe_open(f, "pt") as st:
+                if name in st.keys():
+                    held.append(f.name)
+        if len(held) > 1:
+            raise SystemExit(f"basal-fold-temperature: the final norm {name} is in {len(held)} files ({', '.join(held)}) "
+                             "and no model.safetensors.index.json says which one is loaded: remove the leftover files")
+    files = sorted(set(where.values()) | set(md.glob("*.safetensors")))  # (unindexed top-level files: copied as they are)
     out.mkdir(parents=True, exist_ok=True)
     for f in files:
+        rel = f.relative_to(md)
+        (out / rel).parent.mkdir(parents=True, exist_ok=True)
         if f != where[name]:
-            shutil.copyfile(f, out / f.name)
+            shutil.copyfile(f, out / rel)
             continue
         with safe_open(f, "pt") as st:
             meta = st.metadata()
             tensors = {n: st.get_tensor(n) for n in st.keys()}
         tensors[name] = folded_norm(tensors[name], T, kind)
-        save_file(tensors, str(out / f.name), metadata=meta)
+        save_file(tensors, str(out / rel), metadata=meta)
         del tensors
     for f in sorted(md.iterdir()):
         if f.is_file() and f.suffix != ".safetensors" and not f.match(CALIBRATIONS) and f.name not in (

@@ -187,3 +187,34 @@ def test_the_source_checksums_stay_behind(tmp_path):
     fold_checkpoint(src, out, 1.5)
     assert not (out / "MANIFEST.md").exists() and not (out / "SHA256SUMS").exists()
     assert (out / "README.md").read_text() == "README.md" and (out / "tokenizer.json").exists()
+
+
+@pytest.mark.parametrize("subdir", ["", "shards/"])
+def test_the_norm_folded_is_the_one_the_index_loads(tmp_path, subdir):
+    """An indexed checkpoint with a leftover shard that also holds the final norm (sorted after the indexed ones): the
+    leftover's copy was scaled and the loaded one kept, so the folded model's logits were the source's while the
+    calibration was rescaled. Shards in a subfolder of the index were not found at all. The norm folded is now the one
+    the index names, written at its own path."""
+    from safetensors.torch import save_file
+    m = tiny_llama()
+    src, out = tmp_path / "m", tmp_path / "folded"
+    save(m, src)
+    m.save_pretrained(src, max_shard_size="20KB")
+    for f in src.glob("model.safetensors"):
+        f.unlink()
+    index = json.loads((src / "model.safetensors.index.json").read_text())
+    if subdir:
+        (src / subdir).mkdir()
+        for f in sorted(set(index["weight_map"].values())):
+            (src / f).rename(src / subdir / f)
+        index["weight_map"] = {k: subdir + v for k, v in index["weight_map"].items()}
+        (src / "model.safetensors.index.json").write_text(json.dumps(index))
+    assert len(set(index["weight_map"].values())) > 1
+    save_file({"model.norm.weight": torch.ones(32)}, str(src / "zz-draft.safetensors"))
+    T = 2.0
+    main(["--model", str(src), "--out", str(out), "--temperature", str(T)])
+    ids = torch.randint(1, 50, (2, 11), generator=torch.Generator().manual_seed(1))
+    f = AutoModelForCausalLM.from_pretrained(out, dtype=torch.float32).eval()
+    with torch.no_grad():
+        z, zf = m(input_ids=ids).logits.float(), f(input_ids=ids).logits.float()
+    assert torch.allclose(zf * T, z, atol=1e-4, rtol=1e-5)
