@@ -2350,11 +2350,17 @@ class VarLoopGemma4Graph:
         # 2. Pass 1 Core on all L tokens, caching K_1, V_1 in 24 shared slots + capturing last global QK!
         core_kv = [[None, None] for _ in range(lc.n_core)]
         h = v1
-        for j in range(lc.n_block2):
-            h = self._layer_step_pass1_cache(lc.n_prelude + j, h, rope_ctx, masks, core_kv[j], active_idx=active_idx)
-        h_b2 = h
         q_sal = k_sal = None
+        # (the last global Core layer, in whichever block holds it; the last Core layer when all of them slide)
         last_global_cj = max((cj for cj in range(lc.n_core) if not self.args[lc.n_prelude + cj][1].sliding), default=lc.n_core - 1)
+        for j in range(lc.n_block2):
+            if j == last_global_cj:
+                h, q_sal, k_sal = self._layer_step_pass1_cache(
+                    lc.n_prelude + j, h, rope_ctx, masks, core_kv[j], capture_qk=True, active_idx=active_idx
+                )
+            else:
+                h = self._layer_step_pass1_cache(lc.n_prelude + j, h, rope_ctx, masks, core_kv[j], active_idx=active_idx)
+        h_b2 = h
         for j in range(lc.n_block3):
             cj = lc.n_block2 + j
             if cj == last_global_cj:
@@ -2402,13 +2408,19 @@ class VarLoopGemma4Graph:
             betas = self.gates.compute_betas(v2_hat, v3_hat)
             sub_v1_mod = self.v6v7.mod_anchor(sub_v1_raw, pass_idx) if self.v6v7 is not None else sub_v1_raw
             sh = self.gates.pass_anchor(sub_v1_mod, pass_idx)
-            for j in range(lc.n_block2):
-                sh = self._layer_step_workset(
-                    lc.n_prelude + j, sh, sub_rope, sub_pos, twl, core_kv[j], w_idx,
-                    j, v2_hat, v3_hat, betas[:, j], pass_idx=pass_idx
-                )
-            sh_b2 = sh
             q_sub_last = None
+            for j in range(lc.n_block2):
+                if ws_v2 and (j == last_global_cj) and (pass_idx < T - 1):
+                    sh, q_sub_last = self._layer_step_workset(
+                        lc.n_prelude + j, sh, sub_rope, sub_pos, twl, core_kv[j], w_idx,
+                        j, v2_hat, v3_hat, betas[:, j], pass_idx=pass_idx, capture_q=True
+                    )
+                else:
+                    sh = self._layer_step_workset(
+                        lc.n_prelude + j, sh, sub_rope, sub_pos, twl, core_kv[j], w_idx,
+                        j, v2_hat, v3_hat, betas[:, j], pass_idx=pass_idx
+                    )
+            sh_b2 = sh
             for j in range(lc.n_block3):
                 cj = lc.n_block2 + j
                 cap_q = ws_v2 and (cj == last_global_cj) and (pass_idx < T - 1)
@@ -2639,11 +2651,15 @@ class VarLoopGemma4Graph:
                 hh = self._layer_step(ii, ii, hh, rope_ws, masks_ws, None, None, active_idx=act_ws)
             v1_ws = hh
             ckv = [[None, None] for _ in range(lc.n_core)]
-            for jj in range(lc.n_block2):
-                hh = self._layer_step_pass1_cache(lc.n_prelude + jj, hh, rope_ws, masks_ws, ckv[jj], active_idx=act_ws)
-            hb2_ws = hh
             q_sal = k_sal = None
+            # (the last global Core layer, in whichever block holds it; the last Core layer when all of them slide)
             last_g = max((cj for cj in range(lc.n_core) if not self.args[lc.n_prelude + cj][1].sliding), default=lc.n_core - 1)
+            for jj in range(lc.n_block2):
+                if jj == last_g:
+                    hh, q_sal, k_sal = self._layer_step_pass1_cache(lc.n_prelude + jj, hh, rope_ws, masks_ws, ckv[jj], capture_qk=True, active_idx=act_ws)
+                else:
+                    hh = self._layer_step_pass1_cache(lc.n_prelude + jj, hh, rope_ws, masks_ws, ckv[jj], active_idx=act_ws)
+            hb2_ws = hh
             for jj in range(lc.n_block3):
                 cjj = lc.n_block2 + jj
                 if cjj == last_g:
@@ -2704,10 +2720,13 @@ class VarLoopGemma4Graph:
                     bts = self.gates.compute_betas(v2h, v3h)
                     s_v1_mod = self.v6v7.mod_anchor(s_v1_raw, p_i) if self.v6v7 is not None else s_v1_raw
                     sh = self.gates.pass_anchor(s_v1_mod, p_i)
-                    for jj in range(lc.n_block2):
-                        sh = self._layer_step_workset(lc.n_prelude + jj, sh, s_rope, s_pos, tw_d, ckv_d[jj], w_idx, jj, v2h, v3h, bts[:, jj], pass_idx=p_i)
-                    sh_b2 = sh
                     q_sl = None
+                    for jj in range(lc.n_block2):
+                        if ws_v2 and (jj == last_g) and (p_i < T - 1):
+                            sh, q_sl = self._layer_step_workset(lc.n_prelude + jj, sh, s_rope, s_pos, tw_d, ckv_d[jj], w_idx, jj, v2h, v3h, bts[:, jj], pass_idx=p_i, capture_q=True)
+                        else:
+                            sh = self._layer_step_workset(lc.n_prelude + jj, sh, s_rope, s_pos, tw_d, ckv_d[jj], w_idx, jj, v2h, v3h, bts[:, jj], pass_idx=p_i)
+                    sh_b2 = sh
                     for jj in range(lc.n_block3):
                         cjj = lc.n_block2 + jj
                         if ws_v2 and (cjj == last_g) and (p_i < T - 1):

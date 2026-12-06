@@ -285,3 +285,63 @@ def test_salience_and_zscore_of_a_padded_row_equal_the_row_alone():
         assert torch.equal(z[b, : h + 1], _prefix_zscore(s[b: b + 1, : h + 1].clone())[0])
         assert torch.isinf(z[b, h + 1:]).all()
     assert torch.equal(v67.zscore_rows(s, torch.full((3,), L - 1)), _prefix_zscore(s))
+
+
+def _save_layout(tmp_path, types):
+    """A dense tiny Gemma 4 looped model (2 + (2 + 2) * T + 2 layers) with the given layer types, a V6 controller and a
+    core gate that sends every row to the second pass."""
+    import json
+
+    from safetensors.torch import save_file
+
+    from basal.varloop import VARLOOP_CONFIG_FILE, VARLOOP_GATES_FILE
+
+    model = tv._TinyGemma4Model(types, D=64, window=4, seed=17).eval()
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    _, sd = tv._make_gate_state_dict(4, 64, 16, awaken=True, seed=18)
+    md = tmp_path / "layout"
+    md.mkdir()
+    (md / VARLOOP_CONFIG_FILE).write_text(json.dumps({
+        "n_prelude": 2, "n_block2": 2, "n_block3": 2, "n_coda": 2, "gate_rank": 16, "default_passes": 2,
+        "max_passes": 4, "rms_eps": 1e-6, "arch": "gemma4"}))
+    save_file(sd, str(md / VARLOOP_GATES_FILE))
+    _write_tiny_v6_controller(md, D=64)
+    _write_tiny_core_gate(md, D=64, bias_logit=-3.0)
+    return md, model
+
+
+S_, F_ = "sliding_attention", "full_attention"
+
+
+@pytest.mark.parametrize("types, last", [
+    ([S_, F_, S_, F_, S_, S_, S_, F_], 1),  # the last global Core layer in block 2 (Core = layers 2..5)
+    ([S_, F_, S_, S_, S_, S_, S_, F_], 3),  # no global Core layer: the last Core layer (block 3)
+    ([S_, F_, S_, F_, S_, F_, S_, F_], 3),  # the shipped layout: the last global Core layer in block 3
+])
+@pytest.mark.parametrize("T", [2, 3])
+def test_workset_salience_from_the_last_global_core_layer_in_either_block(tmp_path, monkeypatch, types, last, T):
+    monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+    monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0")
+    md, model = _save_layout(tmp_path, types)
+    g = _graph(md, model, T)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g.softcap)
+    captured, real = [], g._layer_step_pass1_cache
+
+    def pass1(phys, *a, capture_qk=False, **k):
+        if capture_qk:
+            captured.append(phys - 2)
+        return real(phys, *a, capture_qk=capture_qk, **k)
+    monkeypatch.setattr(g, "_layer_step_pass1_cache", pass1)
+    spy = _Spy(monkeypatch)
+    ids = torch.randint(1, 100, (1, 20), generator=torch.Generator().manual_seed(3))
+    ro = torch.tensor([[19]])
+    _, p, passes = g.forward_with_exit(ids, ro, readout, [LIDS])
+    assert captured == [last] and int(passes[0]) == T
+    assert len(spy.take()) == T - 1  # pass 3 re-selects from pass 2's queries of the same layer
+    g_fixed = _graph(md, model, T, exit_tau="off")
+    monkeypatch.setattr(g_fixed, "_layer_step_pass1_cache", pass1)
+    h = g_fixed.forward(ids, ro=ro)[:, 0]
+    assert captured == [last, last] and len(spy.take()) == T - 1
+    assert torch.isfinite(p).all() and torch.isfinite(h).all()
