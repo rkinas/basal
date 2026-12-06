@@ -256,36 +256,43 @@ def parallel(srv):
 
 
 async def screen(srv, state, spec, fields, review=None, gate=None):
-    """Every candidate's P(yes) -> (scores, the requests' bodies and lists, their responses). gate: the semaphore the
-    request's rank questions share (parallel); none: one of this question's own."""
+    """Every candidate's P(yes) -> (scores, the body of the one request when the list took one (for the choice step to
+    reuse; else None), the requests' lists, their responses). gate: the semaphore the request's rank questions share
+    (parallel); none: one of this question's own. A request's body, which holds the whole state, is built when it
+    starts, under the gate: built up front, every chunk's copy of the state was held at once (a large state in small
+    chunks could exhaust the server's memory)."""
     if not spec["chunk"] and getattr(srv, "dual", False):
         # a dual model reads a request of several questions in header groups of at most 4, each reading the whole
         # state again (its trained reading): one shared context of a long list would be read once per 4 candidates,
         # so chunk 0 reads requests of CHUNK there (a chunk the client sets is kept)
         spec = dict(spec, chunk=CHUNK)
     size = spec["chunk"] or (len(spec["cands"]) if fits(srv, state, spec, fields) else CHUNK)
-    parts, bodies = [], []
+    parts, texts, kept = [], [], []
     for idx in chunks(spec["cands"], size):
         text, names = listing(spec["cands"], idx, spec["label"], spec["title"])
-        bodies.append(dict(fields, state=compose(state, text, spec["order"]), questions=questions(spec, idx, names)))
+        texts.append(text)
         parts.append((idx, names))
     gate = gate or asyncio.Semaphore(parallel(srv))
 
-    async def one(n, body):
+    async def one(n, text):
         async with gate:
+            idx, names = parts[n]
+            body = dict(fields, state=compose(state, text, spec["order"]), questions=questions(spec, idx, names))
+            if len(parts) == 1:
+                kept.append(body)
             return await sub(srv, body, review, {"question": spec["name"], "step": "screen", "chunk": n,
-                                                 "chunks": len(bodies)})
-    outs = await every(one(n, b) for n, b in enumerate(bodies))
+                                                 "chunks": len(parts)})
+    outs = await every(one(n, t) for n, t in enumerate(texts))
     yes = [0.0] * len(spec["cands"])
     for (idx, _), out in zip(parts, outs):
         for n, i in enumerate(idx):
             yes[i] = float(out["answers"][str(n)]["noul"])
-    return yes, bodies, parts, list(outs)
+    return yes, kept[0] if kept else None, parts, list(outs)
 
 
 async def rank_one(srv, state, spec, fields, review=None, gate=None):
     """One rank question -> (its answer, its sub-responses). gate: as screen's."""
-    yes, bodies, parts, outs = await screen(srv, state, spec, fields, review, gate)
+    yes, body1, parts, outs = await screen(srv, state, spec, fields, review, gate)
     cands, prior = spec["cands"], spec["prior"]
     score = [y * prior.get(k, 1.0) for y, (k, _, _) in zip(yes, cands)]
     order = sorted(range(len(cands)), key=lambda i: -score[i])  # stable: ties keep the candidates' order
@@ -297,7 +304,7 @@ async def rank_one(srv, state, spec, fields, review=None, gate=None):
             raise RequestError(f"question {spec['name']!r}: choice_context screen needs every candidate in one request "
                                f"(they took {len(parts)}; raise chunk or use shortlist)")
         if spec["context"] != "shortlist" and len(parts) == 1:
-            body, names = bodies[0], parts[0][1]
+            body, names = body1, parts[0][1]
         else:
             text, names = listing(cands, short, spec["label"], spec["title"])
             body = dict(fields, state=compose(state, text, spec["order"]))

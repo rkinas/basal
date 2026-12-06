@@ -236,6 +236,33 @@ def test_rank_runs_a_bounded_number_of_its_requests_at_once(cap, most):
     assert len(out["answers"]["r"]["ranking"]) == 600 and out["answers"]["r"]["requests"] == 600
 
 
+def test_rank_builds_a_requests_state_only_when_it_starts(monkeypatch):
+    """Each screening request's body holds the whole state: they were all built before the bound on requests in flight
+    applied, so a large state in small chunks held one copy per chunk at once (1,600 chunks of a 1 MiB state: 1.6 GB).
+    Now a body is built when its request starts: at most the bound's number of states are alive. The ranking and the
+    requests are as before."""
+    srv = server(lambda t: 1.0)
+    srv.max_requests = 8  # (4 requests in flight)
+    built, seen = [0], []  # (seen: the bodies built when each screening request started)
+    compose = rank.compose
+
+    def counted(*a):
+        built[0] += 1
+        return compose(*a)
+    monkeypatch.setattr(rank, "compose", counted)
+    decide = srv.decide
+
+    async def spy(body, **kw):
+        if not any(rank.is_rank(q) for q in body["questions"].values()):
+            seen.append(built[0])
+        return await decide(body, **kw)
+    srv.decide = spy
+    out = run(srv, {"state": "Q?", "questions": {"r": {"type": "rank", "instructions": INSTR, "top": 0, "chunk": 1,
+                                                       "candidates": [f"c{i}" for i in range(200)]}}})
+    assert built[0] == 200 and seen[0] <= 4  # (built up front: all 200 before the first request started)
+    assert len(out["answers"]["r"]["ranking"]) == 200
+
+
 def test_rank_questions_of_one_request_share_the_bound():
     """Three rank questions of 200 requests each: PARALLEL in flight for the request, not for each question (three
     times as many would fill --max-requests again)."""
