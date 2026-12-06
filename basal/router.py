@@ -1146,8 +1146,9 @@ class Router:
         --replica-timeout then bounds each wait for its next bytes (a generation may stream for longer). A replica
         is taken out of rotation (until its next /health poll) only when it cannot be reached; a refused connection,
         which sent nothing, goes once to another replica (again). A call's own error (a header httpx cannot send)
-        answers 400 and blames no replica, and one that breaks mid-call (a replica that closed on a body over its
-        --max-body-mb) answers 502 and leaves the replica to its next poll."""
+        answers 400 and blames no replica, and one that breaks mid-call answers 502 and leaves the replica to its next
+        poll; 413 when the body is over the replica's own limit (its /v1/capabilities max_body_bytes: a smaller
+        --max-body-mb than the router's, so it answered 413 and closed the connection before the body was sent)."""
         hs = key_blocks(key) if self.prefix and key is not None else None
         r, how = self.choose(key, pool, hs, only)
         if r is None:
@@ -1214,12 +1215,28 @@ class Router:
             err = error_object(path, 400, f"the request cannot be sent on to a replica: {e}", "INVALID_REQUEST")
             return 400, json.dumps(err).encode(), "application/json"
         except Exception as e:  # noqa: BLE001  (broken mid-call: the next /health poll says whether it is down)
+            limit = await self._body_limit(r, sent) if isinstance(e, httpx.TransportError) and body else None
+            if limit is not None and len(body) > limit:  # (the client's error: the replica is sound)
+                err = error_object(path, 413, f"the request body is larger than replica {shown(r)}'s limit of {limit} "
+                                   "bytes (its --max-body-mb)", "PAYLOAD_TOO_LARGE")
+                return 413, json.dumps(err).encode(), "application/json"
             self.failed[r] += 1
             return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}")).encode(), \
                 "application/json"
         finally:
             if not handed:
                 self.load[r] -= 1
+
+    async def _body_limit(self, r, sent):
+        """Replica r's largest request body (its GET /v1/capabilities limits.max_body_bytes, asked with the client's
+        key), or None when it does not say."""
+        key = {k: v for k, v in sent.items() if k.lower() == "authorization"}
+        try:
+            resp = await self.client.get(r + "/v1/capabilities", headers=key, timeout=5.0)
+            limit = resp.json()["limits"]["max_body_bytes"] if resp.status_code == 200 else None
+        except Exception:  # noqa: BLE001  (unreachable, or no such answer: the call stays a 502)
+            return None
+        return limit if isinstance(limit, int) and not isinstance(limit, bool) and limit >= 0 else None
 
     def _unload(self, r):
         """A relayed response of replica r ended: its call no longer counts in r's load."""

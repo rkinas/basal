@@ -87,6 +87,32 @@ def test_a_replica_that_closes_on_a_large_body_stays_in_rotation():
     assert asyncio.run(go()) == (502, set(NAMES))  # (the next /health poll says whether it is down)
 
 
+def test_a_body_over_the_replicas_own_limit_answers_413():
+    """A replica with a smaller --max-body-mb than the router answers 413 and closes the connection before the body
+    is sent: the client got 502 for its own error. The router now asks the replica's /v1/capabilities for its limit:
+    413 when the body is over it (the replica is not counted as failed), 502 as before when it is not."""
+    def replicas(limit):
+        def handler(req):
+            if req.url.path == "/health":
+                return httpx.Response(200, json={"status": "ok"})
+            if req.url.path == "/v1/capabilities":
+                return httpx.Response(200, json={"limits": {"max_body_bytes": limit}})
+            raise httpx.WriteError("Broken pipe")
+        return httpx.MockTransport(handler)
+    body = b'{"state": "x", "questions": {}}'
+
+    async def go(limit):
+        rt = R.Router(NAMES, transport=replicas(limit))
+        await rt.poll()
+        status, content, _ = await rt.forward("/v1/systemone", body, {"content-type": "application/json"})
+        return status, json.loads(content), set(rt.ready), sum(rt.failed.values())
+    status, err, ready, failed = asyncio.run(go(len(body) - 1))
+    assert (status, err["code"], ready, failed) == (413, "PAYLOAD_TOO_LARGE", set(NAMES), 0)
+    assert f"limit of {len(body) - 1} bytes" in err["error"]
+    status, _, ready, failed = asyncio.run(go(len(body)))  # (within its limit: broken for another reason)
+    assert (status, ready, failed) == (502, set(NAMES), 1)
+
+
 def test_a_refused_connection_goes_once_to_another_replica():
     down = {"http://r0"}
     rt = R.Router(NAMES, transport=fleet(lambda base: httpx.ConnectError("refused") if base in down else None))
