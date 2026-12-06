@@ -631,10 +631,11 @@ class Router:
         # the replicas are reached directly, never through HTTP_PROXY / ALL_PROXY (a proxy would see the documents and
         # the client's keys, and one that cannot reach 127.0.0.1 left every replica not ready); the --fallback LLM goes
         # through them only on another host than this one, as basal-serve's --chat-url does
+        from .auth import env_certs
         self.client = httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=CONNECT_S if timeout is None else min(CONNECT_S, timeout)),
             transport=transport, limits=httpx.Limits(max_connections=None, max_keepalive_connections=256),
-            trust_env=False)
+            trust_env=False, **env_certs())  # (an https replica: the environment's certificates, as in 3.0.3)
         self.fallback_client = None
         if fallback:
             from urllib.parse import urlsplit
@@ -643,7 +644,7 @@ class Router:
             self.fallback_client = httpx.AsyncClient(
                 timeout=httpx.Timeout(fallback.get("timeout", 60.0)), transport=transport,
                 limits=httpx.Limits(max_connections=None, max_keepalive_connections=256),
-                trust_env=not loopback(urlsplit(fallback["url"]).hostname))
+                trust_env=not loopback(urlsplit(fallback["url"]).hostname), **env_certs(fallback["url"]))
 
     def admit(self, key=None):
         """A decision request's place (Admitted), or Overloaded: --max-requests in flight at the router, or key (the

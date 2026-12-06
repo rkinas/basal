@@ -40,7 +40,7 @@ import httpx
 from starlette.requests import ClientDisconnect
 from starlette.responses import JSONResponse, StreamingResponse
 
-from .auth import proxied
+from .auth import env_certs, proxied
 from .disconnect import CLIENT_GONE, until_disconnect
 from .signals import end_group, on_hard_exit
 
@@ -266,7 +266,8 @@ class ChatSidecar:
                 tail = out.splitlines()[-15:]
                 raise SystemExit(f"basal chat: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
             try:
-                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env).status_code == 200:
+                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
+                             **env_certs(self.url)).status_code == 200:
                     mine = True if self.proc is None else self.ours()
                     if mine:
                         self.ready = True
@@ -388,7 +389,7 @@ class ChatSidecar:
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=READ_TIMEOUT_S),
                                           limits=httpx.Limits(max_connections=self.max_requests + 8),
-                                          trust_env=self.trust_env)
+                                          trust_env=self.trust_env, **env_certs(self.url))
         return self.http
 
     async def proxy(self, request):

@@ -14,7 +14,7 @@ import inspect
 import json
 from typing import Annotated, Any, Literal
 
-from .auth import proxied  # (the bridge's requests to a server on this machine never go through a proxy)
+from .auth import env_certs, proxied  # (the bridge's requests to a server on this machine never go through a proxy)
 
 INSTALL = 'MCP needs the mcp package: uv pip install "basal-engine[mcp]"'
 READ_CHILDREN = 100  # the children read_page lists (children_total: how many there are, when more)
@@ -342,7 +342,7 @@ def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
 
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     client = httpx.AsyncClient(base_url=url.rstrip("/"), timeout=timeout, transport=transport, headers=headers,
-                               trust_env=proxied(url))
+                               trust_env=proxied(url), **env_certs(url))
 
     async def decide(body):
         if model is not None:
@@ -372,7 +372,7 @@ def model_name(url, timeout=5.0, api_key=None):
     try:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
         return httpx.get(url.rstrip("/") + "/v1/models", timeout=timeout, headers=headers,
-                         trust_env=proxied(url)).json()["models"][0]["name"]
+                         trust_env=proxied(url), **env_certs(url)).json()["models"][0]["name"]
     except Exception:  # noqa: BLE001
         return "basal"
 

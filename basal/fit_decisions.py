@@ -59,7 +59,7 @@ from pathlib import Path
 
 from . import __version__
 from . import decision_rules as dr
-from .auth import proxied
+from .auth import env_certs, proxied
 from .cli import add_api_key, headers, positive, refused
 from .jsonl import JSONLError, read_lines, write, write_json
 
@@ -193,7 +193,8 @@ def model_entry(base, api_key):
     """GET /v1/models of the server -> its first model entry."""
     import httpx
     try:
-        r = httpx.get(base + "/v1/models", timeout=30, headers=headers(api_key), trust_env=proxied(base))
+        r = httpx.get(base + "/v1/models", timeout=30, headers=headers(api_key), trust_env=proxied(base),
+                      **env_certs(base))
         why = refused(base, r.status_code, api_key)
         if why:
             raise FitError(why)
@@ -209,7 +210,8 @@ async def post_all(endpoint, bodies, concurrency, api_key):
     """Every request to the server -> its JSON answer, or the error (an Exception) it got."""
     import httpx
     sem, done, step = asyncio.Semaphore(concurrency), 0, max(1, len(bodies) // 10)
-    async with httpx.AsyncClient(timeout=600, headers=headers(api_key), trust_env=proxied(endpoint)) as c:
+    async with httpx.AsyncClient(timeout=600, headers=headers(api_key), trust_env=proxied(endpoint),
+                                 **env_certs(endpoint)) as c:
         async def one(b):
             nonlocal done
             async with sem:

@@ -452,6 +452,17 @@ def _proxied(url):
         return True
 
 
+def _env_certs(url):
+    """{"verify": the certificates httpx reads from the environment when it trusts it (SSL_CERT_FILE, else
+    SSL_CERT_DIR, else certifi's)} for the client's own http client of an https server on this machine, which runs with
+    trust_env=False (_proxied: no proxy for it) and would otherwise read certifi's alone: a local TLS terminator whose
+    CA SSL_CERT_FILE names is verified as in 3.0.3. {} for plain http and for another host, whose client reads the
+    environment itself. The same rule as basal.auth.env_certs, kept here: basal-sdk does not import basal."""
+    if _proxied(url) or not str(url).lower().startswith("https:"):
+        return {}
+    return {"verify": httpx.create_ssl_context(trust_env=True)}
+
+
 def _client_timeout(timeout):
     """A client's timeout, checked as a call's (seconds > 0 or an httpx.Timeout), or None: no limit."""
     return None if timeout is None else _timeout(timeout)
@@ -630,7 +641,8 @@ class Basal(_Client):
         timeout = _client_timeout(timeout)  # (a timeout of -1 or NaN failed every call as a timeout)
         self.owned = http is None  # (an http client of the caller's stays open: it may serve other clients)
         # (the client's own: no proxy for a server on this machine, _proxied; an http client of the caller's as it is)
-        self.http = http or httpx.Client(timeout=timeout, transport=transport, trust_env=_proxied(self.base))
+        self.http = http or httpx.Client(timeout=timeout, transport=transport, trust_env=_proxied(self.base),
+                                         **_env_certs(self.base))
         self.timeout = None if http else _deadline(timeout)  # (an http client of your own: its timeouts)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
@@ -744,7 +756,8 @@ class AsyncBasal(_Client):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)
         self.owned = http is None
-        self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport, trust_env=_proxied(self.base))
+        self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport, trust_env=_proxied(self.base),
+                                              **_env_certs(self.base))
         self.timeout = None if http else _deadline(timeout)
         self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 

@@ -35,7 +35,7 @@ import httpx
 import torch
 
 from . import decision_log, rank, server, tasks
-from .auth import proxied
+from .auth import env_certs, proxied
 from .cli import positive
 from .engine import resolve
 from .jsonl import read_lines, write
@@ -121,7 +121,8 @@ class Sidecar:
                 tail = Path(self.log).read_text(errors="replace", encoding="utf-8").splitlines()[-15:]
                 raise SystemExit(f"basal think: the vLLM server exited ({self.proc.returncode}):\n" + "\n".join(tail))
             try:
-                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env).status_code == 200:
+                if httpx.get(self.url + "/health", timeout=5, trust_env=self.trust_env,
+                             **env_certs(self.url)).status_code == 200:
                     return
             except httpx.HTTPError:
                 pass
@@ -131,7 +132,7 @@ class Sidecar:
     async def complete(self, body):
         if self.http is None:
             self.http = httpx.AsyncClient(timeout=600, limits=httpx.Limits(max_connections=512),
-                                          trust_env=self.trust_env)
+                                          trust_env=self.trust_env, **env_certs(self.url))
         body = dict(body, model=self.name, temperature=0.0, seed=0)
         if self.lock:
             async with self.lock:

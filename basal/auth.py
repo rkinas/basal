@@ -166,6 +166,20 @@ def proxied(url):
         return True
 
 
+def env_certs(url=None):
+    """{"verify": the certificates httpx reads from the environment when it trusts it (SSL_CERT_FILE, else
+    SSL_CERT_DIR, else certifi's)} for a client that runs with trust_env=False so that no proxy is used for a server on
+    this machine (proxied), and would otherwise read certifi's alone: an https server behind a local TLS terminator
+    whose CA SSL_CERT_FILE names is verified as in 3.0.3. {} for plain http, which has no certificate, and for a client
+    of another host, which reads the environment itself. url None: a client of several servers (basal-router's
+    replicas). httpx (0.28 and later) reads no .netrc of its own, so the certificates are all that trust_env=False
+    drops besides the proxy."""
+    import httpx
+    if url is not None and (proxied(url) or not str(url).lower().startswith("https:")):
+        return {}
+    return {"verify": httpx.create_ssl_context(trust_env=True)}
+
+
 def allowed_hosts(bind, allowed=None, api_keys=None):
     """The Host names a request may give (host_check), or None for no check. --allowed-hosts "*": none; a list: those
     and the loopback names; without it, the loopback names when the server is bound to a loopback host and has no
