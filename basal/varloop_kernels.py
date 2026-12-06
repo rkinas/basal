@@ -1089,6 +1089,19 @@ def gemma_gelu_mul(gu):
 # Fast cuBLAS Rowwise-FP8 (per-row activation scale x per-channel weight scale)
 # ~1.85x faster than BF16 on Blackwell/Hopper with zero external dependencies!
 # ---------------------------------------------------------------------------
+MAX_ROW = 65_536  # the widest row the one-tile row FP8 kernels take (_quant_rowfp8_k: BLOCK_D = next_power_of_2(D)
+#                   holds the whole row); the basal models' widest row FP8 input is 15,360, an MLP intermediate
+
+
+def check_row(width: int, what: str) -> None:
+    """Refuses, at load, a row FP8 input wider than MAX_ROW (VQ-13): the one-tile kernel was neither built nor tested
+    for one, so such a model is served in another mode instead of on an untried kernel."""
+    if int(width) > MAX_ROW:
+        raise ValueError(f"row FP8: {what} takes rows of {int(width)} values, wider than the row FP8 kernels take "
+                         f"({MAX_ROW}; the basal models' widest is 15360): serve this model without row FP8 "
+                         f"(--mode bf16, or --fp8-scaling block where the model takes it)")
+
+
 class RowFP8Linear(torch.nn.Module):
     """Per-channel weight FP8 E4M3 linear with cuBLAS torch._scaled_mm rowwise activation scaling.
     Supports zero-copy `.part(offset, size)` views so Pass 1 uses merged qkv while Pass t>=2 uses q/k/v slices."""
@@ -1104,6 +1117,7 @@ class RowFP8Linear(torch.nn.Module):
         else:
             self.bias = None
         self.out_features, self.in_features = int(weight_q.shape[0]), int(weight_q.shape[1])
+        check_row(self.in_features, f"a linear with {self.in_features} inputs")
 
     @classmethod
     def fits(cls, mod: torch.nn.Module) -> bool:
@@ -1132,7 +1146,7 @@ class RowFP8Linear(torch.nn.Module):
 
 
 def quant_rowfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    if x.is_cuda and prepare():
+    if x.is_cuda and x.shape[-1] <= MAX_ROW and prepare():  # (wider: the torch reference below, on the GPU too)
         return torch.ops.basal.varloop_quant_rowfp8(x)
     D = x.shape[-1]
     x2 = x.reshape(-1, D).float()
@@ -1310,6 +1324,7 @@ class FP8Experts(torch.nn.Module):
         self.register_buffer("down_q", down_q)       # [E, D, I]   float8_e4m3fn
         self.register_buffer("down_s", down_s)       # [E, D]      float32
         self.num_experts = int(gu_q.shape[0])
+        check_row(gu_q.shape[2], f"an FP8 expert with {int(gu_q.shape[2])} inputs")
 
     @classmethod
     def fits(cls, experts) -> bool:

@@ -1031,6 +1031,22 @@ def test_rowfp8_quantises_the_widest_looped_row_exactly_per_row():
     assert ((back - x).abs() <= x.abs() * 2.0**-4 + s[:3] * 2.0**-9).all()  # (e4m3: 3 mantissa bits; subnormals)
 
 
+def test_row_fp8_refuses_rows_wider_than_its_kernels_at_load():
+    """VQ-13: the one-tile row FP8 kernel holds a whole row (BLOCK_D = next_power_of_2(D)) and was neither built nor
+    tested past 65,536 values; the basal models' widest row FP8 input is 15,360. A linear or FP8 expert with wider
+    inputs is refused when the model loads, with a message that names the width and the way out, not served on an
+    untried kernel. The widest width allowed still loads."""
+    vk.RowFP8Linear.of(torch.nn.Linear(65_536, 16, bias=False))
+    with pytest.raises(ValueError, match=r"rows of 65552 values, wider than the row FP8 kernels take \(65536"):
+        vk.RowFP8Linear.of(torch.nn.Linear(65_552, 16, bias=False))
+    experts = torch.nn.Module()
+    experts.gate_up_proj = torch.nn.Parameter(torch.zeros(1, 64, 65_536 + 32))
+    experts.down_proj = torch.nn.Parameter(torch.zeros(1, 65_536 + 32, 32))
+    assert vk.FP8Experts.fits(experts)
+    with pytest.raises(ValueError, match="--mode bf16"):
+        vk.FP8Experts.of(experts)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 def test_moe_fallback_answers_as_with_index_add(dtype):
     """The MoE fallback adds each expert's rows by reading, adding and writing back (a token picks an expert once):

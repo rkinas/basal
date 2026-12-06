@@ -137,6 +137,16 @@ def test_quant_rowfp8_on_the_widest_looped_row():
     BLOCK_D = 16,384 tile)."""
     test_quant_rowfp8(2048, 15360)
 
+
+def test_quant_rowfp8_past_the_widest_tile_takes_the_reference():
+    """VQ-13: a row wider than vk.MAX_ROW (which a model is refused at load) does not reach the one-tile kernel: the
+    op answers with the torch reference, on the GPU, bit for bit as on the CPU."""
+    x = torch.randn(16, 131_072, dtype=torch.bfloat16)
+    q, s = vk.quant_rowfp8(x.cuda())
+    q_ref, s_ref = vk.quant_rowfp8(x)
+    assert torch.equal(s.cpu(), s_ref)
+    assert torch.equal(q.cpu().view(torch.uint8), q_ref.view(torch.uint8))
+
 @pytest.mark.parametrize("res", [True, False])
 @pytest.mark.parametrize("D", HIDDEN)
 @pytest.mark.parametrize("M", ROWS)
