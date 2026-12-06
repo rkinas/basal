@@ -308,6 +308,39 @@ def test_a_page_of_this_machine_on_another_port_passes_only_through_cors_origins
         assert c.post("/v1/systemone", json=BODY, headers={"origin": "http://localhost:8100"}).status_code == 200
 
 
+def test_the_router_takes_cors_origins_as_basal_serve_does(tmp_path, monkeypatch):
+    """SF-M-05.5: basal-router had no --cors-origins, so once the Origin check matched the port (SF-H-01.1) a browser
+    page on another port could not call it at all. It takes the option as basal-serve does (auth's CORS and Origin
+    check): a listed origin passes, its preflight is answered and its answers carry Access-Control-Allow-Origin; an
+    origin not listed is still refused; with --api-keys the preflight needs no key and the request still does."""
+    import hashlib
+    import uvicorn
+    monkeypatch.setattr(R.signal, "signal", lambda *a, **k: None)  # (main's handlers stay out of the test process)
+    keys = tmp_path / "keys.json"
+    keys.write_text(json.dumps({"keys": [{"name": "app", "sha256": hashlib.sha256(b"sk-app").hexdigest()}]}))
+
+    def router_app(*more):
+        seen = {}
+        monkeypatch.setattr(uvicorn, "run", lambda app, **kw: seen.update(app=app))
+        R.main(["--replicas", "http://127.0.0.1:1", "--host", "127.0.0.1", *more])
+        return seen["app"]
+    page, other = "http://localhost:3000", "http://localhost:3001"
+    pre = {"origin": page, "access-control-request-method": "POST",
+           "access-control-request-headers": "authorization,content-type"}
+
+    async def go(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8000") as c:
+            return (await c.options("/v1/systemone", headers=pre), await c.post("/v1/systemone", json=BODY, headers={
+                "origin": page}), await c.post("/v1/systemone", json=BODY, headers={"origin": other}))
+    for more, status in (((), 503), (("--api-keys", str(keys)), 401)):  # (no replica is up: 503; no key: 401)
+        preflight, listed, unlisted = asyncio.run(go(router_app("--cors-origins", page, *more)))
+        assert preflight.status_code == 200 and preflight.headers["access-control-allow-origin"] == page
+        assert listed.status_code == status and listed.headers["access-control-allow-origin"] == page
+        assert unlisted.status_code == 403 and "access-control-allow-origin" not in unlisted.headers
+    preflight, listed, _ = asyncio.run(go(router_app()))
+    assert listed.status_code == 403 and "access-control-allow-origin" not in preflight.headers
+
+
 def test_a_plain_http_page_of_the_host_is_not_the_site_of_a_server_on_https():
     """SF-H-01.2: _same_origin took the Origin's scheme's default port for both sides, so a server on https took a page
     of http://its-host (port 80, plain http that anyone on the network can change) for its own. A request on https

@@ -1359,12 +1359,13 @@ def overloaded_body(path, e):
 
 
 def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signal.SIGTERM), on_stop=None, ui=None,
-        max_body=MAX_BODY_BYTES, hosts=None, keys=None, body_timeout=BODY_TIMEOUT_S):
+        max_body=MAX_BODY_BYTES, hosts=None, keys=None, body_timeout=BODY_TIMEOUT_S, cors_origins=()):
     """The router's app. procs: the replicas it started (--gpus); on_stop: called at shutdown (main: Replicas.stop);
     ui: the basal.router_ui.RouterUI of --ui on (its decision routes recorded, GET /ui/state, and the page at /ui);
     max_body: --max-body-mb in bytes (a larger body answers 413 before the router reads it whole, as basal-serve);
     hosts: the Host names a request may give (auth.allowed_hosts; None: not checked, a page of another site is still
-    refused); keys: the auth.ApiKeys of --api-keys (None: the router checks no key, the replicas do)."""
+    refused); keys: the auth.ApiKeys of --api-keys (None: the router checks no key, the replicas do); cors_origins:
+    --cors-origins, the browser origins of other sites that may call it (CORS and the Origin check, as basal-serve)."""
     from contextlib import asynccontextmanager
     poll_s = POLL_S if poll_s is None else poll_s
 
@@ -1515,7 +1516,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
 
     from .auth import host_check, protect, request_ids
     ids = [Middleware(request_ids),  # x-request-id on every response, passed on to the replicas
-           *([Middleware(protect, keys)] if keys is not None else []),  # (401 before anything reads the request)
+           # (401 before anything reads the request; with --cors-origins, CORS too, also without keys)
+           *([Middleware(protect, keys, cors_origins)] if keys is not None or cors_origins else []),
            Middleware(limit_body, max_body, body_timeout)]  # (413 before a body is read whole, 408 if never)
     routes = [Route("/v1/systemone", post, methods=["POST"]), Route("/v1/basal", post, methods=["POST"]),
               Route("/v1/decisions", post, methods=["POST"]), Route("/v1/chat/completions", post, methods=["POST"]),
@@ -1523,7 +1525,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
               Route("/v1/capabilities", models), Route("/capabilities", models), Route("/metrics", metrics)]
     # (outermost, before the page of --ui as in basal-serve: other sites' pages, and with hosts DNS rebinding, are
     # refused first; the page was served whatever Host a request named)
-    ids.insert(0, Middleware(host_check, hosts))
+    ids.insert(0, Middleware(host_check, hosts, cors_origins))
     if ui is None:
         return Starlette(routes=routes, lifespan=lifespan, middleware=ids)
     ids.insert(2, Middleware(ui.page))  # (after the request ids, before the API keys: the page is open, as it was)
@@ -1751,6 +1753,9 @@ def main(argv=None):
     ap.add_argument("--allowed-hosts", dest="allowed_hosts", default=None, metavar="H[,H...]",
                     help="the Host names a request may give besides localhost / 127.0.0.1 / ::1 (others: 403); "
                          "checked by default when bound to a loopback --host (DNS rebinding); \"*\": never checked")
+    ap.add_argument("--cors-origins", dest="cors_origins", default="",
+                    help="comma-separated browser origins of other sites allowed to call the router, by CORS and the "
+                         "Origin check (\"*\": any), as basal-serve's; a page on another port is another site")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--load-factor", dest="load_factor", type=float, default=LOAD_FACTOR,
                     help="a replica already holding more than this x the mean requests in flight takes no new one "
@@ -1881,7 +1886,8 @@ def main(argv=None):
                   f"reaches port {a.port} reads /metrics" + (" and /ui" if ui is not None else "") + " and uses any "
                   "replica that checks none; give --api-keys PATH, or --host 127.0.0.1", file=sys.stderr, flush=True)
         uvicorn.run(app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
-                        hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None, body_timeout=a.body_timeout),
+                        hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None, body_timeout=a.body_timeout,
+                        cors_origins=[o.strip() for o in a.cors_origins.split(",") if o.strip()]),
                     host=a.host, port=a.port,
                     log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)  # (it waited without bound)
     finally:
