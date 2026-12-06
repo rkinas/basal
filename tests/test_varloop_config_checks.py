@@ -388,3 +388,26 @@ def test_eager_looped_forward_refuses_coda_and_core_layers_of_other_types(tmp_pa
     whole = vf.forward_batch(toks, lids, num_passes=1)[1]
     shared = vf._run_soam_group(toks, lids, num_passes=2, exit_tau=0.0)  # every question exits after pass 1
     assert torch.allclose(torch.tensor(whole), torch.tensor(shared), atol=1e-5)
+
+
+def test_inert_varloop_settings_turn_neither_the_serving_policy_nor_the_signature(tmp_path, monkeypatch):
+    """VARLOOP_WORKSET on a MoE model, or WorkSet / PostCoda Clean CD / the pass-1 guard with one pass, do nothing; they
+    still made the model a V6/V7 operating point (prefix sharing and the caches off) and entered the signature."""
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)  # (a MoE model)
+    monkeypatch.setenv("VARLOOP_WORKSET", "1")
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
+    assert g._has_moe and not g.uses_v6v7_operating_point and g.signature_options() is None
+    dense = copy.deepcopy(model)
+    for layer in dense.model.language_model.layers:
+        layer.enable_moe_block = False
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(dense), md, num_passes=2, merge=True)
+    assert g.uses_v6v7_operating_point and g.signature_options()["workset"] is True  # (dense: WorkSet acts)
+    for env in ("VARLOOP_WORKSET", "VARLOOP_POSTCODA_CLEAN_CD", "VARLOOP_P1_CONF_GUARD"):
+        monkeypatch.delenv("VARLOOP_WORKSET", raising=False)
+        monkeypatch.setenv(env, "1" if env == "VARLOOP_WORKSET" else "0.5")
+        g1 = vg.VarLoopGemma4Graph(copy.deepcopy(dense), md, num_passes=1, merge=True)
+        assert not g1.uses_v6v7_operating_point and g1.signature_options() is None, env
+        assert vg.VarLoopGemma4Graph(copy.deepcopy(dense), md, num_passes=2, merge=True).uses_v6v7_operating_point, env
+        monkeypatch.delenv(env)
+    wb._write_tiny_v6_controller(md, D=64)  # (a V6 controller: the operating point at any pass count)
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(dense), md, num_passes=1, merge=True).uses_v6v7_operating_point

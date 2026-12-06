@@ -1573,9 +1573,12 @@ class VarLoopGemma4Graph:
         # layer of another size would fall back to causal attention there and lose its two-way reading, so such a
         # model keeps the dense masks (every Gemma 4 global layer is 512 wide)
         self._fast_global_ok = all(c.d in (64, 128, 256, 512) for _, c in self.args if not c.sliding)
+        # (WorkSet, PostCoda Clean CD and the pass-1 guard act from pass 2 on, WorkSet on dense models only: set where
+        # they do nothing, they turn neither the serving policy nor the signature)
         self.uses_v6v7_operating_point = bool(
-            self.v6v7 is not None or self.rt_cfg.workset
-            or self.rt_cfg.postcoda_clean_cd > 0.0 or self.rt_cfg.p1_conf_guard > 0.0
+            self.v6v7 is not None or self.num_passes > 1 and (
+                (self.rt_cfg.workset and not self._has_moe)
+                or self.rt_cfg.postcoda_clean_cd > 0.0 or self.rt_cfg.p1_conf_guard > 0.0)
         )
         self.needs_readout_for_guard = bool(self.rt_cfg.p1_conf_guard > 0.0 and self.num_passes > 1)
         if self.u1_a16_stats is not None:
