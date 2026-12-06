@@ -532,3 +532,42 @@ def test_a_repeated_prompt_with_other_codes_decides_its_own_early_exit(tmp_path)
         got = be.run_shared([([r] * len(lids), lids)])[0]
         for x, p in zip(lids, got):
             assert torch.allclose(torch.tensor(p), torch.tensor(alone[tuple(x)]), atol=1e-6, rtol=0), (lids, x, p)
+
+
+@pytest.mark.parametrize("mode", ["full_guard", "coda_lens", "workset_guard"])
+def test_rows_the_pass1_guard_keeps_report_one_pass_and_count_as_exited(tmp_path, monkeypatch, mode):
+    """A row the pass-1 confidence guard keeps answers with pass 1's output, yet it reported T passes and counted as
+    deep in last_exit_stats and exit_totals (VARLOOP_EXIT_STATS_FILE). It now reports 1 pass and counts as exited;
+    "guarded" counts such rows, which still run the deep passes. The answers are unchanged. All three places the guard
+    acts: every pass without a gate (full_guard), Coda-Lens with a tau above the guard, and the working set."""
+    T = 3
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    if mode == "workset_guard":
+        monkeypatch.setenv("VARLOOP_WORKSET", "1")
+        monkeypatch.setenv("VARLOOP_WORKSET_SUFFIX", "4")
+        monkeypatch.setenv("VARLOOP_WORKSET_TOPK", "4")
+    gen = torch.Generator().manual_seed(12)
+    rows = [torch.randint(1, 100, (n,), generator=gen).tolist() for n in (20, 18, 15, 12, 19, 16)]
+    ids, ro, twl = _batch(rows)
+    lids = [[4, 14, 24]] * len(rows)
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", "0")
+    g0 = _graph(md, model, T)
+    readout = CodeReadout(model.get_output_embeddings(), softcap=g0.softcap)
+    _, p1, _ = g0.forward_with_exit(ids, ro, readout, lids, twl=twl, num_passes=1)
+    conf1 = p1.max(dim=-1).values
+    guard = float(conf1.median())
+    kept = conf1 >= guard
+    assert 0 < int(kept.sum()) < len(rows)
+    monkeypatch.setenv("VARLOOP_P1_CONF_GUARD", repr(guard))
+    g = _graph(md, model, T, exit_tau=1.0 if mode == "coda_lens" else None)  # (tau 1: every row continues)
+    _, p, passes = g.forward_with_exit(ids, ro, readout, lids, twl=twl)
+    st, n_kept = g.last_exit_stats, int(kept.sum())
+    assert st["mode"] == mode
+    assert passes.tolist() == [1 if k else T for k in kept.tolist()]
+    assert (st["exited"], st["deep"], st.get("guarded")) == (n_kept, len(rows) - n_kept, n_kept)
+    assert st["mean_passes"] == pytest.approx(float(passes.float().mean()))
+    assert (g.exit_totals["exited"], g.exit_totals["deep"], g.exit_totals["guarded"]) == (n_kept, len(rows) - n_kept,
+                                                                                         n_kept)
+    assert torch.allclose(p[kept], p1[kept], atol=1e-5)

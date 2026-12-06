@@ -1594,7 +1594,7 @@ class VarLoopGemma4Graph:
             vk.prepare()
         self.last_exit_stats = None
         self.exit_totals = {
-            "exited": 0, "deep": 0, "calls": 0,
+            "exited": 0, "deep": 0, "guarded": 0, "calls": 0,
             "mode": "core_gate" if self.core_gate is not None else "coda_lens",
         }
 
@@ -1602,6 +1602,23 @@ class VarLoopGemma4Graph:
         if self.rt_cfg.fast_kernels:
             return vk.gemma4_rms(x, w, eps)
         return _gemma4_rms_ref(x, w, eps)
+
+    def _count_guarded(self, passes, rows, keep, T):
+        """Rows of `rows` the pass-1 guard kept (`keep`) answer with pass 1's output: they report 1 pass and count as
+        exited, not deep (they still ran the deep passes; "guarded" counts them). -> whether any row was kept, with
+        one host sync, as before."""
+        kept = int(keep.sum().item())
+        if kept:
+            passes[rows[keep]] = 1
+            st = self.last_exit_stats
+            st["exited"] += kept
+            st["deep"] -= kept
+            st["guarded"] = st.get("guarded", 0) + kept
+            st["mean_passes"] = (st["exited"] + st["deep"] * T) / max(1, st["exited"] + st["deep"])
+            self.exit_totals["exited"] += kept
+            self.exit_totals["deep"] -= kept
+            self.exit_totals["guarded"] += kept
+        return kept > 0
 
     def capture_blocker(self) -> str | None:
         """Why the fixed-pass forwards (forward, forward_suffix: GraphBackend captures them on first use when prefix
@@ -2847,7 +2864,7 @@ class VarLoopGemma4Graph:
                         rw_d, ci_d, pm_d = readout.rows(lids_d)
                         p1_d = CodeReadout.probs_of(readout.logits(h_ro_p1_d, rw_d), ci_d, pm_d)
                         keep_p1 = p1_d.max(dim=-1).values >= p1_guard
-                        if bool(keep_p1.any().item()):
+                        if self._count_guarded(p_used, idx_d, keep_p1, T):
                             h_ro_d = torch.where(keep_p1[:, None], h_ro_p1_d, h_ro_d)
                 if n_d == B_ws:
                     h_ro = h_ro_d
@@ -2986,7 +3003,7 @@ class VarLoopGemma4Graph:
                         rw_d, ci_d, pm_d = readout.rows(lids_d)
                         p1_d = CodeReadout.probs_of(readout.logits(h_out_p1_d, rw_d), ci_d, pm_d)
                         keep_p1 = p1_d.max(dim=-1).values >= p1_guard
-                        if bool(keep_p1.any().item()):
+                        if self._count_guarded(passes_used, idx, keep_p1, T):
                             h_out_d = torch.where(keep_p1[:, None], h_out_p1_d, h_out_d)
                 if n_deep == B:
                     h_out = h_out_d
@@ -3092,14 +3109,14 @@ class VarLoopGemma4Graph:
         h_deep = self._rms(h_cd, self.lm.norm.weight, self.lm.norm.eps)[:, 0]
         if post_cd_w > 0.0:
             h_deep = _postcoda_clean_cd(h_deep, h1[idx], post_cd_w)
+        passes_used[idx] = T
         if p1_guard > 0.0:
             keep_p1 = conf1[idx] >= p1_guard
-            if bool(keep_p1.any().item()):
+            if self._count_guarded(passes_used, idx, keep_p1, T):
                 h_deep = torch.where(keep_p1[:, None], h1[idx], h_deep)
         p_deep = CodeReadout.probs_of(readout.logits(h_deep, rows_w), col_idx[idx], pad_m[idx])
         out_h = h1.clone()
         out_h[idx] = h_deep
         out_p = p1.clone()
         out_p[idx] = p_deep
-        passes_used[idx] = T
         return out_h, out_p, passes_used
