@@ -1236,13 +1236,16 @@ class LaneGate:
         # main lane's asyncio.Event, set while it may start engine calls)
 
     def hold(self, on):
-        """The long lane's call holds the GPU (on) or no longer (off); on the event loop's thread."""
+        """The long lane's call holds the GPU (on) or no longer (off); on the event loop's thread. A long lane waiting
+        for the main lane's next engine call (between) goes on at once: while held, the main lane starts none."""
         if self.opened is None:
             self.opened = asyncio.Event()
             self.opened.set()
-        if on and not self.held:
-            self.holds += 1
-        self.held = on
+        with self.cv:
+            if on and not self.held:
+                self.holds += 1
+            self.held = on
+            self.cv.notify_all()
         (self.opened.clear if on else self.opened.set)()
 
     async def main_turn(self):
@@ -1291,13 +1294,16 @@ class LaneGate:
         now = time.perf_counter()
         with self.cv:
             self._account("long", now - self.mark)
+            share = self.long_share()
         self.mark = now
-        if not self.held and self.pending and now - self.resumed >= self.slice and self.long_share() >= self.share:
+        if not self.held and self.pending and now - self.resumed >= self.slice and share >= self.share:
             if self.cuda:
                 torch.cuda.current_stream().synchronize()
             with self.cv:
+                # the hold may begin during the sync or the wait: the main lane then starts no engine call until this
+                # one ends (main_turn), so waiting for one would deadlock both lanes (hold notifies)
                 target = self.calls + 1
-                self.cv.wait_for(lambda: self.calls >= target or self.pending <= 0)
+                self.cv.wait_for(lambda: self.held or self.calls >= target or self.pending <= 0)
             self.yields += 1
             self.resumed = self.mark = time.perf_counter()
         if self.cuda:
@@ -3662,9 +3668,9 @@ class Server:
         last = 1  # queue entries in the previous call
         gate = getattr(self, "gate", None)
         while True:
-            if gate is not None:  # (--long-lane: a long request that has waited MAX_WAIT_S has the GPU first)
-                await gate.main_turn()
             await slots.acquire()
+            if gate is not None:  # (--long-lane: a long request that has waited MAX_WAIT_S has the GPU first; checked
+                await gate.main_turn()  # after the slot, since the hold may begin while this lane waits for one)
             if getattr(self, "one_request", False):  # (no --scheduler backlog with it: one_request_refused)
                 first = await self.queue.get()
                 loop.create_task(self.forward([first] + self.same_request(first), slots))

@@ -129,6 +129,119 @@ def test_gate_share_keeps_the_long_lane_running():
     assert done and gate.yields == 1
 
 
+@pytest.fixture
+def held_sync(monkeypatch):
+    """A CUDA stream stand-in for LaneGate(cuda=True): the long lane's stream synchronize() before a yield signals
+    `in_sync` and returns only once the test sets `release`."""
+    import basal.server as server
+    in_sync, release = threading.Event(), threading.Event()
+
+    class Stream:
+        def synchronize(self):
+            in_sync.set()
+            release.wait(5)
+
+    class Event:
+        def record(self):
+            pass
+
+        def synchronize(self):
+            pass
+    monkeypatch.setattr(server.torch.cuda, "current_stream", lambda: Stream())
+    monkeypatch.setattr(server.torch.cuda, "Event", Event)
+    return in_sync, release
+
+
+def _long_layer(gate):
+    """The long lane's thread before its next layer (between) -> (the thread, an Event set when between returns)."""
+    done = threading.Event()
+    th = threading.Thread(target=lambda: (gate.between(0), done.set()), daemon=True)
+    th.start()
+    return th, done
+
+
+async def _returns(th, done, gate, pending):
+    """Whether the long lane's between returned within 2 s (if not, it is released, so no thread is left waiting)."""
+    ok = await asyncio.get_running_loop().run_in_executor(None, done.wait, 2)
+    if not ok:
+        gate.main_dropped(pending)
+    th.join(2)
+    return ok
+
+
+def test_a_hold_that_begins_while_the_long_lane_syncs_to_yield_does_not_deadlock(held_sync):
+    """The long lane decided to yield (a main-lane request queued) and, while it synchronised its stream, its request
+    reached MAX_WAIT_S and the hold began. The main lane starts no engine call while held (main_turn), so the long lane
+    must not wait for one: it did, and the two lanes waited for each other until --stall-s."""
+    in_sync, release = held_sync
+
+    async def go():
+        gate = LaneGate(0.0, cuda=True, share=0.0)
+        gate.hold(False)
+        gate.start()
+        gate.main_add(1)                                   # a main-lane request queued, no engine call in flight
+        th, done = _long_layer(gate)
+        await asyncio.get_running_loop().run_in_executor(None, in_sync.wait, 5)
+        gate.hold(True)                                    # the MAX_WAIT_S timer fires during the sync
+        turn = asyncio.create_task(gate.main_turn())       # the main lane waits for its turn
+        await asyncio.sleep(0)
+        release.set()
+        assert await _returns(th, done, gate, 1), "the long lane waited for a main-lane call while it held the GPU"
+        assert not turn.done()
+        gate.hold(False)                                   # the long call ends
+        await asyncio.wait_for(turn, 1)
+    asyncio.run(go())
+
+
+def test_a_hold_that_begins_while_the_long_lane_waits_releases_it():
+    """The long lane waits for the main lane's next engine call (a request queued, none in flight) and the hold begins
+    before the main lane starts one: the main lane now starts none until the long call ends, so the long lane goes on."""
+    async def go():
+        gate = LaneGate(0.0, cuda=False, share=0.0)
+        gate.hold(False)
+        gate.start()
+        gate.main_add(1)
+        th, done = _long_layer(gate)
+        await asyncio.sleep(0.05)
+        assert not done.is_set()                           # waiting for the main lane
+        gate.hold(True)
+        assert await _returns(th, done, gate, 1), "the hold did not wake the long lane"
+    asyncio.run(go())
+
+
+def test_the_main_lane_starts_no_call_once_a_hold_began_while_it_waited_for_a_slot():
+    """The main lane waits for a free engine slot (its calls in flight) when the hold begins: the call it starts next
+    waits for the hold to end, as main_turn says (it checked the hold before the slot and started one at once)."""
+    from basal.server import Server
+
+    async def go():
+        srv = object.__new__(Server)
+        srv.gate = LaneGate(0.0, cuda=False)
+        srv.gate.hold(False)
+        srv.queue, srv.max_batch, srv.wait = asyncio.Queue(), 8, 0.0
+        started = []
+
+        async def forward(batch, slots):
+            started.append(batch)
+        srv.forward = forward
+        slots = asyncio.Semaphore(1)
+        await slots.acquire()                              # the engine call in flight has the only slot
+        work = asyncio.create_task(srv._work(asyncio.get_running_loop(), slots))
+        await asyncio.sleep(0.02)                          # the main lane waits for the slot
+        srv.gate.hold(True)
+        srv.queue.put_nowait(([[1]], [[1]], None, None, None))
+        slots.release()                                    # the call in flight ends
+        await asyncio.sleep(0.05)
+        try:
+            assert not started
+            srv.gate.hold(False)
+            await asyncio.sleep(0.05)
+            assert len(started) == 1
+        finally:
+            work.cancel()
+    asyncio.run(go())
+
+
 def test_several_long_requests_per_lane_call():
     srv = LaneServer(probs)
     srv.LONG_BATCH = 4
