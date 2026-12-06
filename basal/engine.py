@@ -5966,6 +5966,11 @@ class MLXBackend(Capable):
         return res
 
     def _run_shared(self, groups):
+        # An empty prompt has no last token to read: every forward would read a padding position (or index -1)
+        # instead, and answer for nothing. Refused, as GraphBackend._pack refuses it.
+        groups = [(self.encode(g[0]), *g[1:]) for g in groups]
+        if any(not t for g in groups for t in g[0]):
+            raise ValueError("an empty prompt: every prompt needs at least one token")
         # Two-way model (basal.json "two_way"): each prompt is read whole without sharing prefix KV;
         # prompts within two_way_rows caps run bidirectionally, over-cap prompts fall back to causal.
         if getattr(self, "two_way", None):

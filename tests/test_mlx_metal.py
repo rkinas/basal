@@ -846,3 +846,17 @@ def test_swiglu_kernels_launch_grids_mlx_accepts_at_any_row_count(monkeypatch):
     mk.swiglu(Big((rows, 2 * inter)))
     mk.swiglu_sep(Big((rows, inter)), Big((rows, inter)))
     assert len(grids) == 2 and all(max(g) < 2**31 for g in grids), grids
+
+
+@pytest.mark.parametrize("forward", ["mlx-lm", "basal", "metal"])
+def test_mlx_refuses_an_empty_prompt(tmp_path, forward):
+    """An empty prompt has no last token to read: in a batch, every MLX forward answered from a padding position (or
+    index -1) instead, and the Metal packed path failed on a shape. It is refused, as GraphBackend refuses it."""
+    pytest.importorskip("mlx.core")
+    _tiny_llama(tmp_path)
+    be = _stub(tmp_path, forward=forward)
+    for call in (lambda: be.run([[]], [[10, 11]]), lambda: be.run([[], [5, 6, 7]], [[10, 11], [10, 11]]),
+                 lambda: be.run_shared([([[5, 6, 7], []], [[10, 11], [10, 11]])])):
+        with pytest.raises(ValueError, match="an empty prompt"):
+            call()
+    assert len(be.run([[5, 6, 7]], [[10, 11]])[0]) == 2
