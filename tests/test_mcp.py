@@ -397,3 +397,34 @@ def test_bridge_takes_the_api_key_from_basal_api_key(monkeypatch):
     monkeypatch.setattr(mcp_server, "serve_stdio", lambda server: None)
     mcp_server.main()
     assert seen == {"remote": "from-env", "model_name": "from-env"}
+
+
+def test_a_tool_calls_server_error_is_logged_counted_and_worded_as_a_routes(capsys):
+    """--mcp on: a tool call's failure skipped basal-serve's error path. The agent got the exception's own text (local
+    paths, driver messages), nothing was logged, /metrics did not count it and an out-of-memory error kept the
+    failed forward's blocks. It now goes through that path, as POST /v1/systemone: the agent gets the reply a route
+    gives (a server error names the request id), the log has the error with its traceback, /metrics counts it."""
+    from basal.auth import request_ids
+    from tests.test_disconnect import Uvicorn
+    from tests.test_http_status import AppServer
+    from tests.test_http_status import Engine as Stub
+
+    srv = AppServer(Stub())
+
+    async def boom(body):
+        raise RuntimeError("CUDA driver failed reading /home/someone/models/secret.safetensors")
+    srv.serve = boom
+    app = request_ids(server_module.http_app(srv, "fast", mcp=mcp_server.http(srv, "127.0.0.1")))
+    msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "decide", "arguments": {"state": "s", "question": "q?", "type": "noul"}}}
+    head = {"accept": "application/json, text/event-stream", "content-type": "application/json",
+            "mcp-protocol-version": "2025-06-18", "x-request-id": "req-tool-1"}
+    with Uvicorn(app) as u:
+        r = httpx.post(u.url + "/mcp", json=msg, headers=head)
+        metrics = httpx.get(u.url + "/metrics").text
+    text = json.dumps(r.json())
+    assert r.status_code == 200 and r.json()["result"]["isError"]
+    assert "secret.safetensors" not in text and "internal server error (request id req-tool-1)" in text
+    err = capsys.readouterr().err
+    assert "request failed (req-tool-1): RuntimeError" in err and "Traceback" in err
+    assert "basal_requests_failed_total 1" in metrics and 'basal_request_errors_total{code="INTERNAL_ERROR"} 1' in metrics

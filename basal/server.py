@@ -5213,6 +5213,24 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             torch.cuda.empty_cache()  # allocator, they failed the next requests too (ultra, 20 Oct)
         return e
 
+    async def tool_call(body):
+        """An MCP tool call (--mcp on, mcp_server.http), served as a decision route serves a request: counted in
+        /metrics, and a failure logged (a server error with its traceback, the GPU's cache emptied after an
+        out-of-memory error) and worded as a route's reply (reply_message: a server error names the request id, its
+        text stays in the log). The agent got the exception's own text, with local paths or driver messages."""
+        t = time.perf_counter()
+        counts["requests"] += 1
+        try:
+            return await getattr(srv, "serve", srv.decide)(body)
+        except Exception as e:  # noqa: BLE001
+            counts["failed"] += 1
+            failures[error_code(e)] += 1
+            raise RuntimeError(reply_message(logged(e), http_status(e))) from None
+        finally:
+            counts["seconds"] += time.perf_counter() - t
+    if mcp is not None:
+        srv.tool_call = tool_call
+
     def retry(e):  # (an overloaded server: when to ask again)
         return {"Retry-After": "1"} if isinstance(e, Overloaded) else {"Retry-After": "5"} \
             if isinstance(e, EngineStalled) else None
@@ -5356,7 +5374,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
              ("vllm:num_requests_waiting", "as basal_requests_waiting (vLLM's name)", "gauge", [({}, load["queued"])]),
              ("vllm:num_requests_running", "as basal_requests_running (vLLM's name)", "gauge", [({}, load["running"])]),
              *lanes(load, getattr(srv, "lane_load", lambda: None)()),
-             ("basal_requests_total", "requests served (POST /v1/systemone, /v1/basal, /v1/decisions)", "counter",
+             ("basal_requests_total", "requests served (POST /v1/systemone, /v1/basal, /v1/decisions, MCP tool calls)",
+              "counter",
               [({}, counts["requests"])]),
              ("basal_requests_failed_total", "requests answered with an error", "counter", [({}, counts["failed"])]),
              ("basal_request_errors_total", "those errors by code (INVALID_REQUEST: the client's request; OVERLOADED, "

@@ -316,7 +316,11 @@ def http(server, host, models=None, navigate=None):
     from starlette.routing import Route
 
     from .disconnect import CancelOnDisconnect
-    m = build(getattr(server, "serve", server.decide), getattr(server, "name", None) or "basal", models, navigate)
+    serve = getattr(server, "serve", server.decide)
+
+    async def decide(body):  # (basal-serve's app serves a tool call as a route serves a request: its tool_call)
+        return await getattr(server, "tool_call", serve)(body)
+    m = build(decide, getattr(server, "name", None) or "basal", models, navigate)
     app = m.streamable_http_app(host=host, stateless_http=True, json_response=True,
                                 transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 
