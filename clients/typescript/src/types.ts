@@ -63,7 +63,8 @@ export interface MultiQuestion extends QuestionBase {
   threshold?: number;
   min?: number;
   max?: number;
-  objective?: "iou" | "f1" | "exact";
+  /** "threshold" (the default): the labels at or above `threshold`; the others choose the set that maximises it. */
+  objective?: "threshold" | "iou" | "f1" | "exact";
   exclusive?: string[];
   fallback?: string;
   fallback_threshold?: number;
@@ -92,7 +93,7 @@ export interface ToolQuestion extends QuestionBase {
   description_chars?: number;
   /** The set of tools to call, using the multi objectives. */
   multi?: boolean;
-  objective?: "iou" | "f1" | "exact";
+  objective?: "threshold" | "iou" | "f1" | "exact";
   threshold?: number;
   min?: number;
   max?: number;
@@ -270,19 +271,39 @@ export interface ActAnswer extends AnswerExtras {
   refused?: string;
 }
 
-export interface ToolAnswer extends AnswerExtras {
+interface ToolAnswerBase extends AnswerExtras {
   type: "tool";
-  /** The tool name or extra option; null when deferred. */
-  tool: string | null;
+  /** Whether the answer calls a tool (not an extra option). */
   call: boolean;
   probabilities: Record<string, number>;
-  confidence: number;
   ranking?: Array<{ tool: string; probability: number }>;
+}
+
+/** The answer of a tool question: one tool or extra option. */
+export interface SingleToolAnswer extends ToolAnswerBase {
+  multi?: false;
+  /** The tool name or extra option; null when deferred. */
+  tool: string | null;
+  confidence: number;
   deferred?: boolean;
   refused?: string;
-  /** With "multi": true: the tools to call (instead of "tool"). */
-  tools?: string[];
 }
+
+/** The answer of a tool question with "multi": true: the set of tools to call, as a multi question's answer (no
+ *  `tool` and no `confidence`, which the server does not send for it). */
+export interface MultiToolAnswer extends ToolAnswerBase {
+  multi: true;
+  tools: string[];
+  set_confidence: number;
+  /** With objective "threshold" (the default): the threshold applied; with another objective, objective and
+   *  expected_score instead. */
+  threshold?: number;
+  expected_score?: number;
+  objective?: string;
+}
+
+/** A tool question's answer: `multi` tells the two apart (`a.multi === true` narrows it to MultiToolAnswer). */
+export type ToolAnswer = SingleToolAnswer | MultiToolAnswer;
 
 export interface RankAnswer extends AnswerExtras {
   type: "rank";
@@ -324,11 +345,15 @@ export interface AnswerOf {
   rank: RankAnswer;
 }
 
-export type AnswerFor<Q> = Q extends { type: infer T }
-  ? T extends keyof AnswerOf
-    ? AnswerOf[T]
-    : TaskAnswer
-  : Answer;
+export type AnswerFor<Q> = Q extends { type: "tool"; multi: true }
+  ? MultiToolAnswer
+  : Q extends { type: "tool"; multi?: false | undefined }
+    ? SingleToolAnswer
+    : Q extends { type: infer T }
+      ? T extends keyof AnswerOf
+        ? AnswerOf[T]
+        : TaskAnswer
+      : Answer;
 
 /** A question skipped by ask_if has the answer null. */
 export type AnswersFor<Q extends Questions> = { [K in keyof Q]: AnswerFor<Q[K]> | null };

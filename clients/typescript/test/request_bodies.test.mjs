@@ -161,3 +161,30 @@ describe("the package", () => {
     assert.equal(typeof m.Basal, "function");
   });
 });
+
+describe("choice(), yesNo() and score() put a question's own fields on the question", () => {
+  test("evidence, ask_if, depends_on, option_keys, coverage, max_error and decision_rule go into q; the rest stays the request's", async () => {
+    // (they went to the request body, where basal-serve does not read them: evidence: true returned no spans)
+    const { sent, client } = recording();
+    await client.choice("s", "Which?", ["a", "b"], { evidence: true, option_keys: "hide", coverage: 0.9, lang: "en",
+      trace: true });
+    await client.yesNo("s", "Late?", {}, { evidence: true, max_error: 0.05, decision_rule: "builtin:argmax-v1",
+      think: "off" });
+    await client.score("s", "How bad?", ["low", "high"], { evidence: true, ask_if: { x: ["a"] }, depends_on: ["x"],
+      facts: "auto" });
+    const [c, y, s] = sent.map(body);
+    assert.deepEqual(c.questions.q, { type: "choice", instructions: "Which?", criteria: { a: null, b: null },
+      evidence: true, option_keys: "hide", coverage: 0.9 });
+    assert.equal(c.lang, "en");
+    assert.equal(c.trace, true);
+    assert.equal(c.evidence, undefined);
+    assert.deepEqual(y.questions.q, { type: "noul", instructions: "Late?", evidence: true, max_error: 0.05,
+      decision_rule: "builtin:argmax-v1" });
+    assert.equal(y.think, "off");
+    assert.equal(y.evidence, undefined);
+    assert.deepEqual(s.questions.q, { type: "score", instructions: "How bad?", criteria: ["low", "high"], evidence: true,
+      ask_if: { x: ["a"] }, depends_on: ["x"] });
+    assert.equal(s.facts, "auto");
+    assert.equal(s.ask_if, undefined);
+  });
+});

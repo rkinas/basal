@@ -11,10 +11,13 @@ import {
   type FailOpen,
   type FallbackChoiceAnswer,
   type MultiAnswer,
+  type MultiToolAnswer,
   type NoulAnswer,
   type QuestionError,
   type QuestionTrace,
   type RankAnswer,
+  type SingleToolAnswer,
+  type ToolAnswer,
   isQuestionError,
 } from "../src/index.js";
 
@@ -36,6 +39,24 @@ async function check(b: Basal) {
   const set: string[] | undefined = r.c?.answer_set;
   const p: number | undefined = r.y?.probabilities.true;
   void [choice, set, p];
+  // a tool question's answer: one tool, or with multi: true the set (no tool, no confidence), told apart by multi
+  const tools = await b.decide("state", {
+    one: { type: "tool", tools: [{ name: "f" }] },
+    set: { type: "tool", tools: [{ name: "f" }], multi: true, objective: "threshold" },
+    labels: { type: "multi", instructions: "?", criteria: { a: "A" }, objective: "threshold" },
+  });
+  ok<Equal<typeof tools.one, SingleToolAnswer | null>>();
+  ok<Equal<typeof tools.set, MultiToolAnswer | null>>();
+  const picked: string | null | undefined = tools.one?.tool;
+  const chosen: string[] | undefined = tools.set?.tools;
+  const sure: number | undefined = tools.set?.set_confidence;
+  const either = (a: ToolAnswer): string | null | string[] => (a.multi === true ? a.tools : a.tool);
+  void [picked, chosen, sure, either];
+  // @ts-expect-error a multi tool answer has no tool
+  void tools.set?.tool;
+  // the question's own fields of choice(), yesNo() and score() (evidence, ask_if, depends_on) are typed
+  const withSpans = await b.yesNo("state", "?", {}, { evidence: true, depends_on: ["x"], lang: "en" });
+  void withSpans;
   // the 3.0.5 fields of GET /v1/models are typed: the weights digest and a looped model's settings
   const [listed] = await b.models();
   const weights: string | null | undefined = listed?.model_weights;

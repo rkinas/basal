@@ -9,6 +9,7 @@ import type {
   Criteria,
   DecideAnswersOf,
   DecisionResponse,
+  DecisionRuleSelector,
   FallbackChoiceAnswer,
   Health,
   ImageInput,
@@ -16,12 +17,14 @@ import type {
   GuardPolicy,
   ModelInfo,
   NoulAnswer,
+  QuestionBase,
   QuestionError,
   Questions,
   RequestOptions,
   ResponseAnswersOf,
   RouteDecision,
   ScoreAnswer,
+  SetAndAbstain,
 } from "./types.js";
 
 /** What a decision call answers instead of throwing (`failOpen`): the answers by question name, from the error and the
@@ -457,51 +460,48 @@ export class Basal<C extends BasalOptions = {}> {
 
   /** One choice question. `criteria`: {key: description}, or a list of keys. Through basal-router --fallback the
    *  answer may be the fallback LLM's (`answered_by: "fallback"`, probabilities possibly null). */
-  async choice<E extends { coverage?: number; max_error?: number; option_keys?: "show" | "hide" } & DecideOptions = {}>(
+  async choice<E extends OneQuestion & DecideOptions = {}>(
     state: unknown,
     question: string,
     criteria: Criteria,
     extra: E = {} as E,
   ): Promise<CallAnswer<C, E, ChoiceAnswer | FallbackChoiceAnswer>> {
-    const { coverage, max_error, option_keys, ...options } = extra as { coverage?: number; max_error?: number;
-      option_keys?: "show" | "hide" } & DecideOptions;
+    const [own, options] = split(extra, QUESTION_FIELDS);
     // basal-serve reads a list of keys as the map {key: null}; other servers need the map
     const crit = Array.isArray(criteria) ? Object.fromEntries(criteria.map((k) => [k, null])) : criteria;
-    const q = defined({ type: "choice", instructions: question, criteria: crit, coverage, max_error, option_keys });
+    const q = defined({ type: "choice", instructions: question, criteria: crit, ...own });
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, ChoiceAnswer |
       FallbackChoiceAnswer>;
   }
 
   /** One yes/no question; `sides.yes` and `sides.no` describe the two outcomes (optional). `extra.decision_rule`
    *  (experimental) selects a decision rule: the answer's `decision`. */
-  async yesNo<E extends { coverage?: number; max_error?: number; decision_rule?: string } & DecideOptions = {}>(
+  async yesNo<E extends OneQuestion & DecisionRuleSelector & DecideOptions = {}>(
     state: unknown,
     question: string,
     sides: { yes?: string; no?: string } = {},
     extra: E = {} as E,
   ): Promise<CallAnswer<C, E, NoulAnswer>> {
-    const { coverage, max_error, decision_rule, ...options } = extra as { coverage?: number; max_error?: number;
-      decision_rule?: string } & DecideOptions;
+    const [own, options] = split(extra, RULED_FIELDS);
     const criteria: Record<string, string> = {};
     if (sides.yes) criteria["true"] = sides.yes;
     if (sides.no) criteria["false"] = sides.no;
     // (no sides: no criteria, as basal_sdk's yes_no sends it)
     const q = defined({ type: "noul", instructions: question, criteria: Object.keys(criteria).length ? criteria : undefined,
-      coverage, max_error, decision_rule });
+      ...own });
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, NoulAnswer>;
   }
 
   /** One score question; `levels` lowest first. `extra.decision_rule` (experimental) selects a decision rule: the
    *  answer's `decision`. */
-  async score<E extends { coverage?: number; max_error?: number; decision_rule?: string } & DecideOptions = {}>(
+  async score<E extends OneQuestion & DecisionRuleSelector & DecideOptions = {}>(
     state: unknown,
     question: string,
     levels: string[],
     extra: E = {} as E,
   ): Promise<CallAnswer<C, E, ScoreAnswer>> {
-    const { coverage, max_error, decision_rule, ...options } = extra as { coverage?: number; max_error?: number;
-      decision_rule?: string } & DecideOptions;
-    const q = defined({ type: "score", instructions: question, criteria: levels, coverage, max_error, decision_rule });
+    const [own, options] = split(extra, RULED_FIELDS);
+    const q = defined({ type: "score", instructions: question, criteria: levels, ...own });
     return (await this.decide(state, { q } as Questions, options))["q"] as CallAnswer<C, E, ScoreAnswer>;
   }
 
@@ -569,6 +569,20 @@ type CallFlow = { signal?: AbortSignal; timeout?: number; failOpen?: FailOpen | 
 
 function flow(o: CallFlow): DecideOptions {
   return defined({ signal: o.signal, timeout: o.timeout, failOpen: o.failOpen });
+}
+
+/** The question fields choice(), yesNo() and score() take in `extra` (the rest is the request's: lang, trace, ...).
+ *  evidence, ask_if and depends_on went to the request body, where basal-serve does not read them. */
+type OneQuestion = Pick<QuestionBase, "option_keys" | "evidence" | "ask_if" | "depends_on"> & SetAndAbstain;
+const QUESTION_FIELDS = ["coverage", "max_error", "option_keys", "evidence", "ask_if", "depends_on"];
+const RULED_FIELDS = [...QUESTION_FIELDS, "decision_rule"];
+
+/** extra split into (the question's own fields, the call's options). */
+function split(extra: object, fields: string[]): [Record<string, unknown>, DecideOptions] {
+  const own: Record<string, unknown> = {};
+  const rest: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(extra)) (fields.includes(k) ? own : rest)[k] = v;
+  return [own, rest as DecideOptions];
 }
 
 function defined<T extends Record<string, unknown>>(o: T): T {
