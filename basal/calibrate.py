@@ -1477,7 +1477,8 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     it in process. served: (snapshot, model_files digest) the identity's revision is checked on instead of md, when
     md is not that revision's snapshot (--url to a server that runs another revision: (None, its digest)). content,
     weights: the served model's model_content and model_weights (--url: GET /v1/models), checked instead of md's;
-    remote: (the server's name, its adapter identity) for --url without --model (remote_mismatch)."""
+    remote: (the server's name, its adapter identity, the revision and model_files digest it reports) for --url
+    without --model (remote_mismatch)."""
     if off or (md is None and not path):
         return {}, None, None
     if orders is None:  # a server that does not report its orders: the file as it is
@@ -1492,7 +1493,7 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
         if mismatch:
             why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
     if why is None and identity is None and remote is not None and data:
-        mismatch = remote_mismatch(data, *remote, content=content, weights=weights)
+        mismatch = remote_mismatch(data, *remote, content=content, weights=weights)  # (name, adapter, revision, files)
         if mismatch:
             why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
     if why is None and adapter is None and identity is not None and identity[2] and not path and data:
@@ -1503,16 +1504,36 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     return as_served(data, f, fmt), (f if f.exists() else None), why
 
 
-def remote_mismatch(cal, name, adapter, content=None, weights=None):
+def remote_mismatch(cal, name, adapter, revision=None, files=None, content=None, weights=None):
     """--url without --model: why the compared file was fitted on other weights than the server serves, None when it
     was not or that cannot be told. The digests the server reports (model_content, model_weights) decide where the file
-    records them, and its adapter identity; the server's name (its --name, or the folder's name with "+adapter") is no
-    identity, so a file that records neither digest is matched by its adapter only."""
+    records them; otherwise its revision and model_files against the server's (remote_revision_mismatch); and its
+    adapter identity. The server's name (its --name, or the folder's name with "+adapter") is no identity, so a file
+    that records none of them is matched by its adapter only."""
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return None
     digests = (content is not None and fitted.get("model_content")) or (weights is not None and fitted.get("model_weights"))
+    if not digests and (fitted.get("revision") or fitted.get("model_files")):
+        why = remote_revision_mismatch(fitted, revision, files)
+        if why:
+            return why
     return identity_mismatch(cal, name if digests else fitted["model"], None, adapter, content=content, weights=weights)
+
+
+def remote_revision_mismatch(fitted, revision, files):
+    """A compared file that records a revision or model files but no digest the server reports (basal-calibrate before
+    3.0): the model files decide when both sides have them, else the revisions; a server that reports neither (no
+    cache snapshot, or before 2.8) cannot verify the file, which is then treated as fitted on other weights (as
+    basal-serve keeps the thresholds of a file only for the weights it names) -> why, or None when it holds."""
+    fr, ff = fitted.get("revision"), fitted.get("model_files")
+    said = f"it was fitted on {f'revision {str(fr)[:12]} of ' if fr else ''}{fitted['model']}"
+    if ff and files:
+        return None if ff == files else f"{said}, and the served model files differ (model_files)"
+    if fr and revision:
+        return None if fr == revision else f"{said}, the server serves revision {str(revision)[:12]}"
+    return (f"{said}, and the server reports no {'revision' if fr else 'model files'} to check it against, so it "
+            "cannot be verified for the served weights")
 
 
 def task_rows(units, responses):
@@ -2097,7 +2118,8 @@ def http_context(a):
                                                    c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served,
                                                    llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
                                                    content=entry.get("model_content"), weights=entry.get("model_weights"),
-                                                   remote=(c.model, c.adapter) if md is None else None)
+                                                   remote=(c.model, c.adapter, entry.get("revision"),
+                                                           entry.get("model_files")) if md is None else None)
     return c
 
 

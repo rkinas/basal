@@ -186,3 +186,36 @@ def test_a_compared_file_of_other_weights_keeps_no_threshold_through_a_server(hu
         cal = json.loads(through_server(entry, monkeypatch, tmp_path, *extra).read_text(encoding="utf-8"))
         assert cal["thresholds"]["0.05"]["per_type"]["choice"]["confidence"] == 0.61
         assert cal["fitted_on"]["model_weights"] == entry["model_weights"]
+
+
+@pytest.mark.parametrize("served, keeps", [
+    (dict(revision="3" * 40, model_files="f3" * 8), False),   # another revision, other model files
+    (dict(revision="3" * 40), False),                          # another revision, no model files to compare
+    (dict(revision="3" * 40, model_files="f1" * 8), True),    # another revision, the same files (a card commit)
+    (dict(revision="1" * 40), True),                           # the same revision
+    (dict(revision=None, model_files=None), False),            # no snapshot served: the file cannot be verified
+    (dict(), False),                                           # a server before 2.8: nor here
+], ids=["other-files", "other-revision", "same-files", "same-revision", "no-snapshot", "older-server"])
+def test_a_compared_file_with_only_a_revision_is_judged_by_the_servers_revision(monkeypatch, tmp_path, capsys,
+                                                                               served, keeps):
+    """--url without --model: a compared file that records the revision and model files it was fitted on but no
+    content digest (basal-calibrate before 3.0) kept its certified threshold against a server on another revision with
+    other model files: only the digests and the adapter were compared. The server's model files decide, else its
+    revision; a server that reports neither cannot verify such a file, whose certified parts are left out."""
+    entry = {"name": "m", "mode": "eager", "prompt_format": 1, "early_exit": [],
+             "temperature_per_prim": {"choice": 1.0, "noul": 1.0, "score": 1.0},
+             "model_content": "c" * 64, "model_weights": "w" * 64, **served}
+    f = tmp_path / "compared.json"
+    f.write_text(json.dumps({
+        "prompt": 1, "engine": "eager", "temperature_per_prim": {"choice": 1.3, "noul": 1.2, "score": 1.1},
+        "thresholds": {"0.05": {"per_type": {"choice": {"confidence": 0.9}, "noul": {"confidence": 0.9}}}},
+        "fitted_on": {"model": "m", "tool": "basal-calibrate 2.9.0", "revision": "1" * 40, "model_files": "f1" * 8}}),
+        encoding="utf-8")
+    extra = ["--calibration", str(f), "--keep-shipped", "choice"]
+    if not keeps:
+        with pytest.raises(SystemExit, match="the compared calibration has no choice threshold to keep"):
+            through_server(entry, monkeypatch, tmp_path, *extra)
+        assert "not compared or kept" in capsys.readouterr().err
+        return
+    cal = json.loads(through_server(entry, monkeypatch, tmp_path, *extra).read_text(encoding="utf-8"))
+    assert cal["thresholds"]["0.05"]["per_type"]["choice"]["confidence"] == 0.9
