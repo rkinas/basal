@@ -6,6 +6,8 @@ and who contributed what, by pull request.
 - [Development commands](#development-commands) · [Development checks](#development-checks) ·
   [Release notes](#release-notes) · [Contributors, by pull request](#contributors-by-pull-request)
 
+A vulnerability is reported privately, not in an issue or a pull request: [SECURITY.md](SECURITY.md).
+
 ## Development commands
 
 Run `make` or `make help` to list commands. The Makefile uses `.venv/bin/python` by default; override `PYTHON` to

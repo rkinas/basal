@@ -8,6 +8,8 @@ name: Release
 # reviewers approves it. Every job needs `check`: the whole CPU test suite on the tag's commit, the release text on a
 # final version's tag (scripts/check_release_text.py) and, for an upload, the tag's commit on main. No GPU job runs
 # here (CI has none): the CUDA and Metal kernel tests are not part of this gate.
+# By hand, before a final version's tag (nothing here checks it):
+#   - Private vulnerability reporting is on (Settings → Code security), as SECURITY.md says.
 on:
   push:
     tags: ["v3.*"]

@@ -297,3 +297,17 @@ def test_the_three_packages_name_the_author_of_notice_without_an_email():
     package = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))
     assert package["author"] == name
     assert not {"contributors", "maintainers"} & set(package) and "@" not in json.dumps(package.get("author"))
+
+
+def test_the_security_policy_names_private_reporting_and_no_email_address():
+    """SECURITY.md (the repository's security policy): the Security tab's private report is the contact, never an
+    e-mail address; the README, CONTRIBUTING and the release workflow's by-hand check point to it."""
+    policy = (ROOT / "SECURITY.md").read_text(encoding="utf-8")
+    assert "https://github.com/rkinas/basal/security/advisories/new" in policy
+    assert "Report a vulnerability" in policy and "public issue" in policy
+    assert not re.search(r"[\w.+-]+@[\w-]+\.[\w.-]+|mailto:", policy, re.I)
+    assert "3.0.x" in policy  # (the supported line)
+    assert "SECURITY.md" in (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "(SECURITY.md)" in (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "Private vulnerability reporting is on (Settings → Code security)" in release

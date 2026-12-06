@@ -412,3 +412,4 @@ and `--mode strix` are community-maintained: their numbers in [HARDWARE](https:/
 
 Apache-2.0. The models are derivatives of Apache-2.0 base models (Bielik v3, SpeakLeash and ACK Cyfronet AGH, for
 basal-3.0 and basal-2.0; Gemma 4, Google, for basal-omni); see [NOTICE](https://github.com/rkinas/basal/blob/main/NOTICE).
+Report a vulnerability privately, not in a public issue: [SECURITY.md](https://github.com/rkinas/basal/blob/main/SECURITY.md).
