@@ -42,7 +42,6 @@ from .prompt import PREFILL, RequestError, render
 from .server import (Server, act_answer, certified, check_calibration, plain_limits, refuse_lean_flex, temper,
                      temperature)
 from .signals import on_hard_exit
-from .textio import read_text
 from .tools import answer as tool_answer
 
 TYPES = ("choice", "noul", "score", "act", "tool")  # single-readout types
@@ -149,7 +148,7 @@ def think_calibration(md, path):
             raise SystemExit(f"--think-calibration {path}: no such file")
         print(f"basal think: warning: no {p.name} in the model; readout 2 is served uncalibrated", flush=True)
         return {}, "missing"
-    return json.loads(read_text(p)), p.name
+    return server.read_calibration(p), p.name
 
 
 def answer(q, pl, cal):

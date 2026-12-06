@@ -2217,6 +2217,24 @@ def validate_baseline(data, name, orders, layout="canonical", identity=None):
     return why
 
 
+def read_calibration(path):
+    """A calibration file -> its JSON object. A file that is no JSON, no JSON object, or whose option orders are no
+    number of orders is refused with SystemExit naming it, before anything reads it (each stopped basal-serve with a
+    traceback)."""
+    try:
+        data = json.loads(read_text(path))
+    except (ValueError, UnicodeError) as e:  # (a JSONDecodeError or a UnicodeDecodeError)
+        raise SystemExit(f"{path} is no valid JSON ({e}): fix or replace the calibration file") from None
+    if not isinstance(data, dict):
+        raise SystemExit(f"{path}: a calibration file is a JSON object, got {type(data).__name__}")
+    try:
+        calibration_orders(data)
+    except (TypeError, ValueError):
+        raise SystemExit(f"{path}: its option orders (fitted_on.orders or orders) are no number of orders, \"auto\" "
+                         "or \"2le...\": fix the file, or refit it with basal-calibrate") from None
+    return data
+
+
 def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layout="canonical", adapter=None,
                      llama_graph=False, mlx_metal=False):
     """The calibration basal-serve applies -> (calibration dict, its file, None or why it is unvalidated). A file
@@ -2230,7 +2248,7 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     its fitted_on.adapter."""
     layout = layout or "canonical"
     cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None, llama_graph, mlx_metal)
-    data = {} if off or not cal.exists() else json.loads(read_text(cal))
+    data = {} if off or not cal.exists() else read_calibration(cal)
     if data and adapter and not path and cal.parent != adapter.path:
         why = f"{cal.name} belongs to the base model, served with --adapter {adapter.name}"
         return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why

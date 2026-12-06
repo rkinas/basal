@@ -3,6 +3,9 @@ orders loads CALIBRATION[.<engine>].o<N>.json when the model ships one, otherwis
 thresholds and fitted fallbacks (max_error defers) and marks every answer unvalidated."""
 import asyncio
 import json
+import re
+
+import pytest
 
 from basal.server import calibration_orders, load_calibration, models_payload
 from tests.test_server import FakeServer
@@ -111,3 +114,22 @@ def test_the_file_for_the_served_orders_is_checked_for_the_layout_too(tmp_path):
     write(tmp_path, "CALIBRATION.json", 1, layout="qfirst")                      # the same layout: the .o2 file loads
     cal, path, why = load_calibration(tmp_path, "graph", None, None, 2, layout="qfirst")
     assert why is None and path.name == "CALIBRATION.o2.json" and cal["thresholds"]
+
+
+@pytest.mark.parametrize("content,message", [
+    ("{not json", "is no valid JSON"),
+    (b"\xff\xfe{", "is no valid JSON"),  # (a UTF-16 mark before a truncated character)
+    ("[1, 2]", "a calibration file is a JSON object, got list"),
+    (json.dumps({"orders": "abc"}), "option orders"),
+    (json.dumps({"fitted_on": {"orders": [1]}}), "option orders"),
+])
+def test_a_malformed_file_is_refused_with_its_name(tmp_path, content, message):
+    """A calibration file that is no JSON, no JSON object, or whose orders are no number of orders stopped basal-serve
+    (and --think auto's readout 2) with a traceback before the shape check: it is refused with the file named."""
+    from basal.think import think_calibration
+    p = tmp_path / "CALIBRATION.json"
+    p.write_bytes(content) if isinstance(content, bytes) else p.write_text(content, encoding="utf-8")
+    with pytest.raises(SystemExit, match="CALIBRATION.json.*" + re.escape(message)):
+        load_calibration(tmp_path, "graph", None, None, 2)
+    with pytest.raises(SystemExit, match=re.escape(message)):
+        think_calibration(tmp_path, str(p))
