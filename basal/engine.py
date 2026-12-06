@@ -1514,6 +1514,9 @@ KV_GROUP_D = 64  # and channels per group of a value token
 KV_STACK_BYTES = 16 << 20
 
 
+FP16_MAX = 65504.0  # the largest finite fp16 value
+
+
 @torch.no_grad()
 def kv_quant(x, bits, keys):
     """One layer's keys or values [heads, tokens, head size] -> (codes, scales, lows, shape, dtype): asymmetric
@@ -1533,7 +1536,9 @@ def kv_quant(x, bits, keys):
         G = KV_GROUP_D if D % KV_GROUP_D == 0 else D
         g = xf.view(H, T, D // G, G)
         lo, hi = g.amin(-1, keepdim=True), g.amax(-1, keepdim=True)
-    lo = lo.half()
+    # The low value and the step are fp16: a group beyond its range (|x| > 65504, which bf16 holds) is stored
+    # saturated to it (an infinite low value made the whole state NaN); within it the clamps change nothing.
+    lo, hi = lo.clamp(-FP16_MAX, FP16_MAX).half(), hi.clamp(-FP16_MAX, FP16_MAX)
     step = ((hi - lo.float()) / levels).half().clamp(min=2 ** -14)  # (fp16 normal range: never 0)
     q = ((g - lo.float()) / step.float()).round().clamp(0, levels).to(torch.uint8).flatten()
     if bits == 4:
@@ -3494,6 +3499,8 @@ class GraphBackend(EagerBackend):
         text for its option orders) are computed once; positions are each token's index in its own prompt. cut: the
         root block ends after this many tokens (the state prefix of a request, the unit of the state cache) when every
         prompt is longer."""
+        if not all(len(t) for t in toks):  # (a prompt is read at its last token; basal-serve's always has its template's)
+            raise ValueError("an empty prompt: every prompt needs at least one token")
         ids, pos, seg, parent, last = [], [], [], [], [None] * len(toks)
 
         def common(members, start):

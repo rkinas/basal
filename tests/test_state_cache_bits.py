@@ -199,3 +199,20 @@ def test_the_stacked_entry_is_each_layers_own_quantisation_for_every_served_laye
     assert c.entries[b"k"][1] == own_size
     per = {s: 2 * s[0] * s[1] * s[2] for s in shapes}  # bf16 bytes of one layer's keys
     assert len(stacks) == sum(-(-shapes.count(s) // max(1, E.KV_STACK_BYTES // b)) for s, b in per.items())
+
+
+
+
+@pytest.mark.parametrize("bits", [8, 4])
+@pytest.mark.parametrize("keys", [True, False])
+def test_values_beyond_the_fp16_range_saturate_instead_of_giving_nan(bits, keys):
+    """A group's low value and step are fp16; bf16 keys / values beyond +-65504 made the low value infinite and the
+    whole dequantised layer NaN. They are stored saturated to the fp16 range now."""
+    torch.manual_seed(0)
+    x = torch.randn(2, 70, 64).bfloat16() * 300
+    x[1, 5, 3], x[0, 9, 7] = 7e4, -9e4
+    e = kv_quant(x, bits, keys)
+    y = kv_dequant(e, bits, keys)
+    assert torch.isfinite(e[1]).all() and torch.isfinite(e[2]).all()
+    assert torch.isfinite(y).all() and y.abs().max() <= 65504
+    assert y[1, 5, 3] > 6e4 and y[0, 9, 7] < -6e4

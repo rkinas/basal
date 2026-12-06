@@ -182,3 +182,11 @@ def test_llama_graph_head_sizes_are_checked_before_the_weights(tmp_path, d, ok):
     else:
         with pytest.raises(ValueError, match=f"looped Llama model with head size {d}.*--mode eager"):
             graph_options(str(tmp_path))
+
+
+def test_an_empty_prompt_is_refused_by_name():
+    """An empty token list (a library call; basal-serve's prompts always hold their template's tokens) raised an
+    IndexError inside the prefix trie; it is a ValueError that says what is wrong now."""
+    with pytest.raises(ValueError, match="empty prompt"):
+        GraphBackend._pack([[1, 2, 3], []])
+    assert GraphBackend._pack([[1, 2, 3]])[0] == [1, 2, 3]
