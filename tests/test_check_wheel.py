@@ -43,7 +43,8 @@ def test_a_wheel_of_the_tree_s_files_passes(tmp_path, capsys):
     assert check_wheel.problems(whl, files, check_wheel.scripts(), basal.__version__) == []
     assert check_wheel.main([str(whl)]) == 0 and capsys.readouterr().out == f"{whl}: ok\n"
     sdk_files = check_wheel.tracked(SDK, "basal_sdk")
-    assert {"basal_sdk/__init__.py", "basal_sdk/client.py", "basal_sdk/presets.py", "basal_sdk/adapters.py"} == sdk_files
+    assert {"basal_sdk/__init__.py", "basal_sdk/client.py", "basal_sdk/presets.py", "basal_sdk/adapters.py",
+            "basal_sdk/py.typed"} == sdk_files  # (py.typed: type checkers read the SDK's hints)
     sdk = write_wheel(tmp_path / f"basal_sdk-{basal.__version__}-py3-none-any.whl", sdk_files, basal.__version__, {},
                       dist="basal-sdk")
     assert check_wheel.main([str(whl), str(sdk)]) == 0 and capsys.readouterr().out == f"{whl}: ok\n{sdk}: ok\n"

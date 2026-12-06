@@ -49,7 +49,7 @@ def test_ui_full_keeps_the_newest_requests_within_its_byte_budget(monkeypatch):
 
     async def send(state):
         body = {"state": state, "questions": {}}
-        await rec(types.SimpleNamespace(_json=body, _body=json.dumps(body).encode()))
+        await rec(types.SimpleNamespace(_json=body, _body=json.dumps(body).encode(), headers={"content-type": "application/json"}))
     asyncio.run(send("a" * 300))
     asyncio.run(send("b" * 300))
     assert len(u.bodies) == 2 and u.kept_bytes <= 1000
@@ -71,10 +71,10 @@ def test_ui_full_keeps_the_bytes_its_budget_counts_not_the_parsed_body():
     rec = u.record(handler, "/v1/systemone")
     body = {"state": [{}] * 1000, "questions": {}}
     raw = json.dumps(body).encode()
-    asyncio.run(rec(types.SimpleNamespace(_json=body, _body=raw)))
+    asyncio.run(rec(types.SimpleNamespace(_json=body, _body=raw, headers={"content-type": "application/json"})))
     assert u.bodies[0][1] is raw and u.kept_bytes == len(raw) + len(b'{"error": "x"}')
     assert json.loads(u.request_json(1))["request"] == body
-    asyncio.run(rec(types.SimpleNamespace(_json=None, _body=b"[" * 5000)))  # (not JSON to the route: text, as before)
+    asyncio.run(rec(types.SimpleNamespace(_json=None, _body=b"[" * 5000, headers={"content-type": "application/json"})))  # (not JSON to the route: text, as before)
     assert json.loads(u.request_json(2))["request"] == "[" * 5000
 
 
