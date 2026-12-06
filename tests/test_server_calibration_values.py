@@ -71,3 +71,28 @@ def test_numeric_text_is_read_as_a_number_and_then_serves():
     ans = plain_limits({}, {"type": "noul", "max_error": 0.05, "coverage": 0.9}, {"true": 0.7, "false": 0.3}, 0.7, cal)
     assert ans["abstain"] is True and ans["answer_set"] == ["true", "false"]
     assert json.dumps(cal)  # (still JSON)
+
+
+def test_a_max_error_or_coverage_key_is_read_as_a_number():
+    """A key written another way ("0.10", "5e-2", "0.90"): read as the number a request looks up, so max_error 0.1
+    finds the threshold of "0.10" (before, it loaded and every such decision found none, so all were deferred)."""
+    from basal.tasks import _automated
+    cal = bad(thresholds={"0.10": {"per_type": {"noul": {"confidence": 0.8}}}, "5e-2": {"per_type": {}}},
+              conformal={"levels": {"0.90": {"per_type": {"noul": {"p_min": 0.2}}}}},
+              task_thresholds={"verify": {"0.050": 0.97}})
+    check_calibration(cal, 2, "CALIBRATION.json")
+    assert list(cal["thresholds"]) == ["0.1", "0.05"] and list(cal["conformal"]["levels"]) == ["0.9"]
+    ans = plain_limits({}, {"type": "noul", "max_error": 0.1, "coverage": 0.9}, {"true": 0.85, "false": 0.15}, 0.85, cal)
+    assert ans["abstain"] is False and "max_error" not in ans and "coverage_note" not in ans
+    assert _automated(cal, "verify", 0.98, [0.05]) == {"0.05": True}
+
+
+@pytest.mark.parametrize("cal, said", [
+    (bad(thresholds={"0.1": {}, "0.10": {}}), "thresholds has the keys '0.1' and '0.10', both 0.1"),
+    (bad(conformal={"levels": {"0.9": {}, "0.900": {}}}), "conformal.levels has the keys '0.9' and '0.900', both 0.9"),
+    (bad(task_thresholds={"verify": {"0.05": 0.9, "5e-2": 0.8}}), "task_thresholds['verify'] has the keys '0.05' and "
+                                                                   "'5e-2', both 0.05"),
+])
+def test_two_keys_of_one_number_are_refused(cal, said):
+    with pytest.raises(SystemExit, match=said.replace("[", r"\[").replace("]", r"\]").replace(".", r"\.")):
+        check_calibration(cal, 2, "CALIBRATION.json")

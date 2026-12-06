@@ -964,7 +964,24 @@ def check_thresholds(cal, path):
     basal-serve reads them at a request (certified, plain_limits, stored_fallback, tasks): objects where it reads
     objects, and each value None, a number or numeric text within 0..1, read as a number (in place). A hand-edited
     or corrupt file is refused at start-up with the key named, not answered 500 at a request or GET /v1/models; the
-    files basal-calibrate writes, and every published one, pass unchanged."""
+    files basal-calibrate writes, and every published one, pass unchanged. The max_error and coverage keys are read as
+    numbers too: each is written as a request looks it up (str(float(key)): "0.10" as "0.1"), and two keys of the same
+    number are refused. Before, a file with "0.10" loaded and every decision with max_error 0.1 found no threshold."""
+    def numeric_keys(parent, name, where):
+        section = parent.get(name) if isinstance(parent, dict) else None
+        if not isinstance(section, dict):
+            return
+        out, given = {}, {}
+        for k, v in section.items():
+            key = str(_share(path, f"{where} key {k!r}", k, key=True))
+            if key in out:
+                raise SystemExit(f"{path}: {where} has the keys {given[key]!r} and {k!r}, both {key}; keep one")
+            out[key], given[key] = v, k
+        parent[name] = out
+    numeric_keys(cal, "thresholds", "thresholds")
+    numeric_keys(cal.get("conformal"), "levels", "conformal.levels")
+    for task in list((cal.get("task_thresholds") or {}) if isinstance(cal.get("task_thresholds"), dict) else ()):
+        numeric_keys(cal["task_thresholds"], task, f"task_thresholds[{task!r}]")
     for target, e in _entries(path, "thresholds", cal.get("thresholds")):
         _share(path, f"thresholds key {target!r}", target, key=True)
         if "confidence" in e:
