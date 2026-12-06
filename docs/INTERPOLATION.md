@@ -6,7 +6,7 @@
     θ(α) = (1 − α) · θ_old + α · θ_new
 
 α is the weight of the new checkpoint: α = 0 gives the old weights, α = 1 the new ones.
-- Each tensor is mixed in fp32 and stored in the new checkpoint's dtype.
+- Each tensor is mixed in fp32 (float64 tensors in float64) and stored in its dtype.
 - Integer tensors are taken from the new checkpoint.
 - The output keeps the new checkpoint's shard layout. It is streamed to disk one tensor at a time, with the bytes
   `safetensors` `save_file` would write. Peak memory is the largest tensor in fp32, whatever the shard size: about

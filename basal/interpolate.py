@@ -2,9 +2,9 @@
 
     theta(alpha) = (1 - alpha) * theta_old + alpha * theta_new
 
-alpha is the weight of the new checkpoint: 0 gives the old weights, 1 the new ones. Each tensor is mixed in fp32 and
-stored in the dtype of the new checkpoint; tensors that are not floating point (position ids) are taken from the new
-checkpoint. The output keeps the new checkpoint's shard layout and is streamed to disk tensor by tensor, byte for byte
+alpha is the weight of the new checkpoint: 0 gives the old weights, 1 the new ones. Each tensor is mixed in fp32
+(float64 tensors in float64) and stored in its dtype; tensors that are not floating point (position ids) are taken
+from the new checkpoint. The output keeps the new checkpoint's shard layout and is streamed to disk tensor by tensor, byte for byte
 as safetensors.torch.save_file would write it, so memory holds one tensor at a time (peak: the largest tensor in fp32,
 three times), whatever the shard size. The result is written to a temporary folder next to --out and renamed only once
 every shard is written, so a failed merge leaves no partial checkpoint.
@@ -193,6 +193,8 @@ def check_pair(old, new, allow_tokenizer_difference=False):
                 raise SystemExit(f"{k}: quantized weights ({'/'.join(sorted(dt))}) do not interpolate")
             if sn.get_dtype() not in torch_dtypes():
                 raise SystemExit(f"{k}: unsupported dtype {sn.get_dtype()}")
+            if so.get_dtype() != sn.get_dtype():
+                raise SystemExit(f"{k}: dtype {so.get_dtype()} vs {sn.get_dtype()}: save both checkpoints in one dtype")
             specs[k] = (sn.get_dtype(), tuple(sn.get_shape()))
     return a, b, specs
 
@@ -279,7 +281,8 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
                 t_old, t_new = fo.get_tensor(k), fn.get_tensor(k)
             if not t_new.is_floating_point():
                 return t_new
-            return torch.lerp(t_old.float(), t_new.float(), alpha).to(t_new.dtype)
+            acc = torch.float64 if t_new.dtype == torch.float64 else torch.float32  # (float64 lost its digits in fp32)
+            return torch.lerp(t_old.to(acc), t_new.to(acc), alpha).to(t_new.dtype)
 
         for rel, keys in by_file.items():
             (tmp / rel).parent.mkdir(parents=True, exist_ok=True)

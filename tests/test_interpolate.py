@@ -377,3 +377,20 @@ def test_two_runs_to_the_same_output_do_not_mix_their_shards(tmp_path, monkeypat
     assert "a" not in errors and isinstance(errors.get("b"), SystemExit) and "another run" in str(errors["b"])
     assert staged["a"].isdisjoint(staged["b"])
     assert not [p for p in tmp_path.iterdir() if p.name.endswith(".partial")]
+
+
+def test_dtypes_are_compared_and_float64_is_mixed_in_float64(tmp_path):
+    """The docs promise the same dtypes, but a float16 tensor mixed with a bfloat16 one passed (stored as the new one's);
+    and every tensor went through fp32, so float64 lost its precision even at alpha 0 and 1 (1e-300 became 0)."""
+    f64 = torch.tensor([1.0 + 1e-12, 2.0 - 3e-13, 1e-300], dtype=torch.float64)
+    old, to = make_ckpt(tmp_path / "old", 1, extra={"c.freq": f64})
+    new, tn = make_ckpt(tmp_path / "new", 2, extra={"c.freq": f64 * 3})
+    for alpha in (0.0, 1.0, 0.25):
+        r = load_dir(interpolate(old, new, alpha, tmp_path / f"o{alpha}"))
+        assert r["c.freq"].dtype == torch.float64 and torch.equal(r["c.freq"], torch.lerp(f64, f64 * 3, alpha))
+    assert torch.equal(load_dir(tmp_path / "o0.0")["c.freq"], f64)
+    old2, _ = make_ckpt(tmp_path / "old2", 1, extra={"c.weight": torch.ones(3, dtype=torch.float16)})
+    new2, _ = make_ckpt(tmp_path / "new2", 2, extra={"c.weight": torch.ones(3, dtype=torch.bfloat16)})
+    with pytest.raises(SystemExit, match="c.weight: dtype F16 vs BF16"):
+        interpolate(old2, new2, 0.5, tmp_path / "o2")
+    assert not (tmp_path / "o2").exists()
