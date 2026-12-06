@@ -1,7 +1,8 @@
 /** What went wrong:
  *  - "validation" (422): the request is invalid and must be changed;
- *  - "unavailable" (503): the GPU ran out of memory, or the server is still starting or has --max-requests in flight
- *    (code OVERLOADED, with Retry-After); a retry later or on another server may succeed;
+ *  - "unavailable" (503): the GPU ran out of memory (code OUT_OF_MEMORY), an engine call stalled (ENGINE_STALLED), or
+ *    the server is still starting or has --max-requests in flight (code OVERLOADED, with Retry-After); `code` tells
+ *    them apart; a retry later or on another server may succeed;
  *  - "server" (500 and other statuses; 429, 502 and 504, from a proxy or a router in front or past basal-serve's
  *    --request-timeout, are retryable);
  *  - "timeout" / "network": no answer, or the response broke off (the request may or may not have run). */

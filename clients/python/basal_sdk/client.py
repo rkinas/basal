@@ -16,7 +16,8 @@ request fields ("facts", "lang", "think", "media", ...) are client defaults or k
 
 Errors follow the server's status codes, all a BasalError (a RuntimeError) with .status: InvalidRequest (422, change the
 request), OutOfMemory (503, the GPU ran out of memory), NotReady (an OutOfMemory: a 503 of a server still starting or
-with --max-requests in flight, or of a router with no replica ready), AuthError (a ServerError: 401 / 403, a missing,
+with --max-requests in flight, or of a router with no replica ready), EngineStalled (a ServerError: 503 ENGINE_STALLED,
+a hung engine call), AuthError (a ServerError: 401 / 403, a missing,
 wrong or not permitted API key) and ServerError (500 and any other status). The message is the server's error text (an
 OpenAI-style error: "<type>: <message>"), and .code its error code (basal-serve's INVALID_REQUEST, OVERLOADED,
 OUT_OF_MEMORY, ENGINE_STALLED, TIMEOUT or INTERNAL_ERROR; None without one), which tells the 503s apart. No answer at
@@ -256,6 +257,11 @@ class AuthError(ServerError):
     """401 / 403: the API key is missing, wrong, or not allowed this route (a ServerError, as these were before)."""
 
 
+class EngineStalled(ServerError):
+    """503 ENGINE_STALLED: an engine call of the server stalled (a hung GPU call); not an OutOfMemory, which every 503
+    was called. The same request may succeed on another server, or once this one is restarted (retried as any 503)."""
+
+
 class NotReady(OutOfMemory):
     """503 from a server still loading its model ({"status": "starting"}) or with --max-requests in flight (code
     OVERLOADED), or a router with no replica ready: the same request succeeds later. An OutOfMemory, as it was before,
@@ -406,7 +412,8 @@ def _error(r):
     if r.status_code in (401, 403):
         cls = AuthError
     elif r.status_code == 503:
-        cls = NotReady if starting else OutOfMemory
+        stalled = isinstance(data, dict) and data.get("code") == "ENGINE_STALLED"
+        cls = NotReady if starting else EngineStalled if stalled else OutOfMemory
     else:
         cls = {422: InvalidRequest}.get(r.status_code, ServerError)
     why = data.get("decision_rules_code") if isinstance(data, dict) else None

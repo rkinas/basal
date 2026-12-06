@@ -10,6 +10,8 @@ import time
 import httpx
 import pytest
 
+import basal_sdk
+
 from basal_sdk import client as C
 from basal_sdk import presets
 from basal_sdk.client import AsyncBasal, Basal
@@ -115,12 +117,21 @@ def test_a_5xx_and_a_reply_without_answers_still_fail_open():
         assert b.yes_no("s", "Late?")["noul"] == 0.9
 
 
-@pytest.mark.parametrize("code, cls", [("ENGINE_STALLED", C.OutOfMemory), ("OUT_OF_MEMORY", C.OutOfMemory),
+@pytest.mark.parametrize("code, cls", [("ENGINE_STALLED", C.EngineStalled), ("OUT_OF_MEMORY", C.OutOfMemory),
                                        ("OVERLOADED", C.NotReady)])
 def test_an_error_keeps_the_server_s_code(code, cls):
     with pytest.raises(cls) as e:
         sync([], status=503, body={"error": "no", "code": code}).yes_no("s", "Late?")
     assert e.value.code == code and e.value.status == 503
+
+
+def test_a_stalled_engine_is_not_called_out_of_memory():
+    """Every 503 raised OutOfMemory, a 503 ENGINE_STALLED too (a hung engine call, not a GPU out of memory). It now
+    raises EngineStalled, a ServerError, still retried as a 503."""
+    with pytest.raises(C.EngineStalled) as e:
+        sync([], status=503, body={"error": "an engine call stalled", "code": "ENGINE_STALLED"}).yes_no("s", "Late?")
+    assert not isinstance(e.value, C.OutOfMemory) and isinstance(e.value, C.ServerError) and C.retryable(e.value)
+    assert basal_sdk.EngineStalled is C.EngineStalled
 
 
 def test_an_error_without_a_code_has_none():

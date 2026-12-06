@@ -9,13 +9,14 @@ there basal.client, basal.presets and basal.adapters are these same modules.
 
 basal_sdk.client (Basal, AsyncBasal, the errors and question types), basal_sdk.presets (ready question sets, guard and
 route), basal_sdk.adapters (LangChain, LlamaIndex, CrewAI tools)."""
-from .client import (BUILTIN_RULE, AsyncBasal, AuthError, Basal, BasalError, Decision, InvalidRequest, NotReady,
-                     OutOfMemory, QuestionError, ServerError, act, choice, classify, complete, compress, decision_of,
+from .client import (BUILTIN_RULE, AsyncBasal, AuthError, Basal, BasalError, Decision, EngineStalled, InvalidRequest,
+                     NotReady, OutOfMemory, QuestionError, ServerError, act, choice, classify, complete, compress, decision_of,
                      extract, fails_open, media_type, multi, rank, retryable, score, tool, verify, yes_no)
 
 # basal-engine's: the two are released together (tests/test_versions.py)
 __version__ = "3.0.5"
-__all__ = ["BUILTIN_RULE", "AsyncBasal", "AuthError", "Basal", "BasalError", "Decision", "InvalidRequest", "NotReady",
+__all__ = ["BUILTIN_RULE", "AsyncBasal", "AuthError", "Basal", "BasalError", "Decision", "EngineStalled",
+           "InvalidRequest", "NotReady",
            "OutOfMemory", "QuestionError", "ServerError", "act", "choice", "classify", "complete", "compress",
            "decision_of", "extract", "fails_open", "media_type", "multi", "rank", "retryable", "score", "tool",
            "verify", "yes_no"]
