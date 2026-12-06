@@ -168,3 +168,62 @@ def test_a_decoders_not_implemented_error_is_a_422(monkeypatch):
 @pytest.mark.parametrize("fmt", ["JPEG", "PNG", "WEBP", "GIF", "BMP", "TIFF"])
 def test_the_listed_image_formats_are_read(fmt):
     assert media._image(_saved(fmt), 0).size == (8, 8)
+
+
+def _clip(fmt, subtype=None, x=None, sr=16000):
+    np = pytest.importorskip("numpy")
+    sf = pytest.importorskip("soundfile")
+    x = (np.sin(np.arange(1600) / 10) * 0.3).astype("float32") if x is None else x
+    buf = io.BytesIO()
+    try:
+        sf.write(buf, x, sr, format=fmt, subtype=subtype)
+    except (RuntimeError, TypeError, ValueError) as e:  # (a libsndfile without that writer)
+        pytest.skip(f"libsndfile cannot write {fmt} here: {e}")
+    return buf.getvalue()
+
+
+ID3 = b"ID3\x04\x00\x00\x00\x00\x00\x10" + b"\x00" * 16  # an empty ID3v2 tag, which libsndfile skips
+
+
+@pytest.mark.parametrize("fmt,subtype", [("AIFF", "PCM_16"), ("AU", "PCM_16"), ("CAF", "PCM_16"), ("W64", "PCM_16"),
+                                         ("RF64", "PCM_16"), ("NIST", "PCM_16"), ("IRCAM", "PCM_16"),
+                                         ("VOC", "PCM_16"), ("SVX", "PCM_16"), ("PAF", "PCM_16")])
+def test_audio_containers_beyond_wav_flac_ogg_mp3_are_refused_before_libsndfile(fmt, subtype, monkeypatch):
+    """libsndfile parsed every container it knows from the request's bytes; only WAV, FLAC, OGG and MP3 reach it."""
+    import soundfile as sf
+    raw = _clip(fmt, subtype)
+    monkeypatch.setattr(sf, "SoundFile", lambda *a, **k: pytest.fail("libsndfile opened the bytes"))
+    with pytest.raises(ValueError, match=r"media 0: not readable audio \(WAV, FLAC, OGG or MP3\)$"):
+        media._audio(raw, 0, 30.0)
+
+
+@pytest.mark.parametrize("fmt", ["AIFF", "AU"])
+def test_another_container_behind_an_id3_tag_is_refused_before_its_samples_are_read(fmt, frames_read):
+    with pytest.raises(ValueError, match=f"media 0: {fmt} audio; send WAV, FLAC, OGG or MP3"):
+        media._audio(ID3 + _clip(fmt, "PCM_16"), 0, 30.0)
+    assert frames_read == []
+
+
+@pytest.mark.parametrize("fmt,subtype,tag", [("WAV", "PCM_16", b""), ("WAV", "FLOAT", b""), ("WAVEX", "PCM_24", b""),
+                                             ("FLAC", None, b""), ("FLAC", None, ID3), ("OGG", "VORBIS", b""),
+                                             ("MP3", None, b""), ("MP3", None, ID3)])
+def test_the_listed_audio_containers_are_read(fmt, subtype, tag):
+    assert len(media._audio(tag + _clip(fmt, subtype), 0, 30.0)) > 0
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf"), 1e37])
+def test_audio_with_nan_infinite_or_huge_samples_is_refused(bad):
+    """One NaN sample spread through the resampling and into Gemma 4's audio features; a sine of amplitude 1e37
+    overflows them."""
+    np = pytest.importorskip("numpy")
+    x = (np.sin(np.arange(4410) / 10) * 0.3).astype("float32")
+    x[100] = bad
+    with pytest.raises(ValueError, match="media 0: audio with NaN, infinite or larger than 2\\^32 samples"):
+        media._audio(_clip("WAV", "FLOAT", x, 44100), 0, 30.0)
+
+
+def test_float_audio_out_of_minus_one_to_one_is_still_read_as_before():
+    """Integer PCM values written as floats (a usual mistake) are taken, unchanged."""
+    np = pytest.importorskip("numpy")
+    x = (np.sin(np.arange(1600) / 10) * 32767).astype("float32")
+    assert np.array_equal(media._audio(_clip("WAV", "FLOAT", x), 0, 30.0), x)

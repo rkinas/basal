@@ -11,7 +11,8 @@ multi-page file is refused; an MPO phone photo is read as its photo), turned as 
 at most MAX_SIDE px a side, a transparent one composited onto white, then converted to RGB (a 16-bit grey one by
 the high byte of each pixel, as Pillow reads 16-bit colour; a 32-bit integer or float one stretched from its own
 value range); "detail" sets the image's soft tokens (default 280, high 1,120).
-Audio: WAV, FLAC, OGG or MP3 (libsndfile) at a sample rate from MIN_RATE to MAX_RATE Hz, mixed to mono and resampled
+Audio: WAV, FLAC, OGG or MP3 (libsndfile; 3.0.5: not its other containers, such as AIFF or AU; no NaN, infinite or
+larger than MAX_AMPLITUDE sample) at a sample rate from MIN_RATE to MAX_RATE Hz, mixed to mono and resampled
 to 16 kHz (a rate whose ratio to 16 kHz does not reduce to a denominator of at most MAX_DOWN, such as 44,101 Hz, by the
 nearest ratio that does: within 0.003 %; the usual rates exactly, as before); at most the model's audio window
 (Gemma 4: 750 tokens x 40 ms = 30 s). One request holds at most MAX_ITEMS items of at most MAX_BYTES each; an image
@@ -35,6 +36,9 @@ MAX_DOWN = 16384  # the largest denominator of the resampling ratio: its filter 
 # prime rate of 2 MHz, as an exact ratio, built a 320 MB filter for a clip of 1,000 frames; 383,987 Hz, 400 MB)
 IMAGE_FORMATS = ("JPEG", "MPO", "PNG", "WEBP", "GIF", "BMP", "TIFF", "AVIF", "HEIF")  # those of them Pillow has
 DETAIL = {"default": 280, "high": 1120}
+AUDIO_FORMATS = ("WAV", "WAVEX", "FLAC", "OGG", "MP3")  # libsndfile's names (WAVEX: a WAV in its extensible layout)
+MAX_AMPLITUDE = 2.0 ** 32  # a larger sample is refused: above any integer PCM sample written as a float (2^31), far
+# below where Gemma 4's audio features stop being finite (a sine of amplitude 1e37 overflows them; 1e36 does not)
 
 
 def kinds_of(config):
@@ -132,18 +136,30 @@ def _image(raw, n):
         raise ValueError(f"media {n}: not a readable image ({type(e).__name__})") from None
 
 
+def _audio_magic(raw):
+    """Whether the bytes begin as WAV, FLAC, OGG or MP3, or with the ID3 tag libsndfile skips: libsndfile reads many
+    more containers (AIFF, AU, CAF, NIST, ...), and only these four reach its parsers."""
+    return ((raw[:4] in (b"RIFF", b"RIFX") and raw[8:12] == b"WAVE") or raw[:4] in (b"fLaC", b"OggS")
+            or raw[:3] == b"ID3" or (len(raw) > 1 and raw[0] == 0xFF and raw[1] & 0xE0 == 0xE0))  # (an MPEG frame)
+
+
 def _audio(raw, n, max_seconds):
     import numpy as np
     import soundfile as sf
+    if not _audio_magic(raw):
+        raise ValueError(f"media {n}: not readable audio (WAV, FLAC, OGG or MP3)")
     try:
         with sf.SoundFile(io.BytesIO(raw)) as f:
-            sr, channels, frames = f.samplerate, f.channels, f.frames
+            sr, channels, frames, fmt = f.samplerate, f.channels, f.frames, f.format
             limit = MAX_AUDIO_SAMPLES // max(channels, 1)  # the most frames of MAX_AUDIO_SAMPLES samples
             window = int((max_seconds + 1e-6) * sr) if max_seconds else None  # the most frames in the window
             keep = limit if window is None else min(limit, window)
-            x = f.read(keep + 1, dtype="float32", always_2d=True)  # one frame more shows the clip is longer
+            # one frame more shows the clip is longer; another container behind an ID3 tag: its data is not read
+            x = f.read(keep + 1, dtype="float32", always_2d=True) if fmt in AUDIO_FORMATS else None
     except (RuntimeError, TypeError, ValueError) as e:  # soundfile's LibsndfileError is a RuntimeError
         raise ValueError(f"media {n}: not readable audio (WAV, FLAC, OGG or MP3; {type(e).__name__})") from None
+    if x is None:
+        raise ValueError(f"media {n}: {fmt} audio; send WAV, FLAC, OGG or MP3")
     if not MIN_RATE <= sr <= MAX_RATE:  # (before any division or filter by it)
         raise ValueError(f"media {n}: a sample rate of {sr} Hz; send audio at {MIN_RATE:,} to {MAX_RATE:,} Hz")
     if x.shape[0] == 0:
@@ -154,6 +170,9 @@ def _audio(raw, n, max_seconds):
     if x.shape[0] > limit:
         raise ValueError(f"media {n}: {seconds:.1f} s of audio in {channels} channels, more than "
                          f"{MAX_AUDIO_SAMPLES:,} samples")
+    if not (-MAX_AMPLITUDE <= float(x.min()) and float(x.max()) <= MAX_AMPLITUDE):  # (NaN: both NaN) a NaN spread
+        # through the resampling and into the model's audio features
+        raise ValueError(f"media {n}: audio with NaN, infinite or larger than 2^32 samples (float audio is -1..1)")
     x = x.mean(axis=1)
     if sr != SAMPLE_RATE:
         from scipy.signal import resample_poly
