@@ -682,3 +682,41 @@ def test_mlx_activation_check_reads_the_text_config_of_each_architecture(tmp_pat
     assert refused({"model_type": "phi3", "hidden_act": "gelu"}) is None
     (tmp_path / "config.json").write_text("{")
     assert mlx_activation_refused(tmp_path) is None  # (an unreadable config: mlx-lm's own loader reports it)
+
+
+@pytest.mark.parametrize("quant", [False, True])
+def test_metal_start_up_holds_one_layers_merged_copy_at_a_time(quant):
+    """MLXMetalForward builds each layer's merged Q/K/V and gate/up arrays and points the original modules at views
+    inside them before it builds the next layer, and returns the freed originals to the system: start-up adds at most
+    about one layer's merged arrays to MLX's memory, not every layer's (8 layers here: 8 times as much before)."""
+    mx = pytest.importorskip("mlx.core")
+    nn = pytest.importorskip("mlx.nn")
+    import gc
+
+    from mlx_lm.models import llama
+
+    from basal.mlx_metal import MLXMetalForward
+
+    mx.random.seed(0)
+    lm = llama.Model(llama.ModelArgs(model_type="llama", hidden_size=512, intermediate_size=1536, num_hidden_layers=8,
+                                     num_attention_heads=8, num_key_value_heads=2, head_dim=64, rms_norm_eps=1e-5,
+                                     vocab_size=64, rope_theta=1e6, attention_bias=True, mlp_bias=True,
+                                     tie_word_embeddings=False, max_position_embeddings=256))
+    if quant:
+        nn.quantize(lm, group_size=64, bits=8, class_predicate=lambda p, m: isinstance(m, nn.Linear)
+                    and p.startswith("model.layers."))
+    mx.eval(lm.parameters())
+    a, mlp = lm.model.layers[0].self_attn, lm.model.layers[0].mlp
+    merged = sum(v.nbytes for m in (a.q_proj, a.k_proj, a.v_proj, mlp.gate_proj, mlp.up_proj)
+                 for v in m.parameters().values())  # one layer's merged arrays (the same bytes as its originals)
+    gc.collect()
+    mx.synchronize()
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    before = mx.get_active_memory()
+    fwd = MLXMetalForward.build(lm)
+    mx.synchronize()
+    assert fwd is not None and fwd.describe().endswith("qkv=merged, kv=merged, gate/up=merged)")
+    assert mx.get_peak_memory() - before < 2 * merged
+    assert mx.get_active_memory() - before < merged / 4  # (the originals are views: nothing is held twice afterwards)
+    assert mx.get_cache_memory() < merged / 4

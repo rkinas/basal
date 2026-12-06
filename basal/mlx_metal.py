@@ -156,28 +156,32 @@ class MLXMetalForward:
         self.m = lm.model
         n = len(self.m.layers)
         self.last = n - 1
-        self.layers = [_MetalLayer(layer, is_last=(i == self.last)) for i, layer in enumerate(self.m.layers)]
+        # Each layer's merged projections are built, and its original modules pointed at views inside them, before the
+        # next layer is built: start-up holds the original and the merged arrays of one layer at a time, not of every
+        # layer (the merged arrays, and so the answers, are the same either way). The freed originals are returned to
+        # the system at once instead of filling MLX's buffer cache, whose buffers the merged arrays cannot reuse.
+        self.layers = []
+        for i, layer in enumerate(self.m.layers):
+            self.layers.append(_MetalLayer(layer, is_last=(i == self.last)))
+            self._release_unmerged(layer, self.layers[-1])
+            mx.clear_cache()
         self.norm_w = self.m.norm.weight
         self.norm_eps = float(self.m.norm.eps)
         self.D = self.layers[0].D
-        # Free separate arrays on the original modules by pointing them to views when merged
-        # (matches mlx_forward.py memory neutrality while keeping lm.model attributes valid).
-        self._release_unmerged()
 
-    def _release_unmerged(self):
-        for i, (orig, ml) in enumerate(zip(self.m.layers, self.layers)):
-            if ml.qkv_proj is not None:
-                a = orig.self_attn
-                mods = [a.q_proj, a.k_proj, a.v_proj]
-                self._alias_views(mods, ml.qkv_proj)
-            elif ml.kv_proj is not None:
-                a = orig.self_attn
-                mods = [a.k_proj, a.v_proj]
-                self._alias_views(mods, ml.kv_proj)
-            if ml.gu_proj is not None:
-                mods = [orig.mlp.gate_proj, orig.mlp.up_proj]
-                self._alias_views(mods, ml.gu_proj)
-                ml.bind_gu_views(orig.mlp.gate_proj, orig.mlp.up_proj)
+    def _release_unmerged(self, orig, ml):
+        """Free the separate arrays of the original modules of one layer by pointing them at views inside its merged
+        arrays (as mlx_forward.py does: once built, the merged arrays take no extra memory, and the lm.model attributes
+        stay valid)."""
+        if ml.qkv_proj is not None:
+            a = orig.self_attn
+            self._alias_views([a.q_proj, a.k_proj, a.v_proj], ml.qkv_proj)
+        elif ml.kv_proj is not None:
+            a = orig.self_attn
+            self._alias_views([a.k_proj, a.v_proj], ml.kv_proj)
+        if ml.gu_proj is not None:
+            self._alias_views([orig.mlp.gate_proj, orig.mlp.up_proj], ml.gu_proj)
+            ml.bind_gu_views(orig.mlp.gate_proj, orig.mlp.up_proj)
 
     @staticmethod
     def _alias_views(mods, merged: _NoBiasLinear):
