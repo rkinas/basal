@@ -143,6 +143,12 @@ The shipped files were fitted with the same steps:
    errors at 0.3% certified a 1% target in 69% of 200 runs with the estimated *ρ*, and in none now. Certifying such a
    task takes more labelled documents, not more claims per document. The report gives `design_effect` and, for
    information, the estimated `icc` per type and task (`icc_use`: reported only, not used by the bound).
+   **Certificates on grouped data therefore assume that the errors within a group are fully correlated.** If the
+   errors of your decisions are independent within a group, give them groups of their own: leave out a `group` that
+   joins several lines, and give each question of a line its own `group` (by default the questions of a line share
+   its group, its `id` or its line number). The fields of one extract question always share their question's group.
+   A decision with a group of its own can also fall on the other side of the FIT / CERT split from the rest of its
+   document.
    Each certificate is one test of one question type at one target error: its 95% holds for that type and target,
    which is what a request's `max_error` on a question of that type relies on. It is not a joint statement over all
    types and targets at once (with three types and two targets, the chance that at least one of the six is wrong can
