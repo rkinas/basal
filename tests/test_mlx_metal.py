@@ -939,3 +939,76 @@ def test_metal_forward_does_not_serve_query_heads_that_are_not_a_multiple_of_kv_
     with pytest.raises(ValueError, match="multiple of n_kv_heads"):
         be.run_shared(_groups(random.Random(0), (500, 50, 2), (500, 50, 2)))
 
+
+def test_metal_serving_routes_packs_by_length_and_never_takes_the_hybrid_path(tmp_path, monkeypatch):
+    """--mlx-forward metal in serving: a pack of up to 1,024 tokens runs MLX's attention with a block mask (no
+    mask-free kernel); a pack of 1,025-2,048 tokens of two groups runs flat_soam_attn; one group of more than 1,024
+    tokens runs the prefix-KV path (MLXBackend._group). suffix_soam_attn, the single-group hybrid, is never reached
+    from serving: it is for direct callers."""
+    import random
+
+    pytest.importorskip("mlx.core")
+    from basal import mlx_attn_kernels as ma
+
+    _tiny_llama(tmp_path, H=12, Hkv=2, D=64)
+    be = _stub(tmp_path, forward="metal")
+    be.max_rows = 16
+    calls = []
+    for name in ("flat_soam_attn", "suffix_soam_attn", "past_kv_attn"):
+        monkeypatch.setattr(ma, name, (lambda f, n: lambda *a, **k: (calls.append(n), f(*a, **k))[1])(
+            getattr(ma, name), name))
+    rnd = random.Random(0)
+    for shapes, want in ((((300, 20, 3),), set()),                            # one row of 360 tokens
+                         (((500, 50, 2), (500, 50, 2)), {"flat_soam_attn"}),  # one pack of 1,200 tokens
+                         (((1100, 10, 3),), {"past_kv_attn"})):               # one group of 1,130 tokens
+        calls.clear()
+        out = be.run_shared(_groups(rnd, *shapes))
+        assert [len(g) for g in out] == [n for _, _, n in shapes]
+        assert set(calls) == want, (shapes, calls)
+
+
+def test_metal_docstrings_say_which_packed_rows_use_a_block_mask():
+    """The docstrings said every packed row runs with "zero dense mask" and listed the single-group hybrid among the
+    served paths: they now say which rows use a block mask, and that the hybrid serves direct callers only (the
+    routing is pinned by test_metal_serving_routes_packs_by_length_and_never_takes_the_hybrid_path)."""
+    pytest.importorskip("mlx.core")
+    from basal import mlx_metal
+
+    packed = " ".join(MLXBackend._packed.__doc__.split())
+    assert "block mask" in packed and "zero dense mask" not in packed
+    module = " ".join(mlx_metal.__doc__.split())
+    assert "block mask" in module and "for direct callers only" in module
+
+
+def test_metal_state_cache_recomputes_a_state_cached_at_other_bits(tmp_path):
+    """--mlx-forward metal, 8-bit weights, the state cache: a state cached by a request of another row count (three
+    questions, then one) is computed afresh for the second request when the probed kernels give its rows other bits
+    (MLXBackend._state), and both entries are kept. So an answer does not depend on which request cached the state
+    first: on basal-2.0-mini-MLX-8bit, continuing the other request's entry instead moved answers by up to 0.026."""
+    import random
+
+    pytest.importorskip("mlx.core")
+    _tiny_llama(tmp_path, H=12, Hkv=2, D=64)
+    rnd = random.Random(0)
+    st = [rnd.randrange(3, 64) for _ in range(200)]
+    qa, qb = [[5, 6, 10, 11], [5, 6, 11, 10], [7, 8, 9, 10]], [[9, 9, 10, 12, 13, 14, 15]]
+    la, lb = [[10, 11]] * 3, [[10, 11]]
+    cold = _stub(tmp_path, quant="q8", forward="metal", state_cache_gb=0.25).run_shared(
+        [([st + x for x in qb], lb, len(st))])[0]
+    be = _stub(tmp_path, quant="q8", forward="metal", state_cache_gb=0.25)
+    be.run_shared([([st + x for x in qa], la, len(st))])
+    got = be.run_shared([([st + x for x in qb], lb, len(st))])[0]
+    stats = be.state_cache.stats()
+    assert (stats["entries"], stats["hits"]) == (2, 0)
+    assert got == cold
+
+
+def test_metal_row_kernels_compute_global_offsets_in_64_bits():
+    """A static check of the kernel sources: each row kernel computes its global-memory offsets in 64 bits (ulong),
+    so a tensor of 2^32 elements or more is not indexed modulo 2^32. A runtime test would need a tensor of at least
+    8 GiB in bf16."""
+    pytest.importorskip("mlx.core")
+    from basal import mlx_kernels as mk
+
+    for name in ("_ADD_RMSNORM_SRC", "_SWIGLU_SRC", "_SWIGLU_SEP_SRC", "_QKV_ROPE_SRC", "_KV_ROPE_SRC", "_Q_ROPE_SRC"):
+        assert "ulong" in getattr(mk, name), name

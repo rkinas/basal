@@ -75,6 +75,9 @@ def test_mlx_adapter_scale_ignores_alpha_as_mlx_lm_does_since_0_15(tmp_path):
     cfg["lora_parameters"]["alpha"] = 16
     (p / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
     assert adapter_module.read(p).scale == 10.0
+    serving = " ".join((Path(__file__).parents[1] / "docs" / "SERVING.md").read_text(encoding="utf-8").split())
+    assert "mlx-lm 0.14 and earlier" in serving and "`scale × alpha / rank`" in serving
+    assert "scale * alpha / rank" in " ".join(adapter_module.__doc__.split())
 
 
 def bf16_llama(path, **save):
