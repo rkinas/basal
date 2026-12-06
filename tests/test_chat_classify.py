@@ -151,6 +151,50 @@ def test_a_user_message_with_two_numbered_lists_is_refused():
     assert list(crit) == ["1", "2"]  # (one list: read as before)
 
 
+# The list item pattern before its text was matched greedily and stripped in lists() (same items, quadratic cost).
+OLD_ITEM = re.compile(r"^\s*(?:\[(\d{1,3})\]|\(?(\d{1,3})\s*[.):\-–]|(\d{1,3})\s*=)\s*(\S.*?)\s*$")
+
+
+def _item(pattern, line, strip):
+    m = pattern.match(line)
+    return m and (m.groups()[:3], m.group(4).rstrip() if strip else m.group(4))
+
+
+def test_a_list_item_reads_as_before():
+    """Every line gives the same number and text as before, also with any trailing whitespace (every character that
+    re's \\s matches is one str.rstrip strips)."""
+    import random
+    rnd = random.Random(0)
+    spaces = [c for c in map(chr, range(0x3000 + 1)) if re.match(r"\s", c)] + ["　", "\r"]
+    assert all(c.isspace() for c in spaces)
+    alphabet = list("0123 .):-–=[]()abZ\t\r") + ["10", "255", "1000", " ", " ", "　", "  "]
+    lines = ["".join(rnd.choice(alphabet) for _ in range(rnd.randint(0, 24))) for _ in range(30_000)]
+    lines += [f"{n}{sep}{t}{tail}" for n in ("1", "(2", "[3]", "12", "0") for sep in (".", ")", ":", " -", " –", " =", "")
+              for t in ("cat", "a b", "x  y", "") for tail in ("", " ", "\t", "\r", "  ", "　")]
+    lines += [f"1. a{c}b{c}" for c in spaces]
+    for line in lines:
+        assert _item(chat.ITEM, line, True) == _item(OLD_ITEM, line, False), repr(line)
+
+
+@pytest.mark.parametrize("line", ["1. a{}b", "1. a{}", "1.{}b", "{}1. a"])
+def test_a_long_list_line_is_read_in_linear_time(line):
+    """A list line with a long run of spaces is read in linear time (16 x the line, far less than 16 x 16 x the time;
+    a run of 20 000 spaces took 0.7 s before, up to three times per message, with the event loop held)."""
+    import time
+
+    def best(text, reps):
+        out = float("inf")
+        for _ in range(reps):
+            t = time.perf_counter()
+            chat.lists(text + "\n2. b")
+            out = min(out, time.perf_counter() - t)
+        return out
+    small, large = (line.format(" " * n) for n in (2_500, 40_000))
+    best(small, 1)
+    ratio = best(large, 2) / max(best(small, 5), 1e-4)
+    assert ratio < 64, f"{line!r}: 16 x the line took {ratio:.0f} x as long"
+
+
 def test_n_null_is_the_default():
     r = post(server(), chat_body(n=None))
     assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "1"

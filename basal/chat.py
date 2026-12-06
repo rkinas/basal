@@ -28,7 +28,9 @@ import uuid
 
 from .decisions import DecisionsError
 
-ITEM = re.compile(r"^\s*(?:\[(\d{1,3})\]|\(?(\d{1,3})\s*[.):\-–]|(\d{1,3})\s*=)\s*(\S.*?)\s*$")
+# The item's text runs to the end of the line, and lists() strips its trailing whitespace. A lazy match followed by
+# \s*$ rescanned the rest of the line from every character (quadratic in a long run of spaces).
+ITEM = re.compile(r"^\s*(?:\[(\d{1,3})\]|\(?(\d{1,3})\s*[.):\-–]|(\d{1,3})\s*=)\s*(\S.*)$")
 NONE_WORDS = (r"(?<!\w)(?:none|nothing|neither|others?|not\s+(?:listed|any)|no\s+\w+\s+(?:fits?|applies|matches)"
               r"|żaden|żadn(?:a|e|y|ej|ego|ych|ym|ą)|nic|brak(?:u)?|inn(?:a|e|y|i|ej|ego|ych|ym|ą))(?!\w)")
 # (whole words: "other" is no part of "mother", "inn" of "beginning"; the Polish words by their forms, so "brake" and
@@ -69,12 +71,13 @@ def lists(text):
             continue
         m = ITEM.match(line)
         n = int(next(g for g in m.groups()[:3] if g is not None)) if m else None
+        item = m.group(4).rstrip() if m else None
         if m and run and (n == run[-1][1] + 1 or n == 0 and all(k for _, k, _ in run)):
-            run.append((i, n, m.group(4)))
+            run.append((i, n, item))
             continue
         if sum(1 for _, k, _ in run if k) >= 2:
             out.append(run)
-        run = [(i, n, m.group(4))] if m and n in (0, 1) else []
+        run = [(i, n, item)] if m and n in (0, 1) else []
     return out
 
 
@@ -128,8 +131,9 @@ def to_systemone(body, max_options=255):
     opts, zero, rest = options(instr)
     where_opts = "system"
     if opts is None:  # (the user message's list: the only one it holds, which the text to classify might be)
-        if len(lists(state)) > 1:
-            raise DecisionsError(f"the user message holds {len(lists(state))} numbered lists, and which one is the "
+        found = len(lists(state))
+        if found > 1:
+            raise DecisionsError(f"the user message holds {found} numbered lists, and which one is the "
                                  "options is not clear: put the options in a system message (a numbered list in the "
                                  "text to classify is then never read as options)", "messages")
         opts, zero, rest = options(state)
