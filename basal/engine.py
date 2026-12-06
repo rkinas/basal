@@ -5006,14 +5006,25 @@ class MLXBackend(Capable):
             if self.fwd is None:
                 from .mlx_forward import MLXForward
                 self.fwd = MLXForward.build(self.lm)
+                print("basal: --mlx-forward metal runs Llama / Bielik decoders without sliding windows, with a static RoPE "
+                      "(default, linear, llama3) over whole heads of size 64 or 128; this model runs "
+                      f"{'--mlx-forward basal' if self.fwd is not None else 'the mlx-lm forward'} instead", flush=True)
         self.forward = (f"metal ({self.fwd.describe()})" if self._metal else
                         f"basal ({self.fwd.describe()})" if self.fwd else "mlx-lm")
         self.packed = (bool(packed) or self._metal) and (self._metal or self._position_rope())
-        self.two_way = model_two_way(md) if forward == "metal" else None
+        # Read on every forward: a two-way model on a forward that cannot read it two-way is refused below, not read
+        # one way (the server refuses it as well; basal-bench and library use reach this check only).
+        self.two_way = model_two_way(md)
         if self.two_way:
             if model_prefix_bidir(md):
                 raise SystemExit(f"{md}: prefix-bidirectional / dual reading (basal.json \"prefix_bidir\") is not "
                                  "supported on --mode mlx in this version")
+            from .llama_graph import bidir_layers_of
+            bidir = bidir_layers_of(md)
+            if bidir is not None and not set(range(len(self.lm.model.layers))) <= set(bidir):
+                # The Metal forward reads every layer two-way.
+                raise SystemExit(f"{md}: two-way reading in some layers only (basal.json \"bidir_layers\") is not "
+                                 "supported on --mode mlx; serve this model with --mode fast --llama-graph on (NVIDIA)")
             if self.state_cache is not None:
                 raise SystemExit(f"{md}: --state-cache-gb and --prefix-cache are not supported with two-way reading")
             if not self._metal:

@@ -403,10 +403,11 @@ def test_mlx_metal_two_way_long_unmasked_mixed_and_q8(tmp_path):
     assert max(abs(x - y) for x, y in zip(ref_tw[0], got_q8[0])) < 0.05
 
 
-def test_mlx_two_way_server_and_backend_guards(tmp_path):
+def test_mlx_two_way_server_and_backend_guards(tmp_path, capsys):
     """server.two_way_refused allows --mode mlx only with --mlx-forward metal (and still refuses SOAM / caches);
-    MLXBackend raises clean SystemExit for unsupported two-way configs under metal while keeping mlx-lm/basal
-    backward-compatible for basal-bench --modes mlx."""
+    MLXBackend raises clean SystemExit for unsupported two-way configs, on every forward: the mlx-lm and basal
+    forwards would read a two-way model one way (basal-bench --modes mlx and library use, which the server's check
+    does not cover)."""
     import argparse
     import json
     from basal.server import add_engine_args, two_way_refused
@@ -424,9 +425,12 @@ def test_mlx_two_way_server_and_backend_guards(tmp_path):
     (tmp_path / "basal.json").write_text(json.dumps({"two_way": True}))
     with pytest.raises(SystemExit, match="--mlx-forward metal"):
         _stub(tmp_path, forward="metal")
-    # Non-metal MLXBackend stays backward-compatible (e.g. basal-bench --modes mlx)
-    be_old = _stub(tmp_path, forward="mlx-lm")
-    assert be_old.two_way is None
+    # the start-up said that the Metal forward does not run this model, and which forward does
+    assert "this model runs --mlx-forward basal instead" in capsys.readouterr().out
+    # the other forwards cannot read it two-way: refused, not read one way
+    for fwd in ("mlx-lm", "basal"):
+        with pytest.raises(SystemExit, match="--mlx-forward metal"):
+            _stub(tmp_path, forward=fwd)
 
     # Supported model with state_cache under --mlx-forward metal -> clean SystemExit
     d64 = tmp_path / "d64"
@@ -435,6 +439,20 @@ def test_mlx_two_way_server_and_backend_guards(tmp_path):
     (d64 / "basal.json").write_text(json.dumps({"two_way": True}))
     with pytest.raises(SystemExit, match="--state-cache-gb"):
         _stub(d64, forward="metal", state_cache_gb=0.25)
+    for fwd in ("mlx-lm", "basal"):
+        with pytest.raises(SystemExit, match="--mlx-forward metal"):
+            _stub(d64, forward=fwd)
+    assert "this model runs" not in capsys.readouterr().out  # (the Metal forward runs head size 64)
+
+    # two-way in some layers only (basal.json "bidir_layers"): the Metal forward reads every layer two-way, so it is
+    # refused (on every forward); a list of every layer is the default and is served
+    (d64 / "basal.json").write_text(json.dumps({"two_way": True, "bidir_layers": [1]}))
+    for fwd in ("metal", "basal"):
+        with pytest.raises(SystemExit, match="bidir_layers"):
+            _stub(d64, forward=fwd)
+    (d64 / "basal.json").write_text(json.dumps({"two_way": True, "bidir_layers": [0, 1]}))
+    be = _stub(d64, forward="metal")
+    assert be._metal and be.two_way
 
 
 @pytest.mark.parametrize("dtype, tol", [(torch.float32, 1e-5), (torch.bfloat16, 5e-3)])
