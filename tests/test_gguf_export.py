@@ -105,7 +105,8 @@ def test_cli_repair_downloads_only_the_tokenizer_and_basal_json(tmp_path, monkey
     monkeypatch.setattr("huggingface_hub.snapshot_download", lambda r, **kw: calls.append((r, kw)) or str(tmp_path))
     main(["Remek/never-downloaded-GGUF", str(tmp_path / "fixed.gguf"), "--gguf", str(raw), "--revision", "v1"])
     assert calls == [("Remek/never-downloaded-GGUF",
-                      {"revision": "v1", "allow_patterns": ["tokenizer.json", "basal.json"]})]  # basal.json: two_way
+                      {"revision": "v1", "allow_patterns": ["tokenizer.json", "basal.json", "varloop.json"]})]
+    # (basal.json: two_way; varloop.json: a looped model is refused)
 
 
 @pytest.mark.parametrize("two_way", [True, {"max_prompt": 2048}])
@@ -366,7 +367,7 @@ def test_cli_systemone_reads_the_model_files_and_writes_the_keys(tmp_path, monke
                         lambda d, cal=None: (dict(SYSTEMONE), Path(d) / "CALIBRATION.llamacpp.json"))
     main(["Remek/basal-tiny-GGUF", str(tmp_path / "s1.gguf"), "--gguf", str(raw), "--systemone"])
     assert calls[0]["allow_patterns"] == ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
-                                          "chat_template.jinja", "basal.json", "CALIBRATION*.json"]
+                                          "chat_template.jinja", "basal.json", "CALIBRATION*.json", "varloop.json"]
     assert gguf.GGUFReader(tmp_path / "s1.gguf").fields["llama.decision.type"].contents() == "openjev"
     assert "temperatures from CALIBRATION.llamacpp.json" in capsys.readouterr().out
     with pytest.raises(SystemExit) as e:

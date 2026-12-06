@@ -95,6 +95,16 @@ class Evidence:
     def __init__(self, model_dir, model, tok, fmt=1, lock=None):
         p = Path(model_dir) / "evidence_head.pt"
         self.available = p.exists()
+        if self.available:  # spans reads the plain causal forward's final-layer states (self.model.model)
+            from .derive import reading_refused, varloop_refused
+            how = reading_refused(model_dir)
+            why = varloop_refused(model_dir, model_dir, "its evidence head (evidence_head.pt)",
+                                  "is read on the plain forward, one pass of every layer, and would point at spans "
+                                  "from its base model's states. Remove evidence_head.pt to serve it without evidence")
+            if why or how:
+                raise ValueError(why or f"{model_dir}: {how}; its evidence head (evidence_head.pt) is read on the "
+                                        "plain causal forward and would point at spans from another reading than the "
+                                        "served one. Remove evidence_head.pt to serve it without evidence")
         self.model, self.tok, self.fmt, self.lock = model, tok, fmt, lock or threading.Lock()
         if self.available:
             dev = next(model.parameters()).device

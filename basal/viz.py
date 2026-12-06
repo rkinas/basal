@@ -24,7 +24,8 @@ from pathlib import Path
 
 import torch
 
-from .engine import EagerBackend, default_device
+from . import derive
+from .engine import EagerBackend, default_device, resolve
 from .facts import inject as inject_facts
 from .gemma4 import is_gemma4, text_model
 from .jsonl import read_lines
@@ -153,11 +154,27 @@ def packing(toks):
     return dict(prefix=prefix, tails=[len(t) - prefix for t in toks], separate=sum(map(len, toks)))
 
 
+def viz_refused(model_dir, given):
+    """Why the page cannot explain a model, or None. Its lens (torch_lens, mlx_lens) and the per-order probabilities
+    shown are those of the plain causal forward, one pass of every layer and one prompt at a time: a looped model
+    (varloop.json) would show its base model without the loop, and a model read two-way, with isolated options or its
+    state prefix both ways (derive.reading_refused) another reading than the served one."""
+    why = derive.varloop_refused(model_dir, given, "basal-viz", "reads its layers with the plain forward, one pass of "
+                                 "every layer, and would show its base model's reading, not the served one. Ask "
+                                 "basal-serve for its answers")
+    how = derive.reading_refused(model_dir)
+    return why or how and (f"{given}: {how}; basal-viz reads its layers with the plain causal forward, one prompt at a "
+                           "time, and would show another reading than the served one. Ask basal-serve for its answers")
+
+
 class Explainer:
     mlx = False  # --mode mlx / mlx-q8: the MLX engine's layers (mlx_lens), else the PyTorch model's (torch_lens)
 
     def __init__(self, a):
         mode = getattr(a, "mode", None)
+        why = viz_refused(resolve(a.model, getattr(a, "revision", None), metadata_only=True), a.model)  # (no weights)
+        if why:
+            raise SystemExit(why)
         if mode in MLX_MODES:  # the MLX engine of basal-serve: the page reads its layers
             if a.device:
                 raise SystemExit(f"--device is for the PyTorch modes; --mode {mode} runs on the Mac's GPU")

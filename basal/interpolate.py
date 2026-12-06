@@ -237,6 +237,14 @@ def save_streamed(path, specs, produce, metadata):
             f.write(t.contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
 
 
+def looped_refused(model_dir, given):
+    """Why a looped model (varloop.json) is not interpolated (derive.varloop_refused), None for any other."""
+    return derive.varloop_refused(
+        model_dir, given, "basal-interpolate", "mixes the weights of plain checkpoints: the loop's own files "
+        "(varloop_gates.safetensors and the rest) would be mixed as weights or left out, and the merged folder would "
+        "not load as a looped model. Looped models are not interpolated in this version")
+
+
 def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference=False):
     """Writes the merged checkpoint to out (a new or empty directory) and returns its path."""
     import torch
@@ -246,6 +254,9 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
         raise SystemExit(f"alpha {alpha} outside [0, 1]")
     old, new, out = Path(old), Path(new), Path(out)
     meta_from = Path(meta_from or new)
+    for m in (old, new, meta_from):
+        if why := looped_refused(m, m):
+            raise SystemExit(why)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise SystemExit(f"{out} exists and is not empty; remove it or choose another --out")
     a, b, specs = check_pair(old, new, allow_tokenizer_difference)
@@ -319,7 +330,8 @@ def main(argv=None):
         return Path(m) if Path(m).exists() else Path(snapshot_download(m))
 
     for m in (a.old, a.new):  # (from their metadata, before any weights download)
-        why = derive.modelopt_refused(resolve(m, metadata_only=True), m, "basal-interpolate", "interpolate")
+        meta = resolve(m, metadata_only=True)
+        why = derive.modelopt_refused(meta, m, "basal-interpolate", "interpolate") or looped_refused(meta, m)
         if why:
             raise SystemExit(why)
     old, new = local(a.old), local(a.new)

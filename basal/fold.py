@@ -120,15 +120,28 @@ def rescaled(cal, T, out_dir=None, content=None, weights=None):
     return out
 
 
+def looped_refused(model_dir, given):
+    """Why a looped model (varloop.json) is not folded (derive.varloop_refused), None for any other."""
+    from .derive import varloop_refused
+    return varloop_refused(
+        model_dir, given, "basal-fold-temperature", "would scale the logits its loop reads on every pass: its exit "
+        "and pass-1 confidence thresholds are set on unfolded logits, so the folded model would route questions "
+        "differently (and its side files hold norms of their own). Serve it with its calibration instead")
+
+
 def fold_checkpoint(md, out, T):
     """Write checkpoint md with temperature T folded in to `out` (a new or empty directory): the final norm's scale
     divided by T (folded_norm, in the weight's dtype) in the safetensors file that holds it, every other tensor and file
-    as it is, config.json with the soft cap divided by T, basal.json with "temperature_folded". A decoder whose norm
-    folding does not know (norm_kind) is refused before anything is written. -> (norm tensor name, soft cap before or
-    None, norm kind)."""
+    as it is (but MANIFEST.md and SHA256SUMS, the source's checksums), config.json with the soft cap divided by T,
+    basal.json with "temperature_folded". A decoder whose norm folding does not know (norm_kind) and a looped model
+    (looped_refused) are refused before anything is written. -> (norm tensor name, soft cap before or None, norm
+    kind)."""
     from safetensors import safe_open
     from safetensors.torch import save_file
     md, out = Path(md), Path(out)
+    why = looped_refused(md, md)
+    if why:
+        raise SystemExit(why)
     cfg = json.loads((md / "config.json").read_text(encoding="utf-8"))
     kind = norm_kind(cfg)
     files = sorted(md.glob("*.safetensors"))
@@ -151,7 +164,7 @@ def fold_checkpoint(md, out, T):
         del tensors
     for f in sorted(md.iterdir()):
         if f.is_file() and f.suffix != ".safetensors" and not f.match(CALIBRATIONS) and f.name not in (
-                "config.json", "basal.json"):
+                "config.json", "basal.json", "MANIFEST.md", "SHA256SUMS"):  # (their checksums are the source's)
             shutil.copy2(f, out / f.name)
     tc = text_config(cfg)
     cap = tc.get("final_logit_softcapping")
@@ -182,6 +195,9 @@ def main(argv=None):
         raise SystemExit(f"--out {out}: exists and is not an empty directory")
     from .adapter import check_space
     from .engine import resolve
+    why = looped_refused(resolve(a.model, a.revision, metadata_only=True), a.model)  # (before the weights download)
+    if why:
+        raise SystemExit(why)
     md = Path(resolve(a.model, a.revision))
     calp = Path(a.calibration) if a.calibration else md / "CALIBRATION.json"
     cal = json.loads(calp.read_text(encoding="utf-8")) if calp.exists() else {}

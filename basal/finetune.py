@@ -98,10 +98,18 @@ def example(tok, body, d, fmt, layout, max_len):
     return orders, None
 
 
-def refused(src):
-    """Why basal-finetune cannot train model src, or None: it trains and scores with the plain causal forward, and a
-    model the engine reads another way (derive.reading_refused) would be trained under masks it is not served with
-    (and the merged model, keeping its basal.json, served that way)."""
+def refused(src, given=None):
+    """Why basal-finetune cannot train model src (given: as it was named), or None: it trains and scores with the plain
+    causal forward, and a model the engine reads another way (derive.reading_refused) would be trained under masks it
+    is not served with (and the merged model, keeping its basal.json, served that way). A looped model (varloop.json)
+    is refused too: the plain forward is its base model without the loop, and the merged model kept varloop.json
+    without the loop's weights (copy_side_files leaves out every weights file)."""
+    why = derive.varloop_refused(
+        src, given or src, "basal-finetune", "trains and scores with the plain forward, one pass of every layer, so it would "
+        "train its base model without the loop, and the merged model would lack the loop's own weights "
+        "(varloop_gates.safetensors). Looped models are not fine-tuned in this version")
+    if why:
+        return why
     why = derive.reading_refused(src)
     return why and (f"{src}: {why}: basal-finetune trains with the plain causal forward only; this model is served "
                     "with other attention masks")
@@ -188,8 +196,8 @@ def main(argv=None):
 
     out = Path(a.out).resolve()
     meta = resolve(a.model, metadata_only=True)
-    why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on")
-    if why:
+    why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on") or refused(meta, a.model)
+    if why:  # (from its metadata, before the weights download)
         raise SystemExit(why)
     src = Path(resolve(a.model)).resolve()
     if out == src or out in src.parents or src in out.parents:

@@ -351,6 +351,15 @@ def model_config(model_dir):
     return {**cfg, **(cfg.get("text_config") or {})}
 
 
+def looped_refused(model_dir, given):
+    """Why a looped model (varloop.json) is not exported (derive.varloop_refused), None for any other."""
+    from . import derive
+    return derive.varloop_refused(
+        model_dir, given, "basal-export-gguf", "has no GGUF form: llama.cpp has no looped forward, so a GGUF file of "
+        "its weights answers as its base model without the loop. Serve the looped model with basal-serve (--mode "
+        "fast, or --mode eager without a V6/V7 controller)")
+
+
 def model_name(spec):
     """The model's name for the GGUF's general.name: the last part of a repo id or folder, the repository's name for
     a folder in the Hugging Face cache (models--<org>--<name>/snapshots/<commit>). A local folder is named by its
@@ -433,11 +442,11 @@ def main(argv=None):
         if not a.llama_cpp or not converter.is_file():
             ap.error(f"{converter} not found; clone https://github.com/ggml-org/llama.cpp and pass it as --llama-cpp "
                      "(or fix an existing file with --gguf)")
-    if not a.gguf:  # converting the weights: a ModelOpt checkpoint is refused from its metadata, before they download
-        from . import derive
+    if not a.gguf:  # converting the weights: a ModelOpt or looped checkpoint is refused from its metadata, before they
+        from . import derive  # download
         from .engine import resolve
-        why = derive.modelopt_refused(resolve(a.model, a.revision, metadata_only=True), a.model, "basal-export-gguf",
-                                      "convert")
+        meta = resolve(a.model, a.revision, metadata_only=True)
+        why = derive.modelopt_refused(meta, a.model, "basal-export-gguf", "convert") or looped_refused(meta, a.model)
         if why:
             sys.exit(why)
     try:
@@ -447,9 +456,12 @@ def main(argv=None):
                  '".[gguf-export]") or uv pip install "gguf>=0.19"')
     from huggingface_hub import snapshot_download
 
-    files = (MODEL_FILES if a.systemone else ["tokenizer.json", "basal.json"]) if a.gguf else None
+    files = [*(MODEL_FILES if a.systemone else ["tokenizer.json", "basal.json"]), "varloop.json"] if a.gguf else None
     model_dir = Path(a.model) if Path(a.model).exists() else Path(snapshot_download(
         a.model, revision=a.revision, allow_patterns=files))
+    why = a.gguf and looped_refused(model_dir, a.model)  # (--gguf: its metadata would go into a file of its base model)
+    if why:
+        sys.exit(why)
     if not (model_dir / "tokenizer.json").is_file():
         ap.error(f"{a.model} has no tokenizer.json; pass the basal model the GGUF was converted from")
     from .prompt import model_two_way

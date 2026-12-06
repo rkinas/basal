@@ -14,6 +14,9 @@ copy --adapter makes for vLLM / SGLang), basal-interpolate and basal-export-gguf
   "two_way" / "prefix_bidir", a dual model's "dual" / "option_isolation") is served by the engine's own Gemma 4
   forward only; a tool that reads it with the plain causal forward, one prompt per
   question (fine-tuning, llama.cpp's decision template), would train or describe another reading than the served one.
+- varloop_refused: a looped model (varloop.json) keeps its base model's config.json and weights, its loop in files of
+  its own; the tools that read or write the weights as a plain model (fine-tuning, interpolation, GGUF conversion,
+  folding a temperature, the visualiser's lens) refuse it before any weights are read.
 - modelopt_refused: a ModelOpt checkpoint (the -FP8 and -NVFP4 repositories) keeps its quantised weights' scales
   in tensors of their own, which transformers 5.17 and the safetensors readers of these tools do not apply: a LoRA
   trained on it, an adapter fused into it, a GGUF converted from it or an interpolation of it would take the FP8
@@ -85,6 +88,18 @@ def bf16_name(given, model_dir=None):
         if m:
             return m.group(1)
     return None
+
+
+def varloop_refused(model_dir, given, tool, does):
+    """Why `tool` refuses the model at model_dir (given: as it was named) as a VarLoop looped checkpoint (varloop.json),
+    read from its metadata before any weights load (does: what the tool does with it instead, and what to use); None
+    for any other model. A looped model's config.json and weights are its base model's and its loop is in files of its
+    own (varloop.json, varloop_gates.safetensors, ...), so a tool that reads the weights as a plain model runs its base
+    model without the loop, as the engines without a looped forward did (engine.varloop_refused)."""
+    from .varloop import is_varloop_dir
+    if not is_varloop_dir(model_dir):
+        return None
+    return f"{given}: a looped model (varloop.json) runs its middle layers more than once per read; {tool} {does}"
 
 
 def modelopt_refused(model_dir, given, tool, doing):

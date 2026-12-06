@@ -153,7 +153,7 @@ def test_finetune_refuses_before_writing(tmp_path, monkeypatch, capsys):
     tiny().save_pretrained(src)
     (src / "basal.json").write_text("{}")
     monkeypatch.setattr(engine, "MPS_ROW_LIMIT", PLE_ONLY)
-    monkeypatch.setattr(finetune, "refused", lambda _src: None)
+    monkeypatch.setattr(finetune, "refused", lambda _src, _given=None: None)
     monkeypatch.setattr(finetune, "split", lambda *_a, **_k: (["t"], ["h"], {}))
     monkeypatch.setattr(finetune, "model_format", lambda _src: "x")
     monkeypatch.setattr(finetune, "model_layout", lambda _src: "x")

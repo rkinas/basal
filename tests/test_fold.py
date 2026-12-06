@@ -174,3 +174,16 @@ def test_fold_binds_certificates_to_single_order(orders):
     out = rescaled(data, 2.)
     assert ("thresholds" in out) == (orders == 1)
     assert "thresholds" in data
+
+
+def test_the_source_checksums_stay_behind(tmp_path):
+    """MANIFEST.md and SHA256SUMS list the source's files (its norm among them): copied, they named a weights file the
+    folded folder does not have. The model card and the tokenizer are copied as before."""
+    from basal.fold import fold_checkpoint
+    src, out = tmp_path / "m", tmp_path / "folded"
+    save(tiny_llama(), src)
+    for name in ("MANIFEST.md", "SHA256SUMS", "README.md"):
+        (src / name).write_text(name)
+    fold_checkpoint(src, out, 1.5)
+    assert not (out / "MANIFEST.md").exists() and not (out / "SHA256SUMS").exists()
+    assert (out / "README.md").read_text() == "README.md" and (out / "tokenizer.json").exists()

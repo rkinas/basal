@@ -40,6 +40,7 @@ import time
 
 import torch
 
+from . import derive
 from .agree import QUESTIONS, build, compare, decisions, orders, own_questions  # noqa: F401 (shared with basal-agree)
 from .engine import ATTN, GraphBackend, resolve
 from .jsonl import finite, write_json
@@ -70,6 +71,18 @@ def reference_gemma(be, toks, ids):
     if be.softcap:
         z = torch.tanh(z / be.softcap) * be.softcap
     return torch.softmax(z, -1).tolist()
+
+
+def identity_refused(model_dir, given):
+    """Why the gate cannot check a model, or None: its reference (reference, reference_gemma) is the plain causal
+    forward, one pass of every layer, one prompt at a time, so a looped model (varloop.json) would be compared with its
+    base model and a model read two-way, with isolated options or its state prefix both ways (derive.reading_refused)
+    with another reading than the engine's: every path would fail the gate for the reference's sake."""
+    why = derive.varloop_refused(model_dir, given, "the identity gate", "takes its reference from the plain forward, "
+                                 "one pass of every layer, and would compare the looped engine with its base model")
+    how = derive.reading_refused(model_dir)
+    return why or how and (f"{given}: {how}; the identity gate takes its reference from the plain causal forward and "
+                           "would compare the engine with another reading than its own")
 
 
 def run_path(be, groups, per_call):
@@ -122,6 +135,9 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if (a.reference_merge or a.reference_lean) and not a.reference_attn:
         a.reference_attn = a.attn
+    why = identity_refused(resolve(a.model, metadata_only=True), a.model)  # (before the weights download)
+    if why:
+        raise SystemExit(why)
     md = resolve(a.model)
     fmt = model_format(md)
     quant_args = nvfp4_args(a, md, a.quant)  # basal-omni in NVFP4: the input amax, as basal-serve reads it

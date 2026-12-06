@@ -3,6 +3,7 @@ and an interpolated checkpoint leave out every file that was fitted to the sourc
 tool keeps or drops the source's calibrations by its own documented rule, and the tools that read with the plain
 causal forward refuse the same models (on tiny checkpoints)."""
 import json
+import re
 
 import pytest
 
@@ -79,3 +80,102 @@ def test_plain_forward_tools_refuse_the_same_models(tmp_path, key, meta):
         gguf_export.systemone_metadata(tmp_path)
     (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "canonical"}))
     assert derive.reading_refused(tmp_path) is None and finetune.refused(tmp_path) is None
+
+
+@pytest.fixture
+def looped(tmp_path):
+    """A looped model's metadata: its base model's config.json beside varloop.json, no weights (none may be read)."""
+    md = tmp_path / "looped"
+    md.mkdir()
+    (md / "config.json").write_text(json.dumps({"model_type": "llama", "architectures": ["LlamaForCausalLM"]}))
+    (md / "varloop.json").write_text(json.dumps({"n_prelude": 1, "n_block2": 1, "n_block3": 1, "n_coda": 1}))
+    (md / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "canonical"}))
+    return md
+
+
+def metadata_only(md):
+    def resolve(name, revision=None, metadata_only=False):
+        assert metadata_only, "the weights must not be downloaded for a refused model"
+        return str(md)
+    return resolve
+
+
+LOOPED = "a looped model (varloop.json) runs its middle layers more than once per read"
+
+
+def test_varloop_refused_only_for_a_looped_model(tmp_path, looped):
+    assert derive.varloop_refused(tmp_path, "plain", "basal-x", "does y") is None
+    assert derive.varloop_refused(looped, "Remek/looped", "basal-x", "does y") == f"Remek/looped: {LOOPED}; basal-x does y"
+
+
+def test_finetune_refuses_a_looped_model_before_the_weights_download(tmp_path, looped, monkeypatch):
+    """It trained the plain forward (the base model without the loop) and the merged model kept varloop.json without
+    the loop's weights (varloop_gates.safetensors)."""
+    assert LOOPED in finetune.refused(looped)
+    monkeypatch.setattr(finetune, "resolve", metadata_only(looped))
+    with pytest.raises(SystemExit, match="Remek/looped: a looped model .*basal-finetune trains and scores"):
+        finetune.main([str(tmp_path / "labelled.jsonl"), "--model", "Remek/looped", "--out", str(tmp_path / "out")])
+
+
+def test_interpolate_refuses_a_looped_model(tmp_path, looped, monkeypatch):
+    from basal import interpolate as interpolate_module
+    plain, _ = make_ckpt(tmp_path / "plain", 1)
+    for old, new, meta in ((looped, plain, None), (plain, looped, None), (plain, plain, looped)):
+        with pytest.raises(SystemExit, match=f"{re.escape(LOOPED)}; basal-interpolate mixes"):
+            interpolate(old, new, 0.5, tmp_path / "o", meta)
+    assert not (tmp_path / "o").exists()
+    monkeypatch.setattr("basal.engine.resolve", metadata_only(looped))
+    with pytest.raises(SystemExit, match="Remek/looped: a looped model"):
+        interpolate_module.main(["Remek/looped", "Remek/looped", "--alpha", "0.5", "--out", str(tmp_path / "o")])
+
+
+def test_gguf_export_refuses_a_looped_model(tmp_path, looped, monkeypatch):
+    """Converting it wrote its base model's weights (llama.cpp has no loop); --gguf wrote its metadata into a file."""
+    pytest.importorskip("gguf")
+    llama = tmp_path / "llama.cpp"
+    llama.mkdir()
+    (llama / "convert_hf_to_gguf.py").write_text("import sys; sys.exit('the converter must not run')\n")
+    monkeypatch.setattr("basal.engine.resolve", metadata_only(looped))
+    with pytest.raises(SystemExit, match="Remek/looped: a looped model .*basal-export-gguf has no GGUF form"):
+        gguf_export.main(["Remek/looped", str(tmp_path / "out.gguf"), "--llama-cpp", str(llama)])
+    (tmp_path / "raw.gguf").write_bytes(b"GGUF")
+    with pytest.raises(SystemExit, match="basal-export-gguf has no GGUF form"):
+        gguf_export.main([str(looped), str(tmp_path / "out.gguf"), "--gguf", str(tmp_path / "raw.gguf")])
+    assert not (tmp_path / "out.gguf").exists()
+
+
+def test_fold_temperature_refuses_a_looped_model(tmp_path, looped, monkeypatch):
+    """Its loop reads the logits on every pass (exit and pass-1 confidence thresholds set on unfolded logits), and its
+    side files hold norms of their own (core_gate_head: "norm.weight"): it crashed or would route otherwise."""
+    from basal import fold
+    with pytest.raises(SystemExit, match=f"{re.escape(LOOPED)}; basal-fold-temperature would scale"):
+        fold.fold_checkpoint(looped, tmp_path / "out", 1.5)
+    assert not (tmp_path / "out").exists()
+    monkeypatch.setattr("basal.engine.resolve", metadata_only(looped))
+    with pytest.raises(SystemExit, match="Remek/looped: a looped model"):
+        fold.main(["--model", "Remek/looped", "--out", str(tmp_path / "out")])
+
+
+def test_viz_identity_and_evidence_refuse_a_looped_or_two_way_model(tmp_path, looped, monkeypatch):
+    """basal-viz's lens, the identity gate's reference and an evidence head read the plain causal forward, one prompt at
+    a time: the base model without the loop, or another reading than a two-way model's."""
+    from types import SimpleNamespace
+
+    from basal import identity, viz
+    from basal.evidence import Evidence
+    two_way = tmp_path / "two-way"
+    two_way.mkdir()
+    (two_way / "basal.json").write_text(json.dumps({"prompt": 2, "two_way": True}))
+    monkeypatch.setattr(viz, "Server", lambda a: pytest.fail("the model must not be loaded"))
+    for md, what in ((looped, LOOPED), (two_way, "it is read two-way")):
+        monkeypatch.setattr(viz, "resolve", metadata_only(md))
+        with pytest.raises(SystemExit, match=f"Remek/m: {re.escape(what)}.*basal-viz"):
+            viz.Explainer(SimpleNamespace(model="Remek/m", mode=None))
+        monkeypatch.setattr(identity, "resolve", metadata_only(md))
+        with pytest.raises(SystemExit, match=f"Remek/m: {re.escape(what)}.*the identity gate"):
+            identity.main(["--model", "Remek/m"])
+        assert Evidence(md, None, None).available is False  # (no head: no evidence, nothing to refuse)
+        (md / "evidence_head.pt").write_bytes(b"")
+        with pytest.raises(ValueError, match=f"{re.escape(what)}.*evidence head .*Remove evidence_head.pt"):
+            Evidence(md, None, None)
+    assert viz.viz_refused(tmp_path, "plain") is None and identity.identity_refused(tmp_path, "plain") is None

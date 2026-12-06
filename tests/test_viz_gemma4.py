@@ -117,8 +117,9 @@ def test_long_gemma4_inspection_is_rejected_before_a_forward(monkeypatch):
     assert all(not layer._forward_hooks for layer in ex.text_model.layers)
 
 
-def test_gemma4_explainer_accepts_text_model_and_refuses_other_architectures(monkeypatch):
+def test_gemma4_explainer_accepts_text_model_and_refuses_other_architectures(monkeypatch, tmp_path):
     model = tiny("e4b")
+    monkeypatch.setattr(viz, "resolve", lambda name, revision=None, metadata_only=False: tmp_path)  # (its metadata)
 
     class Server:
         def __init__(self, _args):
