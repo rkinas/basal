@@ -183,6 +183,56 @@ def test_compress_threshold_and_keep_ratio():
     assert len(c["kept"]) == 1
 
 
+@pytest.mark.parametrize("enum", [[], [None], "low"], ids=["empty", "only-null", "not-a-list"])
+def test_an_extract_enum_without_values_is_refused(enum):
+    """An extract field (or an array's items) with enum [] or only null was read as a free-text field."""
+    for field in ({"enum": enum}, {"type": "array", "items": {"enum": enum}}):
+        with pytest.raises(ValueError, match="its enum must be a non-empty list of values"):
+            leaves({"type": "object", "properties": {"status": field}})
+
+
+def test_enum_values_whose_json_text_is_another_value_are_three_options():
+    """1, "1" and '"1"' were refused as repeating (the JSON text of "1" is the text of '"1"'); enums that worked keep
+    their keys."""
+    from basal.tasks import enum_keys
+    assert enum_keys([1, "1", '"1"']) == ["1", '"1"', '"\\"1\\""']
+    assert enum_keys([1, "1", "x"]) == ["1", '"1"', "x"] and enum_keys(["a", 2, None]) == ["a", "2", "None"]
+
+
+def test_list_items_with_a_property_named_empty_are_refused():
+    """An item object with a property named "" was read as items that are one value (its path "" is theirs)."""
+    from basal.tasks import item_fields
+    rows = {"type": "array", "items": {"type": "object", "properties": {"": {"type": "string"}}}}
+    for f in (lambda: item_fields(rows, "rows"), lambda: leaves({"type": "object", "properties": {"rows": rows}})):
+        with pytest.raises(ValueError, match='its items have a property named ""'):
+            f()
+    assert item_fields({"type": "array", "items": {"type": "string"}}, "rows") == [("", "string", {"type": "string"})]
+
+
+def test_an_answer_without_a_confidence_is_not_automated():
+    """A field no second round decided has no confidence: with a certified threshold, _automated raised TypeError."""
+    from basal.tasks import _automated
+    cal = {"task_thresholds": {"extract": {"0.05": 0.9}}}
+    assert _automated(cal, "extract", None, [0.05]) == {"0.05": False}  # (never without review)
+    assert _automated(cal, "extract", 0.95, [0.05]) == {"0.05": True}
+    assert _automated({}, "extract", None, [0.05]) == {"0.05": None}
+
+
+@pytest.mark.parametrize("k, v", [("threshold", True), ("threshold", "NaN"), ("threshold", "x"), ("keep_ratio", True),
+                                  ("keep_ratio", "nan")])
+def test_compress_threshold_and_keep_ratio_must_be_numbers(k, v):
+    """compress took threshold and keep_ratio true (read as 1) and "NaN" (threshold: no unit reached it); numbers and
+    numeric strings are read as before."""
+    from basal.tasks import expand
+    state = "First sentence of the contract. Second sentence of the contract."
+    with pytest.raises(ValueError, match=f"{k} must be a number"):
+        expand({"state": state, "questions": {"c": {"type": "compress", k: v}}})
+    _, plans = expand({"state": state, "questions": {"c": {"type": "compress", "threshold": "0.7", "keep_ratio": 0.5}}})
+    assert plans["c"]["threshold"] == 0.7 and plans["c"]["keep_ratio"] == 0.5
+    with pytest.raises(ValueError, match="keep_ratio must be in"):
+        expand({"state": state, "questions": {"c": {"type": "compress", "keep_ratio": 1.5}}})
+
+
 def test_compress_min_keep_is_at_least_0():
     """min_keep keeps at least that many of the most probable units (0: none beyond the threshold), read with int() as
     in 2.8 (2.0 and "2" are 2). A negative one is refused (422), as are true / false and a value int() cannot read.

@@ -86,6 +86,19 @@ def _risks(q, name="?"):
     return out
 
 
+def _real(q, k, default, name):
+    """A compress setting that is a number (a numeric string read by float(), as before) -> the float; true (read as 1)
+    and "NaN" (no unit reached the threshold) were taken."""
+    x = q.get(k, default)
+    try:
+        v = None if isinstance(x, bool) else float(x)
+    except (TypeError, ValueError, OverflowError):
+        v = None
+    if v is None or not math.isfinite(v):
+        raise ValueError(f"question {name!r}: {k} must be a number, not {json.dumps(x)}")
+    return v
+
+
 def _labels(spec, name):
     """{key: rubric}, [keys] or [{"name": key, "rubric": ...}] (the ScaleDown-style list) -> {key: rubric or None}."""
     if isinstance(spec, list) and spec and all(isinstance(x, dict) and "name" in x for x in spec):
@@ -168,8 +181,8 @@ def _consts(s):
         alts = s.get(key)
         if alts and all(isinstance(a, dict) and "const" in a for a in alts):
             return [(a["const"], a.get("description") or a.get("title")) for a in alts]
-    if "enum" in s:
-        return [(v, None) for v in s["enum"] if v is not None]
+    if "enum" in s:  # ([] when it has no value: _leaves refuses it)
+        return [(v, None) for v in s["enum"] if v is not None] if isinstance(s["enum"], list) else []
     return None
 
 
@@ -209,6 +222,9 @@ def _leaves(schema, keys=()):
         for k, sub in props.items():
             yield from _leaves(sub, keys + (str(k),))
         return
+    for sub in (schema, schema.get("items") if t == "array" else None):
+        if isinstance(sub, dict) and _consts(sub) == []:  # (enum [] or [null] was read as a free-text field)
+            raise ValueError(f"extract: field {path!r}: its enum must be a non-empty list of values")
     if _consts(schema):
         enum_keys([v for v, _ in _consts(schema)], path)
         yield path, keys, "enum", schema
@@ -245,8 +261,11 @@ def item_fields(spec, path=""):
     string, number, integer; nested objects), or [("", kind, items)] for items that are one value. Arrays inside an
     item are refused."""
     items = spec.get("items") or {}
-    if (_type(items) == "object" or "properties" in items) and not items.get("properties"):
+    obj = _type(items) == "object" or "properties" in items
+    if obj and not items.get("properties"):
         raise ValueError(f"extract: field {path!r}: its items are objects without properties")
+    if obj and isinstance(items["properties"], dict) and "" in items["properties"]:  # (its path "" is the one of items that are one value: read as those)
+        raise ValueError(f"extract: field {path!r}: its items have a property named \"\": rename it")
     try:
         fields = list(leaves(items))
     except ValueError as e:
@@ -459,9 +478,15 @@ def item_questions(name, p, path, state, w, max_options):
 def enum_keys(values, path=""):
     """The option keys of an enum's values: the value as text (as before), or its JSON form where two values would get
     the same text (1 and "1") or a value would take the key of "not stated" -> [key per value]."""
-    text = [str(v) for v in values]
-    n = Counter(text)  # (counted once: text.count per value made 32,000 values take 19 s)
-    keys = [t if n[t] == 1 and t != MISSING else json.dumps(v, ensure_ascii=False) for t, v in zip(text, values)]
+    keys, jsoned = [str(v) for v in values], set()
+    while True:  # (a JSON form can take another value's text: 1, "1" and '"1"'; that value takes its JSON form too)
+        n = Counter(keys)  # (counted once a round: keys.count per value made 32,000 values take 19 s)
+        clash = [i for i, k in enumerate(keys) if (n[k] > 1 or k == MISSING) and i not in jsoned]
+        if not clash:
+            break
+        for i in clash:
+            keys[i] = json.dumps(values[i], ensure_ascii=False)
+            jsoned.add(i)
     if len(set(keys)) < len(keys):
         raise ValueError(f"extract: field {path!r}: enum values repeat ({values[:10]})")
     return keys
@@ -604,8 +629,8 @@ def expand(body, max_options=255):
                 u = text[a:b]
                 sub[f"u{SEP}{i}"] = {"type": "noul", "instructions": w["compress"].format(q=query, unit=u) if query
                                      else w["compress_generic"].format(unit=u)}
-            keep_ratio, thr = q.get("keep_ratio"), float(q.get("threshold", 0.5))
-            if keep_ratio is not None and not 0 < float(keep_ratio) <= 1:
+            keep_ratio, thr = q.get("keep_ratio"), _real(q, "threshold", 0.5, name)
+            if keep_ratio is not None and not 0 < _real(q, "keep_ratio", None, name) <= 1:
                 raise ValueError(f"question {name!r}: keep_ratio must be in (0, 1]")
             raw = q.get("min_keep", 1)  # (read with int() as in 2.8: 2.0 and "2" are 2, 2.5 is 2)
             try:
@@ -686,7 +711,8 @@ def _automated(cal, task, conf, risks):
     out = {}
     for r in risks:
         thr = own.get(str(float(r)))
-        out[str(r)] = None if thr is None else bool(conf >= float(thr))
+        # (an answer without a confidence, a field no second round decided, is never used without review: TypeError)
+        out[str(r)] = None if thr is None else conf is not None and bool(conf >= float(thr))
     return out
 
 
