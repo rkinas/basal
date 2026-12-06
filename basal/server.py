@@ -572,8 +572,9 @@ def act_spec(name, q, outcomes):
         except (TypeError, ValueError, OverflowError):
             max_error = None
         if max_error is None or not 0 < max_error < 1:
+            shown = json.dumps(q["max_error"])
             raise RequestError(f"question {name!r}: max_error must be a number between 0 and 1, got "
-                               f"{json.dumps(q['max_error'])}") from None
+                               f"{shown if len(shown) <= 80 else shown[:77] + '...'}") from None
     costs = q.get("costs")
     if not isinstance(costs, dict) or not costs:
         raise RequestError(f"question {name!r}: act needs costs")

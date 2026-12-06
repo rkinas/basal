@@ -79,8 +79,9 @@ def _risks(q, name="?"):
         except (TypeError, ValueError, OverflowError):
             v = None
         if v is None or not 0 < v < 1:
+            shown = json.dumps(r)
             raise ValueError(f"question {name!r}: max_error must be a number between 0 and 1 (or a list of them), "
-                             f"got {json.dumps(r)}")
+                             f"got {shown if len(shown) <= 80 else shown[:77] + '...'}")
         out.append(v)
     return out
 

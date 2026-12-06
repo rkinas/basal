@@ -307,11 +307,13 @@ def test_a_task_name_ending_in_a_colon_is_refused():
 
 def test_a_number_beyond_the_largest_float_in_a_task_question_is_a_422():
     """A task question's max_error of 10**400 raised OverflowError, which the request readers did not map: an HTTP
-    500. Every reader (reads_request) now answers it as the request's fault, with HTTP 422."""
+    500. It is now the request's fault (HTTP 422): out of max_error's range, and the message does not echo all 401
+    digits."""
     from basal.prompt import RequestError
-    with pytest.raises(RequestError, match="a number is too large.*send a smaller one"):
+    with pytest.raises(RequestError, match="max_error must be a number between 0 and 1|a number is too large") as e:
         tasks.expand({"state": "x", "questions": {"t": {"type": "classify", "labels": ["a", "b"],
                                                          "max_error": 10**400}}})
+    assert len(str(e.value)) < 300
 
 
 def test_task_language_from_state_then_instructions():
