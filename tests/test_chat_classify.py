@@ -105,6 +105,23 @@ def test_the_options_of_a_prompt(system, user, keys, none):
     assert s1["state"] == user and q["type"] == "choice" and q["criteria"] == crit
 
 
+@pytest.mark.parametrize("ask", [123, "none", [True], True])
+def test_a_basal_field_that_is_no_object_is_refused(ask):
+    """"basal": 123 (or a list, a string) was ignored, so a request that meant to set "none" was answered without it."""
+    r = post(server(), chat_body(basal=ask))
+    assert r.status_code == 400 and '"basal" must be an object' in r.json()["error"]["message"]
+    assert post(server(), chat_body(basal=None)).status_code == 200  # (null: as without it)
+
+
+def test_the_state_is_the_last_user_message():
+    """Not a bug: with several user messages (and no other role between them) the text classified is the last one,
+    as docs/API.md says ("The state is the last user message"); the earlier ones are context a template may carry."""
+    body = chat_body()
+    body["messages"].insert(1, {"role": "user", "content": "An earlier message, not the one to classify."})
+    sys_one, _ = chat.to_systemone(body)
+    assert sys_one["state"] == USER and "earlier" not in sys_one["state"]
+
+
 def test_none_can_be_set_by_the_request():
     _, crit = chat.to_systemone(chat_body(basal={"none": False}))
     assert "0" not in crit

@@ -148,7 +148,11 @@ def to_systemone(body, max_options=255):
     if opts is None:
         raise DecisionsError("no numbered list of options in the messages (one option per line: \"1. ...\", "
                              "\"2. ...\", from 1 without a gap)", "messages")
-    ask = body.get("basal") if isinstance(body.get("basal"), dict) else {}
+    ask = body.get("basal")
+    if ask is None:
+        ask = {}
+    elif not isinstance(ask, dict):  # (one that is not an object was ignored: a request that set none was not heard)
+        raise DecisionsError('"basal" must be an object, e.g. {"none": true}', "basal")
     if "none" in ask and not isinstance(ask["none"], bool):
         raise DecisionsError("basal.none must be true or false", "basal.none")
     from .prompt import lang_of
