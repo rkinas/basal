@@ -4427,6 +4427,21 @@ class GraphBackend(EagerBackend):
 
     def _varloop_exit_probs(self, packs, idx, lids):
         """Batched Coda-Lens adaptive early exit for plain / two-way VarLoop units -> probs tensor [len(lids), K]."""
+        # (a plain unit is one prompt repeated, all read at one position; prompts of it with other option codes get a
+        # row of their own, so each decides its early exit, the Coda-Lens and pass-1 guard confidences, on its own
+        # codes. With one set of codes per unit, as every request with distinct prompts, the rows are the units)
+        ridx, row_lids, prow = [], [], []
+        off = 0
+        for k in idx:
+            seen = {}
+            for x in lids[off: off + len(packs[k][3])]:
+                if tuple(x) not in seen:
+                    seen[tuple(x)] = len(ridx)
+                    ridx.append(k)
+                    row_lids.append(x)
+                prow.append(seen[tuple(x)])
+            off += len(packs[k][3])
+        idx = ridx
         b = len(idx)
         L = max(len(packs[k][0]) for k in idx)
         h_ids, _, _, rows, cols, _ = self._host_rows(packs, idx, b, L)
@@ -4445,20 +4460,10 @@ class GraphBackend(EagerBackend):
                 elif getattr(packs[idx[r]], "bidir", 0):
                     h_tw[r] = packs[idx[r]].bidir - 1
             twl = self._to_dev(torch.from_numpy(h_tw))
-        # Each unit may have duplicate prompts sharing the same readout position; take first lids per row for exit check
-        row_lids = []
-        off = 0
-        counts = []
-        for k in idx:
-            n_u = len(packs[k][3])
-            counts.append(n_u)
-            row_lids.append(lids[off])
-            off += n_u
         h_out, _, _ = self.varloop_graph.forward_with_exit(
             ids, ro, self._code_readout(), row_lids, twl=twl)
-        if any(c != 1 for c in counts):
-            row_idx = self._to_dev(torch.tensor(rows, dtype=torch.long))
-            h_out = h_out[row_idx]
+        if prow != list(range(b)):
+            h_out = h_out[self._to_dev(torch.tensor(prow, dtype=torch.long))]
         W, col_idx, pad_m = self._rows(lids)
         return CodeReadout.probs_of(self._code_logits(h_out, W), col_idx, pad_m)
 

@@ -497,3 +497,38 @@ def test_working_set_keeps_room_for_every_readout(cortex_dense, monkeypatch):
     md, model = cortex_dense
     out = _graph(md, model, 2).forward(torch.randint(1, 100, (2, 12)), ro=torch.tensor([[3, 7, 11], [2, 6, 10]]))
     assert out.shape == (2, 3, 64) and torch.isfinite(out).all()
+
+
+def test_a_repeated_prompt_with_other_codes_decides_its_own_early_exit(tmp_path):
+    """With prefix sharing on, GraphBackend packs a request's identical prompts into one plain unit. Under an early exit
+    that reads the option codes (Coda-Lens here; the pass-1 guard alike), the unit's one row decided the exit on the
+    first prompt's codes, and the others took its hidden state: a prompt whose own codes would continue answered from
+    pass 1, or one whose codes would exit answered from pass 2. Each set of codes now gets a row of its own, and
+    answers as alone. (Served, an early exit turns sharing off, so one prompt per unit:
+    test_looped_exit_decided_by_each_question_codes_for_repeated_prompts.)"""
+    from basal.engine import GraphBackend
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
+    for layer in model.model.language_model.layers:
+        layer.enable_moe_block = False
+    g = vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True, exit_tau=0.6)
+    be = object.__new__(GraphBackend)
+    be._init_packing(torch.device("cpu"), shared=True)
+    be.model, be.varloop_graph, be.llama, be.gemma, be.llama_flat = model, g, None, None, False
+    be.pb, be.stream, be.softcap, be.head = None, None, g.softcap, model.get_output_embeddings().weight.detach()
+    be._v6v7_op, be.state_cache, be.two_way = False, None, None
+    be.PLAIN_LENS, be.BATCHES, be.TOKEN_BUDGET, be.SHARE_SPLIT_ROOTS = (1024, 2048), (1, 2, 4), 1 << 20, False
+    be.encode = lambda ps: [list(p) for p in ps]
+    be.tok = type("T", (), {"pad_token_id": 0})()
+    r = torch.randint(1, 100, (30,), generator=torch.Generator().manual_seed(5)).tolist()
+    a, b = [20, 121], [33, 57, 88, 99]  # (at tau 0.6 this prompt exits on a's codes and continues on b's)
+    alone = {tuple(x): be.run_shared([([r], [x])])[0][0] for x in (a, b)}
+    passes = []
+    for x in (a, b):
+        g.forward_with_exit(torch.tensor([r]), torch.tensor([[29]]), CodeReadout(model.get_output_embeddings(), softcap=g.softcap), [x])
+        passes.append(g.last_exit_stats["exited"])
+    assert passes == [1, 0]
+    for lids in ([a, b], [b, a], [a, b, a]):
+        got = be.run_shared([([r] * len(lids), lids)])[0]
+        for x, p in zip(lids, got):
+            assert torch.allclose(torch.tensor(p), torch.tensor(alone[tuple(x)]), atol=1e-6, rtol=0), (lids, x, p)
