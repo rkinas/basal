@@ -7,6 +7,7 @@ import concurrent.futures
 import json
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 
 import pytest
@@ -368,3 +369,24 @@ def test_the_bridge_takes_a_tree(monkeypatch, tmp_path):
     assert tools == {"decide", "decide_many", "navigate", "read_page"}
     with pytest.raises(SystemExit, match="--navigate needs --tree"):
         mcp_server.main(["--navigate", "{}"])
+
+
+def test_navigate_searches_do_not_take_the_threads_the_engine_runs_in():
+    """--mcp on with a tree: each navigate search waited in a thread of the loop's default executor for its requests,
+    and Server.forward runs the engine in that same executor. As many searches as it has threads took them all, the
+    engine call never started, and every request hung. Here the default executor has 2 threads, each request runs a
+    part in it as the engine does, and 4 searches run at once: all are answered."""
+    class Threaded(Engine):
+        async def decide(self, body):  # (the engine's part in the default executor, as Server.forward runs it)
+            await asyncio.get_running_loop().run_in_executor(None, time.sleep, 0.001)
+            return await super().decide(body)
+    _, srv = built(Threaded())
+
+    async def go():
+        asyncio.get_running_loop().set_default_executor(concurrent.futures.ThreadPoolExecutor(max_workers=2))
+        async with Client(srv) as c:
+            calls = [c.call_tool("navigate", {"query": "How do I renew my passport?", "k": 3}) for _ in range(4)]
+            return await asyncio.wait_for(asyncio.gather(*calls), 10)
+    out = asyncio.run(go())
+    assert [r.is_error for r in out] == [False] * 4
+    assert all(r.structured_content["passages"] for r in out)

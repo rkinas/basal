@@ -18,6 +18,8 @@ from .auth import env_certs, proxied  # (the bridge's requests to a server on th
 
 INSTALL = 'MCP needs the mcp package: uv pip install "basal-engine[mcp]"'
 READ_CHILDREN = 100  # the children read_page lists (children_total: how many there are, when more)
+NAV_THREADS = 16  # navigate searches at once, each in a thread of its own pool (nav_pool); more wait for a thread
+_nav_pool = None
 
 HOW = """basal ({model}) answers typed questions about a state in one forward pass, without generating text, and \
 returns calibrated probabilities. Use it for routing, yes/no checks, scores and label sets when you want a fast, \
@@ -101,6 +103,17 @@ class _Asks:
             self.stopped.set()
             if self.pending is not None:
                 self.pending.cancel()
+
+
+def nav_pool():
+    """The threads navigate's searches run in, a pool of their own. A search waits in its thread for each request it
+    sends to the event loop; in the loop's default executor, where Server.forward runs the engine, as many searches
+    as it has threads (min(32, CPUs + 4)) took them all, the engine call could not start, and every request hung."""
+    global _nav_pool
+    if _nav_pool is None:
+        import concurrent.futures
+        _nav_pool = concurrent.futures.ThreadPoolExecutor(max_workers=NAV_THREADS, thread_name_prefix="basal-mcp-nav")
+    return _nav_pool
 
 
 def available():
@@ -223,6 +236,8 @@ def add_navigate(srv, tool, ask, ro, ToolError, Field, Model, tree, settings):
     """The tools navigate (basal.navigate.Navigator.search over the tree, through `ask`: the fields of a basal-navigate
     --queries line and k) and read_page (a node of the tree and the passages under it; no request)."""
     import asyncio
+    import contextvars
+    import functools
 
     from .navigate import Navigator
 
@@ -251,8 +266,11 @@ def add_navigate(srv, tool, ask, ro, ToolError, Field, Model, tree, settings):
             raise ToolError("give a query or turns, not both")
         asks = _Asks(ask, asyncio.get_running_loop(), model)
         nav = Navigator(asks, tree, **settings)
-        try:  # (a request cancelled under the search ends it as asyncio.CancelledError, from to_thread)
-            r = await asyncio.to_thread(nav.search, query if query is not None else turns, k, pin or (), extra or ())
+        # in nav_pool, never the default executor the engine runs in; in the tool call's context, as to_thread did (the
+        # request id of its decision log lines)
+        search = functools.partial(nav.search, query if query is not None else turns, k, pin or (), extra or ())
+        try:  # (a request cancelled under the search ends it as asyncio.CancelledError)
+            r = await asyncio.get_running_loop().run_in_executor(nav_pool(), contextvars.copy_context().run, search)
         except asyncio.CancelledError:
             asks.stop()  # (the search's thread sends nothing more)
             raise
