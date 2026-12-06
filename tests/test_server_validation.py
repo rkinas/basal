@@ -75,9 +75,12 @@ def test_multi_threshold_integer_beyond_the_largest_float_is_refused_before_the_
     assert r.status_code == 422 and "finite" in r.json()["error"]
 
 
-def test_multi_threshold_big_but_representable_integer_and_text_behave_as_before(client):
+def test_multi_threshold_big_but_representable_integer_and_text_are_refused(client):
+    """10**300 is a float, but no threshold: it is refused as outside 0..1, as under the iou and f1 objectives (it was
+    taken and selected nothing); text that is no number stays refused."""
     q = {"type": "multi", "instructions": "Which?", "criteria": {"a": "A", "b": "B"}}
-    assert post(client, "/v1/systemone", one(dict(q, threshold=10**300))).status_code == 200
+    r = post(client, "/v1/systemone", one(dict(q, threshold=10**300)))
+    assert r.status_code == 422 and "threshold must be a number from 0 to 1" in r.json()["error"]
     assert post(client, "/v1/systemone", one(dict(q, threshold="banana"))).status_code == 422
 
 
