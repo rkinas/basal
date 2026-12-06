@@ -6,13 +6,18 @@ import argparse
 
 import httpx
 
+from basal.auth import env_certs, proxied
+
 
 def ask_choice(url, state, instructions, options, max_error=None, timeout=60):
     """-> (option key, confidence); the key is None when the server marks the answer abstain (needs max_error)."""
     q = {"type": "choice", "instructions": instructions, "criteria": options}
     if max_error is not None:
         q["max_error"] = max_error
-    r = httpx.post(url.rstrip("/") + "/v1/systemone", json={"state": state, "questions": {"q": q}}, timeout=timeout)
+    # a server on this machine directly, not through HTTP_PROXY (which would see the state), with the environment's
+    # certificates for https (env_certs); another host as httpx's default, which reads the environment
+    r = httpx.post(url.rstrip("/") + "/v1/systemone", json={"state": state, "questions": {"q": q}}, timeout=timeout,
+                   trust_env=proxied(url), **env_certs(url))
     r.raise_for_status()
     ans = r.json()["answers"]["q"]
     if ans.get("abstain"):

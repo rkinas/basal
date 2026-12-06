@@ -8,6 +8,8 @@ import json
 
 import httpx
 
+from basal.auth import env_certs, proxied
+
 REQUESTS = {
     "choice": {
         "state": "Klient: od wczoraj nie mogę zalogować się do bankowości internetowej, system pokazuje błąd hasła.",
@@ -55,7 +57,7 @@ def main():
     ap.add_argument("--out", default=None)
     a = ap.parse_args()
     out = {}
-    with httpx.Client(timeout=60) as c:
+    with httpx.Client(timeout=60, trust_env=proxied(a.url), **env_certs(a.url)) as c:  # (local: not via HTTP_PROXY)
         for name, body in REQUESTS.items():
             c.post(a.url, json=body)  # warm-up (first request of a shape)
             r = c.post(a.url, json=body).json()
