@@ -47,6 +47,55 @@ def test_units_abbreviation_right_after_a_sentence_end():
                                              "A. Mickiewicz napisał.", "Np. to.", "Ul. Długa 5!", "Nr. 7 stoi."]
 
 
+# The sentence-end pattern before it was anchored at the start of a punctuation run (same matches, quadratic cost).
+OLD_SENT_END = re.compile(r"[.!?…]+[\"”»)\]]*\s+(?=[\"„«(\[]?[A-ZĄĆĘŁŃÓŚŹŻ0-9])")
+SENT_TEXTS = [
+    "Faktura nr 12 z dnia 3.10.2026. Sprzedawca: ACME Sp. z o.o., ul. Długa 5. Termin płatności 14 dni!\n\nUwagi: brak.",
+    'Koniec. Dr. Nowak i prof. Kowalski. „Tak.” A. Mickiewicz napisał. Np. to. Ul. Długa 5! Nr. 7 stoi.',
+    'Wait... What?! "Yes." (No.) [See 3.] He said: „Tak…» Dobrze?!… 4. punkt. a.b. C... d?? E!!! „F',
+    "x" + "." * 300 + " A" + "!?" * 100 + "\t\n 5" + "…" * 50 + '"”»)]' * 20 + " „Z",
+]
+
+
+def _sent_alphabet_texts(n, seed=0):
+    """Random texts over the characters the sentence-end pattern reads (punctuation runs, closing and opening quotes,
+    whitespace, capitals, digits, lower-case letters)."""
+    import random
+    rnd = random.Random(seed)
+    alphabet = list(".!?…\"”»)]„«([ \t\nAaŁz5") + ["  ", "..", "!?"]
+    return ["".join(rnd.choice(alphabet) for _ in range(rnd.randint(1, 40))) for _ in range(n)]
+
+
+def test_the_sentence_end_pattern_keeps_its_matches():
+    """Anchored at the start of a punctuation run, the pattern finds the same sentence ends as before, so units()
+    splits every text as it did."""
+    for t in SENT_TEXTS + _sent_alphabet_texts(20_000):
+        old = [m.span() for m in OLD_SENT_END.finditer(t)]
+        new = [m.span() for m in tasks.SENT_END.finditer(t)]
+        assert new == old, repr(t)
+
+
+def _best_units(text, reps):
+    import time
+    best = float("inf")
+    for _ in range(reps):
+        t = time.perf_counter()
+        units(text, "sentence")
+        best = min(best, time.perf_counter() - t)
+    return best
+
+
+@pytest.mark.parametrize("unit", [".", "!?", "…", ". ", '."', "a. ", "A.\n", "1.\t"])
+def test_units_splits_a_long_punctuation_run_in_linear_time(unit):
+    """A long run of sentence punctuation (a compress state, a document split by basal-navigate) is split in linear
+    time: 16 times the text takes far less than 16 x 16 times as long (as test_facts_scaling). A run of 20 000 dots
+    took over 2 s before, with the event loop held."""
+    small, large = (unit * (n // len(unit)) for n in (2_500, 40_000))
+    _best_units(small, 1)
+    ratio = _best_units(large, 2) / max(_best_units(small, 5), 1e-4)
+    assert ratio < 64, f"{unit!r}: 16 x the text took {ratio:.0f} x as long"
+
+
 @pytest.mark.parametrize("text,integer,value", [
     ("1 234,56 zł", False, 1234.56), ("1,234.56", False, 1234.56), ("12,5", False, 12.5), ("1.234.567", False, 1234567),
     ("PLN 99", False, 99), ("7 szt.", True, 7), ("2,5", True, None), ("brak", False, None), ("1 000,00", False, 1000)])
