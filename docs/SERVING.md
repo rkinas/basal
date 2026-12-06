@@ -848,9 +848,12 @@ The numbers start at zero with every start and live only in the server's memory 
 moment in that page only. The page and its fonts ship with basal and load nothing from the network.
 
 With `--api-keys`, `/ui` itself is open (it holds no data; it asks for a key, which stays in that browser tab) and
-`GET /ui/state` needs a key, like the API. Without `--api-keys` the page is open to whoever reaches the port, as the API
-is: bind `--host 127.0.0.1` or put a gateway in front. `GET /ui/state` is one JSON snapshot that a script can read too;
-its fields may change between versions.
+`GET /ui/state` needs a key, like the API. Any valid key reads all of it, not only an admin key: the configuration
+(secrets shown as `(set)`), the GPU telemetry and the metadata of every client's recent requests (route, status,
+time, questions and options). With `--ui full` the request and answer texts are shown only to their own key or an
+admin key. Give the UI to keys you would trust with that, or leave it off on a server shared with clients you do
+not. Without `--api-keys` the page is open to whoever reaches the port, as the API is: bind `--host 127.0.0.1` or put
+a gateway in front. `GET /ui/state` is one JSON snapshot that a script can read too; its fields may change between versions.
 
 ### One page for basal-router and its replicas
 
