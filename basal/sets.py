@@ -179,20 +179,27 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
             raise ValueError(f"question {name!r}: fallback_threshold must be a number in 0..1")
     if objective == "threshold":
         if threshold is not None:
+            x = None
             try:
-                finite = math.isfinite(float(threshold))  # the legacy coercion ("0.25") stays; NaN and inf are refused
+                x = float(threshold)  # the legacy coercion ("0.25") stays; NaN and inf are refused
+                finite = math.isfinite(x)
             except OverflowError:
                 finite = False  # an integer beyond the largest float (10**400) is as infinite as inf
             except (TypeError, ValueError):
                 finite = True  # not a number at all: refused below with "could not convert", as before
             if not finite:
                 raise ValueError(f"question {name!r}: threshold must be a finite number, got {threshold!r}")
+            if x is not None and not 0 <= x <= 1:  # (a probability: -5 selected every label, 5 none)
+                raise ValueError(f"question {name!r}: threshold must be a number from 0 to 1, got {threshold!r}")
         for k, v in (("min", min), ("max", max)):
             if v is not None:
                 try:
-                    int(v)  # keep the legacy coercion, but reject bad bounds before inference
+                    whole = int(v)  # keep the legacy coercion ("2", 2.0), but reject bad bounds before inference
                 except (TypeError, ValueError, OverflowError):
                     raise ValueError(f"question {name!r}: {k} must convert to an integer, got {v!r}") from None
+                # (max -1 dropped the last selected label, min 1.5 was read as 1)
+                if whole < 0 or isinstance(v, float) and v != whole:
+                    raise ValueError(f"question {name!r}: {k} must be a non-negative integer, got {v!r}")
         return
     if threshold is not None:
         raise ValueError(f"question {name!r}: threshold applies only to objective \"threshold\"")

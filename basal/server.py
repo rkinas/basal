@@ -411,6 +411,13 @@ def check_branches(questions, max_branches=MAX_BRANCHES, tasks_of=None, later=0)
 QUESTION_TYPES = ("choice", "noul", "score", "act", "multi", "tool")  # the types a question can have
 
 
+def multi_threshold(q):
+    """A multi question's threshold (objective threshold): 0.5 when it gives none, or null (float(None) failed with a
+    message that named no question)."""
+    t = q.get("threshold")
+    return 0.5 if t is None else float(t)
+
+
 @reads_request
 def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None):
     """Questions of a request -> readout items (options as a list) + keys to assemble the answer. Every item has
@@ -443,7 +450,7 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
             objective = q.get("objective", "threshold")
             validate_set(name, objective, keys, q.get("threshold"), q.get("min"), q.get("max"), q.get("exclusive"),
                          q.get("fallback"), q.get("fallback_threshold"))
-            extra = dict(threshold=float(q.get("threshold", 0.5)), max=q.get("max"), min=q.get("min"), labels=labels,
+            extra = dict(threshold=multi_threshold(q), max=q.get("max"), min=q.get("min"), labels=labels,
                          objective=objective, exclusive=q.get("exclusive") or [], fallback=q.get("fallback"),
                          fallback_threshold=q.get("fallback_threshold"),
                          fallback_threshold_source="request" if q.get("fallback_threshold") is not None else None)
@@ -462,7 +469,7 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
                 yn = yes_no(lang)[1]
                 # the extra options can only be chosen alone (an agent either calls tools or does one of them)
                 excl = list(dict.fromkeys([k for k in keys if k not in names] + (q.get("exclusive") or [])))
-                extra.update(base="noul", threshold=float(q.get("threshold", 0.5)), max=q.get("max"), min=q.get("min"),
+                extra.update(base="noul", threshold=multi_threshold(q), max=q.get("max"), min=q.get("min"),
                              labels=opts, objective=objective, exclusive=excl, fallback=q.get("fallback"),
                              fallback_threshold=q.get("fallback_threshold"),
                              fallback_threshold_source="request" if q.get("fallback_threshold") is not None else None)

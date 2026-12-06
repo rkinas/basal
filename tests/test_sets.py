@@ -109,6 +109,33 @@ def test_request_validation():
             validate("q", objective, keys, **bad)
 
 
+@pytest.mark.parametrize("bad, msg", [
+    (dict(max=-1), "max must be a non-negative integer, got -1"),   # (dropped the last selected label)
+    (dict(min=-2), "min must be a non-negative integer, got -2"),
+    (dict(min=1.5), "min must be a non-negative integer, got 1.5"),  # (read as 1)
+    (dict(threshold=-5), "threshold must be a number from 0 to 1, got -5"),  # (selected every label)
+    (dict(threshold="1.5"), "threshold must be a number from 0 to 1, got '1.5'"),
+])
+def test_the_threshold_objective_refuses_bounds_it_cannot_apply(bad, msg):
+    """Under the default objective (threshold) the legacy coercion stays ("2", 2.0, "0.25"), and a bound it cannot
+    apply is refused, as under iou / f1: before, max -1 dropped the most probable set's last label, a negative
+    threshold selected every label and min 1.5 was read as 1."""
+    keys = ["a", "b", "c"]
+    validate("q", "threshold", keys, threshold="0.25", min="2", max=3.0)
+    validate("q", "threshold", keys, threshold=0, min=0, max=0)
+    validate("q", "threshold", keys, threshold=1)
+    with pytest.raises(ValueError, match=msg.replace(".", r"\.")):
+        validate("q", "threshold", keys, **bad)
+
+
+@pytest.mark.parametrize("objective", ["threshold", "iou"])
+def test_threshold_null_is_the_default(objective):
+    """"threshold": null is no threshold (0.5 under the threshold objective); it failed with float()'s message, which
+    named no question."""
+    a = ask({"objective": objective, "threshold": None})
+    assert a == ask({"objective": objective})
+
+
 def multi_server(p_yes):
     def probs(prompt, ids):
         text = "".join(map(chr, prompt))
