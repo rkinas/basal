@@ -36,6 +36,13 @@ async function check(b: Basal) {
   const set: string[] | undefined = r.c?.answer_set;
   const p: number | undefined = r.y?.probabilities.true;
   void [choice, set, p];
+  // the 3.0.5 fields of GET /v1/models are typed: the weights digest and a looped model's settings
+  const [listed] = await b.models();
+  const weights: string | null | undefined = listed?.model_weights;
+  const passes: number | null | undefined = listed?.varloop_passes;
+  const omega: number | null | undefined = listed?.varloop_contrast_omega;
+  const loopOpts: Record<string, string | number | boolean> | null | undefined = listed?.varloop_options;
+  void [weights, passes, omega, loopOpts];
   // the state cache of GET /v1/capabilities and the bodies still arriving of GET /health are typed (3.0.5)
   const served = await b.capabilities();
   const budget: number | undefined = served.state_cache?.budget_bytes;

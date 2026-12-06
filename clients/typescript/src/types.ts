@@ -467,6 +467,17 @@ export interface ModelInfo {
   /** basal 3.0 servers: the GPU, --graph-memory-gb and the graph shapes the engine resolved (provenance of a decision
    *  rules fit; not in the inference signature). */
   serving_numerics?: { gpu: string | null; graph_memory_gb: number | null; graph_shapes: Record<string, unknown> | null };
+  /** basal 3.0 servers: 16 hex digits over the model folder's files (model_content), null without a folder of its own. */
+  model_content?: string | null;
+  /** basal 3.0.5 servers: 16 hex digits over the model's weights and configuration (the decision rules' and the
+   *  calibration's fitted_on.model_weights), null without a folder of its own. */
+  model_weights?: string | null;
+  /** basal 3.0.5 servers, a looped (VarLoop) model: its passes, early-exit threshold, contrast weight and the non-default
+   *  runtime options it serves; null for a model that is not looped or an engine that does not read them. */
+  varloop_passes?: number | null;
+  varloop_exit_tau?: number | null;
+  varloop_contrast_omega?: number | null;
+  varloop_options?: Record<string, string | number | boolean> | null;
   [field: string]: unknown;
 }
 
