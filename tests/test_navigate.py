@@ -254,6 +254,21 @@ def test_navigate_search_cli_settings_for_large_collections(tmp_path, monkeypatc
     assert next(x for x in sub._actions if x.dest == "split_at").help.startswith("experimental")
 
 
+def test_nodes_without_a_kind_and_of_kind_item_are_both_asked():
+    """Both groups were sent as the question "item", the second replacing the first: the nodes without a kind were
+    never ranked and so always pruned (hand-made trees). Each group is its own question now."""
+    nodes = [{"id": "a", "parent": None, "text": "Travel: passport renewal"},
+             {"id": "b", "parent": None, "kind": "item", "text": "Taxes: paying"},
+             {"id": "c", "parent": None, "kind": "item", "text": "Health: doctors"},
+             {"id": "a#1", "parent": "a", "kind": "passage", "text": "Renew your passport at the office."},
+             {"id": "b#1", "parent": "b", "kind": "passage", "text": "Pay your tax online."},
+             {"id": "c#1", "parent": "c", "kind": "passage", "text": "Call the clinic."}]
+    c = Client(passport)
+    r = Navigator(c, Tree(nodes), levels=[{"keep": 1}], final={"top": 0}).search("How do I renew my passport?", k=1)
+    assert r["stages"][0]["kept"] == ["a"] and [h["id"] for h in r["passages"]] == ["a#1"]
+    assert sorted(len(q["candidates"]) for q in c.bodies[0]["questions"].values()) == [1, 2]
+
+
 @pytest.mark.parametrize("state_cache, order, warned", [
     ({"budget_bytes": 1, "disk": {"budget_bytes": 2}}, "state_first", True),
     ({"budget_bytes": 1, "disk": {"budget_bytes": 2}}, "candidates_first", False),

@@ -254,7 +254,10 @@ class Navigator:
                 q["choice_instructions"] = self.words(lang, style, "choice")
             if prior:
                 q["prior"] = {i: prior[i] for i in ids if i in prior}
-            qs[kind or "item"] = q
+            name = kind or "item"
+            if name in qs:  # kind None and kind "item" (hand-made trees): the second overwrote the first group's question
+                name = f"{name}-{len(qs) + 1}"
+            qs[name] = q
         parts = self.parts(qs, chunk, top) if self.split_at else [qs]
         if len(parts) == 1:  # one request per level (the default)
             out = self.client.request({"state": state, "questions": qs, "lang": lang})
