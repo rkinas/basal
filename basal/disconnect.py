@@ -7,7 +7,24 @@ import json
 CLIENT_GONE = ({"error": "client disconnected", "code": "CLIENT_DISCONNECTED"}, 499)  # (nobody reads it)
 
 
-async def until_disconnect(request, coro):
+_DROPPING = set()  # (the tasks closing a result nobody reads: kept until they end)
+
+
+def _dropper(discard):
+    """A done callback: the serve's result, which the cancelled handler will not read, given to discard (whose
+    awaitable, if any, runs as a task of its own)."""
+    def drop(task):
+        if task.cancelled() or task.exception() is not None:
+            return
+        aw = discard(task.result())
+        if aw is not None:
+            t = asyncio.ensure_future(aw)
+            _DROPPING.add(t)
+            t.add_done_callback(_DROPPING.discard)
+    return drop
+
+
+async def until_disconnect(request, coro, discard=None):
     """The result of `coro` (the request's serve), or None when the HTTP client disconnects first. The serve task is
     then cancelled, so the request's entries still in the queue are dropped before they reach the engine (ask cancels
     their futures, the workers skip done futures); a batch already on the GPU finishes. Without it a client that timed
@@ -15,15 +32,22 @@ async def until_disconnect(request, coro):
     The disconnect is the server's http.disconnect message, awaited by a task of its own (the handler has read the
     body, so nothing else receives): a waiting request costs the event loop nothing and is cancelled at once, where
     polling is_disconnected() every 0.25 s cost 15% of a core with 1,024 requests waiting. A serve that has ended
-    answers as it ended (its error raised, not lost); a cancelled handler cancels its serve too."""
+    answers as it ended (its error raised, not lost); a cancelled handler cancels its serve too. discard: called with
+    a result the serve gives that the cancelled handler will not read (it had ended, or ends despite the cancel), to
+    close it: a relayed stream held the replica's load count and connection for ever."""
     task = asyncio.ensure_future(coro)
     gone = asyncio.ensure_future(_disconnected(request.receive))
     try:
-        await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
-    finally:
-        gone.cancel()
-        task.cancel()  # (nothing once it has ended) the client is gone, or this handler was cancelled
-    await asyncio.wait({task})  # the serve's own clean-up first: ask drops the request's queued entries
+        try:
+            await asyncio.wait({task, gone}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            gone.cancel()
+            task.cancel()  # (nothing once it has ended) the client is gone, or this handler was cancelled
+        await asyncio.wait({task})  # the serve's own clean-up first: ask drops the request's queued entries
+    except BaseException:  # this handler was cancelled (shutdown): nobody reads the serve's result
+        if discard is not None:
+            task.add_done_callback(_dropper(discard))  # (at once when it has ended)
+        raise
     return None if task.cancelled() else task.result()
 
 

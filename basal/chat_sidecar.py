@@ -442,7 +442,8 @@ class ChatSidecar:
                                                        "accept-encoding": "identity",
                                                        "content-type": "application/json", **self.auth()})
             try:  # (until_disconnect: a client that leaves first cancels the call, which closes its connection)
-                upstream = await until_disconnect(request, self.client().send(req, stream=True))
+                upstream = await until_disconnect(request, self.client().send(req, stream=True),
+                                                  discard=lambda r: r.aclose())
             except httpx.HTTPError as e:
                 if self.proc is None and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
                     self.ready = False  # (a --chat-url that is down: not ready until its /health answers again)

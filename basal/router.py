@@ -1385,7 +1385,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
             except ClientDisconnect:  # the client left while sending the body
                 return JSONResponse(*CLIENT_GONE)
             relayed = {}  # (the replica's response headers the client needs: Retry-After, ...)
-            out = await until_disconnect(request, router.forward(request.url.path, body, headers, relayed))
+            out = await until_disconnect(request, router.forward(request.url.path, body, headers, relayed),
+                                         discard=lambda o: o[1].aclose() if isinstance(o[1], Upstream) else None)
             if out is None:  # the client is gone
                 return JSONResponse(*CLIENT_GONE)
             status, content, ctype = out
