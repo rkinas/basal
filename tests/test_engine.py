@@ -624,3 +624,16 @@ def test_the_media_memo_lets_a_requests_media_go_when_it_ends():
     del img
     gc.collect()
     assert ref() is None
+
+
+def test_the_inductor_cache_setup_leaves_the_directory_alone_without_torchs_private_module(monkeypatch):
+    """_persist_inductor_cache imported torch._inductor's private cache_dir_utils before its guard: a torch without
+    that module stopped start-up. The cache directory is now left as it is."""
+    import os
+    import sys
+
+    from basal import engine as eng
+    monkeypatch.setitem(sys.modules, "torch._inductor.runtime.cache_dir_utils", None)  # (its import raises)
+    monkeypatch.delenv("TORCHINDUCTOR_CACHE_DIR", raising=False)
+    eng._persist_inductor_cache()
+    assert "TORCHINDUCTOR_CACHE_DIR" not in os.environ

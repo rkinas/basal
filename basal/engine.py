@@ -764,9 +764,11 @@ def persist_compile_cache():
 
 
 def _persist_inductor_cache():
-    from torch._inductor.runtime.cache_dir_utils import default_cache_dir
-
     from . import INDUCTOR_CACHE_DIR_GIVEN
+    try:  # (a private module of torch's: a torch without it leaves the cache directory as it is)
+        from torch._inductor.runtime.cache_dir_utils import default_cache_dir
+    except ImportError:
+        return
     set_to = os.environ.get("TORCHINDUCTOR_CACHE_DIR")
     try:
         if INDUCTOR_CACHE_DIR_GIVEN or (set_to and os.path.abspath(set_to) != os.path.abspath(default_cache_dir())):
