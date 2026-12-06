@@ -18,8 +18,10 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import torch
@@ -298,8 +300,8 @@ class Explainer:
         is refused."""
         if body.get("facts", "off") not in ("off", "auto"):
             raise RequestError('facts must be "off" or "auto"')
-        if body.get("media"):
-            raise ValueError("basal-viz reads text only: remove the media to inspect this request")
+        if body.get("media"):  # (the client's to change: 422, not a server error)
+            raise RequestError("basal-viz reads text only: remove the media to inspect this request")
         with self.lock:
             t0 = time.perf_counter()
             state = body["state"]
@@ -313,7 +315,8 @@ class Explainer:
 def compare_served(res, served):
     """Largest difference between each explained distribution and the probabilities basal-serve returns."""
     for q in res["questions"]:
-        a = (served["answers"].get(q["qname"]) or {}).get("probabilities") or {}  # (null: skipped by its ask_if)
+        a = served["answers"].get(q["qname"])  # (null: a question its ask_if skipped; it failed with a 500)
+        a = (a.get("probabilities") if isinstance(a, dict) else None) or {}
         if q["label_key"] is not None:
             ours = {q["label_key"]: q["calibrated"][0]}  # multi: P(yes) per label
         else:
@@ -366,12 +369,22 @@ def main():
 
     async def explain(request):
         try:
-            body = await request.json()
+            # (as basal-serve reads a request: not JSON, not an object, a body nested too deep answers 422, where a
+            # list failed in explain with a 500 naming Python's error)
+            body = await request_json(request)
+            check_body(body)
+            check_json(body)
             async with inspection_lock:
                 res = await asyncio.get_running_loop().run_in_executor(None, ex.explain, body)
                 return JSONResponse(compare_served(res, await ex.srv.decide(body)))
         except Exception as e:  # noqa: BLE001
-            return JSONResponse({"error": str(e)}, status_code=http_status(e))
+            status = http_status(e)
+            if status < 500:
+                return JSONResponse({"error": str(e)}, status_code=status)
+            # a server error: its text (local paths, a driver's message) goes to the log, not to the page
+            traceback.print_exception(type(e), e, e.__traceback__, file=sys.stderr)
+            return JSONResponse({"error": f"basal-viz could not explain this request ({type(e).__name__}): its "
+                                          "terminal shows the details"}, status_code=status)
 
     async def lifespan(_app):
         task = asyncio.get_running_loop().create_task(ex.srv.worker())  # the batching loop of basal-serve
@@ -379,7 +392,8 @@ def main():
         task.cancel()
 
     from .auth import allowed_hosts, host_check
-    from .request import MAX_BODY_BYTES, limit_body
+    from .request import MAX_BODY_BYTES, check_json, limit_body, request_json
+    from .server import check_body
     from .ui import page_headers  # (as basal-serve's UI page: nothing from outside, never framed, no referrer)
     page = page_headers((HERE / "viz.html").read_bytes())
     app = Starlette(routes=[
