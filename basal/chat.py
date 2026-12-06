@@ -21,6 +21,7 @@ a message that is not system / user (one classification turn, no history), image
 such a list, and a user message with several lists when the system messages have none (which one is the options is
 not clear: the text to classify may hold a list of its own). "model", temperature, top_p, max_tokens, seed, stop and user are accepted and do not matter: the
 answer is the decision's argmax."""
+import bisect
 import math
 import re
 import time
@@ -37,6 +38,12 @@ NONE_WORDS = (r"(?<!\w)(?:none|nothing|neither|others?|not\s+(?:listed|any)|no\s
 # "Innovation" are not read as "brak" or "inne")
 ZERO_NUM = r"(?<![\w.,])0(?![\w,]|\.\d)"  # a 0 on its own (not 0.5, 0,5, 10 or 01)
 ZERO = re.compile(ZERO_NUM + r".{0,48}" + NONE_WORDS + "|" + NONE_WORDS + r".{0,48}" + ZERO_NUM, re.I)
+# said_zero finds what ZERO finds from these: each 0, and each place a "none" word can match with its end (every
+# alternative of NONE_WORDS on its own: its end at a word boundary is the only one it can have)
+ZEROS = re.compile(ZERO_NUM, re.I)
+NONE_AT = [re.compile(r"(?=(?<!\w)(" + alt + r")(?!\w))", re.I) for alt in (
+    r"none", r"nothing", r"neither", r"others?", r"not\s+(?:listed|any)", r"no\s+\w+\s+(?:fits?|applies|matches)",
+    r"żaden", r"żadn(?:a|e|y|ej|ego|ych|ym|ą)", r"nic", r"brak(?:u)?", r"inn(?:a|e|y|i|ej|ego|ych|ym|ą)")]
 QUESTION = {"en": "Which numbered option fits the text?", "pl": "Która z ponumerowanych opcji pasuje do tekstu?"}
 NONE = {"en": "None of the options", "pl": "Żadna z opcji"}
 REFUSED = {"stream": "streaming is not supported: send \"stream\": false",
@@ -146,8 +153,8 @@ def to_systemone(body, max_options=255):
         raise DecisionsError("basal.none must be true or false", "basal.none")
     from .prompt import lang_of
     lang = "pl" if lang_of(state) == "pl" or lang_of(instr) == "pl" else "en"
-    said_zero = bool(ZERO.search(rest if where_opts == "system" else instr + "\n" + rest))
-    none = ask.get("none", zero is not None or said_zero)
+    zero_said = said_zero(rest if where_opts == "system" else instr + "\n" + rest)
+    none = ask.get("none", zero is not None or zero_said)
     crit = dict(opts)
     if none:
         crit["0"] = zero or NONE[lang]
@@ -155,6 +162,30 @@ def to_systemone(body, max_options=255):
         raise DecisionsError(f"{len(crit)} options, at most {max_options} for this model", "messages")
     q = {"type": "choice", "instructions": instr or QUESTION[lang], "criteria": crit}
     return {"state": state, "questions": {"pick": q}}, crit
+
+
+def said_zero(text):
+    """Whether ZERO matches somewhere in text: a 0 on its own, then up to 48 characters of its line, then a "none"
+    word, or the word first and the 0 after it. Found from every 0 and every place a word can match (with bisection),
+    which is what the regex finds: its search held the event loop for about a second per MiB of "0 0 0 ...", a table
+    of zeros (each 0 tried a word at each of the 49 places after it)."""
+    zeros = [m.start() for m in ZEROS.finditer(text)]
+    if not zeros:
+        return False
+    words = sorted({m.span(1) for r in NONE_AT for m in r.finditer(text)})
+    breaks = [m.start() for m in re.finditer("\n", text)]
+
+    def one_line(a, b):  # (no line break in text[a:b]: "." does not match one)
+        i = bisect.bisect_left(breaks, a)
+        return i == len(breaks) or breaks[i] >= b
+    for s, e in words:
+        j = bisect.bisect_right(zeros, s - 1) - 1  # (the last 0 before the word: the shortest gap)
+        if j >= 0 and zeros[j] >= s - 49 and one_line(zeros[j] + 1, s):
+            return True
+        j = bisect.bisect_left(zeros, e)  # (the first 0 after it)
+        if j < len(zeros) and zeros[j] <= e + 48 and one_line(e, zeros[j]):
+            return True
+    return False
 
 
 def _lp(p):

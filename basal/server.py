@@ -5417,9 +5417,15 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
         """POST /v1/chat/completions (--chat-classify on, basal/chat.py): a gateway's "pick 1..n or 0" prompt as the
         choice question it stands for, answered as a chat completion whose message is the number."""
         from . import chat
-        check_json(body, finite=())
         cap = getattr(srv.backend, "max_codes", None)
-        s1, crit = chat.to_systemone(body, srv.max_options if cap is None else min(srv.max_options, cap))
+
+        def convert():  # (the body's walk and the lists' search: in a read thread, off the event loop)
+            check_json(body, finite=())
+            return chat.to_systemone(body, srv.max_options if cap is None else min(srv.max_options, cap))
+        if hasattr(srv, "read_pool"):
+            s1, crit = await asyncio.get_running_loop().run_in_executor(srv.read_pool(), convert)
+        else:
+            s1, crit = convert()
         return chat.to_completion(await srv.serve(s1), crit, body, srv.name)
     chat_route = route(as_chat, decision_failed, cached=False)  # (each reply has its own id and time)
 

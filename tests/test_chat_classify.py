@@ -348,3 +348,37 @@ def test_the_router_routes_a_chat_request_by_the_text_it_classifies():
         c.post("/v1/chat/completions", json=chat_body(user=long))
         c.post("/v1/chat/completions", json=chat_body(user=long + " Customer: where is it now?"))
     assert seen[0] == seen[1] and sum(n for (_, h), n in rt.routed.items() if h == "prefix") == 1
+
+
+def test_said_zero_finds_what_the_zero_regex_finds():
+    """said_zero (a 0 within 48 characters of a "none" word on its line, found by bisection) answers as ZERO.search,
+    whose search held the event loop for about a second per MiB of "0 0 0 ..." (a table of zeros): on random texts of
+    zeros, none words (inside other words too), line breaks, spaces, digits and case variants."""
+    import random
+    rnd = random.Random(5)
+    pieces = ["0", "0", " ", " ", "\n", "x", "none", "NONE", "Nothing", "neither", "other", "others", "otherss",
+              "mother", "not", "not  listed", "not\nany", "no", "no fruit fits", "no  x\tapplies", "żaden", "Żadna",
+              "żadnych", "nic", "Nic", "brak", "braku", "brake", "inne", "Inny", "beginning", "innovation", ".", ",",
+              "0.5", "0,5", "10", "01", "-", "=", "İ", "ı", "K", "\t", "a" * 30, " " * 45]
+    hits = 0
+    for _ in range(20000):
+        text = "".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 40)))
+        want = chat.ZERO.search(text) is not None
+        assert chat.said_zero(text) == want, repr(text)
+        hits += want
+    assert hits > 100, hits  # (texts where it is found, and many more where it is not)
+
+
+def test_a_chat_body_is_converted_off_the_event_loop(monkeypatch):
+    """--chat-classify: the body's walk and the search of its text for the options and "0 means none" run in a read
+    thread, so a long text does not hold the event loop; the answer is the same."""
+    import threading
+    names, real = [], chat.to_systemone
+
+    def to_systemone(*a, **k):
+        names.append(threading.current_thread().name)
+        return real(*a, **k)
+    monkeypatch.setattr(chat, "to_systemone", to_systemone)
+    r = post(server(), chat_body())
+    assert r.status_code == 200 and r.json()["choices"][0]["message"]["content"] == "1", r.text
+    assert names and all(n.startswith("basal-read") for n in names), names
