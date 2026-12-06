@@ -24,8 +24,9 @@ server will use. What the tier checks, and only that:
   after (a filesystem that cannot sync a directory: one warning, the file kept); read only when opened without
   following a symlink and without blocking (a FIFO), and when the descriptor shows a regular file of this user, 0600
   or stricter.
-- The signature (state_signature): what the keys and values depend on. The model's files (config.json and basal.json
-  whole; for each weight file the blob a Hugging Face snapshot's symlink names, its content hash (a snapshot's files
+- The signature (state_signature): what the keys and values depend on. The model's files (config.json, basal.json,
+  the shard indexes and a looped model's settings files whole; for each weight file, at the top of the folder or named
+  by a shard index, the blob a Hugging Face snapshot's symlink names, its content hash (a snapshot's files
   are trusted to be immutable), else the file's size, modification time and inode; and its full content digest), the adapter's identity, the dtype, quantisation and kernel
   options, the state cache's bit depth (a state continued from a quantised prefix holds its rounding), and the basal,
   torch, CUDA, transformers and GPU versions. A file must name it in its metadata, and it salts the keys.
@@ -184,22 +185,37 @@ def preflight(root):
 
 
 def weights_identity(model_dir):
-    """Bind disk entries to complete local weight contents and the configuration: config.json, basal.json and a looped
-    model's settings files (its weight files, gates, controllers and LoRA included, are among the safetensors)."""
+    """Bind disk entries to complete local weight contents and the configuration: config.json, basal.json, the shard
+    indexes, a looped model's settings files, and every weight file at the top of the folder or named by a shard index,
+    also in a subfolder (a looped model's gates, controllers and LoRA are among the top-level safetensors)."""
     from .file_identity import verified_file
     from .varloop import CORE_GATE_HEAD_CONFIG, PASS2_LORA_CONFIG, VARLOOP_CONFIG_FILE
     md = Path(model_dir)
     h = hashlib.sha256()
-    for name in ("config.json", "basal.json", VARLOOP_CONFIG_FILE, PASS2_LORA_CONFIG, CORE_GATE_HEAD_CONFIG,
-                 "u1a16_gauge_meta.json"):
+    indexes = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+    for name in ("config.json", "basal.json", *indexes, VARLOOP_CONFIG_FILE, PASS2_LORA_CONFIG,
+                 CORE_GATE_HEAD_CONFIG, "u1a16_gauge_meta.json"):
         f = md / name
         h.update(name.encode() + b"\0" + (f.read_bytes() if f.is_file() else b"-") + b"\0")
-    for f in sorted(list(md.glob("*.safetensors")) + list(md.glob("*.bin"))):
+    # The shards an index names are the files transformers loads, and they may sit in a subfolder: a tensor changed in
+    # one of those left the signature as it was, so a restart continued old states with the new weights.
+    names = {f.name for f in list(md.glob("*.safetensors")) + list(md.glob("*.bin"))}
+    for name in indexes:
+        try:
+            weight_map = json.loads((md / name).read_text(encoding="utf-8")).get("weight_map") or {}
+        except (OSError, ValueError, AttributeError):
+            continue  # (no index, or one the model load reports as unreadable: its bytes are hashed above)
+        names.update(v for v in weight_map.values() if isinstance(v, str))
+    for name in sorted(names):
+        f = md / name
+        if not f.is_file():
+            h.update(f"{name}\0missing\0".encode())
+            continue
         st = f.stat()
         if f.is_symlink():
-            h.update(f"{f.name}\0blob\0{os.path.basename(os.readlink(f))}\0{st.st_size}\0".encode())
+            h.update(f"{name}\0blob\0{os.path.basename(os.readlink(f))}\0{st.st_size}\0".encode())
         else:
-            h.update(f"{f.name}\0file\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}\0".encode())
+            h.update(f"{name}\0file\0{st.st_size}\0{st.st_mtime_ns}\0{st.st_ino}\0".encode())
         _, digest = verified_file(f)
         h.update(digest.encode())
     return h.hexdigest()

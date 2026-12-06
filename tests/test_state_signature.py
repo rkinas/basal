@@ -99,3 +99,67 @@ def test_a_restart_with_the_same_settings_reads_the_states_and_another_computes_
     finally:
         for be in running:
             be.state_cache.close()
+
+
+@pytest.fixture
+def sharded_dir(tmp_path):
+    """A model whose shard index names two shards in a subfolder (as test_interpolate's sharded checkpoints)."""
+    d = tmp_path / "sharded"
+    (d / "weights").mkdir(parents=True)
+    (d / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    (d / "weights" / "model-00001-of-00002.safetensors").write_bytes(bytes(range(256)) * 512)
+    (d / "weights" / "model-00002-of-00002.safetensors").write_bytes(bytes(range(255, -1, -1)) * 512)
+    index = {"weight_map": {"a.weight": "weights/model-00001-of-00002.safetensors",
+                            "b.weight": "weights/model-00002-of-00002.safetensors"}}
+    (d / "model.safetensors.index.json").write_text(json.dumps(index))
+    return d
+
+
+def test_the_signature_follows_a_shard_in_a_subfolder_and_the_shard_index(sharded_dir):
+    """The shards a shard index names, in a subfolder too, and the index itself are part of the identity: a tensor
+    changed in a nested shard, or a tensor the index maps to the other shard, left the signature as it was."""
+    base = state_disk.state_signature(sharded_dir, {})
+    assert base == state_disk.state_signature(sharded_dir, {})  # the same checkpoint: the same signature
+    shard = sharded_dir / "weights" / "model-00001-of-00002.safetensors"
+    data = bytearray(shard.read_bytes())
+    data[100] ^= 1
+    shard.write_bytes(bytes(data))
+    changed = state_disk.state_signature(sharded_dir, {})
+    assert changed != base
+    index = json.loads((sharded_dir / "model.safetensors.index.json").read_text())
+    index["weight_map"]["b.weight"] = "weights/model-00001-of-00002.safetensors"  # both shards still exist
+    (sharded_dir / "model.safetensors.index.json").write_text(json.dumps(index))
+    assert state_disk.state_signature(sharded_dir, {}) not in (base, changed)
+
+
+def test_a_restart_over_a_changed_nested_shard_computes_the_states(sharded_dir, tmp_path):
+    """Restarts over one directory with a sharded model: the same checkpoint reads the state back; a changed shard in
+    the subfolder, or a changed index, computes it."""
+    root = tmp_path / "states"
+    g = requests(random.Random(7), [1] + [random.Random(7).randrange(3, 50) for _ in range(30)], 1)
+    running = []
+
+    def restart():
+        if running:  # (the old server's writes done and its lock released, as in a restart)
+            running.pop().state_cache.close()
+        be = Stub(tiny())
+        be._state_disk(sharded_dir, root, 1.0, options(be), 1, 16)
+        running.append(be)
+        check(be, g)
+        be.state_cache.disk.flush()
+        return be.state_cache.stats()
+
+    try:
+        assert restart()["disk_loads"] == 0
+        assert restart()["disk_loads"] == 1                     # the same checkpoint: read back
+        shard = sharded_dir / "weights" / "model-00002-of-00002.safetensors"
+        shard.write_bytes(shard.read_bytes()[::-1])
+        assert restart()["disk_loads"] == 0                     # a changed nested shard: computed
+        assert restart()["disk_loads"] == 1
+        index = json.loads((sharded_dir / "model.safetensors.index.json").read_text())
+        index["weight_map"]["a.weight"] = "weights/model-00002-of-00002.safetensors"
+        (sharded_dir / "model.safetensors.index.json").write_text(json.dumps(index))
+        assert restart()["disk_loads"] == 0                     # another shard map: computed
+    finally:
+        for be in running:
+            be.state_cache.close()
