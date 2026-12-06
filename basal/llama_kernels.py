@@ -1,17 +1,19 @@
 """Pure-Triton fused layer kernels for Llama / Bielik 3.0 (basal/llama_graph.py):
 - add_rmsnorm(h, res, w, eps)              fused residual add + RMSNorm (exact LlamaRMSNorm fp32 variance)
 - add_rmsnorm_fp8(h, res, w, eps, xs)      fused residual add + RMSNorm + static per-tensor FP8 quant
-- add_rmsnorm_fp8_block(h, res, w, eps)    fused residual add + RMSNorm + 1x128 block FP8 quant
 - qkv_rope(qkv, cos, sin, H, Hkv, D)       fused split-QKV + in-place fp32 RoPE in native NHD layout
 - kv_rope(kv, cos, sin, Hkv, D)            fused split-KV + RoPE for last-layer readout slicing / Pass-1 early stop
 - q_rope(q, cos, sin, H, D)                fused Q-only RoPE on readout rows
 - swiglu(gu)                               fused SiLU(gate) * up from merged gate_up output
 - swiglu_fp8(gu, xs)                       fused SiLU(gate) * up + static per-tensor FP8 quant
 - swiglu_fp8_block(gu)                     fused SiLU(gate) * up + 1x128 block FP8 quant
+  (both quantise the fp32 product: swiglu rounds SiLU(gate) and the product to the input dtype, so swiglu and a
+  separate FP8 cast can give other codes at rounding boundaries)
 - LosslessMergedFP8Linear                  merged ModelOpt FP8 weights with per-column weight_scale (zero re-quant!)
 
 Every op is registered via torch.library.triton_op on CUDA (zero torch.compile graph breaks, CUDA-graph capturable,
-deterministic fixed tiles) and has an exact PyTorch fallback on CPU / non-CUDA devices.
+deterministic fixed tiles) and has a PyTorch fallback on CPU / non-CUDA devices: the same maths, not the same bits
+everywhere (the RoPE and fused FP8 SwiGLU kernels keep fp32 where the fallback computes in the input dtype).
 """
 import torch
 import torch.nn.functional as F
