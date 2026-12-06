@@ -256,13 +256,19 @@ def check_systemone(tok, template):
 
 
 def systemone_temperatures(cal):
-    """{"<type>.<llama.cpp bucket>": T} of a basal calibration (calibration file 2, one option order); ValueError when a
-    llama.cpp bucket would need two of basal's temperatures."""
-    from .server import temperature
+    """{"<type>.<llama.cpp bucket>": T} of a basal calibration (calibration file 2, one option order, the canonical
+    layout, as basal-serve reads them: fitted_on.orders / fitted_on.layout first, a file that records neither counts
+    as one order, canonical); ValueError when a llama.cpp bucket would need two of basal's temperatures."""
+    from .server import calibration_layout, calibration_orders, temperature
 
-    if cal.get("prompt", 2) != 2 or cal.get("orders", 1) != 1:
-        raise ValueError("the calibration was fitted for another prompt format or for several option orders; "
-                         "llama.cpp reads prompt format 2 in one option order")
+    orders, layout = calibration_orders(cal), calibration_layout(cal)
+    if cal.get("prompt", 2) != 2:
+        raise ValueError("the calibration was fitted for another prompt format; llama.cpp reads prompt format 2")
+    if orders not in (None, 1) or layout != "canonical":
+        raise ValueError(f"the calibration was fitted on {orders} option order{'' if orders == 1 else 's'} in the "
+                         f"{layout} layout; llama.cpp "
+                         "reads one option order in the canonical layout: fit a calibration for that reading "
+                         "(basal-calibrate --orders 1) or pass another file with --calibration")
     out = {}
     for typ, (lo, hi) in SYSTEMONE_COUNTS.items():
         for name, b_lo, b_hi in LLAMA_BUCKETS:

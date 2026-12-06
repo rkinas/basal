@@ -128,6 +128,20 @@ def test_calibrations_llama_cpp_cannot_hold_are_refused():
             G.systemone_temperatures(cal)
 
 
+def test_the_orders_and_layout_basal_calibrate_records_are_read_too():
+    """basal-calibrate records the option orders and the layout in fitted_on: only a top-level "orders" was read, so a
+    file fitted on two orders in the state_twice layout gave its temperatures to a one-order canonical GGUF. The
+    readers basal-serve uses decide now; a file that records neither still counts as one order, canonical."""
+    two = dict(CAL_45B, fitted_on={"model": "m", "orders": 2, "layout": "canonical"})
+    twice = dict(CAL_45B, fitted_on={"model": "m", "orders": 1, "layout": "state_twice"})
+    for cal, msg in ((two, "2 option orders"), (twice, "state_twice layout"),
+                     (dict(two, orders=1), "2 option orders"), (dict(CAL_45B, layout="qfirst"), "qfirst layout")):
+        with pytest.raises(ValueError, match=msg):
+            G.systemone_temperatures(cal)
+    one = dict(CAL_45B, fitted_on={"model": "m", "orders": 1, "layout": "canonical"})
+    assert G.systemone_temperatures(one) == G.systemone_temperatures(CAL_45B)
+
+
 def test_calibration_file_choice(tmp_path):
     for name in ("CALIBRATION.json", "CALIBRATION.gguf.json", "CALIBRATION.llamacpp.json"):
         (tmp_path / name).write_text("{}", encoding="utf-8")
