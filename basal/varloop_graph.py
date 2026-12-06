@@ -1551,7 +1551,6 @@ class VarLoopGemma4Graph:
         row_end = n - fp8_bf16_layers if fp8_bf16_layers > 0 else n
         self.gu = {}
         self.fp8_experts = {}
-        self._fp8_mode = fp8
         self.merged = self._merge() if merge else 0
         self.u1_a16_stats = self._quant_u1_a16(model_dir, weights_digest=weights_digest, has_adapter=has_adapter)
         if fp8 == "row":
