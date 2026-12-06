@@ -278,7 +278,11 @@ class Gemma4Graph:
             raise ValueError(f"unknown --global-attn {global_attn!r} (flex or triton)")
         if global_attn == "triton":
             dims = {layer.self_attn.head_dim for t, layer in zip(self.types, self.layers) if t == "full_attention"}
-            why = attn512.available()
+            why = attn512.available(dev)
+            dt = lm.embed_tokens.weight.dtype
+            if not why and dt not in (torch.bfloat16, torch.float16):  # (fp32 tiles of 512-wide heads: past the
+                # shared memory of a block on Hopper, an out-of-resources error at the first forward)
+                why = f"its tiles take bf16 or fp16 heads, not {str(dt).removeprefix('torch.')} (--dtype bfloat16)"
             if not why and dims != {512}:
                 why = f"the global layers' heads are {sorted(dims)} wide, not 512"
             if not why and kernels.get("full_attention") != "flex":

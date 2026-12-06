@@ -20,11 +20,11 @@ _BUILD = threading.Lock()  # (prepare builds the op once, in one thread)
 _BUILD_ERROR = []  # (the first build's failure: a second build would only find the op registered already)
 
 
-def available():
-    """None if the kernel runs here, else why not."""
-    if not torch.cuda.is_available():
+def available(device=None):
+    """None if the kernel runs here (on device: the model's GPU, default the current one), else why not."""
+    if not torch.cuda.is_available() or (device is not None and torch.device(device).type != "cuda"):
         return "needs a CUDA GPU"
-    if torch.cuda.get_device_capability() != (9, 0):
+    if torch.cuda.get_device_capability(device) != (9, 0):
         return "needs a Hopper GPU (sm_90; its tiles need more shared memory than other GPU classes have per block)"
     try:
         import triton  # noqa: F401

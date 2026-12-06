@@ -47,12 +47,12 @@ def test_off_by_default():
 
 def test_refused_where_it_cannot_run(monkeypatch):
     m = tiny("e4b")
-    monkeypatch.setattr(attn512, "available", lambda: "needs a CUDA GPU")  # the reason of a CPU, on any machine
+    monkeypatch.setattr(attn512, "available", lambda *a: "needs a CUDA GPU")  # the reason of a CPU, on any machine
     with pytest.raises(ValueError, match="--global-attn triton: needs a CUDA GPU"):
         Gemma4Graph(m, kernels="flex", global_attn="triton")
-    monkeypatch.setattr(attn512, "available", lambda: None)
+    monkeypatch.setattr(attn512, "available", lambda *a: None)
     with pytest.raises(ValueError, match="heads are \\[16\\] wide, not 512"):  # the tiny model's global heads
-        Gemma4Graph(m, kernels="flex", global_attn="triton")
+        Gemma4Graph(m.to(torch.bfloat16), kernels="flex", global_attn="triton")
     with pytest.raises(ValueError, match="unknown --global-attn 'cudnn'"):
         Gemma4Graph(m, global_attn="cudnn")
     assert Gemma4Graph(m).global_attn == "flex"
@@ -66,6 +66,18 @@ def test_available_is_hopper_only(monkeypatch):
     for cap, ok in (((9, 0), True), ((12, 0), False), ((10, 0), False), ((8, 0), False)):
         monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, cap=cap: cap)
         assert (attn512.available() is None) == ok
+    assert attn512.available(torch.device("cpu")) == "needs a CUDA GPU"  # (the model's own device)
+
+
+def test_refused_for_float32_weights(monkeypatch):
+    """--dtype float32 with --global-attn triton: fp32 tiles of 512-wide heads need more shared memory than a Hopper
+    block has, an out-of-resources error at the first forward. Refused when the forward is built, naming the fix."""
+    monkeypatch.setattr(attn512, "available", lambda *a: None)
+    monkeypatch.setattr(attn512, "prepare", lambda: None)
+    with pytest.raises(ValueError, match="bf16 or fp16 heads, not float32 \\(--dtype bfloat16\\)"):
+        Gemma4Graph(tiny("31b").float(), kernels="flex", global_attn="triton")
+    with pytest.raises(ValueError, match="heads are \\[16\\] wide"):  # (bf16 passes this check: the next one refuses)
+        Gemma4Graph(tiny("31b").to(torch.bfloat16), kernels="flex", global_attn="triton")
 
 
 def test_flag(monkeypatch):
