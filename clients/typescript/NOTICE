@@ -1,0 +1,34 @@
+basal
+Copyright 2026 Remigiusz Kinas
+
+This product includes models fine-tuned from the following works, licensed under the Apache License, Version 2.0:
+
+  basal-2.0-4.5B  <- speakleash/Bielik-4.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-4.5B-v3.0-Instruct)
+  basal-2.0-max   <- speakleash/Bielik-PL-11B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-PL-11B-v3.0-Instruct)
+  basal-2.0-mini  <- speakleash/Bielik-1.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-1.5B-v3.0-Instruct)
+  basal-1.5-4.5B  <- speakleash/Bielik-4.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-4.5B-v3.0-Instruct)
+  basal-1.5-max   <- speakleash/Bielik-PL-11B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-PL-11B-v3.0-Instruct)
+  basal-1.5-mini  <- speakleash/Bielik-1.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-1.5B-v3.0-Instruct)
+  basal-1.0-4.5B  <- speakleash/Bielik-4.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-4.5B-v3.0-Instruct)
+  basal-1.0-1.5B  <- speakleash/Bielik-1.5B-v3.0-Instruct  (https://huggingface.co/speakleash/Bielik-1.5B-v3.0-Instruct)
+  basal-omni-1.0-max   <- google/gemma-4-12B-it  (https://huggingface.co/google/gemma-4-12B-it)
+  basal-omni-1.0-mini  <- google/gemma-4-E4B-it  (https://huggingface.co/google/gemma-4-E4B-it)
+
+The inference engine in this repository is original work licensed under the Apache License, Version 2.0. It
+includes contributions by Paweł Kiszczak, Piotr Durlej, Kuba Sołtys, Michał Kardyś and @lukaspoloki (README.md,
+Contributors).
+
+Fonts of the basal-serve web page (basal/fonts, latin and latin-ext subsets), licensed under the SIL Open Font License,
+Version 1.1 (basal/fonts/OFL-*.txt):
+  DM Sans        Copyright 2014 The DM Sans Project Authors (https://github.com/googlefonts/dm-fonts)
+  Space Grotesk  Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk)
+
+Training data attribution (basal-1.0 models):
+  English decision items in the training data were converted from the public corpus
+  avbiswas/bev-decision-150K (https://huggingface.co/datasets/avbiswas/bev-decision-150K), which aggregates questions
+  derived from many upstream sources. Its maintainers ask users to check and attribute those upstream sources; row-level
+  source identifiers are not available, so the upstream sources of these items are not documented individually.
+
+basal-1.5 models: released under the Apache License, Version 2.0.
+basal-2.0 models: released under the Apache License, Version 2.0.
+basal-omni-1.0 models: released under the Apache License, Version 2.0.

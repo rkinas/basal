@@ -8,11 +8,18 @@ version = "3.0.5"  # basal-engine's: the two are released together, and basal-en
 description = "Python client for basal-serve: typed decisions (choice / yes-no / score) with calibrated probabilities"
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]  # copies of the repository's (tests/test_versions.py)
 requires-python = ">=3.10"
 dependencies = ["httpx>=0.28"]
 
 [project.optional-dependencies]
 test = ["pytest"]  # tests/ (CI's client-only job): the client against stub servers, no engine
+
+[project.urls]
+Repository = "https://github.com/rkinas/basal/tree/main/clients/python"
+Documentation = "https://github.com/rkinas/basal/blob/main/docs/INSTALL.md#python-client"
+Changelog = "https://github.com/rkinas/basal/blob/main/docs/WHATS_NEW.md"
+Issues = "https://github.com/rkinas/basal/issues"
 
 [tool.setuptools]
 packages = ["basal_sdk"]

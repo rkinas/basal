@@ -10,7 +10,8 @@ clients/python/pyproject.toml, the package basal_sdk/); a wheel is checked again
 wheel must hold every file git tracks under its package (for basal/: the modules, the web pages and their fonts, the
 examples, the fla kernel configs) and nothing else besides its .dist-info, with the distribution name of its
 pyproject.toml, the version of its package's __init__.py and one console script per [project.scripts] entry of its
-pyproject.toml; basal-engine's must require basal-sdk at exactly its own version (the two are released together). A
+pyproject.toml, and LICENSE and NOTICE in its .dist-info/licenses/ (Apache-2.0 asks that the license go with the work);
+basal-engine's must require basal-sdk at exactly its own version (the two are released together). A
 data file that pyproject.toml's package-data does not name is left out of the wheel without a word, and an installed
 basal then fails only where it reads that file (GET /ui, basal-selfcheck's examples).
 
@@ -32,6 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SDK = ROOT / "clients" / "python"
 PROJECTS = {"basal-engine": (ROOT, "basal"), "basal-sdk": (SDK, "basal_sdk")}  # distribution -> (its pyproject's
 # directory, its package)
+LICENSES = ("LICENSE", "NOTICE")  # in every wheel's .dist-info/licenses/ (setuptools 77+: pyproject's license-files)
 
 
 def dist_name(root=ROOT):
@@ -103,6 +105,7 @@ def problems(wheel, files, entry_points, want, dist="basal-engine", required=Non
             out.append(f"version {got[1] if got else None}, its __init__.py has {want}")
         listed = set(re.findall(r"^Requires-Dist: ([^\r\n]+?)\r?$", meta, re.M))
         out += [f"Requires-Dist {r} missing" for r in required if r not in listed]
+        out += [f"missing: {info}licenses/{f}" for f in LICENSES if f"{info}licenses/{f}" not in names]
         ini = configparser.ConfigParser(interpolation=None)
         ini.optionxform = str  # names as written
         if info + "entry_points.txt" in names:

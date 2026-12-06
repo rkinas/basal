@@ -82,6 +82,14 @@ basal-navigate = "basal.navigate:main"
 basal-fuse-adapter = "basal.adapter:main"
 basal-fold-temperature = "basal.fold:main"
 
+# the links of the project's PyPI page
+[project.urls]
+Homepage = "https://basal.si5.pl/"
+Repository = "https://github.com/rkinas/basal"
+Documentation = "https://github.com/rkinas/basal/tree/main/docs"
+Changelog = "https://github.com/rkinas/basal/blob/main/docs/WHATS_NEW.md"
+Issues = "https://github.com/rkinas/basal/issues"
+
 [tool.setuptools]
 packages = ["basal"]
 

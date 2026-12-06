@@ -110,3 +110,17 @@ def test_the_docs_pull_the_image_the_release_workflow_pushes():
     want = __version__ if int(__version__.split(".")[0]) >= 3 else "3.0.0"
     assert set(re.findall(r"ghcr\.io/rkinas/basal-serve:([0-9][\w.]*)", install)) == {want}
     assert f"docker pull ghcr.io/rkinas/basal-serve:{want}\n" in install
+
+
+def test_the_clients_ship_the_repository_s_license_and_notice():
+    """basal-sdk and basal-client are packed from their own directories, so each holds copies of the repository's
+    LICENSE and NOTICE (Apache-2.0 asks that the license go with the work): basal-sdk's wheel and sdist take them
+    (license-files), and npm packs them (files). A change to NOTICE is copied to both."""
+    for client in ("python", "typescript"):
+        for name in ("LICENSE", "NOTICE"):
+            copy = ROOT / "clients" / client / name
+            assert copy.read_bytes() == (ROOT / name).read_bytes(), f"clients/{client}/{name} differs from {name}"
+    sdk = (ROOT / "clients" / "python" / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r'^license-files = \["LICENSE", "NOTICE"\]', sdk, re.M)
+    files = json.loads((ROOT / "clients" / "typescript" / "package.json").read_text(encoding="utf-8"))["files"]
+    assert {"LICENSE", "NOTICE"} <= set(files)

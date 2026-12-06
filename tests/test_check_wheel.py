@@ -1,6 +1,7 @@
 """scripts/check_wheel.py, CI's check of the built wheels (basal-engine's and basal-sdk's), on wheels written here: the
 tree's own files pass; a file that package-data leaves out, a file from outside the package, another distribution
-name, another version, a changed console script and an engine without its client's pin are named."""
+name, another version, a changed console script, an engine without its client's pin and a wheel without LICENSE and
+NOTICE are named."""
 import subprocess
 import zipfile
 
@@ -12,12 +13,15 @@ from scripts import check_wheel
 SDK = check_wheel.SDK
 
 
-def write_wheel(path, files, version, scripts, eol="\n", dist="basal-engine", requires=None):
+def write_wheel(path, files, version, scripts, eol="\n", dist="basal-engine", requires=None,
+                licenses=check_wheel.LICENSES):
     requires = check_wheel.requires(dist, version) if requires is None else requires
     with zipfile.ZipFile(path, "w") as z:
         for name in sorted(files):
             z.writestr(name, b"")
         info = f"{check_wheel.escaped(dist)}-{version}.dist-info/"
+        for name in licenses:
+            z.writestr(f"{info}licenses/{name}", b"")
         z.writestr(info + "METADATA",
                    (f"Metadata-Version: 2.4\nName: {dist}\nVersion: {version}\n"
                     + "".join(f"Requires-Dist: {r}\n" for r in ["torch>=2.11", *requires])).replace("\n", eol))
@@ -68,7 +72,7 @@ def test_what_a_wheel_gets_wrong_is_named(tmp_path):
 def test_a_wheel_of_the_2x_distribution_name_is_named(tmp_path):
     """basal 2.x built the distribution "basal" (basal-<version>.dist-info); 3.0's is basal-engine."""
     files, scripts = {"basal/__init__.py"}, {"basal-serve": "basal.server:main"}
-    old = write_wheel(tmp_path / "old.whl", files, "2.8.0", scripts, dist="basal")
+    old = write_wheel(tmp_path / "old.whl", files, "2.8.0", scripts, dist="basal", licenses=())
     assert check_wheel.problems(old, files, scripts, "2.8.0") == [
         "not in the tree: basal-2.8.0.dist-info/METADATA", "not in the tree: basal-2.8.0.dist-info/RECORD",
         "not in the tree: basal-2.8.0.dist-info/entry_points.txt",
@@ -79,7 +83,9 @@ def test_a_wheel_of_the_2x_distribution_name_is_named(tmp_path):
         z.writestr("basal_engine-2.8.0.dist-info/METADATA", "Metadata-Version: 2.4\nName: basal\nVersion: 2.8.0\n"
                    "Requires-Dist: basal-sdk==2.8.0\n")
         z.writestr("basal_engine-2.8.0.dist-info/entry_points.txt", "[console_scripts]\nbasal-serve = basal.server:main\n")
-    assert check_wheel.problems(wrong, files, scripts, "2.8.0") == ["distribution basal, pyproject.toml has basal-engine"]
+    assert check_wheel.problems(wrong, files, scripts, "2.8.0") == [
+        "distribution basal, pyproject.toml has basal-engine", "missing: basal_engine-2.8.0.dist-info/licenses/LICENSE",
+        "missing: basal_engine-2.8.0.dist-info/licenses/NOTICE"]
 
 
 def test_name_console_scripts_and_version_come_from_pyproject_and_the_package():
@@ -121,3 +127,13 @@ def test_the_engine_requires_the_client_of_its_own_version(tmp_path):
     assert check_wheel.problems(whl, files, scripts, "3.0.0") == []
     sdk = write_wheel(tmp_path / "s.whl", {"basal_sdk/__init__.py"}, "3.0.0", {}, dist="basal-sdk")
     assert check_wheel.problems(sdk, {"basal_sdk/__init__.py"}, {}, "3.0.0", "basal-sdk") == []
+
+
+def test_a_wheel_without_license_or_notice_is_named(tmp_path):
+    """Both wheels carry the repository's LICENSE and NOTICE (pyproject.toml's license-files; basal-sdk's are copies in
+    clients/python): basal-sdk 3.0.5 was built without them."""
+    files = {"basal_sdk/__init__.py"}
+    for licenses, missing in ((), ["LICENSE", "NOTICE"]), (("LICENSE",), ["NOTICE"]):
+        sdk = write_wheel(tmp_path / "s.whl", files, "3.0.0", {}, dist="basal-sdk", licenses=licenses)
+        assert check_wheel.problems(sdk, files, {}, "3.0.0", "basal-sdk") == [
+            f"missing: basal_sdk-3.0.0.dist-info/licenses/{f}" for f in missing]
