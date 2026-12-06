@@ -41,7 +41,8 @@ class CancelOnDisconnect:
     """An ASGI app that reads its own request (the MCP endpoint), cancelled when its client disconnects before its
     response is complete: the server's messages reach it through a task of ours, which sees the http.disconnect.
     A stateless MCP request's session ends with its handler, and the tool call with it. When no response has started,
-    the 499 of a request whose client left is sent (nobody reads it)."""
+    the 499 of a request whose client left is sent (nobody reads it). The app cancelled for another reason while its
+    client is still there (its task group ended at shutdown) is no disconnect: no 499, and the cancellation goes on."""
 
     def __init__(self, app):
         self.app = app
@@ -50,7 +51,7 @@ class CancelOnDisconnect:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        inbox, state = asyncio.Queue(), {"started": False, "complete": False}
+        inbox, state = asyncio.Queue(), {"started": False, "complete": False, "gone": False}
 
         async def sent(message):
             if message["type"] == "http.response.start":
@@ -67,6 +68,7 @@ class CancelOnDisconnect:
                 inbox.put_nowait(message)
                 if message["type"] == "http.disconnect":
                     if not state["complete"]:
+                        state["gone"] = True
                         task.cancel()
                     return
 
@@ -78,6 +80,8 @@ class CancelOnDisconnect:
             task.cancel()  # (nothing once it has ended) or this handler was cancelled
         if not task.cancelled():
             task.result()
+        elif not state["gone"]:  # (cancelled from within, the client still connected: not ours to answer)
+            raise asyncio.CancelledError()
         elif not state["started"]:
             body, status = CLIENT_GONE
             await send({"type": "http.response.start", "status": status,

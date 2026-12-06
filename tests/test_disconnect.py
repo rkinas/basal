@@ -558,3 +558,33 @@ def test_cancel_on_disconnect_passes_every_body_chunk_and_lets_its_own_cancellat
             await t
         return sent
     assert asyncio.run(shutdown()) == []
+
+    async def cancelled_within(gone):
+        """The app cancelled from within (its task group ended at shutdown) with the client still connected: it
+        answered 499 as if the client had left, and swallowed the cancellation. A client that did leave still gets
+        its 499."""
+        sent = []
+
+        async def app(scope, receive, send):
+            await receive()
+            if gone:
+                await receive()  # (the http.disconnect: cancelled here by the wrapper)
+            raise asyncio.CancelledError
+
+        msgs = [{"type": "http.request", "body": b"{}", "more_body": False}] + ([{"type": "http.disconnect"}] if gone
+                                                                                 else [])
+
+        async def receive():
+            if msgs:
+                return msgs.pop(0)
+            await asyncio.get_running_loop().create_future()
+
+        async def send(m):
+            sent.append(m)
+        try:
+            await CancelOnDisconnect(app)({"type": "http"}, receive, send)
+        except asyncio.CancelledError:
+            return "cancelled", [m.get("status") for m in sent]
+        return "returned", [m.get("status") for m in sent]
+    assert asyncio.run(cancelled_within(False)) == ("cancelled", [])
+    assert asyncio.run(cancelled_within(True)) == ("returned", [499, None])
