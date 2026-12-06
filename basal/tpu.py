@@ -18,10 +18,15 @@ DTYPES = ("bfloat16", "float32")  # weight / activation dtypes of the TPU backen
 
 
 def load_safetensors(path):
-    """Memory-map a .safetensors file into numpy arrays without torch (the safetensors numpy API cannot read BF16)."""
+    """Memory-map a .safetensors file into numpy arrays without torch (the safetensors numpy API cannot read BF16). The
+    header and every tensor's bytes are checked against the file's size first (a truncated or damaged file failed with
+    a JSON or reshape error, or read a tensor its header did not describe)."""
     from ml_dtypes import bfloat16
     mm = np.memmap(path, dtype=np.uint8, mode="r")
-    n = struct.unpack("<Q", mm[:8].tobytes())[0]
+    n = struct.unpack("<Q", mm[:8].tobytes())[0] if len(mm) >= 8 else len(mm)
+    if 8 + n > len(mm):
+        raise ValueError(f"{path}: a safetensors header of {n} bytes does not fit in the file of {len(mm)} bytes: the "
+                         "file is truncated or not a safetensors file; download it again")
     header = json.loads(mm[8: 8 + n].tobytes())
     out = {}
     for name, meta in header.items():
@@ -31,6 +36,11 @@ def load_safetensors(path):
         if dt is None:
             raise ValueError(f"{path}: unsupported safetensors dtype {meta['dtype']} ({name})")
         a, b = meta["data_offsets"]
+        size = math.prod(meta["shape"]) * np.dtype(dt).itemsize
+        if not 0 <= a <= b <= len(mm) - 8 - n or b - a != size:
+            raise ValueError(f"{path}: tensor {name} ({meta['dtype']} {meta['shape']}, {size} bytes) is said to be at "
+                             f"bytes {a}..{b} of the {len(mm) - 8 - n} after the header: the file is truncated or "
+                             "damaged; download it again")
         out[name] = mm[8 + n + a: 8 + n + b].view(dt).reshape(meta["shape"])
     return out
 
@@ -249,8 +259,10 @@ class TPUBackend(GraphBackend):
 
     def _warm(self):
         """Compile every bucket shape before serving: the forward and the readout per (batch, length), so no request
-        waits for a compilation (the readout's shape does not depend on the number of readouts)."""
-        for L in self.LENS + self.long_lens:
+        waits for a compilation (the readout's shape does not depend on the number of readouts). Only the lengths a
+        prompt within max_len reaches: the buckets above its own (--max-len 512 compiled every shape up to 3072)."""
+        top = self._bucket(self.max_len, self.LENS)
+        for L in [x for x in self.LENS + self.long_lens if x <= top]:
             for b in self.BATCHES:
                 if b * L <= self.TOKEN_BUDGET or b == 1:
                     self._forward_rows([([0] * L, list(range(L)), [0] * L, [L - 1], [-1])] * b, b, L)
@@ -309,6 +321,8 @@ class TPUBackend(GraphBackend):
         """GraphBackend.run_shared's contract: the option probabilities of every prompt of every group; done(k, res)
         (optional) is called for group k as soon as all its units are read out. Without `shared` every prompt is a
         unit of its own (GraphBackend._units)."""
+        if not groups:  # (as GraphBackend: max() of no units raised)
+            return []
         units = self._units(groups)
         longest = max(len(u[0][0]) for u in units)
         if longest > self.max_len:  # refuse before anything is compiled or run

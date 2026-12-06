@@ -238,3 +238,28 @@ def test_broken_jax_is_no_tpu(monkeypatch):
 
     monkeypatch.setattr(builtins, "__import__", no_jax)
     assert tpu_available() is False
+
+
+def test_rms_norm_rounds_as_transformers_in_bf16():
+    """tpu_kernels.rms_norm multiplied the weight in fp32 and rounded once; transformers' LlamaRMSNorm rounds the
+    normalised states to bf16 first, then multiplies (weight * x.to(input_dtype)): a quarter of the bf16 outputs
+    differed by a step. Now the same order (left: sqrt instead of rsqrt, a few elements); fp32 is unchanged."""
+    import jax.numpy as jnp
+    from transformers.models.llama.modeling_llama import LlamaRMSNorm
+
+    from basal.tpu_kernels import rms_norm
+    torch.manual_seed(0)
+    x = (torch.randn(512, 256) * 3).to(torch.bfloat16)
+    n = LlamaRMSNorm(256, eps=1e-6)
+    with torch.no_grad():
+        n.weight.copy_(torch.randn(256) * 0.5 + 1)
+    n = n.to(torch.bfloat16)
+    with torch.no_grad():
+        ref = n(x).float().numpy()
+    xj = jnp.asarray(x.float().numpy()).astype(jnp.bfloat16)
+    wj = jnp.asarray(n.weight.detach().float().numpy()).astype(jnp.bfloat16)
+    got = np.asarray(rms_norm(xj, wj, 1e-6).astype(jnp.float32))
+    assert (got != ref).mean() < 1e-3
+    x32 = xj.astype(jnp.float32)
+    y = x32 / jnp.sqrt(jnp.mean(x32 * x32, axis=-1, keepdims=True) + 1e-6)
+    assert (np.asarray(rms_norm(x32, wj.astype(jnp.float32), 1e-6)) == np.asarray(y * wj.astype(jnp.float32))).all()

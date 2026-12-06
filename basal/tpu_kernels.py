@@ -10,10 +10,12 @@ def dot_precision(dtype):
 
 
 def rms_norm(x, w, eps=1e-6):
-    """x (..., H), w (H,): normalised in fp32, returned in x.dtype."""
+    """x (..., H), w (H,): normalised in fp32, rounded to x.dtype, then times the weight, as transformers'
+    LlamaRMSNorm (weight * x.to(input_dtype)): in bf16 the weight multiplied in fp32 and rounded once differed from it
+    in a quarter of the elements (one bf16 step). The same in fp32."""
     x32 = x.astype(jnp.float32)
     x32 = x32 / jnp.sqrt(jnp.mean(x32 * x32, axis=-1, keepdims=True) + eps)
-    return (x32 * w).astype(x.dtype)
+    return (w * x32.astype(x.dtype)).astype(x.dtype)
 
 
 def linear(x, w, b=None):
