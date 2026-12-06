@@ -8,6 +8,7 @@ from starlette.testclient import TestClient
 from test_http_status import BODY, AppServer, Engine
 
 from basal import router as R
+from basal import server as S
 from basal.server import http_app, parser
 
 
@@ -374,3 +375,35 @@ def test_worker_exit_fails_admitted_and_changes_readiness():
         with pytest.raises(EngineStalled):
             srv.overloaded()
     asyncio.run(go())
+
+
+def test_a_main_lane_call_counts_every_prompts_own_tokens_for_its_stall_limit():
+    """The main lane counted only the longest prompt of each queue entry. With SOAM a request is one entry, so a
+    request of 60 questions was expected to take as long as one of a single question (1,370 against 1,369 tokens on
+    this stub), and on an engine that reads prompt by prompt it could be failed as stalled. The call counts the state
+    once (the entry's cut) and every prompt's own tokens, as the long lane does."""
+    srv = AppServer(Engine())
+    assert srv.soam
+    seen = []
+    real = srv.engine_started
+
+    def started(tokens=0, futs=(), lane="main"):
+        seen.append(tokens)
+        return real(tokens, futs, lane)
+    srv.engine_started = started
+
+    async def go(n):
+        worker = asyncio.create_task(srv.worker())
+        try:
+            questions = {f"q{i}": {"type": "noul", "instructions": f"Is the customer asking about item {i}?"}
+                         for i in range(n)}
+            await srv.decide({"state": "The customer wrote a long message about many things. " * 20,
+                              "questions": questions})
+        finally:
+            worker.cancel()
+    for n in (1, 60):
+        asyncio.run(go(n))
+    one, sixty = seen
+    assert sixty > 3 * one  # (the state once, then 60 questions' own tokens in both option orders)
+    entry = ([[1] * 10, [1] * 12, [1] * 11], None, None, None, 8)
+    assert S.entry_tokens(entry) == 8 + 2 + 4 + 3 and S.entry_tokens(entry[:4]) == 33

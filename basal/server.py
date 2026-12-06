@@ -1205,6 +1205,16 @@ def http_status(e):
     return 503 if isinstance(e, (Overloaded, EngineStalled)) or out_of_memory(e) else 500
 
 
+def entry_tokens(entry):
+    """The prompt tokens of a main-lane queue entry, for --stall-s and the measured speed: its state prefix once (its
+    cut), then every prompt's own tokens, as the long lane counts them. Only the longest prompt was counted, so a
+    request of 200 questions in one entry (SOAM) was expected to take as long as one of a single question, and on an
+    engine that reads prompt by prompt it could be failed as stalled (and the server exit, with --stall-exit on)."""
+    prompts, cut = entry[0], (entry[4] if len(entry) > 4 else None) or 0
+    shared = min([cut] + [len(p) for p in prompts])
+    return shared + sum(len(p) - shared for p in prompts)
+
+
 def _fail(futs, e):
     """Requests of a failed engine call get its error. Out of GPU memory: the frames of the failed forward are cleared
     first; through the traceback (and the futures that hold it, a reference cycle) they kept its tensors alive until
@@ -4088,7 +4098,7 @@ class Server:
                 for i in ix:  # (prompts, code ids[, state prefix length for the state cache])
                     cut = live[i][4] if len(live[i]) > 4 else None
                     groups.append((live[i][0], live[i][1]) + ((cut,) if cut else ()))
-                tokens = sum(max(map(len, live[i][0]), default=0) for i in ix)
+                tokens = sum(entry_tokens(live[i]) for i in ix)
                 call = self.engine_started(tokens, [live[i][2] for i in ix])
                 try:
                     out = await loop.run_in_executor(None, functools.partial(backend.run_shared, groups, pol, **kw))
