@@ -1552,7 +1552,8 @@ class VarLoopGemma4Graph:
         self.gu = {}
         self.fp8_experts = {}
         self.merged = self._merge() if merge else 0
-        self.u1_a16_stats = self._quant_u1_a16(model_dir, weights_digest=weights_digest, has_adapter=has_adapter)
+        self.u1_a16_stats = self._quant_u1_a16(model_dir, weights_digest=weights_digest, has_adapter=has_adapter,
+                                               model=model)
         if fp8 == "row":
             self.fp8 = self._quant_rowfp8(fp8_bf16_layers, row_end)
         elif fp8 in ("block", "int8"):
@@ -1693,7 +1694,7 @@ class VarLoopGemma4Graph:
         return h.hexdigest()[:24]
 
     @torch.no_grad()
-    def _quant_u1_a16(self, model_dir, weights_digest: str | None = None, has_adapter: bool = False):
+    def _quant_u1_a16(self, model_dir, weights_digest: str | None = None, has_adapter: bool = False, model=None):
         _OUTER17 = {1, 2, 3, 4, 6, 7, 8, 9, 10, 37, 38, 39, 40, 42, 43, 44, 45}
         _SLIDING37 = {1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 37, 38, 39, 40, 42, 43, 44, 45}
         mdir = _Path(model_dir)
@@ -1848,6 +1849,10 @@ class VarLoopGemma4Graph:
         if pack_emb:
             old_emb = self.lm.embed_tokens
             emb_scale = float(getattr(old_emb, "scalar_embed_scale", getattr(old_emb, "embed_scale", _math.sqrt(float(self.cfg.hidden_size)))))
+            # a head tied to the embedding (Gemma 4's) shares its matrix: it reads the same packed rows below, and the
+            # dense matrix is released (kept, it doubled the memory and the readout read other weights than the input)
+            head = getattr(model, "lm_head", None)
+            tied = isinstance(getattr(head, "weight", None), torch.Tensor) and head.weight.data_ptr() == old_emb.weight.data_ptr()
             hit = _cached("embed", *old_emb.weight.shape)
             if hit is not None:
                 q_e, s_e = hit
@@ -1857,7 +1862,9 @@ class VarLoopGemma4Graph:
             to_save["embed.q"], to_save["embed.s"] = q_e, s_e
             self.lm.embed_tokens = u1a.PackedU1A16Embedding(q_e.to(dev), s_e.to(dev), r_mat, embed_scale=emb_scale,
                                                             out_dtype=old_emb.weight.dtype).to(dev)
-            del old_emb
+            if tied:
+                model.lm_head = u1a.PackedU1A16Head(self.lm.embed_tokens)
+            del old_emb, head
         if n_mod == 0 and not pack_emb:
             return None
         if repacked and len(to_save) > 0:

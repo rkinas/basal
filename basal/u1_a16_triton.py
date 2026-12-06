@@ -429,3 +429,49 @@ class PackedU1A16Embedding(nn.Module):
 
     def project_logits(self, h: torch.Tensor) -> torch.Tensor:
         return u1_had16_w4a16_linear(h, self.qweight, self.scales, self.r_mat, None)
+
+
+class _PackedRows:
+    """A packed embedding's matrix as an output head's `weight` is read (readout.CodeReadout): device, dtype, shape,
+    and index_select(0, ids), which dequantises those rows only, unscaled, in the embedding's dtype (the dense tied
+    head's rows are the embedding's weight rows, without its scale)."""
+
+    def __init__(self, emb: PackedU1A16Embedding):
+        self.emb = emb
+
+    @property
+    def device(self):
+        return self.emb.qweight.device
+
+    @property
+    def dtype(self):
+        return self.emb.out_dtype
+
+    @property
+    def shape(self):
+        return torch.Size((self.emb.num_embeddings, self.emb.embedding_dim))
+
+    def index_select(self, dim: int, index: torch.Tensor) -> torch.Tensor:
+        if dim != 0:
+            raise ValueError("a packed head's rows are selected along dim 0 (vocabulary rows)")
+        e = self.emb
+        return dequant_u1_had16_a16_rows(e.qweight.index_select(0, index), e.scales.index_select(0, index), e.r_mat,
+                                         out_dtype=e.out_dtype)
+
+
+class PackedU1A16Head(nn.Module):
+    """The output head tied to a PackedU1A16Embedding: it reads the embedding's packed rows (`weight` dequantises the
+    rows asked for), so the input and the output read the same weights and no dense copy of the matrix is kept."""
+
+    bias = None
+
+    def __init__(self, emb: PackedU1A16Embedding):
+        super().__init__()
+        object.__setattr__(self, "_emb", emb)  # (not a submodule: the embedding is registered once, where it is)
+
+    @property
+    def weight(self) -> _PackedRows:
+        return _PackedRows(self._emb)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        return self._emb.project_logits(h)

@@ -879,6 +879,64 @@ def test_merge_off_still_quantises_gate_and_up(tmp_path, monkeypatch):
     assert torch.allclose(r_off.forward(ids, ro=ro), r_on.forward(ids, ro=ro), atol=1e-5, rtol=1e-5)
 
 
+def test_u1_a16_packed_embedding_reads_the_tied_head_from_the_same_rows(tmp_path, monkeypatch):
+    """VARLOOP_U1_A16_EMBED=1 replaced the input embedding only: a tied output head kept the dense matrix beside the
+    packed one, and the code readout read other weights than the input. A tied head now reads its rows from the same
+    packed storage (unscaled, in the model's dtype), the dense matrix is released, and the code probabilities equal
+    those of the dense model whose tied matrix holds the packed rows. An untied head is left as it is."""
+    import copy
+    import gc
+    import weakref
+    from basal.readout import CodeReadout
+    from tests import test_varloop as tv
+
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextScaledWordEmbedding
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "m", n_layers=8, D=64, awaken=True, seed=67)
+    lm = model.model.language_model
+    scaled = Gemma4TextScaledWordEmbedding(128, 64, 0, embed_scale=64 ** 0.5)  # (Gemma 4's scaled embedding)
+    scaled.weight.data.copy_(lm.embed_tokens.weight.data)
+    lm.embed_tokens = scaled
+    del scaled
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("VARLOOP_U1_A16_LAYERS", "1")
+    monkeypatch.setenv("VARLOOP_U1_A16_EMBED", "1")
+    untied = copy.deepcopy(model)
+    model.lm_head.weight = lm.embed_tokens.weight  # (tied, as Gemma 4's)
+    dense = copy.deepcopy(model)
+    dense_w = weakref.ref(model.lm_head.weight)
+    g = vg.VarLoopGemma4Graph(model, md, num_passes=2, merge=True)
+    emb = g.lm.embed_tokens
+    assert isinstance(emb, u1a.PackedU1A16Embedding) and isinstance(model.lm_head, u1a.PackedU1A16Head)
+    gc.collect()
+    assert dense_w() is None  # (the dense tied matrix is gone)
+
+    lids = [[3, 7, 11], [7, 50]]
+    (W, b), _, _ = CodeReadout(model.lm_head, 30.0).rows(lids)  # (as GraphBackend._code_readout reads model.lm_head)
+    sel = torch.tensor([3, 7, 11, 50])
+    rows = u1a.dequant_u1_had16_a16_rows(emb.qweight[sel], emb.scales[sel], emb.r_mat, out_dtype=torch.float32)
+    assert b is None and torch.equal(W, rows)
+    assert torch.equal(emb(sel), rows * emb.scale_t)  # (the input reads the same rows, scaled)
+
+    # the dense tied model holding the packed rows reads the same code probabilities
+    monkeypatch.setenv("VARLOOP_U1_A16_EMBED", "0")
+    w_deq = u1a.dequant_u1_had16_a16_rows(emb.qweight, emb.scales, emb.r_mat, out_dtype=torch.float32)
+    dense.model.language_model.embed_tokens.weight.data.copy_(w_deq)
+    assert dense.lm_head.weight is dense.model.language_model.embed_tokens.weight
+    g_dense = vg.VarLoopGemma4Graph(dense, md, num_passes=2, merge=True)
+    tok, ro = torch.tensor([[5, 12, 23, 7, 9], [5, 12, 41, 8, 19]]), torch.tensor([[4], [4]])
+    h, h_dense = g.forward(tok, ro=ro)[:, 0], g_dense.forward(tok, ro=ro)[:, 0]
+    p = CodeReadout(model.lm_head, 30.0).probs(h, lids)
+    p_dense = CodeReadout(dense.lm_head, 30.0).probs(h_dense, lids)
+    assert all(abs(x - y) < 1e-5 for a, c in zip(p, p_dense) for x, y in zip(a, c)), (p, p_dense)
+
+    # an untied head stays dense: it is its own matrix
+    monkeypatch.setenv("VARLOOP_U1_A16_EMBED", "1")
+    head = untied.lm_head
+    vg.VarLoopGemma4Graph(untied, md, num_passes=2, merge=True)
+    assert untied.lm_head is head and isinstance(head, torch.nn.Linear)
+
+
 def test_u1_a16_incomplete_cache_is_repaired_once(tmp_path, monkeypatch):
     """A W4A16 cache missing an entry (here one layer's scales) had that layer packed again at every start: finding any
     cache set to_save to None, so the repair was never written. The complete pack is now written to the user cache
