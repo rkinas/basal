@@ -615,15 +615,21 @@ def test_a_recurrent_model_continues_a_whole_cached_state_beside_a_longer_partia
     assert calls == [(12, 8)] and list(hits) == [0] and c.stats()["prefix_hits"] == 1
 
 
-def test_a_prompt_that_ends_at_the_cut_is_answered_again(monkeypatch):
+@pytest.mark.parametrize("lane", ["run_shared", "run_long"])
+def test_a_prompt_that_ends_at_the_cut_is_answered_again(monkeypatch, lane):
     """Library use (basal-serve adds a question to every state): a group cut at its state with a prompt that is the
     state itself reads out at the root's last token. Its root was cached, and the next call took the hit, skipped
-    pass 1 and failed on the readout inside the root. Such a unit is not cached now: both calls answer the same."""
+    pass 1 and failed on the readout inside the root. Such a unit runs pass 1 again on every call now, and still
+    stores its state: both calls answer the same, and a group of the same state without that prompt is a hit."""
     monkeypatch.setattr(StateCache, "BLOCK", 4)
     be = Stub(tiny())
     be.state_cache = StateCache(1 << 30)
     rnd = random.Random(3)
     state = [1] + [rnd.randrange(3, 50) for _ in range(11)]
-    g = [([state, state + [rnd.randrange(3, 50) for _ in range(4)]], [[7, 8], [7, 8]], len(state))]
-    first = be.run_shared(g)
-    assert be.run_shared(g) == first and be.state_cache.stats()["entries"] == 0
+    q = state + [rnd.randrange(3, 50) for _ in range(4)]
+    g = [([state, q], [[7, 8], [7, 8]], len(state))]
+    first = getattr(be, lane)(g)
+    assert getattr(be, lane)(g) == first and be.state_cache.stats()["entries"] == 1
+    assert be.state_cache.stats()["hits"] == 0
+    (alone,) = getattr(be, lane)([([q], [[7, 8]], len(state))])
+    assert be.state_cache.stats()["hits"] == 1 and alone[0] == pytest.approx(first[0][1], abs=1e-5)

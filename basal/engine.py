@@ -3305,7 +3305,7 @@ class GraphBackend(EagerBackend):
         if not keys or self.state_cache is None or self.state_cache_match == "whole":
             return
         for k, key in enumerate(keys):
-            if key is None or k in hits:
+            if key is None or k in hits or self._reads_root(units[k][0]):  # (the last: it runs pass 1, _cache_keys)
                 continue
             pk = units[k][0]
             root = list(pk[0][: pk[2].index(1)])
@@ -4446,20 +4446,26 @@ class GraphBackend(EagerBackend):
                                                                            self.TREE_ROWS[-1])]
         return out
 
+    @staticmethod
+    def _reads_root(pk):
+        """Whether a branched unit reads out inside its root (a prompt that is the root itself, or ends inside it):
+        a cached state of the root (a hit) skips pass 1, which gives that readout."""
+        return len(pk[4]) > 1 and min(pk[3]) < pk[2].index(1)
+
     def _cache_keys(self, groups, units):
         """Per unit, the state-cache key of its root when the root is the state prefix its group was cut at (None
         otherwise), and the cached keys / values of the units whose root is in the cache. A unit with a prompt that ends
         at the cut (the state itself asked, library use: basal-serve adds a question) reads out inside its root, which a
-        hit does not compute: no key."""
+        hit does not compute: it stores its state, and runs pass 1 again on every call (_reads_root)."""
         if self.state_cache is None:
             return None, {}
         keys, hits = [], {}
         for k, (pk, _, g, _) in enumerate(units):
             cut = groups[g][2] if len(groups[g]) > 2 else None
             root = pk[2].index(1) if len(pk[4]) > 1 else None
-            key = self.state_cache.key(pk[0][:root]) if cut and root == cut and min(pk[3]) >= root else None
+            key = self.state_cache.key(pk[0][:root]) if cut and root == cut else None
             keys.append(key)
-            if key is not None:
+            if key is not None and not self._reads_root(pk):
                 e = self.state_cache.get(key)
                 if e is not None:
                     hits[k] = e
