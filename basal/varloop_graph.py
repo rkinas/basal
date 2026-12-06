@@ -1571,6 +1571,10 @@ class VarLoopGemma4Graph:
         # layer of another size would fall back to causal attention there and lose its two-way reading, so such a
         # model keeps the dense masks (every Gemma 4 global layer is 512 wide)
         self._fast_global_ok = all(c.d in (64, 128, 256, 512) for _, c in self.args if not c.sliding)
+        # torch's FlashAttention-2 op runs here (an sm80+ GPU, and a torch built with it: not a native Windows wheel);
+        # the op's name is there in every build, so _attend asks this, and takes SDPA where it is False
+        from .engine import torch_varlen_available
+        self._fa2_ok = torch_varlen_available(torch.bfloat16) is None
         # (WorkSet, PostCoda Clean CD and the pass-1 guard act from pass 2 on, WorkSet on dense models only: set where
         # they do nothing, they turn neither the serving policy nor the signature)
         self.uses_v6v7_operating_point = bool(
@@ -2030,8 +2034,7 @@ class VarLoopGemma4Graph:
             B, H, Sq, D = q.shape
             if mask is None and is_causal_plain:
                 # Native FlashAttention-2 with exact sliding window + native GQA (zero repeat_interleave, CUDA-graphable!)
-                if (D <= 256 and q.dtype in (torch.bfloat16, torch.float16)
-                        and hasattr(torch.ops.aten, "_flash_attention_forward")):
+                if D <= 256 and q.dtype in (torch.bfloat16, torch.float16) and self._fa2_ok:
                     Lk = k.shape[2]
                     cu_q = torch.arange(0, (B + 1) * Sq, Sq, dtype=torch.int32, device=q.device)
                     cu_k = cu_q if Lk == Sq else torch.arange(0, (B + 1) * Lk, Lk, dtype=torch.int32, device=q.device)
