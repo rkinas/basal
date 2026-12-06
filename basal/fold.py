@@ -78,16 +78,19 @@ def pick(cal, q_type="choice", bucket=None):
     return float((cal.get("temperature_per_prim") or {}).get(q_type, 1.0))
 
 
-def rescaled(cal, T, out_dir=None, content=None, weights=None):
+def rescaled(cal, T, out_dir=None, content=None, weights=None, foreign=None):
     """A calibration file for the folded model: every temperature divided by T (the folded part), the rest kept. A
     type without a temperature took 1, so it gets 1 / T, named in temperature_defaulted (a temperature nobody fitted,
     which server.fitted_temperatures does not count). A basal-calibrate file names the folded model in fitted_on: its
     folder, and `content` / `weights`, the folded folder's own model_content and model_weights (server.model_content_id,
     model_weights_id), so the file holds for the folded files (--strict-calibration); the source's identity (revision,
-    model_files, model_content, model_weights) is kept apart as folded_from_identity, its name as folded_from."""
+    model_files, model_content, model_weights) is kept apart as folded_from_identity, its name as folded_from.
+    foreign: why the file does not belong to the source checkpoint (server.foreign_calibration), None when it does: such
+    a file keeps its own fitted_on (it held for other weights before folding and does not hold for the folded ones
+    either) and loses its certified parts (UNVALIDATED_OUT), named in recertification_required."""
     out = json.loads(json.dumps(cal))
     fitted = cal.get("fitted_on")
-    if isinstance(fitted, dict) and fitted.get("model") and out_dir is not None:
+    if isinstance(fitted, dict) and fitted.get("model") and out_dir is not None and not foreign:
         origin = fitted["model"] + (f"@{fitted['revision'][:12]}" if fitted.get("revision") else "")
         ids = ("revision", "model_files", "model_content", "model_weights")
         fo = dict({k: v for k, v in fitted.items() if k not in ids}, model=Path(out_dir).resolve().name,
@@ -109,7 +112,14 @@ def rescaled(cal, T, out_dir=None, content=None, weights=None):
     out["temperature_per_bucket"] = {t: {b: float(v) / T for b, v in bs.items()}
                                      for t, bs in (cal.get("temperature_per_bucket") or {}).items()}
     from .server import UNVALIDATED_OUT, calibration_orders
-    if T != 1.0 and calibration_orders(cal) != 1:
+    if foreign:
+        removed = [key for key in UNVALIDATED_OUT if key in out]
+        for key in removed:
+            del out[key]
+        if removed:
+            out["recertification_required"] = {"reason": f"fitted on other weights than the folded checkpoint's "
+                                                         f"source: {foreign}", "removed": removed}
+    elif T != 1.0 and calibration_orders(cal) != 1:
         removed = [key for key in UNVALIDATED_OUT if key in out]
         for key in removed:
             del out[key]
@@ -209,8 +219,11 @@ def main(argv=None):
     if why:
         raise SystemExit(why)
     md = Path(resolve(a.model, a.revision))
+    from .server import foreign_calibration, read_calibration
     calp = Path(a.calibration) if a.calibration else md / "CALIBRATION.json"
-    cal = json.loads(calp.read_text(encoding="utf-8")) if calp.exists() else {}
+    if a.calibration and not calp.is_file():  # (a misspelt path folded temperature 1 without a word)
+        raise SystemExit(f"--calibration {calp}: no such file")
+    cal = read_calibration(calp) if calp.exists() else {}
     T = a.temperature if a.temperature is not None else pick(cal, a.q_type, a.bucket)
     if not (T > 0 and math.isfinite(T)):
         raise SystemExit(f"temperature {T}: give a positive number")
@@ -220,8 +233,16 @@ def main(argv=None):
     content = model_content_id(out)  # (the folded folder's files; its CALIBRATION files are none of them)
     weights = model_weights_id(out)
     for f in sorted(md.glob(CALIBRATIONS)):
-        c = json.loads(f.read_text(encoding="utf-8"))
-        folded = rescaled(c, T, out, content, weights)
+        c = read_calibration(f)
+        # a file rescaled() would bind to the folded folder (its fitted_on names a model) is checked against the source
+        # first: rebound, a file of other weights passed the server's identity check with its thresholds. (One that
+        # names no model is not rebound; the server judges the folded copy as it judges the source's.)
+        fitted = c.get("fitted_on")
+        foreign = foreign_calibration(c, a.model, md) if isinstance(fitted, dict) and fitted.get("model") else None
+        if foreign:
+            print(f"basal-fold-temperature: warning: {f.name}: {foreign}; its certified parts are left out of the "
+                  "folded file (refit it on the folded checkpoint with basal-calibrate)")
+        folded = rescaled(c, T, out, content, weights, foreign)
         (out / f.name).write_text(json.dumps(folded, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     form = f"{name} / T" if kind == "scale" else f"(1 + {name}) / T - 1"
     print(f"basal-fold-temperature: T = {T:g} folded into {out} ({form}"

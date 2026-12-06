@@ -25,9 +25,14 @@ def save(m, d):
 
 @pytest.mark.parametrize("kind", ["gemma", "llama"])
 def test_folded_logits_are_the_calibrated_ones(kind, tmp_path):
+    from basal.server import model_content_id
     m = tiny_gemma("e4b", torch.float32) if kind == "gemma" else tiny_llama()
     src, out = tmp_path / "m", tmp_path / "folded"
     save(m, src)
+    # (bound to the source's files, as basal-calibrate writes it for a local folder: a file without that binding is
+    # not the source's for the server, and folding leaves its thresholds out)
+    bound = dict(CAL, fitted_on=dict(CAL["fitted_on"], model_content=model_content_id(src)))
+    (src / "CALIBRATION.json").write_text(json.dumps(bound))
     main(["--model", str(src), "--out", str(out)])
     T = 1.5  # the choice type's 2-10 bucket
     ids = torch.randint(1, 50, (2, 11), generator=torch.Generator().manual_seed(1))
@@ -187,6 +192,47 @@ def test_the_source_checksums_stay_behind(tmp_path):
     fold_checkpoint(src, out, 1.5)
     assert not (out / "MANIFEST.md").exists() and not (out / "SHA256SUMS").exists()
     assert (out / "README.md").read_text() == "README.md" and (out / "tokenizer.json").exists()
+
+
+def test_a_foreign_certificate_is_not_rebound_to_the_folded_folder(tmp_path):
+    """A single-order file fitted on other weights (its model_content is not the source's) failed the server's identity
+    check before folding and passed it afterwards with its threshold, because folding wrote the folded folder's digests
+    into it. Now it is checked against the source first: a foreign file keeps its own identity and loses its certified
+    parts (recertification_required); a file of the source's own weights is rebound with them."""
+    from basal.server import foreign_calibration, model_content_id
+    src, out = tmp_path / "m", tmp_path / "folded"
+    save(tiny_llama(), src)
+    fitted = dict(CAL["fitted_on"], model_content="f" * 64)
+    foreign = dict(CAL, thresholds={"choice": 0.9}, fitted_on=fitted)
+    (src / "CALIBRATION.json").write_text(json.dumps(foreign))
+    assert foreign_calibration(foreign, str(src), src)
+    main(["--model", str(src), "--out", str(out)])
+    cal = json.loads((out / "CALIBRATION.json").read_text())
+    assert "thresholds" not in cal and "fitted on other weights" in cal["recertification_required"]["reason"]
+    assert cal["fitted_on"]["model_content"] == "f" * 64 and foreign_calibration(cal, str(out), out)
+    own = dict(foreign, fitted_on=dict(fitted, model_content=model_content_id(src)))
+    (src / "CALIBRATION.json").write_text(json.dumps(own))
+    out2 = tmp_path / "folded2"
+    main(["--model", str(src), "--out", str(out2)])
+    cal = json.loads((out2 / "CALIBRATION.json").read_text())
+    assert cal["thresholds"] == {"choice": 0.9} and foreign_calibration(cal, str(out2), out2) is None
+    # a file whose fitted_on names no model is not rebound: the server judges the folded copy as it judged the source
+    legacy = dict({k: v for k, v in foreign.items() if k != "fitted_on"}, orders=1)
+    (src / "CALIBRATION.json").write_text(json.dumps(legacy))
+    out3 = tmp_path / "folded3"
+    main(["--model", str(src), "--out", str(out3)])
+    cal = json.loads((out3 / "CALIBRATION.json").read_text())
+    assert cal["thresholds"] == {"choice": 0.9} and "fitted_on" not in cal and "recertification_required" not in cal
+    assert bool(foreign_calibration(cal, str(out3), out3)) == bool(foreign_calibration(legacy, str(src), src))
+
+
+def test_a_missing_calibration_file_given_is_refused_before_anything_is_written(tmp_path):
+    """A misspelt --calibration path gave an empty calibration, so temperature 1 was folded without a word."""
+    src, out = tmp_path / "m", tmp_path / "folded"
+    save(tiny_llama(), src)
+    with pytest.raises(SystemExit, match="CALIBRATON.json"):
+        main(["--model", str(src), "--out", str(out), "--calibration", str(src / "CALIBRATON.json")])
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("subdir", ["", "shards/"])
