@@ -157,3 +157,19 @@ def test_a_server_name_is_not_checked_against_the_compared_file(tmp_path, capsys
     c = calibrate.http_context(a)
     assert c.model == "basal-x+ad" and c.baseline["thresholds"] == SHIPPED["thresholds"]
     assert "not compared or kept" not in capsys.readouterr().err
+
+
+def test_a_compared_file_of_another_adapter_keeps_no_threshold_without_model(tmp_path, capsys, monkeypatch):
+    """--url without --model: the server's adapter identity (name@sha256) is checked against the --calibration file's,
+    as its digests are; its name still is not (above)."""
+    base = tmp_path / "base.json"
+    base.write_text(json.dumps(dict(SHIPPED, fitted_on={"model": "Remek/basal-x", "adapter": "ad@sha256:abc",
+                                                        "orders": 1})), encoding="utf-8")
+    for served_adapter, kept in (("ad@sha256:abc", True), ("ad@sha256:def", False), (None, False)):
+        entry = dict(name="basal-x", mode="eager", prompt_format=1, orders=1, adapter=served_adapter, temperature_per_prim={})
+        monkeypatch.setattr(httpx, "get", lambda *_, e=entry, **__: SimpleNamespace(status_code=200,
+                                                                                    json=lambda: {"models": [e]}))
+        a = calibrate.parser().parse_args(["in.jsonl", "--url", "http://127.0.0.1:1", "--calibration", str(base)])
+        c = calibrate.http_context(a)
+        assert ("thresholds" in c.baseline) is kept, served_adapter
+        assert ("it was fitted with adapter ad@sha256:abc" in capsys.readouterr().err) is not kept

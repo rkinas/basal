@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 
 import httpx
+import pytest
 from starlette.testclient import TestClient
 
 import basal.calibrate as calibrate_module
@@ -132,3 +133,56 @@ def test_a_file_fitted_through_a_server_records_the_servers_weights(hub, monkeyp
     labels = tmp_path / "labels.jsonl"
     main([str(labels), "--url", "http://h", "--no-calibration", "--min-per-type", "1", "--out", str(alone)])
     assert json.loads(alone.read_text(encoding="utf-8"))["fitted_on"]["model_weights"] == entry["model_weights"]
+
+
+def through_server(entry, monkeypatch, tmp_path, *extra):
+    """basal-calibrate --url (noul labels only) against a server whose GET /v1/models is `entry` -> the fitted file's
+    path."""
+    labels = tmp_path / "labels.jsonl"
+    labels.write_text("".join(json.dumps({"state": f"s{i}", "group": f"g{i}", "questions": {"q": {
+        "type": "noul", "instructions": "?", "gold": "yes" if i % 3 else "no"}}}) + "\n" for i in range(40)),
+        encoding="utf-8")
+    reply = SimpleNamespace(status_code=200, json=lambda: {"models": [entry]})
+    monkeypatch.setattr(httpx, "get", lambda *a, **k: reply)
+
+    async def readouts(endpoint, bodies, *rest):
+        return [{"answers": {"q": {"probabilities": {"true": 0.8, "false": 0.2}}}} for _ in bodies]
+    monkeypatch.setattr(calibrate_module, "over_http", readouts)
+    out = tmp_path / "cal.json"
+    main([str(labels), "--url", "http://h", "--min-per-type", "1", "--out", str(out), *extra])
+    return out
+
+
+@pytest.mark.parametrize("with_model", [False, True])
+def test_a_compared_file_of_other_weights_keeps_no_threshold_through_a_server(hub, monkeypatch, tmp_path, capsys,  # noqa: F811
+                                                                              with_model):
+    """--url --calibration FILE: the file was checked against nothing without --model, and against the local folder's
+    files with it, so a file fitted on other weights than the server's kept its thresholds, and --keep-shipped kept
+    one for a type the labels do not hold, in a file that names the server's weights. It is checked against the
+    digests the server reports; only a file of the served weights keeps its threshold."""
+    import shutil
+
+    from basal.server import model_content_id, model_weights_id
+    served, other = tmp_path / "served", tmp_path / "other"  # (plain folders: R3's weights, R1's)
+    shutil.copytree(hub[R3], served)
+    shutil.copytree(hub[R1], other)
+    entry = models_of(served)
+    if with_model:  # (--model resolving to a folder of the other weights)
+        monkeypatch.setattr(calibrate_module, "resolve", lambda *a, **k: other)
+    for fitted_on, keeps in ((other, False), (served, True)):
+        f = tmp_path / f"{fitted_on.name}.json"
+        f.write_text(json.dumps({
+            "prompt": 1, "orders": entry["orders"], "temperature_per_prim": {"choice": 1.04, "noul": 1.56, "score": 1.33},
+            "thresholds": {"0.05": {"per_type": {"choice": {"confidence": 0.61}, "noul": {"confidence": 0.62}}}},
+            "fitted_on": {"model": "served", "model_content": model_content_id(fitted_on),
+                          "model_weights": model_weights_id(fitted_on)}}), encoding="utf-8")
+        extra = ["--calibration", str(f), "--keep-shipped", "choice"] + (["--model", "Org/m"] if with_model else [])
+        if not keeps:
+            with pytest.raises(SystemExit, match="--keep-shipped choice: the compared calibration has no choice "
+                                                 "threshold to keep"):
+                through_server(entry, monkeypatch, tmp_path, *extra)
+            assert "holds other model files" in capsys.readouterr().err
+            continue
+        cal = json.loads(through_server(entry, monkeypatch, tmp_path, *extra).read_text(encoding="utf-8"))
+        assert cal["thresholds"]["0.05"]["per_type"]["choice"]["confidence"] == 0.61
+        assert cal["fitted_on"]["model_weights"] == entry["model_weights"]

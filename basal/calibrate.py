@@ -1475,7 +1475,7 @@ def as_served(data, path, fmt=None):
 
 
 def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None, identity=None,
-             fmt=None, served=None, llama_graph=False, mlx_metal=False):
+             fmt=None, served=None, llama_graph=False, mlx_metal=False, content=None, weights=None, remote=None):
     """The calibration to compare with and keep, as basal-serve would apply it with these option orders
     (server.load_calibration: the model's file for those orders when it ships one; a file fitted on other orders
     without its thresholds; with --adapter the adapter's file, else the model's without its thresholds) and, with
@@ -1484,7 +1484,9 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     or None, why its thresholds were left out or None). --url to a server with --adapter (adapter None, the adapter's
     identity in `identity`): the model's file is the base model's, without its thresholds, as load_calibration keeps
     it in process. served: (snapshot, model_files digest) the identity's revision is checked on instead of md, when
-    md is not that revision's snapshot (--url to a server that runs another revision: (None, its digest))."""
+    md is not that revision's snapshot (--url to a server that runs another revision: (None, its digest)). content,
+    weights: the served model's model_content and model_weights (--url: GET /v1/models), checked instead of md's;
+    remote: (the server's name, its adapter identity) for --url without --model (remote_mismatch)."""
     if off or (md is None and not path):
         return {}, None, None
     if orders is None:  # a server that does not report its orders: the file as it is
@@ -1495,7 +1497,11 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
                                         llama_graph=llama_graph, mlx_metal=mlx_metal)
     if why is None and identity is not None and data:
         imd, files = served if served is not None else (md, None)
-        mismatch = identity_mismatch(data, *identity, md=imd, kind=kind, files=files)
+        mismatch = identity_mismatch(data, *identity, md=imd, kind=kind, files=files, content=content, weights=weights)
+        if mismatch:
+            why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
+    if why is None and identity is None and remote is not None and data:
+        mismatch = remote_mismatch(data, *remote, content=content, weights=weights)
         if mismatch:
             why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
     if why is None and adapter is None and identity is not None and identity[2] and not path and data:
@@ -1504,6 +1510,18 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     if why:
         print(f"warning: {why}: its thresholds are not compared or kept (as in basal-serve)", file=sys.stderr)
     return as_served(data, f, fmt), (f if f.exists() else None), why
+
+
+def remote_mismatch(cal, name, adapter, content=None, weights=None):
+    """--url without --model: why the compared file was fitted on other weights than the server serves, None when it
+    was not or that cannot be told. The digests the server reports (model_content, model_weights) decide where the file
+    records them, and its adapter identity; the server's name (its --name, or the folder's name with "+adapter") is no
+    identity, so a file that records neither digest is matched by its adapter only."""
+    fitted = cal.get("fitted_on")
+    if not isinstance(fitted, dict) or not fitted.get("model"):
+        return None
+    digests = (content is not None and fitted.get("model_content")) or (weights is not None and fitted.get("model_weights"))
+    return identity_mismatch(cal, name if digests else fitted["model"], None, adapter, content=content, weights=weights)
 
 
 def task_rows(units, responses):
@@ -2073,12 +2091,15 @@ def http_context(a):
     # the layout the server reads prompts in (servers before 2.4.1 and canonical ones do not say)
     a.layout = getattr(a, "layout", None) or entry.get("layout") or (model_layout(md) if md is not None
                                                                       else "canonical")
-    # without --model the server's name stands in for the model (its --name, or the folder's name with "+adapter"): no
-    # identity to check the compared file against
+    # the compared file is checked against the weights the server reports (its model_content and model_weights), with
+    # or without --model; without --model the server's name stands in for the model (its --name, or the folder's name
+    # with "+adapter"), which is no identity: the digests and the adapter decide (remote_mismatch)
     identity = (c.model, c.revision, c.adapter) if md is not None else None
     c.baseline, c.base_file, c.base_why = compared(md, c.kind, a.calibration, c.quant, c.orders, a.no_calibration,
                                                    c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served,
-                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal)
+                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
+                                                   content=entry.get("model_content"), weights=entry.get("model_weights"),
+                                                   remote=(c.model, c.adapter) if md is None else None)
     return c
 
 
