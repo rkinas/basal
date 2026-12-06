@@ -739,6 +739,23 @@ def test_llama_rowfp8_with_no_bf16_layers_keeps_the_readout_layer_bf16(tmp_path)
                                                                                "RowFP8Linear", "Linear"]
 
 
+@pytest.mark.parametrize("bf16_layers", [1, 2])
+def test_llama_rowfp8_quantises_the_coda_layers_before_the_last_bf16_layers_as_in_3_0_3(tmp_path, bf16_layers):
+    """VQ-05, kept on purpose: row FP8 on a looped Llama model quantises the Coda layers before the last
+    --fp8-bf16-layers (the last layer always stays bf16), as VarLoopGemma4Graph does. Keeping every Coda layer bf16, as
+    block FP8 and INT8 do, would change what row FP8 quantises, and so its answers, against 3.0.3. Pinned on 12
+    layers (3 Prelude, 6 Core, 3 Coda): the first N and the last max(N, 1) layers stay bf16, the others row FP8."""
+    md, model, cfg, _ = _save_varloop_llama(tmp_path, n_layers=12, hidden=128, inter=256, heads=4, kv_heads=2,
+                                            rank=16, awaken=True, bias=True, seed=37)
+    coda = range(cfg.n_prelude + cfg.n_core, cfg.n_total)
+    assert list(coda) == [9, 10, 11]
+    g = VarLoopLlamaGraph(model, md, num_passes=2, compile=False, merge=True, fp8="row", fp8_bf16_layers=bf16_layers)
+    kinds = [type(layer.self_attn.o_proj).__name__ for layer in g.layers]
+    want = ["Linear" if i < bf16_layers or i >= 12 - bf16_layers else "RowFP8Linear" for i in range(12)]
+    assert kinds == want
+    assert [kinds[i] for i in coda].count("RowFP8Linear") == 3 - bf16_layers  # Coda layers in row FP8
+
+
 # ---------------------------------------------------------------------------
 # 5. End-to-End EagerBackend Auto-Detection on Saved VarLoop Checkpoint
 # ---------------------------------------------------------------------------
@@ -898,6 +915,44 @@ def _moe_inputs(device, dtype, M=37, D=64, inter=48, E=16, K=4):
     idx = torch.stack([torch.randperm(E)[:K] for _ in range(M)]).to(device)
     w = torch.softmax(torch.randn(M, K), -1).to(device, dtype)
     return x, idx, w, (torch.randn(E, 2 * inter, D) * 0.1).to(device, dtype), (torch.randn(E, D, inter) * 0.1).to(device, dtype)
+
+
+def test_moe_adds_its_experts_in_the_activation_dtype_as_transformers_gemma4_does():
+    """VQ-08 (the same as SF-C-04.3), kept on purpose: the MoE adds its experts' rows in the activation dtype (bf16),
+    as transformers' Gemma4TextExperts does and as 3.0.3 did (index_add_ into a bf16 output), not in float32, which
+    gives other numbers. Pinned bit for bit against Gemma4TextExperts on CPU."""
+    from transformers import Gemma4TextConfig
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts
+    x, idx, w, gu, dn = _moe_inputs("cpu", torch.bfloat16, M=16, D=32, inter=16, E=8, K=4)
+    cfg = Gemma4TextConfig(num_experts=8, hidden_size=32, moe_intermediate_size=16,
+                           hidden_activation="gelu_pytorch_tanh")
+    cfg._experts_implementation = "eager"
+    ex = Gemma4TextExperts(cfg).to(torch.bfloat16)
+    with torch.no_grad():
+        ex.gate_up_proj.copy_(gu)
+        ex.down_proj.copy_(dn)
+        want = ex(x, idx, w)
+    got = vk.grouped_moe_forward(x, idx, w, gu, dn)
+    assert got.dtype == torch.bfloat16 and torch.equal(got, want)
+    f32 = vk.grouped_moe_forward(x.float(), idx, w.float(), gu.float(), dn.float()).bfloat16()
+    assert not torch.equal(got, f32)  # (the pin tells the two apart)
+
+
+def test_the_gemma4_router_gives_int64_expert_indices():
+    """VQ-08, unreachable: an int32 expert index would reach scatter_add_, which takes int64 only, on the grouped CUDA
+    MoE path. The looped Gemma 4 graph passes its layer's router output straight on (P["router"] = layer.router), and
+    that router, transformers' Gemma4TextRouter, takes its indices from torch.topk: int64. Pinned, so a router that
+    changes the dtype shows here first."""
+    from transformers import Gemma4TextConfig
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4TextRouter
+    torch.manual_seed(0)
+    cfg = Gemma4TextConfig(num_experts=8, top_k_experts=2, hidden_size=32, moe_intermediate_size=16)
+    router = Gemma4TextRouter(cfg)
+    with torch.no_grad():
+        for prm in router.parameters():
+            prm.copy_(torch.rand_like(prm))
+        _, weights, index = router(torch.randn(5, 32))
+    assert index.dtype == torch.int64 and index.shape == (5, 2)
 
 
 def test_kernels_without_triton_run_their_reference(monkeypatch):
