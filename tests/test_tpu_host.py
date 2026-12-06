@@ -71,3 +71,55 @@ def test_the_config_reader_refuses_an_activation_the_forward_does_not_run(tmp_pa
     else:
         with pytest.raises(ValueError, match=f"hidden_act {act!r}.*--mode eager"):
             model_config(tmp_path)
+
+
+def _host_tpu(monkeypatch):
+    """load_params on the host alone: jax.device_put as the identity, and (without ml_dtypes) a stand-in for its
+    bfloat16, which float32 files and --dtype float32 never use."""
+    import importlib.util
+    import sys
+    import types
+
+    import numpy as np
+    monkeypatch.setitem(sys.modules, "jax", types.SimpleNamespace(device_put=lambda x, device=None: x))
+    if importlib.util.find_spec("ml_dtypes") is None:
+        monkeypatch.setitem(sys.modules, "ml_dtypes", types.SimpleNamespace(bfloat16=np.float16))
+
+
+@pytest.mark.parametrize("subdir", ["", "shards/"])
+def test_load_params_reads_the_shards_the_index_names(tmp_path, monkeypatch, subdir):
+    """load_params read every top-level *.safetensors, the last file winning: a leftover file with the final norm
+    replaced the indexed one, and shards in a subfolder of the index were not read (KeyError). Through the index now."""
+    import numpy as np
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from basal.tpu import load_params
+    from safetensors.torch import save_file
+    _host_tpu(monkeypatch)
+    torch.manual_seed(0)
+    m = LlamaForCausalLM(LlamaConfig(vocab_size=64, hidden_size=64, intermediate_size=96, num_hidden_layers=2,
+                                     num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+                                     max_position_embeddings=128, tie_word_embeddings=False)).eval()
+    one, src = tmp_path / "one", tmp_path / "sharded"
+    m.save_pretrained(one)
+    m.save_pretrained(src, max_shard_size="20KB")
+    index = json.loads((src / "model.safetensors.index.json").read_text())
+    assert len(set(index["weight_map"].values())) > 1
+    if subdir:
+        (src / subdir).mkdir()
+        for f in sorted(set(index["weight_map"].values())):
+            (src / f).rename(src / subdir / f)
+        index["weight_map"] = {k: subdir + v for k, v in index["weight_map"].items()}
+        (src / "model.safetensors.index.json").write_text(json.dumps(index))
+    save_file({"model.norm.weight": torch.full((64,), 7.0)}, str(src / "zz-draft.safetensors"))
+    for d in (one, src):  # a W4A16 cache (U8, which the TPU reader cannot take) is not a weight file of the model
+        save_file({"packed": torch.zeros(8, dtype=torch.uint8)}, str(d / "u1_a16_cache_w4_emb0.safetensors"))
+    _, want = load_params(one, "float32")
+    _, got = load_params(src, "float32")
+    assert np.array_equal(got["norm"], want["norm"]) and np.array_equal(got["embed"], want["embed"])
+    assert all(np.array_equal(got["layers"][k], want["layers"][k]) for k in want["layers"])
+    dup = tmp_path / "dup"  # no index: a tensor two files hold is refused, naming both
+    m.save_pretrained(dup)
+    save_file({"model.norm.weight": torch.full((64,), 7.0)}, str(dup / "zz-draft.safetensors"))
+    with pytest.raises(ValueError, match=r"model\.norm\.weight is in model\.safetensors and zz-draft\.safetensors"):
+        load_params(dup, "float32")

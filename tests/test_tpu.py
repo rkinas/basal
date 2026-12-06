@@ -263,3 +263,47 @@ def test_rms_norm_rounds_as_transformers_in_bf16():
     x32 = xj.astype(jnp.float32)
     y = x32 / jnp.sqrt(jnp.mean(x32 * x32, axis=-1, keepdims=True) + 1e-6)
     assert (np.asarray(rms_norm(x32, wj.astype(jnp.float32), 1e-6)) == np.asarray(y * wj.astype(jnp.float32))).all()
+
+
+@pytest.mark.parametrize("subdir", ["", "shards/"])
+def test_weights_are_read_through_the_index(ckpt, tmp_path, subdir):
+    """load_params read every top-level *.safetensors, the last file winning: a leftover file holding the final norm
+    replaced the indexed one, and shards in a subfolder of the index were not read at all (KeyError). The shards are
+    read through model.safetensors.index.json now, at their paths, so the parameters are the single file's."""
+    import json
+
+    import jax
+    from safetensors.torch import save_file
+
+    from basal.tpu import load_params
+    d, m = ckpt
+    src = tmp_path / "sharded"
+    m.save_pretrained(src, max_shard_size="20KB")
+    index = json.loads((src / "model.safetensors.index.json").read_text())
+    assert len(set(index["weight_map"].values())) > 1
+    if subdir:
+        (src / subdir).mkdir()
+        for f in sorted(set(index["weight_map"].values())):
+            (src / f).rename(src / subdir / f)
+        index["weight_map"] = {k: subdir + v for k, v in index["weight_map"].items()}
+        (src / "model.safetensors.index.json").write_text(json.dumps(index))
+    save_file({"model.norm.weight": torch.full((64,), 7.0)}, str(src / "zz-draft.safetensors"))
+    _, want = load_params(d, "float32", jax.devices("cpu")[0])
+    _, got = load_params(src, "float32", jax.devices("cpu")[0])
+    assert jax.tree.all(jax.tree.map(lambda a, b: bool(np.array_equal(np.asarray(a), np.asarray(b))), want, got))
+
+
+def test_a_tensor_in_two_files_without_an_index_is_refused(ckpt, tmp_path):
+    """Without an index, two top-level files holding one tensor: which one the loader reads is a guess (here the last
+    in name order won). Refused, naming the tensor and both files."""
+    import shutil
+
+    from safetensors.torch import save_file
+
+    from basal.tpu import load_params
+    d, _ = ckpt
+    src = tmp_path / "two"
+    shutil.copytree(d, src)
+    save_file({"model.norm.weight": torch.full((64,), 7.0)}, str(src / "zz-draft.safetensors"))
+    with pytest.raises(ValueError, match=r"model\.norm\.weight is in model\.safetensors and zz-draft\.safetensors"):
+        load_params(src, "float32")

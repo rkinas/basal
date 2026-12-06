@@ -103,6 +103,42 @@ def stack_params(w, c, dtype="bfloat16"):
     return dict(embed=embed, norm=get("model.norm.weight"), lm_head=head, layers=lay)
 
 
+def checkpoint_tensors(model_dir):
+    """{name: array} of a checkpoint's weights (memory-mapped): the shards model.safetensors.index.json names, at their
+    paths (also in subfolders; a path outside the folder is refused), each tensor from the shard the index gives it;
+    without an index every top-level *.safetensors but the side files of derive.stale (a W4A16 cache), and a tensor
+    that two of them hold is refused (which one a loader reads would be a guess). Before, every top-level file was read
+    and the last in name order won: a leftover file replaced an indexed tensor, and subfolder shards were not read."""
+    from . import derive
+    from .interpolate import outside
+    d = Path(model_dir)
+    index = d / "model.safetensors.index.json"
+    if index.exists():
+        wm = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+        bad = sorted({v for v in wm.values() if outside(v)})
+        if bad:
+            raise ValueError(f"{index}: shard path {bad[0]!r} is outside the model folder")
+        w = {}
+        for rel in sorted(set(wm.values())):
+            w.update({k: v for k, v in load_safetensors(d / rel).items() if wm.get(k) == rel})
+        missing = sorted(set(wm) - set(w))
+        if missing:
+            raise ValueError(f"{index}: {len(missing)} tensors it names are not in their shards ({', '.join(missing[:3])})")
+        return w
+    w, where = {}, {}
+    for f in sorted(d.glob("*.safetensors")):
+        if derive.stale(f.name):
+            continue
+        t = load_safetensors(f)
+        both = sorted(set(t) & set(w))
+        if both:
+            raise ValueError(f"{d}: {both[0]} is in {where[both[0]]} and {f.name}, and no model.safetensors.index.json "
+                             "says which one is loaded: remove the leftover file")
+        w.update(t)
+        where.update(dict.fromkeys(t, f.name))
+    return w
+
+
 def load_params(model_dir, dtype="bfloat16", device=None, adapter=None):
     """Checkpoint directory -> (config, parameter pytree on `device`, default: JAX's default device). adapter: a LoRA
     adapter (basal.adapter) merged into the checkpoint's weights before they are stacked."""
@@ -110,9 +146,7 @@ def load_params(model_dir, dtype="bfloat16", device=None, adapter=None):
 
     from .adapter import merge_numpy
     c = model_config(model_dir)
-    w = {}
-    for f in sorted(Path(model_dir).glob("*.safetensors")):
-        w.update(load_safetensors(f))
+    w = checkpoint_tensors(model_dir)
     if adapter:
         merge_numpy(w, adapter)
     return c, jax.device_put(stack_params(w, c, dtype), device)
