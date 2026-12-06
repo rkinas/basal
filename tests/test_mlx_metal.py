@@ -923,6 +923,7 @@ def test_swiglu_kernels_launch_grids_mlx_accepts_at_any_row_count(monkeypatch):
     assert len(grids) == 2 and all(max(g) < 2**31 for g in grids), grids
 
 
+
 @pytest.mark.parametrize("forward", ["mlx-lm", "basal", "metal"])
 def test_mlx_refuses_an_empty_prompt(tmp_path, forward):
     """An empty prompt has no last token to read: in a batch, every MLX forward answered from a padding position (or
@@ -1087,6 +1088,33 @@ def test_metal_row_kernels_compute_global_offsets_in_64_bits():
 
     for name in ("_ADD_RMSNORM_SRC", "_SWIGLU_SRC", "_SWIGLU_SEP_SRC", "_QKV_ROPE_SRC", "_KV_ROPE_SRC", "_Q_ROPE_SRC"):
         assert "ulong" in getattr(mk, name), name
+
+
+def test_metal_attention_kernels_compute_tensor_offsets_in_64_bits():
+    """A static check of the attention kernel sources: every subscript of a query, key, value, past or output tensor
+    is computed in 64 bits, from a ulong cast or a ulong variable. In 32 bits, (token x heads + head) x D wrapped
+    from 2^32 elements on (2^20 tokens of 32 heads of 128), and a past of 8 KV heads read row hkv x P x D modulo
+    2^32. The token and block index arrays (grp, seg, ...) are subscripted by a token index, which fits 32 bits."""
+    pytest.importorskip("mlx.core")
+    import re
+
+    from basal import mlx_attn_kernels as ma
+
+    tensors = {"_FLAT_SOAM_ATTN_SRC": ("q", "k", "v", "out"),
+               "_READOUT_SPLITK_SRC": ("q", "k", "v", "o_part", "lse_part"),
+               "_READOUT_REDUCE_SRC": ("o_part", "lse_part", "out"),
+               "_SUFFIX_SOAM_SRC": ("q_sfx", "k_all", "v_all", "out"),
+               "_PAST_KV_ATTN_SRC": ("q_cur", "k_cur", "v_cur", "past_k", "past_v", "out"),
+               "_PAST_KV_READOUT_SPLITK_SRC": ("q_ro", "k_cur", "v_cur", "past_k", "past_v", "o_part", "lse_part")}
+    narrow = []
+    for name, bufs in tensors.items():
+        src = "\n".join(line.split("//")[0] for line in getattr(ma, name).splitlines())  # (code, not comments)
+        wide = set(re.findall(r"\bulong\s+(\w+)\s*=", src))
+        subs = re.findall(r"\b(?:%s)\[([^\]]+)\]" % "|".join(bufs), src)
+        assert subs, name
+        narrow += [f"{name}: [{s}]" for s in subs
+                   if "ulong(" not in s and re.match(r"\(*\s*(\w+)", s).group(1) not in wide]
+    assert not narrow, narrow
 
 
 def test_metal_attention_kernels_refuse_inputs_they_would_read_out_of_bounds():

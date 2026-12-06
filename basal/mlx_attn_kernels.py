@@ -11,6 +11,9 @@ Designed for native NHD layout `[T, H, D]` (zero `[B, H, L, D]` transposes) and 
       Two-stage Split-KV FP32-accumulated readout attention for layer `N-1` (`R` readout queries over
       `T` keys). Saturates all Apple Silicon GPU cores even for `R=1..12` and avoids the bf16 precision
       loss of MLX's attention on a few queries with GQA-6/8 (its unfused fallback).
+
+Every kernel computes its query, key, value, past and output offsets in 64 bits (ulong): in 32 bits,
+(token x heads + head) x D wrapped from 2^32 elements on. Token indices themselves stay 32-bit.
 """
 from functools import lru_cache
 
@@ -115,7 +118,7 @@ _FLAT_SOAM_ATTN_SRC = r"""
         uint r = idx / D;
         uint d = idx - r * D;
         uint qi = q_base + r;
-        KV_smem[idx] = (qi < T_len) ? MAT_T(q[(qi * H + hq) * D + d]) : MAT_T(0.0f);
+        KV_smem[idx] = (qi < T_len) ? MAT_T(q[(ulong(qi) * H + hq) * D + d]) : MAT_T(0.0f);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -212,7 +215,7 @@ _FLAT_SOAM_ATTN_SRC = r"""
             uint r = idx / D;
             uint d = idx - r * D;
             uint kj = k_base + r;
-            KV_smem[idx] = (kj < T_len) ? MAT_T(k[(kj * HKV + hkv) * D + d]) : MAT_T(0.0f);
+            KV_smem[idx] = (kj < T_len) ? MAT_T(k[(ulong(kj) * HKV + hkv) * D + d]) : MAT_T(0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -308,7 +311,7 @@ _FLAT_SOAM_ATTN_SRC = r"""
             uint r = idx / D;
             uint d = idx - r * D;
             uint kj = k_base + r;
-            KV_smem[idx] = (kj < T_len) ? MAT_T(v[(kj * HKV + hkv) * D + d]) : MAT_T(0.0f);
+            KV_smem[idx] = (kj < T_len) ? MAT_T(v[(ulong(kj) * HKV + hkv) * D + d]) : MAT_T(0.0f);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -356,7 +359,7 @@ _FLAT_SOAM_ATTN_SRC = r"""
             uint c = idx - r * 32;
             uint qi = q_base + r;
             if (qi < T_len) {
-                out[(qi * H + hq) * D + d_chunk + c] = T(S_smem[idx]);
+                out[(ulong(qi) * H + hq) * D + d_chunk + c] = T(S_smem[idx]);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -485,7 +488,7 @@ _READOUT_SPLITK_SRC = r"""
 
     // Load Q[r, hq, d] into registers (ELEMS floats per lane).
     float q_reg[ELEMS];
-    uint q_base = (r * H + hq) * D;
+    ulong q_base = (ulong(r) * H + hq) * D;
     for (uint e = 0; e < ELEMS; ++e) {
         q_reg[e] = float(q[q_base + lane * ELEMS + e]);
     }
@@ -503,7 +506,7 @@ _READOUT_SPLITK_SRC = r"""
         if (!(HAS_TW && sq == 0 && sk == 0)) {
             if (kj > qi || (sk != 0 && sk != sq)) continue;
         }
-        uint kv_base = (kj * HKV + hkv) * D + lane * ELEMS;
+        ulong kv_base = (ulong(kj) * HKV + hkv) * D + lane * ELEMS;
         float dot = 0.0f;
         for (uint e = 0; e < ELEMS; ++e) {
             dot += q_reg[e] * float(k[kv_base + e]);
@@ -552,13 +555,14 @@ _READOUT_SPLITK_SRC = r"""
                 }
             }
         }
-        uint out_idx = (r * H + hq) * n_splits + split_id;
+        ulong out_idx = (ulong(r) * H + hq) * n_splits + split_id;
         if (lane == 0) {
             lse_part[out_idx] = (l_all > 0.0f) ? (m_all + metal::log(l_all)) : -INFINITY;
         }
         float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        ulong o_base = out_idx * D + lane * ELEMS;
         for (uint e = 0; e < ELEMS; ++e) {
-            o_part[out_idx * D + lane * ELEMS + e] = acc[e] * inv_l;
+            o_part[o_base + e] = acc[e] * inv_l;
         }
     }
 """
@@ -570,7 +574,7 @@ _READOUT_REDUCE_SRC = r"""
     if (d >= D) return;
 
     uint n_splits = uint(lse_part_shape[2]);
-    uint base = (r * H + hq) * n_splits;
+    ulong base = (ulong(r) * H + hq) * n_splits;
     float m_all = -INFINITY;
     for (uint s = 0; s < n_splits; ++s) {
         m_all = metal::max(m_all, lse_part[base + s]);
@@ -587,7 +591,7 @@ _READOUT_REDUCE_SRC = r"""
             }
         }
     }
-    out[(r * H + hq) * D + d] = T((denom > 0.0f) ? (acc / denom) : 0.0f);
+    out[(ulong(r) * H + hq) * D + d] = T((denom > 0.0f) ? (acc / denom) : 0.0f);
 """
 
 
@@ -698,7 +702,7 @@ _SUFFIX_SOAM_SRC = r"""
     // Load Q[s_idx, hq, d] into registers (only ELEMS floats per lane!).
     float q_reg[ELEMS];
     if (valid_q) {
-        uint q_base = (s_idx * H + hq) * D + lane * ELEMS;
+        ulong q_base = (ulong(s_idx) * H + hq) * D + lane * ELEMS;
         for (uint e = 0; e < ELEMS; ++e) {
             q_reg[e] = float(q_sfx[q_base + e]);
         }
@@ -721,7 +725,7 @@ _SUFFIX_SOAM_SRC = r"""
             uint r = idx / D;
             uint d = idx - r * D;
             if (r < k_lim) {
-                uint kv_off = ((k_base + r) * HKV + hkv) * D + d;
+                ulong kv_off = (ulong(k_base + r) * HKV + hkv) * D + d;
                 K_smem[idx] = k_all[kv_off];
                 V_smem[idx] = v_all[kv_off];
             }
@@ -755,7 +759,7 @@ _SUFFIX_SOAM_SRC = r"""
         uint qi = P_len + s_idx;
         uint b_start = uint(sfx_bstart[s_idx]);
         for (uint kj = b_start; kj <= qi; ++kj) {
-            uint kv_off = (kj * HKV + hkv) * D + lane * ELEMS;
+            ulong kv_off = (ulong(kj) * HKV + hkv) * D + lane * ELEMS;
             float dot = 0.0f;
             for (uint e = 0; e < ELEMS; ++e) {
                 dot += q_reg[e] * float(k_all[kv_off + e]);
@@ -772,7 +776,7 @@ _SUFFIX_SOAM_SRC = r"""
             m_i = m_new;
         }
         float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        uint out_base = (s_idx * H + hq) * D + lane * ELEMS;
+        ulong out_base = (ulong(s_idx) * H + hq) * D + lane * ELEMS;
         for (uint e = 0; e < ELEMS; ++e) {
             out[out_base + e] = T(o_reg[e] * inv_l);
         }
@@ -849,7 +853,7 @@ _PAST_KV_ATTN_SRC = r"""
 
     float q_reg[ELEMS];
     if (valid_q) {
-        uint q_base = ((b_idx * S_len + s_idx) * H + hq) * D + lane * ELEMS;
+        ulong q_base = ((ulong(b_idx) * S_len + s_idx) * H + hq) * D + lane * ELEMS;
         for (uint e = 0; e < ELEMS; ++e) q_reg[e] = float(q_cur[q_base + e]);
     } else {
         for (uint e = 0; e < ELEMS; ++e) q_reg[e] = 0.0f;
@@ -863,7 +867,7 @@ _PAST_KV_ATTN_SRC = r"""
     threadgroup T K_smem[BK * D];
     threadgroup T V_smem[BK * D];
 
-    uint pk_head_base = hkv * P_len * D;
+    ulong pk_head_base = ulong(hkv) * P_len * D;
     // Phase 1: Shared past_k / past_v [0 .. P_len) — ZERO copy across B rows!
     for (uint k_base = 0; k_base < P_len; k_base += BK) {
         uint k_lim = metal::min(BK, P_len - k_base);
@@ -871,7 +875,7 @@ _PAST_KV_ATTN_SRC = r"""
             uint r = idx / D;
             uint d = idx - r * D;
             if (r < k_lim) {
-                uint off = pk_head_base + (k_base + r) * D + d;
+                ulong off = pk_head_base + ulong(k_base + r) * D + d;
                 K_smem[idx] = past_k[off];
                 V_smem[idx] = past_v[off];
             }
@@ -899,7 +903,7 @@ _PAST_KV_ATTN_SRC = r"""
     // Phase 2: Causal local cur_k / cur_v [b_idx, 0 .. s_idx] in NHD [B, S, Hkv, D].
     if (valid_q) {
         for (uint kj = 0; kj <= s_idx; ++kj) {
-            uint kv_off = ((b_idx * S_len + kj) * HKV + hkv) * D + lane * ELEMS;
+            ulong kv_off = ((ulong(b_idx) * S_len + kj) * HKV + hkv) * D + lane * ELEMS;
             float dot = 0.0f;
             for (uint e = 0; e < ELEMS; ++e) dot += q_reg[e] * float(k_cur[kv_off + e]);
             dot = simd_sum(dot) * scale;
@@ -912,7 +916,7 @@ _PAST_KV_ATTN_SRC = r"""
             m_i = m_new;
         }
         float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        uint out_base = ((b_idx * S_len + s_idx) * H + hq) * D + lane * ELEMS;
+        ulong out_base = ((ulong(b_idx) * S_len + s_idx) * H + hq) * D + lane * ELEMS;
         for (uint e = 0; e < ELEMS; ++e) out[out_base + e] = T(o_reg[e] * inv_l);
     }
 """
@@ -941,7 +945,7 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
     uint k_end = metal::min(total_k, k_start + chunk);
 
     float q_reg[ELEMS];
-    uint q_base = (b * H + hq) * D + lane * ELEMS;
+    ulong q_base = (ulong(b) * H + hq) * D + lane * ELEMS;
     for (uint e = 0; e < ELEMS; ++e) q_reg[e] = float(q_ro[q_base + e]);
 
     float m_s = -INFINITY;
@@ -949,11 +953,11 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
     float o_s[ELEMS];
     for (uint e = 0; e < ELEMS; ++e) o_s[e] = 0.0f;
 
-    uint pk_head_base = hkv * P_len * D + lane * ELEMS;
+    ulong pk_head_base = ulong(hkv) * P_len * D + lane * ELEMS;
     for (uint kj = k_start + sg; kj < k_end; kj += 4) {
         float dot = 0.0f;
         if (kj < P_len) {
-            uint off = pk_head_base + kj * D;
+            ulong off = pk_head_base + ulong(kj) * D;
             for (uint e = 0; e < ELEMS; ++e) dot += q_reg[e] * float(past_k[off + e]);
             dot = simd_sum(dot) * scale;
             if (dot == -INFINITY) continue;
@@ -965,7 +969,7 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
             m_s = m_new;
         } else {
             uint sj = kj - P_len;
-            uint off = ((b * S_len + sj) * HKV + hkv) * D + lane * ELEMS;
+            ulong off = ((ulong(b) * S_len + sj) * HKV + hkv) * D + lane * ELEMS;
             for (uint e = 0; e < ELEMS; ++e) dot += q_reg[e] * float(k_cur[off + e]);
             dot = simd_sum(dot) * scale;
             if (dot == -INFINITY) continue;
@@ -1002,10 +1006,11 @@ _PAST_KV_READOUT_SPLITK_SRC = r"""
                 }
             }
         }
-        uint out_idx = (b * H + hq) * n_splits + split_id;
+        ulong out_idx = (ulong(b) * H + hq) * n_splits + split_id;
         if (lane == 0) lse_part[out_idx] = (l_all > 0.0f) ? (m_all + metal::log(l_all)) : -INFINITY;
         float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
-        for (uint e = 0; e < ELEMS; ++e) o_part[out_idx * D + lane * ELEMS + e] = acc[e] * inv_l;
+        ulong o_base = out_idx * D + lane * ELEMS;
+        for (uint e = 0; e < ELEMS; ++e) o_part[o_base + e] = acc[e] * inv_l;
     }
 """
 
