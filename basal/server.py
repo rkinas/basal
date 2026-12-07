@@ -38,6 +38,7 @@ import itertools
 import json
 import sys
 import math
+import numbers
 import os
 import re
 import threading
@@ -2098,24 +2099,29 @@ def calibration_layout(cal):
 def _parse_order_value(o):
     if o is None:
         return None
-    if isinstance(o, bool):
+    if isinstance(o, bool) or type(o).__name__ == "bool_":
         raise ValueError(f"invalid option orders: {o!r}")
-    if isinstance(o, int):
-        if o < 1:
+    if isinstance(o, numbers.Integral):
+        iv = int(o)
+        if iv < 1:
             raise ValueError(f"invalid option orders: {o!r}")
-        return o
-    if isinstance(o, float):
-        if not math.isfinite(o) or not o.is_integer() or o < 1:
+        return iv
+    if isinstance(o, numbers.Real):
+        try:
+            fv = float(o)
+        except OverflowError as e:
+            raise ValueError(f"invalid option orders: {o!r}") from e
+        if not math.isfinite(fv) or not fv.is_integer() or fv < 1 or o != int(fv):
             raise ValueError(f"invalid option orders: {o!r}")
-        return int(o)
+        return int(fv)
     if isinstance(o, str):
-        if o == "auto":
-            return o
-        if o.startswith("2le"):
-            if not re.fullmatch(r"2le[0-9]+", o) or int(o[3:]) < 2:
-                raise ValueError(f"invalid option orders: {o!r}")
-            return o
         s = o.strip()
+        if s == "auto":
+            return s
+        if s.startswith("2le"):
+            if not re.fullmatch(r"2le[1-9][0-9]*", s) or int(s[3:]) < 2:
+                raise ValueError(f"invalid option orders: {o!r}")
+            return s
         if not re.fullmatch(r"[0-9]+", s) or int(s) < 1:
             raise ValueError(f"invalid option orders: {o!r}")
         return int(s)

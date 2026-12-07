@@ -426,10 +426,11 @@ GATES = ("ask_if", "depends_on")
 
 
 def gated(req):
-    """Whether a request's questions have an ask_if, read from its parsed questions (the same key written with JSON
-    escapes, "ask\\u005fif", is the same request)."""
+    """Whether a request's questions have an ask_if or depends_on, read from its parsed questions (the same key
+    written with JSON escapes, "ask\\u005fif", is the same request)."""
     qs = req.get("questions") if isinstance(req, dict) else None
-    return isinstance(qs, dict) and any(isinstance(q, dict) and "ask_if" in q for q in qs.values())
+    return isinstance(qs, dict) and any(isinstance(q, dict) and ("ask_if" in q or "depends_on" in q)
+                                        for q in qs.values())
 
 
 def selects_rule(req):
@@ -469,19 +470,45 @@ def ungated(questions, names):
             else questions[q] for q in names}
 
 
+def _gate_deps(q):
+    """The question names a question's ask_if / depends_on name, in order (matching basal/server.py:gate_names)."""
+    if not isinstance(q, dict):
+        return []
+    ask, dep = q.get("ask_if"), q.get("depends_on")
+    names = (list(ask) if isinstance(ask, dict) else []) + (list(dep) if isinstance(dep, list) else [])
+    return list(dict.fromkeys(x for x in names if isinstance(x, str)))
+
+
+def _is_dep_error(answer):
+    """Whether an answer is a dependency-propagated per-question error (from a failed ask_if / depends_on parent,
+    rather than the question's own error)."""
+    if not failed(answer) or answer.get("code") != "INVALID_REQUEST":
+        return False
+    msg = str(answer.get("error", ""))
+    return "depends on question " in msg and ", which has an error" in msg
+
+
 def gate_order(questions):
-    """[(name, ask_if)] of the questions with an ask_if, each after every question its ask_if names; [] without gates
-    or when they do not form an order (the replica that answered the request checked them)."""
-    gates = {n: q["ask_if"] for n, q in questions.items() if isinstance(q, dict) and isinstance(q.get("ask_if"), dict)
-             and q["ask_if"]}
+    """[(name, ask_if)] of the questions with an ask_if or depends_on, each after every question its ask_if /
+    depends_on names (ask_if is {} for a depends_on-only question); [] without gates or when they do not form an order
+    (the replica that answered the request checked them)."""
+    gates, deps = {}, {}
+    for n, q in questions.items():
+        if not isinstance(q, dict):
+            continue
+        ask = q["ask_if"] if isinstance(q.get("ask_if"), dict) and q["ask_if"] else {}
+        d = _gate_deps(q)
+        if ask or d:
+            gates[n] = ask
+            deps[n] = d
     if not gates:
         return []
     pos = {n: i for i, n in enumerate(gates)}
     in_deg = {}
     dependents = {}
-    for n, ask in gates.items():
+    for n, ds in deps.items():
         deg = 0
-        for x in ask:
+        for x in ds:
             if x in gates:
                 deg += 1
                 dependents.setdefault(x, []).append(n)
@@ -1000,21 +1027,33 @@ class Router:
         return status, content, ctype
 
     def _count(self, tally, content):
-        """/metrics' counts of a request's stages (tally: Router._stages'), once ask_if has decided which answers are
-        returned (content: the response; None: the request failed). A question whose ask_if failed on the final answers
-        (usage.skipped) is null and left out of the response's "cascade" and "fallback": it is not counted either, by
-        a level or by the fallback."""
-        try:
-            skipped = json.loads(content)["usage"].get("skipped") if content is not None else None
-        except (ValueError, KeyError, TypeError, AttributeError):
-            skipped = None
-        skipped = set(skipped) if isinstance(skipped, list) and all(isinstance(q, str) for q in skipped) else set()
+        """/metrics' counts of a request's stages (tally: Router._stages'), once ask_if / depends_on has decided which
+        answers are returned (content: the response; None: the request failed). A question whose gate failed or errored
+        on the final answers (usage.skipped / usage.errors) is left out of the response's "cascade" and "fallback": it
+        is not counted either, by a level or by the fallback."""
+        skipped, errored = set(), set()
+        if content is not None:
+            try:
+                resp = json.loads(content)
+                usage = resp.get("usage") if isinstance(resp, dict) else None
+                raw_skip = usage.get("skipped") if isinstance(usage, dict) else None
+                raw_err = usage.get("errors") if isinstance(usage, dict) else None
+                if isinstance(raw_skip, list) and all(isinstance(q, str) for q in raw_skip):
+                    skipped = set(raw_skip)
+                if isinstance(raw_err, list) and all(isinstance(q, str) for q in raw_err):
+                    errored = set(raw_err)
+                answers = resp.get("answers") if isinstance(resp, dict) else None
+                if isinstance(answers, dict):
+                    errored |= {q for q, a in answers.items() if isinstance(q, str) and failed(a)}
+            except (ValueError, KeyError, TypeError, AttributeError):
+                pass
+        excluded = skipped | errored
         for q, (by, lv) in tally["cascade"].items():
-            if q not in skipped:
+            if q not in excluded:
                 self.answered[by] += 1
                 self.by_level[lv] += 1
         for q, result in tally["fallback"]:
-            if q not in skipped:
+            if q not in excluded:
                 self.fallback_counts[result] += 1
 
     async def _stages(self, path, req, content, headers, key, tally=None, seed=None):
@@ -1050,12 +1089,35 @@ class Router:
         if not order or not isinstance(answers, dict):
             return 200, content, ctype
         tried, traces = set(), traces_of(resp)
+        deps_by = {name: _gate_deps(qs.get(name)) for name, _ in order}
         for _ in range(len(order) + 1):
             todo, open_ = [], set()  # (open: asked now, or gated on a question that is)
             for name, ask in order:
-                if failed(answers.get(name)):  # ("errors": "per_question": the replica's error stays the answer)
-                    continue
-                bad_dep = next((x for x in ask if isinstance(answers.get(x), dict) and "error" in answers[x]), None)
+                all_deps = deps_by[name]
+                if failed(answers.get(name)):
+                    if not _is_dep_error(answers.get(name)):  # ("errors": "per_question": the question's own error stays)
+                        continue
+                    bad_dep = next((x for x in all_deps if failed(answers.get(x))), None)
+                    if bad_dep is not None:
+                        msg = f"question {name!r}: depends on question {bad_dep!r}, which has an error"
+                        if answers[name].get("error") != msg:
+                            answers[name] = {"error": msg, "code": "INVALID_REQUEST"}
+                            if traces is not None:
+                                traces[name] = {"candidates": None, "probabilities": None, "chosen": None,
+                                                "threshold": None, "action": "error", "reason": msg}
+                        usage = resp.setdefault("usage", {})
+                        if isinstance(usage, dict):
+                            errs = usage.setdefault("errors", [])
+                            if isinstance(errs, list) and name not in errs:
+                                errs.append(name)
+                        continue
+                    answers[name] = None
+                    usage = resp.get("usage")
+                    if isinstance(usage, dict) and isinstance(usage.get("errors"), list):
+                        usage["errors"] = [eq for eq in usage["errors"] if eq != name]
+                        if not usage["errors"]:
+                            usage.pop("errors", None)
+                bad_dep = next((x for x in all_deps if failed(answers.get(x))), None)
                 if bad_dep is not None:
                     msg = f"question {name!r}: depends on question {bad_dep!r}, which has an error"
                     answers[name] = {"error": msg, "code": "INVALID_REQUEST"}
@@ -1067,9 +1129,9 @@ class Router:
                         errs = usage.setdefault("errors", [])
                         if isinstance(errs, list) and name not in errs:
                             errs.append(name)
-                elif any(x in open_ for x in ask):
+                elif any(x in open_ for x in all_deps):
                     open_.add(name)
-                elif not gates_pass(answers, ask):
+                elif ask and not gates_pass(answers, ask):
                     answers[name] = None
                     if traces is not None:
                         traces[name] = skip_trace(qs[name])
@@ -1140,7 +1202,7 @@ class Router:
                         for eq in r2_errs:
                             if eq not in errs:
                                 errs.append(eq)
-        skipped = [name for name, _ in order if answers.get(name) is None]
+        skipped = [name for name, ask in order if ask and answers.get(name) is None]
         for k, f in (("cascade", "escalated"), ("fallback", "asked"), ("fallback", "answered")):
             if isinstance(resp.get(k), dict) and isinstance(resp[k].get(f), list):
                 resp[k][f] = [q for q in resp[k][f] if q not in skipped and not failed(answers.get(q))]

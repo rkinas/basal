@@ -191,7 +191,9 @@ def ships(repo, model_dir, revision, fields):
     or in the local Hugging Face cache (another revision's snapshot). No request goes to the Hub: a start does not wait
     on it; nothing local -> False."""
     k = key(fields)
-    if (Path(model_dir) / "prepared" / k / "manifest.json").exists():
+    if (repo is not None and "\x00" in str(repo)) or (model_dir is not None and "\x00" in str(model_dir)):
+        return False
+    if model_dir is not None and (Path(model_dir) / "prepared" / k / "manifest.json").exists():
         return True
     try:
         from huggingface_hub import try_to_load_from_cache  # (reads the cache folder only)
@@ -207,7 +209,7 @@ def startup(model_dir, fields, spec="auto", model=None, revision=None):
     these fields are on this disk (ships; no Hub request). A local model folder's own prepared/<key>/ loads only with
     BASAL_PREPARED_LOCAL=1 (local_trusted) or as --prepared <that dir>; otherwise the user cache, with one line naming
     the folder's directory. A given path that holds none for these fields stops the start."""
-    hub = spec == "auto" and model is not None and not Path(model).exists()
+    hub = spec == "auto" and model is not None and ("\x00" in str(model) or not Path(model).exists())
     if spec == "auto" and not hub and not local_trusted():
         k = key(fields)
         shipped = locate(None, fields, str(Path(model_dir) / "prepared" / k)) if model_dir is not None else None
@@ -278,6 +280,7 @@ def _under(path, root):
     if "\x00" in str(root):
         raise ValueError("prepared cache root must not contain NUL bytes")
     root_real = os.path.realpath(root)
+    path = str(path)
     if "\x00" in path:
         return root_real
     is_win = os.name != "nt" and (bool(_WIN_PATH_RE.match(path)) or "\\" in path)
