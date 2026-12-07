@@ -34,6 +34,8 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 
 MONTHS = ["stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca", "sierpnia", "września",
           "października", "listopada", "grudnia"]
+_MONTHS_NOM = ("styczeń", "luty", "marzec", "kwiecień", "maj", "czerwiec",
+               "lipiec", "sierpień", "wrzesień", "październik", "listopad", "grudzień")
 WEEKDAYS = ["poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela"]
 HEADER = "Fakty pomocnicze (wyliczone automatycznie, bez oceny prawnej):"
 MAX_DATES, MAX_DURATIONS, MAX_AMOUNTS = 6, 3, 3
@@ -67,6 +69,9 @@ DUR_CTX_BEFORE = re.compile(
     r"(?:" + _HWS + r"+(?:1|jed(?:en|nego)))?" + _HWS + r"+\Z",
     re.I,
 )
+DUR_YEAR_AFTER = re.compile(_HWS + r"+\d{4}\b")
+DUR_MONTH_AFTER = re.compile(_HWS + r"+(?:" + "|".join((*MONTHS, *_MONTHS_NOM)) + r")\b", re.I)
+_DUR_NA_BEFORE = re.compile(r"\bna" + _HWS + r"+\Z", re.I)
 # Not the start of an amount: a digit group whose group before it is itself a group of the same run ("… 111 111").
 # The run's earlier group reads the same groups to the same end, so the amount was found there or does not exist;
 # without this, every group of a long run with no "zł" after it rescanned the run to its end (quadratic: 40 kB of
@@ -96,12 +101,22 @@ VAT_BEFORE_CONJ = frozenset({"i", "oraz", "lub", "albo", "czy", "bądź"})
 VAT_AFTER_PREP = re.compile(r"\b(?:dla|od)\b" + _HWS + r"*\Z", re.I)
 VAT_AFTER_JOIN = re.compile(r"(?:\b(?:i|oraz|lub|albo|czy|bądź)\b|%)" + _HWS + r"*,?" + _HWS + r"*\Z", re.I)
 VAT_JOIN_OK = re.compile(
-    r"(?:" + _HWS + r"*(?:[,;.)\]!?\n]|\Z|\()"
+    r"(?:" + _HWS + r"*(?:[,;.)\]!?\n:]|[–—](?!\d)|-(?!\w)|\Z|\()"
     r"|" + _HWS + r"+(?:(?:i|oraz|lub|albo|czy|bądź)" + _HWS + r"+\d{1,2}(?:[.,]\d+)?" + ZS + r"?%"
-    r"|(?:na|dla|przy|w|we|do|od|po|za|z|ze|według|wg)\b))",
+    r"|(?:na|dla|przy|w|we|do|od|po|za|z|ze|według|wg|netto|brutto"
+    r"|dotycz\w*|obowiązuj\w*|obowiązywa\w*|stosuj\w*|stosowan\w*|zastosowan\w*"
+    r"|wynos\w*|wyniós\w*|wynios\w*"
+    r"|ma|mają|miał[ao]?|miały|jest|są|był[ao]?|były|będzi\w*|będą|może|mogą"
+    r"|przysługuj\w*|występuj\w*|obejmuj\w*|objęt\w*|dolicz\w*|nalicz\w*|opodatkowan\w*"
+    r"|zależnie|niezależnie|odpowiednio|względnie|ewentualnie|wyłącznie|jedynie|tylko|także|również"
+    r"|gdy|jeśli|jeżeli|któr\w*|a|ale|lecz|natomiast)\b))",
     re.I,
 )
-_VAT_POST_PREP = r"(?:na|dla|przy|w|we|od|do|z|ze|po|wg|według|o|za|bez|przez|i|oraz|lub|albo|czy|bądź)\b"
+_VAT_POST_PREP = (
+    r"(?:na|dla|przy|w|we|od|do|z|ze|po|wg|według|o|za|bez|przez"
+    r"|i|oraz|lub|albo|czy|bądź|a|ale|lecz|natomiast|gdy|jeśli|jeżeli"
+    r"|dotycz\w*|obowiązuj\w*|obowiązywa\w*|stosuj\w*|obejmuj\w*|przysługuj\w*|występuj\w*)\b"
+)
 _VAT_NON_VAT_RATE_NOUN = (
     r"(?:rabat\w*|zniż(?:k\w*|ek)|upust\w*|prowizj\w*|marż\w*|odset(?:k\w*|ek)"
     r"|oprocentowani\w*|roczni\w*|inflacj\w*|ryczałt\w*"
@@ -211,7 +226,10 @@ SPEND_NON_TOTAL_PRE = re.compile(
     r"|\d" + _HWS + r"+do" + _HWS + r"+)" + _HWS + r"*\Z",
     re.I,
 )
-SPEND_RANGE_AFTER = re.compile(_HWS + r"*(?:[×*]|\b[xX]\b)" + _HWS + r"*\d", re.I)
+SPEND_RANGE_AFTER = re.compile(
+    r"(?:" + _HWS + r"*\(?(?:netto|brutto)\)?)?" + _HWS + r"*(?:[×*]|(?<!\w)[xX])" + _HWS + r"*\d",
+    re.I,
+)
 W_TYM = re.compile(r"\bw\s+tym\b", re.I)
 # (also capitalised, as a sentence starts: "Wykorzystano 3 000 zł." was skipped; the fact writes the verb in lower case)
 USED = re.compile(r"\b([Ww]ykorzystano|[Ww]ydano|[Ww]ydatkowano|[Zz]użyto|[Zz]aangażowano|[Rr]ozdysponowano)\b")
@@ -236,26 +254,43 @@ FEE = re.compile(r"\b(?:[Dd]ostawa|[Ww]ysyłka|[Tt]ransport|[Pp]rzesyłka|[Kk]os
 FEE_FREE_BEFORE = re.compile(r"\b(?:darmow\w*|bezpłatn\w*|nieodpłatn\w*|gratis)\b", re.I)
 FEE_SKIP_BETWEEN = re.compile(r"\b(?:gratis|darmow\w*|bezpłatn\w*|nieodpłatn\w*|nie|od|powyżej|poniżej|przy)\b", re.I)
 FEE_DO_BEFORE = re.compile(r"\bdo(?:\s+(?:kwoty|sumy|wartości|wysokości))?\s+\Z", re.I)
+_FEE_DOBA = r"(?:dob(?:[aęyą]|ie|om|ami|ach)|dób)"
+_FEE_PHYS_UNIT = (
+    r"(?:szt\.?|sztuk\w*|kg|kilogram\w*|km|kilometr\w*|op\.?|opak\w*|kpl\.?|komplet\w*"
+    r"|palet\w*|paczk\w*|paczek|produkt\w*|egz\.?|egzemplarz\w*|osob\w*|osób|os\.?"
+    r"|ton\w*|t\.?|m[23²³]|metr\w*)"
+)
+_FEE_TIME_UNIT = (
+    r"(?:godzin\w*|godz\.?|h|mies\.?|miesi\w*|rok(?:u|iem)?|tyg\.?|tygodni\w*|tydzień|dzień|dnia|dni|"
+    + _FEE_DOBA + r")"
+)
 FEE_PER_UNIT = re.compile(
     r"(?:" + ZS + r"?\(?(?:netto|brutto)\)?)?" + ZS + r"*"
-    r"(?:/" + ZS + r"*(?:\d+(?:[.,]\d+)?" + ZS + r"*)?"
-    r"(?:szt\.?|sztuk\w*|kg|km|op\.?|opak\w*|kpl\.?|palet\w*|paczk\w*|paczek|produkt\w*|egz\.?|osob\w*|osób|os\.?"
-    r"|ton\w*|t\.?|m[23²³]|godzin\w*|godz\.?|h|mies\.?|miesi\w*|roczn\w*|rok(?:u|iem)?|tyg\.?|tygodni\w*|tydzień|dzienn\w*|dzień|dnia|dni|dob\w*)"
-    r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+(?:\d+(?:[.,]\d+)?" + ZS + r"+)?|\d+(?:[.,]\d+)?" + ZS + r"+|jedn\w*" + ZS + r"+)?"
-    r"(?:szt\.?|sztuk\w*|kg|kilogram\w*|km|kilometr\w*|op\.?|opak\w*|kpl\.?|komplet\w*|palet\w*|paczk\w*|paczek|produkt\w*|egz\.?|egzemplarz\w*|osob\w*|osób|os\.?"
-    r"|ton\w*|t\.?|m[23²³]|metr\w*|godzin\w*|godz\.?|h|mies\.?|miesi\w*|rok(?:u|iem)?|tyg\.?|tygodni\w*|tydzień|dzień|dnia|dni|dob\w*)"
+    r"(?:/" + ZS + r"*(?:\d+(?:[.,]\d+)?" + ZS + r"*)?(?:" + _FEE_PHYS_UNIT + r"|" + _FEE_TIME_UNIT
+    + r"|roczn\w*|dzienn\w*)"
+    r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+(?:\d+(?:[.,]\d+)?" + ZS + r"+)?|\d+(?:[.,]\d+)?"
+    + ZS + r"+|jedn\w*" + ZS + r"+)?" + _FEE_PHYS_UNIT
+    + r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+(?:\d+(?:[.,]\d+)?" + ZS + r"+)?|(?:1|jedn\w*)" + ZS + r"+)"
+    + _FEE_TIME_UNIT
+    + r"|\b(?:za|na)" + ZS + r"+(?:godzin[ęy]|godz\.?|h|" + _FEE_DOBA + r")"
+    r"|\bza" + ZS + r"+dzień(?!" + ZS + r"*\d)"
     r"|\b(?:miesięczn\w*|roczn\w*|tygodniow\w*|dzienn\w*))"
     r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż\d])",
     re.I,
 )
 FEE_RANGE_OR_MUL_AFTER = re.compile(
-    _HWS + r"*(?:[-\u2013\u2014\u2212]|[×*]|\b[xX]\b)" + _HWS + r"*\d",
+    r"(?:" + _HWS + r"*\(?(?:netto|brutto)\)?)?" + _HWS + r"*(?:[-\u2013\u2014\u2212]|[×*]|(?<!\w)[xX])" + _HWS + r"*\d",
     re.I,
+)
+_FEE_NUM_UNIT = (
+    r"\d+(?:(?:" + ZS + r"|\.)\d{3})*(?:[.,]\d{1,2})?"
+    + ZS + r"*(?:(?:tys\.?|mln\.?|mld\.?)" + ZS + r"*)?"
+    + r"(?:zł\b|PLN\b|EUR\b|euro\b|€|szt\.(?!\w)|szt\b|sztuk\w*\b)"
 )
 FEE_COND_AFTER = re.compile(
     r"\b(?:darmow\w*|gratis|bezpłatn\w*|nieodpłatn\w*|tylko|poniżej|powyżej"
     r"|przy" + ZS + r"+zamówieni\w*|dla" + ZS + r"+zamówie\w*)\b"
-    r"|\b(?:od|do|lub)" + ZS + r"+\d",
+    r"|\b(?:od|do|lub)" + ZS + r"+(?:(?:kwoty|sumy|wartości|wysokości|zamówie\w*)" + ZS + r"+)?" + _FEE_NUM_UNIT,
     re.I,
 )
 # the end of a number that the digits right after it continue: "2." or "1," (dot thousands or a decimal part),
@@ -271,7 +306,9 @@ _UNSPACED_MINUS_PREV = _HWS_CHARS | frozenset("([:=„\"")
 _SPACED_MINUS_PREV = frozenset("\n([:=„\";,")
 _UNARY_MINUS_WORD = re.compile(r"\b(?:wynosi(?:ł[ao]?)?|wyniósł|wyniosła|równ(?:y|a|e|ą|ym)|równa\s+się)\Z", re.I)
 _BIN_MINUS_AMT_CURR = re.compile(
-    r"\d" + ZS + r"?(?:zł|PLN|euro|EUR|€)(?:" + ZS + r"+(?:netto|brutto))?" + _HWS + r"+\Z"
+    r"\d" + ZS + r"?(?:zł|PLN|euro|EUR|€)(?:" + _HWS + r"*\(" + _HWS + r"*(?:netto|brutto)" + _HWS + r"*\)|"
+    + ZS + r"+(?:netto|brutto))?" + _HWS + r"+\Z",
+    re.I,
 )
 MINUS_BEFORE = re.compile(
     r"(?:[\t(\[:=„\"]|" + ZS + r")[-\u2212\u2013]\Z"
@@ -294,7 +331,7 @@ def _has_minus_before(text, a):
         if i == 0:
             return ch == "\u2212"
         prev = text[i - 1]
-        if prev in _HWS_CHARS and _BIN_MINUS_AMT_CURR.search(text, max(0, i - 24), i):
+        if prev in _HWS_CHARS and _BIN_MINUS_AMT_CURR.search(text, max(0, i - 32), i):
             return False
         return prev in _UNSPACED_MINUS_PREV or (ch == "\u2212" and prev == "\n")
     if ch != "\u2212":
@@ -413,11 +450,16 @@ def _durations(text):
             out.setdefault((n, unit))
     for m in DUR_WORD.finditer(text):  # "w terminie tygodnia", "miesiąca", "roku" = 1 unit
         before = text[max(0, m.start() - 32):m.start()]
+        after_hi = min(len(text), m.end() + 24)
+        word = m.group(1)
         if (YEAR_BEFORE.search(before) or DUR_ORD_BEFORE.search(before)
                 or FRACTION_BEFORE.search(before) or TEMU_AFTER.match(text, m.end())
+                or DUR_MONTH_AFTER.match(text, m.end(), after_hi)
+                or (DUR_YEAR_AFTER.match(text, m.end(), after_hi)
+                    and not (word == "rok" and _DUR_NA_BEFORE.search(before)))
                 or not DUR_CTX_BEFORE.search(before)):
             continue
-        out.setdefault((1, {"ty": "w", "mi": "m", "ro": "y"}[m.group(1)[:2]]))
+        out.setdefault((1, {"ty": "w", "mi": "m", "ro": "y"}[word[:2]]))
     return list(out)[:MAX_DURATIONS]
 
 
@@ -620,10 +662,15 @@ def _vat_rates(text):
         # exclude percentages labelled as discounts or negated in their own local clause
         pre_lo = max(a, m.start() - 32, prev_end, prev_ctx[1] if prev_ctx else 0)
         pre_seg = text[pre_lo:m.start()]
-        for sep in (",", ";", "("):
+        for sep in (",", ";", "(", "+"):
             p = pre_seg.rfind(sep)
             if p >= 0:
                 pre_seg = pre_seg[p + 1:]
+        last_cm = None
+        for cm in _VAT_CONJ_SEP.finditer(pre_seg):
+            last_cm = cm
+        if last_cm:
+            pre_seg = pre_seg[last_cm.end():]
         post_hi = min(b, m.end() + 20, next_ctx[0] if next_ctx else b)
         post_seg = text[m.end():post_hi]
         for sep in (",", ";", ")", ".", "%"):
@@ -784,6 +831,7 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         bad = (b_clause_free != 1 or is_delta or is_sub_budget
                or BUDGET_SCALE_AMT.search(text, b["e"], first_u_in_sb) is not None
                or SPEND_NON_TOTAL_PRE.search(text, m.end(), b["s"]) is not None
+               or SPEND_RANGE_AFTER.match(text, b["e"], min(first_u_in_sb, b["e"] + 24)) is not None
                or POST_NEG.search(text, m.end(), b["s"]) is not None
                or any(sent(u.start()) not in win for u in spends))
         if not bad:
@@ -812,7 +860,7 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                         or POST_NEG.search(text, u.end(), x["s"])
                         or NESTED_SPEND.search(text, u.end(), x["s"])
                         or SPEND_NON_TOTAL_PRE.search(text, u.end(), x["s"])
-                        or SPEND_RANGE_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 16))):
+                        or SPEND_RANGE_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 24))):
                     bad = True
                     break
                 used.append((u.group(1).lower(), x))
@@ -905,8 +953,8 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                         or FEE_SKIP_BETWEEN.search(text, m.end(), f["s"])
                         or FEE_DO_BEFORE.search(text, m.end(), f["s"])
                         or SPEND_NON_TOTAL_PRE.search(text, m.end(), f["s"])
-                        or FEE_PER_UNIT.match(text, f["e"])
-                        or FEE_RANGE_OR_MUL_AFTER.match(text, f["e"], min(sent_end, f["e"] + 16))
+                        or FEE_PER_UNIT.match(text, f["e"], min(sent_end, f["e"] + 80))
+                        or FEE_RANGE_OR_MUL_AFTER.match(text, f["e"], min(sent_end, f["e"] + 24))
                         or FEE_COND_AFTER.search(text, f["e"], min(sent_end, f["e"] + 200))
                         or (subjects[0][1] and f["lab"] and subjects[0][1] != f["lab"])):
                     continue
