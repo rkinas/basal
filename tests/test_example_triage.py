@@ -108,8 +108,12 @@ def test_webhook_asks_basal_with_the_rules_and_returns_the_queue():
     sent = []
 
     def handler(request):
-        sent.append(json.loads(request.content))
-        return httpx.Response(200, json={"model": "m", "usage": {}, "answers": answers()})
+        body = json.loads(request.content)
+        sent.append(body)
+        ans = answers()
+        for qn in body["questions"]:
+            ans.setdefault(qn, {"type": "noul", "noul": 0.0, "probabilities": {"true": 0.0, "false": 1.0}})
+        return httpx.Response(200, json={"model": "m", "usage": {}, "answers": ans})
     basal = AsyncBasal("http://basal", http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     web = app_mod.make_app(basal, max_error=0.05, lang="pl")
 

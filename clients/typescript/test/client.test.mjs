@@ -232,8 +232,10 @@ describe("errors through the whole response (a fetch of the test's own)", () => 
       await assert.rejects(new Basal({ fetch: respond(body) }).decide("s", q),
         (e) => e instanceof BasalError && e.kind === "server" && e.status === 200 && !e.retryable &&
           e.detail === "the response has no answers" && e.body === JSON.stringify(JSON.parse(body)), body);
-    const ok = '{"model": "m", "answers": {}, "usage": {}}';  // (no question answered: still a response)
-    assert.deepEqual(await new Basal({ fetch: respond(ok) }).decide("s", q), {});
+    const ok = '{"model": "m", "answers": {}, "usage": {}}';  // (no question asked: still a response)
+    assert.deepEqual(await new Basal({ fetch: respond(ok) }).decide("s", {}), {});
+    const skipped = '{"model": "m", "answers": {"q": null}, "usage": {}}';  // (skipped by ask_if)
+    assert.deepEqual(await new Basal({ fetch: respond(skipped) }).decide("s", q), { q: null });
   });
 
   test("a timeout that is not a number of seconds > 0 is refused; a fraction of a millisecond is rounded", async () => {
@@ -346,8 +348,10 @@ describe("presets", () => {
   test("preset() asks the questions in the language of the state", async () => {
     const seen = [];
     const fetch = async (_u, init) => {
-      seen.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ model: "m", answers: {} }), { status: 200 });
+      const body = JSON.parse(init.body);
+      seen.push(body);
+      const answers = Object.fromEntries(Object.keys(body.questions).map((k) => [k, null]));
+      return new Response(JSON.stringify({ model: "m", answers }), { status: 200 });
     };
     const c = new Basal({ fetch });
     await c.preset("Klient nie zapłacił faktury w terminie.", "triage");

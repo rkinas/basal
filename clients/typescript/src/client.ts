@@ -114,12 +114,14 @@ export function presetNames(): string[] {
   return Object.keys(PRESETS).sort();
 }
 
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
+
 /** The questions of preset `name` in `lang` (default: the language of `state`), as a fresh object. */
 export function presetQuestions(name: string, lang?: "pl" | "en", state: unknown = "", maxError?: number): Questions {
-  const preset = PRESETS[name];
+  const preset = hasOwn(PRESETS, name) ? PRESETS[name] : undefined;
   if (!preset) throw new Error(`unknown preset ${JSON.stringify(name)} (presets: ${presetNames().join(", ")})`);
   const l = lang ?? langOf(state);
-  const qs = preset[l];
+  const qs = hasOwn(preset, l) ? preset[l] : undefined;
   if (!qs) throw new Error(`preset ${JSON.stringify(name)} has no ${JSON.stringify(l)} wording (pl, en)`);
   const out = structuredClone(qs);
   if (maxError !== undefined)
@@ -330,6 +332,7 @@ export class Basal<C extends BasalOptions = {}> {
     this.headers = { "content-type": "application/json" };
     for (const [k, v] of Object.entries(options.headers ?? {})) this.headers[k.toLowerCase()] = v;
     if (options.apiKey) this.headers["authorization"] = `Bearer ${options.apiKey}`;
+    new Headers(this.headers);
     // called as a plain function, never as a method of this client: the native fetch of browsers and Cloudflare
     // Workers throws "Illegal invocation" when its `this` is another object
     const given = options.fetch;
@@ -416,7 +419,7 @@ export class Basal<C extends BasalOptions = {}> {
     options: O = {} as O,
   ): Promise<DecisionResponse<ResponseAnswersOf<Q, O>>> {
     const { signal, timeout, failOpen: _, files, ...fields } = options as DecideOptions;
-    const body = { state, questions, ...this.defaults, ...fields };
+    const body = { state, questions, ...this.defaults, ...defined(fields) };
     const send = files === undefined || (Array.isArray(files) && files.length === 0) ? body
       : new Multipart(body, await mediaFiles(files));
     const res = await this.call("POST", "/v1/systemone", send, signal, timeout);
@@ -442,10 +445,16 @@ export class Basal<C extends BasalOptions = {}> {
     checkFailOpen(failOpen, "failOpen");
     try {
       const res = await this.request(state, questions, call);
+      if (questions && typeof questions === "object" && !Array.isArray(questions)) {
+        const missing = Object.keys(questions).filter((k) => !hasOwn(res.answers, k));
+        if (missing.length)
+          throw new BasalError("server", `the response is missing answers for: ${missing.join(", ")}`,
+            { status: 200, body: JSON.stringify(res) });
+      }
       const traces = call.trace === true && res.trace && typeof res.trace === "object" ? res.trace : undefined;
       if (!traces) return res.answers as DecideAnswersOf<C, Q, O>;
       return Object.fromEntries(Object.entries(res.answers).map(([k, a]) =>
-        [k, a && typeof a === "object" && traces[k] !== undefined ? { ...a, trace: traces[k] } : a])) as
+        [k, a && typeof a === "object" && hasOwn(traces, k) && traces[k] !== undefined ? { ...a, trace: traces[k] } : a])) as
         DecideAnswersOf<C, Q, O>;
     } catch (e) {
       const f = failOpen === undefined ? this.failOpen : failOpen || undefined;

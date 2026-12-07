@@ -51,7 +51,7 @@ and returns its Decision. A refused rule raises InvalidRequest (or answers a Que
 
 It also talks to other servers of the same /v1/systemone request shape, such as vLLM's structured-diffusion example
 (examples/features/structured_diffusion): `api_key` sends "Authorization: Bearer <key>", choice criteria given as a
-list of keys are sent as {key: null} (what basal-serve reads a list as), and a noul answer that carries only "noul"
+list of keys are sent unchanged as a list, and a noul answer that carries only "noul"
 gets "probabilities" and "confidence" from it, as basal-serve computes them. The confidences of another server are
 not calibrated by basal: basal's certified thresholds (max_error) do not apply to them.
 """
@@ -435,10 +435,14 @@ def _json(r):
         raise ServerError(r.status_code, f"the reply is not JSON: {r.text[:200]!r}") from None
 
 
-def _answers(reply):
+def _answers(reply, questions=None):
     answers = reply.get("answers") if isinstance(reply, dict) else None
     if not isinstance(answers, dict):
         raise ServerError(200, f"the reply has no answers: {str(reply)[:200]!r}")
+    if isinstance(questions, dict):
+        missing = [k for k in questions if k not in answers]
+        if missing:
+            raise ServerError(200, f"the reply is missing answers for: {', '.join(map(str, missing))}")
     return answers
 
 
@@ -706,10 +710,11 @@ class Basal(_Client):
     def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
         """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, trace, errors, ...).
         timeout: of this call; fail_open: of this call (False: none), else the client's; files: media as files."""
+        _fail_open_of(fail_open)
         body = self._body(state, questions, fields)
         try:  # (a file of files that cannot be read raises its own error, before any request)
             reply = self.request(body, timeout=timeout, files=files)
-            return _shaped(_answers(reply), reply, body)  # (an answer it cannot read is the server's error too)
+            return _shaped(_answers(reply, questions), reply, body)  # (an answer it cannot read is the server's error too)
         except (BasalError, httpx.TransportError) as e:
             f = self._opener(e, fail_open)
             if f is None:
@@ -826,10 +831,11 @@ class AsyncBasal(_Client):
 
     async def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
         """As Basal.decide; fail_open may be a coroutine function."""
+        _fail_open_of(fail_open)
         body = self._body(state, questions, fields)
         try:
             reply = await self.request(body, timeout=timeout, files=files)
-            return _shaped(_answers(reply), reply, body)  # (an answer it cannot read is the server's error too)
+            return _shaped(_answers(reply, questions), reply, body)  # (an answer it cannot read is the server's error too)
         except (BasalError, httpx.TransportError) as e:
             f = self._opener(e, fail_open)
             if f is None:

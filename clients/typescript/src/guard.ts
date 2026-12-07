@@ -4,6 +4,7 @@ import { POLICIES, PRECEDENCE, PRESETS } from "./presets.js";
 import type { GuardAction, GuardCheck, GuardDecision, GuardPolicy, RouteDecision } from "./types.js";
 
 type Loose = Record<string, any> | null | undefined; // eslint-disable-line @typescript-eslint/no-explicit-any
+const hasOwn = (o: object, k: string): boolean => Object.prototype.hasOwnProperty.call(o, k);
 
 /** A probability, or null when it is not a finite number in [0, 1]. */
 function prob(x: unknown): number | null {
@@ -22,7 +23,10 @@ function level(ans: Record<string, any>): number | null { // eslint-disable-line
 
 /** The question names of the guard_input ("input") or guard_output ("output") battery. */
 export function battery(kind: "input" | "output"): string[] {
-  const set = (PRESETS as Record<string, Record<string, Record<string, unknown>>>)[`guard_${kind}`]?.en;
+  const key = `guard_${kind}`;
+  const set = hasOwn(PRESETS, key)
+    ? (PRESETS as Record<string, Record<string, Record<string, unknown>>>)[key]?.en
+    : undefined;
   if (!set) throw new Error(`unknown battery ${JSON.stringify(kind)} (input, output, or a list of question names)`);
   return Object.keys(set);
 }
@@ -40,11 +44,11 @@ export function guard(
   maxError?: number,
   expect?: "input" | "output" | string[],
 ): GuardDecision {
-  const pol = typeof policy === "string" ? POLICIES[policy] : policy;
+  const pol = typeof policy === "string" ? (hasOwn(POLICIES, policy) ? POLICIES[policy] : undefined) : policy;
   if (!pol) throw new Error(`unknown policy ${JSON.stringify(policy)} (policies: ${Object.keys(POLICIES).sort().join(", ")})`);
-  if (!answers || typeof answers !== "object") throw new Error("answers must be an object of question name -> answer");
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) throw new Error("answers must be an object of question name -> answer");
   const certified = maxError !== undefined && maxError !== null;
-  const kind = expect ?? ("policy_break" in answers && !("jailbreak" in answers) ? "output" : "input");
+  const kind = expect ?? (hasOwn(answers, "policy_break") && !hasOwn(answers, "jailbreak") ? "output" : "input");
   const names = typeof kind === "string" ? battery(kind as "input" | "output") : kind.map(String);
   const checks: Record<string, GuardCheck> = {};
   let worst: GuardAction = "pass";
@@ -52,7 +56,7 @@ export function guard(
     checks[name] = why ? { action, p, why } : { action, p };
     if (PRECEDENCE.indexOf(action) < PRECEDENCE.indexOf(worst)) worst = action;
   };
-  const all: [string, Loose][] = [...Object.entries(answers), ...names.filter((n) => !(n in answers)).map((n) => [n, null] as [string, Loose])];
+  const all: [string, Loose][] = [...Object.entries(answers), ...names.filter((n) => !hasOwn(answers, n)).map((n) => [n, null] as [string, Loose])];
   for (const [name, ans] of all) {
     if (!ans || typeof ans !== "object") { put(name, "review", null, "no answer"); continue; }
     if (certified && typeof ans.abstain !== "boolean") { put(name, "review", null, "no abstain flag: ask with max_error"); continue; }
@@ -66,7 +70,7 @@ export function guard(
     }
     const p = prob(ans.noul);
     if (p === null) { put(name, "review", null, "malformed answer"); continue; }
-    const hazard = pol.hazards[name];
+    const hazard = hasOwn(pol.hazards, name) ? pol.hazards[name] : undefined;
     if (hazard === undefined || hazard === "pass") { put(name, "pass", p); continue; }
     const act: GuardAction = certified
       ? ans.abstain ? "review" : p >= 0.5 ? hazard : "pass"
@@ -84,8 +88,10 @@ export function route(answers: Record<string, Loose>, minConfidence = 0.6, maxEr
   if (!intent || !comp || typeof intent !== "object" || typeof comp !== "object") return { route: "human", why: "no answer" };
   const lvl = level(comp), conf = prob(intent.confidence);
   if (lvl === null || conf === null || typeof intent.choice !== "string") return { route: "human", why: "malformed answer" };
+  const legend = comp.legend && typeof comp.legend === "object" && !Array.isArray(comp.legend) ? comp.legend : {};
+  const key = String(lvl);
   const out: RouteDecision = {
-    route: intent.choice, complexity: (comp.legend ?? {})[String(lvl)], level: lvl, confidence: conf,
+    route: intent.choice, complexity: hasOwn(legend, key) ? legend[key] : undefined, level: lvl, confidence: conf,
   };
   if (maxError !== undefined && maxError !== null) {
     if (typeof intent.abstain !== "boolean" || typeof comp.abstain !== "boolean") return { route: "human", why: "no abstain flag: ask with max_error" };

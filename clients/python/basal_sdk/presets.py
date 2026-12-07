@@ -188,7 +188,7 @@ def _level(ans):
     probs = ans.get("probabilities")
     if not isinstance(probs, dict) or not probs:
         return None
-    if any(_prob(v) is None or not str(k).isdigit() for k, v in probs.items()):
+    if any(_prob(v) is None or not (str(k).isascii() and str(k).isdigit()) for k, v in probs.items()):
         return None
     return int(max(probs, key=probs.get))
 
