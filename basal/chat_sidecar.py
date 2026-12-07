@@ -214,14 +214,28 @@ def _bad_media_url(value):
     return isinstance(value, str) and not value.lstrip().lower().startswith("data:")
 
 
+def _is_non_data_uri(value):
+    """True when value is a non-data: URI string (including schemed URIs without '://', e.g. 'file:/etc/passwd')."""
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if "://" in s:
+        return _bad_media_url(s)
+    try:
+        scheme = urlsplit(s).scheme.lower()
+    except ValueError:
+        return True
+    return bool(scheme) and scheme != "data"
+
+
 def _bad_media_val(value, key=None):
     """True when a media field value (str, list, or dict) contains a non-data: URL."""
     stack = [(value, key)]
     while stack:
         val, cur_key = stack.pop()
         if isinstance(val, str):
-            if cur_key == "input_audio":
-                if "://" in val and _bad_media_url(val):
+            if cur_key in ("input_audio", "data", "file_data"):
+                if _is_non_data_uri(val):
                     return True
             elif _bad_media_url(val):
                 return True
@@ -240,10 +254,11 @@ def _bad_media_val(value, key=None):
                 if kl == "url" or kl.endswith("_url"):
                     stack.append((v, None))
                 elif kl in ("data", "file_data"):
-                    if isinstance(v, str) and "://" in v and _bad_media_url(v):
-                        return True
+                    stack.append((v, kl))
                 elif kl in MEDIA_PART_KEYS or kl.endswith("_embeds"):
                     stack.append((v, kl))
+                elif cur_key in ("data", "file_data"):
+                    stack.append((v, cur_key))
     return False
 
 

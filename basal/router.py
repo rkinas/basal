@@ -941,6 +941,7 @@ class Router:
                 and not is_multipart(headers.get("content-type")) and req is not None
                 and isinstance(req.get("questions"), dict) and req["questions"]
                 and all(_blendable_question(q) for q in req["questions"].values())):
+            client_err = None
             for idx, (bpool, bw) in enumerate(self.blends):
                 if bw <= 0:
                     continue
@@ -958,6 +959,14 @@ class Router:
                         relayed.clear()
                         relayed.update(got)
                     return st, c, ct
+                if 400 <= st < 500 and client_err is None:
+                    client_err = (st, c, ct, got)
+            if seed is None and client_err is not None:
+                st, c, ct, got = client_err
+                if relayed is not None:
+                    relayed.clear()
+                    relayed.update(got)
+                return st, c, ct
         if status == 200 and req is not None and (self.levels or self.blends or self.fallback):
             if relayed is not None:  # (the response the client gets is the router's, not this replica's)
                 relayed.clear()
@@ -1038,14 +1047,36 @@ class Router:
                 break
             tried.update(todo)
             sub = dict(req, questions=ungated(qs, todo))
+            sub_body = json.dumps(sub, ensure_ascii=False).encode()
             got = {}
-            st, c2, ct2 = await self._send(pool, path, json.dumps(sub, ensure_ascii=False).encode(), headers, key,
-                                           relayed=got)
+            sub_seed = seed
+            st, c2, ct2 = await self._send(pool, path, sub_body, headers, key, relayed=got)
+            if (st >= 500 and self.blends and self.blend_weight == 0
+                    and all(_blendable_question(qs[q]) for q in todo)):
+                client_err = None
+                for idx, (bpool, bw) in enumerate(self.blends):
+                    if bw <= 0 or bpool == pool:
+                        continue
+                    got2 = {}
+                    st_try, c_try, ct_try = await self._send(bpool, path, sub_body, headers, key, relayed=got2)
+                    if st_try == 200:
+                        got = got2
+                        st, c2, ct2 = st_try, c_try, ct_try
+                        sub_seed = (bpool, bw, idx)
+                        break
+                    if st_try in (401, 403):
+                        if relayed is not None:
+                            relayed.update(got2)
+                        return st_try, c_try, ct_try
+                    if 400 <= st_try < 500 and client_err is None:
+                        client_err = (st_try, c_try, ct_try, got2)
+                if st != 200 and client_err is not None:
+                    st, c2, ct2, got = client_err
             if st != 200:
                 if relayed is not None:
                     relayed.update(got)
                 return st, c2, ct2
-            st2, c2_staged = await self._stages(path, sub, c2, headers, key, tally, seed=seed)
+            st2, c2_staged = await self._stages(path, sub, c2, headers, key, tally, seed=sub_seed)
             if st2 != 200:
                 return st2, c2_staged, "application/json"
             try:
@@ -1065,12 +1096,30 @@ class Router:
                     for f in ("escalated", "asked", "answered"):
                         if isinstance(r2[k].get(f), list) and isinstance(resp[k].get(f), list):
                             resp[k][f] += r2[k][f]
+            r2_errs = r2.get("usage", {}).get("errors") if isinstance(r2.get("usage"), dict) else None
+            if isinstance(r2_errs, list):
+                usage = resp.setdefault("usage", {})
+                if isinstance(usage, dict):
+                    errs = usage.setdefault("errors", [])
+                    if isinstance(errs, list):
+                        for eq in r2_errs:
+                            if eq not in errs:
+                                errs.append(eq)
         skipped = [name for name, _ in order if answers.get(name) is None]
         for k, f in (("cascade", "escalated"), ("fallback", "asked"), ("fallback", "answered")):
             if isinstance(resp.get(k), dict) and isinstance(resp[k].get(f), list):
                 resp[k][f] = [q for q in resp[k][f] if q not in skipped]
         usage = resp.setdefault("usage", {})
         if isinstance(usage, dict):
+            if isinstance(usage.get("errors"), list):
+                seen_err = []
+                for eq in usage["errors"]:
+                    if eq not in skipped and (eq not in answers or failed(answers.get(eq))) and eq not in seen_err:
+                        seen_err.append(eq)
+                if seen_err:
+                    usage["errors"] = seen_err
+                else:
+                    usage.pop("errors", None)
             if skipped:
                 usage["skipped"] = skipped
             else:
@@ -1168,6 +1217,8 @@ class Router:
         per_question, in which case an error entry is returned for that question)."""
         seed_pool, seed_w, seed_idx = seed if seed is not None else (None, None, None)
         base_w = seed_w if seed_pool is not None else self.blend_weight
+        pools = [(p, w) for i, (p, w) in enumerate(self.blends) if seed_pool is None or i > seed_idx]
+        has_other_pos = any(w > 0 for _, w in pools)
         try:
             resp = json.loads(content)
             answers = resp["answers"]
@@ -1178,14 +1229,12 @@ class Router:
                     continue
                 if blendable(qs[q], a):
                     want.append(q)
-                elif (seed_pool is None and self.blend_weight == 0 and isinstance(a, dict) and "error" in a
-                      and _blendable_question(qs[q])):
+                elif has_other_pos and isinstance(a, dict) and "error" in a and _blendable_question(qs[q]):
                     want.append(q)
         except (ValueError, KeyError, TypeError, AttributeError):
             return 200, content
         if not want:
             return 200, content
-        pools = [(p, w) for i, (p, w) in enumerate(self.blends) if seed_pool is None or i > seed_idx]
         if pools:
             sub = json.dumps(dict(req, questions=ungated(qs, want)), ensure_ascii=False).encode()  # (UTF-8, as it came)
             outs = await asyncio.gather(*(self._send(pool, path, sub, headers, key) for pool, _ in pools))
@@ -1196,7 +1245,7 @@ class Router:
             try:
                 r = json.loads(c) if st == 200 else None
                 if isinstance(r, dict) and isinstance(r.get("answers"), dict):
-                    others.append((w, r.get("model"), r["answers"]))
+                    others.append((w, r.get("model"), r["answers"], traces_of(r)))
             except ValueError:
                 continue
         per_q = req.get("errors") == "per_question"
@@ -1205,7 +1254,7 @@ class Router:
             a = answers[q]
             a_err = isinstance(a, dict) and "error" in a and not blendable(qs[q], a)
             if a_err:
-                cand = [(w, m, x[q]) for w, m, x in others if w > 0 and blendable(qs[q], x.get(q))]
+                cand = [(w, m, x[q]) for w, m, x, _ in others if w > 0 and blendable(qs[q], x.get(q))]
                 if cand:
                     ans_type, key_set = cand[0][2]["type"], set(cand[0][2]["probabilities"])
                     members = [(w, m, xa) for w, m, xa in cand
@@ -1215,21 +1264,38 @@ class Router:
             else:
                 key_set = set(a["probabilities"])
                 members = [(base_w, resp.get("model"), a)] + [
-                    (w, m, x[q]) for w, m, x in others if isinstance(x.get(q), dict) and x[q].get("type") == a["type"]
+                    (w, m, x[q]) for w, m, x, _ in others if isinstance(x.get(q), dict) and x[q].get("type") == a["type"]
                     and isinstance(x[q].get("probabilities"), dict) and set(x[q]["probabilities"]) == key_set]
                 members = [m for m in members if m[0] > 0]  # (a weight of 0: the model takes no part, the first one too)
             if not members:
                 msg = f"no positive-weight blend replica answered question {q!r}"
                 if per_q:
-                    answers[q] = {"error": msg, "code": "SERVICE_UNAVAILABLE"}
+                    err_cands = [(x[q], ot.get(q) if isinstance(ot, dict) else None)
+                                 for w, _, x, ot in others
+                                 if w > 0 and isinstance(x.get(q), dict) and "error" in x[q]]
+                    if base_w > 0 and a_err:
+                        err_cands.insert(0, (a, traces.get(q) if isinstance(traces, dict) else None))
+                    if err_cands:
+                        chosen_err, chosen_trace = next(
+                            ((e, tr) for e, tr in err_cands if e.get("code") != "SERVICE_UNAVAILABLE"),
+                            err_cands[0],
+                        )
+                        answers[q] = chosen_err
+                        err_reason = str(chosen_err.get("error", msg))
+                    else:
+                        answers[q] = {"error": msg, "code": "SERVICE_UNAVAILABLE"}
+                        chosen_trace = None
+                        err_reason = msg
                     usage = resp.setdefault("usage", {})
                     if isinstance(usage, dict):
                         errs = usage.setdefault("errors", [])
                         if isinstance(errs, list) and q not in errs:
                             errs.append(q)
                     if traces is not None:
-                        traces[q] = {"candidates": None, "probabilities": None, "chosen": None, "threshold": None,
-                                     "action": "error", "reason": msg}
+                        traces[q] = chosen_trace if isinstance(chosen_trace, dict) else {
+                            "candidates": None, "probabilities": None, "chosen": None, "threshold": None,
+                            "action": "error", "reason": err_reason,
+                        }
                     self.blended[0] = self.blended.get(0, 0) + 1
                     continue
                 return 503, json.dumps(error_object(path, 503, msg, "SERVICE_UNAVAILABLE")).encode()
@@ -1695,6 +1761,33 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
         caps = request.url.path in ("/v1/capabilities", "/capabilities")
         req_headers = key_headers(request.headers.raw)
         last = None  # (a replica's 5xx: the next ready one is asked; the last such answer when none answers)
+
+        async def _blend_members(main_models, prefetched=None):
+            blend_members = [{"weight": router.blend_weight, "models": main_models}]
+            for pool, w in router.blends:
+                if prefetched is not None and pool in prefetched:
+                    peer_models = prefetched[pool]
+                else:
+                    peer_models = None
+                    for u in sorted(u for u in router.pools[pool] if u in router.ready):
+                        try:
+                            pr = await router.client.get(u + "/v1/models", timeout=10, headers=req_headers)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if pr.status_code >= 500:
+                            continue
+                        if pr.status_code == 200:
+                            try:
+                                peer = pr.json()
+                            except ValueError:
+                                continue
+                            if not isinstance(peer, dict):
+                                continue
+                            peer_models = peer.get("models")
+                        break
+                blend_members.append({"weight": w, "models": peer_models})
+            return blend_members
+
         for r in main_ready():
             try:
                 resp = await router.client.get(r + request.url.path, timeout=10, headers=req_headers)
@@ -1711,27 +1804,29 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                 if isinstance(data, dict):
                     if caps:
                         return JSONResponse(dict(data, router=router_info()))
-                    blend_members = [{"weight": router.blend_weight, "models": data.get("models")}]
-                    for pool, w in router.blends:
-                        peer_models = None
-                        for u in sorted(u for u in router.pools[pool] if u in router.ready):
-                            try:
-                                pr = await router.client.get(u + "/v1/models", timeout=10, headers=req_headers)
-                            except Exception:  # noqa: BLE001
-                                continue
-                            if pr.status_code >= 500:
-                                continue
-                            if pr.status_code == 200:
-                                try:
-                                    peer = pr.json()
-                                except ValueError:
-                                    peer = None
-                                if isinstance(peer, dict):
-                                    peer_models = peer.get("models")
-                            break
-                        blend_members.append({"weight": w, "models": peer_models})
-                    return JSONResponse(dict(data, blend=blend_members))
+                    return JSONResponse(dict(data, blend=await _blend_members(data.get("models"))))
             return Response(resp.content, status_code=resp.status_code, media_type="application/json")
+        if not caps and router.blends and router.blend_weight == 0:
+            for pool, w in router.blends:
+                if w <= 0:
+                    continue
+                for u in sorted(u for u in router.pools[pool] if u in router.ready):
+                    try:
+                        resp = await router.client.get(u + "/v1/models", timeout=10, headers=req_headers)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if resp.status_code >= 500:
+                        last = resp
+                        continue
+                    if resp.status_code == 200:
+                        try:
+                            data = resp.json()
+                        except ValueError:
+                            continue
+                        if not isinstance(data, dict):
+                            continue
+                        return JSONResponse(dict(data, blend=await _blend_members(None, {pool: data.get("models")})))
+                    return Response(resp.content, status_code=resp.status_code, media_type="application/json")
         if last is not None:
             return Response(last.content, status_code=last.status_code, media_type="application/json")
         return JSONResponse({"error": "no basal replica is ready"}, status_code=503)

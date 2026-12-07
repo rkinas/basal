@@ -219,15 +219,20 @@ def redact(name, value):
         return value if math.isfinite(value) else str(value)
     value = str(value)
     if "://" in value:
-        try:
-            u = urlsplit(value)
-            if u.scheme and u.netloc and "://" not in u.netloc + u.path and not any(c in value for c in ",; \t\n"):
-                return urlunsplit((u.scheme, u.netloc.rpartition("@")[2], u.path, "", ""))  # query or fragment)
-        except ValueError:
-            return "(set)"
-        # a URL inside another value (a=http://u:p@h/x): each URL's user, password, query and fragment go
-        value = re.sub(r"(://)[^/?#\s,;]*@", r"\1", value)
-        return re.sub(r"(://[^?#\s,;]*)[?#][^\s,;]*", r"\1", value)
+        if value.count("://") == 1 and not any(c.isspace() for c in value):
+            try:
+                u = urlsplit(value)
+                if u.scheme and u.netloc:
+                    return urlunsplit((u.scheme, u.netloc.rpartition("@")[2], u.path, "", ""))
+            except ValueError:
+                return "(set)"
+        # a URL inside another value (a=http://u:p@h/x): split only before a subsequent URL delimiter so
+        # commas/semicolons inside credentials, queries or fragments stay part of their URL and get redacted
+        parts = re.split(r"([,;](?=(?:[^\s,;=/@?#]*=)?[A-Za-z][A-Za-z0-9+.-]*://))", value)
+        for i in range(0, len(parts), 2):
+            p = re.sub(r"(://)[^/?#\s]*@", r"\1", parts[i])
+            parts[i] = re.sub(r"(://[^?#\s]*)[?#][^\s]*", r"\1", p)
+        return "".join(parts)
     return value
 
 

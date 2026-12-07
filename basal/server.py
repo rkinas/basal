@@ -1785,13 +1785,12 @@ def serving_fields(srv):
 
 def content_of(srv):
     """The served model folder's model_content_id, read the first time it is asked for (a few MiB per file), then kept;
-    None for a server without a model folder (or external_content_id for external-weights engines when a local GGUF is
-    known)."""
+    None for a server without a model folder (or external_content_id for gguf when a local GGUF is known)."""
     if not hasattr(srv, "_model_content"):
         md = getattr(srv, "md", None)
         kind = getattr(srv, "kind", None)
         mc = model_content_id(md, kind) if md is not None else None
-        if mc is None and kind in WEIGHTS_ELSEWHERE:
+        if mc is None and kind == "gguf":
             from .calibrate import external_content_id
             mc = external_content_id(md, kind, getattr(srv, "gguf", None))
         srv._model_content = mc
@@ -2363,6 +2362,21 @@ def _is_external_calibration(cal_data, cal_path=None):
         name = Path(cal_path).name
         if any(name.startswith(f"CALIBRATION.{e}.") for e in WEIGHTS_ELSEWHERE):
             return True
+    return False
+
+
+def _is_non_external_calibration(cal_data):
+    """True when a calibration file explicitly declares a non-external engine (e.g. bf16, fast, mlx)."""
+    if not isinstance(cal_data, dict):
+        return False
+    ef = engine_family(cal_data.get("engine"))
+    if ef is not None:
+        return ef not in WEIGHTS_ELSEWHERE
+    fitted = cal_data.get("fitted_on")
+    if isinstance(fitted, dict) and isinstance(fitted.get("engine"), str) and fitted["engine"].strip():
+        fef = engine_family(fitted["engine"].split()[0])
+        if fef is not None:
+            return fef not in WEIGHTS_ELSEWHERE
     return False
 
 
@@ -3014,7 +3028,7 @@ class Server:
             and not self.adapter else None
         self.md, self.kind, self.gguf = md, kind, getattr(a, "gguf", None)
         ext_content = None
-        if kind in WEIGHTS_ELSEWHERE:
+        if kind == "gguf":
             from .calibrate import external_content_id
             ext_content = external_content_id(md, kind, self.gguf)
             if ext_content is not None:
@@ -3048,7 +3062,15 @@ class Server:
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
-        cal_content = ext_content if _is_external_calibration(self.cal, cal) else None
+        cal_content = ext_content if (
+            ext_content is not None and (
+                _is_external_calibration(self.cal, cal)
+                or (own and isinstance(self.cal, dict)
+                    and isinstance(self.cal.get("fitted_on"), dict)
+                    and self.cal["fitted_on"].get("model_content")
+                    and not _is_non_external_calibration(self.cal))
+            )
+        ) else None
         # (and on another engine: the file's "engine", as basal-calibrate --keep-shipped checks it)
         self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=cal_content)
                              or engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),

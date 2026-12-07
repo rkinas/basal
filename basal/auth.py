@@ -305,7 +305,12 @@ def _host_of(value):
         host, rest = value, ""
     if rest and not (rest[0] == ":" and rest[1:].isdigit() and rest[1:].isascii()) or "@" in host or "/" in host:
         return ""
-    return host.rstrip(".") if host != "." else ""  # (localhost. is localhost: one name, as DNS reads it)
+    if host.endswith(".."):
+        return ""
+    stripped = host[:-1] if host.endswith(".") else host
+    if not stripped or (stripped == "*" and (host.endswith(".") or rest)):
+        return ""
+    return stripped  # (localhost. is localhost: one name, as DNS reads it)
 
 
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")  # methods a page of another site may send without the Origin check (hosts None)
@@ -328,11 +333,18 @@ def _same_origin(origin, host, scheme=None, names=()):
             return False
         if (scheme or "").lower() == "https" and o.scheme.lower() != "https":
             return False
+        if (o.username is not None or o.password is not None or o.path != "" or o.query != "" or o.fragment != ""
+                or "?" in origin or "#" in origin):
+            return False
+        if h.username is not None or h.password is not None or h.path != "" or h.query != "" or h.fragment != "":
+            return False
         default = ports[o.scheme.lower()]
         own = ports["https"] if (scheme or "").lower() == "https" else default
-        name = o.hostname
-        stripped = name.rstrip(".") if name else ""
-        return bool(stripped) and (name == h.hostname or stripped in names) \
+        name, hname = o.hostname, h.hostname
+        if not name or not hname or name.endswith("..") or hname.endswith(".."):
+            return False
+        stripped, h_stripped = name.rstrip("."), hname.rstrip(".")
+        return bool(stripped) and bool(h_stripped) and (stripped == h_stripped or stripped in names) \
             and (o.port or default) == (h.port or own)
     except ValueError:  # (a port that is no number)
         return False
