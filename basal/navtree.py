@@ -276,6 +276,8 @@ def documents(inputs, skip=(), pdf=None):
                         raise ValueError(f"{f}:{n}: a document needs text, markdown or html")
                     if d.get("title") is not None and not isinstance(d["title"], str):
                         raise ValueError(f"{f}:{n}: title must be a string, got {type(d['title']).__name__}")
+                    if d.get("group") is not None and not isinstance(d["group"], str):
+                        raise ValueError(f"{f}:{n}: group must be a string, got {type(d['group']).__name__}")
                     yield str(d.get("id", f"{rel.with_suffix('').as_posix()}:{n}")), d.get("title"), \
                         d.get("group"), k, d[k]
             elif kind == "pdf":

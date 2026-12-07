@@ -85,18 +85,33 @@ def expected_scores(p, objective):
     return np.concatenate([[np.prod(1 - p)], np.minimum(out, 1.0)])  # k = 0: right only if no label applies
 
 
+def _is_scalar_key(k, *, allow_none=True):
+    """Whether k is a valid JSON scalar label key (finite float, int, bool, str, or None when allowed)."""
+    if k is None:
+        return allow_none
+    if isinstance(k, float):
+        return math.isfinite(k)
+    return isinstance(k, (str, int, bool))
+
+
+def _key_id(k):
+    """Exact typed scalar key identity: distinguishes bool from int and int from float (True != 1 != 1.0)."""
+    return (type(k), k)
+
+
 def _alone(probs, key, objective):
     """Expected score of selecting exactly {key} (every other label outside the set)."""
-    rest = [v for k, v in probs.items() if k != key]
+    key_id = _key_id(key)
+    rest = [v for k, v in probs.items() if _key_id(k) != key_id]
     return float(expected_scores([probs[key]] + rest, objective)[1])
 
 
-def _exact_log_score(probs, selected):
+def _exact_log_score(probs, selected_ids):
     """Log-likelihood log P(Y == selected) for objective == 'exact': -inf if any factor is 0, else exact sum."""
     terms = []
     for k, v in probs.items():
         p = min(max(float(v), 0.0), 1.0)
-        if k in selected:
+        if _key_id(k) in selected_ids:
             if p == 0.0:
                 return -math.inf
             terms.append(math.log(p))
@@ -120,9 +135,36 @@ def select(probs, objective="threshold", threshold=0.5, min=None, max=None, excl
                  fallback_threshold (default: threshold), under iou / f1 / exact when it scores higher alone than the
                  empty set; an explicit fallback_threshold decides under every objective
     The empty set stays a candidate unless min >= 1 (both empty counts as a perfect match)."""
-    excl = list(dict.fromkeys(list(exclusive or ()) + ([fallback] if fallback is not None else [])))
-    alone = [e for e in excl if e != fallback]
-    normal = {k: v for k, v in probs.items() if k not in excl}
+    prob_keys = {}
+    for k, v in probs.items():
+        if not _is_scalar_key(k):
+            raise ValueError(f"invalid label key {k!r}")
+        if not math.isfinite(float(v)):
+            raise ValueError(f"probability for {k!r} must be finite, got {v!r}")
+        prob_keys[_key_id(k)] = k
+    if not math.isfinite(float(threshold)):
+        raise ValueError(f"threshold must be finite, got {threshold!r}")
+    if fallback_threshold is not None and not math.isfinite(float(fallback_threshold)):
+        raise ValueError(f"fallback_threshold must be finite, got {fallback_threshold!r}")
+    excl_map = {}
+    for e in exclusive or ():
+        if not _is_scalar_key(e):
+            raise ValueError(f"invalid exclusive label key {e!r}")
+        eid = _key_id(e)
+        if eid not in prob_keys:
+            raise ValueError(f"exclusive label {e!r} is not in probs")
+        excl_map.setdefault(eid, prob_keys[eid])
+    if fallback is not None:
+        if not _is_scalar_key(fallback, allow_none=False):
+            raise ValueError(f"invalid fallback label key {fallback!r}")
+        fb_id = _key_id(fallback)
+        if fb_id not in prob_keys:
+            raise ValueError(f"fallback {fallback!r} is not in probs")
+        fallback = prob_keys[fb_id]
+        excl_map.setdefault(fb_id, fallback)
+    excl = list(excl_map.values())
+    alone = list(excl) if fallback is None else [e for e in excl if _key_id(e) != _key_id(fallback)]
+    normal = {k: v for k, v in probs.items() if _key_id(k) not in excl_map}
     order = sorted(normal, key=normal.get, reverse=True)
     n = len(order)
     one_ok = int(min or 0) <= 1 and (max is None or int(max) >= 1)  # may a single label be the whole set?
@@ -150,14 +192,14 @@ def select(probs, objective="threshold", threshold=0.5, min=None, max=None, excl
         if objective == "exact":
             best = int(np.clip(sum(x >= 0.5 for x in p), lo, hi))
             sel = order[:best]
-            best_log = _exact_log_score(probs, set(sel))
+            best_log = _exact_log_score(probs, {_key_id(k) for k in sel})
             if one_ok:
                 for e in alone:
-                    s_log = _exact_log_score(probs, {e})
+                    s_log = _exact_log_score(probs, {_key_id(e)})
                     if s_log > best_log:
                         sel, best_log, chosen = [e], s_log, "exclusive"
                 if fallback is not None and not sel:
-                    s_log = _exact_log_score(probs, {fallback})
+                    s_log = _exact_log_score(probs, {_key_id(fallback)})
                     if (s_log > best_log) if fallback_threshold is None else probs[fallback] >= fallback_threshold:
                         sel, best_log, chosen = [fallback], s_log, "fallback"
             score = math.exp(best_log)
@@ -192,25 +234,29 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
         raise ValueError(f"question {name!r}: objective must be one of {list(OBJECTIVES)}, got {objective!r}")
     if objective in ("iou", "f1") and n > 256:  # (expected_scores; refused after the engine's run before)
         raise ValueError(f"question {name!r}: objective {objective!r} takes at most 256 labels, got {n}")
+    if any(not _is_scalar_key(k) for k in keys):
+        raise ValueError(f"question {name!r}: criteria keys must be strings, booleans, null, or finite numbers")
+    key_ids = {_key_id(k) for k in keys}
     if exclusive is not None:
-        if not isinstance(exclusive, list) or not all(isinstance(e, (str, int, float, bool)) or e is None for e in exclusive):
+        if not isinstance(exclusive, list) or not all(_is_scalar_key(e) for e in exclusive):
             raise ValueError(f"question {name!r}: exclusive must be a list of label keys")
-        bad = [e for e in exclusive if e not in keys]
+        bad = [e for e in exclusive if _key_id(e) not in key_ids]
         if bad:
             raise ValueError(f"question {name!r}: exclusive labels {bad} are not among the criteria")
     if fallback is not None:
-        if not isinstance(fallback, (str, int, float, bool)):
+        if not _is_scalar_key(fallback, allow_none=False):
             raise ValueError(f"question {name!r}: fallback must be a label key, got {fallback!r}")
-        if fallback not in keys:
+        if _key_id(fallback) not in key_ids:
             raise ValueError(f"question {name!r}: fallback {fallback!r} is not among the criteria")
     # min counts the labels selected together: an exclusive or fallback label is only ever selected alone, so a min
     # above the others was answered with fewer labels (two labels, one exclusive, min 2: one label)
-    together = n - len(set(exclusive or ()) | ({fallback} if fallback is not None else set()))
+    excl_ids = {_key_id(e) for e in (exclusive or ())} | ({_key_id(fallback)} if fallback is not None else set())
+    together = n - len(excl_ids)
     if fallback_threshold is not None:
         if fallback is None:
             raise ValueError(f"question {name!r}: fallback_threshold needs a fallback label")
         if isinstance(fallback_threshold, bool) or not isinstance(fallback_threshold, (int, float)) \
-                or not 0 <= fallback_threshold <= 1:
+                or not math.isfinite(fallback_threshold) or not 0 <= fallback_threshold <= 1:
             raise ValueError(f"question {name!r}: fallback_threshold must be a number in 0..1")
     if objective == "threshold":
         for k, v in (("threshold", threshold), ("min", min), ("max", max)):

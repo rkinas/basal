@@ -26,6 +26,7 @@ from collections import Counter
 from decimal import Decimal, InvalidOperation
 
 from .prompt import lang_of, reads_request
+from .request import json_key
 from .sets import validate as validate_set
 
 TASKS = ("classify", "verify", "compress", "extract")
@@ -100,12 +101,21 @@ def _real(q, k, default, name):
     return v
 
 
+def _norm_key(k):
+    """Canonical JSON-text form for scalar label keys, leaving invalid/non-finite objects unchanged for validation."""
+    if isinstance(k, str):
+        return k
+    if k is None or isinstance(k, bool) or (isinstance(k, (int, float)) and math.isfinite(k)):
+        return json_key(k)
+    return k
+
+
 def _labels(spec, name):
     """{key: rubric}, [keys] or [{"name": key, "rubric": ...}] (the ScaleDown-style list) -> {key: rubric or None}."""
     if isinstance(spec, list) and spec and all(isinstance(x, dict) and "name" in x for x in spec):
         out = {}
         for x in spec:
-            k = str(x["name"])
+            k = json_key(x["name"])
             if k in out:
                 raise ValueError(f"question {name!r}: duplicate label {k!r}")
             out[k] = x.get("rubric") or x.get("description")
@@ -113,7 +123,7 @@ def _labels(spec, name):
     if isinstance(spec, list) and spec:
         out = {}
         for k in spec:
-            s = str(k)
+            s = json_key(k)
             if s in out:
                 raise ValueError(f"question {name!r}: duplicate label {s!r}")
             out[s] = None
@@ -121,7 +131,7 @@ def _labels(spec, name):
     if isinstance(spec, dict) and spec:
         out = {}
         for k, v in spec.items():
-            s = str(k)
+            s = json_key(k)
             if s in out:
                 raise ValueError(f"question {name!r}: duplicate label {s!r}")
             out[s] = v
@@ -525,31 +535,48 @@ def _set_path(obj, path, value):
 
 
 _HWS = r"[\t \u00a0\u202f]"
+_HWS_CHARS = "\t \u00a0\u202f"
+_SIGN_AFTER_SKIP = "°%‰€$£¥.)]}"
 # digits with their separators: a space only before a digit, "." and "," only between digits ("1, 2" is two numbers)
-NUM = re.compile(r"(?:[-+\u2212\u2013]" + _HWS + r"*)?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*")
+NUM = re.compile(
+    r"(?:[-+\u2212\u2013]" + _HWS + r"*(?:[$€£¥]" + _HWS + r"*)?)?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*"
+)
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
 _LEADING_SIGN = re.compile(r"([-+\u2212\u2013])([\t \u00a0\u202f]*)\Z")
 
 
 def _with_leading_sign(state, s0, txt):
     """If an unsigned numeric span sits right after a unary sign on the same line (e.g. "Temperatura: − 5 °C" when
-    the span is "5"), prepend the normalized sign; ignores binary subtraction ("10 - 5"), hyphenated codes ("FV-500"),
-    and list bullets ("- 5")."""
-    if not txt or txt[0] not in "0123456789.,":
+    the span is "5"), prepend the normalized sign; if the span itself starts with a spaced dash after punctuation
+    (e.g. "- 5 °C" after "Temperatura:"), collapse the space to preserve the unary minus; ignores binary subtraction
+    and ranges ("10 - 5", "18° - 22°", "1 000 zł − 200 zł"), hyphenated codes ("FV-500"), and list bullets ("- 5")."""
+    if not txt:
         return txt
     line_start = state.rfind("\n", 0, s0) + 1
+    if len(txt) >= 2 and txt[0] in ("-", "\u2013", "\u2212") and txt[1] in _HWS_CHARS:
+        before = state[line_start:s0].rstrip(_HWS_CHARS)
+        if txt[0] == "\u2212":
+            if before and (before[-1].isalnum() or before[-1] == "_" or before[-1] in _SIGN_AFTER_SKIP):
+                return txt[1:].lstrip(_HWS_CHARS)
+            return txt
+        if before and not (before[-1].isalnum() or before[-1] == "_" or before[-1] in _SIGN_AFTER_SKIP):
+            return "-" + txt[1:].lstrip(_HWS_CHARS)
+        return txt
+    if txt[0] not in "0123456789.,$€£¥":
+        return txt
     pre = state[line_start:s0]
     m = _LEADING_SIGN.search(pre)
     if not m:
         return txt
     ch, ws = m.group(1), m.group(2)
-    before = pre[:m.start()].rstrip("\t \u00a0\u202f")
+    before = pre[:m.start()].rstrip(_HWS_CHARS)
     if ws:
         if not before and ch in ("-", "\u2013"):
             return txt
-        if before and (before[-1].isdigit() or (ch != "\u2212" and (before[-1].isalnum() or before[-1] == "_"))):
+        if before and (before[-1].isalnum() or before[-1] == "_" or before[-1] in _SIGN_AFTER_SKIP):
             return txt
-    elif m.start() > 0 and (pre[m.start() - 1].isalnum() or pre[m.start() - 1] == "_"):
+    elif m.start() > 0 and (pre[m.start() - 1].isalnum() or pre[m.start() - 1] == "_"
+                            or pre[m.start() - 1] in _SIGN_AFTER_SKIP):
         return txt
     return ("+" if ch == "+" else "-") + txt
 
@@ -576,14 +603,18 @@ def parse_number(text, integer=False, lang=None):
     if raw[:1] in "+-\u2212\u2013":
         ch, rest = raw[0], raw[1:]
         spaced = rest[:1] in " \t"
-        before = text[:match.start()].rstrip("\t \u00a0\u202f")
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        before = text[line_start:match.start()].rstrip(_HWS_CHARS)
         # a spaced ASCII/en-dash at line start ("- 5 sztuk") or after a word ("Cena – 500 zł") is not a unary sign
         if spaced and ((not before and ch in ("-", "\u2013")) or (
-                before and (before[-1].isdigit() or (ch != "\u2212" and (before[-1].isalnum() or before[-1] == "_"))))):
+                before and (before[-1].isdigit() or before[-1] in _SIGN_AFTER_SKIP
+                            or (ch != "\u2212" and (before[-1].isalnum() or before[-1] == "_"))))):
             raw = rest.lstrip(" \t")
         else:
             sign = "+" if ch == "+" else "-"
             raw = rest.lstrip(" \t")
+        if raw[:1] in "$€£¥":
+            raw = raw[1:].lstrip(" \t")
     point, comma = raw.rfind("."), raw.rfind(",")
     sep = "." if point > comma else ","
     split = max(point, comma)
@@ -592,6 +623,7 @@ def parse_number(text, integer=False, lang=None):
         left, right = raw[:split], raw[split + 1:]
         decimal = (min(point, comma) >= 0 or not left or left.strip("0") == ""
                    or any(c in left for c in " '\u2019\u00a0")
+                   or (left.isdecimal() and len(left) > 3)
                    or len(right) != 3 or (sep == "." and lang != "pl") or (sep == "," and lang == "pl"))
     whole, fraction = (raw[:split] or "0", raw[split + 1:]) if decimal else (raw, "")
     if not whole.isdecimal():
@@ -660,6 +692,10 @@ def expand(body, max_options=255):
                                                "exclusive", "fallback", "fallback_threshold") if k in q})
                 if q.get("none") and spec.get("fallback") is None:
                     spec["fallback"] = "none"
+                if isinstance(spec.get("exclusive"), list):
+                    spec["exclusive"] = [_norm_key(e) for e in spec["exclusive"]]
+                if spec.get("fallback") is not None:
+                    spec["fallback"] = _norm_key(spec["fallback"])
                 validate_set(name, spec.get("objective", "threshold"), list(labels), spec.get("threshold"),
                              spec.get("min"), spec.get("max"), spec.get("exclusive"), spec.get("fallback"),
                              spec.get("fallback_threshold"))

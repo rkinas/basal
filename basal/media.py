@@ -90,8 +90,9 @@ def _high_byte(im):
     t = im.info.get("transparency")
     if isinstance(t, int):
         out = Image.merge("LA", (out, Image.fromarray(np.where(a == t, 0, 255).astype(np.uint8), "L")))
-    if "exif" in im.info:
-        out.info["exif"] = im.info["exif"]
+    for key in ("exif", "xmp", "XML:com.adobe.xmp", "Raw profile type exif"):
+        if key in im.info:
+            out.info[key] = im.info[key]
     return out
 
 
@@ -105,14 +106,16 @@ def _ranged(im, n, lo, hi):
 
     import numpy as np
     from PIL import Image
-    a = np.asarray(im, dtype=np.float32)
+    a = np.asarray(im, dtype=np.float64)
+    lo, hi = float(lo), float(hi)
     if not (np.isfinite(a).all() and math.isfinite(lo) and math.isfinite(hi)):
         raise ValueError(f"media {n}: an image with NaN or infinite pixel values")
     if im.mode == "F" and 0 <= lo and hi <= 1:
-        return Image.fromarray(np.clip(np.rint(a * np.float32(255)), 0, 255).astype(np.uint8), "L")
+        return Image.fromarray(np.clip(np.rint(a * 255.0), 0, 255).astype(np.uint8), "L")
     if (0 <= lo and hi <= 255) or hi <= lo:  # (one value everywhere: as before too)
         return im
-    return Image.fromarray(np.clip(np.rint((a - lo) * np.float32(255 / (hi - lo))), 0, 255).astype(np.uint8), "L")
+    scale = 255.0 / (hi - lo)
+    return Image.fromarray(np.clip(np.rint((a - lo) * scale), 0, 255).astype(np.uint8), "L")
 
 
 def _image(raw, n):
