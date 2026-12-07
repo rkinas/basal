@@ -78,6 +78,8 @@ def split(path, holdout=0.25, seed=0):
             continue
         if d["prim"] == "multi":
             skipped["multi"] = skipped.get("multi", 0) + 1
+        elif d.get("media") or bodies[d["req"]].get("media") or bodies[d["req"]].get("images"):
+            skipped["media"] = skipped.get("media", 0) + 1
         else:
             train.append((bodies[d["req"]], d))
     held = [lines[n - 1] for n in sorted(k for k, v in side.items() if v)]
@@ -86,6 +88,8 @@ def split(path, holdout=0.25, seed=0):
 
 def example(tok, body, d, fmt, layout, max_len):
     """(prompt ids per option order, code ids, gold index per order) for one labelled decision, or None with why."""
+    if d.get("media") or body.get("media") or body.get("images"):
+        return None, "media / images are not supported by basal-finetune"
     state = body["state"]
     force_lang = body.get("lang")
     if body.get("facts") == "auto":
@@ -145,10 +149,10 @@ def lora_targets(model):
 
 def clean_stale(out):
     """Remove files in `out` that must not survive from an earlier model under --force: stale calibrations and
-    derived files (derive.stale), chat_template.jinja, *.index.json and *.safetensors."""
+    derived files (derive.stale), varloop.json, chat_template.jinja, *.index.json and *.safetensors."""
     for f in list(Path(out).iterdir()):
-        if derive.stale(f.name) or f.name == "chat_template.jinja" or f.name.endswith(".index.json") \
-                or f.name.endswith(".safetensors"):
+        if derive.stale(f.name) or f.name in ("chat_template.jinja", "varloop.json") \
+                or f.name.endswith(".index.json") or f.name.endswith(".safetensors"):
             shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
 
 
@@ -245,6 +249,8 @@ def main(argv=None):
     src = Path(resolve(a.model)).resolve()
     if out == src or out in src.parents or src in out.parents:
         raise SystemExit("--out and the input checkpoint must not overlap")
+    if out.exists() and not out.is_dir():
+        raise SystemExit(f"--out {out}: not a directory")
     if out.exists() and any(out.iterdir()) and not a.force:
         raise SystemExit(f"--out {out}: not empty (--force writes into it)")
 
@@ -300,7 +306,9 @@ def main(argv=None):
     out.mkdir(parents=True, exist_ok=True)
     (out / "heldout.jsonl").write_text("\n".join(held) + "\n", encoding="utf-8")
     bodies, decisions = load(out / "heldout.jsonl")
-    dev_pairs = [(bodies[d["req"]], d) for d in decisions if d["prim"] != "multi"][: a.eval_max]
+    dev_pairs = [(bodies[d["req"]], d) for d in decisions
+                 if d["prim"] != "multi" and not d.get("media")
+                 and not bodies[d["req"]].get("media") and not bodies[d["req"]].get("images")][: a.eval_max]
     dev = build(dev_pairs)
     print(f"basal-finetune: {len(examples)} training decisions, {len(dev)} held-out scored, {len(held)} held-out lines"
           + (f", skipped {skipped}" if skipped else "") + f"; {a.model} format {fmt} on {device} {str(dtype)[6:]}",

@@ -229,14 +229,16 @@ production.
 `--conformal 0.8,0.9,0.95` (off by default; each level from 1e-6 to 1 − 1e-6) also fits answer sets, by split
 conformal prediction:
 
-1. For each type and coverage level *L*, the CERT decisions (not used for the temperatures) are scored with the
-   probabilities as served: the score of a decision is 1 − p(gold).
-2. `p_min` is the *k*-th largest p(gold) of the type's *n* CERT decisions, *k* = ⌈(*n* + 1) *L*⌉. The answer set of a
-   question is every option with p ≥ `p_min`, the most probable first and always in.
+1. For each type and coverage level *L*, the CERT decisions (not used for the temperatures) are scored at the group
+   level with the probabilities as served: each CERT group's score is its worst nonconformity score 1 − p(gold),
+   equivalently the minimum p(gold) across that group's decisions of the type.
+2. `p_min` is the *k*-th largest group minimum p(gold) across the type's *G* independent CERT groups,
+   *k* = ⌈(*G* + 1) *L*⌉. The answer set of a question is every option with p ≥ `p_min`, the most probable first and
+   always in.
 3. For a new request like the labelled ones, the set then holds the correct answer with probability ≥ *L*. This holds
-   on average over requests, not for each one, and only for decisions like those you calibrated on.
-4. With fewer than *L* / (1 − *L*) CERT decisions of a type (9 at 0.9, 19 at 0.95) there is no `p_min`, and the set
-   is every option.
+   on average over independent groups/requests, not for each one, and only for decisions like those you calibrated on.
+4. With fewer than ⌈*L* / (1 − *L*)⌉ independent CERT groups of a type (9 at 0.9, 19 at 0.95) there is no `p_min`,
+   and the set is every option.
 
 The FIT decisions, held out from `p_min`, report the coverage, mean set size and singleton share of the sets (the
 `answer sets` table, and `conformal.levels[L].per_type[type]` in the file). A question asks for its set with

@@ -20,7 +20,7 @@ def test_flips_and_differences(monkeypatch, tmp_path):
         body = json.loads(request.content)
         calls["n"] += 1
         p = 0.6 if calls["n"] <= 2 else (0.4 if body["state"] == "a" else 0.6)  # request "a" flips under load
-        return httpx.Response(200, json={"answers": {"q": {"probabilities": {"x": p, "y": 1 - p}}}})
+        return httpx.Response(200, json={"answers": {"q0": {"probabilities": {"x": p, "y": 1 - p}}}})
     real = httpx.AsyncClient
     monkeypatch.setattr(loadtest.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     bodies = [{"state": s, "questions": {}} for s in ("a", "b", "c", "d")]
@@ -110,7 +110,7 @@ def test_determinism_exits_1_when_an_answer_differs(monkeypatch, tmp_path, answe
     def handler(request):
         calls["n"] += 1
         p = answers[0] if calls["n"] <= 2 else answers[1]
-        return httpx.Response(200, json={"answers": {"q": {"probabilities": {"x": p, "y": 1 - p}}}})
+        return httpx.Response(200, json={"answers": {"q0": {"probabilities": {"x": p, "y": 1 - p}}}})
     real = httpx.AsyncClient
     monkeypatch.setattr(loadtest.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     monkeypatch.setattr(sys, "argv", ["basal-loadtest", "--synthetic", "100", "--determinism", "2", "--url",

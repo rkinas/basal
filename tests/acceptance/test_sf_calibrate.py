@@ -1,7 +1,6 @@
 """Acceptance tests, written from the third review's descriptions alone: basal-calibrate's conformal levels and
 multi-only data, the GGUF export's temperatures and LM Studio template, and basal-feedback's unlabelled answers."""
 import json
-import math
 import sys
 import time
 
@@ -49,8 +48,11 @@ def test_sf_h_16_1__conformal_needed_near_one_does_not_hang():
     level = 1 - 1e-9
     n = _within(2.0, conformal_needed, level)
 
+    from decimal import Decimal
+    num, den = Decimal(str(level)).as_integer_ratio()
+
     def gives(m):
-        return math.ceil(round((m + 1) * level, 9)) <= m
+        return ((m + 1) * num + den - 1) // den <= m
     assert gives(n) and not gives(n - 1)
 
 

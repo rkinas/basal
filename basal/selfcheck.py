@@ -118,8 +118,20 @@ def make_reference(url, out, note="", key=None):
     items = []
     for req in build_requests():
         res = call(url, "/v1/systemone", {"state": req["state"], "questions": req["questions"]}, key=key)
-        items.append({**req, "answers": {k: {"type": a["type"], "probabilities": a["probabilities"]}
-                                         for k, a in res["answers"].items()}})
+        ans = res.get("answers") if isinstance(res, dict) else None
+        if not isinstance(ans, dict):
+            raise SystemExit(f"basal-selfcheck: {req['id']}: the reply has no answers object")
+        missing = [k for k in req["questions"] if k not in ans]
+        if missing:
+            raise SystemExit(f"basal-selfcheck: {req['id']}: missing question(s) {', '.join(missing)} in reply")
+        out_answers = {}
+        for k in req["questions"]:
+            a = ans[k]
+            if not isinstance(a, dict) or "type" not in a or not isinstance(a.get("probabilities"), dict) \
+                    or not a["probabilities"]:
+                raise SystemExit(f"basal-selfcheck: {req['id']} {k}: malformed answer in reply")
+            out_answers[k] = {"type": a["type"], "probabilities": a["probabilities"]}
+        items.append({**req, "answers": out_answers})
     ref = {"format": 1, "model": (info["name"] or "").removesuffix("-GGUF"), "engine": info["mode"], "basal": __version__,
            "note": note or "probabilities of basal's native engine, uncalibrated", "items": items}
     try:  # whole or not at all
@@ -174,8 +186,15 @@ def check(url, reference, gate, note, key=None):
         if (res.get("usage") or {}).get("truncated"):
             cut += 1
             continue
-        for name, want in it["answers"].items():
+        ref_ans = it.get("answers") if isinstance(it.get("answers"), dict) else {}
+        req_qs = it.get("questions") if isinstance(it.get("questions"), dict) else {}
+        for name in dict.fromkeys((*req_qs, *ref_ans)):
+            want = ref_ans.get(name)
             a = res["answers"].get(name)
+            if not isinstance(want, dict):
+                malformed += 1
+                print(f"{it['id']} {name}: missing from reference answers", file=sys.stderr)
+                continue
             if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
                 missing += 1  # unanswered or without probabilities: not a pass
                 continue

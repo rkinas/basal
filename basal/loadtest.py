@@ -191,7 +191,7 @@ async def _determinism(a, bodies):
             diffs.append(1.0)
             flips += max(1, len(expected))
             continue
-        all_qs = set(p_map) | set(q_map)
+        all_qs = expected | set(p_map) | set(q_map)
         if not all_qs:
             if expected:
                 diffs.append(1.0)

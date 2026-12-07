@@ -169,8 +169,11 @@ def fold_checkpoint(md, out, T):
     where = shards(md)  # (the index's weight map when there is one: the shards the loader reads, at their paths)
     name = norm_name(list(where))
     if not (md / "model.safetensors.index.json").exists():  # no index: one top-level file must hold the norm
+        from . import derive
         held = []
-        for f in sorted(set(where.values())):
+        for f in sorted(md.glob("*.safetensors")):
+            if derive.stale(f.name):
+                continue
             with safe_open(f, "pt") as st:
                 if name in st.keys():
                     held.append(f.name)

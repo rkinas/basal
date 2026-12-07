@@ -75,14 +75,21 @@ def merge_rank_scores(tokenizer_json, tokens):
             sum(t in rank for t in tokens))
 
 
-def added_token_types(tokenizer_json, token_types):
-    """GGUF token types with the added tokens of tokenizer.json marked CONTROL (special) or USER_DEFINED."""
+def added_token_types(tokenizer_json, token_types, tokens=None):
+    """GGUF token types with the added tokens of tokenizer.json marked CONTROL (special) or USER_DEFINED.
+    When `tokens` is given, verifies every declared added-token id exists and matches its declared text."""
     import gguf
 
     types = list(token_types)
     for t in tokenizer_json.get("added_tokens", []):
-        if 0 <= t["id"] < len(types):
-            types[t["id"]] = int(gguf.TokenType.CONTROL if t.get("special") else gguf.TokenType.USER_DEFINED)
+        tid = t.get("id")
+        if isinstance(tid, bool) or not isinstance(tid, int) or not 0 <= tid < len(types):
+            raise ValueError(f"added token {tid!r} ({t.get('content')!r}) is outside token_type length {len(types)}")
+        if tokens is not None:
+            if not 0 <= tid < len(tokens) or tokens[tid] != t.get("content"):
+                got = tokens[tid] if 0 <= tid < len(tokens) else "<out of range>"
+                raise ValueError(f"added token {tid} ({t.get('content')!r}) does not match GGUF token {got!r}")
+        types[tid] = int(gguf.TokenType.CONTROL if t.get("special") else gguf.TokenType.USER_DEFINED)
     return types
 
 
@@ -361,8 +368,13 @@ def fix_gguf(raw, outfile, model_dir, decision=None):
     tokenizer_json = json.loads((Path(model_dir) / "tokenizer.json").read_text(encoding="utf-8"))
     if any(i >= len(tokens) or tokens[i] != t for t, i in tokenizer_json["model"]["vocab"].items()):
         raise ValueError(f"the vocabulary of {raw} differs from {Path(model_dir) / 'tokenizer.json'}")
+    for t in tokenizer_json.get("added_tokens", []):
+        tid, content = t.get("id"), t.get("content")
+        if isinstance(tid, bool) or not isinstance(tid, int) or not 0 <= tid < len(tokens) or tokens[tid] != content:
+            raise ValueError(f"added token {tid!r} ({content!r}) in {Path(model_dir) / 'tokenizer.json'} does not "
+                             f"match {raw}")
     scores, ranked = merge_rank_scores(tokenizer_json, tokens)
-    token_types = added_token_types(tokenizer_json, reader.fields[gguf.Keys.Tokenizer.TOKEN_TYPE].contents())
+    token_types = added_token_types(tokenizer_json, reader.fields[gguf.Keys.Tokenizer.TOKEN_TYPE].contents(), tokens)
     arch = reader.fields[gguf.Keys.General.ARCHITECTURE].contents()
     new = {gguf.Keys.Tokenizer.ADD_PREFIX: MetadataDetails(gguf.GGUFValueType.BOOL, False),
            gguf.Keys.Tokenizer.SCORES: MetadataDetails(gguf.GGUFValueType.ARRAY, scores,

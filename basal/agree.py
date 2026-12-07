@@ -33,6 +33,7 @@ import argparse
 import gc
 import hashlib
 import json
+import math
 import os
 import random
 import sys
@@ -88,6 +89,10 @@ def build(tok, fmt, n_single, n_multi, n_long, seed=0, questions=None):
     long = [orders(tok, fmt, it["state"], it["question"], it["options"])
             for it in synth.items(n_long, 5600, seed=seed + 2, spread=0.4)]
     return single, multi, long
+
+
+def _finite(p):
+    return bool(p) and all(not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x) for x in p)
 
 
 def top(p):
@@ -198,17 +203,20 @@ def score(sets, ref, got, ind, gold, seed=0, orders=2):
     row = {"sets": {k: compare(flat(ref[k]), flat(got[k])) for k in sets if ref[k]}}
     units = [(r, g) for k in sets for r, g in zip(ref[k], got[k])]
     row.update(compare([p for r, _ in units for p in r], [p for _, g in units for p in g]))
-    row["agreement_ci"] = bootstrap(units, lambda s: sum(top(a) == top(b) for r, g in s for a, b in zip(r, g))
-                                    / sum(len(r) for r, _ in s), seed=seed)
+    row["agreement_ci"] = bootstrap(
+        units,
+        lambda s: sum(_finite(a) and _finite(b) and top(a) == top(b) for r, g in s for a, b in zip(r, g))
+        / sum(len(r) for r, _ in s), seed=seed)
     rd, gd = decisions(flat(ref["single"]), orders), decisions(flat(got["single"]), orders)
     if rd:  # no single questions (--n-single 0): no decision agreement
         row["decision_agreement"] = compare(rd, gd)["agreement"]
     if gold:  # (decision index, gold index) of the items with gold
-        pairs = [(top(rd[i]) == y, top(gd[i]) == y) for i, y in gold]
+        pairs = [(_finite(rd[i]) and top(rd[i]) == y, _finite(gd[i]) and top(gd[i]) == y) for i, y in gold]
         row["accuracy"] = sum(b for _, b in pairs) / len(pairs)
         row["reference_accuracy"] = sum(a for a, _ in pairs) / len(pairs)
         row["accuracy_diff_ci"] = bootstrap(pairs, lambda s: (sum(b for _, b in s) - sum(a for a, _ in s)) / len(s),
                                             seed=seed)
+    row["readouts_multi"] = len(flat(ref.get("multi") or []))
     if ind:  # no multi readouts (--n-multi 0): no independence figure
         c = compare(flat(got["multi"]), ind)
         row["independence"] = c["agreement"]

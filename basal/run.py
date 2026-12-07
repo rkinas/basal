@@ -72,8 +72,9 @@ RETRY_MAX_S = 30.0  # the longest Retry-After waited for
 
 def to_request(item, early_exit=None, preset=None, lang=None):
     if preset and "questions" not in item and "question" not in item:  # --preset: its questions over the state
-        from basal_sdk.presets import questions
-        item = dict(item, questions=questions(preset, lang, item["state"]))
+        from basal_sdk.presets import lang_of, questions
+        eff = lang or item.get("lang") or lang_of(item["state"])
+        item = dict(item, questions=questions(preset, eff, item["state"]), lang=eff)
     if "questions" in item:  # a full request: every field but the line's own
         body = {k: v for k, v in item.items() if k not in LOCAL and not k.startswith("_")}
     else:
@@ -100,10 +101,18 @@ def summarise(item, resp):
     out = {"id": item.get("id"), "answers": resp.get("answers"), "latency_ms": usage.get("latency_ms")}
     if "error" not in resp and "question" in item and "questions" not in item and resp.get("answers"):  # a simple line (a --preset line has neither)
         a = resp["answers"]["q"]
-        p = a["probabilities"]
-        keys = ["true", "false"] if a["type"] == "noul" else [str(k) for k in range(len(item["options"]))]
-        pred = max(range(len(keys)), key=lambda k: p[keys[k]])
-        out.update(prediction=pred, option=item["options"][pred], confidence=a["confidence"])
+        p = a.get("probabilities")
+        is_noul = a.get("type") == "noul" or item.get("type") == "noul"
+        keys = ["true", "false"] if is_noul else [str(k) for k in range(len(item["options"]))]
+        if p is None and a.get("answered_by") == "fallback" and "choice" in a:
+            c = a["choice"]
+            key = "true" if c is True else "false" if c is False else str(c)
+            pred = keys.index(key)
+            conf = a.get("confidence")
+        else:
+            pred = max(range(len(keys)), key=lambda k: p[keys[k]])
+            conf = a["confidence"]
+        out.update(prediction=pred, option=item["options"][pred], confidence=conf)
         if "gold" in item:
             out["correct"] = pred == item["gold"]
     if "error" in resp:

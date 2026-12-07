@@ -67,13 +67,14 @@ Method (the one the shipped files were fitted with):
     mean IoU on FIT over a log grid (null = the default rule wins), with IoU, empty-set accuracy and false-empty rate
     on CERT next to the default. basal-serve uses it for a request with the same label set and fallback and no
     fallback_threshold of its own;
-  * --conformal 0.8,0.9,0.95 (off by default): split-conformal answer sets per type and coverage level L. The score
-    of a CERT decision is 1 - p(gold) under the fitted temperatures (CERT took no part in fitting them); p_min is the
-    k-th largest p(gold) of the type's CERT decisions, k = ceil((n + 1) L), and the set of an answer is every option
-    with p >= p_min (the top one always). The set then holds the correct answer with probability >= L, on average
-    over requests like the labelled ones. With n < L / (1 - L) CERT decisions of a type there is no p_min and the set
-    is every option. The FIT decisions report the coverage and mean size of the sets. basal-serve returns the set for
-    a choice / noul / score question with "coverage": L;
+  * --conformal 0.8,0.9,0.95 (off by default): group-level split-conformal answer sets per type and coverage level L.
+    Each CERT group is scored by its worst nonconformity score 1 - p(gold) under the fitted temperatures (equivalently
+    its minimum p(gold); CERT took no part in fitting them); p_min is the k-th largest group minimum p(gold) across the
+    type's G independent CERT groups, k = ceil((G + 1) * L), and the set of an answer is every option with p >= p_min
+    (the top one always). The set then holds the correct answer with probability >= L, on average over independent
+    requests like the labelled ones. With fewer than ceil(L / (1 - L)) independent CERT groups of a type there is no
+    p_min and the set is every option. The FIT decisions report the coverage and mean size of the sets. basal-serve
+    returns the set for a choice / noul / score question with "coverage": L;
   * tasks: per task (classify, verify, extract; every claim and field is one decision) the certified threshold of each
     target error, by the same bound on FIT, with its coverage, error and bound on CERT ("task_thresholds" and
     "task_gates"). The task thresholds a shipped file holds are kept only when the temperatures are (no decision
@@ -102,6 +103,7 @@ import math
 import re
 import sys
 from collections import defaultdict
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -164,7 +166,7 @@ def json_key(k):
 def gold_index(q, item):
     """The gold answer of a question -> index of the correct option among the item's keys."""
     g, keys = q["gold"], [json_key(k) for k in item["keys"]]
-    if keys == ["true", "false"]:  # noul, or act with yes/no outcomes
+    if item.get("base", item.get("type")) == "noul" and keys == ["true", "false"]:  # noul, or act with yes/no outcomes
         s = str(g).strip().lower() if isinstance(g, (str, bool)) else None
         if s in YES or s in NO:
             return 0 if s in YES else 1
@@ -400,7 +402,8 @@ def read(path):
                     continue
                 task_body["questions"][name] = clean
                 group = group_of(q, rec, n)
-                new = [dict(line=n, req=len(task_bodies), name=name, task=t, part=part, gold=g, group=group)
+                new = [dict(line=n, req=len(task_bodies), name=name, task=t, part=part, gold=g, group=group,
+                            **({"media": True} if rec.get("media") or rec.get("images") else {}))
                        for part, g in labelled]
                 units += new
                 if given_groups(q, rec):
@@ -436,8 +439,9 @@ def read(path):
             if t == "multi":
                 d.update(prim="multi", set=dict(
                     id=label_set_id(item["keys"], item["labels"], item["fallback"]), objective=item["objective"],
-                    threshold=item["threshold"], min=item["min"], max=item["max"], exclusive=item["exclusive"],
-                    fallback=item["fallback"]))
+                    threshold=item["threshold"], min=item["min"], max=item["max"],
+                    exclusive=[json_key(e) for e in item["exclusive"]],
+                    fallback=None if item["fallback"] is None else json_key(item["fallback"])))
             decisions.append(d)
             if given_groups(q, rec):
                 named.add(d["group"])
@@ -452,9 +456,18 @@ def read(path):
         raise InputError(f"{path}: {len(errors)} problem(s)\n  " + "\n  ".join(errors[:20]) + more)
     if not decisions and not units:
         raise InputError(f"{path}: no labelled questions")
+    used, line_group = set(named), {}
     for x in unnamed:  # (line 5 without group or id is not group "5" of another line)
-        if x["group"] in named:
-            x["group"] = f"line {x['line']}"
+        ln = x["line"]
+        if ln not in line_group:
+            cand = str(ln)
+            if cand in used:
+                cand, k = f"line {ln}", 2
+                while cand in used:
+                    cand, k = f"line {ln} ({k})", k + 1
+            used.add(cand)
+            line_group[ln] = cand
+        x["group"] = line_group[ln]
     return bodies, decisions, task_bodies, units
 
 
@@ -651,7 +664,7 @@ def log_factorials(n):
 
 def cp_upper(e, n, alpha=ALPHA):
     """One-sided Clopper-Pearson upper bound of a binomial error rate (bisection on the binomial CDF, in log space)."""
-    if n == 0:
+    if n == 0 or e >= n:
         return 1.0
     lf = log_factorials(n)
     i = np.arange(e + 1)
@@ -865,7 +878,7 @@ def sample_size(decisions, units, targets):
     those that cannot."""
     count = defaultdict(lambda: [0, [], set()])  # name -> [labelled decisions, FIT groups, all groups]
     for name, group in [(d["prim"], d["group"]) for d in decisions if d["prim"] != "multi" and not d.get("media")] + \
-            [(u["task"], u["group"]) for u in units]:
+            [(u["task"], u["group"]) for u in units if not u.get("media")]:
         count[name][0] += 1
         count[name][2].add(group)
         if not is_cert(group):
@@ -1104,8 +1117,9 @@ def set_metrics(prepared, fthr):
     iou, empty, false_empty = [], [], []
     for r, probs in prepared:
         s = r["set"]
-        sel, _, _ = select_set(probs, s["objective"], s["threshold"], s["min"], s["max"], s["exclusive"], s["fallback"],
-                               fthr)
+        excl = [json_key(e) for e in (s["exclusive"] or ())]
+        fb = None if s["fallback"] is None else json_key(s["fallback"])
+        sel, _, _ = select_set(probs, s["objective"], s["threshold"], s["min"], s["max"], excl, fb, fthr)
         S, G = set(sel), {r["keys"][i] for i in r["gold"]}
         iou.append(1.0 if not S and not G else len(S & G) / len(S | G))
         (false_empty if G else empty).append(not S)
@@ -1118,6 +1132,8 @@ def fit_fallback(sets, T, min_per_set=30):
     IoU on FIT (None, the default rule, wins ties), and its CERT metrics next to the default's."""
     by = defaultdict(list)
     for r in sets:
+        if r.get("media"):
+            continue
         by[r["set"]["id"]].append(r)
     out = {}
     for sid, rs in by.items():
@@ -1247,27 +1263,18 @@ def conformal_p_min(p_gold, level, groups=None):
         scores = list(by.values())
     else:
         scores = list(p_gold)
-    k = max(1, math.ceil(round((len(scores) + 1) * level, 9)))
+    num, den = Decimal(str(level)).as_integer_ratio()
+    k = max(1, ((len(scores) + 1) * num + den - 1) // den)
     return sorted(scores, reverse=True)[k - 1] if k <= len(scores) else None
 
 
 def conformal_needed(level):
-    """The fewest CERT groups of a type that give a coverage level a p_min (ceil((G + 1) level) <= G). The condition
-    only turns true as G grows (the margin (G + 1) level - G falls, and the rounding never moves it back), so a
-    bisection finds the G that counting up from 1 found, in at most about 2 log2(G) steps instead of a loop of about
-    1 / (1 - level) (a level of 1 - 1e-9 took minutes)."""
-    if level >= 1:  # (no count is enough: the count went on for ever)
+    """The fewest CERT groups of a type that give a coverage level a p_min (ceil((G + 1) level) <= G), computed with
+    exact decimal arithmetic."""
+    if not math.isfinite(level) or level >= 1:  # (no count is enough: the count went on for ever)
         raise ValueError(f"coverage level {level}: below 1")
-
-    def enough(n):
-        return math.ceil(round((n + 1) * level, 9)) <= n
-    lo, hi = 0, 1  # (lo: no count checked yet; the answer is the fewest G >= 1 that is enough)
-    while not enough(hi):
-        lo, hi = hi, 2 * hi
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        lo, hi = (lo, mid) if enough(mid) else (mid, hi)
-    return hi
+    num, den = Decimal(str(level)).as_integer_ratio()
+    return max(1, (den - 1) // (den - num))
 
 
 def set_gate(rows, probs, p_min):
@@ -1321,11 +1328,14 @@ def row_problem(r):
     if not isinstance(p, list) or len(p) < (1 if r["prim"] == "multi" else 2) or any(isinstance(x, bool) or not isinstance(x, (int, float))
                                                     or not 0 <= x <= 1 for x in p):  # NaN fails 0 <= x
         return "probabilities that are not finite numbers in [0, 1]"
-    if r.get("keys") is not None and len(r["keys"]) != len(p):
-        return f"{len(p)} probabilities for {len(r['keys'])} options"
-    golds = g if r["prim"] == "multi" and isinstance(g, list) else [g]
-    if r["prim"] != "multi" and isinstance(g, list) or any(isinstance(x, bool) or not isinstance(x, int)
-                                                           or not 0 <= x < len(p) for x in golds):
+    if r.get("keys") is not None:
+        if not isinstance(r["keys"], list):
+            return "keys is not a list"
+        if len(r["keys"]) != len(p):
+            return f"{len(p)} probabilities for {len(r['keys'])} options"
+    golds = g if isinstance(g, list) else [g]
+    if (r["prim"] == "multi") != isinstance(g, list) or any(isinstance(x, bool) or not isinstance(x, int)
+                                                             or not 0 <= x < len(p) for x in golds):
         return f"gold {g!r} is not an option index"
     if not isinstance(r.get("group"), str):  # (the FIT / CERT split reads it: is_cert)
         return "no group"
@@ -1439,13 +1449,14 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
     rows, dropped = clean_rows(rows)
     if not rows:
         raise SystemExit("no decisions to fit: " + "; ".join(dropped[:3]))
-    sets = [r for r in rows if r["prim"] == "multi"]
+    all_sets = [r for r in rows if r["prim"] == "multi"]
+    sets = [r for r in all_sets if not r.get("media")]
     rows = [r for r in rows if r["prim"] != "multi"]
     fit_rows = [r for r in rows if not is_cert(r["group"])]
     cert_rows = [r for r in rows if is_cert(r["group"])]
     text_fit = [r for r in fit_rows if not r.get("media")]
     text_cert = [r for r in cert_rows if not r.get("media")]
-    media_n = sum(bool(r.get("media")) for r in rows)
+    media_n = sum(bool(r.get("media")) for r in rows) + sum(bool(r.get("media")) for r in all_sets)
     shipped_T = baseline.get("temperature_per_prim", {})
     shipped_B = baseline.get("temperature_per_bucket", {}) if fmt == 2 else {}
     keep = check_keep(keep, baseline)
@@ -1521,10 +1532,11 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
     merged_multi = {**base_multi, **fitted_multi}
     if merged_multi:
         extra["multi"] = merged_multi
-    if conformal:
+    if report["kept_whole"]:
+        if isinstance(baseline.get("conformal"), dict):
+            extra["conformal"] = json.loads(json.dumps(baseline["conformal"]))
+    elif conformal:
         extra["conformal"] = report["conformal"] = fit_conformal(text_fit, text_cert, temps, buckets, conformal)
-    elif report["kept_whole"] and isinstance(baseline.get("conformal"), dict):
-        extra["conformal"] = json.loads(json.dumps(baseline["conformal"]))
     if fmt == 2:
         report["buckets"] = {}
         for name, lo, hi in BUCKETS:
@@ -1664,7 +1676,10 @@ def task_rows(units, responses):
         if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not 0 <= conf <= 1:  # NaN is not in [0, 1]
             failed[(u["req"], u["name"], u["part"])] = f"line {u['line']}, question {u['name']!r}: confidence {conf!r}"
             continue
-        rows.append(dict(task=u["task"], group=u["group"], c=float(conf), ok=bool(ok)))
+        row = dict(task=u["task"], group=u["group"], c=float(conf), ok=bool(ok))
+        if u.get("media"):
+            row["media"] = True
+        rows.append(row)
     return rows, list(failed.values())
 
 
@@ -1672,6 +1687,7 @@ def fit_tasks(rows, targets, shipped=None):
     """Task rows -> ({task: {target: threshold}} for the certified ones, report {task: ...}): the bound of the decision
     types on each task's FIT decisions, with coverage, error and bound on its CERT decisions; `shipped` (the task
     thresholds of the compared file, when the answers were served with its temperatures) is measured on CERT too."""
+    rows = [r for r in rows if not r.get("media")]
     thresholds, report = {}, {}
     for t in TASKS:
         rs = [r for r in rows if r["task"] == t]
@@ -2013,7 +2029,7 @@ def refit(a, targets, reference, reference_name):
             cal["task_gates"] = json.loads(json.dumps(baseline["task_gates"]))
     cal["engine"] = engine_name(head["kind"], head["quant"], head.get("vllm_preset"), lg, mm)
     cal["fitted_on"] = dict(data=head["data"], decisions=sum(r["prim"] != "multi" for r in good),
-                            media_decisions=sum(r["prim"] != "multi" and bool(r.get("media")) for r in good),
+                            media_decisions=sum(bool(r.get("media")) for r in good),
                             requests=head["requests"], fit=report["n_fit"], cert=report["n_cert"],
                             per_type={t: r["n"] for t, r in report["types"].items()},
                             multi=sum(r["prim"] == "multi" for r in good), date=datetime.date.today().isoformat(),
@@ -2358,7 +2374,8 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
     shipped_tasks = c.baseline.get("task_thresholds") or {}
     refit = any(r["prim"] != "multi" for r in clean_rows(rows)[0])  # (multi questions only: the temperatures stay)
     # the compared file's task thresholds are measured on your data when the answers were served with its temperatures
-    task_thr, task_report = fit_tasks(trows, targets, None if refit else shipped_tasks) if trows else ({}, {})
+    text_trows = [r for r in trows if not r.get("media")]
+    task_thr, task_report = fit_tasks(text_trows, targets, None if refit else shipped_tasks) if text_trows else ({}, {})
     # a shipped task threshold holds for the shipped temperatures: kept only when this file keeps them too
     dropped = sorted(t for t in shipped_tasks if t not in task_report) if refit else []
     kept = {} if refit else {t: v for t, v in shipped_tasks.items() if t not in task_report}
@@ -2381,7 +2398,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
                                 getattr(c, "mlx_metal", False))
     good = clean_rows(rows)[0]
     cal["fitted_on"] = dict(data=Path(a.input).name, decisions=sum(r["prim"] != "multi" for r in good),
-                            media_decisions=sum(r["prim"] != "multi" and bool(r.get("media")) for r in good),
+                            media_decisions=sum(bool(r.get("media")) for r in good) + sum(bool(r.get("media")) for r in trows),
                             requests=fitted["requests"],
                             fit=report["n_fit"] if report else 0, cert=report["n_cert"] if report else 0,
                             per_type={t: r["n"] for t, r in report["types"].items()} if report else {},

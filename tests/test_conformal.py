@@ -187,10 +187,12 @@ def test_the_count_a_level_needs_is_found_without_a_loop_of_one_over_one_minus_l
     t = time.thread_time()  # (CPU time of this thread: a loaded machine does not count, tests/cpu_time.py)
     assert conformal_needed(1 - 1e-6) == 999_999
     assert time.thread_time() - t < 0.1  # (the count up fails here, before the levels below would take minutes)
+    from decimal import Decimal
     for level in (1 - 1e-9, 1 - 1e-12, 1 - 1e-15):  # the fewest: enough at n, not at n - 1
+        num, den = Decimal(str(level)).as_integer_ratio()
 
-        def enough(n):
-            return math.ceil(round((n + 1) * level, 9)) <= n
+        def enough(n, num=num, den=den):
+            return ((n + 1) * num + den - 1) // den <= n
         n = conformal_needed(level)
         assert enough(n) and not enough(n - 1), level
     assert time.thread_time() - t < 0.1
