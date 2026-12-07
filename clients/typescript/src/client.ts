@@ -188,13 +188,24 @@ async function mediaFiles(files: unknown): Promise<MediaFile[]> {
   }));
 }
 
+/** Serializes a request payload to JSON, rejecting non-finite numbers (NaN, Infinity, -Infinity). */
+function jsonStringify(value: unknown): string {
+  return JSON.stringify(value, (_k, v: unknown) => {
+    const n = v instanceof Number ? v.valueOf() : v;
+    if (typeof n === "number" && !Number.isFinite(n)) {
+      throw new TypeError("request contains a non-finite number (NaN or Infinity)");
+    }
+    return v;
+  });
+}
+
 /** A multipart/form-data request: the request as JSON (part "request", serialized once, here) and one part "media" per
  *  file. A form for each attempt (a retry sends the same files). */
 class Multipart {
   readonly json: string;
 
   constructor(request: unknown, readonly files: MediaFile[]) {
-    this.json = JSON.stringify(request);
+    this.json = jsonStringify(request);
   }
 
   form(): FormData {
@@ -389,9 +400,9 @@ export class Basal<C extends BasalOptions = {}> {
     timeout?: number,
   ): Promise<unknown> {
     const ms = timeout === undefined ? this.timeoutMs : timeoutMs(timeout);
-    // the body serialized once, before any attempt: a value JSON cannot hold (a circular object, a BigInt) throws its
-    // own TypeError here, never a network error that is retried and fails open
-    const payload = body === undefined || body instanceof Multipart ? body : JSON.stringify(body);
+    // the body serialized once, before any attempt: a value JSON cannot hold (a circular object, a BigInt, or a
+    // non-finite number) throws its own TypeError here, never a network error that is retried and fails open
+    const payload = body === undefined || body instanceof Multipart ? body : jsonStringify(body);
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.attempt(method, path, payload, signal, ms);
@@ -418,27 +429,43 @@ export class Basal<C extends BasalOptions = {}> {
     // a multipart body's Content-Type, with the boundary, is fetch's; a GET has no body, and a Content-Type on it made
     // every browser call a CORS preflight
     const ownType = typeof body === "string";
-    try {  // the body too: it can stall or break after the headers came
-      r = await this.fetchImpl(`${this.origin}${path}`, {
-        method,
-        headers: ownType ? this.headers : withoutContentType(this.headers),
-        body: body instanceof Multipart ? body.form() : body,
-        signal: sig,
-        // never followed: fetch's default re-sent the state and the key (Authorization, x-api-key) to wherever a 307
-        // pointed, and took that server's answer; a redirect is a BasalError that does not fail open (failsOpen)
-        redirect: "manual",
-      });
-      text = await r.text();
-    } catch (e) {
-      if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
-      if (signal?.aborted) throw e;
-      throw new BasalError("network", e instanceof Error ? e.message : String(e), { cause: e });
+    try {
+      try {
+        r = await this.fetchImpl(`${this.origin}${path}`, {
+          method,
+          headers: ownType ? this.headers : withoutContentType(this.headers),
+          body: body instanceof Multipart ? body.form() : body,
+          signal: sig,
+          // never followed: fetch's default re-sent the state and the key (Authorization, x-api-key) to wherever a 307
+          // pointed, and took that server's answer; a redirect is a BasalError that does not fail open (failsOpen)
+          redirect: "manual",
+        });
+      } catch (e) {
+        if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
+        if (signal?.aborted) throw e;
+        throw new BasalError("network", e instanceof Error ? e.message : String(e), { cause: e });
+      }
+      if (r.type === "opaqueredirect")  // (a browser's redirect, whose status and Location it hides: status 0)
+        throw new BasalError("server", "the server answered with a redirect, which the client does not follow: give the " +
+          "server's own URL", { status: 0 });
+      try {  // the body too: it can stall or break after the headers came
+        text = await r.text();
+      } catch (e) {
+        if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
+        if (signal?.aborted) throw e;
+        if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
+          const base = errorFromResponse(r.status, "", retryAfterOf(r.headers?.get("retry-after")));
+          throw new BasalError(base.kind, "failed to decode response body", {
+            status: r.status,
+            retryAfter: base.retryAfter,
+            cause: e,
+          });
+        }
+        throw new BasalError("network", e instanceof Error ? e.message : String(e), { cause: e });
+      }
     } finally {
       clear();
     }
-    if (r.type === "opaqueredirect")  // (a browser's redirect, whose status and Location it hides: status 0)
-      throw new BasalError("server", "the server answered with a redirect, which the client does not follow: give the " +
-        "server's own URL", { status: 0 });
     if (r.status !== 200) throw errorFromResponse(r.status, text, retryAfterOf(r.headers?.get("retry-after")));
     try {
       return JSON.parse(text);

@@ -68,6 +68,7 @@ import random
 import re
 import threading
 import time
+import urllib.parse
 
 import httpx
 
@@ -362,6 +363,49 @@ def _late(seconds, request):
     return httpx.ReadTimeout(f"no answer in {seconds:g} s (timeout)", request=request)
 
 
+def _terminal_client_status(status):
+    """HTTP 4xx statuses the client must never retry or fail open on, even when the body cannot be decoded."""
+    return 400 <= status < 500 and status not in (408, 429)
+
+
+def _undecoded_error(r):
+    """Status-only BasalError when a terminal client-error response's body could not be decoded."""
+    cls = AuthError if r.status_code in (401, 403) else InvalidRequest if r.status_code == 422 else ServerError
+    return cls(r.status_code, f"HTTP {r.status_code} (failed to decode response body)", _retry_after(r))
+
+
+def _read_sync(http, request):
+    """http.send(request), keeping a terminal 4xx status when response body decoding fails."""
+    r = http.send(request, stream=True)
+    try:
+        r.read()
+        return r
+    except httpx.DecodingError as exc:
+        r.close()
+        if _terminal_client_status(r.status_code):
+            raise _undecoded_error(r) from exc
+        raise
+    except BaseException:
+        r.close()
+        raise
+
+
+async def _read_async(http, request):
+    """await http.send(request), keeping a terminal 4xx status when response body decoding fails."""
+    r = await http.send(request, stream=True)
+    try:
+        await r.aread()
+        return r
+    except httpx.DecodingError as exc:
+        await r.aclose()
+        if _terminal_client_status(r.status_code):
+            raise _undecoded_error(r) from exc
+        raise
+    except BaseException:
+        await r.aclose()
+        raise
+
+
 def _within(seconds, http, request):
     """http.send(request) within seconds of elapsed time, else httpx.ReadTimeout at exactly that time. The attempt runs
     in a daemon thread with the caller's context variables (tracing) and reads the reply as it comes, checking the
@@ -382,7 +426,12 @@ def _within(seconds, http, request):
                     return None  # (the caller has its ReadTimeout already)
                 raw.append(chunk)
             # (the bytes as sent: Content-Encoding is decoded as httpx decodes a reply it reads itself)
-            return httpx.Response(r.status_code, headers=r.headers, content=b"".join(raw), request=request)
+            try:
+                return httpx.Response(r.status_code, headers=r.headers, content=b"".join(raw), request=request)
+            except httpx.DecodingError as exc:
+                if _terminal_client_status(r.status_code):
+                    raise _undecoded_error(r) from exc
+                raise
         finally:
             r.close()
 
@@ -547,6 +596,20 @@ def _client_timeout(timeout):
     return None if timeout is None else _timeout(timeout)
 
 
+def _check_url(url):
+    """Refuse embedded credentials in url without echoing the URL or password."""
+    if not isinstance(url, str):
+        raise ValueError("url must be a string")
+    try:
+        u = urllib.parse.urlsplit(url)
+    except ValueError:
+        if "@" in url:
+            raise ValueError("url must not contain embedded credentials") from None
+        raise ValueError("invalid url") from None
+    if u.username is not None or u.password is not None or "@" in u.netloc:
+        raise ValueError("url must not contain embedded credentials")
+
+
 def _auth(api_key):
     """{"Authorization": "Bearer <key>"} for a non-empty api_key, {} for None / blank; strips outer whitespace and
     refuses CR, LF, NUL, or non-ASCII characters without echoing the key."""
@@ -628,6 +691,7 @@ class _Client:
     returns a coroutine)."""
 
     def __init__(self, url, early_exit, facts, lang, retries, backoff, fail_open):
+        _check_url(url)
         self.base = url.rstrip("/")
         self.url = self.base + "/v1/systemone"
         self.defaults = {k: v for k, v in (("early_exit", early_exit), ("facts", facts), ("lang", lang)) if v}
@@ -744,7 +808,7 @@ class Basal(_Client):
         for attempt in range(self.retries + 1):
             try:
                 req = self.http.build_request(method, url, **kw)
-                r = self.http.send(req) if limit is None else _within(limit, self.http, req)
+                r = _read_sync(self.http, req) if limit is None else _within(limit, self.http, req)
             except RETRIED_ERRORS as exc:
                 e = exc
             else:
@@ -861,10 +925,10 @@ class AsyncBasal(_Client):
             try:
                 req = self.http.build_request(method, url, **kw)
                 if limit is None:
-                    r = await self.http.send(req)
+                    r = await _read_async(self.http, req)
                 else:
                     try:
-                        r = await asyncio.wait_for(self.http.send(req), limit)
+                        r = await asyncio.wait_for(_read_async(self.http, req), limit)
                     except asyncio.TimeoutError:
                         raise _late(limit, req) from None
             except RETRIED_ERRORS as exc:
