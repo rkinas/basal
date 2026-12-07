@@ -98,24 +98,24 @@ def _high_byte(im):
 
 def _ranged(im, n, lo, hi):
     """A 32-bit integer or float image (mode I or F, from TIFF), whose values convert clips to 0..255, by the range
-    [lo, hi] of its values as decoded (before thumbnail, whose filter overshoots it): one within 0..255 is returned as
-    it is (converted as before, pixel for pixel); a float one within 0..1 -> 8-bit grey, scaled by 255 (it came out
-    black); any other -> [lo, hi] stretched to 0..255 (one over 0..65535 came out white). Non-finite pixels ->
-    ValueError."""
+    [lo, hi] of its values as decoded (before thumbnail, so Lanczos cannot overshoot extreme float32 edges to +-inf):
+    one within 0..255 is returned as it is (converted as before, pixel for pixel); a float one within 0..1 -> 8-bit
+    grey, scaled by 255 (it came out black); any other -> [lo, hi] stretched to 0..255 (one over 0..65535 came out
+    white). Non-finite pixels -> ValueError."""
     import math
 
     import numpy as np
     from PIL import Image
-    a = np.asarray(im, dtype=np.float64)
+    a = np.asarray(im)
     lo, hi = float(lo), float(hi)
     if not (np.isfinite(a).all() and math.isfinite(lo) and math.isfinite(hi)):
         raise ValueError(f"media {n}: an image with NaN or infinite pixel values")
     if im.mode == "F" and 0 <= lo and hi <= 1:
-        return Image.fromarray(np.clip(np.rint(a * 255.0), 0, 255).astype(np.uint8), "L")
+        return Image.fromarray(np.clip(np.rint(a.astype(np.float64) * 255.0), 0, 255).astype(np.uint8), "L")
     if (0 <= lo and hi <= 255) or hi <= lo:  # (one value everywhere: as before too)
         return im
     scale = 255.0 / (hi - lo)
-    return Image.fromarray(np.clip(np.rint((a - lo) * scale), 0, 255).astype(np.uint8), "L")
+    return Image.fromarray(np.clip(np.rint((a.astype(np.float64) - lo) * scale), 0, 255).astype(np.uint8), "L")
 
 
 def _image(raw, n):
@@ -140,10 +140,9 @@ def _image(raw, n):
                 im = im.convert("LA")
             to = "RGBA" if alpha else "RGB"
             im = im if im.mode == to else im.convert(to)  # (convert copies, even to the same mode)
-        span = im.getextrema() if im.mode in ("I", "F") else None  # (before thumbnail, whose filter overshoots it)
+        if im.mode in ("I", "F"):  # before thumbnail: Lanczos on extreme float32 step edges can overshoot to +-inf
+            im = _ranged(im, n, *im.getextrema())
         im.thumbnail((MAX_SIDE, MAX_SIDE))  # first, while the image is large: 8 x 50 MP held 1.1 GB RGB per request
-        if span is not None:  # (after thumbnail: the pixels are mapped on at most MAX_SIDE x MAX_SIDE)
-            im = _ranged(im, n, *span)
         # A phone photo is stored sideways with an Orientation tag (a TIFF's own, Pillow applies as it loads): turned
         # as ImageOps.exif_transpose turns it, without rewriting the EXIF, where a damaged one raised struct.error
         im.load()  # (first, as exif_transpose: a TIFF not loaded yet would be turned twice)

@@ -536,13 +536,29 @@ def _set_path(obj, path, value):
 
 _HWS = r"[\t \u00a0\u202f]"
 _HWS_CHARS = "\t \u00a0\u202f"
-_SIGN_AFTER_SKIP = "°%‰€$£¥.)]}"
+_SIGN_AFTER_SKIP = "°%‰.)]}"
+_CURR_SYMBOLS = "€$£¥"
 # digits with their separators: a space only before a digit, "." and "," only between digits ("1, 2" is two numbers)
 NUM = re.compile(
     r"(?:[-+\u2212\u2013]" + _HWS + r"*(?:[$€£¥]" + _HWS + r"*)?)?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*"
 )
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
 _LEADING_SIGN = re.compile(r"([-+\u2212\u2013])([\t \u00a0\u202f]*)\Z")
+
+
+def _is_postfix_curr(text):
+    """Whether `text` (rstripped of horizontal whitespace) ends with a postfix currency symbol (preceded, ignoring
+    horizontal whitespace, by a digit, e.g. '10$' or '100 €') rather than a prefix currency ('Total: $-500')."""
+    if not text or text[-1] not in _CURR_SYMBOLS:
+        return False
+    prev = text[:-1].rstrip(_HWS_CHARS)
+    return bool(prev) and prev[-1].isdigit()
+
+
+def _blocks_sign(text):
+    """Whether `text` ends with an operand/closing token that makes a following sign binary/range rather than unary."""
+    return bool(text) and (text[-1].isalnum() or text[-1] == "_"
+                           or text[-1] in _SIGN_AFTER_SKIP or _is_postfix_curr(text))
 
 
 def _with_leading_sign(state, s0, txt):
@@ -556,10 +572,10 @@ def _with_leading_sign(state, s0, txt):
     if len(txt) >= 2 and txt[0] in ("-", "\u2013", "\u2212") and txt[1] in _HWS_CHARS:
         before = state[line_start:s0].rstrip(_HWS_CHARS)
         if txt[0] == "\u2212":
-            if before and (before[-1].isalnum() or before[-1] == "_" or before[-1] in _SIGN_AFTER_SKIP):
+            if _blocks_sign(before):
                 return txt[1:].lstrip(_HWS_CHARS)
             return txt
-        if before and not (before[-1].isalnum() or before[-1] == "_" or before[-1] in _SIGN_AFTER_SKIP):
+        if before and not _blocks_sign(before):
             return "-" + txt[1:].lstrip(_HWS_CHARS)
         return txt
     if txt[0] not in "0123456789.,$€£¥":
@@ -573,10 +589,9 @@ def _with_leading_sign(state, s0, txt):
     if ws:
         if not before and ch in ("-", "\u2013"):
             return txt
-        if before and (before[-1].isalnum() or before[-1] == "_" or before[-1] in _SIGN_AFTER_SKIP):
+        if _blocks_sign(before):
             return txt
-    elif m.start() > 0 and (pre[m.start() - 1].isalnum() or pre[m.start() - 1] == "_"
-                            or pre[m.start() - 1] in _SIGN_AFTER_SKIP):
+    elif m.start() > 0 and _blocks_sign(pre[:m.start()]):
         return txt
     return ("+" if ch == "+" else "-") + txt
 
@@ -607,7 +622,7 @@ def parse_number(text, integer=False, lang=None):
         before = text[line_start:match.start()].rstrip(_HWS_CHARS)
         # a spaced ASCII/en-dash at line start ("- 5 sztuk") or after a word ("Cena – 500 zł") is not a unary sign
         if spaced and ((not before and ch in ("-", "\u2013")) or (
-                before and (before[-1].isdigit() or before[-1] in _SIGN_AFTER_SKIP
+                before and (before[-1].isdigit() or before[-1] in _SIGN_AFTER_SKIP or _is_postfix_curr(before)
                             or (ch != "\u2212" and (before[-1].isalnum() or before[-1] == "_"))))):
             raw = rest.lstrip(" \t")
         else:

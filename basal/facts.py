@@ -83,12 +83,32 @@ VAT_BEFORE_WORDS = frozenset({
     "i", "oraz", "lub", "albo", "czy", "bądź",
 })
 VAT_BEFORE_CONJ = frozenset({"i", "oraz", "lub", "albo", "czy", "bądź"})
-VAT_AFTER_JOIN = re.compile(r"(?:\b(?:i|oraz|lub|albo|czy|bądź|dla|od)\b|%)[ \t\u00a0\u202f,]*\Z", re.I)
-VAT_JOIN_END = re.compile(
-    r"[ \t\u00a0\u202f]*(?:[,;.)\]\n]|\Z|(?:i|oraz|lub|albo|czy|bądź)[ \t\u00a0\u202f]+\d{1,2} ?%"
-    r"(?=[ \t\u00a0\u202f]*(?:[,;.)\]\n]|\Z|(?:i|oraz|lub|albo|czy|bądź)\b)))",
+VAT_AFTER_PREP = re.compile(r"\b(?:dla|od)\b[ \t\u00a0\u202f]*\Z", re.I)
+VAT_AFTER_JOIN = re.compile(r"(?:\b(?:i|oraz|lub|albo|czy|bądź)\b|%)[ \t\u00a0\u202f,]*\Z", re.I)
+_VAT_POST_PREP = r"(?:na|dla|przy|w|we|od|do|z|ze|po|wg|według|o|za|bez|przez|i|oraz|lub|albo|czy|bądź)\b"
+_VAT_NON_VAT_NOUN = (
+    r"(?:rabat\w*|zniż(?:k\w*|ek)|upust\w*|prowizj\w*|marż\w*|odset(?:k\w*|ek)"
+    r"|zaliczk\w*|zaliczek|zadat(?:ek|k\w*)|kaucj\w*"
+    r"|kar(?:a|y|ze|ę|ą|om|ami|ach)?|opłat\w*|skład(?:k\w*|ek)"
+    r"|podwyż(?:k\w*|ek)|spad(?:ek|k\w*)|wzrost\w*|udział\w*"
+    r"|premi(?:a|i|ę|ą|e|om|ami|ach)|bonifikat\w*|narzut\w*"
+    r"|klient\w*|zamówie\w*|wypłat\w*|depozyt\w*|akcyz\w*"
+    r"|cł(?:o|a|u|em|ach|om|ami)|ceł"
+    r"|podat\w*" + ZS + r"+(?:dochodow\w*|pit|cit|pcc|akcyzow\w*)"
+    r"|pozycj\w*|wartoś\w*|kwot\w*|cen(?:a|y|ie|ę|ą|om|ami|ach)?"
+    r"|koszt\w*|sum(?:a|y|ie|ę|ą|om|ami|ach)?|wynagrodzen\w*"
+    r"|dopłat\w*|przedpłat\w*|nadpłat\w*|napiw(?:ek|k\w*)|wadium|odszkodowan\w*|potrąceni\w*)\b"
+)
+VAT_NON_VAT_AFTER = re.compile(
+    r"(?:" + ZS + r"+\(?|" + ZS + r"*\()"
+    + r"(?:" + _VAT_NON_VAT_NOUN
+    + r"|(?:jako|tytułem|w" + ZS + r"+formie)" + ZS + r"+" + _VAT_NON_VAT_NOUN
+    + r"|w" + ZS + r"+skali" + ZS + r"+roku\b"
+    + r"|(?!" + _VAT_POST_PREP + r")[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+" + ZS + r"+" + _VAT_NON_VAT_NOUN
+    + r")",
     re.I,
 )
+_VAT_CONJ_SEP = re.compile(r"\b(?:i|oraz|lub|albo|czy|bądź)\b", re.I)
 
 # money arithmetic
 MAX_TOTAL, MAX_COMPARE, MAX_PLAIN, MAX_EURO = 12, 6, 3, 3
@@ -138,7 +158,7 @@ POST_NEG = re.compile(
     r"|\bok\.",
     re.I,
 )
-NESTED_SPEND = re.compile(r"\b(?:w\s+tym|z\s+czego)\b", re.I)
+NESTED_SPEND = re.compile(r"\b(?:w\s+tym|z\s+czego|z\s+tego)\b", re.I)
 W_TYM = re.compile(r"\bw\s+tym\b", re.I)
 # (also capitalised, as a sentence starts: "Wykorzystano 3 000 zł." was skipped; the fact writes the verb in lower case)
 USED = re.compile(r"\b([Ww]ykorzystano|[Ww]ydano|[Ww]ydatkowano|[Zz]użyto|[Zz]aangażowano|[Rr]ozdysponowano)\b")
@@ -158,12 +178,12 @@ TIMES_NEXT = re.compile(ZS + r"?×")  # "5 szt. × 12,00 zł": a product line, n
 FEE = re.compile(r"\b(?:[Dd]ostawa|[Ww]ysyłka|[Tt]ransport|[Pp]rzesyłka|[Kk]oszty? (?:dostawy|wysyłki|transportu|przesyłki))\b")
 FEE_FREE_BEFORE = re.compile(r"\b(?:darmow\w*|bezpłatn\w*|nieodpłatn\w*|gratis)\b", re.I)
 FEE_SKIP_BETWEEN = re.compile(r"\b(?:gratis|darmow\w*|bezpłatn\w*|nieodpłatn\w*|nie|od|powyżej|poniżej|przy)\b", re.I)
-FEE_DO_BEFORE = re.compile(r"\bdo\s+\Z", re.I)
+FEE_DO_BEFORE = re.compile(r"\bdo(?:\s+(?:kwoty|sumy|wartości|wysokości))?\s+\Z", re.I)
 FEE_PER_UNIT = re.compile(
     r"(?:" + ZS + r"?\(?(?:netto|brutto)\)?)?" + ZS + r"*"
-    r"(?:/" + ZS + r"*(?:1" + ZS + r"*)?(?:szt\.?|sztuk\w*|kg|km|op\.?|opak\w*|kpl\.?|palet\w*|paczk\w*|produkt\w*|egz\.?|osob\w*|os\.?)"
-    r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+|1" + ZS + r"+|jedn\w*" + ZS + r"+)?"
-    r"(?:szt\.?|sztuk\w*|kg|kilogram\w*|km|kilometr\w*|op\.?|opak\w*|kpl\.?|komplet\w*|palet\w*|paczk\w*|produkt\w*|egz\.?|egzemplarz\w*|osob\w*|os\.?))"
+    r"(?:/" + ZS + r"*(?:\d+(?:[.,]\d+)?" + ZS + r"*)?(?:szt\.?|sztuk\w*|kg|km|op\.?|opak\w*|kpl\.?|palet\w*|paczk\w*|paczek|produkt\w*|egz\.?|osob\w*|osób|os\.?)"
+    r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+(?:\d+(?:[.,]\d+)?" + ZS + r"+)?|\d+(?:[.,]\d+)?" + ZS + r"+|jedn\w*" + ZS + r"+)?"
+    r"(?:szt\.?|sztuk\w*|kg|kilogram\w*|km|kilometr\w*|op\.?|opak\w*|kpl\.?|komplet\w*|palet\w*|paczk\w*|paczek|produkt\w*|egz\.?|egzemplarz\w*|osob\w*|osób|os\.?))"
     r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])",
     re.I,
 )
@@ -174,17 +194,50 @@ NUM_TAIL = re.compile(r"(?:\d[.,'’]|\d\s*/\s*|(?<![\d.,'’])\d{1,3}(?:" + ZS 
 
 
 # a minus right before an amount's digits, after a space, a tab, an opening bracket or quote, a colon or "=";
-# a Unicode mathematical minus (\u2212) may also be separated from the digits by horizontal space
+# a spaced Unicode mathematical minus (\u2212) is unary only after start-of-string/line, unary punctuation, or a
+# value-introducing verb like "wynosi" (not after an operand word/digit/unit in binary subtraction)
+_HWS = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_HWS_CHARS = frozenset("\t \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000")
+_UNSPACED_MINUS_PREV = _HWS_CHARS | frozenset("([:=„\"")
+_SPACED_MINUS_PREV = frozenset("\n([:=„\";,")
+_UNARY_MINUS_WORD = re.compile(r"\b(?:wynosi(?:ł[ao]?)?|wyniósł|wyniosła|równ(?:y|a|e|ą|ym)|równa\s+się)\Z", re.I)
 MINUS_BEFORE = re.compile(
-    r"(?:[\t(\[:=„\"]|" + ZS + r")[-\u2212\u2013]\Z|(?:^|[\n\t(\[:=„\"]|" + ZS + r")\u2212" + ZS + r"*\Z"
+    r"(?:[\t(\[:=„\"]|" + ZS + r")[-\u2212\u2013]\Z"
+    r"|(?:^|\n)\u2212\Z"
+    r"|(?:(?:^|[\n(\[:=„\";,])" + _HWS + r"*"
+    r"|\b(?:wynosi(?:ł[ao]?)?|wyniósł|wyniosła|równ(?:y|a|e|ą|ym)|równa\s+się)" + _HWS + r"+)\u2212" + _HWS + r"+\Z",
+    re.I,
 )
+
+
+def _has_minus_before(text, a):
+    """Whether text[a:] is preceded by a unary minus sign (not binary subtraction like '1 000 zł − 200 zł')."""
+    i = a - 1
+    while i >= 0 and text[i] in _HWS_CHARS:
+        i -= 1
+    if i < 0 or text[i] not in ("-", "\u2212", "\u2013"):
+        return False
+    ch = text[i]
+    if i == a - 1:
+        if i == 0:
+            return ch == "\u2212"
+        prev = text[i - 1]
+        return prev in _UNSPACED_MINUS_PREV or (ch == "\u2212" and prev == "\n")
+    if ch != "\u2212":
+        return False
+    j = i - 1
+    while j >= 0 and text[j] in _HWS_CHARS:
+        j -= 1
+    if j < 0 or text[j] in _SPACED_MINUS_PREV:
+        return True
+    return j < i - 1 and _UNARY_MINUS_WORD.search(text, max(0, j - 20), j + 1) is not None
 
 
 def _signed(text, a, v):
     """v, negative when the amount at text[a:] is written with a minus ("saldo: -500 zł", "(−500 zł)", "− 100 zł"; it
     was read as positive). Not after a digit or a letter ("100-500 zł" is a range, "FV-500" a name), nor a hyphen at a
-    line's start (a list's dash)."""
-    return -v if v and MINUS_BEFORE.search(text, max(0, a - 12), a) else v
+    line's start (a list's dash), nor binary subtraction ("1 000 zł − 200 zł")."""
+    return -v if v and _has_minus_before(text, a) else v
 
 
 def _continues(text, a, digits):
@@ -415,7 +468,7 @@ def _preceded_by_bez(text, pos):
 
 
 def _is_vat_after(between, text, m_end, sent_end):
-    if len(between) > 50 or ";" in between:
+    if len(between) > 50 or ";" in between or VAT_AFTER_PREP.search(between):
         return False
     s = re.sub(r"(?<![\d,.'’])\b\d{1,2} ?%(?:\s*,)?", " ", between)
     if "," in s:
@@ -423,7 +476,7 @@ def _is_vat_after(between, text, m_end, sent_end):
     if not all(w in VAT_AFTER_WORDS for w in re.findall(r"\w+", s.lower())):
         return False
     if VAT_AFTER_JOIN.search(between):
-        return VAT_JOIN_END.match(text[m_end:min(sent_end, m_end + 24)]) is not None
+        return VAT_NON_VAT_AFTER.match(text, m_end, min(sent_end, m_end + 48)) is None
     return True
 
 
@@ -474,10 +527,13 @@ def _vat_rates(text):
                 pre_seg = pre_seg[p + 1:]
         post_hi = min(b, m.end() + 20, next_ctx[0] if next_ctx else b)
         post_seg = text[m.end():post_hi]
-        for sep in (",", ";", ")", "."):
+        for sep in (",", ";", ")", ".", "%"):
             p = post_seg.find(sep)
             if p >= 0:
                 post_seg = post_seg[:p]
+        cm = _VAT_CONJ_SEP.search(post_seg)
+        if cm:
+            post_seg = post_seg[:cm.start()]
         if DISCOUNT_NEAR.search(pre_seg) or DISCOUNT_NEAR.search(post_seg):
             prev_end = m.end()
             continue
@@ -560,15 +616,22 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
     # 2. budget minus spending (when > 1 budget declaration exists, each takes spendings only from its own sentence)
     all_spends = list(USED.finditer(text))
     spend_starts = [u.start() for u in all_spends]
-    decls, scaled_budgets = [], 0
+    decls, scaled_budgets = [], []  # scaled_budgets: [(sent_idx, m_start, scale_end)]
     for m in BUDGET.finditer(text):
         b = first_free(m.end(), 80)
-        if b and BUDGET_SCALE.search(text, m.end(), b["s"]):
-            scaled_budgets += 1
-            continue
-        if not b:
-            if BUDGET_SCALE_AMT.search(_cut(text, m.end(), 80)):
-                scaled_budgets += 1
+        if b:
+            sm = BUDGET_SCALE.search(text, m.end(), b["s"])
+            if sm:
+                j = bisect_left(spend_starts, m.end())
+                if not (j < len(spend_starts) and spend_starts[j] < sm.start()):
+                    scaled_budgets.append((sent(m.start()), m.start(), sm.end()))
+                continue
+        else:
+            sm = BUDGET_SCALE_AMT.search(_cut(text, m.end(), 80))
+            if sm:
+                j = bisect_left(spend_starts, m.end())
+                if not (j < len(spend_starts) and spend_starts[j] < m.end() + sm.start()):
+                    scaled_budgets.append((sent(m.start()), m.start(), m.end() + sm.end()))
             continue
         if decls and decls[-1][1] is b:
             continue
@@ -576,15 +639,22 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         if j < len(spend_starts) and spend_starts[j] < b["s"]:
             continue  # reference like "z budżetu wydano ..." rather than a budget declaration
         decls.append((m, b))
-    multi_budget = len(decls) + scaled_budgets > 1
+    multi_budget = len(decls) + len(scaled_budgets) > 1
     decl_sents = {sent(b["s"]) for _, b in decls}
     if multi_budget and any(sent(u.start()) not in decl_sents for u in all_spends):
         decls = []
+    scaled_starts = [p for _, p, _ in scaled_budgets]
+    scaled_first_end = {}
+    for s_idx, _, s_end in scaled_budgets:
+        scaled_first_end.setdefault(s_idx, s_end)
     for idx, (m, b) in enumerate(decls):
         if b["use"] is not None:
             continue
-        scope_lo = 0 if idx == 0 else m.start()
+        scope_lo = 0 if idx == 0 and not (scaled_starts and scaled_starts[0] < m.start()) else m.start()
         scope_hi = decls[idx + 1][0].start() if idx + 1 < len(decls) else len(text)
+        ns = bisect_right(scaled_starts, m.start())
+        if ns < len(scaled_starts) and scaled_starts[ns] < scope_hi:
+            scope_hi = scaled_starts[ns]
         if b["s"] >= scope_hi:
             continue
         used, taken = [], set()
@@ -602,9 +672,10 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         prev_in_sb = idx > 0 and sent(decls[idx - 1][1]["s"]) == sb
         prev_has_spend = (prev_in_sb
                           and bisect_left(spend_starts, m.start()) > bisect_left(spend_starts, decls[idx - 1][1]["s"]))
-        is_sub_budget = prev_in_sb and (
+        scaled_before_in_sb = sb in scaled_first_end and scaled_first_end[sb] <= m.start()
+        is_sub_budget = scaled_before_in_sb or (prev_in_sb and (
             not prev_has_spend or W_TYM.search(text, decls[idx - 1][1]["s"], m.start()) is not None
-        )
+        ))
         # No remainder when the budget clause holds more than one amount, is approximate/negated or a delta, is a
         # sub-budget, a spending verb falls outside its window, is negated/bounded before or after, is nested via
         # "w tym", holds more than one amount, or fails to bind a distinct unconsumed amount in its own clause.
@@ -649,7 +720,7 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         a = stated_at(m.end())
         if a and a["use"] is None and int(m.group(1)) > 0:
             s_idx = sent(m.start())
-            if MINUS_BEFORE.search(text, max(0, m.start(1) - 12), m.start(1)):
+            if _has_minus_before(text, m.start(1)):
                 bad_lists.add(s_idx)
             lists.setdefault(s_idx, []).append((int(m.group(1)), a))
     for s_idx in bad_lists:
@@ -679,7 +750,7 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         qs = {int(m.group(1)) for m in QTY.finditer(text)
               if not _in_spans(spans, m.start()) and not TIMES_NEXT.match(text, m.end())
               and not text.endswith(QTY_PRE, 0, m.start())
-              and not MINUS_BEFORE.search(text, max(0, m.start(1) - 12), m.start(1))}
+              and not _has_minus_before(text, m.start(1))}
         if len(qs) == 1:
             q, hits = qs.pop(), []
             for m in tiers:
