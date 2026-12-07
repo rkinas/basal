@@ -217,7 +217,7 @@ def _unquote_param(val):
 def _safe_decode(raw, charset):
     try:
         return raw.decode(charset or "utf-8", "replace")
-    except LookupError:
+    except (LookupError, UnicodeError, ValueError, TypeError):
         return raw.decode("utf-8", "replace")
 
 
@@ -271,7 +271,7 @@ def _param(header, value, param):
             rest = k[len(want_star):]
             encoded = rest.endswith("*")
             idx_s = rest[:-1] if encoded else rest
-            if idx_s.isascii() and idx_s.isdigit():
+            if len(idx_s) <= 6 and idx_s.isascii() and idx_s.isdigit():
                 cont[int(idx_s)] = (encoded, _unquote_param(v))
     if ext is not None:
         return ext
@@ -551,6 +551,10 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
             self._head_rejected = False
             self._head_timer = None
             self._body_delta = 0
+            self._chunk_headers = 0
+            self._chunk_completes = 0
+            self._extra_head_bytes = 0
+            self._packet_msg_seq = 0
             self._framing_bytes = 0
             self._msg_seq = 0
             super().connection_made(transport)
@@ -649,30 +653,56 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                     head_consumed = len(data)
             if is_httptools:
                 self._body_delta = 0
+                self._chunk_headers = 0
+                self._chunk_completes = 0
+                self._extra_head_bytes = 0
+                prev_framing = self._framing_bytes
                 msg_seq = self._msg_seq
+                self._packet_msg_seq = msg_seq
                 super().data_received(data)
-                if not self._head_rejected and self._head_done and self._msg_seq == msg_seq:
-                    body_in = len(data) if was_head_done else max(0, len(data) - head_consumed)
-                    framing = max(0, body_in - self._body_delta)
-                    if self._body_delta > 0:
-                        self._framing_bytes = 0
-                    else:
-                        self._framing_bytes += framing
+                if not self._head_rejected:
+                    msg_delta = self._msg_seq - msg_seq
+                    if self._head_done and msg_delta == 0:
+                        body_in = len(data) if was_head_done else max(0, len(data) - head_consumed)
+                        framing = max(0, body_in - self._body_delta)
+                        allowance = 12 * self._chunk_headers + 2 * self._chunk_completes
+                        self._framing_bytes = max(0, self._framing_bytes + framing - allowance)
                         if self._framing_bytes > self.max_head_bytes:
                             self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
                                                   "Request header fields too large.")
                             return
+                    elif msg_delta > 0 and (self._chunk_headers > 0 or prev_framing > 0):
+                        body_in = len(data) if was_head_done else max(0, len(data) - head_consumed)
+                        framing = max(0, body_in - self._body_delta - self._extra_head_bytes)
+                        allowance = 12 * self._chunk_headers + 2 * self._chunk_completes + 8 * msg_delta
+                        if max(0, prev_framing + framing - allowance) > self.max_head_bytes:
+                            self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                                  "Request header fields too large.")
+                            return
+                    if not self._head_done and self._head_started and msg_delta > 0:
+                        # A pipelined message started in this chunk with incomplete headers: keep only its trailing
+                        # CR/LF bytes so a header terminator split across chunks still matches without leading-CRLF strip.
+                        i = len(data)
+                        while i > 0 and data[i - 1] in (10, 13):
+                            i -= 1
+                        self._head_tail = data[i:][-3:]
+                        self._head_bytes = max(self._head_bytes, self._parsed_head_bytes)
             else:
                 super().data_received(data)
 
         if is_httptools:
             def on_message_begin(self):
                 self._head_done = False
+                self._head_started = True
+                if self._msg_seq > self._packet_msg_seq:
+                    self._extra_head_bytes += 24
                 self._arm_head_timer()
                 super().on_message_begin()
 
             def on_url(self, url):
                 self._parsed_head_bytes += len(url)
+                if self._msg_seq > self._packet_msg_seq and not self._head_done:
+                    self._extra_head_bytes += len(url)
                 if self._parsed_head_bytes > self.max_head_bytes:
                     self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
                                           "Request header fields too large.")
@@ -680,7 +710,10 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                 super().on_url(url)
 
             def on_header(self, name, value):
-                self._parsed_head_bytes += len(name) + len(value) + 4
+                n = len(name) + len(value) + 4
+                self._parsed_head_bytes += n
+                if self._msg_seq > self._packet_msg_seq and not self._head_done:
+                    self._extra_head_bytes += n
                 if self._parsed_head_bytes > self.max_head_bytes:
                     self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
                                           "Request header fields too large.")
@@ -694,9 +727,19 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                 self._cancel_head_timer()
                 super().on_headers_complete()
 
+            def on_chunk_header(self):
+                self._chunk_headers += 1
+                if hasattr(super(), "on_chunk_header"):
+                    super().on_chunk_header()
+
             def on_body(self, body):
                 self._body_delta += len(body)
                 super().on_body(body)
+
+            def on_chunk_complete(self):
+                self._chunk_completes += 1
+                if hasattr(super(), "on_chunk_complete"):
+                    super().on_chunk_complete()
 
             def on_message_complete(self):
                 self._head_done = False

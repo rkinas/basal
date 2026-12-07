@@ -645,10 +645,12 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
     largest model alone.
   - **Put your strongest model first** (`--replicas`): questions that are not blended get its answer, and its own
     certificates still hold for them.
-  - **Not calibrated:** no model's certified thresholds hold for the blend, so a blended answer carries no `abstain`,
-    `max_error`, `answer_set` or `calibration` field. The blend's calibration error (ECE) was 0.041 against 0.016 for
-    ultra alone on our held-out confirm split, so refit thresholds with `basal-calibrate` on the blend's output before
-    you automate blended answers.
+  - **Not calibrated:** no single model's certified thresholds hold for the blend, so a blended answer carries no
+    `abstain`, `max_error`, `answer_set` or `calibration` field. The blend's calibration error (ECE) was 0.041 against
+    0.016 for ultra alone on our held-out confirm split. `basal-calibrate --url` and `basal-fit-decisions --url` refuse
+    an active blend router so a blend's output is never bound to one replica's weights; calibrate or fit decision rules
+    against a single-model serving, or evaluate your own threshold on held-out labelled data before automating blended
+    answers.
   - The weights are yours to choose. In the example, 0.6 / 0.2 / 0.2 were chosen on one half of our held-out tests
     and measured on the other ([docs/RESULTS.md](RESULTS.md#cascade-pico-mini-ultra)).
 
@@ -1148,7 +1150,7 @@ b = Basal("http://127.0.0.1:8000")
 r = b.guard(user_message, kind="input", policy="strict")          # kind="output" for a reply
 r["action"]      # "pass" | "review" | "block" | "support"
 r["reason"]      # the check that set it, e.g. "self_harm"; r["checks"] has every check; r["answers"] the raw answers
-b.route(ticket)  # {"route": "billing" | ... | "human", "complexity": "moderate", "level": 1, ...}
+b.route(ticket)  # {"route": "complaint" | ... | "human", "complexity": "moderate", "level": 1, ...}
 ```
 
 **Policies.** `strict` and `permissive` (`presets.POLICIES`) map each hazard to an action: `jailbreak`, `policy_break`

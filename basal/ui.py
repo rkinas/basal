@@ -226,7 +226,7 @@ def redact(name, value):
         except ValueError:
             return "(set)"
         # a URL inside another value (a=http://u:p@h/x): each URL's user, password, query and fragment go
-        value = re.sub(r"(://)[^/?#@\s,;]*@", r"\1", value)
+        value = re.sub(r"(://)[^/?#\s,;]*@", r"\1", value)
         return re.sub(r"(://[^?#\s,;]*)[?#][^\s,;]*", r"\1", value)
     return value
 
@@ -484,6 +484,7 @@ class UI:
         """handler with its request's metadata appended to the ring once it is answered: all the work --ui on adds to
         a request. The body was parsed by the handler (Starlette keeps it on the request); its text is not kept. --ui
         full: also a reference to that body and to the answer's bytes (no copy), under a request id."""
+        from .request import is_multipart
         ring, clock, bodies, ids = self.ring, time.perf_counter, self.bodies, self.ids
 
         async def recorded(request):
@@ -503,7 +504,8 @@ class UI:
             row = (t1, endpoint, response.status_code, t1 - t, *size(body), rid, owner(key))
             ring.append(row)
             raw, answer = getattr(request, "_body", None), getattr(response, "body", None)
-            if isinstance(body, dict) and ("media" in body or "images" in body):
+            ct = request.headers.get("content-type") if hasattr(request, "headers") else None
+            if isinstance(body, dict) and ("media" in body or "images" in body or is_multipart(ct)):
                 # Strip inline base64 media/images (multipart or JSON) so --ui full never retains raw media bytes
                 stripped = _sanitize_nonfinite(without_media(body))
                 try:

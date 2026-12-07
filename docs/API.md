@@ -140,10 +140,13 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     ([SERVING.md](SERVING.md#api-access));
   - **403** (`code` `FORBIDDEN`): `GET /v1/keys` without an admin key, or a request whose `Host` or `Origin` the
     server does not answer (`--allowed-hosts`, `--cors-origins`), refused before it is read;
-  - **408**: the request headers were not completed within 30 s, or the request body was not received in full within
-    `--body-timeout` seconds after its headers (60 s by default; `code` `REQUEST_TIMEOUT`);
+  - **408**: the request headers were not completed within 30 s (returned at the HTTP layer as `text/plain` with no JSON
+    body), or the request body was not received in full within `--body-timeout` seconds after its headers (60 s by
+    default; JSON with `code` `REQUEST_TIMEOUT`);
   - **413**: the body is larger than `--max-body-mb` (256 MiB by default; the largest media request, 8 items of 20 MB,
     is about 214 MB in base64), refused before it is read whole (`code` `PAYLOAD_TOO_LARGE`);
+  - **431**: the request line, headers or chunked framing/trailers exceed 64 KiB, rejected at the HTTP layer as
+    `text/plain` with no JSON body;
   - **503**: the GPU ran out of memory (CUDA, MPS or Metal). The server frees the failed request's memory, so a retry,
     later or on another server, may succeed. Also, with `code` `OVERLOADED` and `Retry-After: 1`, a request beyond
     `--max-requests` in flight (1,024 by default; those whose body is being read count too), refused before its body is
@@ -156,7 +159,8 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   - **499** (2.6): the client disconnected (a timeout, a closed connection) before its answer. The request is
     cancelled, so its work still waiting for the engine is dropped. Nobody reads this answer (the same body with
     every error format and on `/v1/decisions`); it shows in `--ui` and in the logs of a proxy in front of the server.
-  Every error body also has a `code`: `INVALID_REQUEST` (422), `UNAUTHORIZED` (401), `FORBIDDEN` (403),
+  Every JSON error body also has a `code` (the HTTP-layer 408 header-timeout and 431 header-size rejections return
+  `text/plain` with no JSON body): `INVALID_REQUEST` (422), `UNAUTHORIZED` (401), `FORBIDDEN` (403),
   `REQUEST_TIMEOUT` (408), `PAYLOAD_TOO_LARGE` (413), `OUT_OF_MEMORY`, `OVERLOADED` or `ENGINE_STALLED` (503; 3.0: an engine call stalled,
   `--stall-s`), `TIMEOUT` (504), `INTERNAL_ERROR` (500) or `CLIENT_DISCONNECTED` (499). The Python and TypeScript clients retry 429, 502, 503 and 504
   with jittered backoff, after the `Retry-After` the server sends, when they are given `retries`

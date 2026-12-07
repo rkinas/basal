@@ -1785,10 +1785,16 @@ def serving_fields(srv):
 
 def content_of(srv):
     """The served model folder's model_content_id, read the first time it is asked for (a few MiB per file), then kept;
-    None for a server without a model folder."""
+    None for a server without a model folder (or external_content_id for external-weights engines when a local GGUF is
+    known)."""
     if not hasattr(srv, "_model_content"):
         md = getattr(srv, "md", None)
-        srv._model_content = model_content_id(md, getattr(srv, "kind", None)) if md is not None else None
+        kind = getattr(srv, "kind", None)
+        mc = model_content_id(md, kind) if md is not None else None
+        if mc is None and kind in WEIGHTS_ELSEWHERE:
+            from .calibrate import external_content_id
+            mc = external_content_id(md, kind, getattr(srv, "gguf", None))
+        srv._model_content = mc
     return srv._model_content
 
 
@@ -2341,6 +2347,23 @@ def engine_family(engine):
     if s == "mlx.metal" or s.startswith("mlx.metal."):
         return s
     return head if head in ENGINE_FILES else "bf16"
+
+
+def _is_external_calibration(cal_data, cal_path=None):
+    """True when a calibration file was fitted for an external-weights engine (gguf, llamacpp, ollama)."""
+    if isinstance(cal_data, dict):
+        if engine_family(cal_data.get("engine")) in WEIGHTS_ELSEWHERE:
+            return True
+        fitted = cal_data.get("fitted_on")
+        if isinstance(fitted, dict) and isinstance(fitted.get("engine"), str) and fitted["engine"].strip():
+            fe = fitted["engine"].split()[0]
+            if engine_family(fe) in WEIGHTS_ELSEWHERE:
+                return True
+    if cal_path is not None:
+        name = Path(cal_path).name
+        if any(name.startswith(f"CALIBRATION.{e}.") for e in WEIGHTS_ELSEWHERE):
+            return True
+    return False
 
 
 def engine_mismatch(cal, kind, quant, preset=None, llama_graph=False, mlx_metal=False):
@@ -2989,10 +3012,18 @@ class Server:
         self.evidence = Evidence(md, model, self.tok, self.fmt,
                                  getattr(self.backend, "_launch", None) or getattr(self.backend, "lock", None)) if isinstance(model, torch.nn.Module) \
             and not self.adapter else None
-        self.md, self.kind = md, kind
+        self.md, self.kind, self.gguf = md, kind, getattr(a, "gguf", None)
+        ext_content = None
+        if kind in WEIGHTS_ELSEWHERE:
+            from .calibrate import external_content_id
+            ext_content = external_content_id(md, kind, self.gguf)
+            if ext_content is not None:
+                self._model_content = ext_content
         # GET /v1/models: the commit and model files served (basal-calibrate --url records them in fitted_on)
         self.revision, self.model_files = model_identity(a.model, md)[1], model_files_id(md, kind)
-        self.model_content = None if self.revision else model_content_id(md, kind)
+        self.model_content = ext_content if ext_content is not None else (
+            None if self.revision else model_content_id(md, kind)
+        )
         self.context = context_limit(md, self.backend)
         self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
                                                                 a.no_calibration, getattr(a, "vllm_preset", None),
@@ -3017,12 +3048,9 @@ class Server:
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
-        ext_content = None
-        if kind in ("gguf", "llamacpp", "ollama"):
-            from .calibrate import external_content_id
-            ext_content = external_content_id(md, kind, getattr(a, "gguf", None))
+        cal_content = ext_content if _is_external_calibration(self.cal, cal) else None
         # (and on another engine: the file's "engine", as basal-calibrate --keep-shipped checks it)
-        self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=ext_content)
+        self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=cal_content)
                              or engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
                                                 self.llama_graph, self.mlx_metal)) \
             if own and not a.no_calibration else None
@@ -3052,11 +3080,12 @@ class Server:
                                               "file's orders and layout)"), flush=True)
         # a file in the model's own folder fitted on another model (copied by basal-interpolate, or by hand): warned,
         # served as it is (--strict-calibration refuses it)
-        self.cal_foreign = foreign_calibration(self.cal, a.model, md, kind, content=ext_content) \
+        self.cal_foreign = foreign_calibration(self.cal, a.model, md, kind, content=cal_content) \
             if not own and not self.adapter and not a.no_calibration and self.cal else None
         # a dual model's file for its prefix reading (CALIBRATION[.<engine>].<layout>.json), in the model's own folder
         # too: the same check
-        self.cal_prefix_foreign = foreign_calibration(self.cal_prefix, a.model, md, kind, content=ext_content) \
+        prefix_content = ext_content if _is_external_calibration(self.cal_prefix, self.cal_prefix_file) else None
+        self.cal_prefix_foreign = foreign_calibration(self.cal_prefix, a.model, md, kind, content=prefix_content) \
             if self.cal_prefix and not self.adapter else None
         for attr, f, why in (("cal", cal, self.cal_foreign),
                              ("cal_prefix", self.cal_prefix_file, self.cal_prefix_foreign)):

@@ -94,7 +94,10 @@ averaged probabilities, and the confidence thresholds certified for a target err
 - **Checks at start-up.** A bucket that is not `"lo-hi"` with lo ≤ hi, or a file whose `"prompt"` differs from the
   model's format, stops the server before it accepts requests (a file without `"prompt"` is not checked).
 - **One file per engine.** The server loads `CALIBRATION.<engine>.json` when the model ships one for the serving
-  engine, else `CALIBRATION.json`: `<engine>` is `fp8` or `nvfp4` for the quantised CUDA modes, and `vllm`, `sglang`,
-  `mlx`, `ollama` or `llamacpp` for those engines (`--mode gguf` loads `CALIBRATION.json`).
+  engine, else `CALIBRATION.json`: `<engine>` is `fp8`, `nvfp4` or `int8` for the quantised CUDA modes,
+  `llamagraph` (or `llamagraph.<quant>`) for `--llama-graph on`, `mlx.metal` (or `mlx.metal.q8`) for
+  `--mlx-forward metal`, `vllm.<preset>` for a non-default `--vllm-preset` (falling back to `vllm`), and `vllm`,
+  `sglang`, `mlx`, `gguf`, `ollama`, `llamacpp` or `tpu` for those engines (`--mode gguf` loads `CALIBRATION.gguf.json`
+  when shipped, else `CALIBRATION.json`).
   `--calibration file.json` overrides the choice and
   `--no-calibration` serves the raw probabilities.

@@ -284,10 +284,10 @@ def allowed_hosts(bind, allowed=None, api_keys=None):
     and the loopback names; without it, the loopback names when the server is bound to a loopback host and has no
     --api-keys (a web page cannot then reach it through DNS rebinding), else no check (a server bound to the network
     is reached by name or address; one with --api-keys needs a key a page does not have)."""
-    own = {_host_of(bind)} if loopback(bind) else set()  # (127.0.0.2, x.localhost: the bind's own name, which a
+    own = {h} if loopback(bind) and (h := _host_of(bind)) else set()  # (127.0.0.2, x.localhost: the bind's own name, which a
     # request to it gives; it was refused)
     if allowed is not None:  # (an entry as a Host gives it: "basal.lan:8000", "[::1]" are their names)
-        names = [_host_of(h) for h in allowed.split(",") if h.strip()]
+        names = [n for h in allowed.split(",") if h.strip() and (n := _host_of(h))]
         return None if "*" in names else set(names) | set(LOOPBACK_NAMES) | own
     return set(LOOPBACK_NAMES) | own if loopback(bind) and not api_keys else None
 
@@ -331,7 +331,8 @@ def _same_origin(origin, host, scheme=None, names=()):
         default = ports[o.scheme.lower()]
         own = ports["https"] if (scheme or "").lower() == "https" else default
         name = o.hostname
-        return name is not None and (name == h.hostname or name.rstrip(".") in names) \
+        stripped = name.rstrip(".") if name else ""
+        return bool(stripped) and (name == h.hostname or stripped in names) \
             and (o.port or default) == (h.port or own)
     except ValueError:  # (a port that is no number)
         return False
@@ -362,7 +363,7 @@ def host_check(app, hosts, cors_origins=()):
         twice = [n.decode("latin1") for n in (b"host", b"origin") if sum(k == n for k, _ in raw) > 1]
         if twice:  # (this check read the last, the app the first: one request, two hosts)
             why = f"the request gives its {twice[0].title()} header more than once"
-        elif hosts is not None and (not host.strip() or _host_of(host) not in hosts):
+        elif hosts is not None and (not (h := _host_of(host)) or h not in hosts):
             why = f"Host {host!r} is not one this server answers (--allowed-hosts)"
         elif origin and not any_origin and (hosts is not None or scope["method"] not in SAFE_METHODS) \
                 and origin.rstrip("/").lower() not in origins \

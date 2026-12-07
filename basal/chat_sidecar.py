@@ -229,6 +229,10 @@ def _bad_media_val(value, key=None):
             for item in val:
                 stack.append((item, cur_key))
         elif isinstance(val, dict):
+            if cur_key and cur_key.endswith("_embeds"):
+                for v in val.values():
+                    stack.append((v, cur_key))
+                continue
             for k, v in val.items():
                 if not isinstance(k, str):
                     continue
@@ -551,21 +555,32 @@ class ChatSidecar:
             if content is None:
                 return error(err_msg or "the request body must be a JSON object", "invalid_request_error", 400)
             # (identity: the chunks are relayed as they come, so the chat server is asked not to compress them)
-            req = self.client().build_request("POST", _join_url(self.url, ROUTE), content=content,
-                                              headers={"accept": request.headers.get("accept", "*/*"),
-                                                       "accept-encoding": "identity",
-                                                       "content-type": "application/json", **self.auth()})
+            try:
+                accept = request.headers.get("accept", "*/*").encode("latin-1")
+                req = self.client().build_request("POST", _join_url(self.url, ROUTE), content=content,
+                                                  headers={"accept": accept,
+                                                           "accept-encoding": "identity",
+                                                           "content-type": "application/json", **self.auth()})
+            except (UnicodeError, httpx.LocalProtocolError):
+                return error("invalid request header", "invalid_request_error", 400)
             try:  # (until_disconnect: a client that leaves first cancels the call, which closes its connection)
                 upstream = await until_disconnect(request, self.client().send(req, stream=True),
                                                   discard=lambda r: r.aclose())
+            except httpx.LocalProtocolError:
+                return error("invalid request header", "invalid_request_error", 400)
             except httpx.HTTPError as e:
                 if self.proc is None and isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout)):
                     self.ready = False  # (a --chat-url that is down: not ready until its /health answers again)
                 return error(f"the chat server did not answer: {type(e).__name__}", "server_error", 502)
             if upstream is None:  # the client is gone
                 return JSONResponse(*CLIENT_GONE)
+            try:
+                resp = _Relay(upstream, self._done)
+            except Exception:
+                await upstream.aclose()
+                raise
             handed = True
-            return _Relay(upstream, self._done)
+            return resp
         finally:
             if not handed:
                 self._done()
@@ -583,7 +598,16 @@ class _Relay(StreamingResponse):
     the chat server's response is closed, which stops its generation, and the request's place is given back."""
 
     def __init__(self, upstream, done):
-        headers = {k: v for k, v in upstream.headers.items() if k.lower() in RELAYED_HEADERS}
+        headers = {}
+        for k, v in upstream.headers.items():
+            if k.lower() not in RELAYED_HEADERS:
+                continue
+            try:
+                k.encode("latin-1")
+                v.encode("latin-1")
+            except (UnicodeEncodeError, AttributeError):
+                continue
+            headers[k] = v
         super().__init__(upstream.aiter_raw(), status_code=upstream.status_code, headers=headers)
         self.upstream, self.done = upstream, done
 
