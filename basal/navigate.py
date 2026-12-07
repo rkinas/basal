@@ -298,6 +298,9 @@ class Navigator:
         if top or not chunk:
             raise SplitError(f"the last stage has {n} passages, more than split_at ({self.split_at}): lower keep or "
                              "per_page, or raise --split-at and basal-serve --rank-max-candidates")
+        if chunk > self.split_at:
+            raise SplitError(f"chunk ({chunk}) is more than split_at ({self.split_at}): lower chunk or raise "
+                             "--split-at and basal-serve --rank-max-candidates")
         out, cur, size = [], {}, 0
         for name, q in qs.items():
             cands = q["candidates"]

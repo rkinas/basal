@@ -524,9 +524,34 @@ def _set_path(obj, path, value):
     obj[last] = value
 
 
+_HWS = r"[\t \u00a0\u202f]"
 # digits with their separators: a space only before a digit, "." and "," only between digits ("1, 2" is two numbers)
-NUM = re.compile(r"[-+]?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*")
+NUM = re.compile(r"(?:[-+\u2212\u2013]" + _HWS + r"*)?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*")
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
+_LEADING_SIGN = re.compile(r"([-+\u2212\u2013])([\t \u00a0\u202f]*)\Z")
+
+
+def _with_leading_sign(state, s0, txt):
+    """If an unsigned numeric span sits right after a unary sign on the same line (e.g. "Temperatura: − 5 °C" when
+    the span is "5"), prepend the normalized sign; ignores binary subtraction ("10 - 5"), hyphenated codes ("FV-500"),
+    and list bullets ("- 5")."""
+    if not txt or txt[0] not in "0123456789.,":
+        return txt
+    line_start = state.rfind("\n", 0, s0) + 1
+    pre = state[line_start:s0]
+    m = _LEADING_SIGN.search(pre)
+    if not m:
+        return txt
+    ch, ws = m.group(1), m.group(2)
+    before = pre[:m.start()].rstrip("\t \u00a0\u202f")
+    if ws:
+        if not before and ch in ("-", "\u2013"):
+            return txt
+        if before and (before[-1].isdigit() or (ch != "\u2212" and (before[-1].isalnum() or before[-1] == "_"))):
+            return txt
+    elif m.start() > 0 and (pre[m.start() - 1].isalnum() or pre[m.start() - 1] == "_"):
+        return txt
+    return ("+" if ch == "+" else "-") + txt
 
 
 def ambiguous_separator(text, integer=False):
@@ -539,7 +564,7 @@ def ambiguous_separator(text, integer=False):
 
 def parse_number(text, integer=False, lang=None):
     """One numeric value in a source span, allowing units and validated thousands groups."""
-    text = (text or "").replace("\u2212", "-")
+    text = text or ""
     matches = NUM.finditer(text)
     match = next(matches, None)
     if match is None or next(matches, None) is not None:
@@ -547,8 +572,18 @@ def parse_number(text, integer=False, lang=None):
     if match.start() > 0 and (text[match.start() - 1].isalnum() or text[match.start() - 1] == "_"):
         return None
     raw = match.group().replace("\u00a0", " ").replace("\u202f", " ")
-    sign = raw[:1] if raw.startswith(("+", "-")) else ""
-    raw = raw.lstrip("+-")
+    sign = ""
+    if raw[:1] in "+-\u2212\u2013":
+        ch, rest = raw[0], raw[1:]
+        spaced = rest[:1] in " \t"
+        before = text[:match.start()].rstrip("\t \u00a0\u202f")
+        # a spaced ASCII/en-dash at line start ("- 5 sztuk") or after a word ("Cena – 500 zł") is not a unary sign
+        if spaced and ((not before and ch in ("-", "\u2013")) or (
+                before and (before[-1].isdigit() or (ch != "\u2212" and (before[-1].isalnum() or before[-1] == "_"))))):
+            raw = rest.lstrip(" \t")
+        else:
+            sign = "+" if ch == "+" else "-"
+            raw = rest.lstrip(" \t")
     point, comma = raw.rfind("."), raw.rfind(",")
     sep = "." if point > comma else ","
     split = max(point, comma)
@@ -774,10 +809,11 @@ def _item_value(name, x, j, k, kind, spec, cands, second, state, lang):
     f = {"value": txt, "text": txt, "start": s0, "end": e0, "span_probability": p_span, "confidence": p_span,
          "source": "span"}
     if kind in ("number", "integer"):
-        f["value"] = parse_number(txt, kind == "integer", lang)
+        num_txt = _with_leading_sign(state, s0, txt)
+        f["value"] = parse_number(num_txt, kind == "integer", lang)
         if f["value"] is None:
             f["error"] = f"not a {kind}"
-        elif ambiguous_separator(txt, kind == "integer"):
+        elif ambiguous_separator(num_txt, kind == "integer"):
             f["ambiguous_separator"] = True
     return f
 
@@ -915,10 +951,11 @@ def finish(out, body, plans, cal, second=None):
                             f.update(text=txt, start=s0, end=e0, line_probability=a["confidence"],
                                      span_probability=p_span, confidence=a["confidence"] * p_span)
                             if kind in ("number", "integer"):
-                                f["value"] = parse_number(txt, kind == "integer", p["lang"])
+                                num_txt = _with_leading_sign(state, s0, txt)
+                                f["value"] = parse_number(num_txt, kind == "integer", p["lang"])
                                 if f["value"] is None:
                                     f["error"] = f"not a {kind}"
-                                elif ambiguous_separator(txt, kind == "integer"):
+                                elif ambiguous_separator(num_txt, kind == "integer"):
                                     f["ambiguous_separator"] = True
                             else:
                                 f["value"] = txt

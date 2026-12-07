@@ -47,8 +47,9 @@ YEAR_BEFORE = re.compile(r"\d{4}(?:-\d{2}-\d{2})?\s+$")  # "2025 roku", "2025-03
 # "1,5 roku", "2.5 tygodnia", "1/2 roku", "pół roku", "półtora miesiąca": a fraction of the unit, not one (it was read
 # as + 1 rok / tydzień / miesiąc)
 FRACTION_BEFORE = re.compile(
-    r"(?:\d[.,/]\d+|[½¼¾]|(?<!\w)(?:[Pp]ół(?:tora|torej)?|[Ćć]wierć|[Tt]rzy\s+czwarte))\s+$"
+    r"(?:\d(?:[.,]|\s*/\s*)\d+|[½¼¾]|(?<!\w)(?:[Pp]ół(?:tora|torej)?|[Ćć]wierć|[Tt]rzy\s+czwarte))\s+$"
 )
+DUR_ORD_BEFORE = re.compile(r"(?:\d{4}-\d{2}-\d{2}|(?<!\d)(?!1\s+$)\d+\.?|\bdnia)\s+$", re.I)
 TEMU_AFTER = re.compile(r"\s+[Tt]emu\b")
 AGO = re.compile(r"\b(\d{1,3}) (dni|dzień) temu\b")
 TODAY = re.compile(r"\b(?:[Dd]ziś|[Dd]zisiaj)(?:\s+(?:jest|mamy|to))?(?:\s*[,:=(–—-])?\s*")
@@ -60,24 +61,41 @@ ZS = r"[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
 # without this, every group of a long run with no "zł" after it rescanned the run to its end (quadratic: 40 kB of
 # "111 " took 14 s).
 IN_RUN = r"(?!(?<=" + ZS + r"\d{3}" + ZS + r")\d{3})"  # (every pattern's groups: ZS)
-AMOUNT = re.compile(r"(?<![\d,.])\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})+(?:,\d{2})?"
+AMOUNT = re.compile(r"(?<![\d,.'’])\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})+(?:,\d{2})?"
                     r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?|\d+(?:,\d{2})?)" + ZS + r"zł\b")
-VAT = re.compile(r"(?<![\d,.])\b(23|8|5) ?%")
+VAT = re.compile(r"(?<![\d,.'’])\b(23|8|5) ?%")
+VAT_PCT = re.compile(r"(?<![\d,.'’])\b(\d{1,2}) ?%")
+VAT_SUPPORTED = frozenset({23, 8, 5})
 VAT_CTX = re.compile(r"\bVAT\b|\bpodat\w* od towarów")
+DISCOUNT_NEAR = re.compile(r"\b(?:rabat\w*|zniżk\w*|upust\w*)\b", re.I)
+VAT_AFTER_WORDS = frozenset({
+    "i", "usług", "wynosi", "wynosił", "wyniosła", "wyniósł", "to", "jest", "był", "była",
+    "w", "wysokości", "stawka", "stawki", "stawką", "stawce", "stawkę",
+    "podstawowa", "podstawowej", "podstawową", "obniżona", "obniżonej", "obniżoną",
+    "preferencyjna", "preferencyjnej", "preferencyjną", "zerowa", "zerowej",
+    "według", "wg", "o", "z", "ze", "na", "do", "dla", "od", "równy", "równa", "równą",
+    "oraz", "lub", "albo", "czy", "bądź", "wynoszący", "wynoszącą", "objęty", "objęta", "objęte",
+    "opodatkowany", "opodatkowana", "opodatkowane", "naliczony", "należny",
+})
+VAT_BEFORE_WORDS = frozenset({
+    "podatek", "podatku", "podatkiem", "stawka", "stawki", "stawką", "stawce",
+    "i", "oraz", "lub", "albo", "czy", "bądź",
+})
 
 # money arithmetic
 MAX_TOTAL, MAX_COMPARE, MAX_PLAIN, MAX_EURO = 12, 6, 3, 3
 AMT = IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})*(?:,\d{2})?"
-STATED = re.compile(r"(?<![\d,.])\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})+(?:,\d{2})?"
+STATED = re.compile(r"(?<![\d,.'’])\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})+(?:,\d{2})?"
                     r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?|\d+(?:,\d{2})?)" + ZS + r"?(?:zł|PLN)\b")
 # (a dot-thousands amount, 14.500 euro, is read whole as STATED reads one in zł; before, the group after its last dot
 # was read alone, 500 euro; a dot before 1, 2 or 4+ digits is no thousands separator, so 14.5 euro gives no amount)
-EURO_AMT = (r"(?<![\d,])(?<!\d\.)\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})*(?:,\d{1,2})?|\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?)"
+EURO_AMT = (r"(?<![\d,'’])(?<!\d\.)\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})*(?:,\d{1,2})?|\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?)"
             + ZS + r"?(?:euro\b|EUR\b|€)")
 EURO = re.compile(EURO_AMT)
 RATE = r"(\d{1,2},\d{2,4})" + ZS + r"?(?:zł|PLN)\b"
-RATE_ANY = re.compile(r"(?<![\d,])\b" + RATE)
-RATE_PER = re.compile(r"(?<![\d,])\b" + RATE + ZS + r"?(?:za|/)" + ZS + r"?(?:1" + ZS + r")?(?:euro\b|EUR\b|€)")
+RATE_ANY = re.compile(r"(?<![\d,'’])\b" + RATE)
+RATE_PER = re.compile(r"(?<![\d,'’])\b" + RATE + ZS + r"?(?:za|/)" + ZS + r"?(?:1" + ZS + r")?(?:euro\b|EUR\b|€)")
+RATE_OTHER = re.compile(ZS + r"?(?:\bza\b|/)" + ZS + r"?(?:\d+" + ZS + r"?)?(?!euro\b|EUR\b|€)(?:[^\W\d_]|[$£¥])", re.I)
 RATE_EQ = re.compile(r"\b1" + ZS + r"?(?:euro\b|EUR\b|€)" + ZS + r"?=" + ZS + r"?" + RATE)
 EURO_X_RATE = re.compile(EURO_AMT + ZS + r"?[×*]" + ZS + r"?" + RATE)
 KURS = re.compile(r"\b[Kk]urs(?:u|em|ie)?\b")
@@ -93,7 +111,10 @@ RATE_WORDS = frozenset({
 BOUND = re.compile(r"[.;!?](?=\s+[A-ZĄĆĘŁŃÓŚŹŻ„\"(])|\n")
 LABEL = re.compile(ZS + r"?\(?(netto|brutto)\b")
 BUDGET = re.compile(r"\b[Bb]udżet\w*")
-BUDGET_DELTA = re.compile(r"\b[Oo](?:\s+(?:kwotę|około|ok\.))?\s+\Z")
+BUDGET_DELTA = re.compile(r"\b[Oo](?:\s+(?:kwotę|sumę|około|ok\.|ponad|blisko|prawie))?\s+\Z")
+BUDGET_CHANGE = re.compile(r"\b(?:zwiększ|zmniejsz|powiększ|pomniejsz|przekrocz|zasil|obniż|podniesi|podwyższ)", re.I)
+BUDGET_TO = re.compile(r"\bdo(?:\s+(?:kwoty|sumy|wysokości|poziomu))?\s+\Z", re.I)
+POST_NEG = re.compile(r"\bnie\b", re.I)
 # (also capitalised, as a sentence starts: "Wykorzystano 3 000 zł." was skipped; the fact writes the verb in lower case)
 USED = re.compile(r"\b([Ww]ykorzystano|[Ww]ydano|[Ww]ydatkowano|[Zz]użyto|[Zz]aangażowano|[Rr]ozdysponowano)\b")
 NEG_BEFORE = re.compile(
@@ -101,18 +122,21 @@ NEG_BEFORE = re.compile(
     r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+){0,3}\s+\Z"
 )
 UNIT = r"(?:szt\.|sztuk[ia]?|usł\.|godz\.|kg|op\.|opak\.|kpl\.|os\.)"
-PRODUCT = re.compile(r"(?<![\d,])(?<!\d" + ZS + r")(?<!\d\.)\b(\d{1,4})" + ZS + r"?(?:" + UNIT + ZS + r"?)?×" + ZS + r"?(?=\d)")
-TIER = re.compile(r"(?<![\d,])(?<!\d\.)\b(" + AMT + r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?) zł(?: netto| brutto)?(?: za (?:sztukę|szt\.))?(?: przy (?:zamówieniu|zakupie))?"
+PRODUCT = re.compile(r"(?<![\d,'’])(?<!\d" + ZS + r")(?<!\d\.)\b(\d{1,4})" + ZS + r"?(?:" + UNIT + ZS + r"?)?×" + ZS + r"?(?=\d)")
+TIER = re.compile(r"(?<![\d,'’])(?<!\d\.)\b(" + AMT + r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?) zł(?: netto| brutto)?(?: za (?:sztukę|szt\.))?(?: przy (?:zamówieniu|zakupie))?"
                   r" (poniżej|do|od|powyżej|co najmniej|min\.) (\d{1,5})"
                   r"(?: do (\d{1,5})|" + ZS + r"?[–-]" + ZS + r"?(\d{1,5}))? (?:szt\.|sztuk)")
-QTY = re.compile(r"(?<![\d,])(?<!\d" + ZS + r")(?<!\d\.)\b(\d{1,5})" + ZS + r"(?:szt\.|sztuk[ia]?\b)")
+QTY = re.compile(r"(?<![\d,'’])(?<!\d" + ZS + r")(?<!\d\.)\b(\d{1,5})" + ZS + r"(?:szt\.|sztuk[ia]?\b)")
 QTY_PRE = ("poniżej ", "od ", "do ", "powyżej ", "najmniej ", "min. ", "–", "-")
 EQ_NEXT = re.compile(r"\s*=")  # "1 EUR =": the euro of a rate
 TIMES_NEXT = re.compile(ZS + r"?×")  # "5 szt. × 12,00 zł": a product line, not the ordered quantity
 FEE = re.compile(r"\b(?:[Dd]ostawa|[Ww]ysyłka|[Tt]ransport|[Pp]rzesyłka|[Kk]oszty? (?:dostawy|wysyłki|transportu|przesyłki))\b")
-# the end of a number that the digits right after it continue: "2." or "1," (dot thousands or a decimal part), or
-# space-separated groups ("2 ", "1 000 "), which a group of exactly three digits continues
-NUM_TAIL = re.compile(r"(?:\d[.,]|(?<![\d.,])\d{1,3}(?:" + ZS + r"\d{3})*" + ZS + r")\Z")
+FEE_FREE_BEFORE = re.compile(r"\b(?:darmow\w*|bezpłatn\w*|nieodpłatn\w*|gratis)\b", re.I)
+FEE_SKIP_BETWEEN = re.compile(r"\b(?:gratis|darmow\w*|bezpłatn\w*|nieodpłatn\w*|nie|od|powyżej|poniżej|przy)\b", re.I)
+# the end of a number that the digits right after it continue: "2." or "1," (dot thousands or a decimal part),
+# a fraction denominator ("1/"), an apostrophe group ("2'"), or space-separated groups ("2 ", "1 000 "), which a
+# group of exactly three digits continues
+NUM_TAIL = re.compile(r"(?:\d[.,'’]|\d\s*/\s*|(?<![\d.,'’])\d{1,3}(?:" + ZS + r"\d{3})*" + ZS + r")\Z")
 
 
 # a minus right before an amount's digits, after a space, a tab, an opening bracket or quote, a colon or "="
@@ -127,10 +151,10 @@ def _signed(text, a, v):
 
 
 def _continues(text, a, digits):
-    """Whether the digits at text[a:] are the last group or the decimal part of a longer number ("2.500 dni",
-    "2 500 dni", "1,5 dnia"): the count is not those digits alone."""
+    """Whether the digits at text[a:] are the last group, decimal part or denominator of a longer number ("2.500 dni",
+    "2 500 dni", "1,5 dnia", "1/2 dnia", "2'500 dni"): the count is not those digits alone."""
     t = NUM_TAIL.search(text, max(0, a - 48), a)
-    return t is not None and (t.group().endswith((".", ",")) or len(digits) == 3)
+    return t is not None and (t.group().rstrip().endswith((".", ",", "/", "'", "’")) or len(digits) == 3)
 
 
 def _easter(y):
@@ -147,22 +171,24 @@ def _easter(y):
 
 
 def holidays(y):
-    """Statutory days off in Poland (ustawa z 18 stycznia 1951 r.; 3 May from 1990, 15 August outside 1961-1988,
-    11 November from 1989, 6 January from 2011, 12 November 2018 once by the act of 9 November 2018, 24 December from
-    2025)."""
+    """Statutory days off in Poland (ustawa z 18 stycznia 1951 r.; 22 July 1945-1989, 3 May from 1990, 15 August
+    outside 1961-1988, 11 November from 1989, 6 January up to 1960 and from 2011, 12 November 2018 once by the act of
+    9 November 2018, 24 December from 2025)."""
     e = _easter(y)
     h = {date(y, 1, 1): "Nowy Rok", e: "Wielkanoc",
          e + timedelta(days=1): "Poniedziałek Wielkanocny", date(y, 5, 1): "Święto Pracy",
          e + timedelta(days=49): "Zielone Świątki", e + timedelta(days=60): "Boże Ciało",
          date(y, 11, 1): "Wszystkich Świętych",
          date(y, 12, 25): "Boże Narodzenie", date(y, 12, 26): "drugi dzień Bożego Narodzenia"}
+    if 1945 <= y <= 1989:
+        h[date(y, 7, 22)] = "Narodowe Święto Odrodzenia Polski"
     if y >= 1990:
         h[date(y, 5, 3)] = "Święto Konstytucji 3 Maja"
     if not (1961 <= y <= 1988):
         h[date(y, 8, 15)] = "Wniebowzięcie NMP"
     if y >= 1989:
         h[date(y, 11, 11)] = "Święto Niepodległości"
-    if y >= 2011:  # (a day off again from 2011; it was reported for every year)
+    if y <= 1960 or y >= 2011:
         h[date(y, 1, 6)] = "Trzech Króli"
     if y == 2018:
         h[date(2018, 11, 12)] = "setna rocznica odzyskania niepodległości"
@@ -216,12 +242,15 @@ def _durations(text):
         if _continues(text, m.start(1), m.group(1)):  # (2.500 dni was read as 500 dni)
             continue
         n, u = int(m.group(1)), m.group(2)
+        if u in ("dnia", "dzień", "tydzień", "miesiąc", "rok") and n != 1:
+            continue
         unit = "d" if u.startswith("d") else "w" if u.startswith("ty") else "m" if u.startswith("mie") else "y"
         if not TEMU_AFTER.match(text, m.end()):
             out.setdefault((n, unit))
     for m in DUR_WORD.finditer(text):  # "w terminie tygodnia", "miesiąca", "roku" = 1 unit
         before = text[max(0, m.start() - 24):m.start()]
-        if YEAR_BEFORE.search(before) or FRACTION_BEFORE.search(before) or TEMU_AFTER.match(text, m.end()):
+        if (YEAR_BEFORE.search(before) or DUR_ORD_BEFORE.search(before)
+                or FRACTION_BEFORE.search(before) or TEMU_AFTER.match(text, m.end())):
             continue
         out.setdefault((1, {"ty": "w", "mi": "m", "ro": "y"}[m.group(1)[:2]]))
     return list(out)[:MAX_DURATIONS]
@@ -292,9 +321,9 @@ def _rates(text):
     rates = []
     for m in KURS.finditer(text):
         w = _cut(text, m.end(), 160)
-        for r in RATE_ANY.finditer(w):
-            if _is_rate_between(w[:r.start(1)]):
-                rates.append((m.end() + r.start(1), r.group(1)))
+        r = next(RATE_ANY.finditer(w), None)
+        if r and _is_rate_between(w[:r.start(1)]) and not RATE_OTHER.match(text, m.end() + r.end()):
+            rates.append((m.end() + r.start(1), r.group(1)))
     for rx in (RATE_PER, RATE_EQ):
         rates += [(m.start(1), m.group(1)) for m in rx.finditer(text)]
     explicit = {m.start(1): (m.start(2), m.group(2)) for m in EURO_X_RATE.finditer(text)}
@@ -304,22 +333,71 @@ def _rates(text):
     return rates, {k: v for k, v in explicit.items() if v in kept}
 
 
+def _is_vat_after(between):
+    if len(between) > 50 or ";" in between:
+        return False
+    s = re.sub(r"(?<![\d,.'’])\b\d{1,2} ?%(?:\s*,)?", " ", between)
+    if "," in s:
+        return False
+    return all(w in VAT_AFTER_WORDS for w in re.findall(r"\w+", s.lower()))
+
+
+def _is_vat_before(between):
+    if len(between) > 30 or ";" in between:
+        return False
+    s = re.sub(r"(?:,\s*)?(?<![\d,.'’])\b\d{1,2} ?%", " ", between)
+    if "," in s or ("(" in s and s.strip() != "("):
+        return False
+    return all(w in VAT_BEFORE_WORDS for w in re.findall(r"\w+", s.lower()))
+
+
 def _vat_rates(text):
-    """The VAT rates a text states: 23, 8 or 5% (not a decimal like 13,5%) with "VAT" or "podatek od towarów (i usług)"
-    in the same sentence; "5% wartości przedmiotu sporu" or "stopa referencyjna 5%" is not a VAT rate."""
+    """The VAT rates a text states: 23, 8 or 5% (not a decimal like 13,5%) directly associated with "VAT" or
+    "podatek od towarów (i usług)" in the same sentence, excluding discount percentages (rabat, zniżka, upust) and
+    suppressing calculation when an unsupported VAT rate (e.g. 0%) is stated."""
+    ctx = [(m.start(), m.end()) for m in VAT_CTX.finditer(text)]
+    if not ctx:
+        return set()
     bounds = [m.start() for m in BOUND.finditer(text)]
-    ctx = [(m.start(), m.end()) for m in VAT_CTX.finditer(text)]  # (they cannot overlap: these are all of them)
-    has = {}  # sentence -> it names VAT (a context match lies inside it)
-    out = set()
-    for m in VAT.finditer(text):
+    found = set()
+    prev_end = 0
+    for m in VAT_PCT.finditer(text):
+        rate = int(m.group(1))
+        if rate > 30:
+            prev_end = m.end()
+            continue
         i = bisect_left(bounds, m.start())
-        if i not in has:
-            a, b = bounds[i - 1] + 1 if i else 0, bounds[i] if i < len(bounds) else len(text)
-            j = bisect_left(ctx, (a,))
-            has[i] = j < len(ctx) and ctx[j][1] <= b
-        if has[i]:
-            out.add(int(m.group(1)))
-    return out
+        a = bounds[i - 1] + 1 if i else 0
+        b = bounds[i] if i < len(bounds) else len(text)
+        j = bisect_left(ctx, (m.start(),))
+        prev_ctx = ctx[j - 1] if j > 0 and ctx[j - 1][0] >= a else None
+        next_ctx = ctx[j] if j < len(ctx) and ctx[j][1] <= b else None
+        if prev_ctx is None and next_ctx is None:
+            prev_end = m.end()
+            continue
+        # exclude percentages labelled as discounts in their own local clause
+        pre_lo = max(a, m.start() - 32, prev_end, prev_ctx[1] if prev_ctx else 0)
+        pre_seg = text[pre_lo:m.start()]
+        for sep in (",", ";", "("):
+            p = pre_seg.rfind(sep)
+            if p >= 0:
+                pre_seg = pre_seg[p + 1:]
+        post_hi = min(b, m.end() + 20, next_ctx[0] if next_ctx else b)
+        post_seg = text[m.end():post_hi]
+        for sep in (",", ";", ")", "."):
+            p = post_seg.find(sep)
+            if p >= 0:
+                post_seg = post_seg[:p]
+        if DISCOUNT_NEAR.search(pre_seg) or DISCOUNT_NEAR.search(post_seg):
+            prev_end = m.end()
+            continue
+        if ((prev_ctx is not None and _is_vat_after(text[prev_ctx[1]:m.start()]))
+                or (next_ctx is not None and _is_vat_before(text[m.end():next_ctx[0]]))):
+            found.add(rate)
+        prev_end = m.end()
+    if not found or not (found <= VAT_SUPPORTED):
+        return set()
+    return found
 
 
 def _money(text, covered):
@@ -384,22 +462,40 @@ def _money(text, covered):
                 a["use"] = "alias"
         refs.append(c)
 
-    # 2. budget minus spending
-    m = BUDGET.search(text)
-    b = first_free(m.end(), 80) if m else None
-    if b:
+    # 2. budget minus spending (each budget declaration scoped up to the next declaration)
+    all_spends = list(USED.finditer(text))
+    spend_starts = [u.start() for u in all_spends]
+    decls = []
+    for m in BUDGET.finditer(text):
+        b = first_free(m.end(), 80)
+        if not b or (decls and decls[-1][1] is b):
+            continue
+        j = bisect_left(spend_starts, m.end())
+        if j < len(spend_starts) and spend_starts[j] < b["s"]:
+            continue  # reference like "z budżetu wydano ..." rather than a budget declaration
+        decls.append((m, b))
+    for idx, (m, b) in enumerate(decls):
+        if b["use"] is not None:
+            continue
+        scope_lo = 0 if idx == 0 else m.start()
+        scope_hi = decls[idx + 1][0].start() if idx + 1 < len(decls) else len(text)
+        if b["s"] >= scope_hi:
+            continue
         used, taken = [], set()
-        spends, sb = list(USED.finditer(text)), sent(b["s"])
+        spends = all_spends[bisect_left(spend_starts, scope_lo):bisect_left(spend_starts, scope_hi)]
+        sb = sent(b["s"])
         in_win = [u for u in spends if sent(u.start()) in (sb, sb + 1)]
-        sb_end = bounds[sb] if sb < len(bounds) else len(text)
+        sb_end = min(bounds[sb] if sb < len(bounds) else len(text), scope_hi)
         first_u_in_sb = next((u.start() for u in in_win if sent(u.start()) == sb and u.start() >= m.end()), sb_end)
         b_clause_free = sum(1 for i in range(bisect_left(starts, m.end()), bisect_left(starts, first_u_in_sb))
                             if st[i]["use"] is None)
-        # No remainder when the budget clause holds more than one amount, the budget amount is a delta ("zwiększono o"),
-        # a spending verb in the window is negated ("nie wydano"), a spending clause holds more than one amount
-        # (e.g. coordinated expenses), or a spending appears in the sentence right after the window.
-        bad = (b_clause_free != 1 or BUDGET_DELTA.search(text, m.end(), b["s"]) is not None
-               or any(sent(u.start()) == sb + 2 for u in spends))
+        is_delta = (BUDGET_DELTA.search(text, m.end(), b["s"]) is not None
+                    or (BUDGET_CHANGE.search(text, m.end(), b["s"]) is not None
+                        and BUDGET_TO.search(text, m.end(), b["s"]) is None))
+        # No remainder when the budget clause holds more than one amount, the budget amount is a delta, a spending verb
+        # falls outside the budget's two-sentence window, is negated before or after, holds more than one amount, or
+        # fails to bind a distinct unconsumed amount in its own clause.
+        bad = b_clause_free != 1 or is_delta or any(sent(u.start()) not in (sb, sb + 1) for u in spends)
         if not bad:
             for k_u, u in enumerate(in_win):
                 su = sent(u.start())
@@ -407,7 +503,7 @@ def _money(text, covered):
                 if NEG_BEFORE.search(text[pre_start:u.start()]):
                     bad = True
                     break
-                u_sent_end = bounds[su] if su < len(bounds) else len(text)
+                u_sent_end = min(bounds[su] if su < len(bounds) else len(text), scope_hi)
                 next_u_start = (in_win[k_u + 1].start()
                                 if k_u + 1 < len(in_win) and sent(in_win[k_u + 1].start()) == su else u_sent_end)
                 u_free = sum(1 for i in range(bisect_left(starts, u.end()), bisect_left(starts, next_u_start))
@@ -415,10 +511,12 @@ def _money(text, covered):
                 if u_free > 1:
                     bad = True
                     break
-                x = first_free(u.end(), 40)
-                if x and x is not b and x["s"] not in taken:
-                    used.append((u.group(1).lower(), x))
-                    taken.add(x["s"])
+                x = first_free(u.end(), max(0, min(40, next_u_start - u.end())))
+                if not (x and x is not b and x["s"] not in taken) or POST_NEG.search(text, u.end(), x["s"]):
+                    bad = True
+                    break
+                used.append((u.group(1).lower(), x))
+                taken.add(x["s"])
         if used and not bad:
             r = b["v"] - sum(x["v"] for _, x in used)
             calc.append(f"budżet {_pl_amount(b['v'])} − " + " − ".join(f"{w} {_pl_amount(x['v'])}" for w, x in used)
@@ -434,7 +532,6 @@ def _money(text, covered):
         if a and a["use"] is None and int(m.group(1)) > 0:
             lists.setdefault(sent(m.start()), []).append((int(m.group(1)), a))
     for items in list(lists.values())[:2]:
-        items = items[:5]
         labs = {a["lab"] for _, a in items}
         lab = labs.pop() if len(labs) == 1 else None
         if len(items) == 1 and items[0][0] == 1:  # "1 szt. × P": the price is the total
@@ -442,8 +539,8 @@ def _money(text, covered):
             subjects.append((items[0][1]["v"], lab, items[0][1]))
             continue
         tots = []
-        for n, a in items:
-            if n > 1:
+        for idx, (n, a) in enumerate(items):
+            if n > 1 and idx < 5:
                 calc.append(f"{n} × {_pl_amount(a['v'])} = {_pl_amount(n * a['v'])}")
             tots.append(n * a["v"])
             a["use"] = "op"
@@ -492,6 +589,11 @@ def _money(text, covered):
         for m in FEE.finditer(text):
             f = first_free(m.end(), 30)
             if f:
+                sm = sent(m.start())
+                sent_start = bounds[sm - 1] + 1 if sm > 0 else 0
+                if (FEE_FREE_BEFORE.search(text, max(sent_start, m.start() - 32), m.start())
+                        or FEE_SKIP_BETWEEN.search(text, m.end(), f["s"])):
+                    continue
                 t = subjects[0][0]
                 calc.append(f"{_pl_amount(t)} + {_pl_amount(f['v'])} = {_pl_amount(t + f['v'])}")
                 f["use"] = "op"
@@ -574,7 +676,8 @@ def facts(text):
             break
     if today is not None:
         for n in list(dict.fromkeys(int(g.group(1)) for g in AGO.finditer(text)
-                                    if not _continues(text, g.start(1), g.group(1))))[:MAX_DURATIONS]:
+                                    if not _continues(text, g.start(1), g.group(1))
+                                    and not (g.group(2) == "dzień" and int(g.group(1)) != 1)))[:MAX_DURATIONS]:
             try:
                 before = today - timedelta(days=n)
             except OverflowError:  # before year 1: no fact rather than an HTTP 500

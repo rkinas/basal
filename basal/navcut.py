@@ -79,7 +79,13 @@ def read_labels(path, tree):
                 query = rec.get("query")
                 if not isinstance(query, str) or not query:
                     raise CutoffError(f"{path}:{n}: a label needs a \"query\" (or \"turns\")")
-            given = [("pages", x) for x in rec.get("pages") or ()] + [("passages", x) for x in rec.get("passages") or ()]
+            given = []
+            for field in ("pages", "passages"):
+                val = rec.get(field)
+                if val is not None:
+                    if not isinstance(val, list) or not all(isinstance(x, str) for x in val):
+                        raise CutoffError(f'{path}:{n}: "{field}" must be a list of node ids')
+                    given += [(field, x) for x in val]
             if not given:
                 raise CutoffError(f"{path}:{n}: a label needs \"pages\" or \"passages\" (the pages with the answer)")
             gold = set()

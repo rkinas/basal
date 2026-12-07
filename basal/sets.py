@@ -91,6 +91,22 @@ def _alone(probs, key, objective):
     return float(expected_scores([probs[key]] + rest, objective)[1])
 
 
+def _exact_log_score(probs, selected):
+    """Log-likelihood log P(Y == selected) for objective == 'exact': -inf if any factor is 0, else exact sum."""
+    terms = []
+    for k, v in probs.items():
+        p = min(max(float(v), 0.0), 1.0)
+        if k in selected:
+            if p == 0.0:
+                return -math.inf
+            terms.append(math.log(p))
+        else:
+            if p == 1.0:
+                return -math.inf
+            terms.append(math.log1p(-p))
+    return math.fsum(terms)
+
+
 def select(probs, objective="threshold", threshold=0.5, min=None, max=None, exclusive=(), fallback=None,
            fallback_threshold=None):
     """probs: {key: P(label applies)} -> (selected keys, expected score or None for threshold, constraints applied or
@@ -131,22 +147,34 @@ def select(probs, objective="threshold", threshold=0.5, min=None, max=None, excl
         lo = builtins.min(int(min or 0), n)
         hi = n if max is None else int(builtins.min(max, n))
         p = [probs[k] for k in order]
-        # the constrained labels sit outside every prefix: the scores of k = 0..n are those of the normal sets
-        scores = expected_scores(p + [probs[e] for e in excl], objective)
         if objective == "exact":
             best = int(np.clip(sum(x >= 0.5 for x in p), lo, hi))
+            sel = order[:best]
+            best_log = _exact_log_score(probs, set(sel))
+            if one_ok:
+                for e in alone:
+                    s_log = _exact_log_score(probs, {e})
+                    if s_log > best_log:
+                        sel, best_log, chosen = [e], s_log, "exclusive"
+                if fallback is not None and not sel:
+                    s_log = _exact_log_score(probs, {fallback})
+                    if (s_log > best_log) if fallback_threshold is None else probs[fallback] >= fallback_threshold:
+                        sel, best_log, chosen = [fallback], s_log, "fallback"
+            score = math.exp(best_log)
         else:
+            # the constrained labels sit outside every prefix: the scores of k = 0..n are those of the normal sets
+            scores = expected_scores(p + [probs[e] for e in excl], objective)
             best = lo + int(np.argmax(scores[lo: hi + 1]))
-        sel, score = order[:best], float(scores[best])
-        if one_ok:
-            for e in alone:
-                s = _alone(probs, e, objective)
-                if s > score:
-                    sel, score, chosen = [e], s, "exclusive"
-            if fallback is not None and not sel:
-                s = _alone(probs, fallback, objective)
-                if (s > score) if fallback_threshold is None else probs[fallback] >= fallback_threshold:
-                    sel, score, chosen = [fallback], s, "fallback"
+            sel, score = order[:best], float(scores[best])
+            if one_ok:
+                for e in alone:
+                    s = _alone(probs, e, objective)
+                    if s > score:
+                        sel, score, chosen = [e], s, "exclusive"
+                if fallback is not None and not sel:
+                    s = _alone(probs, fallback, objective)
+                    if (s > score) if fallback_threshold is None else probs[fallback] >= fallback_threshold:
+                        sel, score, chosen = [fallback], s, "fallback"
     if not excl:
         return sel, score, None
     applied = dict(exclusive=alone, fallback=fallback, chosen=chosen if sel else "empty")
@@ -160,21 +188,24 @@ def validate(name, objective, keys, threshold=None, min=None, max=None, exclusiv
              fallback_threshold=None):
     """Request checks (the threshold objective keeps the 1.5 handling of min / max)."""
     n = len(keys)
-    # min counts the labels selected together: an exclusive or fallback label is only ever selected alone, so a min
-    # above the others was answered with fewer labels (two labels, one exclusive, min 2: one label)
-    together = n - len(set(exclusive or ()) | ({fallback} if fallback is not None else set()))
     if objective not in OBJECTIVES:
         raise ValueError(f"question {name!r}: objective must be one of {list(OBJECTIVES)}, got {objective!r}")
     if objective in ("iou", "f1") and n > 256:  # (expected_scores; refused after the engine's run before)
         raise ValueError(f"question {name!r}: objective {objective!r} takes at most 256 labels, got {n}")
     if exclusive is not None:
-        if not isinstance(exclusive, list) or not all(isinstance(e, str) for e in exclusive):
+        if not isinstance(exclusive, list) or not all(isinstance(e, (str, int, float, bool)) or e is None for e in exclusive):
             raise ValueError(f"question {name!r}: exclusive must be a list of label keys")
         bad = [e for e in exclusive if e not in keys]
         if bad:
             raise ValueError(f"question {name!r}: exclusive labels {bad} are not among the criteria")
-    if fallback is not None and fallback not in keys:
-        raise ValueError(f"question {name!r}: fallback {fallback!r} is not among the criteria")
+    if fallback is not None:
+        if not isinstance(fallback, (str, int, float, bool)):
+            raise ValueError(f"question {name!r}: fallback must be a label key, got {fallback!r}")
+        if fallback not in keys:
+            raise ValueError(f"question {name!r}: fallback {fallback!r} is not among the criteria")
+    # min counts the labels selected together: an exclusive or fallback label is only ever selected alone, so a min
+    # above the others was answered with fewer labels (two labels, one exclusive, min 2: one label)
+    together = n - len(set(exclusive or ()) | ({fallback} if fallback is not None else set()))
     if fallback_threshold is not None:
         if fallback is None:
             raise ValueError(f"question {name!r}: fallback_threshold needs a fallback label")

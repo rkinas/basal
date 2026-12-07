@@ -75,7 +75,7 @@ def _raw(data, n):
         raise ValueError(f"media {n}: data is not valid base64") from None
 
 
-ANIMATED = {"GIF", "PNG", "WEBP", "TIFF"}  # formats whose second frame means an animation or several pages
+ANIMATED = {"GIF", "PNG", "WEBP", "TIFF", "AVIF", "HEIF"}  # formats whose second frame means an animation or several pages
 TURNS = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE", 6: "ROTATE_270", 7: "TRANSVERSE",
          8: "ROTATE_90"}  # EXIF Orientation -> PIL.Image.Transpose, as ImageOps.exif_transpose turns an image
 
@@ -90,6 +90,8 @@ def _high_byte(im):
     t = im.info.get("transparency")
     if isinstance(t, int):
         out = Image.merge("LA", (out, Image.fromarray(np.where(a == t, 0, 255).astype(np.uint8), "L")))
+    if "exif" in im.info:
+        out.info["exif"] = im.info["exif"]
     return out
 
 
