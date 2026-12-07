@@ -183,14 +183,14 @@ def _prob(x):
 
 
 def _level(ans):
-    """The most probable level of a score answer (0 = the first), None when its probabilities are not a non-empty
-    {level index: probability} map."""
+    """The most probable level of a score answer (0 = the first; ties pick the lowest level), None when its
+    probabilities are not a non-empty {level index: probability} map."""
     probs = ans.get("probabilities")
     if not isinstance(probs, dict) or not probs:
         return None
     if any(_prob(v) is None or not (str(k).isascii() and str(k).isdigit()) for k, v in probs.items()):
         return None
-    return int(max(probs, key=probs.get))
+    return int(min(probs, key=lambda k: (-float(probs[k]), int(k))))
 
 
 def battery(kind):

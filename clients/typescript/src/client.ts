@@ -295,8 +295,36 @@ function checkUrl(url: string): void {
   } catch {
     u = undefined;
   }
-  if (!u || (u.protocol !== "http:" && u.protocol !== "https:"))
-    throw new TypeError(`url: ${JSON.stringify(url)} is not an http:// or https:// URL (e.g. http://127.0.0.1:8000)`);
+  if (u && (u.username || u.password))
+    throw new TypeError("url: embedded credentials are not allowed; pass apiKey or headers instead");
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) {
+    const safe = url.replace(/(^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#\s]*@/, "$1");
+    throw new TypeError(`url: ${JSON.stringify(safe)} is not an http:// or https:// URL (e.g. http://127.0.0.1:8000)`);
+  }
+}
+
+const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+function checkHeaders(headers: Record<string, string>): void {
+  const entries = Object.entries(headers);
+  for (const [k, v] of entries) {
+    if (!HEADER_NAME.test(k)) throw new TypeError(`headers: invalid header name ${JSON.stringify(k)}`);
+    if (/[\r\n\0]/.test(v) || /[^\x00-\xff]/.test(v))
+      throw new TypeError(`headers: invalid value for header ${JSON.stringify(k)}`);
+  }
+  if (typeof Headers !== "undefined") {
+    try {
+      new Headers(entries);
+    } catch (e) {
+      throw new TypeError("headers: invalid header", { cause: e });
+    }
+  }
+}
+
+function withoutContentType(headers: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = Object.create(null);
+  for (const [k, v] of Object.entries(headers)) if (k !== "content-type") out[k] = v;
+  return out;
 }
 
 /** C: the options the client was made with, as written (`new Basal({ failOpen })`): with a failOpen function the
@@ -329,10 +357,19 @@ export class Basal<C extends BasalOptions = {}> {
     // names in lower case, as fetch's Headers keeps them: a "Content-Type" or "Authorization" given in another case
     // replaces the client's own instead of being sent next to it ("application/json, application/json"); sent with a
     // JSON body only (attempt)
-    this.headers = { "content-type": "application/json" };
-    for (const [k, v] of Object.entries(options.headers ?? {})) this.headers[k.toLowerCase()] = v;
-    if (options.apiKey) this.headers["authorization"] = `Bearer ${options.apiKey}`;
-    new Headers(this.headers);
+    this.headers = Object.create(null) as Record<string, string>;
+    this.headers["content-type"] = "application/json";
+    for (const [k, v] of Object.entries(options.headers ?? {})) this.headers[k.toLowerCase()] = String(v);
+    if (options.apiKey !== undefined && options.apiKey !== "") {
+      if (typeof options.apiKey !== "string") throw new TypeError("apiKey: must be a string");
+      const key = options.apiKey.trim();
+      if (key) {
+        if (/[\r\n\0]/.test(key) || /[^\x00-\xff]/.test(key))
+          throw new TypeError("apiKey: invalid header value");
+        this.headers["authorization"] = `Bearer ${key}`;
+      }
+    }
+    checkHeaders(this.headers);
     // called as a plain function, never as a method of this client: the native fetch of browsers and Cloudflare
     // Workers throws "Illegal invocation" when its `this` is another object
     const given = options.fetch;
@@ -383,9 +420,7 @@ export class Basal<C extends BasalOptions = {}> {
     try {  // the body too: it can stall or break after the headers came
       r = await this.fetchImpl(`${this.origin}${path}`, {
         method,
-        headers: ownType
-          ? this.headers
-          : Object.fromEntries(Object.entries(this.headers).filter(([k]) => k.toLowerCase() !== "content-type")),
+        headers: ownType ? this.headers : withoutContentType(this.headers),
         body: body instanceof Multipart ? body.form() : body,
         signal: sig,
         // never followed: fetch's default re-sent the state and the key (Authorization, x-api-key) to wherever a 307
@@ -446,12 +481,15 @@ export class Basal<C extends BasalOptions = {}> {
     try {
       const res = await this.request(state, questions, call);
       if (questions && typeof questions === "object" && !Array.isArray(questions)) {
-        const missing = Object.keys(questions).filter((k) => !hasOwn(res.answers, k));
+        const missing = Object.keys(questions).filter(
+          (k) => (questions as Record<string, unknown>)[k] !== undefined && !hasOwn(res.answers, k),
+        );
         if (missing.length)
           throw new BasalError("server", `the response is missing answers for: ${missing.join(", ")}`,
             { status: 200, body: JSON.stringify(res) });
       }
-      const traces = call.trace === true && res.trace && typeof res.trace === "object" ? res.trace : undefined;
+      const traces = call.trace === true && res.trace && typeof res.trace === "object" && !Array.isArray(res.trace)
+        ? res.trace : undefined;
       if (!traces) return res.answers as DecideAnswersOf<C, Q, O>;
       return Object.fromEntries(Object.entries(res.answers).map(([k, a]) =>
         [k, a && typeof a === "object" && hasOwn(traces, k) && traces[k] !== undefined ? { ...a, trace: traces[k] } : a])) as
@@ -462,7 +500,12 @@ export class Basal<C extends BasalOptions = {}> {
       const given: unknown = await f(e, questions);
       if (!given || typeof given !== "object" || Array.isArray(given))
         throw new TypeError(`failOpen must return the answers by question name, not ${String(given)}`, { cause: e });
-      const answers = { ...Object.fromEntries(Object.keys(questions).map((k) => [k, null])), ...given };
+      const answers = {
+        ...Object.fromEntries(
+          Object.keys(questions).filter((k) => (questions as Record<string, unknown>)[k] !== undefined).map((k) => [k, null]),
+        ),
+        ...given,
+      };
       return Object.fromEntries(Object.entries(answers).map(([k, a]) => [k, complete(a)])) as
         DecideAnswersOf<C, Q, O>;
     }
@@ -587,8 +630,8 @@ const RULED_FIELDS = [...QUESTION_FIELDS, "decision_rule"];
 
 /** extra split into (the question's own fields, the call's options). */
 function split(extra: object, fields: string[]): [Record<string, unknown>, DecideOptions] {
-  const own: Record<string, unknown> = {};
-  const rest: Record<string, unknown> = {};
+  const own: Record<string, unknown> = Object.create(null);
+  const rest: Record<string, unknown> = Object.create(null);
   for (const [k, v] of Object.entries(extra)) (fields.includes(k) ? own : rest)[k] = v;
   return [own, rest as DecideOptions];
 }

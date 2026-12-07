@@ -65,14 +65,15 @@ import math
 import mimetypes
 import os
 import random
+import re
 import threading
 import time
 
 import httpx
 
 RETRIED_STATUS = frozenset((429, 502, 503, 504))  # too many requests, a gateway without its server, unavailable, too late
-RETRIED_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)  # a timeout, no connection, or
-#                                                                                           one closed before the reply
+RETRIED_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.DecodingError)  # a timeout,
+#                                                              no connection, closed before the reply, or undecodable body
 MAX_WAIT = 60.0  # seconds: the longest wait before a retry; a longer Retry-After ends the retries
 
 
@@ -285,22 +286,33 @@ def fails_open(e):
     return isinstance(e, RETRIED_ERRORS)
 
 
+_RETRY_NUM = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)\Z", re.ASCII)
+_HTTP_DATE = re.compile(
+    r"^(?:[A-Za-z]{3,9}, )?\d{1,2}[ -][A-Za-z]{3}[ -](?:\d{2}|\d{4}) \d{2}:\d{2}(?::\d{2})? "
+    r"(?:GMT|UTC|UT|[+-](?:[01]\d|2[0-3])[0-5]\d)\Z",
+    re.ASCII,
+)
+_ASCTIME = re.compile(r"^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}\Z", re.ASCII)
+
+
 def _retry_after(r):
-    """The reply's Retry-After in seconds (a number of seconds or an HTTP date; never below 0), None without a valid
-    one."""
+    """The reply's Retry-After in seconds (a decimal number of seconds or an HTTP date; never below 0), None without a
+    valid one."""
     v = r.headers.get("retry-after", "").strip()
     if not v:
         return None
-    try:
+    if _RETRY_NUM.match(v):
         s = float(v)
-    except ValueError:
+    elif _HTTP_DATE.match(v) or _ASCTIME.match(v):
         try:
             d = email.utils.parsedate_to_datetime(v)
         except (TypeError, ValueError, IndexError):
             return None
-        if d.tzinfo is None:  # a date without a zone ("-0000") is UTC, as HTTP dates are
+        if d.tzinfo is None:  # "-0000" and asctime have no zone: UTC, as HTTP dates are
             d = d.replace(tzinfo=datetime.timezone.utc)
         s = d.timestamp() - time.time()
+    else:
+        return None
     return max(0.0, s) if math.isfinite(s) else None
 
 
@@ -440,7 +452,8 @@ def _answers(reply, questions=None):
     if not isinstance(answers, dict):
         raise ServerError(200, f"the reply has no answers: {str(reply)[:200]!r}")
     if isinstance(questions, dict):
-        missing = [k for k in questions if k not in answers]
+        sent = questions if all(type(k) is str for k in questions) else json.loads(json.dumps(dict.fromkeys(questions)))
+        missing = [k for k in sent if k not in answers]
         if missing:
             raise ServerError(200, f"the reply is missing answers for: {', '.join(map(str, missing))}")
     return answers
@@ -506,6 +519,21 @@ def _env_certs(url):
 def _client_timeout(timeout):
     """A client's timeout, checked as a call's (seconds > 0 or an httpx.Timeout), or None: no limit."""
     return None if timeout is None else _timeout(timeout)
+
+
+def _auth(api_key):
+    """{"Authorization": "Bearer <key>"} for a non-empty api_key, {} for None / blank; strips outer whitespace and
+    refuses CR, LF, NUL, or non-ASCII characters without echoing the key."""
+    if api_key is None or api_key == "":
+        return {}
+    if not isinstance(api_key, str):
+        raise ValueError("api_key must be a string")
+    key = api_key.strip()
+    if not key:
+        return {}
+    if any(c in key for c in ("\r", "\n", "\x00", "\x0b", "\x0c")) or not key.isascii():
+        raise ValueError("api_key must be ASCII without CR, LF or NUL characters")
+    return {"Authorization": f"Bearer {key}"}
 
 
 # Questions, for decide with several of them; the keyword options are the question's own fields (API.md, TASKS.md).
@@ -677,12 +705,12 @@ class Basal(_Client):
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)  # (a timeout of -1 or NaN failed every call as a timeout)
+        self.auth = _auth(api_key)  # per request: a shared http stays untouched
         self.owned = http is None  # (an http client of the caller's stays open: it may serve other clients)
         # (the client's own: no proxy for a server on this machine, _proxied; an http client of the caller's as it is)
         self.http = http or httpx.Client(timeout=timeout, transport=transport, trust_env=_proxied(self.base),
                                          **_env_certs(self.base))
         self.timeout = None if http else _deadline(timeout)  # (an http client of your own: its timeouts)
-        self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
     def _send(self, method, url, timeout=None, **kw):
         kw = self._call(kw, timeout)
@@ -715,7 +743,7 @@ class Basal(_Client):
         try:  # (a file of files that cannot be read raises its own error, before any request)
             reply = self.request(body, timeout=timeout, files=files)
             return _shaped(_answers(reply, questions), reply, body)  # (an answer it cannot read is the server's error too)
-        except (BasalError, httpx.TransportError) as e:
+        except (BasalError, httpx.TransportError, httpx.DecodingError) as e:
             f = self._opener(e, fail_open)
             if f is None:
                 raise
@@ -794,11 +822,11 @@ class AsyncBasal(_Client):
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
         super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)
+        self.auth = _auth(api_key)  # per request: a shared http stays untouched
         self.owned = http is None
         self.http = http or httpx.AsyncClient(timeout=timeout, transport=transport, trust_env=_proxied(self.base),
                                               **_env_certs(self.base))
         self.timeout = None if http else _deadline(timeout)
-        self.auth = {"Authorization": f"Bearer {api_key}"} if api_key else {}  # per request: a shared http stays untouched
 
     async def _send(self, method, url, timeout=None, **kw):
         kw = self._call(kw, timeout)
@@ -836,7 +864,7 @@ class AsyncBasal(_Client):
         try:
             reply = await self.request(body, timeout=timeout, files=files)
             return _shaped(_answers(reply, questions), reply, body)  # (an answer it cannot read is the server's error too)
-        except (BasalError, httpx.TransportError) as e:
+        except (BasalError, httpx.TransportError, httpx.DecodingError) as e:
             f = self._opener(e, fail_open)
             if f is None:
                 raise

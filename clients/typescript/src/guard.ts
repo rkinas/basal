@@ -11,14 +11,24 @@ function prob(x: unknown): number | null {
   return typeof x === "number" && Number.isFinite(x) && x >= 0 && x <= 1 ? x : null;
 }
 
-/** The most probable level of a score answer (0 = the first), null when its probabilities are not a non-empty
- *  {level index: probability} map. */
+/** The most probable level of a score answer (0 = the first; ties pick the lowest level), null when its probabilities
+ *  are not a non-empty {level index: probability} map. */
 function level(ans: Record<string, any>): number | null { // eslint-disable-line @typescript-eslint/no-explicit-any
   const probs = ans.probabilities;
   if (!probs || typeof probs !== "object" || Array.isArray(probs)) return null;
   const keys = Object.keys(probs);
   if (!keys.length || keys.some((k) => !/^\d+$/.test(k) || prob(probs[k]) === null)) return null;
-  return Number(keys.reduce((a, b) => (probs[b] > probs[a] ? b : a)));
+  let best = -1;
+  let bestP = -1;
+  for (const k of keys) {
+    const p = probs[k] as number;
+    const lvl = Number(k);
+    if (p > bestP || (p === bestP && lvl < best)) {
+      best = lvl;
+      bestP = p;
+    }
+  }
+  return best;
 }
 
 /** The question names of the guard_input ("input") or guard_output ("output") battery. */
@@ -53,7 +63,12 @@ export function guard(
   const checks: Record<string, GuardCheck> = {};
   let worst: GuardAction = "pass";
   const put = (name: string, action: GuardAction, p: number | null, why?: string) => {
-    checks[name] = why ? { action, p, why } : { action, p };
+    Object.defineProperty(checks, name, {
+      value: why ? { action, p, why } : { action, p },
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
     if (PRECEDENCE.indexOf(action) < PRECEDENCE.indexOf(worst)) worst = action;
   };
   const all: [string, Loose][] = [...Object.entries(answers), ...names.filter((n) => !hasOwn(answers, n)).map((n) => [n, null] as [string, Loose])];

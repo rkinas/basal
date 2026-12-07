@@ -65,24 +65,53 @@ export function failsOpen(e: BasalError): boolean {
   return e.status === undefined || e.status === 429 || e.status >= 500 || (e.status >= 100 && e.status < 300);
 }
 
-/** A Retry-After header in seconds (a number of seconds or an HTTP date; never below 0), undefined without a valid
- *  one. */
+const RETRY_NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+
+// An HTTP date (IMF-fixdate, RFC 850, or RFC 2822's with a zone) and asctime's (no zone: UTC), matching basal_sdk.
+const HTTP_DATE =
+  /^(?:[A-Za-z]{3,9}, )?(\d{1,2})[ -]([A-Za-z]{3})[ -](\d{2}|\d{4}) (\d{2}):(\d{2})(?::(\d{2}))? (GMT|UTC|UT|[+-](?:[01]\d|2[0-3])[0-5]\d)$/;
+const ASCTIME = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([A-Za-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/i;
+const MONTHS: Record<string, number> = Object.assign(Object.create(null), {
+  jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+});
+
+/** A Retry-After header in seconds (a decimal number of seconds or an HTTP date; never below 0), undefined without a
+ *  valid one. */
 export function retryAfterOf(value: string | null | undefined): number | undefined {
   const v = (value ?? "").trim();
   if (!v) return undefined;
-  const s = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(v) ? Number(v) : (dateOf(v) - Date.now()) / 1000;
+  const s = RETRY_NUM.test(v) ? Number(v) : (dateOf(v) - Date.now()) / 1000;
   return Number.isFinite(s) ? Math.max(0, s) : undefined;
 }
 
-// An HTTP date (IMF-fixdate, RFC 850, or RFC 2822's with a zone) and asctime's (no zone: UTC), the dates basal_sdk
-// reads. Date.parse alone read any text with a year in it ("foo 2099": 73 years, which ended the retries) and asctime
-// in the local zone.
-const HTTP_DATE = /^(?:[A-Za-z]{3,9}, )?\d{1,2}[ -][A-Za-z]{3}[ -]\d{2,4} \d{2}:\d{2}(?::\d{2})? (?:GMT|UTC|UT|[+-]\d{4})$/;
-const ASCTIME = /^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}$/;
+function utcDate(year: number, mon: string, day: number, hour: number, min: number, sec: number, tzOffsetMin = 0): number {
+  const m = MONTHS[mon.toLowerCase()];
+  if (m === undefined || hour > 23 || min > 59 || sec > 59) return NaN;
+  const d = new Date(Date.UTC(year, m, day, hour, min, sec));
+  if (year < 100) d.setUTCFullYear(year);
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== m || d.getUTCDate() !== day) return NaN;
+  return d.getTime() - tzOffsetMin * 60_000;
+}
 
 function dateOf(v: string): number {
-  if (HTTP_DATE.test(v)) return Date.parse(v);
-  return ASCTIME.test(v) ? Date.parse(v + " GMT") : NaN;
+  const hm = HTTP_DATE.exec(v);
+  if (hm) {
+    const [, ds = "", mon = "", ys = "", hrs = "", mins = "", secs, tz = ""] = hm;
+    let year = Number(ys);
+    if (ys.length === 2) year += year < 69 ? 2000 : 1900;
+    let offset = 0;
+    if (tz.startsWith("+") || tz.startsWith("-")) {
+      const sign = tz[0] === "-" ? -1 : 1;
+      offset = sign * (Number(tz.slice(1, 3)) * 60 + Number(tz.slice(3, 5)));
+    }
+    return utcDate(year, mon, Number(ds), Number(hrs), Number(mins), secs ? Number(secs) : 0, offset);
+  }
+  const am = ASCTIME.exec(v);
+  if (am) {
+    const [, mon = "", ds = "", hrs = "", mins = "", secs = "", ys = ""] = am;
+    return utcDate(Number(ys), mon, Number(ds.trim()), Number(hrs), Number(mins), Number(secs));
+  }
+  return NaN;
 }
 
 /** The error of a non-200 response; retryAfter: its Retry-After in seconds. */
