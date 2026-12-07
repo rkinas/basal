@@ -299,35 +299,40 @@ def systemone_temperatures(cal):
     ):
         if isinstance(val, bool):
             raise ValueError(f"{where} is {val!r}, a temperature is a finite number above 0")
-    fitted = cal.get("fitted_on")
-    raw_orders = [("orders", cal.get("orders"))]
-    if isinstance(fitted, dict):
-        raw_orders.append(("fitted_on.orders", fitted.get("orders")))
-    for where, raw_o in raw_orders:
+    def _norm_order(where, raw_o):
         if raw_o is None:
-            continue
+            return None
         if isinstance(raw_o, (bool, np.bool_)):
             raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
         if isinstance(raw_o, (float, np.floating)):
-            if not math.isfinite(raw_o) or not float(raw_o).is_integer() or float(raw_o) < 1:
+            fv = float(raw_o)
+            if not math.isfinite(fv) or not fv.is_integer() or fv < 1:
                 raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
-        elif isinstance(raw_o, str):
-            if raw_o == "auto":
-                continue
-            if raw_o.startswith("2le"):
-                if not re.fullmatch(r"2le[0-9]+", raw_o) or int(raw_o[3:]) < 2:
+            return int(fv)
+        if isinstance(raw_o, str):
+            s = raw_o.strip()
+            if s == "auto":
+                return "auto"
+            if s.startswith("2le"):
+                if not re.fullmatch(r"2le[1-9][0-9]*", s) or int(s[3:]) < 2:
                     raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
-            else:
-                s = raw_o.strip()
-                if not re.fullmatch(r"[0-9]+", s) or int(s) < 1:
-                    raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
-        elif isinstance(raw_o, (int, np.integer)):
-            if int(raw_o) < 1:
+                return s
+            if not re.fullmatch(r"[0-9]+", s) or int(s) < 1:
                 raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
-        else:
-            raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+            return int(s)
+        if isinstance(raw_o, (int, np.integer)):
+            iv = int(raw_o)
+            if iv < 1:
+                raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+            return iv
+        raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+
+    fitted = cal.get("fitted_on")
+    norm_cal = {**cal, "orders": _norm_order("orders", cal.get("orders"))}
+    if isinstance(fitted, dict):
+        norm_cal["fitted_on"] = {**fitted, "orders": _norm_order("fitted_on.orders", fitted.get("orders"))}
     try:
-        orders = calibration_orders(cal)
+        orders = calibration_orders(norm_cal)
     except (TypeError, ValueError, OverflowError) as e:
         raise ValueError(f"calibration has invalid orders ({e})") from None
     layout = calibration_layout(cal)

@@ -429,12 +429,19 @@ def served_identity(models):
 
 
 def _incomplete_routing(models):
-    """True when an active router cascade or script route lacks complete member model identities."""
+    """True when an active router blend, cascade, fallback, or script route lacks complete member model identities."""
     if not isinstance(models, dict):
         return False
+    blend = models.get("blend")
+    if isinstance(blend, list) and any(
+        isinstance(m, dict) and m.get("models") is None for m in blend
+    ):
+        return True
     rm = models.get("router_models")
     if not isinstance(rm, dict):
         return False
+    if rm.get("fallback") is True:
+        return True
     if rm.get("cascade_levels") and "cascade" not in rm:
         return True
     if isinstance(rm.get("cascade"), list) and any(
@@ -466,7 +473,7 @@ def resume_refused(record, want, part):
         return "other options: " + ", ".join(f"--{k.replace('_', '-')}" for k in other)
     if record.get("models") is not None and want["models"] is not None:
         if _incomplete_routing(record["models"]) or _incomplete_routing(want["models"]):
-            return "an active router cascade or route without complete member model identities (use --restart)"
+            return "an active router blend, cascade, fallback, or route without complete member model identities (use --restart)"
         if served_identity(record["models"]) != served_identity(want["models"]):
             return "another server (its GET /v1/models differs: another model, mode or calibration)"
     return None

@@ -363,24 +363,27 @@ def _late(seconds, request):
     return httpx.ReadTimeout(f"no answer in {seconds:g} s (timeout)", request=request)
 
 
+_BODY_READ_ERRORS = (httpx.DecodingError, httpx.RemoteProtocolError, httpx.ReadError)
+
+
 def _terminal_client_status(status):
-    """HTTP 4xx statuses the client must never retry or fail open on, even when the body cannot be decoded."""
-    return 400 <= status < 500 and status not in (408, 429)
+    """HTTP 3xx/4xx statuses the client must never retry or fail open on, even when body read or decode fails."""
+    return (300 <= status < 400) or (400 <= status < 500 and status not in (408, 429))
 
 
 def _undecoded_error(r):
-    """Status-only BasalError when a terminal client-error response's body could not be decoded."""
+    """Status-only BasalError when a terminal 3xx/4xx response's body could not be read or decoded."""
     cls = AuthError if r.status_code in (401, 403) else InvalidRequest if r.status_code == 422 else ServerError
     return cls(r.status_code, f"HTTP {r.status_code} (failed to decode response body)", _retry_after(r))
 
 
 def _read_sync(http, request):
-    """http.send(request), keeping a terminal 4xx status when response body decoding fails."""
+    """http.send(request), keeping a terminal 3xx/4xx status when reading or decoding the response body fails."""
     r = http.send(request, stream=True)
     try:
         r.read()
         return r
-    except httpx.DecodingError as exc:
+    except _BODY_READ_ERRORS as exc:
         r.close()
         if _terminal_client_status(r.status_code):
             raise _undecoded_error(r) from exc
@@ -391,12 +394,12 @@ def _read_sync(http, request):
 
 
 async def _read_async(http, request):
-    """await http.send(request), keeping a terminal 4xx status when response body decoding fails."""
+    """await http.send(request), keeping a terminal 3xx/4xx status when reading or decoding the response body fails."""
     r = await http.send(request, stream=True)
     try:
         await r.aread()
         return r
-    except httpx.DecodingError as exc:
+    except _BODY_READ_ERRORS as exc:
         await r.aclose()
         if _terminal_client_status(r.status_code):
             raise _undecoded_error(r) from exc
@@ -421,14 +424,14 @@ def _within(seconds, http, request):
             return r
         try:
             raw = []
-            for chunk in r.iter_raw():
-                if time.monotonic() > deadline:
-                    return None  # (the caller has its ReadTimeout already)
-                raw.append(chunk)
-            # (the bytes as sent: Content-Encoding is decoded as httpx decodes a reply it reads itself)
             try:
+                for chunk in r.iter_raw():
+                    if time.monotonic() > deadline:
+                        return None  # (the caller has its ReadTimeout already)
+                    raw.append(chunk)
+                # (the bytes as sent: Content-Encoding is decoded as httpx decodes a reply it reads itself)
                 return httpx.Response(r.status_code, headers=r.headers, content=b"".join(raw), request=request)
-            except httpx.DecodingError as exc:
+            except _BODY_READ_ERRORS as exc:
                 if _terminal_client_status(r.status_code):
                     raise _undecoded_error(r) from exc
                 raise

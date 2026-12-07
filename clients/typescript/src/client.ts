@@ -191,7 +191,16 @@ async function mediaFiles(files: unknown): Promise<MediaFile[]> {
 /** Serializes a request payload to JSON, rejecting non-finite numbers (NaN, Infinity, -Infinity). */
 function jsonStringify(value: unknown): string {
   return JSON.stringify(value, (_k, v: unknown) => {
-    const n = v instanceof Number ? v.valueOf() : v;
+    let n: unknown = v;
+    if (typeof v === "object" && v !== null && (
+      Object.prototype.toString.call(v) === "[object Number]" || Symbol.toStringTag in v
+    )) {
+      try {
+        n = Number.prototype.valueOf.call(v);
+      } catch {
+        n = v;
+      }
+    }
     if (typeof n === "number" && !Number.isFinite(n)) {
       throw new TypeError("request contains a non-finite number (NaN or Infinity)");
     }
@@ -453,7 +462,7 @@ export class Basal<C extends BasalOptions = {}> {
       } catch (e) {
         if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
         if (signal?.aborted) throw e;
-        if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) {
+        if ((r.status >= 300 && r.status < 400) || (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429)) {
           const base = errorFromResponse(r.status, "", retryAfterOf(r.headers?.get("retry-after")));
           throw new BasalError(base.kind, "failed to decode response body", {
             status: r.status,

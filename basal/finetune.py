@@ -22,6 +22,7 @@ import json
 import math
 import os
 import random
+import secrets
 import shutil
 import sys
 import time
@@ -219,9 +220,123 @@ def pick_dtype(name, device):
     return torch.bfloat16 if device == "mps" else torch.float32
 
 
+def _swap_ascii(name):
+    return "".join(ch.swapcase() if ch.isascii() and ch.isalpha() else ch for ch in name)
+
+
+def _dir_case_insensitive_readonly(parent):
+    """Read-only fallback: probe case-insensitivity via existing entries or parent without writing."""
+    checked_entry = False
+    try:
+        with os.scandir(parent) as it:
+            for e in it:
+                swapped = _swap_ascii(e.name)
+                if swapped == e.name:
+                    continue
+                p = parent / e.name
+                try:
+                    os.stat(p)
+                except OSError:
+                    continue
+                checked_entry = True
+                try:
+                    return os.path.samefile(p, parent / swapped)
+                except OSError:
+                    return False
+    except OSError:
+        pass
+    if not checked_entry and parent.parent != parent:
+        swapped = _swap_ascii(parent.name)
+        if swapped != parent.name:
+            try:
+                return os.path.samefile(parent, parent.parent / swapped)
+            except OSError:
+                return False
+    return False
+
+
+def _dir_case_insensitive(parent):
+    """Probe whether an existing directory treats ASCII filename case identically."""
+    parent = Path(parent)
+    for _ in range(16):
+        token = f".{os.getpid()}.{secrets.token_hex(8)}"
+        lo = parent / (token + "a")
+        hi = parent / (token + "A")
+        try:
+            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return _dir_case_insensitive_readonly(parent)
+        try:
+            os.close(fd_num)
+            try:
+                return hi.exists() and os.path.samefile(lo, hi)
+            except OSError:
+                return False
+        finally:
+            try:
+                lo.unlink()
+            except OSError:
+                pass
+    return _dir_case_insensitive_readonly(parent)
+
+
+def _ci_equal(a, b):
+    """Simple 1-to-1 case-insensitive name equality (avoids full Unicode casefold expansions like 'ß' -> 'ss')."""
+    return len(a) == len(b) and a.lower() == b.lower()
+
+
+def _split_existing(p):
+    """Split a path into (deepest existing ancestor Path, tuple of trailing non-existent path parts)."""
+    cur = Path(p)
+    rel = []
+    while True:
+        try:
+            if cur.exists():
+                return cur, tuple(reversed(rel))
+        except OSError:
+            pass
+        parent = cur.parent
+        if parent == cur:
+            return None, tuple(reversed(rel))
+        rel.append(cur.name)
+        cur = parent
+
+
+def _common_existing(ra, rb):
+    """Return (deepest common existing ancestor, tail_a, tail_b) for two resolved paths, or (None, (), ())."""
+    def _chain(p):
+        anc, rel = _split_existing(p)
+        if anc is None:
+            return []
+        chain = []
+        tail = list(rel)
+        cur = anc
+        while True:
+            chain.append((cur, tuple(tail)))
+            parent = cur.parent
+            if parent == cur:
+                break
+            tail.insert(0, cur.name)
+            cur = parent
+        return chain
+
+    chain_a = _chain(ra)
+    chain_b = _chain(rb)
+    for anc_a, tail_a in chain_a:
+        for anc_b, tail_b in chain_b:
+            try:
+                if anc_a == anc_b or os.path.samefile(anc_a, anc_b):
+                    return anc_a, tail_a, tail_b
+            except OSError:
+                continue
+    return None, (), ()
+
+
 def _paths_overlap(a, b):
     """Whether two directory paths refer to the same directory or one lies inside the other, including symlinks and
-    case-insensitive filesystem aliases (even when a descendant does not exist yet)."""
+    case-insensitive filesystem aliases (even when directories or intermediate subdirectories do not exist yet)."""
     pa, pb = Path(a), Path(b)
     try:
         ra, rb = pa.resolve(), pb.resolve()
@@ -229,40 +344,17 @@ def _paths_overlap(a, b):
         ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
     if ra == rb or ra in rb.parents or rb in ra.parents:
         return True
-
-    def _existing_ancestors(p):
-        ancs = []
-        for anc in (p, *p.parents):
+    anc, tail_a, tail_b = _common_existing(ra, rb)
+    if anc is not None:
+        n = min(len(tail_a), len(tail_b))
+        if tail_a[:n] == tail_b[:n]:
+            return True
+        if all(_ci_equal(x, y) for x, y in zip(tail_a, tail_b)):
             try:
-                if anc.exists():
-                    ancs.append(anc)
+                if anc.is_dir():
+                    return _dir_case_insensitive(anc)
             except OSError:
-                continue
-        return ancs
-
-    try:
-        a_exists = ra.exists()
-    except OSError:
-        a_exists = False
-    try:
-        b_exists = rb.exists()
-    except OSError:
-        b_exists = False
-
-    if a_exists:
-        for anc in _existing_ancestors(rb):
-            try:
-                if os.path.samefile(ra, anc):
-                    return True
-            except OSError:
-                continue
-    if b_exists:
-        for anc in _existing_ancestors(ra):
-            try:
-                if os.path.samefile(rb, anc):
-                    return True
-            except OSError:
-                continue
+                pass
     return False
 
 
