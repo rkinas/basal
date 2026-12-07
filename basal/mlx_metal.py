@@ -34,6 +34,19 @@ from .mlx_forward import _stacked
 STATIC_ROPES = (nn.RoPE, Llama3RoPE)
 
 
+def _is_fp32_proj(raw: mx.array, bias: mx.array | None) -> bool:
+    """Whether a projection + fused bias runs in float32 (including fp16 matmul promoted by an fp32 bias)."""
+    return raw.dtype == mx.float32 or (raw.dtype == mx.float16 and bias is not None and bias.dtype == mx.float32)
+
+
+def _align_qkv(*ts: mx.array):
+    dt = ts[0].dtype
+    if all(t.dtype == dt for t in ts[1:]):
+        return ts
+    out_dt = mx.result_type(*ts)
+    return tuple(t if t.dtype == out_dt else t.astype(out_dt) for t in ts)
+
+
 class _NoBiasLinear:
     """Fast linear call without adding bias (bias is extracted and fused into the next Metal kernel)."""
 
@@ -252,7 +265,7 @@ class MLXMetalForward:
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            if qkv_raw.dtype != mx.float32 and P <= 8 and P * ly.H > 32 * ly.Hkv:
+            if not _is_fp32_proj(qkv_raw, qkv_b) and P <= 8 and P * ly.H > 32 * ly.Hkv:
                 # Avoid MLX's unfused bf16/fp16 SDPA fallback on <=8 queries with >32 query rows per KV head.
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
                 k_bhd = k.transpose(1, 0, 2)[None]
@@ -396,6 +409,7 @@ class MLXMetalForward:
         q_raw = ly.q_proj(x_ro)
         q_ro = mk.q_rope(q_raw, ro_abs_pos, ly.inv_freq, ly.H, ly.D, ly.trad, bias=ly.q_proj.bias, bhd=False)
         pk, pv = past[self.last]
+        q_ro, k, v, pk, pv = _align_qkv(q_ro, k, v, pk, pv)
         o_ro = ma.past_kv_readout_attn(
             q_ro,
             k.reshape(B, S, ly.Hkv, ly.D),
@@ -420,7 +434,7 @@ class MLXMetalForward:
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            if qkv_raw.dtype != mx.float32 and S <= 8 and S * ly.H > 32 * ly.Hkv:
+            if not _is_fp32_proj(qkv_raw, qkv_b) and S <= 8 and S * ly.H > 32 * ly.Hkv:
                 q, k, v = mk.qkv_rope(qkv_raw, pos_flat, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
                 empty_kv = mx.zeros((1, ly.Hkv, 0, ly.D), dtype=q.dtype)
                 o_2d = ma.past_kv_attn(
@@ -459,6 +473,7 @@ class MLXMetalForward:
         q_ro = mk.q_rope(q_raw, ro_1d, ly.inv_freq, ly.H, ly.D, ly.trad, bias=ly.q_proj.bias, bhd=False)
         grp_flat = mx.broadcast_to(mx.arange(B, dtype=mx.int32)[:, None], (B, S)).reshape(T)
         seg_flat = mx.zeros((T,), dtype=mx.int32)
+        q_ro, k, v = _align_qkv(q_ro, k, v)
         o_ro = ma.readout_attn(q_ro, k, v, ro_flat, grp_flat, seg_flat, ly.scale, two_way=False).reshape(B, ly.H * ly.D)
         r_ro = ly.o_proj(o_ro)
         h_ro, x2_ro = mk.add_rmsnorm(h_ro, r_ro, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)
@@ -513,13 +528,13 @@ class MLXMetalForward:
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            if use_steel_flat and not (qkv_raw.dtype != mx.float32 and T <= 8 and T * ly.H > 32 * ly.Hkv):
+            if use_steel_flat and not (not _is_fp32_proj(qkv_raw, qkv_b) and T <= 8 and T * ly.H > 32 * ly.Hkv):
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
                 o = scaled_dot_product_attention(q, k, v, cache=None, scale=ly.scale, mask=flat_mask)
                 o_2d = o[0].transpose(1, 0, 2).reshape(T, ly.H * ly.D)
             elif use_hybrid:
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
-                if qkv_raw.dtype != mx.float32 and P <= 8 and P * ly.H > 32 * ly.Hkv:
+                if not _is_fp32_proj(qkv_raw, qkv_b) and P <= 8 and P * ly.H > 32 * ly.Hkv:
                     empty = mx.zeros((1, ly.Hkv, 0, ly.D), dtype=q.dtype)
                     op = ma.past_kv_attn(q[:P][None], k[:P][None], v[:P][None], empty, empty, ly.scale)[0]
                 else:
@@ -551,6 +566,7 @@ class MLXMetalForward:
         pos_ro = pos[ro_idx]
         q_raw = ly.q_proj(x_ro)
         q_ro = mk.q_rope(q_raw, pos_ro, ly.inv_freq, ly.H, ly.D, ly.trad, bias=ly.q_proj.bias, bhd=False)
+        q_ro, k, v = _align_qkv(q_ro, k, v)
         o_ro = ma.readout_attn(q_ro, k, v, ro_idx, grp, seg, ly.scale, two_way=two_way).reshape(R, ly.H * ly.D)
         r_ro = ly.o_proj(o_ro)
         h_ro, x2_ro = mk.add_rmsnorm(h_ro, r_ro, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)
@@ -573,7 +589,7 @@ class MLXMetalForward:
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            if qkv_raw.dtype != mx.float32 and L <= 8 and L * ly.H > 32 * ly.Hkv:
+            if not _is_fp32_proj(qkv_raw, qkv_b) and L <= 8 and L * ly.H > 32 * ly.Hkv:
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
                 zeros = mx.zeros((L,), dtype=mx.int32)
                 bb = mx.array([[0, 1]], dtype=mx.int32)
@@ -600,6 +616,7 @@ class MLXMetalForward:
         q_ro = mk.q_rope(q_raw, ro_idx, ly.inv_freq, ly.H, ly.D, ly.trad, bias=ly.q_proj.bias, bhd=False)
         grp = mx.zeros((L,), dtype=mx.int32)
         seg = mx.zeros((L,), dtype=mx.int32)
+        q_ro, k, v = _align_qkv(q_ro, k, v)
         o_ro = ma.readout_attn(q_ro, k, v, ro_idx, grp, seg, ly.scale, two_way=True).reshape(1, ly.H * ly.D)
         r_ro = ly.o_proj(o_ro)
         h_ro, x2_ro = mk.add_rmsnorm(h_ro, r_ro, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)

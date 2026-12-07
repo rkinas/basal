@@ -343,6 +343,7 @@ class DiskTier:
         for line in [] if quiet else check_ancestors(base):  # (quiet: a later attempt, the warnings printed once)
             print(line, file=sys.stderr, flush=True)
         self.fds = []  # every descriptor this tier holds, closed by close() or a failed start
+        self._closed_done = False
         try:
             self._start(base, budget_bytes)
         except BaseException:
@@ -1059,16 +1060,23 @@ class DiskTier:
         (releasing the lock); later saves are dropped."""
         with self.lock:
             if self.closed:
+                while not self._closed_done:
+                    self._cond.wait()
                 return
             self.closed = True
-        self.queue.put(None)
-        self.thread.join()
-        with self.lock:
-            while self._reads > 0:
-                self._cond.wait()
-            self._close_fds()
-            self.arena = None
-            self.keyfn = self.blocksfn = self.check = None
+        try:
+            self.queue.put(None)
+            self.thread.join()
+            with self.lock:
+                while self._reads > 0:
+                    self._cond.wait()
+                self._close_fds()
+                self.arena = None
+                self.keyfn = self.blocksfn = self.check = None
+        finally:
+            with self.lock:
+                self._closed_done = True
+                self._cond.notify_all()
 
     def stats(self, blocking=True):
         """A snapshot of the counters; nonblocking readers get the last one while the index is busy."""

@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import time
 from pathlib import Path
 
@@ -256,21 +257,34 @@ def load(d):
     return out
 
 
+_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[/\\]|^\\\\")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:$")
+
+
+def _is_under(cand_real, root_real):
+    try:
+        return os.path.commonpath([root_real, cand_real]) == root_real
+    except ValueError:
+        return False
+
+
 def _under(path, root):
     """A path outside the Inductor cache directory root -> its last two parts (<dir>/<file>, as torch names its cache
-    entries) under root; a path inside root, or none, as it is."""
+    entries) under root; a path inside root, or none, normalized under root."""
     if not path:
         return path
-    p, r = os.path.abspath(path), os.path.abspath(root)
-    prefix = r.rstrip(os.sep) + os.sep
-    if p == r or p.startswith(prefix):
-        return path
-    pp = Path(p)
-    tail = pp.parts[1:] if pp.anchor else pp.parts
-    parts = [x for x in tail if x and x not in (".", "..", "/", "\\") and not os.path.splitdrive(x)[0]][-2:]
-    out = os.path.abspath(os.path.join(r, *parts)) if parts else r
-    if out != r and not out.startswith(prefix):
-        return r
+    root_real = os.path.realpath(root)
+    is_win = os.name != "nt" and (bool(_WIN_PATH_RE.match(path)) or "\\" in path)
+    if os.path.isabs(path) and not is_win:
+        cand_real = os.path.realpath(path)
+        if _is_under(cand_real, root_real):
+            return cand_real
+    cleaned = re.sub(r"^[A-Za-z]:", "", path)
+    parts = [x for x in re.split(r"[/\\]+", cleaned) if x and x not in (".", "..") and not _WIN_DRIVE_RE.match(x)]
+    tail = parts[-2:]
+    out = os.path.join(root_real, *tail) if tail else root_real
+    if not _is_under(os.path.realpath(out), root_real):
+        return root_real
     return out
 
 

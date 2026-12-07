@@ -87,12 +87,16 @@ def _add_rmsnorm_kernel():
 
 @lru_cache(maxsize=16)
 def _eps_scalar(eps: float):
-    return mx.array([eps], dtype=mx.float32)
+    a = mx.array([eps], dtype=mx.float32)
+    mx.eval(a)
+    return a
 
 
 @lru_cache(maxsize=8)
 def _dummy_bias(dt):
-    return mx.zeros((1,), dtype=dt)
+    a = mx.zeros((1,), dtype=dt)
+    mx.eval(a)
+    return a
 
 
 def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.array | None = None):
@@ -107,6 +111,17 @@ def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.arra
         raise ValueError(f"add_rmsnorm: weight size {w.size} does not match D={D}")
     if bias is not None and bias.size != D:
         raise ValueError(f"add_rmsnorm: bias size {bias.size} does not match D={D}")
+    if h.dtype == mx.float16 and (
+        r.dtype == mx.float32
+        or w.dtype == mx.float32
+        or (bias is not None and bias.dtype == mx.float32)
+    ):
+        # Preserve MLX's standard fp16+fp32 promotion so fp32 residuals, biases, or norm weights
+        # do not narrow back to fp16 and overflow (> 65504 -> inf -> NaN).
+        r_add = r + bias.reshape(D) if bias is not None else r
+        h_out = h + r_add
+        x_norm = mx.fast.rms_norm(h_out, w.reshape(D), float(eps))
+        return h_out, x_norm
     rows = h.size // D
     if rows == 0:
         return mx.zeros(shape, dtype=h.dtype), mx.zeros(shape, dtype=h.dtype)
@@ -165,18 +180,19 @@ def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
     if bias is not None and bias.size != 2 * I:
         raise ValueError(f"swiglu: bias size {bias.size} does not match 2*I={2 * I}")
     rows = gu.size // (2 * I)
+    out_dt = mx.float32 if gu.dtype == mx.float16 and bias is not None and bias.dtype == mx.float32 else gu.dtype
     if rows == 0:
-        return mx.zeros((*shape[:-1], I), dtype=gu.dtype)
+        return mx.zeros((*shape[:-1], I), dtype=out_dt)
     tg = 256
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(gu.dtype)
     (out,) = _swiglu_kernel()(
         inputs=[gu.reshape(rows, 2 * I), b],
-        template=[("T", gu.dtype), ("HAS_BIAS", int(has_bias))],
+        template=[("T", out_dt), ("HAS_BIAS", int(has_bias))],
         grid=(((I + tg - 1) // tg) * tg, rows, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(rows, I)],
-        output_dtypes=[gu.dtype],
+        output_dtypes=[out_dt],
     )
     return out.reshape(*shape[:-1], I)
 
@@ -219,19 +235,29 @@ def swiglu_sep(g: mx.array, u: mx.array, g_bias: mx.array | None = None, u_bias:
     if u_bias is not None and u_bias.size != I:
         raise ValueError(f"swiglu_sep: u_bias size {u_bias.size} does not match I={I}")
     rows = g.size // I
+    out_dt = (
+        mx.float32
+        if g.dtype == mx.float16
+        and (
+            u.dtype == mx.float32
+            or (g_bias is not None and g_bias.dtype == mx.float32)
+            or (u_bias is not None and u_bias.dtype == mx.float32)
+        )
+        else g.dtype
+    )
     if rows == 0:
-        return mx.zeros(shape, dtype=g.dtype)
+        return mx.zeros(shape, dtype=out_dt)
     tg = 256
     # Each bias is added on its own: a gate bias without an up bias (or the reverse) is not dropped.
     gb = g_bias if g_bias is not None else _dummy_bias(g.dtype)
     ub = u_bias if u_bias is not None else _dummy_bias(u.dtype)
     (out,) = _swiglu_sep_kernel()(
         inputs=[g.reshape(rows, I), u.reshape(rows, I), gb, ub],
-        template=[("T", g.dtype), ("HAS_G_BIAS", int(g_bias is not None)), ("HAS_U_BIAS", int(u_bias is not None))],
+        template=[("T", out_dt), ("HAS_G_BIAS", int(g_bias is not None)), ("HAS_U_BIAS", int(u_bias is not None))],
         grid=(((I + tg - 1) // tg) * tg, rows, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(rows, I)],
-        output_dtypes=[g.dtype],
+        output_dtypes=[out_dt],
     )
     return out.reshape(shape)
 
@@ -448,11 +474,12 @@ def qkv_rope(
     tg_y = max(1, min(T, 256 // tg_x))
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(qkv.dtype)
+    out_dt = mx.float32 if qkv.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else qkv.dtype
     shapes = [(1, H, T, D), (1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, H, D), (T, Hkv, D), (T, Hkv, D)]
     q, k, v = _qkv_rope_kernel()(
         inputs=[qkv, b, pos.astype(mx.int32), inv_freq],
         template=[
-            ("T", qkv.dtype),
+            ("T", out_dt),
             ("H", H),
             ("HKV", Hkv),
             ("D", D),
@@ -463,7 +490,7 @@ def qkv_rope(
         grid=(half_d, T, 1),
         threadgroup=(tg_x, tg_y, 1),
         output_shapes=shapes,
-        output_dtypes=[qkv.dtype, qkv.dtype, qkv.dtype],
+        output_dtypes=[out_dt, out_dt, out_dt],
     )
     return q, k, v
 
@@ -487,11 +514,12 @@ def kv_rope(
     tg_y = max(1, min(tot_h, 256 // tg_x))
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(kv.dtype)
+    out_dt = mx.float32 if kv.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else kv.dtype
     shapes = [(1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, Hkv, D), (T, Hkv, D)]
     k, v = _kv_rope_kernel()(
         inputs=[kv, b, pos.astype(mx.int32), inv_freq],
         template=[
-            ("T", kv.dtype),
+            ("T", out_dt),
             ("HKV", Hkv),
             ("D", D),
             ("TRAD", int(traditional)),
@@ -501,7 +529,7 @@ def kv_rope(
         grid=(half_d, tot_h, T),
         threadgroup=(tg_x, tg_y, 1),
         output_shapes=shapes,
-        output_dtypes=[kv.dtype, kv.dtype],
+        output_dtypes=[out_dt, out_dt],
     )
     return k, v
 
@@ -524,11 +552,12 @@ def q_rope(
     tg_y = max(1, min(H, 256 // tg_x))
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(q_in.dtype)
+    out_dt = mx.float32 if q_in.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else q_in.dtype
     shape = (1, H, R, D) if bhd else (R, H, D)
     (q,) = _q_rope_kernel()(
         inputs=[q_in.reshape(R, H * D), b, pos.astype(mx.int32), inv_freq],
         template=[
-            ("T", q_in.dtype),
+            ("T", out_dt),
             ("H", H),
             ("D", D),
             ("TRAD", int(traditional)),
@@ -538,6 +567,6 @@ def q_rope(
         grid=(half_d, H, R),
         threadgroup=(tg_x, tg_y, 1),
         output_shapes=[shape],
-        output_dtypes=[q_in.dtype],
+        output_dtypes=[out_dt],
     )
     return q

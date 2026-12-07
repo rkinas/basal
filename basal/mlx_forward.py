@@ -349,7 +349,7 @@ class MLXForward:
             q = a.q_norm(q)
         q = q.transpose(0, 2, 1, 3)
         q = self._rope(a.rope, q, qoff, pos) if rows is None else self._rope(a.rope, q, None, rows)
-        if not full and not getattr(self, "_in_uncut", False):
+        if not full and (rows is not None or not getattr(self, "_in_uncut", False)):
             o = self._sdpa(q, k, v, a.scale, mask)
         else:
             o = scaled_dot_product_attention(q, k, v, cache=None, scale=a.scale, mask=mask)
