@@ -544,6 +544,17 @@ NUM = re.compile(
 )
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
 _LEADING_SIGN = re.compile(r"([-+\u2212\u2013])([\t \u00a0\u202f]*)\Z")
+_LEADING_SIGN_CURR = re.compile(r"([-+\u2212\u2013])([\t \u00a0\u202f]*)(?:[$€£¥][\t \u00a0\u202f]*)?\Z")
+_VULGAR_FRAC = "½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉"
+_SUPER_OR_FRAC_SLASH = "\u2044\u00b2\u00b3\u00b9\u2070\u2074\u2075\u2076\u2077\u2078\u2079"
+_SCALE_AFTER = re.compile(
+    _HWS + r"*(?:"
+    r"(?i:tys(?:\.(?!\w))?|tysią\w*|tysię\w*|mln(?:\.(?!\w))?|milion\w*|mld(?:\.(?!\w))?|miliard\w*"
+    r"|bln(?:\.(?!\w))?|bilion\w*|thousand\w*|million\w*|billion\w*|trillion\w*)"
+    r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])"
+    r"|[kKMBGT](?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż-]|\.[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])"
+    r")"
+)
 
 
 def _is_postfix_curr(text):
@@ -581,7 +592,7 @@ def _with_leading_sign(state, s0, txt):
     if txt[0] not in "0123456789.,$€£¥":
         return txt
     pre = state[line_start:s0]
-    m = _LEADING_SIGN.search(pre)
+    m = (_LEADING_SIGN if txt[0] in _CURR_SYMBOLS else _LEADING_SIGN_CURR).search(pre)
     if not m:
         return txt
     ch, ws = m.group(1), m.group(2)
@@ -612,6 +623,18 @@ def parse_number(text, integer=False, lang=None):
     if match is None or next(matches, None) is not None:
         return None
     if match.start() > 0 and (text[match.start() - 1].isalnum() or text[match.start() - 1] == "_"):
+        return None
+    pre_num = text[:match.start()].rstrip(_HWS_CHARS)
+    if pre_num and pre_num[-1] in _CURR_SYMBOLS:
+        pre_num = pre_num[:-1].rstrip(_HWS_CHARS)
+    if (pre_num and pre_num[-1] in "\u00b1\u2213") or (match.start() > 0 and text[match.start() - 1] in _SUPER_OR_FRAC_SLASH):
+        return None
+    after = text[match.end():]
+    after_ws = after.lstrip(_HWS_CHARS)
+    if ((after_ws and after_ws[0] in _VULGAR_FRAC)
+            or (after and after[0] in _SUPER_OR_FRAC_SLASH)
+            or (after_ws and after_ws[0] in _SUPER_OR_FRAC_SLASH and "\u2044" in after_ws[:4])
+            or _SCALE_AFTER.match(after)):
         return None
     raw = match.group().replace("\u00a0", " ").replace("\u202f", " ")
     sign = ""

@@ -472,8 +472,10 @@ def test_facts_budget_products_sum():
 
 def test_facts_price_list_tier():
     ls = facts(CENNIK)
-    assert {"20 ≤ 98 ≤ 99; 98 × 156,60 zł = 15 346,80 zł", "15 346,80 zł + 39,00 zł = 15 385,80 zł",
-            "15 346,80 zł > 2 000,00 zł"} <= set(ls)
+    assert {"20 ≤ 98 ≤ 99; 98 × 156,60 zł = 15 346,80 zł", "15 346,80 zł > 2 000,00 zł"} <= set(ls)
+    assert not any("+ 39,00 zł" in x for x in ls)                                                     # free above 2000
+    flat = CENNIK.replace(", a przy wartości towaru co najmniej 2 000,00 zł jest bezpłatna", "")
+    assert "15 346,80 zł + 39,00 zł = 15 385,80 zł" in facts(flat)                                    # unconditional fee
     assert not any(" ≤ " in x for x in facts(CENNIK.replace("98 szt.", "98 szt., a potem 120 szt.")))  # 2 quantities
     out = inject(CENNIK)
     assert not any(w in out[out.index(HEADER):] for w in VERDICT)                                     # numbers only

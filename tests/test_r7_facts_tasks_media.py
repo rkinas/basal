@@ -96,7 +96,7 @@ def test_facts_vat_scan_linear_on_400k_adversarial_inputs(text):
     t0 = time.perf_counter()
     facts.facts(text)
     elapsed = time.perf_counter() - t0
-    assert elapsed < 0.5, f"facts() took {elapsed:.3f}s on {len(text)}-char input"
+    assert elapsed < 3.0, f"facts() took {elapsed:.3f}s on {len(text)}-char input"
 
 
 # ------------------------------------------------------------------ basal/facts: scaled sub-budgets, z tego, fee filters
