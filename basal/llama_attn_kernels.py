@@ -85,6 +85,8 @@ def llama_attn_kernel(Q, K, V, O, QI, PR, ST, SB, ANC, SE, TW,
             hi = tl.minimum(tl.full([BLOCK_M], tl.load(PR + b), tl.int64), NR)
         else:
             hi = tl.full([BLOCK_M], NR, tl.int64)
+    elif FLAT and not HAS_PR:
+        hi = tl.minimum(tl.load(TW + qi, mask=qv, other=0), NR) if HAS_TW else tl.zeros_like(qi)
     else:
         hi = tl.minimum(qi + 1, NR)
         if HAS_TW:
@@ -163,7 +165,7 @@ def llama_attn_kernel(Q, K, V, O, QI, PR, ST, SB, ANC, SE, TW,
 
 
 @triton.jit(do_not_specialize=["Mq", "NR"])
-def readout_splitk_kernel(Q, K, V, OP, LP, QI, PR, ST, SE, TW,
+def readout_splitk_kernel(Q, K, V, OP, MP, LP, QI, PR, ST, SE, TW,
                           sq_b16, sq_h16, sq_l16, sk_b16, sk_h16, sk_l16, sv_b16, sv_h16, sv_l16,
                           s_qi, Mq, NR,
                           H: tl.constexpr, GROUP: tl.constexpr, HP: tl.constexpr, BLOCK_M: tl.constexpr,
@@ -190,14 +192,17 @@ def readout_splitk_kernel(Q, K, V, OP, LP, QI, PR, ST, SE, TW,
                 + offs_d[None, :],
                 mask=qv[:, None], other=0.0)
     qi = tl.load(QI + b * s_qi + i, mask=qv, other=0) if HAS_QI else i
-    hi = tl.minimum(qi + 1, NR)
-    if HAS_TW:
-        if FLAT:
-            hi = tl.maximum(hi, tl.minimum(tl.load(TW + qi, mask=qv, other=0), NR))
-        else:
-            hi = tl.minimum(tl.maximum(qi + 1, tl.load(TW + b)), NR)
-    if HAS_PR:
-        hi = tl.minimum(hi, tl.load(PR + qi, mask=qv, other=0) if FLAT else tl.load(PR + b))
+    if FLAT and not HAS_PR:
+        hi = tl.minimum(tl.load(TW + qi, mask=qv, other=0), NR) if HAS_TW else tl.zeros_like(qi)
+    else:
+        hi = tl.minimum(qi + 1, NR)
+        if HAS_TW:
+            if FLAT:
+                hi = tl.maximum(hi, tl.minimum(tl.load(TW + qi, mask=qv, other=0), NR))
+            else:
+                hi = tl.minimum(tl.maximum(qi + 1, tl.load(TW + b)), NR)
+        if HAS_PR:
+            hi = tl.minimum(hi, tl.load(PR + qi, mask=qv, other=0) if FLAT else tl.load(PR + b))
     lo = tl.load(ST + qi, mask=qv, other=0) if HAS_ST else tl.zeros_like(qi)
     big = 2147483647
     empty = hi <= lo
@@ -235,15 +240,17 @@ def readout_splitk_kernel(Q, K, V, OP, LP, QI, PR, ST, SE, TW,
                 acc, m_i, l_i = _step(acc, m_i, l_i, q, kb, vb, sk_l, sv_l, keys.to(tl.int64), kin, vis,
                                       offs_d, qk_scale, True, D, BLOCK_M, BLOCK_N, IEEE)
     has_l = l_i > 0
-    lse = tl.where(has_l, m_i + tl.math.log2(tl.where(has_l, l_i, 1.0)), float("-inf"))
+    m_part = tl.where(has_l, m_i, float("-inf"))
+    l_part = tl.where(has_l, l_i, 0.0)
     out = tl.where(has_l[:, None], acc / tl.where(has_l, l_i, 1.0)[:, None], 0.0)
     base_l = ((b * Mq + i.to(tl.int64)) * H + h.to(tl.int64)) * NSPLITS + sp
-    tl.store(LP + base_l, lse, mask=qv)
+    tl.store(MP + base_l, m_part, mask=qv)
+    tl.store(LP + base_l, l_part, mask=qv)
     tl.store(OP + base_l[:, None] * D + offs_d[None, :], out, mask=qv[:, None])
 
 
 @triton.jit
-def readout_splitk_reduce(OP, LP, O, so_b, so_l, so_h, Mq, H: tl.constexpr, D: tl.constexpr, NSPLITS: tl.constexpr):
+def readout_splitk_reduce(OP, MP, LP, O, so_b, so_l, so_h, Mq, H: tl.constexpr, D: tl.constexpr, NSPLITS: tl.constexpr):
     idx = tl.program_id(0)
     h = idx % H
     bi = idx // H
@@ -252,12 +259,13 @@ def readout_splitk_reduce(OP, LP, O, so_b, so_l, so_h, Mq, H: tl.constexpr, D: t
     offs_d = tl.arange(0, D)
     offs_s = tl.arange(0, NSPLITS)
     base = ((b * Mq + i) * H + h) * NSPLITS
-    lse = tl.load(LP + base + offs_s)
-    m_max = tl.max(lse, 0)
+    ms = tl.load(MP + base + offs_s)
+    ls = tl.load(LP + base + offs_s)
+    m_max = tl.max(ms, 0)
     m_use = tl.where(m_max == float("-inf"), 0.0, m_max)
-    w = tl.math.exp2(lse - m_use)
-    w_sum = tl.sum(w, 0)
-    w_norm = tl.where(w_sum > 0, w / tl.where(w_sum > 0, w_sum, 1.0), 0.0)
+    w = tl.where(ms > float("-inf"), ls * tl.math.exp2(ms - m_use), 0.0)
+    denom = tl.sum(w, 0)
+    w_norm = tl.where(denom > 0.0, w / tl.where(denom > 0.0, denom, 1.0), 0.0)
     acc = tl.zeros([D], tl.float32)
     for sp in tl.static_range(NSPLITS):
         ws = tl.sum(tl.where(offs_s == sp, w_norm, 0.0), 0)

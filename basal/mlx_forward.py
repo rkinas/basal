@@ -28,6 +28,8 @@ from mlx_lm.models.base import create_causal_mask, scaled_dot_product_attention
 from mlx_lm.models.rope_utils import Llama3RoPE, ProportionalRoPE
 
 STATIC_ROPES = (nn.RoPE, Llama3RoPE, ProportionalRoPE)  # frequencies independent of the sequence length
+SDPA_VECTOR_DIMS = (64, 96, 128, 256)
+SDPA_FULL_DIMS = (64, 80, 96, 128)
 
 
 def bits_equal(a, b):
@@ -231,7 +233,7 @@ class MLXForward:
         masks = {t: self._mask(t, L, P, cached, mask) for t in set(self.types)}
         kv = [None] * len(self.layers)  # (keys, values, RoPE offset) of the own-key layers
         for i, layer in enumerate(self.layers[: self.last] if not full else self.layers):
-            h = self._layer(i, layer, h, masks[self.types[i]], past, off, pos, pli[i], kv)
+            h = self._layer(i, layer, h, masks[self.types[i]], past, off, pos, pli[i], kv, full=full)
             if i == 0 or (i + 1) % self.ASYNC_EVERY == 0:
                 mx.async_eval(h)
         if ro is not None:
@@ -309,7 +311,28 @@ class MLXForward:
             v = mx.concatenate([mx.repeat(pv, B, axis=0), v], axis=2)
         kv[i] = (k, v, off)
 
-    def _layer(self, i, layer, h, mask, past, off, pos, pli, kv, rows=None):
+    @staticmethod
+    def _sdpa(q, k, v, scale, mask):
+        """scaled_dot_product_attention, padding 1..8 non-fp32 queries to 9 when that moves this layer off MLX's
+        unfused bf16/fp16 fallback onto its full fused kernel (SDPA_FULL_DIMS)."""
+        Q, H, Hkv, D = q.shape[2], q.shape[1], k.shape[1], q.shape[3]
+        if (q.dtype != mx.float32 and Q <= 8 and D in SDPA_FULL_DIMS
+                and (D not in SDPA_VECTOR_DIMS or Q * H > 32 * Hkv)):
+            pad = 9 - Q
+            qp = mx.concatenate([q, mx.zeros((*q.shape[:2], pad, D), dtype=q.dtype)], axis=2)
+            if isinstance(mask, mx.array):
+                mp = mx.concatenate(
+                    [mask, mx.ones((*mask.shape[:-2], pad, mask.shape[-1]), dtype=mask.dtype)], axis=-2
+                )
+                return scaled_dot_product_attention(qp, k, v, cache=None, scale=scale, mask=mp)[:, :, :Q, :]
+            if mask == "causal":
+                kp = mx.concatenate([k, mx.zeros((*k.shape[:2], pad, D), dtype=k.dtype)], axis=2)
+                vp = mx.concatenate([v, mx.zeros((*v.shape[:2], pad, D), dtype=v.dtype)], axis=2)
+                return scaled_dot_product_attention(qp, kp, vp, cache=None, scale=scale, mask="causal")[:, :, :Q, :]
+            return scaled_dot_product_attention(qp, k, v, cache=None, scale=scale, mask=mask)[:, :, :Q, :]
+        return scaled_dot_product_attention(q, k, v, cache=None, scale=scale, mask=mask)
+
+    def _layer(self, i, layer, h, mask, past, off, pos, pli, kv, rows=None, full=False):
         """Layer i on h [B, L, D] (every position), or with rows (their absolute positions [B, R]) on the readout
         rows h [B, R, D], over the keys and values in kv."""
         a = layer.self_attn
@@ -326,7 +349,10 @@ class MLXForward:
             q = a.q_norm(q)
         q = q.transpose(0, 2, 1, 3)
         q = self._rope(a.rope, q, qoff, pos) if rows is None else self._rope(a.rope, q, None, rows)
-        o = scaled_dot_product_attention(q, k, v, cache=None, scale=a.scale, mask=mask)
+        if not full and (rows is not None or isinstance(mask, mx.array)):
+            o = self._sdpa(q, k, v, a.scale, mask)
+        else:
+            o = scaled_dot_product_attention(q, k, v, cache=None, scale=a.scale, mask=mask)
         r = a.o_proj(o.transpose(0, 2, 1, 3).reshape(B, L, -1))
         if not self.gemma:
             h = h + r

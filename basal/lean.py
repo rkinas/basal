@@ -80,13 +80,18 @@ def linear(x, p):
     w, ws, xs, b = p
     shape, dt = x.shape, x.dtype
     x = x.reshape(-1, shape[-1])
+    if x.shape[0] == 0:
+        return x.new_empty((*shape[:-1], w.shape[0]))
     q = (x.float() / xs).clamp(-448.0, 448.0).to(E4M3)
     if x.is_cuda:
         m = q.shape[0]
         if m % 16:
             q = F.pad(q.view(torch.uint8), (0, 0, 0, -m % 16)).view(E4M3)
-        y = torch._scaled_mm(q, w.t(), scale_a=xs, scale_b=ws, bias=None if b is None else b.to(dt), out_dtype=dt,
+        fuse_bias = b is not None and dt != torch.float32
+        y = torch._scaled_mm(q, w.t(), scale_a=xs, scale_b=ws, bias=b.to(dt) if fuse_bias else None, out_dtype=dt,
                              use_fast_accum=FP8_FAST_ACCUM[0])[:m]
+        if b is not None and not fuse_bias:
+            y = y + b.to(torch.float32)
     else:
         y = (q.float() * xs) @ (w.float() * ws).t()
         y = (y if b is None else y + b.float()).to(dt)

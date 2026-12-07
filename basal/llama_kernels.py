@@ -211,7 +211,7 @@ def _build():
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
         # a block with a NaN: a NaN scale and codes, as fp8block.act_quant's amax gives (tl.max skipped the NaN)
         bad = tl.max((y != y).to(tl.int32), axis=0)
-        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        s = tl.where(bad > 0, float("nan"), tl.math.div_rn(amax, 448.0))
         v = tl.math.div_rn(y, s)
         q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(SO_ptr + row * NB + blk, s)

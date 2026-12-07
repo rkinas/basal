@@ -177,11 +177,12 @@ def _build_splitk():
         o = q.new_empty(B, Mq, H, D)
         if Mq and B:
             op_buf = torch.empty((B, Mq, H, nsplits, D), dtype=torch.float32, device=q.device)
+            mp_buf = torch.empty((B, Mq, H, nsplits), dtype=torch.float32, device=q.device)
             lp_buf = torch.empty((B, Mq, H, nsplits), dtype=torch.float32, device=q.device)
             mqt = block_m // hp
             grid = ((Mq + mqt - 1) // mqt, B * (H // hp), nsplits)
             wrap_triton(readout_splitk_kernel)[grid](
-                q, k, v, op_buf, lp_buf,
+                q, k, v, op_buf, mp_buf, lp_buf,
                 q if qi is None else qi, q if pr is None else pr, q if st is None else st,
                 q if se is None else se, q if tw is None else tw,
                 q.stride(0) // 16, q.stride(1) // 16, q.stride(2) // 16,
@@ -193,7 +194,7 @@ def _build_splitk():
                 FLAT=se is not None, HAS_TW=tw is not None, IEEE=q.dtype == torch.float32,
                 QK_SCALE=scale * 1.4426950408889634, num_warps=warps, num_stages=stages)
             wrap_triton(readout_splitk_reduce)[(B * Mq * H,)](
-                op_buf, lp_buf, o, o.stride(0), o.stride(1), o.stride(2), Mq,
+                op_buf, mp_buf, lp_buf, o, o.stride(0), o.stride(1), o.stride(2), Mq,
                 H=H, D=D, NSPLITS=nsplits, num_warps=4)
         return o
 

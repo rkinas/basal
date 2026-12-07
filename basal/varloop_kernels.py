@@ -221,7 +221,7 @@ def _build():
         x = tl.load(X_ptr + row * D + offs, mask=mask, other=0.0).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-12)
         bad = tl.max((x != x).to(tl.int32), axis=0)
-        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        s = tl.where(bad > 0, float("nan"), tl.math.div_rn(amax, 448.0))
         v = tl.math.div_rn(x, s)
         q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(Q_ptr + row * D + offs, q, mask=mask)
@@ -250,7 +250,7 @@ def _build():
         y = ((hf * inv).to(H_ptr.dtype.element_ty) * w).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
         bad = tl.max((y != y).to(tl.int32), axis=0)
-        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        s = tl.where(bad > 0, float("nan"), tl.math.div_rn(amax, 448.0))
         v = tl.math.div_rn(y, s)
         q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + row * D + offs, q, mask=mask)
@@ -276,7 +276,7 @@ def _build():
             y = g * tl.sigmoid(g) * u
             amax = tl.maximum(amax, tl.max(tl.abs(y), axis=0))
             bad = tl.maximum(bad, tl.max((y != y).to(tl.int32), axis=0))
-        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        s = tl.where(bad > 0, float("nan"), tl.math.div_rn(amax, 448.0))
         tl.store(SO_ptr + row, s)
         for start in tl.range(0, I, BLOCK):
             offs = start + tl.arange(0, BLOCK)
@@ -327,7 +327,7 @@ def _build():
             y = ((mixed * inv).to(dt) * w).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
         bad = tl.max((y != y).to(tl.int32), axis=0)
-        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        s = tl.where(bad > 0, float("nan"), tl.math.div_rn(amax, 448.0))
         v = tl.math.div_rn(y, s)
         q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + q_base, q, mask=mask)
@@ -369,7 +369,7 @@ def _build():
             y = ((mixed * inv).to(dt) * w).to(tl.float32)
         amax = tl.maximum(tl.max(tl.abs(y), axis=0), 1e-12)
         bad = tl.max((y != y).to(tl.int32), axis=0)
-        s = tl.where(bad > 0, float("nan"), amax / 448.0)
+        s = tl.where(bad > 0, float("nan"), tl.math.div_rn(amax, 448.0))
         v = tl.math.div_rn(y, s)
         q = tl.where(v != v, v, tl.minimum(tl.maximum(v, -448.0), 448.0)).to(tl.float8e4nv)
         tl.store(QO_ptr + base, q, mask=mask)
@@ -641,7 +641,7 @@ def _build():
             y = 0.5 * g * (1.0 + th) * u
             amax = tl.maximum(amax, tl.max(tl.abs(y), axis=0))
             bad = tl.maximum(bad, tl.max((y != y).to(tl.int32), axis=0))
-        scale = tl.where(bad > 0, float("nan"), tl.maximum(amax, 1e-12) / 448.0)
+        scale = tl.where(bad > 0, float("nan"), tl.math.div_rn(tl.maximum(amax, 1e-12), 448.0))
         tl.store(S_ptr + row, scale)
         for off in range(0, I, BLOCK):
             idx = off + tl.arange(0, BLOCK)
@@ -1224,12 +1224,21 @@ def rowfp8_mm(q: torch.Tensor, s: torch.Tensor, w_q: torch.Tensor, w_s: torch.Te
     """Fast cuBLAS FP8 GEMM: q [Mp, K] e4m3, s [Mp, 1] fp32, w_q [N, K] e4m3, w_s [1, N] fp32 -> out_shape.
     Fast accumulation unless --fp8-accum full or --deterministic turned it off (engine.FP8_FAST_ACCUM), as in the
     other engines' FP8 GEMMs."""
+    if m_orig == 0:
+        return torch.empty(out_shape, dtype=out_dtype, device=q.device)
     if q.is_cuda:
         from .engine import FP8_FAST_ACCUM
-        y = torch._scaled_mm(
-            q, w_q.t(), scale_a=s, scale_b=w_s,
-            bias=None if bias is None else bias.to(out_dtype),
-            out_dtype=out_dtype, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig]
+        if out_dtype != torch.bfloat16:
+            y = torch._scaled_mm(
+                q, w_q.t(), scale_a=s, scale_b=w_s,
+                bias=None, out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig].to(out_dtype)
+            if bias is not None:
+                y = y + bias.to(out_dtype)
+        else:
+            y = torch._scaled_mm(
+                q, w_q.t(), scale_a=s, scale_b=w_s,
+                bias=None if bias is None else bias.to(out_dtype),
+                out_dtype=out_dtype, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig]
         return y.reshape(out_shape)
     y = (q[:m_orig].float() * s[:m_orig]) @ (w_q.float() * w_s.t()).t()
     if bias is not None:

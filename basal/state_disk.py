@@ -732,8 +732,10 @@ class DiskTier:
         """Queues a state for writing (per layer (K, V) [kv heads, tokens, head size]) as host copies; False when the
         write is dropped (the arena or the queue full, or the tier closed): the file it would replace is kept.
         replaces: the key of a state this one extends; its file goes once this one is written."""
+        tok_arr = np.array(tokens, dtype=np.int64, copy=True)
+        tok_arr.flags.writeable = False
         size = sum(-(-t.numel() * t.element_size() // ALIGN) * ALIGN for k, v in kv for t in (k, v))
-        file_size = self._file_size(kv, tokens)
+        file_size = self._file_size(kv, tok_arr)
         with self.lock:
             if self.closed:
                 self.write_drops += 1
@@ -765,7 +767,7 @@ class DiskTier:
             if start is not None:
                 try:  # (under the lock: the arena's spans and the queue in one order)
                     host, ev = self._host(kv, start)
-                    self.queue.put_nowait((key, host, ev, np.asarray(tokens, dtype=np.int64), replaces, start))
+                    self.queue.put_nowait((key, host, ev, tok_arr, replaces, start))
                 except BaseException as e:
                     self.regions.pop()
                     self.pending.discard(key)
@@ -780,7 +782,7 @@ class DiskTier:
             with self.lock:
                 if self.closed:  # (closed during the copy: its writer is gone, the copy would stay in its queue)
                     raise queue.Full
-                self.queue.put_nowait((key, host, None, np.asarray(tokens, dtype=np.int64), replaces, None))
+                self.queue.put_nowait((key, host, None, tok_arr, replaces, None))
         except BaseException as e:
             host = None
             with self.lock:

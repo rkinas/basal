@@ -33,17 +33,28 @@ def available(device=None):
     return None
 
 
+def _check_shapes(q, k, v):
+    if k.shape[1] <= 0 or v.shape[1] != k.shape[1] or q.shape[1] % k.shape[1] != 0:
+        raise ValueError(
+            f"attn512: query heads ({q.shape[1]}) must be a multiple of key/value heads ({k.shape[1]}, {v.shape[1]})"
+        )
+    if k.shape[2] != q.shape[2] or v.shape[2] != q.shape[2]:
+        raise ValueError(
+            f"attn512: key/value length ({k.shape[2]}, {v.shape[2]}) must equal query length {q.shape[2]}"
+        )
+
+
 def _check_cuda_inputs(q, k, v):
     if q.dtype not in (torch.bfloat16, torch.float16):
         raise ValueError(f"attn512 requires bfloat16 or float16, got {q.dtype}")
     if q.shape[-1] != 512:
         raise ValueError(f"attn512 requires head_dim 512, got {q.shape[-1]}")
-    if k.shape[2] < q.shape[2] or v.shape[2] < q.shape[2]:
-        raise ValueError(f"attn512: key/value length ({k.shape[2]}, {v.shape[2]}) < query length {q.shape[2]}")
+    _check_shapes(q, k, v)
 
 
 def reference(q, k, v, scale=1.0):
     """The kernel's maths without the kernel (CPU, tests): causal softmax attention in fp32 (or wider), grouped heads."""
+    _check_shapes(q, k, v)
     g, dt = q.shape[1] // k.shape[1], torch.promote_types(q.dtype, torch.float32)
     k, v = k.to(dt).repeat_interleave(g, 1), v.to(dt).repeat_interleave(g, 1)
     s = (q.to(dt) @ k.transpose(-1, -2)) * scale
@@ -148,8 +159,7 @@ def prepare():
 def attention(q, k, v, scale=1.0):
     """Causal attention of plain rows: q [b, Hq, L, 512], k / v [b, Hkv, L, 512] (Hq a multiple of Hkv; v may be k)
     -> [b, Hq, L, 512] in q's dtype."""
-    if k.shape[2] < q.shape[2] or v.shape[2] < q.shape[2]:
-        raise ValueError(f"attn512: key/value length ({k.shape[2]}, {v.shape[2]}) < query length {q.shape[2]}")
+    _check_shapes(q, k, v)
     if not q.is_cuda:
         return reference(q, k, v, scale)
     _check_cuda_inputs(q, k, v)

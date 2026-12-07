@@ -1436,6 +1436,8 @@ class VarLoopForward:
 
     def signature_options(self) -> dict | None:
         """Canonical dict of active non-default VarLoop runtime options for decision_rules signature, else None."""
+        if self.contrast_omega <= 0.0 or self.num_passes <= 1:
+            return None
         opts = {}
         if self._cd_kw["cd_ref"] != "first":
             opts["cd_ref"] = self._cd_kw["cd_ref"]

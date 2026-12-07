@@ -2182,9 +2182,13 @@ class StateCache:
         """Stores a state's keys / values; with its token ids (tokens) it is also found by states that begin with it.
         replaces: the key of an entry this one extends to its end (an agent loop keeps one entry, not one per step).
         persist: also to the disk tier, as computed (a state read from there is not written back)."""
-        if persist and self.disk is not None and tokens is not None:
+        own = None
+        if tokens is not None:
+            own = np.array(tokens, dtype=np.int64, copy=True)
+            own.flags.writeable = False
+        if persist and self.disk is not None and own is not None:
             try:  # (a dropped write keeps the file it would replace: a shorter state, still a correct one)
-                self.disk.save(key, kv, tokens, replaces)
+                self.disk.save(key, kv, own, replaces)
             except Exception as e:  # (the disk never fails a request: the state is kept in memory as without it)
                 self.disk.warn("queued for writing", e)
         if self.bits != 16:
@@ -2202,7 +2206,6 @@ class StateCache:
                 self._drop(replaces)
             if key in self.entries:
                 return
-            own = None if tokens is None else np.asarray(tokens, dtype=np.int64)
             blocks = () if own is None else self._blocks(own)
             self.entries[key] = (kv, size, own, blocks, ev)
             self.used += size
@@ -2620,7 +2623,7 @@ class GraphBackend(EagerBackend):
         def _weak_check(n, kv):
             fn = check_ref()
             if fn is None:
-                raise ValueError("backend closed")
+                raise RuntimeError("engine closed")
             return fn(n, kv)
 
         while not cache.closed:
@@ -5602,12 +5605,23 @@ def mlx_sliding_mistral_refused(model_dir):
     mt = str(text.get("model_type") or cfg.get("model_type") or "")
     if mt != "mistral":
         return None
-    sw = text.get("sliding_window")
-    if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
-        return None
+    if "sliding_window" in text:
+        sw = text["sliding_window"]
+        if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
+            return None
+        how = f"sets sliding_window={sw}"
+    else:
+        try:
+            from transformers import MistralConfig
+            sw = MistralConfig().sliding_window
+        except Exception:
+            sw = 4096
+        if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
+            return None
+        how = f"omits sliding_window (defaults to {sw})"
     lt = text.get("layer_types")
     if lt is None or (isinstance(lt, list) and "sliding_attention" in lt):
-        return (f"its config.json sets sliding_window={sw} on a mistral model, which mlx-lm maps to Llama full "
+        return (f"its config.json {how} on a mistral model, which mlx-lm maps to Llama full "
                 "attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
     return None
 
@@ -7027,15 +7041,20 @@ class FP8Linear(torch.nn.Module):
     def forward(self, x):
         shape, dt = x.shape, x.dtype
         x = x.reshape(-1, self.in_features)
+        if x.shape[0] == 0:
+            return x.new_empty((*shape[:-1], self.out_features))
         q = fp8_cast(x, self.input_scale)
         if x.is_cuda:
             m = q.shape[0]
             if m % 16:  # FP8 GEMM operands: rows padded to a multiple of 16
                 q = torch.nn.functional.pad(q.view(torch.uint8), (0, 0, 0, -m % 16)).view(torch.float8_e4m3fn)
+            fuse_bias = self.bias is not None and dt != torch.float32
             y = torch._scaled_mm(q, self.weight.t(), scale_a=self.input_scale, scale_b=self.weight_scale,
-                                 bias=None if self.bias is None else self.bias.to(dt), out_dtype=dt,
+                                 bias=self.bias.to(dt) if fuse_bias else None, out_dtype=dt,
                                  use_fast_accum=FP8_FAST_ACCUM[0])
             y = y[:m]
+            if self.bias is not None and not fuse_bias:
+                y = y + self.bias.to(torch.float32)
         else:
             y = (q.float() * self.input_scale) @ (self.weight.float() * self.weight_scale).t()
             y = (y if self.bias is None else y + self.bias.float()).to(dt)

@@ -504,22 +504,27 @@ class MLXMetalForward:
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            if use_steel_flat:
+            if use_steel_flat and not (qkv_raw.dtype != mx.float32 and T <= 8 and T * ly.H > 32 * ly.Hkv):
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
                 o = scaled_dot_product_attention(q, k, v, cache=None, scale=ly.scale, mask=flat_mask)
                 o_2d = o[0].transpose(1, 0, 2).reshape(T, ly.H * ly.D)
             elif use_hybrid:
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
-                qp = q[:P].transpose(1, 0, 2)[None]
-                kp = k[:P].transpose(1, 0, 2)[None]
-                vp = v[:P].transpose(1, 0, 2)[None]
-                op = scaled_dot_product_attention(qp, kp, vp, cache=None, scale=ly.scale,
-                                                  mask="causal" if P > 1 else None)[0].transpose(1, 0, 2)
+                if qkv_raw.dtype != mx.float32 and P <= 8 and P * ly.H > 32 * ly.Hkv:
+                    empty = mx.zeros((1, ly.Hkv, 0, ly.D), dtype=q.dtype)
+                    op = ma.past_kv_attn(q[:P][None], k[:P][None], v[:P][None], empty, empty, ly.scale)[0]
+                else:
+                    qp = q[:P].transpose(1, 0, 2)[None]
+                    kp = k[:P].transpose(1, 0, 2)[None]
+                    vp = v[:P].transpose(1, 0, 2)[None]
+                    op = scaled_dot_product_attention(qp, kp, vp, cache=None, scale=ly.scale,
+                                                      mask="causal" if P > 1 else None)[0].transpose(1, 0, 2)
                 osfx = ma.suffix_soam_attn(q[P:], k, v, sfx_bstart, P, ly.scale)
                 o_2d = mx.concatenate([op, osfx], axis=0).reshape(T, ly.H * ly.D)
             else:
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
-                o_2d = ma.flat_soam_attn(q, k, v, grp, seg, blk_bounds, ly.scale, two_way=two_way).reshape(T, ly.H * ly.D)
+                bb = blk_bounds if blk_bounds is not None else mx.array([[0, 1]], dtype=mx.int32)
+                o_2d = ma.flat_soam_attn(q, k, v, grp, seg, bb, ly.scale, two_way=two_way).reshape(T, ly.H * ly.D)
             r = ly.o_proj(o_2d)
             h, x2 = mk.add_rmsnorm(h, r, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)
             d_raw = ly.mlp_step(x2)
@@ -559,9 +564,15 @@ class MLXMetalForward:
         for i in range(self.last):
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
-            q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
-            o = scaled_dot_product_attention(q, k, v, cache=None, scale=ly.scale, mask=None)
-            o_2d = o[0].transpose(1, 0, 2).reshape(L, ly.H * ly.D)
+            if qkv_raw.dtype != mx.float32 and L <= 8 and L * ly.H > 32 * ly.Hkv:
+                q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
+                zeros = mx.zeros((L,), dtype=mx.int32)
+                bb = mx.array([[0, 1]], dtype=mx.int32)
+                o_2d = ma.flat_soam_attn(q, k, v, zeros, zeros, bb, ly.scale, two_way=True).reshape(L, ly.H * ly.D)
+            else:
+                q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
+                o = scaled_dot_product_attention(q, k, v, cache=None, scale=ly.scale, mask=None)
+                o_2d = o[0].transpose(1, 0, 2).reshape(L, ly.H * ly.D)
             r = ly.o_proj(o_2d)
             h, x2 = mk.add_rmsnorm(h, r, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)
             d_raw = ly.mlp_step(x2)

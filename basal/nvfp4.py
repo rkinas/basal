@@ -236,8 +236,9 @@ class NVFP4Linear(torch.nn.Module):
         self.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
         self.alpha = torch.nn.Parameter((wg * xg).float().reshape(1), requires_grad=False)
         self.inv_g = torch.nn.Parameter((1.0 / xg).float().reshape(1), requires_grad=False)
-        self.wg, self.xg = wg, xg
-        self.bias = bias
+        self.register_buffer("wg", wg.detach() if isinstance(wg, torch.Tensor) else torch.tensor(wg, device=weight.device, dtype=torch.float32), persistent=False)
+        self.register_buffer("xg", xg.detach() if isinstance(xg, torch.Tensor) else torch.tensor(xg, device=weight.device, dtype=torch.float32), persistent=False)
+        self.register_buffer("bias", None if bias is None else bias.detach())
         self.out_features, self.in_features = weight.shape[0], weight.shape[1] * 2
 
     @classmethod
