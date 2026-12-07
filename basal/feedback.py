@@ -34,8 +34,11 @@ request id).
 """
 import argparse
 import json
+import os
+import secrets
 import sys
 from collections import Counter, OrderedDict
+from pathlib import Path
 
 from .decision_log import has_media, request_key
 from .jsonl import JSONLError, records, write
@@ -223,6 +226,74 @@ def summary(report, out):
     return "\n".join(lines)
 
 
+def _dir_case_insensitive(parent):
+    """Probe whether an existing directory treats ASCII filename case identically."""
+    parent = Path(parent)
+    for _ in range(16):
+        token = f".{os.getpid()}.{secrets.token_hex(8)}"
+        lo = parent / (token + "a")
+        hi = parent / (token + "A")
+        try:
+            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return False
+        try:
+            os.close(fd_num)
+            try:
+                return hi.exists() and os.path.samefile(lo, hi)
+            except OSError:
+                return False
+        finally:
+            try:
+                lo.unlink()
+            except OSError:
+                pass
+    return False
+
+
+def same_destination(a, b):
+    """Whether two paths resolve to the same file (including symlinks, hard-link aliases, and case-insensitive
+    directory aliases even when one or both files do not exist yet)."""
+    pa, pb = Path(a), Path(b)
+    try:
+        ra, rb = pa.resolve(), pb.resolve()
+    except (OSError, RuntimeError):
+        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
+    if ra == rb:
+        return True
+    try:
+        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
+            return True
+    except OSError:
+        pass
+    try:
+        if ra.parent.is_dir() and rb.parent.is_dir() and os.path.samefile(ra.parent, rb.parent):
+            if ra.name == rb.name:
+                return True
+            if ra.name.casefold() == rb.name.casefold():
+                return _dir_case_insensitive(ra.parent)
+    except OSError:
+        pass
+    return False
+
+
+def check_destinations(inputs, outputs):
+    """Refuse colliding output paths or outputs colliding with inputs before reading or writing."""
+    present_out = [(flag, path) for flag, path in outputs if path]
+    for i, (f1, p1) in enumerate(present_out):
+        for f2, p2 in present_out[i + 1:]:
+            if same_destination(p1, p2):
+                raise SystemExit(f"basal-feedback: {f1} {p1} and {f2} {p2} point to the same file: give two different paths")
+    present_in = [(flag, path) for flag, path in inputs if path]
+    for in_flag, in_p in present_in:
+        for out_flag, out_p in present_out:
+            if same_destination(in_p, out_p):
+                raise SystemExit(f"basal-feedback: {out_flag} {out_p} and {in_flag} {in_p} point to the same file: give "
+                                 "another output path")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="basal-feedback", description=__doc__.split("\n\n")[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split("\n\n", 1)[1])
@@ -239,16 +310,20 @@ def main(argv=None):
             for key, n in Counter(serving_key(r) for _, r in read_log(a.log)).most_common():
                 print(f"{n:>8}  {key}")
             return 0
+        check_destinations([("log", a.log), ("labels", a.labels)], [("--out", a.out), ("--report", a.report)])
         out, report = join(a.log, a.labels, a.serving)
     except (JSONLError, OSError) as e:
         raise SystemExit(f"basal-feedback: {e}") from None
     if not out:
         print(summary(report, a.out), file=sys.stderr)
         raise SystemExit("basal-feedback: no labelled request to write")
-    write(a.out, out)
-    if a.report:
-        from .jsonl import write_json
-        write_json(a.report, report, indent=1)
+    try:
+        write(a.out, out)
+        if a.report:
+            from .jsonl import write_json
+            write_json(a.report, report, indent=1)
+    except (JSONLError, OSError) as e:
+        raise SystemExit(f"basal-feedback: {e}") from None
     print(summary(report, a.out), file=sys.stderr)
     return 0
 

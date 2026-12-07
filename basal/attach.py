@@ -117,6 +117,12 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
         raise SystemExit(f"--out {out}: not a directory")
     if out.exists() and any(out.iterdir()) and not force:
         raise SystemExit(f"--out {out}: not empty (--force replaces the links and files basal-attach writes)")
+    chat_template_text = None
+    if chat_template:
+        try:
+            chat_template_text = Path(chat_template).read_text(encoding="utf-8")
+        except OSError as e:
+            raise SystemExit(f"--chat-template {chat_template}: {e}") from None
     out.mkdir(parents=True, exist_ok=True)
     if force:
         forget_previous(out, {f.name for f in src.iterdir()})
@@ -145,8 +151,8 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
             and tok.chat_template != getattr(AutoTokenizer.from_pretrained(src), "chat_template", None):
         raise SystemExit(f"--out {out}: its chat_template.jinja is not the base's (a file of your own, or of a base "
                          "attached there before); remove it, or give --chat-template")
-    if chat_template or not getattr(tok, "chat_template", None):
-        template = Path(chat_template).read_text(encoding="utf-8") if chat_template else PLAIN_TEMPLATE
+    if chat_template_text is not None or not getattr(tok, "chat_template", None):
+        template = chat_template_text if chat_template_text is not None else PLAIN_TEMPLATE
         (out / "chat_template.jinja").unlink(missing_ok=True)
         (out / "chat_template.jinja").write_text(template, encoding="utf-8")
         tok = AutoTokenizer.from_pretrained(out)
@@ -158,8 +164,8 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
     name, rev = model_identity(base, src)
     meta = {"prompt": fmt, "layout": "canonical",
             "attached": {"base": name, "revision": rev, "model_type": config.get("model_type"),
-                         "chat_template": "chat_template.jinja (plain)" if template == PLAIN_TEMPLATE
-                         else "chat_template.jinja (--chat-template)" if template else "the base's",
+                         "chat_template": "chat_template.jinja (--chat-template)" if chat_template_text is not None
+                         else "chat_template.jinja (plain)" if template is not None else "the base's",
                          "date": datetime.date.today().isoformat(), "tool": f"basal-attach {__version__}",
                          "files": files},
             "readout": {"codes": "".join(FORMATS[fmt]["codes"]) if fmt == 1 else list(FORMATS[fmt]["codes"]),

@@ -309,15 +309,22 @@ def systemone_temperatures(cal):
         if isinstance(raw_o, (bool, np.bool_)):
             raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
         if isinstance(raw_o, (float, np.floating)):
-            if not math.isfinite(raw_o) or not float(raw_o).is_integer():
+            if not math.isfinite(raw_o) or not float(raw_o).is_integer() or float(raw_o) < 1:
                 raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
         elif isinstance(raw_o, str):
-            if raw_o != "auto" and not raw_o.startswith("2le"):
-                try:
-                    int(raw_o)
-                except (ValueError, OverflowError) as e:
-                    raise ValueError(f"calibration has invalid {where} ({e})") from None
-        elif not isinstance(raw_o, (int, np.integer)):
+            if raw_o == "auto":
+                continue
+            if raw_o.startswith("2le"):
+                if not re.fullmatch(r"2le[0-9]+", raw_o) or int(raw_o[3:]) < 2:
+                    raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+            else:
+                s = raw_o.strip()
+                if not re.fullmatch(r"[0-9]+", s) or int(s) < 1:
+                    raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+        elif isinstance(raw_o, (int, np.integer)):
+            if int(raw_o) < 1:
+                raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+        else:
             raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
     try:
         orders = calibration_orders(cal)

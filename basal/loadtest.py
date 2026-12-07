@@ -150,7 +150,10 @@ async def _determinism(a, bodies):
 
     def probs(r):
         r.raise_for_status()
-        data = r.json()
+        try:
+            data = r.json()
+        except ValueError as e:
+            raise SystemExit(f"basal-loadtest: {a.url}: the reply is not JSON ({e})") from None
         if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
             return None
         out = {}

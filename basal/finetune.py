@@ -219,6 +219,53 @@ def pick_dtype(name, device):
     return torch.bfloat16 if device == "mps" else torch.float32
 
 
+def _paths_overlap(a, b):
+    """Whether two directory paths refer to the same directory or one lies inside the other, including symlinks and
+    case-insensitive filesystem aliases (even when a descendant does not exist yet)."""
+    pa, pb = Path(a), Path(b)
+    try:
+        ra, rb = pa.resolve(), pb.resolve()
+    except (OSError, RuntimeError):
+        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
+    if ra == rb or ra in rb.parents or rb in ra.parents:
+        return True
+
+    def _existing_ancestors(p):
+        ancs = []
+        for anc in (p, *p.parents):
+            try:
+                if anc.exists():
+                    ancs.append(anc)
+            except OSError:
+                continue
+        return ancs
+
+    try:
+        a_exists = ra.exists()
+    except OSError:
+        a_exists = False
+    try:
+        b_exists = rb.exists()
+    except OSError:
+        b_exists = False
+
+    if a_exists:
+        for anc in _existing_ancestors(rb):
+            try:
+                if os.path.samefile(ra, anc):
+                    return True
+            except OSError:
+                continue
+    if b_exists:
+        for anc in _existing_ancestors(ra):
+            try:
+                if os.path.samefile(rb, anc):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("labelled", help="labelled JSONL, the input of basal-calibrate")
@@ -252,7 +299,7 @@ def main(argv=None):
         same_heldout = labelled.resolve() == heldout.resolve() or (
             labelled.exists() and heldout.exists() and os.path.samefile(labelled, heldout)
         )
-    except OSError:
+    except (OSError, RuntimeError):
         same_heldout = False
     if same_heldout:
         raise SystemExit(f"labelled input {a.labelled} collides with {heldout}: copy the input elsewhere or give "
@@ -261,8 +308,10 @@ def main(argv=None):
     why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on") or refused(meta, a.model)
     if why:  # (from its metadata, before the weights download)
         raise SystemExit(why)
+    if _paths_overlap(out, meta):
+        raise SystemExit("--out and the input checkpoint must not overlap")
     src = Path(resolve(a.model)).resolve()
-    if out == src or out in src.parents or src in out.parents:
+    if _paths_overlap(out, src):
         raise SystemExit("--out and the input checkpoint must not overlap")
     if out.exists() and not out.is_dir():
         raise SystemExit(f"--out {out}: not a directory")

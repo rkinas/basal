@@ -102,6 +102,7 @@ import json
 import math
 import os
 import re
+import secrets
 import sys
 from collections import defaultdict
 from decimal import Decimal
@@ -320,9 +321,10 @@ def task_units(name, q, gold, state, lang=None):
             raise ValueError("multi-label classify has no automated flag (it reports set_confidence): ask it "
                              "single-label, or each label as a noul question")
         keys = list(task_types._labels(q.get("labels") or q.get("criteria"), name)) + (["none"] if q.get("none") else [])
-        if isinstance(gold, (dict, list)) or str(gold) not in keys:
+        g = None if isinstance(gold, (dict, list)) else json_key(gold)
+        if g is None or g not in keys:
             raise ValueError(f"gold {gold!r} is not a label (keys: {', '.join(keys[:10])})")
-        return [(None, str(gold))]
+        return [(None, g)]
     if t == "verify":
         claims = q["claims"]
         keys = [str(i) for i in range(len(claims))] if isinstance(claims, list) else [str(k) for k in claims]
@@ -569,7 +571,39 @@ def uncalibrated(entry, base):
     return entry
 
 
-def raw_rows(decisions, responses):
+def _routed_response_reason(r, expected_model=None):
+    """Why a server response cannot be bound to one replica's weights (blend, cascade escalation, fallback, or another
+    replica's model name), or None."""
+    if not isinstance(r, dict):
+        return None
+    exp = expected_model if isinstance(expected_model, str) and expected_model else None
+    resp_model = r.get("model")
+    if exp and isinstance(resp_model, str) and resp_model and resp_model != exp:
+        return f"the server answered with model {resp_model!r} instead of {exp!r} (routed to another replica)"
+    answers = r.get("answers")
+    if not isinstance(answers, dict):
+        return None
+    has_resp_routing = bool(r.get("fallback")) or bool(r.get("cascade"))
+    for qn, ans in answers.items():
+        if not isinstance(ans, dict):
+            continue
+        if "blend" in ans:
+            return f'question {qn!r}: the server returned blended answers ("blend" in answer)'
+        answered_by = ans.get("answered_by")
+        if answered_by is not None and answered_by != "first":
+            return f'question {qn!r}: the server returned a replaced answer ("answered_by": {answered_by!r})'
+        if "basal" in ans:
+            return f'question {qn!r}: the server returned a fallback-replaced answer ("basal" in answer)'
+        ans_model = ans.get("model")
+        if exp and isinstance(ans_model, str) and ans_model and ans_model != exp:
+            return f"question {qn!r}: the server answered with model {ans_model!r} instead of {exp!r}"
+        if ans.get("calibrated") is False and (
+                has_resp_routing or answered_by is not None or isinstance(ans_model, str)):
+            return f'question {qn!r}: the server returned an uncalibrated replaced answer ("calibrated": false)'
+    return None
+
+
+def raw_rows(decisions, responses, expected_model=None):
     """Decisions + responses -> (rows with the uncalibrated probabilities `p` over their keys, failed requests)."""
     rows, failed = [], {}
     for d in decisions:
@@ -577,11 +611,11 @@ def raw_rows(decisions, responses):
         if isinstance(r, Exception):
             failed[d["req"]] = f"line {d['line']}: {r}"
             continue
+        why = _routed_response_reason(r, expected_model)
+        if why:
+            raise SystemExit(f"basal-calibrate: {why}; basal-calibrate fits a single model and cannot bind routed or "
+                             "replaced probabilities to one replica's weights (calibrate each replica directly)")
         a = (r.get("answers") or {}).get(d["name"])
-        if isinstance(a, dict) and "blend" in a:
-            raise SystemExit("basal-calibrate: the server returned blended answers (\"blend\" in answer); "
-                             "basal-calibrate fits a single model and cannot bind blended probabilities to one "
-                             "replica's weights (calibrate each replica directly)")
         if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
             failed[(d["req"], d["name"])] = f"line {d['line']}, question {d['name']!r}: no answer"
             continue
@@ -2169,19 +2203,57 @@ def parser():
     return ap
 
 
+def _dir_case_insensitive(parent):
+    """Probe whether an existing directory treats ASCII filename case identically."""
+    parent = Path(parent)
+    for _ in range(16):
+        token = f".{os.getpid()}.{secrets.token_hex(8)}"
+        lo = parent / (token + "a")
+        hi = parent / (token + "A")
+        try:
+            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return False
+        try:
+            os.close(fd_num)
+            try:
+                return hi.exists() and os.path.samefile(lo, hi)
+            except OSError:
+                return False
+        finally:
+            try:
+                lo.unlink()
+            except OSError:
+                pass
+    return False
+
+
 def same_destination(a, b):
-    """Whether two output paths resolve to the same file (including symlinks and existing hard-link aliases)."""
+    """Whether two paths resolve to the same file (including symlinks, hard-link aliases, and case-insensitive
+    directory aliases even when one or both files do not exist yet)."""
     pa, pb = Path(a), Path(b)
     try:
-        if pa.resolve() == pb.resolve():
-            return True
+        ra, rb = pa.resolve(), pb.resolve()
     except (OSError, RuntimeError):
-        if os.path.abspath(pa) == os.path.abspath(pb):
-            return True
+        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
+    if ra == rb:
+        return True
     try:
-        return pa.exists() and pb.exists() and pa.samefile(pb)
+        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
+            return True
     except OSError:
-        return False
+        pass
+    try:
+        if ra.parent.is_dir() and rb.parent.is_dir() and os.path.samefile(ra.parent, rb.parent):
+            if ra.name == rb.name:
+                return True
+            if ra.name.casefold() == rb.name.casefold():
+                return _dir_case_insensitive(ra.parent)
+    except OSError:
+        pass
+    return False
 
 
 def options(a):
@@ -2220,8 +2292,21 @@ def options(a):
             raise SystemExit(f"--save-rows {a.save_rows}: is a directory")
         if not rows_p.parent.is_dir():
             raise SystemExit(f"--save-rows {a.save_rows}: directory {rows_p.parent} does not exist")
-    if not a.report_only and a.out and a.save_rows and same_destination(a.out, a.save_rows):
-        raise SystemExit(f"--out {a.out} and --save-rows {a.save_rows} point to the same file: give two different paths")
+    outputs = []
+    if not a.report_only and a.out:
+        outputs.append(("--out", a.out))
+    if a.save_rows:
+        outputs.append(("--save-rows", a.save_rows))
+    for i, (f1, p1) in enumerate(outputs):
+        for f2, p2 in outputs[i + 1:]:
+            if same_destination(p1, p2):
+                raise SystemExit(f"{f1} {p1} and {f2} {p2} point to the same file: give two different paths")
+    for in_flag, in_p in (("input", a.input),):
+        if not in_p:
+            continue
+        for out_flag, out_p in outputs:
+            if same_destination(in_p, out_p):
+                raise SystemExit(f"{out_flag} {out_p} and {in_flag} {in_p} point to the same file: give another output path")
     if a.strict and a.reference is None:
         raise SystemExit("--strict needs --reference (basal-1.5 or a calibration file with gates.ece_lofo)")
     return (targets, *reference_values(a.reference))
@@ -2298,8 +2383,32 @@ def external_content_id(md, kind, gguf=None):
     return None
 
 
+def _active_routing(caps):
+    """Names of active multi-model routing features advertised by GET /v1/capabilities, or []."""
+    if not isinstance(caps, dict):
+        return []
+    reasons = []
+    rinfo = caps.get("router")
+    if isinstance(rinfo, dict):
+        if rinfo.get("blend_models"):
+            reasons.append(f"router blend ({rinfo['blend_models']} models)")
+        if rinfo.get("cascade_levels"):
+            reasons.append(f"cascade escalation ({rinfo['cascade_levels']} levels)")
+        if rinfo.get("fallback"):
+            reasons.append("LLM fallback")
+        routes = rinfo.get("routes")
+        if routes:
+            desc = ", ".join(map(str, routes)) if isinstance(routes, (list, tuple)) else str(routes)
+            reasons.append(f"script routes ({desc})")
+    if not reasons:
+        rm = caps.get("router_models")
+        if isinstance(rm, dict) and any(rm.values()):
+            reasons.append(", ".join(k for k, v in rm.items() if v))
+    return reasons
+
+
 def check_no_blend(base, api_key, models_data=None):
-    """Refuse a blending router before collecting readouts: blended probabilities cannot bind to one replica's weights."""
+    """Refuse a routing router (blend, cascade, fallback, script routes) before collecting readouts."""
     import httpx
     if isinstance(models_data, dict) and models_data.get("blend"):
         raise SystemExit(f"--url {base}: the server blends multiple models (router blend); basal-calibrate fits a "
@@ -2309,11 +2418,11 @@ def check_no_blend(base, api_key, models_data=None):
         rc = httpx.get(base + "/v1/capabilities", timeout=30, headers=headers(api_key), trust_env=proxied(base),
                        **env_certs(base))
         if getattr(rc, "status_code", None) == 200:
-            caps = rc.json()
-            if isinstance(caps, dict) and isinstance(caps.get("router"), dict) and caps["router"].get("blend_models"):
-                raise SystemExit(f"--url {base}: the server blends {caps['router']['blend_models']} models "
-                                 "(router blend); basal-calibrate fits a single model and cannot bind blended "
-                                 "probabilities to one replica's weights (calibrate each replica directly)")
+            reasons = _active_routing(rc.json())
+            if reasons:
+                raise SystemExit(f"--url {base}: the server uses {', '.join(reasons)}; basal-calibrate fits a single "
+                                 "model and cannot bind routed or replaced probabilities to one replica's weights "
+                                 "(calibrate each replica directly)")
     except SystemExit:
         raise
     except Exception:  # noqa: BLE001 (endpoint may not serve /v1/capabilities)
@@ -2339,13 +2448,22 @@ def http_context(a):
         entry = uncalibrated(data["models"][0], base)
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
         raise SystemExit(f"--url {a.url}: no basal server answers ({e})") from None
-    c = argparse.Namespace(base=base, mode=a.mode or entry.get("mode"))
+    served_mode = entry.get("mode")
+    c = argparse.Namespace(base=base, mode=served_mode or a.mode)
+    c.llama_graph = entry.get("llama_graph") == "on" or str(c.mode or "").startswith("llamagraph")
+    c.mlx_metal = entry.get("mlx_forward") == "metal" or str(c.mode or "").startswith("mlx.metal")
+    if a.mode and served_mode and a.mode != served_mode and a.mode != _base_cli_mode(served_mode):
+        raise SystemExit(f"--url {base}: --mode {a.mode} conflicts with the server's reported mode {served_mode!r} "
+                         "(omit --mode to use the server's mode)")
+    if getattr(a, "mlx_forward", None) == "metal" and not c.mlx_metal:
+        raise SystemExit(f"--url {base}: --mlx-forward metal conflicts with the server's reported mode {served_mode!r}")
+    if getattr(a, "llama_graph", None) == "on" and not c.llama_graph:
+        raise SystemExit(f"--url {base}: --llama-graph on conflicts with the server's reported mode {served_mode!r}")
+    c.served_name = entry.get("name") if isinstance(entry.get("name"), str) and entry.get("name") else None
     c.adapter = entry.get("adapter")  # the server's --adapter identity (name@sha256)
     c.engine = f"{c.mode} at {base}" + (f" --adapter {c.adapter.split('@')[0]}" if c.adapter else "")
     c.orders = entry.get("orders")  # the server's option orders (servers before this field: unknown)
     c.reread = entry.get("reread")  # its --reread settings (null: off; servers before 3.0: unknown)
-    c.llama_graph = entry.get("llama_graph") == "on" or str(c.mode or "").startswith("llamagraph")
-    c.mlx_metal = entry.get("mlx_forward") == "metal" or str(c.mode or "").startswith("mlx.metal")
     if str(c.mode or "").startswith("llamagraph"):
         c.kind = "graph"
         c.quant = c.mode.split(".", 1)[1] if "." in c.mode else entry.get("quant")
@@ -2371,9 +2489,18 @@ def http_context(a):
     if md is not None:  # the revision and model files the server serves (2.8)
         server_identity(c, entry, a)
     c.fmt = entry.get("prompt_format") or (model_format(md) if md is not None else 1)
-    # the layout the server reads prompts in (servers before 2.4.1 and canonical ones do not say)
-    a.layout = getattr(a, "layout", None) or entry.get("layout") or (model_layout(md) if md is not None
-                                                                      else "canonical")
+    # The live server's layout is authoritative when reported ("layout": null means canonical).
+    cli_layout = getattr(a, "layout", None)
+    if "layout" in entry:
+        served_layout = entry["layout"] or "canonical"
+        if cli_layout is not None and cli_layout != served_layout:
+            raise SystemExit(f"--url {base}: --layout {cli_layout} conflicts with the server's reported layout "
+                             f"{served_layout!r} (omit --layout to use the server's layout)")
+        a.layout = served_layout
+    else:
+        a.layout = cli_layout or (model_layout(md) if md is not None else "canonical")
+    c.layout = a.layout
+    c.explicit_layout = cli_layout is not None
     # the compared file is checked against the weights the server reports (its model_content and model_weights), with
     # or without --model; without --model the server's name stands in for the model (its --name, or the folder's name
     # with "+adapter"), which is no identity: the digests and the adapter decide (remote_mismatch)
@@ -2408,9 +2535,11 @@ def local_context(a):
     mode = a.mode or default_mode(a.model, a.revision)
     srv = Server(argparse.Namespace(**{**vars(a), "mode": mode, "name": None, "calibration": None,
                                        "no_calibration": True, "log_decisions": None}))
+    cli_layout = getattr(a, "layout", None)
     c = argparse.Namespace(mode=mode, kind=srv.kind, quant=a.quant or MODES[mode][1], fmt=srv.fmt, orders=srv.orders,
                            preset=getattr(srv.backend, "preset", None), llama_graph=getattr(srv, "llama_graph", False),
-                           mlx_metal=getattr(srv, "mlx_metal", False))
+                           mlx_metal=getattr(srv, "mlx_metal", False), served_name=None,
+                           layout=srv.layout, explicit_layout=cli_layout is not None)
     a.layout = srv.layout  # --layout, else the model's basal.json "layout"
     c.model, c.revision = model_identity(a.model, srv.md)
     c.files = model_files_id(srv.md, srv.kind)
@@ -2442,13 +2571,13 @@ def main(argv=None):
 
     def settle(responses):
         """The decision part: the fit on the decision questions, else the compared calibration kept as it is."""
+        expected_model = getattr(c, "served_name", None)
         for r in responses:
-            if isinstance(r, dict) and isinstance(r.get("answers"), dict):
-                if any(isinstance(ans, dict) and "blend" in ans for ans in r["answers"].values()):
-                    raise SystemExit("basal-calibrate: the server returned blended answers (\"blend\" in answer); "
-                                     "basal-calibrate fits a single model and cannot bind blended probabilities to one "
-                                     "replica's weights (calibrate each replica directly)")
-        rows, failed = raw_rows(decisions, responses)
+            why = _routed_response_reason(r, expected_model)
+            if why:
+                raise SystemExit(f"basal-calibrate: {why}; basal-calibrate fits a single model and cannot bind routed "
+                                 "or replaced probabilities to one replica's weights (calibrate each replica directly)")
+        rows, failed = raw_rows(decisions, responses, expected_model=expected_model)
         if failed:
             print(f"warning: {len(failed)} request(s) failed and are left out:\n  " + "\n  ".join(failed[:5]),
                   file=sys.stderr)
@@ -2481,6 +2610,50 @@ def main(argv=None):
         srv, c = local_context(a)
         _, task_responses = asyncio.run(two_passes(srv, bodies, task_bodies, a.concurrency, settle))
     finish(a, c, fitted, targets, small, len(bodies), units, len(task_bodies), task_responses)
+
+
+def _base_cli_mode(mode):
+    """Map a served mode label (e.g. 'mlx.metal', 'llamagraph.fp8', 'fp8 (experimental)') to its CLI --mode value."""
+    s = str(mode or "")
+    if s == "mlx.metal":
+        return "mlx"
+    if s == "mlx.metal.q8":
+        return "mlx-q8"
+    if s == "llamagraph":
+        return "fast"
+    if s.startswith("llamagraph."):
+        q = s.split(".", 1)[1]
+        return q if q in MODES else "fast"
+    if s == "fp8 (experimental)":
+        return "fp8"
+    return s
+
+
+def _serve_hint(a, c):
+    """The next-step basal-serve command line printed after writing a calibration file."""
+    mode = _base_cli_mode(c.mode)
+    parts = [f"basal-serve --model {a.model or '<model>'} --mode {mode}"]
+    if str(c.mode or "") == "fp8 (experimental)":
+        parts.append("--fp8-experimental on")
+    if getattr(c, "mlx_metal", False):
+        parts.append("--mlx-forward metal")
+    if getattr(c, "llama_graph", False):
+        parts.append("--llama-graph on")
+    default_orders = 2 if getattr(c, "fmt", 1) == 1 else 1
+    if getattr(c, "orders", None) is not None and (
+            getattr(a, "orders", None) is not None or getattr(a, "order_average", None) is not None
+            or c.orders != default_orders):
+        if isinstance(c.orders, int) and not isinstance(c.orders, bool) and c.orders > 2:
+            parts.append(f"--order-average {c.orders}")
+        else:
+            parts.append(f"--orders {c.orders}")
+    layout = getattr(c, "layout", None) or getattr(a, "layout", None)
+    if layout and (layout != "canonical" or getattr(c, "explicit_layout", False)):
+        parts.append(f"--layout {layout}")
+    if getattr(a, "adapter", None):
+        parts.append(f"--adapter {a.adapter}")
+    parts.append(f"--calibration {a.out}")
+    return " ".join(parts)
 
 
 def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_responses):
@@ -2544,8 +2717,11 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["fitted_on"]["task_requests"] = sum(not isinstance(r, Exception) for r in task_responses)
     if c.orders is not None:  # basal-serve applies the file only to these orders (or loads CALIBRATION.o<N>.json)
         cal["fitted_on"]["orders"] = c.orders
-    if getattr(a, "layout", None) not in (None, "canonical"):  # basal-serve applies it only in this layout (2.4.1)
-        cal["fitted_on"]["layout"] = a.layout
+    layout = getattr(c, "layout", None) or getattr(a, "layout", None)
+    if layout not in (None, "canonical"):  # basal-serve applies it only in this layout (2.4.1)
+        cal["fitted_on"]["layout"] = layout
+    else:
+        cal.pop("layout", None)
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
     cal["baseline"] = (str(a.calibration or f"{a.model}/{c.base_file.name}") if c.baseline else "none") + \
         (f" ({c.baseline['source_tag']})" if c.baseline.get("source_tag") else "")
@@ -2570,9 +2746,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         print("\n--report-only: no file written")
     else:
         write_out(a.out, cal)
-        print(f"\nwrote {a.out} (calibration file {c.fmt}, engine {cal['engine']})\n"
-              f"  basal-serve --model {a.model or '<model>'} --mode {c.mode}"
-              + (f" --adapter {a.adapter}" if getattr(a, "adapter", None) else "") + f" --calibration {a.out}")
+        print(f"\nwrote {a.out} (calibration file {c.fmt}, engine {cal['engine']})\n  {_serve_hint(a, c)}")
     summary(small + cert_notes(report, task_report, targets))
     if a.strict and report:
         strict_check(report, a.min_family)

@@ -38,10 +38,12 @@ Method (fit):
     the other four); a score space needs at least 20 groups, and the expected level rounded half up is compared with
     the argmax level the same way. The change is chosen only with strictly more correct out-of-fold decisions (a tie
     keeps the baseline), and its rule is then fitted on the whole of FIT;
-  * retention, on GATE: a one-sided paired bootstrap of the accuracy gain, --draws resamples of whole groups,
-    p = (1 + #{gain* <= 0}) / (draws + 1), Holm across the tests at --alpha. --retention bundle (default): one test per
-    type over the GATE decisions of all its changed spaces, all kept or all back to the baseline; per-space: one test
-    per changed space. A refused change keeps the baseline, with the reason in its "fit";
+  * retention, on GATE: a one-sided paired bootstrap of the accuracy gain (--draws resamples of whole groups,
+    p_boot = (1 + #{gain* <= 0}) / (draws + 1)) paired with a group-level sign-flip test (exact up to 16 groups,
+    else --draws random sign patterns), using p = max(p_boot, p_sign_flip) with Holm across the tests at --alpha.
+    --retention bundle (default): one test per type over the GATE decisions of all its changed spaces, all kept or all
+    back to the baseline; per-space: one test per changed space. A refused change keeps the baseline, with the reason in
+    its "fit";
   * the rules file is written, read back (decision_rules.load) and then reported once on FINAL: per space and in
     total the decisions, groups, baseline and rules accuracy, the paired gain with its two-sided 95% bootstrap interval,
     wins and losses (score: also the mean absolute error of each and of the expected level).
@@ -53,6 +55,7 @@ import hashlib
 import json
 import math
 import os
+import secrets
 import sys
 import zlib
 from collections import defaultdict
@@ -216,18 +219,42 @@ def model_entry(base, api_key):
         raise FitError(f"{base}: no basal server answers GET /v1/models ({e})") from None
 
 
+def _active_routing(caps):
+    """Names of active multi-model routing features advertised by GET /v1/capabilities, or []."""
+    if not isinstance(caps, dict):
+        return []
+    reasons = []
+    rinfo = caps.get("router")
+    if isinstance(rinfo, dict):
+        if rinfo.get("blend_models"):
+            reasons.append(f"router blend ({rinfo['blend_models']} models)")
+        if rinfo.get("cascade_levels"):
+            reasons.append(f"cascade escalation ({rinfo['cascade_levels']} levels)")
+        if rinfo.get("fallback"):
+            reasons.append("LLM fallback")
+        routes = rinfo.get("routes")
+        if routes:
+            desc = ", ".join(map(str, routes)) if isinstance(routes, (list, tuple)) else str(routes)
+            reasons.append(f"script routes ({desc})")
+    if not reasons:
+        rm = caps.get("router_models")
+        if isinstance(rm, dict) and any(rm.values()):
+            reasons.append(", ".join(k for k, v in rm.items() if v))
+    return reasons
+
+
 def check_no_blend(base, api_key):
-    """Refuse a blending router via GET /v1/capabilities when served."""
+    """Refuse a routing router (blend, cascade, fallback, script routes) via GET /v1/capabilities when served."""
     import httpx
     try:
         r = httpx.get(base + "/v1/capabilities", timeout=30, headers=headers(api_key), trust_env=proxied(base),
                       **env_certs(base))
         if getattr(r, "status_code", None) == 200:
-            data = r.json()
-            if isinstance(data, dict) and isinstance(data.get("router"), dict) and data["router"].get("blend_models"):
-                raise FitError(f"{base}: the server blends {data['router']['blend_models']} models (router blend): "
-                               "decision rules cannot bind blended probabilities to a single replica's inference "
-                               "signature (collect from each replica directly)")
+            reasons = _active_routing(r.json())
+            if reasons:
+                raise FitError(f"{base}: the server uses {', '.join(reasons)}: decision rules cannot bind routed or "
+                               "replaced probabilities to a single replica's inference signature (collect from each "
+                               "replica directly)")
     except FitError:
         raise
     except Exception:  # noqa: BLE001 (server may not serve /v1/capabilities)
@@ -284,11 +311,13 @@ def collect(url, parts, concurrency, api_key):
     warning = deterministic_warning(before)
     if warning:
         print(warning, file=sys.stderr)
+    expected_model = before.get("name") if isinstance(before.get("name"), str) and before.get("name") else None
     rows, errors = [], []
     for part, (bodies, decisions) in parts.items():
         print(f"{part}: {len(bodies)} requests, {len(decisions)} labelled decisions", file=sys.stderr)
         answers = asyncio.run(post_all(base + "/v1/systemone", bodies, concurrency, api_key))
-        rows += answer_rows(decisions, bodies, answers, before.get("early_exit_default"), errors)
+        rows += answer_rows(decisions, bodies, answers, before.get("early_exit_default"), errors,
+                            expected_model=expected_model)
     after = dr.inference_signature(model_entry(base, api_key))
     diff = dr.signature_diff(sig, after)
     if diff:
@@ -301,7 +330,39 @@ def collect(url, parts, concurrency, api_key):
     return header, rows
 
 
-def answer_rows(decisions, bodies, answers, early_exit_default, errors):
+def _routed_response_reason(r, expected_model=None):
+    """Why a server response cannot bind to one replica's inference signature (blend, cascade escalation, fallback,
+    or another replica's model name), or None."""
+    if not isinstance(r, dict):
+        return None
+    exp = expected_model if isinstance(expected_model, str) and expected_model else None
+    resp_model = r.get("model")
+    if exp and isinstance(resp_model, str) and resp_model and resp_model != exp:
+        return f"the server answered with model {resp_model!r} instead of {exp!r} (routed to another replica)"
+    answers = r.get("answers")
+    if not isinstance(answers, dict):
+        return None
+    has_resp_routing = bool(r.get("fallback")) or bool(r.get("cascade"))
+    for qn, ans in answers.items():
+        if not isinstance(ans, dict):
+            continue
+        if "blend" in ans:
+            return f'question {qn!r}: the server returned a blended answer ("blend" in answer)'
+        answered_by = ans.get("answered_by")
+        if answered_by is not None and answered_by != "first":
+            return f'question {qn!r}: the server returned a replaced answer ("answered_by": {answered_by!r})'
+        if "basal" in ans:
+            return f'question {qn!r}: the server returned a fallback-replaced answer ("basal" in answer)'
+        ans_model = ans.get("model")
+        if exp and isinstance(ans_model, str) and ans_model and ans_model != exp:
+            return f"question {qn!r}: the server answered with model {ans_model!r} instead of {exp!r}"
+        if ans.get("calibrated") is False and (
+                has_resp_routing or answered_by is not None or isinstance(ans_model, str)):
+            return f'question {qn!r}: the server returned an uncalibrated replaced answer ("calibrated": false)'
+    return None
+
+
+def answer_rows(decisions, bodies, answers, early_exit_default, errors, expected_model=None):
     """Decisions + the server's answers -> rows (probabilities over the decision's keys, in order); a failed request or
     an answer without finite probabilities for exactly its keys goes to errors."""
     rows, failed = [], set()
@@ -312,12 +373,10 @@ def answer_rows(decisions, bodies, answers, early_exit_default, errors):
                 failed.add(d["req"])
                 errors.append(f"{d['part']} line {d['line']}: {r}")
             continue
-        if isinstance(r, dict) and isinstance(r.get("answers"), dict):
-            for qn, ans in r["answers"].items():
-                if isinstance(ans, dict) and "blend" in ans:
-                    raise FitError(f"{d['part']} line {d['line']}, question {qn!r}: the server returned a blended "
-                                   "answer (\"blend\" in answer): decision rules cannot bind blended probabilities "
-                                   "to a single replica's inference signature (collect from each replica directly)")
+        why = _routed_response_reason(r, expected_model)
+        if why:
+            raise FitError(f"{d['part']} line {d['line']}: {why}: decision rules cannot bind routed or replaced "
+                           "probabilities to a single replica's inference signature (collect from each replica directly)")
         a = (r.get("answers") or {}).get(d["question"]) if isinstance(r, dict) else None
         p = a.get("probabilities") if isinstance(a, dict) else None
         if not isinstance(p, dict) or set(p) != set(d["keys"]) or not all(
@@ -873,32 +932,78 @@ def gather(a, parts):
     return header, rows, sha256_of(parts)
 
 
+def _dir_case_insensitive(parent):
+    """Probe whether an existing directory treats ASCII filename case identically."""
+    parent = Path(parent)
+    for _ in range(16):
+        token = f".{os.getpid()}.{secrets.token_hex(8)}"
+        lo = parent / (token + "a")
+        hi = parent / (token + "A")
+        try:
+            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return False
+        try:
+            os.close(fd_num)
+            try:
+                return hi.exists() and os.path.samefile(lo, hi)
+            except OSError:
+                return False
+        finally:
+            try:
+                lo.unlink()
+            except OSError:
+                pass
+    return False
+
+
 def same_destination(a, b):
-    """Whether two output paths resolve to the same file (including symlinks and existing hard-link aliases)."""
+    """Whether two paths resolve to the same file (including symlinks, hard-link aliases, and case-insensitive
+    directory aliases even when one or both files do not exist yet)."""
     pa, pb = Path(a), Path(b)
     try:
-        if pa.resolve() == pb.resolve():
-            return True
+        ra, rb = pa.resolve(), pb.resolve()
     except (OSError, RuntimeError):
-        if os.path.abspath(pa) == os.path.abspath(pb):
-            return True
+        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
+    if ra == rb:
+        return True
     try:
-        return pa.exists() and pb.exists() and pa.samefile(pb)
+        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
+            return True
     except OSError:
-        return False
+        pass
+    try:
+        if ra.parent.is_dir() and rb.parent.is_dir() and os.path.samefile(ra.parent, rb.parent):
+            if ra.name == rb.name:
+                return True
+            if ra.name.casefold() == rb.name.casefold():
+                return _dir_case_insensitive(ra.parent)
+    except OSError:
+        pass
+    return False
 
 
-def check_output_destinations(outputs):
-    """Refuse colliding output flags before reading inputs or calling a server."""
-    present = [(flag, path) for flag, path in outputs if path]
-    for i, (f1, p1) in enumerate(present):
-        for f2, p2 in present[i + 1:]:
+def check_output_destinations(outputs, inputs=()):
+    """Refuse colliding output flags (and outputs colliding with input files) before reading inputs or calling a server."""
+    present_out = [(flag, path) for flag, path in outputs if path]
+    for i, (f1, p1) in enumerate(present_out):
+        for f2, p2 in present_out[i + 1:]:
             if same_destination(p1, p2):
                 raise FitError(f"{f1} {p1} and {f2} {p2} point to the same file: give two different paths")
+    present_in = [(flag, path) for flag, path in inputs if path]
+    for in_flag, in_p in present_in:
+        for out_flag, out_p in present_out:
+            if same_destination(in_p, out_p):
+                raise FitError(f"{out_flag} {out_p} and {in_flag} {in_p} point to the same file: give another output path")
 
 
 def cmd_fit(a):
-    check_output_destinations([("--out", a.out), ("--report", a.report), ("--save-rows", a.save_rows)])
+    check_output_destinations(
+        [("--out", a.out), ("--report", a.report), ("--save-rows", a.save_rows)],
+        [("data", a.data), ("--test", a.test), ("--from-rows", a.from_rows)],
+    )
     header, rows, sources = gather(a, {"train": a.data, "test": a.test})
     if not any(r["part"] == "train" for r in rows):
         raise FitError("no training rows to fit on (rows of an evaluation hold test rows only)")
@@ -958,7 +1063,10 @@ def numerics_compared(fitted, evaluated):
 
 
 def cmd_evaluate(a):
-    check_output_destinations([("--report", a.report), ("--save-rows", a.save_rows)])
+    check_output_destinations(
+        [("--report", a.report), ("--save-rows", a.save_rows)],
+        [("rules", a.rules), ("data", a.data), ("--from-rows", a.from_rows)],
+    )
     rules = dr.load(a.rules)
     header, rows, _ = gather(a, {"test": a.data})
     try:

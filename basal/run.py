@@ -71,19 +71,34 @@ RETRY_MAX_S = 30.0  # the longest Retry-After waited for
 NOUL_YES, NOUL_NO = {"yes", "true", "tak"}, {"no", "false", "nie"}
 
 
-def _gold_value(gold, is_noul):
-    """Normalise a simple item's gold for grading: for noul, booleans and yes/no strings map to index 0 (true) or 1
-    (false), matching keys=['true', 'false']."""
+def _gold_value(gold, is_noul, n_options=None):
+    """Normalise and validate a simple item's gold index for grading -> int index or None if invalid.
+    For noul, booleans and yes/no strings map to 0 (true) or 1 (false); numeric strings ('0', '1', ...) map to int
+    indices for choice/score/noul; booleans are refused for non-noul choice/score, and out-of-range indices are refused."""
     if is_noul:
         if isinstance(gold, bool):
             return 0 if gold else 1
+        if isinstance(gold, int):
+            return gold if 0 <= gold < 2 else None
         if isinstance(gold, str):
             s = gold.strip().lower()
             if s in NOUL_YES:
                 return 0
             if s in NOUL_NO:
                 return 1
-    return gold
+            if s in ("0", "1"):
+                return int(s)
+        return None
+    if isinstance(gold, bool):
+        return None
+    if isinstance(gold, int):
+        return gold if gold >= 0 and (n_options is None or gold < n_options) else None
+    if isinstance(gold, str):
+        s = gold.strip()
+        if s.isascii() and s.isdigit():
+            idx = int(s)
+            return idx if (n_options is None or idx < n_options) else None
+    return None
 
 
 def to_request(item, early_exit=None, preset=None, lang=None):
@@ -130,7 +145,9 @@ def summarise(item, resp):
             conf = a["confidence"]
         out.update(prediction=pred, option=item["options"][pred], confidence=conf)
         if "gold" in item:
-            out["correct"] = pred == _gold_value(item["gold"], is_noul)
+            g = _gold_value(item["gold"], is_noul, len(keys))
+            if g is not None:
+                out["correct"] = pred == g
     if "error" in resp:
         out["error"] = resp["error"]
     return out
@@ -169,7 +186,13 @@ def retry_after(r):
 def same_file(a, b):
     a, b = Path(a), Path(b)
     try:
-        return a.resolve() == b.resolve() or b.exists() and os.path.samefile(a, b)
+        if a.resolve() == b.resolve():
+            return True
+    except (OSError, RuntimeError):
+        if os.path.abspath(a) == os.path.abspath(b):
+            return True
+    try:
+        return a.exists() and b.exists() and os.path.samefile(a, b)
     except OSError:
         return False
 
@@ -302,16 +325,49 @@ def run_options(a):
     return {"preset": getattr(a, "preset", None), "lang": getattr(a, "lang", None), "early_exit": a.early_exit}
 
 
+def _router_models_from_caps(caps):
+    """Active cascade / fallback / script-route identity from GET /v1/capabilities, or None when plain."""
+    if not isinstance(caps, dict):
+        return None
+    rm = caps.get("router_models")
+    if isinstance(rm, dict) and rm:
+        return rm
+    rinfo = caps.get("router")
+    if isinstance(rinfo, dict):
+        summary = {}
+        if rinfo.get("cascade_levels"):
+            summary["cascade_levels"] = rinfo["cascade_levels"]
+        if rinfo.get("fallback"):
+            summary["fallback"] = True
+        if rinfo.get("routes"):
+            summary["routes"] = list(rinfo["routes"]) if isinstance(rinfo["routes"], (list, tuple)) else rinfo["routes"]
+        if summary:
+            return summary
+    return None
+
+
 async def served_models(c, url):
-    """GET /v1/models of the server behind --url (the served model, mode, calibration), or None when it does not
-    answer it."""
+    """GET /v1/models (and /v1/capabilities for active router cascade / fallback / route identity) of the server
+    behind --url, or None when it does not answer /v1/models."""
     if "/v1/" not in url:
         return None
+    base = url.split("/v1/")[0]
     try:
-        r = await c.get(url.split("/v1/")[0] + "/v1/models")
-        return r.json() if r.status_code == 200 else None
+        r = await c.get(base + "/v1/models")
+        data = r.json() if r.status_code == 200 else None
     except Exception:  # noqa: BLE001  (not served, not JSON, down)
         return None
+    if not isinstance(data, dict):
+        return data
+    try:
+        rc = await c.get(base + "/v1/capabilities")
+        caps = rc.json() if rc.status_code == 200 else None
+    except Exception:  # noqa: BLE001  (not served, not JSON, down)
+        caps = None
+    rm = _router_models_from_caps(caps)
+    if rm is not None:
+        return dict(data, router_models=rm)
+    return data
 
 
 VOLATILE = ("serving_numerics",)  # GET /v1/models entry fields that change while the same server serves
@@ -321,17 +377,44 @@ def _strip_volatile(entries):
     return [{k: v for k, v in e.items() if k not in VOLATILE} if isinstance(e, dict) else e for e in entries]
 
 
+def _normalize_router_models(rm):
+    """Strip VOLATILE fields from nested model lists inside router_models (cascade levels and script routes)."""
+    if not isinstance(rm, dict):
+        return rm
+    out = {}
+    for k, v in rm.items():
+        if k == "cascade" and isinstance(v, list):
+            out[k] = [
+                {**lvl, "models": _strip_volatile(lvl["models"])}
+                if isinstance(lvl, dict) and isinstance(lvl.get("models"), list) else lvl
+                for lvl in v
+            ]
+        elif k == "routes" and isinstance(v, dict):
+            out[k] = {
+                sc: _strip_volatile(ms) if isinstance(ms, list) else ms
+                for sc, ms in v.items()
+            }
+        else:
+            out[k] = v
+    return out
+
+
 def served_identity(models):
     """The decision models a GET /v1/models body names (its "models" entries: name, weights, adapter, mode, reading,
     calibration, ...), without what changes while the same server serves: the chat sidecar's status ("chat": its
     requests in flight, whether it answers) and the graph shapes captured so far ("serving_numerics"). When the
-    router blends models ("blend"), the blend members and weights are preserved too (with VOLATILE stripped from each
-    member's models) so resume refuses a different blend or weight change. The record of an earlier basal-run (the
-    whole body) reads the same way."""
+    router blends models ("blend") or routes via cascade / fallback / script routes ("router_models"), those member
+    identities are preserved too (with VOLATILE stripped from nested model lists) so resume refuses routing or member
+    changes. The record of an earlier basal-run (the whole body) reads the same way."""
     if not isinstance(models, dict) or not isinstance(models.get("models"), list):
         return models
     base = _strip_volatile(models["models"])
-    if models.get("blend"):
+    has_blend = bool(models.get("blend"))
+    has_router = bool(models.get("router_models"))
+    if not has_blend and not has_router:
+        return base
+    out = {"models": base}
+    if has_blend:
         blend = models["blend"]
         if isinstance(blend, list):
             blend = [
@@ -339,8 +422,30 @@ def served_identity(models):
                 if isinstance(m, dict) and isinstance(m.get("models"), list) else m
                 for m in blend
             ]
-        return {"models": base, "blend": blend}
-    return base
+        out["blend"] = blend
+    if has_router:
+        out["router_models"] = _normalize_router_models(models["router_models"])
+    return out
+
+
+def _incomplete_routing(models):
+    """True when an active router cascade or script route lacks complete member model identities."""
+    if not isinstance(models, dict):
+        return False
+    rm = models.get("router_models")
+    if not isinstance(rm, dict):
+        return False
+    if rm.get("cascade_levels") and "cascade" not in rm:
+        return True
+    if isinstance(rm.get("cascade"), list) and any(
+        not isinstance(lvl, dict) or lvl.get("models") is None for lvl in rm["cascade"]
+    ):
+        return True
+    if isinstance(rm.get("routes"), dict) and any(v is None for v in rm["routes"].values()):
+        return True
+    if isinstance(rm.get("routes"), list) and rm["routes"]:
+        return True
+    return False
 
 
 def resume_refused(record, want, part):
@@ -359,9 +464,11 @@ def resume_refused(record, want, part):
     other = [k for k in want["options"] if opts.get(k) != want["options"][k]]
     if other:
         return "other options: " + ", ".join(f"--{k.replace('_', '-')}" for k in other)
-    if record.get("models") is not None and want["models"] is not None and \
-            served_identity(record["models"]) != served_identity(want["models"]):
-        return "another server (its GET /v1/models differs: another model, mode or calibration)"
+    if record.get("models") is not None and want["models"] is not None:
+        if _incomplete_routing(record["models"]) or _incomplete_routing(want["models"]):
+            return "an active router cascade or route without complete member model identities (use --restart)"
+        if served_identity(record["models"]) != served_identity(want["models"]):
+            return "another server (its GET /v1/models differs: another model, mode or calibration)"
     return None
 
 
@@ -414,7 +521,7 @@ async def locked_run(a, transport, files):
     part, record_path = files["the partial output"], files["the record of the run"]
     sem = asyncio.Semaphore(a.concurrency)
     window = collections.deque()  # the lines in flight, in input order (a bounded reorder buffer)
-    n_items = n_err = 0
+    n_items = n_err = n_invalid_gold = 0
     lat, graded = [], []
     key = getattr(a, "api_key", None)
     async with httpx.AsyncClient(timeout=300, transport=transport, headers=headers(key), trust_env=proxied(a.url),
@@ -431,7 +538,10 @@ async def locked_run(a, transport, files):
                 gone = False  # the server did not answer this line (ServerGone after a run of them)
                 try:
                     for attempt in range(RETRIES + 1):  # (a server busy for now names when to send it again)
-                        r = await c.post(a.url, json=body)
+                        try:
+                            r = await c.post(a.url, json=body)
+                        except (ValueError, TypeError) as e:
+                            return failed(finite(it["id"]), f"not a valid line: {type(e).__name__}: {e}")
                         wait = retry_after(r)
                         if wait is None or attempt == RETRIES:
                             break
@@ -463,6 +573,8 @@ async def locked_run(a, transport, files):
             except (KeyError, TypeError, ValueError, AttributeError, IndexError) as e:
                 out = failed(it["id"], f"unexpected answer: {type(e).__name__}: {e}",
                              resp.get("answers") if isinstance(resp, dict) else None)
+            if "error" not in out and "prediction" in out and "gold" in it and "correct" not in out:
+                out["_invalid_gold"] = True
             if gone and "error" in out:
                 out["_gone"] = True
             return out
@@ -479,6 +591,9 @@ async def locked_run(a, transport, files):
                 graded.append(r["correct"])
 
         def write(f, r):
+            nonlocal n_invalid_gold
+            if r.pop("_invalid_gold", False):
+                n_invalid_gold += 1
             try:
                 line = dumps(r)
             except ValueError as e:  # a NaN or an infinity (another server's answer): no JSON line, so an error line
@@ -564,6 +679,9 @@ async def locked_run(a, transport, files):
     s = {"items": n_items, "errors": n_err, "seconds": round(wall, 2),
          "items_per_s": round((n_items - skip) / wall, 1) if wall else None,  # (the lines this run sent)
          "server_latency_p50_ms": round(statistics.median(lat), 2) if lat else None}
+    if n_invalid_gold:
+        print(f"basal-run: warning: {n_invalid_gold} line(s) had invalid gold values (omitted from accuracy)",
+              file=sys.stderr)
     if graded:
         s["accuracy"] = round(sum(graded) / len(graded), 4)
     print(json.dumps(s))

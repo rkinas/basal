@@ -1,6 +1,6 @@
 """basal-selfcheck: does this server (this GPU, this build, this quantisation) answer like the reference?
 
-  basal-selfcheck --url http://127.0.0.1:8000 --reference basal-2.0-mini               # a reference file we ship
+  basal-selfcheck --url http://127.0.0.1:8000 --reference basal-omni-pico-Q8_0         # a reference file we ship
   basal-selfcheck --url http://127.0.0.1:8000 --reference ref.json --note "GTX 1060 6GB, Vulkan, Q8_0"
 
 A reference file holds a few dozen requests (short, medium and long states, Polish and English, choice / noul / score
