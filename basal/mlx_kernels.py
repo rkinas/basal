@@ -36,7 +36,8 @@ _ADD_RMSNORM_SRC = r"""
     float reg[16];
     uint n_reg = 0;
     for (uint col = tid; col < D; col += TG) {
-        T hv = T(float(h[base + col]) + float(r[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f));
+        float rb = float(r[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
+        T hv = T(float(h[base + col]) + rb);
         h_out[base + col] = hv;
         float v = float(hv);
         ss += v * v;

@@ -236,9 +236,10 @@ class BlockFormat:
         bias."""
         shape = x.shape
         q, s = self.act_quant(x.reshape(-1, shape[-1]))
-        y = self.gemm(q, s, w, ws, x.dtype)
         if bias is not None:
-            y = y + bias.to(y.dtype)
+            y = (self.gemm(q, s, w, ws, torch.float32) + bias.float()).to(x.dtype)
+        else:
+            y = self.gemm(q, s, w, ws, x.dtype)
         return y.reshape(*shape[:-1], w.shape[0])
 
 

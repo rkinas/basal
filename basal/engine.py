@@ -2598,10 +2598,14 @@ class GraphBackend(EagerBackend):
             with cache.lock:
                 cache.closed = True
                 disk = cache.disk
-                cache.disk = None
                 atexit.unregister(cache.close)
             if disk is not None:
-                disk.close()
+                try:
+                    disk.close()
+                finally:
+                    with cache.lock:
+                        if cache.disk is disk:
+                            cache.disk = None
 
     def _state_disk(self, model_dir, root, disk_gb, options, gb, bits):
         """--state-cache-dir: the state cache with a disk tier (basal/state_disk.py) under root, disk_gb on disk, its
@@ -6284,15 +6288,18 @@ class MLXBackend(Capable):
                 return linear(mod, x)
             return run(lambda y: linear(mod, y), x, mod["weight"], {"bias": "bias" in mod})
 
+        fwd = getattr(self, "fwd", None)
+        attn_ref = 9 if fwd is not None and ref <= 8 and self._pads_to_full_kernel(None, ref) else ref
+
         def attention(q, k, v, *a, mask=None, **kw):
-            pad = ref - k.shape[2]
+            pad = attn_ref - k.shape[2]
             causal = isinstance(mask, str) and mask == "causal"
             boolean = isinstance(mask, mx.array) and mask.dtype == mx.bool_ and mask.shape[-2:] == (q.shape[2],
                                                                                                     k.shape[2])
             if (a or kw.get("sinks") is not None or threading.get_ident() != me or q.ndim != 4 or q.shape[0] != 1
-                    or q.shape[2] != rows or pad <= 0 or not (causal or boolean)):
+                    or q.shape[2] != rows or pad < 0 or not (causal or boolean)):
                 return sdpa(q, k, v, *a, mask=mask, **kw)
-            out = self._keys_padded(sdpa, q, k, v, mask, pad, kw)
+            out = self._keys_padded(sdpa, q, k, v, mask, pad, kw) if pad > 0 else sdpa(q, k, v, mask=mask, **kw)
             sig = (q.shape[1], k.shape[1], q.shape[3], str(q.dtype), causal)
             if sig not in by_keys:  # its rows over other key counts: equal unless summed by the key count
                 off = k.shape[2] - q.shape[2]
@@ -6302,7 +6309,6 @@ class MLXBackend(Capable):
                         for r in (rows // 2, rows // 3) if r >= self.MIN_CONTINUE]
                 by_keys[sig] = not all(mx.array_equal(x, out[:, :, :x.shape[2]]).item() for x in alt)
             return out
-        fwd = getattr(self, "fwd", None)
         prev_uncut = getattr(fwd, "_in_uncut", False) if fwd is not None else False
         if fwd is not None:
             fwd._in_uncut = True

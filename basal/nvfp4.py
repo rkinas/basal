@@ -13,6 +13,8 @@ to even).
   linear(x, p)              x [..., K] -> [..., N] through (codes, scales, alpha, inv_g, bias)
   NVFP4Linear               a linear layer holding them; lean.linear runs its parameters in compiled layers
 """
+from typing import Optional
+
 import torch
 
 BLOCK = 16
@@ -190,19 +192,20 @@ def _mm(q, s, w, ws, alpha, m, dtype):
 
 @torch.library.custom_op("basal::nvfp4_linear", mutates_args=())
 def _linear_cuda(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, alpha: torch.Tensor,
-                 inv_g: torch.Tensor) -> torch.Tensor:
+                 inv_g: torch.Tensor, out_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
     """x [M, K] bf16 -> [M, N]: the quantiser and the GEMM as one opaque op (compiled layers keep it whole; a CUDA
     graph captures its two kernels). No rows: no GEMM (cuBLASLt's block-scaled GEMM with M = 0 is not a case its
     callers rely on)."""
+    dt = x.dtype if out_dtype is None else out_dtype
     if not x.shape[0]:
-        return x.new_empty((0, w.shape[0]))
+        return x.new_empty((0, w.shape[0]), dtype=dt)
     q, s = act_quant(x, inv_g)
-    return _mm(q, s, w, ws, alpha, x.shape[0], x.dtype)
+    return _mm(q, s, w, ws, alpha, x.shape[0], dt)
 
 
 @_linear_cuda.register_fake
-def _(x, w, ws, alpha, inv_g):
-    return x.new_empty((x.shape[0], w.shape[0]))
+def _(x, w, ws, alpha, inv_g, out_dtype=None):
+    return x.new_empty((x.shape[0], w.shape[0]), dtype=x.dtype if out_dtype is None else out_dtype)
 
 
 def linear(x, w, ws, alpha, inv_g, bias=None):
@@ -214,15 +217,20 @@ def linear(x, w, ws, alpha, inv_g, bias=None):
     if not x2.shape[0]:  # no rows: no GEMM (the reference maths' views and the CUDA op take none)
         y = x2.new_zeros((0, N))
     elif x.is_cuda:
-        y = torch.ops.basal.nvfp4_linear(x2.contiguous(), w, ws, alpha, inv_g)
+        if bias is not None:
+            y = (torch.ops.basal.nvfp4_linear(x2.contiguous(), w, ws, alpha, inv_g, torch.float32)
+                 + bias.float()).to(x.dtype)
+        else:
+            y = torch.ops.basal.nvfp4_linear(x2.contiguous(), w, ws, alpha, inv_g)
     else:  # the reference maths: both operands dequantised, fp32 products
         K = x2.shape[1]
         qc, sc = _act_ops(x2, inv_g)
         xd = (_values(unpack(qc)).view(-1, K // BLOCK, BLOCK) * sc.float()[..., None]).view(-1, K)
         wd = _values(unpack(w)).view(N, K // BLOCK, BLOCK) * unswizzle(ws, N, K // BLOCK).float()[..., None]
-        y = ((xd @ wd.view(N, K).t()) * alpha).to(x.dtype)
-    if bias is not None:
-        y = y + bias.to(y.dtype)
+        y = (xd @ wd.view(N, K).t()) * alpha
+        if bias is not None:
+            y = y + bias.float()
+        y = y.to(x.dtype)
     return y.reshape(*shape[:-1], N)
 
 

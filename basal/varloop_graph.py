@@ -221,9 +221,10 @@ def _llama_gated_layer_step(h, v2_hat, v3_hat, beta_layer, P, G, C, cos, sin, kb
           and (gu.shape[-1] // 2) % 128 == 0):
         mid_q, mid_s = llama_kernels.swiglu_fp8_block(gu)
         w, ws, b = down_p
-        y = fp8block.gemm(mid_q.reshape(-1, mid_q.shape[-1]), mid_s, w, ws, dt)
         if b is not None:
-            y = y + b.to(dt)
+            y = (fp8block.gemm(mid_q.reshape(-1, mid_q.shape[-1]), mid_s, w, ws, torch.float32) + b.float()).to(dt)
+        else:
+            y = fp8block.gemm(mid_q.reshape(-1, mid_q.shape[-1]), mid_s, w, ws, dt)
         mlp_out = y.reshape(*gu.shape[:-1], w.shape[0])
     else:
         act = llama_kernels.swiglu(gu)

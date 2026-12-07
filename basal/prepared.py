@@ -107,7 +107,7 @@ def _manifest_files(man, default=None):
     files = man["files"]
     if not isinstance(files, list) or not files:
         return None
-    if not all(isinstance(f, str) and f and Path(f).name == f and "/" not in f and "\\" not in f
+    if not all(isinstance(f, str) and f and "\x00" not in f and Path(f).name == f and "/" not in f and "\\" not in f
                and f not in (".", "..") for f in files):
         return None
     return files
@@ -124,6 +124,8 @@ def locate(model_dir, fields, spec="auto"):
     k = key(fields)
     cands = [Path(spec)] if spec != "auto" else [Path(model_dir) / "prepared" / k, cache_root() / k]
     for d in cands:
+        if "\x00" in str(d):
+            continue
         m = d / "manifest.json"
         if m.exists():
             try:
@@ -273,7 +275,11 @@ def _under(path, root):
     entries) under root; a path inside root, or none, normalized under root."""
     if not path:
         return path
+    if "\x00" in str(root):
+        raise ValueError("prepared cache root must not contain NUL bytes")
     root_real = os.path.realpath(root)
+    if "\x00" in path:
+        return root_real
     is_win = os.name != "nt" and (bool(_WIN_PATH_RE.match(path)) or "\\" in path)
     if os.path.isabs(path) and not is_win:
         cand_real = os.path.realpath(path)

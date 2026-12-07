@@ -774,6 +774,8 @@ class DiskTier:
                 except BaseException as e:
                     self.regions.pop()
                     self.pending.discard(key)
+                    self.cancelled.discard(key)
+                    self.also.pop(key, None)
                     self.write_drops += 1
                     if isinstance(e, queue.Full):  # (a flush() marker took the last place meanwhile)
                         return False
@@ -781,7 +783,8 @@ class DiskTier:
                 return True
             self.oversize = True  # (one at a time; copied below, outside the lock)
         try:
-            host = [(k.detach().to("cpu", copy=True), v.detach().to("cpu", copy=True)) for k, v in kv]  # (pageable)
+            host = [(k.detach().to("cpu", copy=True).contiguous(), v.detach().to("cpu", copy=True).contiguous())
+                    for k, v in kv]  # (pageable)
             with self.lock:
                 if self.closed:  # (closed during the copy: its writer is gone, the copy would stay in its queue)
                     raise queue.Full
@@ -790,6 +793,8 @@ class DiskTier:
             host = None
             with self.lock:
                 self.pending.discard(key)
+                self.cancelled.discard(key)
+                self.also.pop(key, None)
                 self.write_drops += 1
                 self.oversize = False
             if isinstance(e, queue.Full):
@@ -1046,14 +1051,26 @@ class DiskTier:
         self._forget(key)
 
     def flush(self):
-        """Waits until every queued write is on disk and the writer has emptied the trash (at once on a closed tier:
-        close wrote them, and its writer would never take the marker)."""
-        if self.closed:
-            return
-        self.queue.put(self._FLUSH)
+        """Waits until every queued write is on disk and the writer has emptied the trash (on a closed tier, waits
+        until close has finished draining the writer and tearing down)."""
+        while True:
+            with self.lock:
+                if self.closed:
+                    while not self._closed_done:
+                        self._cond.wait()
+                    return
+                try:
+                    self.queue.put_nowait(self._FLUSH)
+                    break
+                except queue.Full:
+                    self._cond.wait(0.01)
         with self.queue.all_tasks_done:  # (queue.join, but not past the writer's end: closed meanwhile)
             while self.queue.unfinished_tasks and self.thread.is_alive():
-                self.queue.all_tasks_done.wait(0.5)
+                self.queue.all_tasks_done.wait(0.05)
+        with self.lock:
+            if self.closed:
+                while not self._closed_done:
+                    self._cond.wait()
 
     def close(self):
         """Writes what is queued, then stops the writer, waits for active readers, and closes the directories
@@ -1065,7 +1082,12 @@ class DiskTier:
                 return
             self.closed = True
         try:
-            self.queue.put(None)
+            while self.thread.is_alive():
+                try:
+                    self.queue.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    continue
             self.thread.join()
             with self.lock:
                 while self._reads > 0:

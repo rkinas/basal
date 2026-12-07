@@ -82,13 +82,14 @@ def linear(x, w, ws, bias=None):
     """x [..., K] (bf16) through a block-scaled FP8 weight -> [..., N] in x's dtype."""
     shape = x.shape
     x2 = x.reshape(-1, shape[-1])
-    if x.is_cuda and x.dtype == torch.bfloat16 and sm90():
+    if bias is None and x.is_cuda and x.dtype == torch.bfloat16 and sm90():
         y = torch.ops.basal.fp8_block_linear_sm90(x2.contiguous(), w, ws)
     else:
         q, s = act_quant(x2)
-        y = gemm(q, s, w, ws, x.dtype)
-    if bias is not None:
-        y = y + bias.to(y.dtype)
+        if bias is not None:
+            y = (gemm(q, s, w, ws, torch.float32) + bias.float()).to(x.dtype)
+        else:
+            y = gemm(q, s, w, ws, x.dtype)
     return y.reshape(*shape[:-1], w.shape[0])
 
 

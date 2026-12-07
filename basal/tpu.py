@@ -66,11 +66,16 @@ def model_config(model_dir):
             rt = r.get("rope_type") or r.get("type") or "default"
             if rt != "default":
                 raise ValueError(f"TPU backend supports default RoPE only, got {r}")
-    nh = cfg["num_attention_heads"]
+    nh = int(cfg["num_attention_heads"])
+    n_kv = cfg.get("num_key_value_heads")
+    n_kv = nh if n_kv is None else int(n_kv)
+    hd = int(cfg.get("head_dim") or (cfg["hidden_size"] // nh))
+    eps = cfg.get("rms_norm_eps")
+    eps = 1e-6 if eps is None else eps
+    theta = next((v for v in (rope.get("rope_theta"), scaling.get("rope_theta"), cfg.get("rope_theta"))
+                  if v is not None), 10000.0)
     return dict(layers=cfg["num_hidden_layers"], hidden=cfg["hidden_size"], ffn=cfg["intermediate_size"], heads=nh,
-                kv_heads=cfg.get("num_key_value_heads", nh), head_dim=cfg.get("head_dim") or cfg["hidden_size"] // nh,
-                eps=cfg.get("rms_norm_eps", 1e-6),
-                theta=float(rope.get("rope_theta", scaling.get("rope_theta", cfg.get("rope_theta", 10000.0)))),
+                kv_heads=n_kv, head_dim=hd, eps=eps, theta=float(theta),
                 max_pos=cfg.get("max_position_embeddings"))
 
 

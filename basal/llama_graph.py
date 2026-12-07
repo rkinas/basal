@@ -270,9 +270,10 @@ def _layer_step(h, res, P, C, cos, sin, kb, vb, pk, pv, meta):
         # Pure-Triton fused SwiGLU + 1x128 block-FP8 activation quant -> block GEMM!
         mid_q, mid_s = llama_kernels.swiglu_fp8_block(gu)
         w, ws, b = down_p
-        y = fp8block.gemm(mid_q.reshape(-1, mid_q.shape[-1]), mid_s, w, ws, dt)
         if b is not None:
-            y = y + b.to(dt)
+            y = (fp8block.gemm(mid_q.reshape(-1, mid_q.shape[-1]), mid_s, w, ws, torch.float32) + b.float()).to(dt)
+        else:
+            y = fp8block.gemm(mid_q.reshape(-1, mid_q.shape[-1]), mid_s, w, ws, dt)
         mlp_out = y.reshape(*gu.shape[:-1], w.shape[0])
     else:
         mlp_out = _linear(llama_kernels.swiglu(gu), down_p)
