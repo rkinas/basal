@@ -262,9 +262,16 @@ def _under(path, root):
     if not path:
         return path
     p, r = os.path.abspath(path), os.path.abspath(root)
-    if p == r or p.startswith(r + os.sep):
+    prefix = r.rstrip(os.sep) + os.sep
+    if p == r or p.startswith(prefix):
         return path
-    return os.path.join(r, *Path(p).parts[-2:])
+    pp = Path(p)
+    tail = pp.parts[1:] if pp.anchor else pp.parts
+    parts = [x for x in tail if x and x not in (".", "..", "/", "\\") and not os.path.splitdrive(x)[0]][-2:]
+    out = os.path.abspath(os.path.join(r, *parts)) if parts else r
+    if out != r and not out.startswith(prefix):
+        return r
+    return out
 
 
 def _move_autotune_cache(kernel, root):

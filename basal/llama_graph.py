@@ -166,9 +166,8 @@ def _linear_mfp8_q(q2, w, ws_col, xs, b, dt, shape, fast_accum):
                                  use_fast_accum=fast_accum)[:m]
         else:
             y = torch._scaled_mm(q2, w.t(), scale_a=sa, scale_b=ws_col,
-                                 out_dtype=torch.bfloat16, use_fast_accum=fast_accum)[:m].to(dt)
-            if b is not None:
-                y = y + b.to(dt)
+                                 out_dtype=torch.bfloat16, use_fast_accum=fast_accum)[:m]
+            y = (y.float() + b.float()).to(dt) if b is not None else y.to(dt)
     else:
         y = (q2.float() * xs) @ (w.float() * ws_col.t()).t()
         y = (y if b is None else y + b.float()).to(dt)

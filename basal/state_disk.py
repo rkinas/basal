@@ -378,6 +378,8 @@ class DiskTier:
         # directory, subdirectory, name; oldest first) and those due for removal
         self.others_bytes, self.others_fixed, self.others_free, self.others_trash = 0, 0, deque(), []
         self.entries, self.index, self.lock = OrderedDict(), {}, threading.Lock()  # key -> (size, tokens, blocks)
+        self._reads = 0
+        self._cond = threading.Condition(self.lock)
         self.loads = self.prefix_loads = self.writes = self.write_drops = self.errors = self.evictions = 0
         self.closed, self.pending, self.cancelled, self.oversize = False, set(), set(), False
         self.also = {}  # key queued -> the other keys its file replaces once written (saved again while queued)
@@ -976,27 +978,34 @@ class DiskTier:
                 return None
             self.entries.move_to_end(key)
             own = e[1]
+            self._reads += 1
         try:
-            kv, tokens = self._read(key, own)
-        except ValueError as x:  # a content check: the file is wrong
-            self.warn("read", x)
+            try:
+                kv, tokens = self._read(key, own)
+            except ValueError as x:  # a content check: the file is wrong
+                self.warn("read", x)
+                with self.lock:
+                    if self.entries.get(key) is e:
+                        self._forget(key)
+                return None
+            except (FileNotFoundError, Foreign) as x:  # (removed or chmodded behind the server's back)
+                self.warn("read", x)
+                with self.lock:
+                    if self.entries.get(key) is e:
+                        self._forget(key, trash=False)
+                return None
+            except Exception as x:  # (an I/O error, out of memory: kept)
+                self.warn("read", x)
+                return None
             with self.lock:
-                if self.entries.get(key) is e:
-                    self._forget(key)
-            return None
-        except (FileNotFoundError, Foreign) as x:  # (removed or chmodded behind the server's back)
-            self.warn("read", x)
+                self.loads += 1
+                self.touch.append(key)
+            return kv, tokens
+        finally:
             with self.lock:
-                if self.entries.get(key) is e:
-                    self._forget(key, trash=False)
-            return None
-        except Exception as x:  # (an I/O error, out of memory: kept)
-            self.warn("read", x)
-            return None
-        with self.lock:
-            self.loads += 1
-            self.touch.append(key)
-        return kv, tokens
+                self._reads -= 1
+                if self._reads == 0:
+                    self._cond.notify_all()
 
     def best(self, tokens, blocks, skip=()):
         """(key, matched length) of the file sharing the longest prefix with tokens (the most recent of equals), or
@@ -1023,7 +1032,7 @@ class DiskTier:
 
     def has(self, key):
         with self.lock:
-            return key in self.entries
+            return not self.closed and key in self.entries
 
     def delete(self, key):
         """Removes a state's file (by the writer thread); one still queued is removed once written."""
@@ -1046,17 +1055,20 @@ class DiskTier:
                 self.queue.all_tasks_done.wait(0.5)
 
     def close(self):
-        """Writes what is queued, then stops the writer and closes the directories (releasing the lock); later saves
-        are dropped."""
+        """Writes what is queued, then stops the writer, waits for active readers, and closes the directories
+        (releasing the lock); later saves are dropped."""
         with self.lock:
             if self.closed:
                 return
             self.closed = True
         self.queue.put(None)
         self.thread.join()
-        self._close_fds()
-        self.arena = None
-        self.keyfn = self.blocksfn = self.check = None
+        with self.lock:
+            while self._reads > 0:
+                self._cond.wait()
+            self._close_fds()
+            self.arena = None
+            self.keyfn = self.blocksfn = self.check = None
 
     def stats(self, blocking=True):
         """A snapshot of the counters; nonblocking readers get the last one while the index is busy."""

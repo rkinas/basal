@@ -1231,9 +1231,11 @@ def rowfp8_mm(q: torch.Tensor, s: torch.Tensor, w_q: torch.Tensor, w_s: torch.Te
         if out_dtype != torch.bfloat16:
             y = torch._scaled_mm(
                 q, w_q.t(), scale_a=s, scale_b=w_s,
-                bias=None, out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig].to(out_dtype)
+                bias=None, out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig]
             if bias is not None:
-                y = y + bias.to(out_dtype)
+                y = (y.float() + bias.float()).to(out_dtype)
+            else:
+                y = y.to(out_dtype)
         else:
             y = torch._scaled_mm(
                 q, w_q.t(), scale_a=s, scale_b=w_s,

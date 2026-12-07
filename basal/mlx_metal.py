@@ -223,6 +223,15 @@ class MLXMetalForward:
                 f"qkv={'merged' if qkv_ok else 'sep'}, kv={'merged' if kv_ok else 'sep'}, "
                 f"gate/up={'merged' if gu_ok else 'sep'})")
 
+    def _first_norm(self, h: mx.array) -> mx.array:
+        """Layer 0 input RMSNorm: preserve fp32 promotion when fp16 embeddings meet fp32 norm weights so large
+        finite norm outputs do not overflow fp16 before Q/K/V projections; cast back for other dtypes (e.g. bf16)."""
+        ly0 = self.layers[0]
+        x = mx.fast.rms_norm(h, ly0.in_w, ly0.in_eps)
+        if h.dtype != mx.float16:
+            x = x.astype(h.dtype)
+        return x
+
     # ---- Path 1: Prefix KV computation (for 2-pass SOAM & StateCache) -------------------------
 
     def prefix(self, ids: mx.array, past=None):
@@ -237,7 +246,7 @@ class MLXMetalForward:
         off = int(past[0][0].shape[2]) if past is not None else 0
         pos = mx.arange(off, off + P, dtype=mx.int32)
         h = self.m.embed_tokens(ids).reshape(P, -1)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
+        x = self._first_norm(h)
         kv_out = []
 
         for i in range(self.last):
@@ -344,7 +353,7 @@ class MLXMetalForward:
         pos_1row = mx.arange(P, P + S, dtype=mx.int32)
         pos_flat = mx.broadcast_to(pos_1row[None, :], (B, S)).reshape(T)
         h = self.m.embed_tokens(ids).reshape(T, -1)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
+        x = self._first_norm(h)
         mask = "causal" if S > 1 else None
 
         for i in range(self.last):
@@ -405,7 +414,7 @@ class MLXMetalForward:
         T = B * S
         pos_flat = mx.broadcast_to(mx.arange(S, dtype=mx.int32)[None, :], (B, S)).reshape(T)
         h = self.m.embed_tokens(ids).reshape(T, -1)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
+        x = self._first_norm(h)
         mask = "causal" if S > 1 else None
 
         for i in range(self.last):
@@ -483,7 +492,7 @@ class MLXMetalForward:
         T = int(ids.shape[0])
         R = int(ro_idx.shape[0])
         h = self.m.embed_tokens(ids)  # [T, D_model]
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
+        x = self._first_norm(h)
 
         use_steel_flat = (T <= self.STEEL_FLAT_TOKENS)
         flat_mask = None
@@ -559,7 +568,7 @@ class MLXMetalForward:
         L = int(ids.shape[0])
         pos = mx.arange(L, dtype=mx.int32)
         h = self.m.embed_tokens(ids)
-        x = mx.fast.rms_norm(h, self.layers[0].in_w, self.layers[0].in_eps).astype(h.dtype)
+        x = self._first_norm(h)
 
         for i in range(self.last):
             ly = self.layers[i]

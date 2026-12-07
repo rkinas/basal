@@ -551,9 +551,11 @@ class LosslessMergedFP8Linear(torch.nn.Module):
                                      use_fast_accum=FP8_FAST_ACCUM[0])[:m]
             else:
                 y = torch._scaled_mm(q2, self.weight.t(), scale_a=sa, scale_b=self.weight_scale_col,
-                                     out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m].to(out_dtype)
+                                     out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m]
                 if self.bias is not None:
-                    y = y + self.bias.to(out_dtype)
+                    y = (y.float() + self.bias.float()).to(out_dtype)
+                else:
+                    y = y.to(out_dtype)
         else:
             y = (q2.float() * self.input_scale) @ (self.weight.float() * self.weight_scale_col.t()).t()
             y = (y if self.bias is None else y + self.bias.float()).to(out_dtype)

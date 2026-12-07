@@ -2029,10 +2029,11 @@ class StateCache:
         blocks = self._blocks(t)
         with self.lock:
             best = self._scan(t, blocks, usable, accept)
+            disk = None if self.closed else self.disk
         read = False  # best is a state read from disk that the memory budget cannot hold (as computed)
         skip = set()  # files found unusable (or unreadable): the next best file is tried, a few at most
-        while self.disk is not None and len(skip) < self.DISK_TRIES:
-            d = self.disk.best(t, blocks, skip)  # (key, matched length) of the best file, or None
+        while disk is not None and len(skip) < self.DISK_TRIES:
+            d = disk.best(t, blocks, skip)  # (key, matched length) of the best file, or None
             if d is None or not (best is None or d[1] > best[2]):
                 break
             skip.add(d[0])
@@ -2040,11 +2041,11 @@ class StateCache:
                 continue
             if self._in_memory(d[0]):  # (_scan weighed it already)
                 continue
-            got = self._promote(d[0])
+            got = self._promote(d[0], disk)
             if got is None:
                 continue
-            with self.disk.lock:
-                self.disk.prefix_loads += 1
+            with disk.lock:
+                disk.prefix_loads += 1
             kv, own = got
             with self.lock:
                 e = self.entries.get(d[0])
@@ -2138,9 +2139,14 @@ class StateCache:
         with self.lock:
             return key in self.entries
 
-    def _promote(self, key):
+    def _promote(self, key, disk=None):
         """A state read from disk, stored in memory (not written back) -> (KV, token ids), or None."""
-        found = self.disk.load(key)
+        if disk is None:
+            with self.lock:
+                disk = None if self.closed else self.disk
+        if disk is None:
+            return None
+        found = disk.load(key)
         if found is None:
             return None
         self.put(key, found[0], tokens=found[1], persist=False)
@@ -2154,15 +2160,17 @@ class StateCache:
                 self.hits += 1
                 stored, ev = e[0], e[4]
                 hit = True
+                disk = None
             else:
                 hit = False
-                if self.disk is None:
+                disk = None if self.closed else self.disk
+                if disk is None:
                     self.misses += 1
                     return None
         if hit:
             self._sync_and_record_stream(stored, ev)
             return self._unpack(stored)
-        found = self._promote(key)  # (the file is read outside the lock)
+        found = self._promote(key, disk)  # (the file is read outside the lock)
         with self.lock:
             if not found:
                 self.misses += 1
@@ -2176,7 +2184,13 @@ class StateCache:
 
     def has(self, key):
         """Whether a state is cached, in memory or on disk (no recency update, not counted as a hit or a miss)."""
-        return self._in_memory(key) or (self.disk is not None and self.disk.has(key))
+        with self.lock:
+            if self.closed:
+                return False
+            if key in self.entries:
+                return True
+            disk = self.disk
+        return disk is not None and disk.has(key)
 
     def put(self, key, kv, tokens=None, replaces=None, persist=True):
         """Stores a state's keys / values; with its token ids (tokens) it is also found by states that begin with it.
@@ -2186,11 +2200,14 @@ class StateCache:
         if tokens is not None:
             own = np.array(tokens, dtype=np.int64, copy=True)
             own.flags.writeable = False
-        if persist and self.disk is not None and own is not None:
-            try:  # (a dropped write keeps the file it would replace: a shorter state, still a correct one)
-                self.disk.save(key, kv, own, replaces)
-            except Exception as e:  # (the disk never fails a request: the state is kept in memory as without it)
-                self.disk.warn("queued for writing", e)
+        if persist and own is not None:
+            with self.lock:
+                disk = None if self.closed else self.disk
+            if disk is not None:
+                try:  # (a dropped write keeps the file it would replace: a shorter state, still a correct one)
+                    disk.save(key, kv, own, replaces)
+                except Exception as e:  # (the disk never fails a request: the state is kept in memory as without it)
+                    disk.warn("queued for writing", e)
         if self.bits != 16:
             kv = kv_quant_layers(kv, self.bits)
             size = sum(t.numel() * t.element_size() for _, kq, vq in kv[1] for x in (kq, vq) for t in x[:3])
@@ -2234,17 +2251,22 @@ class StateCache:
         try:
             out = dict(entries=len(self.entries), used_bytes=self.used, budget_bytes=self.budget, hits=self.hits,
                        misses=self.misses, evictions=self.evictions, prefix_hits=self.prefix_hits)
+            disk = self.disk
         finally:
             self.lock.release()
-        if self.disk is not None:
-            out.update(self.disk.stats(blocking) or {})  # (nonblocking: the tier's last snapshot while it is busy)
+        if disk is not None:
+            out.update(disk.stats(blocking) or {})  # (nonblocking: the tier's last snapshot while it is busy)
         return out
 
     def close(self):
         """Writes the disk tier's queued states and stops its writer."""
-        self.closed = True  # (a tier taken later, GraphBackend._attach_disk, is closed there)
-        if self.disk is not None:
-            self.disk.close()
+        import atexit
+        with self.lock:
+            self.closed = True  # (a tier taken later, GraphBackend._attach_disk, is closed there)
+            disk = self.disk
+            atexit.unregister(self.close)
+        if disk is not None:
+            disk.close()
 
 
 def compiled_calls_beside_compiles():
@@ -2573,9 +2595,13 @@ class GraphBackend(EagerBackend):
         import atexit
         cache = getattr(self, "state_cache", None)
         if cache is not None:
-            atexit.unregister(cache.close)
-            cache.close()
-            cache.disk = None
+            with cache.lock:
+                cache.closed = True
+                disk = cache.disk
+                cache.disk = None
+                atexit.unregister(cache.close)
+            if disk is not None:
+                disk.close()
 
     def _state_disk(self, model_dir, root, disk_gb, options, gb, bits):
         """--state-cache-dir: the state cache with a disk tier (basal/state_disk.py) under root, disk_gb on disk, its
@@ -2598,7 +2624,7 @@ class GraphBackend(EagerBackend):
             return fn(n, kv)
 
         try:
-            cache.disk = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, _weak_check, self.dev)
+            tier = DiskTier(root, disk_gb * 2 ** 30, sig, cache.key, cache._blocks, _weak_check, self.dev)
         except Busy as e:  # (another server holds DIR, past the wait: this one serves without the disk tier until the
             print(e, file=sys.stderr, flush=True)  # other one lets it go, _attach_disk)
             threading.Thread(target=self._attach_disk, args=(cache, root, disk_gb, sig, check_ref, self.dev),
@@ -2607,7 +2633,9 @@ class GraphBackend(EagerBackend):
             # what it could before loading the model, state_disk.preflight)
             raise Refused(str(e) if isinstance(e, ValueError) else f"--state-cache-dir: {root}: {e}") from None
         else:
-            atexit.register(cache.close)  # (the writes still queued at exit)
+            with cache.lock:
+                cache.disk = tier
+                atexit.register(cache.close)  # (the writes still queued at exit)
         self.state_cache = cache
 
     @staticmethod
@@ -2626,7 +2654,10 @@ class GraphBackend(EagerBackend):
                 raise RuntimeError("engine closed")
             return fn(n, kv)
 
-        while not cache.closed:
+        while True:
+            with cache.lock:
+                if cache.closed:
+                    return
             if check_ref() is None:
                 return
             try:  # (each attempt waits up to LOCK_WAIT for the lock, its descriptors closed when it fails)
@@ -2637,12 +2668,16 @@ class GraphBackend(EagerBackend):
                 print(f"basal: --state-cache-dir: {root}: this server goes on without the disk tier "
                       f"({type(e).__name__}: {e})", file=sys.stderr, flush=True)
                 return
-            cache.disk = tier
-            if cache.closed or check_ref() is None:  # (stopped meanwhile: close() saw no tier, or closes this one too)
-                cache.disk = None
+            with cache.lock:
+                if cache.closed or check_ref() is None:
+                    attached = False
+                else:
+                    cache.disk = tier
+                    atexit.register(cache.close)
+                    attached = True
+            if not attached:  # (stopped meanwhile: close() saw no tier, so close this one here)
                 tier.close()
                 return
-            atexit.register(cache.close)
             print(f"basal: --state-cache-dir: {root} is free now: this server uses the disk tier", file=sys.stderr,
                   flush=True)
             return
@@ -6053,7 +6088,7 @@ class MLXBackend(Capable):
         mx = self.mx
         from mlx_lm.models.cache import ArraysCache, KVCache
         B, S = len(rows), max(map(len, rows))
-        if prefix is not None and not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
+        if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
             S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
         pad = self.tok.pad_token_id
         ids = mx.array([list(r) + [pad] * (S - len(r)) for r in rows])
@@ -6080,18 +6115,51 @@ class MLXBackend(Capable):
         return h[mx.arange(B), mx.array([len(r) - 1 for r in rows])]
 
     def _pads_to_full_kernel(self, prefix, S):
-        """Whether rows of S <= 8 tokens over these cached keys / values are read padded to 9 queries: when some layer
-        would read them with MLX's unfused bf16 attention (SDPA_VECTOR_DIMS: more than 32 queries times query heads per
-        KV head, in bf16 or fp16) and every layer's head size has MLX's full kernel, which reads 9 queries. Rows of a
-        group of up to 8 tokens past its shared prefix moved by up to 0.045 in probability on a two-layer bf16 model
-        (16 query and 2 KV heads) with the rows beside them. Gemma 4's head sizes (256, 512) are never padded: 9 queries
-        take the unfused ops there too, and its sliding-window layers would lose their vector kernel. The Metal forward
-        reads such rows with its own zero-copy kernel."""
-        if not all(isinstance(p, tuple) for p in prefix) or prefix[0][0].dtype == self.mx.float32:
+        """Whether rows of S <= 8 tokens (over cached keys / values or unprefixed) are read padded to 9 queries: when
+        some layer would read them with MLX's unfused bf16/fp16 attention (SDPA_VECTOR_DIMS: more than 32 queries times
+        query heads per KV head, in bf16 or fp16) and every layer's head size has MLX's full kernel, which reads 9
+        queries. Rows of a group of up to 8 tokens past its shared prefix moved by up to 0.045 in probability on a
+        two-layer bf16 model (16 query and 2 KV heads) with the rows beside them. Gemma 4's head sizes (256, 512) are
+        never padded: 9 queries take the unfused ops there too, and its sliding-window layers would lose their vector
+        kernel. The Metal forward reads such rows with its own zero-copy kernel."""
+        if prefix is not None:
+            if not all(isinstance(p, tuple) for p in prefix) or prefix[0][0].dtype == self.mx.float32:
+                return False
+            heads = getattr(self.lm.args, "num_attention_heads", 0)
+            unfused = [k.shape[-1] not in self.SDPA_VECTOR_DIMS or S * heads > 32 * k.shape[1] for k, _ in prefix]
+            return any(unfused) and all(k.shape[-1] in self.SDPA_FULL_DIMS for k, _ in prefix)
+        model = getattr(self.lm, "model", None)
+        layers = getattr(model, "layers", None)
+        emb = getattr(model, "embed_tokens", None)
+        if not layers or emb is None:
             return False
-        heads = getattr(self.lm.args, "num_attention_heads", 0)
-        unfused = [k.shape[-1] not in self.SDPA_VECTOR_DIMS or S * heads > 32 * k.shape[1] for k, _ in prefix]
-        return any(unfused) and all(k.shape[-1] in self.SDPA_FULL_DIMS for k, _ in prefix)
+        dt = emb.scales.dtype if hasattr(emb, "scales") else getattr(getattr(emb, "weight", None), "dtype", None)
+        if dt is None:
+            return False
+        in_w = getattr(getattr(layers[0], "input_layernorm", None), "weight", None)
+        if in_w is not None:
+            dt = self.mx.result_type(dt, in_w.dtype)
+        if dt == self.mx.float32:
+            return False
+        dims = []
+        for layer in layers:
+            a = getattr(layer, "self_attn", None)
+            if a is None:
+                return False
+            H = getattr(a, "n_heads", getattr(self.lm.args, "num_attention_heads", 0))
+            Hkv = getattr(a, "n_kv_heads", getattr(self.lm.args, "num_key_value_heads", H))
+            if not H or not Hkv:
+                return False
+            D = getattr(a, "head_dim", None)
+            if D is None:
+                kp = getattr(a, "k_proj", None)
+                kw = getattr(kp, "weight", None)
+                if kw is None:
+                    return False
+                D = int(kw.shape[0] // Hkv)
+            dims.append((int(H), int(Hkv), int(D)))
+        unfused = [D not in self.SDPA_VECTOR_DIMS or S * H > 32 * Hkv for H, Hkv, D in dims]
+        return any(unfused) and all(D in self.SDPA_FULL_DIMS for _, _, D in dims)
 
     def _prefix(self, toks, initial=None, ref=None):
         """Per-layer (keys, values) [1, kv heads, length, head size] of toks. initial: those of toks[:m], which the
@@ -6234,10 +6302,16 @@ class MLXBackend(Capable):
                         for r in (rows // 2, rows // 3) if r >= self.MIN_CONTINUE]
                 by_keys[sig] = not all(mx.array_equal(x, out[:, :, :x.shape[2]]).item() for x in alt)
             return out
+        fwd = getattr(self, "fwd", None)
+        prev_uncut = getattr(fwd, "_in_uncut", False) if fwd is not None else False
+        if fwd is not None:
+            fwd._in_uncut = True
         mx.quantized_matmul, nn.Linear.__call__, mx.fast.scaled_dot_product_attention = quantized, dense, attention
         try:
             yield
         finally:
+            if fwd is not None:
+                fwd._in_uncut = prev_uncut
             mx.quantized_matmul, nn.Linear.__call__, mx.fast.scaled_dot_product_attention = qmm, linear, sdpa
 
     def _state(self, root, ref=None):
