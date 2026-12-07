@@ -82,14 +82,21 @@ def test_the_gold_message_names_file_and_line(tmp_path):
 class Reply:
     status_code = 200
 
-    def __init__(self, n_answers=2):
+    def __init__(self, n_answers=2, body=None):
         self.n = n_answers
+        self.body = body
 
     def raise_for_status(self):
         pass
 
     def json(self):
-        return {"answers": {f"q{i}": {"probabilities": {"a": .5, "b": .5}} for i in range(self.n)}}
+        qs = list((self.body or {}).get("questions", {}).items())[:self.n]
+        if qs:
+            return {"answers": {
+                qn: {"probabilities": {k: 1.0 / len(q["criteria"]) for k in q["criteria"]}}
+                for qn, q in qs
+            }}
+        return {"answers": {f"q{i}": {"probabilities": {"option_1": .5, "option_2": .5}} for i in range(self.n)}}
 
 
 class Client:
@@ -107,7 +114,10 @@ class Client:
 
     async def post(self, url, json=None):
         Client.count += 1
-        return Client.hook(Client.count)
+        r = Client.hook(Client.count)
+        if getattr(r, "body", None) is None:
+            r.body = json
+        return r
 
 
 @pytest.fixture
@@ -140,7 +150,7 @@ def test_determinism_warns_when_the_mixed_pass_repeats_the_probe(fake_http, monk
 
 def determinism_report(capsys, answers_for):
     Client.count, Client.hook = 0, staticmethod(answers_for)
-    body = lt.body(dict(state="s", question="q", options=["a", "b"]))
+    body = lt.body(dict(state="s", question="q", options=["a", "b"]), questions=2)
     asyncio.run(lt.determinism(ns(determinism=4, concurrency=2), [body] * 8))
     return json.loads(capsys.readouterr().out)["determinism"]
 

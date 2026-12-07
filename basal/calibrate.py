@@ -249,25 +249,56 @@ def field_gold(path, kind, spec, v, lang=None):
             return s in YES
         raise ValueError(f"field {path!r}: gold {v!r} is not true / false")
     if kind in ("number", "integer"):
-        x = v if isinstance(v, (int, float)) and not isinstance(v, bool) else task_types.parse_number(str(v), lang=lang)
+        if isinstance(v, bool):
+            x = None
+        elif isinstance(v, int):
+            x = v
+        elif isinstance(v, float):
+            if not math.isfinite(v) or (kind == "integer" and not v.is_integer()):
+                x = None
+            else:
+                x = int(v) if kind == "integer" else v
+        elif isinstance(v, str):
+            x = task_types.parse_number(v, integer=(kind == "integer"), lang=lang)
+        else:
+            x = None
         if x is None:
-            raise ValueError(f"field {path!r}: gold {v!r} is not a number")
+            raise ValueError(f"field {path!r}: gold {v!r} is not {'an integer' if kind == 'integer' else 'a number'}")
         return x
     if isinstance(v, (dict, list)):
         raise ValueError(f"field {path!r}: gold must be the text of the value")
     return str(v)
 
 
+def _exact_int(x):
+    """Return exact int for an int or finite integral float (not bool), else None."""
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, int):
+        return x
+    if isinstance(x, float) and math.isfinite(x) and x.is_integer():
+        return int(x)
+    return None
+
+
 def field_correct(kind, value, gold):
-    """Whether an extract field's value is its gold: numbers by value, text up to spacing and case."""
+    """Whether an extract field's value is its gold: integers exactly, numbers by value, text up to spacing and case."""
     if value is None or gold is None:
         return value is None and gold is None
-    if kind in ("number", "integer"):
+    if kind == "integer":
+        iv, ig = _exact_int(value), _exact_int(gold)
+        return iv is not None and ig is not None and iv == ig
+    if kind == "number":
+        if isinstance(value, bool) or isinstance(gold, bool):
+            return False
         if isinstance(value, int) and isinstance(gold, int):  # exact, also beyond a float's 53 bits
             return value == gold
         try:
-            return abs(float(value) - float(gold)) <= 1e-9 * max(1.0, abs(float(gold)))
-        except OverflowError:  # an integer beyond a float's range against a fraction
+            fv, fg = float(value), float(gold)
+            if not (math.isfinite(fv) and math.isfinite(fg)):
+                return False
+            return abs(fv - fg) <= 1e-9 * max(1.0, abs(fg))
+        except (OverflowError, TypeError, ValueError):  # an integer beyond a float's range against a fraction
             return False
     if kind == "string":
         norm = lambda s: " ".join(str(s).split()).casefold()
@@ -546,6 +577,10 @@ def raw_rows(decisions, responses):
             failed[d["req"]] = f"line {d['line']}: {r}"
             continue
         a = (r.get("answers") or {}).get(d["name"])
+        if isinstance(a, dict) and "blend" in a:
+            raise SystemExit("basal-calibrate: the server returned blended answers (\"blend\" in answer); "
+                             "basal-calibrate fits a single model and cannot bind blended probabilities to one "
+                             "replica's weights (calibrate each replica directly)")
         if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
             failed[(d["req"], d["name"])] = f"line {d['line']}, question {d['name']!r}: no answer"
             continue
@@ -1108,7 +1143,7 @@ def lofo(fit_rows, cert_rows, shipped_T, shipped_B, min_per_type, fmt, min_famil
 def set_probs(r, T):
     """P(label applies) of a multi row as served with the noul temperature T."""
     p = torch.tensor([[x, 1 - x] for x in r["p"]], dtype=torch.float32)
-    return dict(zip(r["keys"], temper(p, T)[:, 0].tolist()))
+    return dict(zip((json_key(k) for k in r["keys"]), temper(p, T)[:, 0].tolist()))
 
 
 def set_metrics(prepared, fthr):
@@ -1119,8 +1154,9 @@ def set_metrics(prepared, fthr):
         s = r["set"]
         excl = [json_key(e) for e in (s["exclusive"] or ())]
         fb = None if s["fallback"] is None else json_key(s["fallback"])
-        sel, _, _ = select_set(probs, s["objective"], s["threshold"], s["min"], s["max"], excl, fb, fthr)
-        S, G = set(sel), {r["keys"][i] for i in r["gold"]}
+        cprobs = {json_key(k): v for k, v in probs.items()}
+        sel, _, _ = select_set(cprobs, s["objective"], s["threshold"], s["min"], s["max"], excl, fb, fthr)
+        S, G = set(sel), {json_key(r["keys"][i]) for i in r["gold"]}
         iou.append(1.0 if not S and not G else len(S & G) / len(S | G))
         (false_empty if G else empty).append(not S)
     mean = lambda x: float(np.mean(x)) if x else None
@@ -1139,8 +1175,9 @@ def fit_fallback(sets, T, min_per_set=30):
     for sid, rs in by.items():
         fit_p = [(r, set_probs(r, T)) for r in rs if not is_cert(r["group"])]
         cert_p = [(r, set_probs(r, T)) for r in rs if is_cert(r["group"])]
-        e = dict(fallback=rs[0]["set"]["fallback"], labels=rs[0]["keys"], n=len(rs), n_fit=len(fit_p),
-                 n_cert=len(cert_p))
+        fb = rs[0]["set"]["fallback"]
+        e = dict(fallback=None if fb is None else json_key(fb), labels=[json_key(k) for k in rs[0]["keys"]],
+                 n=len(rs), n_fit=len(fit_p), n_cert=len(cert_p))
         if len(fit_p) < max(1, min_per_set):
             out[sid] = dict(e, fallback_threshold=None, reason=f"{len(fit_p)} FIT questions < {max(1, min_per_set)}")
             continue
@@ -1578,6 +1615,21 @@ def as_served(data, path, fmt=None):
     return out
 
 
+EXTERNAL_ENGINES = ("gguf", "llamacpp", "ollama")
+
+
+def content_for_file(kind, data, path, content):
+    """Compare an external-weights engine's content digest (gguf / llamacpp / ollama) only against a calibration file
+    fitted for an external-weights engine, so a bf16 CALIBRATION.json fallback is not falsely flagged."""
+    if kind in EXTERNAL_ENGINES and file_engine(data, path) not in EXTERNAL_ENGINES:
+        fitted = data.get("fitted_on") if isinstance(data, dict) else None
+        fe = fitted.get("engine") if isinstance(fitted, dict) else None
+        head = fe.split()[0] if isinstance(fe, str) and fe.strip() else None
+        if head is None or engine_family(head) not in EXTERNAL_ENGINES:
+            return None
+    return content
+
+
 def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None, identity=None,
              fmt=None, served=None, llama_graph=False, mlx_metal=False, content=None, weights=None, remote=None):
     """The calibration to compare with and keep, as basal-serve would apply it with these option orders
@@ -1600,13 +1652,15 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     else:
         data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter,
                                         llama_graph=llama_graph, mlx_metal=mlx_metal)
+    cmp_content = content_for_file(kind, data, f, content) if data else content
     if why is None and identity is not None and data:
         imd, files = served if served is not None else (md, None)
-        mismatch = identity_mismatch(data, *identity, md=imd, kind=kind, files=files, content=content, weights=weights)
+        mismatch = identity_mismatch(data, *identity, md=imd, kind=kind, files=files, content=cmp_content,
+                                     weights=weights)
         if mismatch:
             why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
     if why is None and identity is None and remote is not None and data:
-        mismatch = remote_mismatch(data, *remote, content=content, weights=weights)  # (name, adapter, revision, files)
+        mismatch = remote_mismatch(data, *remote, content=cmp_content, weights=weights)  # (name, adapter, revision, files)
         if mismatch:
             why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
     if why is None and adapter is None and identity is not None and identity[2] and not path and data:
@@ -1669,7 +1723,7 @@ def task_rows(units, responses):
             conf, ok = c["confidence"], c["verdict"] == u["gold"]
         else:
             f = a["fields"][u["part"]]
-            if "error" in f:
+            if "error" in f or f.get("ambiguous_separator") or f.get("candidate_coverage") == "partial":
                 continue
             kind, gold = u["gold"]
             conf, ok = f["confidence"], field_correct(kind, f["value"], gold)
@@ -1793,10 +1847,13 @@ def table(report):
                          + (f"   {pct(c['coverage'])} at {pct(c['error'])} error" if c else ""))
         for risk, r in report["targets"].items():
             per = r["fitted"].get("per_type") or {}
+            shipped_per = {} if report.get("kept_whole") else (r.get("shipped_per_type") or {})
+            types_shown = list(per) + [t for t in PRIMS if t in shipped_per and t not in per]
             lines.append(f"  {risk:g} per type: " + ", ".join(
-                f"{t} " + (f"{x['confidence']:.4f} ({pct(x['cert_coverage'])})" if x.get("confidence") is not None
-                           else "none (defers)") + (" kept shipped" if x.get("kept") else "")
-                for t, x in per.items()))
+                f"{t} " + (f"{per[t]['confidence']:.4f} ({pct(per[t]['cert_coverage'])})"
+                           if t in per and per[t].get("confidence") is not None else "none (defers)")
+                + (" kept shipped" if t in per and per[t].get("kept") else "")
+                for t in types_shown))
     if report.get("multi"):
         lines += ["", f"multi fallback     {'label set':<18}{'n':>5}{'threshold':>11}   {'IoU default -> fitted':<22}"
                       f"{'empty acc.':<17}false-empty"]
@@ -1895,9 +1952,12 @@ def warnings(report, targets):
                        "few errors or too few decisions to fit it")
     for risk in targets:
         r = report["targets"][risk]
-        for t, x in (r["fitted"].get("per_type") or {}).items():
+        per = r["fitted"].get("per_type") or {}
+        shipped_per = {} if report.get("kept_whole") else (r.get("shipped_per_type") or {})
+        for t in list(per) + [t for t in PRIMS if t in shipped_per and t not in per]:
+            x = per.get(t) or {"confidence": None}
             if x.get("confidence") is None:
-                shipped = (r.get("shipped_per_type") or {}).get(t)
+                shipped = shipped_per.get(t)
                 out.append(f"max_error {risk:g}: {t} has no certified threshold; basal-serve defers every automatic "
                            f"action of act and tool on {t} questions with this max_error"
                            + (f" (the compared file certified {shipped:.4f}: --keep-shipped {t} keeps its {t} "
@@ -2006,7 +2066,9 @@ def refit(a, targets, reference, reference_name):
     why = validate_baseline(baseline, base_file.name, head.get("orders"), head.get("layout"),
                             (head.get("model") if head.get("model") not in (None, "None") else None,
                              head.get("revision"), head.get("adapter"), None, head.get("kind"),
-                             head.get("model_files"), head.get("model_content"), head.get("model_weights"))) \
+                             head.get("model_files"),
+                             content_for_file(head.get("kind"), baseline, base_file, head.get("model_content")),
+                             head.get("model_weights"))) \
         if baseline else None
     if baseline and not why and not a.calibration and head.get("baseline_why"):
         why = head["baseline_why"]  # the run left out this file's thresholds (the base model's under --adapter)
@@ -2130,6 +2192,18 @@ def options(a):
     a.keep_shipped = tuple(x.strip() for x in (a.keep_shipped or "").split(",") if x.strip())
     if a.calibration and not Path(a.calibration).exists():
         raise SystemExit(f"--calibration {a.calibration}: no such file")
+    if not a.report_only and a.out:
+        out_p = Path(a.out)
+        if out_p.exists() and out_p.is_dir():
+            raise SystemExit(f"--out {a.out}: is a directory")
+        if not out_p.parent.is_dir():
+            raise SystemExit(f"--out {a.out}: directory {out_p.parent} does not exist")
+    if a.save_rows:
+        rows_p = Path(a.save_rows)
+        if rows_p.exists() and rows_p.is_dir():
+            raise SystemExit(f"--save-rows {a.save_rows}: is a directory")
+        if not rows_p.parent.is_dir():
+            raise SystemExit(f"--save-rows {a.save_rows}: directory {rows_p.parent} does not exist")
     if a.strict and a.reference is None:
         raise SystemExit("--strict needs --reference (basal-1.5 or a calibration file with gates.ece_lofo)")
     return (targets, *reference_values(a.reference))
@@ -2206,6 +2280,28 @@ def external_content_id(md, kind, gguf=None):
     return None
 
 
+def check_no_blend(base, api_key, models_data=None):
+    """Refuse a blending router before collecting readouts: blended probabilities cannot bind to one replica's weights."""
+    import httpx
+    if isinstance(models_data, dict) and models_data.get("blend"):
+        raise SystemExit(f"--url {base}: the server blends multiple models (router blend); basal-calibrate fits a "
+                         "single model and cannot bind blended probabilities to one replica's weights (calibrate each "
+                         "replica directly)")
+    try:
+        rc = httpx.get(base + "/v1/capabilities", timeout=30, headers=headers(api_key), trust_env=proxied(base),
+                       **env_certs(base))
+        if getattr(rc, "status_code", None) == 200:
+            caps = rc.json()
+            if isinstance(caps, dict) and isinstance(caps.get("router"), dict) and caps["router"].get("blend_models"):
+                raise SystemExit(f"--url {base}: the server blends {caps['router']['blend_models']} models "
+                                 "(router blend); basal-calibrate fits a single model and cannot bind blended "
+                                 "probabilities to one replica's weights (calibrate each replica directly)")
+    except SystemExit:
+        raise
+    except Exception:  # noqa: BLE001 (endpoint may not serve /v1/capabilities)
+        pass
+
+
 def http_context(a):
     """--url: the running server (it must serve raw probabilities) and the calibration to compare with -> the engine
     context (base URL, mode, engine text, adapter identity, orders, kind, quant, preset, model, revision, model files,
@@ -2220,8 +2316,10 @@ def http_context(a):
                       **env_certs(base))
         if refused(base, r.status_code, a.api_key):
             raise SystemExit(f"--url {a.url}: {refused(base, r.status_code, a.api_key)}")
-        entry = uncalibrated(r.json()["models"][0], base)
-    except (httpx.HTTPError, ValueError, KeyError, IndexError) as e:
+        data = r.json()
+        check_no_blend(base, a.api_key, data)
+        entry = uncalibrated(data["models"][0], base)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
         raise SystemExit(f"--url {a.url}: no basal server answers ({e})") from None
     c = argparse.Namespace(base=base, mode=a.mode or entry.get("mode"))
     c.adapter = entry.get("adapter")  # the server's --adapter identity (name@sha256)
@@ -2326,6 +2424,12 @@ def main(argv=None):
 
     def settle(responses):
         """The decision part: the fit on the decision questions, else the compared calibration kept as it is."""
+        for r in responses:
+            if isinstance(r, dict) and isinstance(r.get("answers"), dict):
+                if any(isinstance(ans, dict) and "blend" in ans for ans in r["answers"].values()):
+                    raise SystemExit("basal-calibrate: the server returned blended answers (\"blend\" in answer); "
+                                     "basal-calibrate fits a single model and cannot bind blended probabilities to one "
+                                     "replica's weights (calibrate each replica directly)")
         rows, failed = raw_rows(decisions, responses)
         if failed:
             print(f"warning: {len(failed)} request(s) failed and are left out:\n  " + "\n  ".join(failed[:5]),
@@ -2419,7 +2523,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["fitted_on"]["adapter"] = c.adapter
     if task_report:
         cal["fitted_on"]["tasks"] = {t: e["n"] for t, e in task_report.items()}
-        cal["fitted_on"]["task_requests"] = n_task_bodies - len(tfailed)
+        cal["fitted_on"]["task_requests"] = sum(not isinstance(r, Exception) for r in task_responses)
     if c.orders is not None:  # basal-serve applies the file only to these orders (or loads CALIBRATION.o<N>.json)
         cal["fitted_on"]["orders"] = c.orders
     if getattr(a, "layout", None) not in (None, "canonical"):  # basal-serve applies it only in this layout (2.4.1)

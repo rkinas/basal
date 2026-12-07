@@ -194,7 +194,7 @@ def base_url(url):
 
 
 def model_entry(base, api_key):
-    """GET /v1/models of the server -> its first model entry."""
+    """GET /v1/models of the server -> its first model entry; refuses a blending router."""
     import httpx
     try:
         r = httpx.get(base + "/v1/models", timeout=30, headers=headers(api_key), trust_env=proxied(base),
@@ -203,11 +203,34 @@ def model_entry(base, api_key):
         if why:
             raise FitError(why)
         r.raise_for_status()
-        return r.json()["models"][0]
+        data = r.json()
+        if isinstance(data, dict) and data.get("blend"):
+            raise FitError(f"{base}: the server blends multiple models (router blend): decision rules cannot bind "
+                           "blended probabilities to a single replica's inference signature (collect from each "
+                           "replica directly)")
+        return data["models"][0]
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
         if isinstance(e, FitError):
             raise
         raise FitError(f"{base}: no basal server answers GET /v1/models ({e})") from None
+
+
+def check_no_blend(base, api_key):
+    """Refuse a blending router via GET /v1/capabilities when served."""
+    import httpx
+    try:
+        r = httpx.get(base + "/v1/capabilities", timeout=30, headers=headers(api_key), trust_env=proxied(base),
+                      **env_certs(base))
+        if getattr(r, "status_code", None) == 200:
+            data = r.json()
+            if isinstance(data, dict) and isinstance(data.get("router"), dict) and data["router"].get("blend_models"):
+                raise FitError(f"{base}: the server blends {data['router']['blend_models']} models (router blend): "
+                               "decision rules cannot bind blended probabilities to a single replica's inference "
+                               "signature (collect from each replica directly)")
+    except FitError:
+        raise
+    except Exception:  # noqa: BLE001 (server may not serve /v1/capabilities)
+        pass
 
 
 async def post_all(endpoint, bodies, concurrency, api_key):
@@ -248,6 +271,7 @@ def collect(url, parts, concurrency, api_key):
     """The labelled requests of each part ({part: (bodies, decisions)}) through the server -> (header, rows)."""
     base = base_url(url)
     before = model_entry(base, api_key)
+    check_no_blend(base, api_key)
     sig = dr.inference_signature(before)
     try:
         dr.check_backend(sig)
@@ -287,6 +311,12 @@ def answer_rows(decisions, bodies, answers, early_exit_default, errors):
                 failed.add(d["req"])
                 errors.append(f"{d['part']} line {d['line']}: {r}")
             continue
+        if isinstance(r, dict) and isinstance(r.get("answers"), dict):
+            for qn, ans in r["answers"].items():
+                if isinstance(ans, dict) and "blend" in ans:
+                    raise FitError(f"{d['part']} line {d['line']}, question {qn!r}: the server returned a blended "
+                                   "answer (\"blend\" in answer): decision rules cannot bind blended probabilities "
+                                   "to a single replica's inference signature (collect from each replica directly)")
         a = (r.get("answers") or {}).get(d["question"]) if isinstance(r, dict) else None
         p = a.get("probabilities") if isinstance(a, dict) else None
         if not isinstance(p, dict) or set(p) != set(d["keys"]) or not all(
@@ -321,8 +351,8 @@ def row_problem(r):
         return "p (a probability per key, 0 to 1)"
     if isinstance(g, bool) or not isinstance(g, int) or not 0 <= g < len(keys):
         return "gold (the index of the correct key)"
-    if not dr._conditions_ok(r["request"]):
-        return "request (facts, early_exit, media)"
+    if not dr._conditions_ok(r["request"]) or r["request"]["media"] is not False:
+        return "request (facts, early_exit, media: false)"
     return None
 
 
@@ -842,13 +872,31 @@ def gather(a, parts):
     return header, rows, sha256_of(parts)
 
 
+def same_destination(a, b):
+    """Whether two output paths resolve to the same file (including symlinks and existing hard-link aliases)."""
+    pa, pb = Path(a), Path(b)
+    if pa.resolve() == pb.resolve():
+        return True
+    try:
+        return pa.exists() and pb.exists() and pa.samefile(pb)
+    except OSError:
+        return False
+
+
 def cmd_fit(a):
+    if a.report and same_destination(a.out, a.report):
+        raise FitError(f"--out {a.out} and --report {a.report} point to the same file: give two different paths")
     header, rows, sources = gather(a, {"train": a.data, "test": a.test})
     if not any(r["part"] == "train" for r in rows):
         raise FitError("no training rows to fit on (rows of an evaluation hold test rows only)")
     records, tests, refused, with_test = fit_spaces(rows, a)
     check_final(records)
     data = rules_data(records, header, a, sources, tests, refused, with_test)
+    try:
+        raw = (json.dumps(data, indent=1, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+    except (TypeError, ValueError) as e:
+        raise JSONLError(f"{a.out}: {e}") from None
+    dr.parse(raw, str(a.out))
     write_json(a.out, data, indent=1)
     frozen = dr.load(a.out)  # FINAL reads the file as served, once
     part = [split_of(r, with_test) for r in rows]  # (every input row: the spaces without a rule too)

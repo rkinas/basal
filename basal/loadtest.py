@@ -81,8 +81,9 @@ async def run(a):
                                  trust_env=proxied(a.url), **env_certs(a.url), limits=pool(a.concurrency)) as c:
         for b in bodies[:10]:  # warm-up
             r = await c.post(a.url, json=b)
-            if refused(a.url, r.status_code, getattr(a, "api_key", None)):
-                raise SystemExit(f"basal-loadtest: {refused(a.url, r.status_code, a.api_key)}")
+            why = refused(a.url, r.status_code, getattr(a, "api_key", None))
+            if why:
+                raise SystemExit(f"basal-loadtest: {why}")
             r.raise_for_status()
         lat, seq_errors = [], 0
         for b in bodies[10: 10 + a.n_seq]:  # (a failed request is counted, as in the concurrent phase)
@@ -145,6 +146,8 @@ async def _determinism(a, bodies):
     n = a.determinism
     probe, other = bodies[:n], bodies[n: 2 * n]
 
+    _MISSING = object()
+
     def probs(r):
         r.raise_for_status()
         data = r.json()
@@ -153,15 +156,17 @@ async def _determinism(a, bodies):
         out = {}
         for qname, ans in data["answers"].items():
             if isinstance(ans, dict) and isinstance(ans.get("probabilities"), dict):
-                out[qname] = dict(ans["probabilities"])
+                choice = ans["choice"] if "choice" in ans else _MISSING
+                out[qname] = (dict(ans["probabilities"]), choice)
             else:
                 out[qname] = None
         return out
     async with httpx.AsyncClient(timeout=300, headers=headers(getattr(a, "api_key", None)),
                                  trust_env=proxied(a.url), **env_certs(a.url), limits=pool(a.concurrency)) as c:
         first = await c.post(a.url, json=probe[0])
-        if refused(a.url, first.status_code, getattr(a, "api_key", None)):
-            raise SystemExit(f"basal-loadtest: {refused(a.url, first.status_code, a.api_key)}")
+        why = refused(a.url, first.status_code, getattr(a, "api_key", None))
+        if why:
+            raise SystemExit(f"basal-loadtest: {why}")
         alone = [probs(first)] + [probs(await c.post(a.url, json=b)) for b in probe[1:]]
         sem = asyncio.Semaphore(a.concurrency)
 
@@ -179,42 +184,80 @@ async def _determinism(a, bodies):
     loaded = [probs(r) for r in res[::2]]
 
     def valid_num(x):
-        return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+        return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x) and 0.0 <= x <= 1.0
 
     def gap(x, y):
         return abs(x - y) if valid_num(x) and valid_num(y) else 1.0
 
-    diffs, flips = [], 0
+    from .request import json_key
+
+    def expected_options(qspec):
+        if not isinstance(qspec, dict):
+            return None
+        qtype = qspec.get("type")
+        if qtype not in (None, "choice", "noul", "score"):
+            return None
+        if qtype == "noul":
+            return {"true", "false"}
+        crit = qspec.get("criteria")
+        if not crit and qtype == "score":
+            crit = qspec.get("levels")
+        if isinstance(crit, dict) and crit:
+            return {json_key(k) for k in crit}
+        if isinstance(crit, list) and crit:
+            return {str(i) for i in range(len(crit))} if qtype == "score" else {json_key(x) for x in crit}
+        return None
+
+    def choice_differs(ca, cb):
+        if ca is _MISSING or cb is _MISSING:
+            return ca is not cb
+        return ca != cb or isinstance(ca, bool) != isinstance(cb, bool)
+
+    diffs, req_flips_list, flips = [], [], 0
     for req_body, p_map, q_map in zip(probe, alone, loaded):
-        expected = set(req_body.get("questions") or ()) if isinstance(req_body, dict) else set()
+        req_qs = req_body.get("questions") if isinstance(req_body, dict) and isinstance(req_body.get("questions"), dict) else {}
+        expected = set(req_qs)
         if p_map is None or q_map is None:
             diffs.append(1.0)
-            flips += max(1, len(expected))
+            rf = max(1, len(expected))
+            req_flips_list.append(rf)
+            flips += rf
             continue
         all_qs = expected | set(p_map) | set(q_map)
         if not all_qs:
-            if expected:
-                diffs.append(1.0)
-                flips += len(expected)
-            else:
-                diffs.append(0.0)
+            diffs.append(0.0)
+            req_flips_list.append(0)
             continue
-        req_diff = 0.0
+        req_diff, req_flips = 0.0, 0
         for qn in all_qs:
-            pa, qa = p_map.get(qn), q_map.get(qn)
-            if not isinstance(pa, dict) or not isinstance(qa, dict) or not pa or not qa or set(pa) != set(qa):
+            item_a, item_b = p_map.get(qn), q_map.get(qn)
+            if item_a is None or item_b is None:
                 req_diff = 1.0
-                flips += 1
+                req_flips += 1
+                continue
+            pa, ca = item_a
+            qa, cb = item_b
+            exp_opts = expected_options(req_qs.get(qn))
+            if (not isinstance(pa, dict) or not isinstance(qa, dict) or not pa or not qa or set(pa) != set(qa)
+                    or (exp_opts is not None and set(pa) != exp_opts)):
+                req_diff = 1.0
+                req_flips += 1
                 continue
             q_diff = max(gap(pa[k], qa[k]) for k in pa)
             req_diff = max(req_diff, q_diff)
             if all(valid_num(v) for v in pa.values()) and all(valid_num(v) for v in qa.values()):
-                if max(pa, key=pa.__getitem__) != max(qa, key=qa.__getitem__):
-                    flips += 1
+                if ca is not _MISSING or cb is not _MISSING:
+                    if choice_differs(ca, cb):
+                        req_flips += 1
+                elif max(pa, key=pa.__getitem__) != max(qa, key=qa.__getitem__):
+                    req_flips += 1
             else:
-                flips += 1
+                req_flips += 1
         diffs.append(req_diff)
-    out = dict(url=a.url, determinism=dict(requests=n, identical=sum(d == 0.0 for d in diffs), max_abs_diff=max(diffs),
+        req_flips_list.append(req_flips)
+        flips += req_flips
+    identical = sum(d == 0.0 and rf == 0 for d, rf in zip(diffs, req_flips_list))
+    out = dict(url=a.url, determinism=dict(requests=n, identical=identical, max_abs_diff=max(diffs),
                                            decision_flips=flips, concurrency=a.concurrency,
                                            load_errors=sum(isinstance(r, Exception) or r.status_code != 200
                                                            for r in res[1::2])))
@@ -223,7 +266,7 @@ async def _determinism(a, bodies):
         Path(a.out).parent.mkdir(parents=True, exist_ok=True)
         write_json(a.out, finite(out), indent=1)
     d = out["determinism"]
-    return 0 if d["identical"] == d["requests"] and not d["load_errors"] else 1  # (the exit status)
+    return 0 if d["identical"] == d["requests"] and not d["decision_flips"] and not d["load_errors"] else 1  # (the exit status)
 
 
 def unreachable(url, e):

@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import shutil
 import sys
@@ -149,20 +150,23 @@ def lora_targets(model):
 
 def clean_stale(out):
     """Remove files in `out` that must not survive from an earlier model under --force: stale calibrations and
-    derived files (derive.stale), varloop.json, chat_template.jinja, *.index.json and *.safetensors."""
+    derived files (derive.stale), varloop.json, chat_template.jinja, adapter_config.json, *.index.json and
+    *.safetensors."""
     for f in list(Path(out).iterdir()):
-        if derive.stale(f.name) or f.name in ("chat_template.jinja", "varloop.json") \
+        if derive.stale(f.name) or f.name in ("chat_template.jinja", "varloop.json", "adapter_config.json") \
                 or f.name.endswith(".index.json") or f.name.endswith(".safetensors"):
             shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
 
 
 def copy_side_files(src, out):
     """The base model's files the merged model keeps (tokenizer, chat template, processor ...): not the weights, the
-    index, basal.json (written anew), .gitattributes, nor what does not hold for other weights (derive.stale: its
-    calibrations, NVFP4 activation scales, evidence head, card, manifest and checksums; no subdirectory)."""
+    index, basal.json (written anew), heldout.jsonl (written anew), .gitattributes, nor what does not hold for other
+    weights (derive.stale: its calibrations, NVFP4 activation scales, evidence head, card, manifest and checksums; no
+    subdirectory)."""
     for f in sorted(Path(src).iterdir()):
         if f.is_file() and not f.name.endswith(WEIGHT_SUFFIXES) and not f.name.endswith(".index.json") \
-                and f.name not in ("basal.json", ".gitattributes") and not derive.stale(f.name):
+                and f.name not in ("basal.json", ".gitattributes", "heldout.jsonl", "adapter_config.json") \
+                and not derive.stale(f.name):
             shutil.copy2(f, Path(out) / f.name)
 
 
@@ -242,6 +246,17 @@ def main(argv=None):
     a = ap.parse_args(argv)
 
     out = Path(a.out).resolve()
+    labelled = Path(a.labelled)
+    heldout = out / "heldout.jsonl"
+    try:
+        same_heldout = labelled.resolve() == heldout.resolve() or (
+            labelled.exists() and heldout.exists() and os.path.samefile(labelled, heldout)
+        )
+    except OSError:
+        same_heldout = False
+    if same_heldout:
+        raise SystemExit(f"labelled input {a.labelled} collides with {heldout}: copy the input elsewhere or give "
+                         "another --out")
     meta = resolve(a.model, metadata_only=True)
     why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on") or refused(meta, a.model)
     if why:  # (from its metadata, before the weights download)

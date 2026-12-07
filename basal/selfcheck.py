@@ -25,6 +25,7 @@ Make a reference file for a model (a maintainer's step; run it against a server 
   basal-selfcheck --make-reference basal-2.0-mini.json --url http://127.0.0.1:8000"""
 import argparse
 import json
+import math
 import sys
 import time
 import urllib.error
@@ -141,6 +142,11 @@ def make_reference(url, out, note="", key=None):
     print(f"wrote {out}: {len(items)} requests, {sum(len(i['answers']) for i in items)} readouts", file=sys.stderr)
 
 
+def _valid_prob(x):
+    """Whether x is a finite real number in [0, 1] (excluding booleans)."""
+    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x) and 0.0 <= x <= 1.0
+
+
 def compare(ref, got):
     """Probability dicts of one question -> (top-1 agrees, agrees outside near ties, max |dp|, sum |dp|, options).
     Requires identical non-empty option key sets."""
@@ -149,9 +155,7 @@ def compare(ref, got):
                          f"got={sorted(got) if isinstance(got, dict) else got!r}")
     keys = list(ref)
     r, g = [ref[k] for k in keys], [got[k] for k in keys]
-    def bad(x):  # (a NaN, an infinity, or no number at all: null in a reply that could not write NaN, text)
-        return isinstance(x, bool) or not isinstance(x, (int, float)) or x != x or abs(x) == float("inf")
-    if any(bad(x) for x in g + r):  # a NaN or infinite answer or reference is the largest possible change, never an agreement
+    if any(not _valid_prob(x) for x in g + r):  # out-of-range, NaN, inf, or non-number: never an agreement
         return False, False, 1.0, float(len(keys)), len(keys)
     a, b = max(range(len(r)), key=r.__getitem__), max(range(len(g)), key=g.__getitem__)
     dps = [abs(x - y) for x, y in zip(r, g)]
@@ -199,18 +203,25 @@ def check(url, reference, gate, note, key=None):
                 missing += 1  # unanswered or without probabilities: not a pass
                 continue
             ref_p, got_p = want.get("probabilities"), a["probabilities"]
-            if not isinstance(ref_p, dict) or not ref_p or not got_p or set(ref_p) != set(got_p):
+            ref_keys = set(ref_p) if isinstance(ref_p, dict) else set()
+            if not isinstance(ref_p, dict) or not ref_p or not got_p or ref_keys != set(got_p):
                 malformed += 1
-                miss_k = sorted(set(ref_p or ()) - set(got_p))
-                extra_k = sorted(set(got_p) - set(ref_p or ()))
+                miss_k = sorted(ref_keys - set(got_p))
+                extra_k = sorted(set(got_p) - ref_keys)
                 detail = []
                 if not got_p:
                     detail.append("empty probabilities")
+                if not isinstance(ref_p, dict) or not ref_p:
+                    detail.append("invalid reference")
                 if miss_k:
                     detail.append(f"missing keys {miss_k}")
                 if extra_k:
                     detail.append(f"extra keys {extra_k}")
-                print(f"{it['id']} {name}: malformed readout ({', '.join(detail) or 'empty reference'})",
+                print(f"{it['id']} {name}: malformed readout ({', '.join(detail)})", file=sys.stderr)
+                continue
+            if not (all(_valid_prob(v) for v in ref_p.values()) and all(_valid_prob(v) for v in got_p.values())):
+                malformed += 1
+                print(f"{it['id']} {name}: malformed readout (probabilities must be finite numbers in [0, 1])",
                       file=sys.stderr)
                 continue
             rows.append((it["id"], name, want["type"], *compare(ref_p, got_p)))

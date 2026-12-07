@@ -284,9 +284,12 @@ def systemone_temperatures(cal):
 
     if not isinstance(cal, dict):
         raise ValueError("calibration must be a JSON object")
-    orders, layout = calibration_orders(cal), calibration_layout(cal)
     if cal.get("prompt", 2) != 2:
         raise ValueError("the calibration was fitted for another prompt format; llama.cpp reads prompt format 2")
+    try:
+        check_calibration(cal, 2, "calibration")
+    except SystemExit as e:
+        raise ValueError(str(e)) from None
     for where, val in (
         [(f"temperature_per_prim[{t!r}]", T) for t, T in (cal.get("temperature_per_prim") or {}).items()
          if t in QUESTION_TYPES]
@@ -296,9 +299,10 @@ def systemone_temperatures(cal):
         if isinstance(val, bool):
             raise ValueError(f"{where} is {val!r}, a temperature is a finite number above 0")
     try:
-        check_calibration(cal, 2, "calibration")
-    except SystemExit as e:
-        raise ValueError(str(e)) from None
+        orders = calibration_orders(cal)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"calibration has invalid orders ({e})") from None
+    layout = calibration_layout(cal)
     if orders not in (None, 1) or layout != "canonical":
         raise ValueError(f"the calibration was fitted on {orders} option order{'' if orders == 1 else 's'} in the "
                          f"{layout} layout; llama.cpp "

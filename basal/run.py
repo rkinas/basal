@@ -68,6 +68,22 @@ STOP_AFTER = 16  # --stop-after: lines in a row the server did not answer, after
 RETRY = (429, 503)  # busy for now: with a Retry-After in seconds, the line is sent again after it
 RETRIES = 3  # times a line is sent again after a Retry-After (then its answer is kept as it is, as before)
 RETRY_MAX_S = 30.0  # the longest Retry-After waited for
+NOUL_YES, NOUL_NO = {"yes", "true", "tak"}, {"no", "false", "nie"}
+
+
+def _gold_value(gold, is_noul):
+    """Normalise a simple item's gold for grading: for noul, booleans and yes/no strings map to index 0 (true) or 1
+    (false), matching keys=['true', 'false']."""
+    if is_noul:
+        if isinstance(gold, bool):
+            return 0 if gold else 1
+        if isinstance(gold, str):
+            s = gold.strip().lower()
+            if s in NOUL_YES:
+                return 0
+            if s in NOUL_NO:
+                return 1
+    return gold
 
 
 def to_request(item, early_exit=None, preset=None, lang=None):
@@ -104,7 +120,7 @@ def summarise(item, resp):
         p = a.get("probabilities")
         is_noul = a.get("type") == "noul" or item.get("type") == "noul"
         keys = ["true", "false"] if is_noul else [str(k) for k in range(len(item["options"]))]
-        if p is None and a.get("answered_by") == "fallback" and "choice" in a:
+        if a.get("answered_by") == "fallback" and "choice" in a and a["choice"] is not None:
             c = a["choice"]
             key = "true" if c is True else "false" if c is False else str(c)
             pred = keys.index(key)
@@ -114,7 +130,7 @@ def summarise(item, resp):
             conf = a["confidence"]
         out.update(prediction=pred, option=item["options"][pred], confidence=conf)
         if "gold" in item:
-            out["correct"] = pred == item["gold"]
+            out["correct"] = pred == _gold_value(item["gold"], is_noul)
     if "error" in resp:
         out["error"] = resp["error"]
     return out
@@ -301,25 +317,46 @@ async def served_models(c, url):
 VOLATILE = ("serving_numerics",)  # GET /v1/models entry fields that change while the same server serves
 
 
+def _strip_volatile(entries):
+    return [{k: v for k, v in e.items() if k not in VOLATILE} if isinstance(e, dict) else e for e in entries]
+
+
 def served_identity(models):
     """The decision models a GET /v1/models body names (its "models" entries: name, weights, adapter, mode, reading,
     calibration, ...), without what changes while the same server serves: the chat sidecar's status ("chat": its
-    requests in flight, whether it answers) and the graph shapes captured so far ("serving_numerics"). The record of an
-    earlier basal-run (the whole body) reads the same way."""
+    requests in flight, whether it answers) and the graph shapes captured so far ("serving_numerics"). When the
+    router blends models ("blend"), the blend members and weights are preserved too (with VOLATILE stripped from each
+    member's models) so resume refuses a different blend or weight change. The record of an earlier basal-run (the
+    whole body) reads the same way."""
     if not isinstance(models, dict) or not isinstance(models.get("models"), list):
         return models
-    return [{k: v for k, v in e.items() if k not in VOLATILE} if isinstance(e, dict) else e for e in models["models"]]
+    base = _strip_volatile(models["models"])
+    if models.get("blend"):
+        blend = models["blend"]
+        if isinstance(blend, list):
+            blend = [
+                {**m, "models": _strip_volatile(m["models"])}
+                if isinstance(m, dict) and isinstance(m.get("models"), list) else m
+                for m in blend
+            ]
+        return {"models": base, "blend": blend}
+    return base
 
 
 def resume_refused(record, want, part):
     """Why <output>.part cannot be continued by this run (its record against this run's), or None."""
     if record is None:
         return f"it has no record of its run ({part}.json, written by basal-run 2.8 and later)"
+    if not isinstance(record, dict):
+        return f"its record ({part}.json) is corrupted (expected a JSON object)"
     if want["input"] is None:
         return "the --input is not a file, so it cannot be checked to be the same"
     if record.get("input") != want["input"]:
         return "another --input (its size or contents differ)"
-    other = [k for k in want["options"] if record.get("options", {}).get(k) != want["options"][k]]
+    opts = record.get("options")
+    if not isinstance(opts, dict):
+        return f"its record ({part}.json) has invalid options"
+    other = [k for k in want["options"] if opts.get(k) != want["options"][k]]
     if other:
         return "other options: " + ", ".join(f"--{k.replace('_', '-')}" for k in other)
     if record.get("models") is not None and want["models"] is not None and \
@@ -353,6 +390,16 @@ def kept(part, items):
 
 
 async def run(a, transport=None):
+    inp = Path(a.input)
+    if not inp.exists():
+        raise SystemExit(f"basal-run: --input {a.input}: no such file")
+    if inp.is_dir():
+        raise SystemExit(f"basal-run: --input {a.input}: is a directory")
+    out = Path(a.output)
+    if out.exists() and out.is_dir():
+        raise SystemExit(f"basal-run: --output {a.output}: is a directory")
+    if not out.parent.is_dir():
+        raise SystemExit(f"basal-run: --output {a.output}: directory {out.parent} does not exist")
     files = run_files(a.output)
     check_files(a.input, files)  # (before anything is written, --restart or not)
     fd = lock(files["the lock"])

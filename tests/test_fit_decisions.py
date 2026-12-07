@@ -556,6 +556,8 @@ class Stub:
                 self.wfile.write(data)
 
             def do_GET(self):
+                if self.path != "/v1/models":
+                    return self.send(404, {"error": "not found"})
                 stub.models_calls += 1
                 entry = dict(stub.entry)
                 if stub.change_after is not None and stub.models_calls > 1:

@@ -110,7 +110,12 @@ def test_determinism_exits_1_when_an_answer_differs(monkeypatch, tmp_path, answe
     def handler(request):
         calls["n"] += 1
         p = answers[0] if calls["n"] <= 2 else answers[1]
-        return httpx.Response(200, json={"answers": {"q0": {"probabilities": {"x": p, "y": 1 - p}}}})
+        qs = json.loads(request.content)["questions"]
+        out = {}
+        for qn, q in qs.items():
+            ks = list(q["criteria"])
+            out[qn] = {"probabilities": {k: (p if i == 0 else (1 - p) / (len(ks) - 1)) for i, k in enumerate(ks)}}
+        return httpx.Response(200, json={"answers": out})
     real = httpx.AsyncClient
     monkeypatch.setattr(loadtest.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
     monkeypatch.setattr(sys, "argv", ["basal-loadtest", "--synthetic", "100", "--determinism", "2", "--url",
