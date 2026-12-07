@@ -734,8 +734,8 @@ the long lane's, and the media calls of requests with images or audio (`--media 
   GPU is not taken for a stall. Until the first main-lane call has ended, the CUDA graph engine is expected at
   30,000 tokens/s and any other engine at 20 tokens/s (CPU `--mode eager` can be that slow), so a long first request
   on a CPU is not failed at 300 s; a media call is expected at 2 s per prompt until one has ended.
-- **Past it, once per call:** one line and every thread's stack on stderr (what to send in a bug report), and the
-  GPU's free memory. The call's requests and those waiting in its lane get 503 `ENGINE_STALLED` with `Retry-After: 5`,
+- **Past it, once per call:** one line and every thread's stack on stderr (what to send in a bug report). The call's
+  requests and those waiting in its lane get 503 `ENGINE_STALLED` with `Retry-After: 5`,
   so clients retry on another server; new requests of that lane get the same while the call runs, and `/health`
   answers 503 `{"status": "stalled"}`, so a router or load balancer sends this server nothing. If the call ends after
   all, the server serves again (one line says so).
@@ -830,8 +830,9 @@ basal-serve --model Remek/basal-omni-1.0-mini --mode fast --ui on   # then open 
 ```
 
 `--ui full` also shows the requests themselves: a click on a row of the recent requests opens the request as it was
-sent and its answer (or the error). The server keeps references to the last 200 requests' bodies (images included) and
-answers in memory, at most 256 MiB of them as sent (the oldest go first; the newest is always kept), with no copy and
+sent and its answer (or the error). The server keeps references to the last 200 requests' bodies (with inline
+media/images replaced by byte counts) and answers in memory, at most 256 MiB of them as sent (the oldest go first; the
+newest is always kept), with no copy and
 nothing on disk, and serialises one only when the page asks for it
 (`GET /ui/request/<id>`). That text is visible to whoever can open the page: on a shared host use `--api-keys`, with
 which a kept request opens only for the key that sent it or an admin key (`"admin": true`; another client's key gets
@@ -910,7 +911,7 @@ loads, and stops when it stops. A chat request goes to it as it was sent, with `
 served name, and its response comes back as vLLM gave it. The decisions are served exactly as without `--chat`.
 
 ```bash
-basal-serve --model Remek/basal-3.0-max --mode fast --graph-memory-gb <GiB> \
+basal-serve --model Remek/basal-3.0-max --mode fast --llama-graph on --graph-memory-gb <GiB> \
     --chat sidecar --chat-model speakleash/Bielik-PL-11B-v3.0-Instruct --chat-gpu-memory 0.35 \
     --chat-python /path/to/python-with-vllm \
     --chat-vllm-args "--enable-auto-tool-choice --tool-call-parser <parser> --reasoning-parser <parser>"
@@ -986,8 +987,9 @@ page, on its port, or one of `--cors-origins`); others answer 403 before they ar
 through DNS rebinding (its own name made to point at 127.0.0.1), nor read `/ui/request/<id>`. GET and HEAD of `/health`
 and `/health/` stay open, as with `--api-keys` (a load balancer or a proxy probes with a host of its own). A local
 reverse proxy that passes the public `Host` on needs `--allowed-hosts basal.example` (a comma-separated list; `*` turns
-the check off). A server bound to the network (`--host 0.0.0.0`) or with `--api-keys` is not checked
-unless `--allowed-hosts` is given. basal-router, bound to 127.0.0.1 by default, checks the same way. A browser client
+the check off). A server bound to the network (`--host 0.0.0.0`) or with `--api-keys` skips the `Host` check unless
+`--allowed-hosts` is given, while cross-site `Origin` on `POST`/`DELETE` is still checked (403) even when
+`--allowed-hosts` is unset. basal-router, bound to 127.0.0.1 by default, checks the same way. A browser client
 served from another port, such as a web app on `http://localhost:3000`, goes in `--cors-origins` (basal-router's, for a page
 that calls the router).
 

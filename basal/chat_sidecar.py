@@ -203,7 +203,10 @@ def _join_url(base, suffix):
     return urlunsplit((u.scheme, u.netloc, p + suffix, u.query, ""))
 
 
-MEDIA_PART_KEYS = ("image_url", "audio_url", "video_url", "input_audio", "input_image", "input_video", "file")
+MEDIA_PART_KEYS = (
+    "image", "audio", "video", "source",
+    "input_audio", "input_image", "input_video", "file", "input_file",
+)
 
 
 def _bad_media_url(value):
@@ -211,9 +214,38 @@ def _bad_media_url(value):
     return isinstance(value, str) and not value.lstrip().lower().startswith("data:")
 
 
+def _bad_media_val(value, key=None):
+    """True when a media field value (str, list, or dict) contains a non-data: URL."""
+    stack = [(value, key)]
+    while stack:
+        val, cur_key = stack.pop()
+        if isinstance(val, str):
+            if cur_key == "input_audio":
+                if "://" in val and _bad_media_url(val):
+                    return True
+            elif _bad_media_url(val):
+                return True
+        elif isinstance(val, list):
+            for item in val:
+                stack.append((item, cur_key))
+        elif isinstance(val, dict):
+            for k, v in val.items():
+                if not isinstance(k, str):
+                    continue
+                kl = k.lower()
+                if kl == "url" or kl.endswith("_url"):
+                    stack.append((v, None))
+                elif kl in ("data", "file_data"):
+                    if isinstance(v, str) and "://" in v and _bad_media_url(v):
+                        return True
+                elif kl in MEDIA_PART_KEYS or kl.endswith("_embeds"):
+                    stack.append((v, kl))
+    return False
+
+
 def _has_external_media_url(body):
     """Inspect OpenAI chat messages content parts for non-data: media URLs (image_url, audio_url, video_url,
-    input_audio, etc.) to prevent SSRF via the upstream vLLM chat server."""
+    input_audio, embeds, source, file, etc.) to prevent SSRF via the upstream vLLM chat server."""
     messages = body.get("messages")
     if not isinstance(messages, list):
         return False
@@ -226,22 +258,13 @@ def _has_external_media_url(body):
         for part in content:
             if not isinstance(part, dict):
                 continue
-            ptype = part.get("type")
-            if isinstance(ptype, str) and (ptype.endswith("_url") or ptype in ("image", "audio", "video", "input_audio")):
-                if _bad_media_url(part.get("url")):
-                    return True
-            for key in MEDIA_PART_KEYS:
-                if key not in part:
+            non_text = part.get("type") != "text"
+            for key, val in part.items():
+                if not isinstance(key, str):
                     continue
-                val = part[key]
-                if isinstance(val, str):
-                    if key != "input_audio" and _bad_media_url(val):
-                        return True
-                elif isinstance(val, dict):
-                    if _bad_media_url(val.get("url")) or _bad_media_url(val.get("audio_url")):
-                        return True
-                    data = val.get("data")
-                    if isinstance(data, str) and "://" in data and _bad_media_url(data):
+                kl = key.lower()
+                if kl in MEDIA_PART_KEYS or kl.endswith(("_url", "_embeds")) or (non_text and kl in ("url", "data", "file_data")):
+                    if _bad_media_val(val, kl):
                         return True
     return False
 

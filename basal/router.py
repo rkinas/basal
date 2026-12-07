@@ -219,6 +219,60 @@ def recorded(n):
 KEY_ENTRIES = len(recorded(KEY_BLOCKS))
 
 
+def _bounded_text(x, limit=BLOCK * KEY_BLOCKS):
+    """First `limit` characters of text_of(x), bounded in both time and memory."""
+    if isinstance(x, str):
+        return x[:limit]
+    out, left = [], limit
+    stack = [("val", x)]
+    while stack and left > 0:
+        kind, cur = stack.pop()
+        if kind == "raw":
+            out.append(cur[:left])
+            left -= len(cur)
+        elif kind == "dict":
+            it, first = cur
+            try:
+                k, v = next(it)
+            except StopIteration:
+                continue
+            stack.append(("dict", (it, False)))
+            stack.append(("val", v))
+            stack.append(("raw", ": "))
+            stack.append(("val", k if isinstance(k, str) else json_key(k)))
+            if not first:
+                stack.append(("raw", ", "))
+        elif kind == "list":
+            it, first = cur
+            try:
+                v = next(it)
+            except StopIteration:
+                continue
+            stack.append(("list", (it, False)))
+            stack.append(("val", v))
+            if not first:
+                stack.append(("raw", ", "))
+        elif isinstance(cur, str):
+            s = json.dumps(cur[:left], ensure_ascii=False)
+            out.append(s[:left])
+            left -= len(s)
+        elif isinstance(cur, dict):
+            out.append("{")
+            left -= 1
+            stack.append(("raw", "}"))
+            stack.append(("dict", (iter(cur.items()), True)))
+        elif isinstance(cur, list):
+            out.append("[")
+            left -= 1
+            stack.append(("raw", "]"))
+            stack.append(("list", (iter(cur), True)))
+        else:
+            s = json.dumps(cur, ensure_ascii=False)
+            out.append(s[:left])
+            left -= len(s)
+    return "".join(out)[:limit]
+
+
 def chat_key(req):
     """The routing key of a chat completion request (POST /v1/chat/completions, basal-serve --chat-classify on): its
     last user message's text (the text parts of a list joined by line breaks), what basal/chat.py reads as the state,
@@ -226,10 +280,19 @@ def chat_key(req):
     msgs = req.get("messages") if isinstance(req, dict) else None
     users = [m for m in msgs if isinstance(m, dict) and m.get("role") == "user"] if isinstance(msgs, list) else []
     content = users[-1].get("content") if users else None
+    limit = BLOCK * KEY_BLOCKS
     if isinstance(content, list):
-        content = "\n".join(p["text"] for p in content if isinstance(p, dict) and p.get("type") == "text"
-                            and isinstance(p.get("text"), str))
-    return (" ".join(content.split()) or None) if isinstance(content, str) else None
+        chunks, total = [], 0
+        for p in content:
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
+                need = limit - total
+                if need <= 0:
+                    break
+                piece = p["text"][:need]
+                chunks.append(piece)
+                total += len(piece) + 1
+        content = "\n".join(chunks)
+    return (" ".join(content[:limit].split()) or None) if isinstance(content, str) else None
 
 
 def structured_key(req):
@@ -240,7 +303,7 @@ def structured_key(req):
     state = d.get("state", d.get("input")) if d is not None else None
     if not isinstance(state, (list, dict)):
         return None
-    return " ".join(text_of(state).split()) or None
+    return " ".join(_bounded_text(state, BLOCK * KEY_BLOCKS).split()) or None
 
 
 def state_key(body):
@@ -248,9 +311,12 @@ def state_key(body):
     its input) with whitespace normalised (None without one, or for a body that is not a JSON object)."""
     d = parse_body(body) if isinstance(body, (bytes, str)) else body
     state = d.get("state", d.get("input")) if isinstance(d, dict) else None
-    if not isinstance(state, str) or not state.strip():
+    if not isinstance(state, str):
         return None
-    return re.sub(r"\s+", " ", state.strip())
+    head = state[:BLOCK * KEY_BLOCKS].strip()
+    if not head:
+        return None
+    return re.sub(r"\s+", " ", head)
 
 
 SCRIPTS = ("latin", "cyrillic", "greek", "arabic", "hebrew", "cjk")
@@ -259,8 +325,8 @@ SCRIPTS = ("latin", "cyrillic", "greek", "arabic", "hebrew", "cjk")
 def script_of(text):
     """The script most of the letters of text are in (SCRIPTS, or "other"; None without letters). A state that is not a
     string is read as its JSON text, as basal-serve shows it to the model (keys too)."""
-    if text is not None and not isinstance(text, str):
-        text = text_of(text)
+    if text is not None:
+        text = _bounded_text(text, BLOCK * KEY_BLOCKS)
     count = {}
     for ch, n in collections.Counter(text or "").items():  # (each distinct character named once, in text order)
         if ch.isalpha():
@@ -301,8 +367,12 @@ def _question_keys(question, prob_keys):
     if not isinstance(question, dict):
         return list(prob_keys), {}
     crit = question.get("criteria")
-    if crit is None and question.get("type") == "score":
+    if not crit and question.get("type") == "score":
         crit = question.get("levels")
+    if question.get("type") == "score" and isinstance(crit, list):
+        idx_order = [str(i) for i in range(len(crit))]
+        if len(idx_order) == len(prob_keys) and set(idx_order) == set(prob_keys):
+            return idx_order, {}
     if isinstance(crit, list):
         pairs = [(json_key(k), k) for k in crit]
     elif isinstance(crit, dict):
@@ -322,7 +392,7 @@ def blend_answer(answer, members, question=None):
     The blend is not calibrated: "calibrated": false, and no field that rests on one model's calibration (CERTIFIED)."""
     order, key_map = _question_keys(question, answer["probabilities"])
     total = sum(w for w, _, _ in members)
-    if not math.isfinite(total) or total <= 0:
+    if not math.isfinite(total) or total <= 0 or total < 1e-100:
         scale = max(w for w, _, _ in members)
         ws = [w / scale for w, _, _ in members]
         total = sum(ws)
@@ -1494,10 +1564,23 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
             if out is None:  # the client is gone
                 return JSONResponse(*CLIENT_GONE)
             status, content, ctype = out
+            safe_relayed = {}
+            for hk, hv in relayed.items():
+                try:
+                    hk.encode("latin-1")
+                    hv.encode("latin-1")
+                except (UnicodeEncodeError, AttributeError):
+                    continue
+                safe_relayed[hk] = hv
             if isinstance(content, Upstream):
+                try:
+                    resp = Relay(content, status, safe_relayed, place.release)
+                except Exception:
+                    await content.aclose()
+                    raise
                 kept = True
-                return Relay(content, status, relayed, place.release)
-            return Response(content, status_code=status, media_type=ctype, headers=relayed)
+                return resp
+            return Response(content, status_code=status, media_type=ctype, headers=safe_relayed)
         finally:
             if not kept:
                 place.release()
@@ -1958,46 +2041,67 @@ def main(argv=None):
         urls += more
     if not urls:
         raise SystemExit("basal-router: no replicas (--replicas URL ... or --gpus 0,1 -- <basal-serve arguments>)")
+    import socket
     import uvicorn
-    print(f"basal-router: {len(urls)} replicas, port {a.port}", flush=True)
-    router = Router(urls, factor=a.load_factor, levels=cascade, routes=routes, blend=blend, blend_weight=first,
-                    fallback=fallback, timeout=a.replica_timeout, max_requests=a.max_requests,
-                    max_per_key=a.max_requests_per_key, prefix_affinity=a.prefix_affinity == "on",
-                    state_holders=a.state_holders == "on")
-    ui = None
-    if a.ui == "on":  # basal/router_ui.py: the page at /ui, its state at /ui/state
-        from .router_ui import RouterUI
-        ui = RouterUI(router, a, vars(ap.parse_args([])))
-        print(f"basal-router: web UI at http://{a.host}:{a.port}/ui " + (
-              "(its state needs an API key, as every route but /health)" if a.api_keys else
-              "(open to whoever reaches this port, as /metrics is; replicas started with --api-keys need the key on "
-              "the page)"), flush=True)
-
-    def ended(sig, _frame):
-        """SIGTERM / SIGINT outside uvicorn, or re-raised by it after its shutdown: the replicas end first."""
-        replicas.stop()
-        if router.dead:
-            raise SystemExit(1)
-        signal.signal(sig, signal.SIG_DFL)
-        signal.raise_signal(sig)
-    for name in ("SIGTERM", "SIGINT"):
-        if hasattr(signal, name):
-            signal.signal(getattr(signal, name), ended)
-    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is signal.SIG_DFL:
-        signal.signal(signal.SIGHUP, lambda _sig, _frame: os.kill(os.getpid(), signal.SIGTERM))
+    sock = None
+    if a.port == 0:
+        family = socket.AF_INET6 if ":" in a.host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((a.host, 0))
+            sock.listen()
+            a.port = sock.getsockname()[1]
+        except Exception:
+            sock.close()
+            raise
     try:
+        print(f"basal-router: {len(urls)} replicas, port {a.port}", flush=True)
+        router = Router(urls, factor=a.load_factor, levels=cascade, routes=routes, blend=blend, blend_weight=first,
+                        fallback=fallback, timeout=a.replica_timeout, max_requests=a.max_requests,
+                        max_per_key=a.max_requests_per_key, prefix_affinity=a.prefix_affinity == "on",
+                        state_holders=a.state_holders == "on")
+        ui = None
+        if a.ui == "on":  # basal/router_ui.py: the page at /ui, its state at /ui/state
+            from .router_ui import RouterUI
+            ui = RouterUI(router, a, vars(ap.parse_args([])))
+            print(f"basal-router: web UI at http://{a.host}:{a.port}/ui " + (
+                  "(its state needs an API key, as every route but /health)" if a.api_keys else
+                  "(open to whoever reaches this port, as /metrics is; replicas started with --api-keys need the key on "
+                  "the page)"), flush=True)
+
+        def ended(sig, _frame):
+            """SIGTERM / SIGINT outside uvicorn, or re-raised by it after its shutdown: the replicas end first."""
+            replicas.stop()
+            if router.dead:
+                raise SystemExit(1)
+            signal.signal(sig, signal.SIG_DFL)
+            signal.raise_signal(sig)
+        for name in ("SIGTERM", "SIGINT"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), ended)
+        if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is signal.SIG_DFL:
+            signal.signal(signal.SIGHUP, lambda _sig, _frame: os.kill(os.getpid(), signal.SIGTERM))
         hosts = allowed_hosts(a.host, a.allowed_hosts, a.api_keys)
         if not loopback(a.host) and not a.api_keys:  # (as basal-serve warns)
             print(f"basal-router: warning: --host {a.host} without --api-keys: the router checks no key, so whoever "
                   f"reaches port {a.port} reads /metrics" + (" and /ui" if ui is not None else "") + " and uses any "
                   "replica that checks none; give --api-keys PATH, or --host 127.0.0.1", file=sys.stderr, flush=True)
-        uvicorn.run(app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
-                        hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None, body_timeout=a.body_timeout,
-                        cors_origins=cors_origins),
-                    host=a.host, port=a.port, http=bounded_http_protocol(),
-                    log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)  # (it waited without bound)
+        asgi = app(router, procs=procs, on_stop=replicas.stop, ui=ui, max_body=int(a.max_body_mb * 2**20),
+                   hosts=hosts, keys=ApiKeys(a.api_keys) if a.api_keys else None, body_timeout=a.body_timeout,
+                   cors_origins=cors_origins)
+        if sock is not None and (getattr(uvicorn.run, "__module__", "").startswith("uvicorn")
+                                 or not getattr(uvicorn.Server, "__module__", "").startswith("uvicorn")):
+            config = uvicorn.Config(asgi, host=a.host, port=a.port, http=bounded_http_protocol(),
+                                    log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)
+            uvicorn.Server(config).run(sockets=[sock])
+        else:
+            uvicorn.run(asgi, host=a.host, port=a.port, http=bounded_http_protocol(),
+                        log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)  # (it waited without bound)
     finally:
         replicas.stop()
+        if sock is not None:
+            sock.close()
     if router.dead:
         raise SystemExit(1)
 

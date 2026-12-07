@@ -66,9 +66,9 @@ from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warni
                         fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
                         refused as gdn_refused)
 from . import decision_log, decision_rules, rank, tasks
-from .request import (BODY_TIMEOUT_S, CHECKED, HEAD_TIMEOUT_S, MAX_BODY_BYTES, bounded_http_protocol, check_json,
-                      is_multipart, json_key, limit_body, multipart_body, multipart_key, named_options, read_multipart,
-                      request_json, text_of)
+from .request import (BIG_BODY, BODY_TIMEOUT_S, CHECKED, HEAD_TIMEOUT_S, MAX_BODY_BYTES, MAX_HEAD_BYTES,
+                      bounded_http_protocol, check_json, is_multipart, json_key, limit_body, multipart_body,
+                      multipart_key, named_options, read_multipart, request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
                      lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
                      model_option_isolation, model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request,
@@ -375,6 +375,7 @@ class Slot:
 LOGGED = contextvars.ContextVar("basal_logged", default=None)  # a list: the --log-decisions lines of the HTTP request
 #                                                                 being served (without their time), for the cache
 REQUEST_ID = contextvars.ContextVar("basal_request_id", default=None)  # the X-Request-Id of the HTTP request being
+API_KEY = contextvars.ContextVar("basal_api_key", default=None)  # the authenticated API key record of the HTTP request
 #                                                                         served (auth.request_ids), for the log
 ADMITTED = contextvars.ContextVar("basal_admitted", default=None)  # the Slot of the HTTP request being served (its
 #                                                                     serve task copies the route's context)
@@ -792,9 +793,9 @@ def ask_gates(questions, qs):
             if x not in plain:
                 raise RequestError(f"question {name!r}: ask_if names {x!r}, not a choice, noul or score question")
             ids = answer_ids(plain[x])
-            # (true / false: noul's answers; a number: a choice key or score level by its JSON text, as "1" names it)
-            vals = [("true" if v else "false") if isinstance(v, bool) else
-                    json.dumps(v) if isinstance(v, (int, float)) and math.isfinite(v) else v for v in vals]
+            # (true / false / null / finite numbers: canonical JSON text form via json_key)
+            vals = [json_key(v) if v is None or isinstance(v, bool)
+                    or (isinstance(v, (int, float)) and math.isfinite(v)) else v for v in vals]
             bad = [v for v in vals if not isinstance(v, str) or v not in ids]
             if bad:
                 raise RequestError(f"question {name!r}: ask_if values {bad} for {x!r} must be among {sorted(ids)}")
@@ -2225,7 +2226,7 @@ def revision_mismatch(fitted, md, model, rev, kind=None, files=None):
         f"{said}, the served revision {rev[:12]} has other model files (weights, tokenizer or configuration)"
 
 
-def calibration_mismatch(cal, name, md, adapter=None, kind=None):
+def calibration_mismatch(cal, name, md, adapter=None, kind=None, content=None):
     """Why a file written by basal-calibrate for another model, or for a revision of this one with other model files
     (revision_mismatch; kind: the served engine), or with another --adapter (or none), does not belong to the served
     model; None when it does or the file does not say (files that ship with a model)."""
@@ -2238,7 +2239,7 @@ def calibration_mismatch(cal, name, md, adapter=None, kind=None):
     if not isinstance(fitted, dict) or not fitted.get("model"):
         return None
     model, rev = model_identity(name, md)
-    return identity_mismatch(cal, model, rev, adapter.identity if adapter else None, md, kind)
+    return identity_mismatch(cal, model, rev, adapter.identity if adapter else None, md, kind, content=content)
 
 
 def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=None, content=None, weights=None):
@@ -2259,7 +2260,7 @@ def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=N
     # id
     full = bool(fitted.get("revision") and rev)
     served = served_weights = None
-    if not full and fitted.get("model_content"):
+    if (not full or content is not None) and fitted.get("model_content"):
         served = content if content is not None else model_content_id(md, kind) if md is not None else None
     if not full and fitted.get("model_weights"):
         served_weights = weights if weights is not None else model_weights_id(md, kind) if md is not None else None
@@ -2300,13 +2301,13 @@ def matched_by_name(cal):
             "the folder's name alone: refit it with basal-calibrate to tie it to these weights")
 
 
-def foreign_calibration(cal, name, md, kind=None):
+def foreign_calibration(cal, name, md, kind=None, content=None):
     """Why a calibration file shipped in the model's own folder was fitted on another model, None when it was not or
     the file does not say: one basal-calibrate wrote for another model or for a revision with other model files
     (calibration_mismatch; kind: the served engine), or one basal-interpolate copied from its source checkpoints
     (basal.json "interpolation") that no basal-calibrate run on this model has replaced (its fitted_on names no
     model)."""
-    why = calibration_mismatch(cal, name, md, kind=kind)
+    why = calibration_mismatch(cal, name, md, kind=kind, content=content)
     if why:
         return why
     p = Path(md) / "basal.json"
@@ -3016,9 +3017,14 @@ class Server:
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
+        ext_content = None
+        if kind in ("gguf", "llamacpp", "ollama"):
+            from .calibrate import external_content_id
+            ext_content = external_content_id(md, kind, getattr(a, "gguf", None))
         # (and on another engine: the file's "engine", as basal-calibrate --keep-shipped checks it)
-        self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind) or engine_mismatch(
-            self.cal, kind, quant, getattr(a, "vllm_preset", None), self.llama_graph, self.mlx_metal)) \
+        self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=ext_content)
+                             or engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
+                                                self.llama_graph, self.mlx_metal)) \
             if own and not a.no_calibration else None
         unvalidated = self.cal_unvalidated
         # both opt-in engines (LlamaGraph and MLX Metal) refuse a file they would apply unvalidated, as they report it
@@ -3046,11 +3052,11 @@ class Server:
                                               "file's orders and layout)"), flush=True)
         # a file in the model's own folder fitted on another model (copied by basal-interpolate, or by hand): warned,
         # served as it is (--strict-calibration refuses it)
-        self.cal_foreign = foreign_calibration(self.cal, a.model, md, kind) \
+        self.cal_foreign = foreign_calibration(self.cal, a.model, md, kind, content=ext_content) \
             if not own and not self.adapter and not a.no_calibration and self.cal else None
         # a dual model's file for its prefix reading (CALIBRATION[.<engine>].<layout>.json), in the model's own folder
         # too: the same check
-        self.cal_prefix_foreign = foreign_calibration(self.cal_prefix, a.model, md, kind) \
+        self.cal_prefix_foreign = foreign_calibration(self.cal_prefix, a.model, md, kind, content=ext_content) \
             if self.cal_prefix and not self.adapter else None
         for attr, f, why in (("cal", cal, self.cal_foreign),
                              ("cal_prefix", self.cal_prefix_file, self.cal_prefix_foreign)):
@@ -5391,10 +5397,106 @@ class Starting:
     torch.compile)."""
 
     def __init__(self, host, port):
+        import io
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+        max_head = MAX_HEAD_BYTES
+        head_timeout = HEAD_TIMEOUT_S
+
         class H(BaseHTTPRequestHandler):
-            timeout = HEAD_TIMEOUT_S
+            timeout = head_timeout
+
+            def _send_raw(self, status_line, msg):
+                body = msg.encode("ascii")
+                try:
+                    self.connection.settimeout(min(5.0, max(1.0, head_timeout)))
+                    self.wfile.write(
+                        status_line
+                        + b"Content-Type: text/plain; charset=utf-8\r\n"
+                        + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                        + b"Connection: close\r\n\r\n"
+                        + body
+                    )
+                    self.wfile.flush()
+                    self.connection.shutdown(socket.SHUT_WR)
+                    # Drain already-buffered peer bytes (up to 64 KiB) so close() sends FIN rather than TCP RST
+                    self.connection.settimeout(0.05)
+                    drained = 0
+                    while drained < 65536:
+                        more = self.connection.recv(4096)
+                        if not more:
+                            break
+                        drained += len(more)
+                except OSError:
+                    pass
+                self.close_connection = True
+
+            def handle_one_request(self):
+                deadline = time.monotonic() + head_timeout
+                buf = bytearray()
+                head = None
+                try:
+                    while True:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            raise TimeoutError()
+                        self.connection.settimeout(rem)
+                        chunk = self.connection.recv(4096)
+                        if not chunk:
+                            self.close_connection = True
+                            return
+                        buf.extend(chunk)
+                        nl = buf.find(b"\n")
+                        if nl >= 0:
+                            first = bytes(buf[:nl + 1])
+                            if len(first.rstrip(b"\r\n").split()) < 3:
+                                head = first
+                                break
+                            # look for end of headers (\r\n\r\n or \n\n) starting from request line
+                            p1 = buf.find(b"\r\n\r\n")
+                            p2 = buf.find(b"\n\n")
+                            end = -1
+                            if p1 >= 0 and (p2 < 0 or p1 <= p2):
+                                end = p1 + 4
+                            elif p2 >= 0:
+                                end = p2 + 2
+                            if end >= 0:
+                                if end > max_head:
+                                    self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                                   "Request header fields too large.")
+                                    return
+                                head = bytes(buf[:end])
+                                break
+                        if len(buf) > max_head:
+                            self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                           "Request header fields too large.")
+                            return
+                except TimeoutError:
+                    self._send_raw(b"HTTP/1.1 408 Request Timeout\r\n", "Request header timeout.")
+                    return
+                except OSError:
+                    self.close_connection = True
+                    return
+                if len(head) > max_head:
+                    self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                   "Request header fields too large.")
+                    return
+                self.connection.settimeout(head_timeout)
+                nl = head.find(b"\n")
+                self.raw_requestline = head[:nl + 1]
+                orig_rfile = self.rfile
+                self.rfile = io.BytesIO(head[nl + 1:])
+                try:
+                    if not self.parse_request():
+                        return
+                    method = getattr(self, "do_" + self.command)
+                    method()
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                finally:
+                    self.rfile = orig_rfile
+                    self.close_connection = True
 
             def _answer(self):
                 body = b'{"status": "starting"}'
@@ -5558,7 +5660,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             dt = time.perf_counter() - t
             counts["seconds"] += dt
             if ui is not None and hasattr(ui, "record_call"):
-                ui.record_call("/mcp", status, dt, body)
+                ui.record_call("/mcp", status, dt, body, key=API_KEY.get())
     if mcp is not None:
         srv.tool_call = tool_call
 
@@ -5593,8 +5695,15 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                         raise RequestError("multipart/form-data is taken on /v1/systemone and /v1/basal; this route "
                                            "takes JSON")
                     raw = await request.body()
-                    parts = read_multipart(raw, ctype)
-                    body = request._json = multipart_body(raw, ctype, parts)  # (--ui reads it there)
+                    if len(raw) > BIG_BODY and hasattr(srv, "read_pool"):
+                        def parse_mp():
+                            ps = read_multipart(raw, ctype)
+                            return ps, multipart_body(raw, ctype, ps)
+                        parts, body = await asyncio.get_running_loop().run_in_executor(srv.read_pool(), parse_mp)
+                    else:
+                        parts = read_multipart(raw, ctype)
+                        body = multipart_body(raw, ctype, parts)
+                    request._json = body  # (--ui reads it there)
                 else:  # (a long body: parsed, and on the System One routes checked, in the read threads)
                     reads = srv.read_pool() if hasattr(srv, "read_pool") else None
                     body = await request_json(request, reads, check=multipart)

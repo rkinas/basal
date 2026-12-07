@@ -77,7 +77,7 @@ follows 3.0.3.
   served as without it; with the CUDA graph engine it needs `--graph-memory-gb`. The GPU holds both models' weights
   (`--chat-gpu-memory` is the chat server's share). `--chat-max-requests` bounds the chat requests on their own, and
   `GET /health` and `GET /v1/models` report `"chat"`.
-  - The chat server listens on 127.0.0.1 only. basal-serve's `--api-key` guards the chat route, and requests to the
+  - The chat server listens on 127.0.0.1 only. basal-serve's `--api-keys` guards the chat route, and requests to the
     chat server skip `HTTP_PROXY` and `ALL_PROXY`.
   - `--chat-vllm-args` passes options to vLLM's server, such as the chat model's tool-call and reasoning parsers
     ([SERVING](SERVING.md#chat-beside-the-decisions-305-experimental)). It refuses the options basal-serve sets itself:
@@ -301,7 +301,8 @@ Each line names the engine and the condition: most of these answers were wrong, 
   page's is. A heading that ends in `#` keeps it ("Intro to C#"; closing `#`s still need a space before them), so
   rebuilt trees can show other section titles.
 - New `basal-calibrate` runs on data whose decisions share groups: certificates now assume that the errors within a
-  group are fully correlated (the design effect is the mean group size, whatever the errors), so one more error never
+  group are fully correlated (each level's design effect is the Kish design effect of the decisions accepted at that
+  level — the sum of squared accepted group sizes over the accepted count — whatever the errors), so one more error never
   certifies more, and the estimated ICC is reported only. Such runs certify the same levels or fewer, so answers abstain
   more under such a file. Decisions whose errors are independent within a group certify less than before (a 1% target on
   1,000 documents × 10 fields with independent 0.3% errors: 68.5% of runs certified before, none now): give each

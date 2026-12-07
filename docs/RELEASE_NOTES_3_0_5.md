@@ -15,7 +15,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 
 ## Chat beside the decisions (experimental)
 
-`--chat sidecar` serves `POST /v1/chat/completions` on the same port as the decisions, answered by vLLM's OpenAI server on the chat model you name. basal-serve starts the chat server, keeps it on 127.0.0.1 and guards its route with its own `--api-key`. Off by default; [SERVING](SERVING.md#chat-beside-the-decisions-305-experimental) covers the chat models' tool-call and reasoning options.
+`--chat sidecar` serves `POST /v1/chat/completions` on the same port as the decisions, answered by vLLM's OpenAI server on the chat model you name. basal-serve starts the chat server, keeps it on 127.0.0.1 and guards its route with its own `--api-keys`. Off by default; [SERVING](SERVING.md#chat-beside-the-decisions-305-experimental) covers the chat models' tool-call and reasoning options.
 
 ## Fixes
 

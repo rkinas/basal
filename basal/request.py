@@ -32,7 +32,7 @@ CHECKED = contextvars.ContextVar("basal_checked", default=None)
 # list 8 more). A long body is read only if its values fit in PARSE_FACTOR times its size, or in MAX_PARSED whatever
 # its size: 32 MiB of small containers ([[],[],...]) took 730-820 MiB to parse, 23 times the body.
 VALUE_BYTES, PARSE_FACTOR, MAX_PARSED = 64, 8, 64 * 2**20
-STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)  # a JSON string with its escapes (runs of plain bytes at once)
+STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*(?:"|\\?\Z)', re.DOTALL)  # a JSON string with its escapes (linear even if unterminated)
 
 
 def check_values(raw):
@@ -179,20 +179,21 @@ def read_json(raw):
 
 async def request_json(request, pool=None, check=False):
     """A Starlette request's body as read_json reads it, kept on the request as request.json() keeps it (--ui reads
-    it there). pool: a body over BIG_BODY bytes is parsed in that thread pool, and with check also checked
-    (check_parts, kept in CHECKED for Server.admit), so the event loop answers meanwhile (32 MiB of small objects
-    held it for about a second)."""
-    if pool is not None:
-        raw = await request.body()
-        if len(raw) > BIG_BODY:
-            def read():
-                check_values(raw)  # (before json.loads builds its values)
-                body = read_json(raw)
-                return body, check_parts(body) if check else None
+    it there). A body over BIG_BODY bytes runs check_values before json.loads (in `pool` when given, so the event loop
+    answers meanwhile, and with check also checks it via check_parts, kept in CHECKED for Server.admit)."""
+    raw = await request.body()
+    if len(raw) > BIG_BODY:
+        def read():
+            check_values(raw)  # (before json.loads builds its values)
+            body = read_json(raw)
+            return body, check_parts(body) if check else None
+        if pool is not None:
             body, parts = await asyncio.get_running_loop().run_in_executor(pool, read)
-            request._json = body
-            CHECKED.set(parts)
-            return body
+        else:
+            body, parts = read()
+        request._json = body
+        CHECKED.set(parts)
+        return body
     try:
         return await request.json()
     except (ValueError, RecursionError) as e:
@@ -207,16 +208,93 @@ def is_multipart(content_type):
     return (content_type or "").split(";")[0].strip().lower() == "multipart/form-data"
 
 
+def _unquote_param(val):
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        return re.sub(r"\\(.)", r"\1", val[1:-1])
+    return val
+
+
+def _safe_decode(raw, charset):
+    try:
+        return raw.decode(charset or "utf-8", "replace")
+    except LookupError:
+        return raw.decode("utf-8", "replace")
+
+
+def _decode_rfc2231(val, charset=None):
+    from urllib.parse import unquote_to_bytes
+    if charset is None:
+        parts = val.split("'", 2)
+        if len(parts) == 3:
+            charset, _, val = parts
+        else:
+            charset = "utf-8"
+    return _safe_decode(unquote_to_bytes(val), charset)
+
+
 def _param(header, value, param):
-    """A parameter of a MIME header value (quoted or not, RFC 2231 forms too), None without it."""
-    from email.message import Message
-    m = Message()
-    m[header] = value
-    v = m.get_param(param, header=header)
-    if isinstance(v, tuple):  # (an RFC 2231 value: charset, language, text)
-        from email.utils import collapse_rfc2231_value
-        v = collapse_rfc2231_value(v)
-    return v
+    """A parameter of a MIME header value (quoted or not, RFC 2231 forms too), None without it. Strictly linear."""
+    if not isinstance(value, str) or ";" not in value:
+        return None
+    want = param.lower()
+    want_star = want + "*"
+    # Single-pass quoted-string-aware split on ';'
+    segs, start, in_quote, esc = [], 0, False, False
+    for i, ch in enumerate(value):
+        if in_quote:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_quote = False
+        elif ch == '"':
+            in_quote = True
+        elif ch == ";":
+            segs.append(value[start:i])
+            start = i + 1
+    segs.append(value[start:])
+    plain, ext, cont = None, None, {}
+    for seg in segs[1:]:
+        k, eq, v = seg.partition("=")
+        if not eq:
+            continue
+        k = k.strip().lower()
+        v = v.strip()
+        if k == want:
+            if plain is None:
+                plain = _unquote_param(v)
+        elif k == want_star:
+            if ext is None:
+                ext = _decode_rfc2231(_unquote_param(v))
+        elif k.startswith(want_star):
+            rest = k[len(want_star):]
+            encoded = rest.endswith("*")
+            idx_s = rest[:-1] if encoded else rest
+            if idx_s.isascii() and idx_s.isdigit():
+                cont[int(idx_s)] = (encoded, _unquote_param(v))
+    if ext is not None:
+        return ext
+    if cont:
+        from urllib.parse import unquote_to_bytes
+        charset, pieces, enc_buf = None, [], bytearray()
+        for idx in sorted(cont):
+            encoded, piece = cont[idx]
+            if encoded:
+                if idx == 0 and "'" in piece:
+                    parts = piece.split("'", 2)
+                    if len(parts) == 3:
+                        charset, _, piece = parts
+                enc_buf.extend(unquote_to_bytes(piece))
+            else:
+                if enc_buf:
+                    pieces.append(_safe_decode(bytes(enc_buf), charset))
+                    enc_buf.clear()
+                pieces.append(piece)
+        if enc_buf:
+            pieces.append(_safe_decode(bytes(enc_buf), charset))
+        return "".join(pieces)
+    return plain
 
 
 def read_multipart(raw, content_type):
@@ -269,6 +347,7 @@ def multipart_body(raw, content_type, parts=None):
                 raise RequestError('a multipart request has one part named "request"')
             if ctype and ctype.split(";")[0].strip().lower() not in ("application/json", "text/plain"):
                 raise RequestError('the "request" part is the request as JSON (Content-Type application/json)')
+            check_values(data)
             body = read_json(data)
             if not isinstance(body, dict):
                 raise RequestError('the "request" part must be a JSON object')
@@ -467,9 +546,13 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
             self._head_bytes = 0
             self._parsed_head_bytes = 0
             self._head_tail = b""
+            self._head_started = False
             self._head_done = False
             self._head_rejected = False
             self._head_timer = None
+            self._body_delta = 0
+            self._framing_bytes = 0
+            self._msg_seq = 0
             super().connection_made(transport)
             self._arm_head_timer()
 
@@ -520,38 +603,71 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
         def data_received(self, data):
             if self._head_rejected:
                 return
-            if not self._head_done:
+            was_head_done = self._head_done
+            head_consumed = 0
+            if not was_head_done:
                 self._arm_head_timer()
-                rem = self.max_head_bytes - self._head_bytes
-                tail_len = len(self._head_tail)
-                window = self._head_tail + data[:max(0, rem) + 4]
-                end = _find_head_end(window)
-                if end < 0:
-                    if len(data) > rem:
+                rest = data
+                strip = 0
+                if not self._head_started:
+                    stripped = data.lstrip(b"\r\n")
+                    strip = len(data) - len(stripped)
+                    if self._head_bytes + strip > self.max_head_bytes:
                         self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
                                               "Request header fields too large.")
                         return
-                    self._head_bytes += len(data)
-                    self._head_tail = (self._head_tail + data)[-3:]
+                    self._head_bytes += strip
+                    rest = stripped
+                    if rest:
+                        self._head_started = True
+                if self._head_started:
+                    rem = self.max_head_bytes - self._head_bytes
+                    tail_len = len(self._head_tail)
+                    window = self._head_tail + rest[:max(0, rem) + 4]
+                    end = _find_head_end(window)
+                    if end < 0:
+                        if len(rest) > rem:
+                            self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                                  "Request header fields too large.")
+                            return
+                        self._head_bytes += len(rest)
+                        self._head_tail = (self._head_tail + rest)[-3:]
+                        head_consumed = len(data)
+                    else:
+                        head_in_rest = end - tail_len
+                        if self._head_bytes + head_in_rest > self.max_head_bytes:
+                            self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                                  "Request header fields too large.")
+                            return
+                        self._head_bytes += max(0, head_in_rest)
+                        self._head_tail = b""
+                        head_consumed = strip + max(0, head_in_rest)
+                        if not is_httptools:
+                            self._head_done = True
+                            self._cancel_head_timer()
                 else:
-                    head_in_data = end - tail_len
-                    if self._head_bytes + head_in_data > self.max_head_bytes:
-                        self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
-                                              "Request header fields too large.")
-                        return
-                    self._head_bytes += max(0, head_in_data)
-                    self._head_tail = b""
-                    if not is_httptools:
-                        self._head_done = True
-                        self._cancel_head_timer()
-            super().data_received(data)
+                    head_consumed = len(data)
+            if is_httptools:
+                self._body_delta = 0
+                msg_seq = self._msg_seq
+                super().data_received(data)
+                if not self._head_rejected and self._head_done and self._msg_seq == msg_seq:
+                    body_in = len(data) if was_head_done else max(0, len(data) - head_consumed)
+                    framing = max(0, body_in - self._body_delta)
+                    if self._body_delta > 0:
+                        self._framing_bytes = 0
+                    else:
+                        self._framing_bytes += framing
+                        if self._framing_bytes > self.max_head_bytes:
+                            self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                                  "Request header fields too large.")
+                            return
+            else:
+                super().data_received(data)
 
         if is_httptools:
             def on_message_begin(self):
                 self._head_done = False
-                self._head_bytes = 0
-                self._parsed_head_bytes = 0
-                self._head_tail = b""
                 self._arm_head_timer()
                 super().on_message_begin()
 
@@ -574,18 +690,27 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
             def on_headers_complete(self):
                 self._head_done = True
                 self._head_tail = b""
+                self._framing_bytes = 0
                 self._cancel_head_timer()
                 super().on_headers_complete()
 
+            def on_body(self, body):
+                self._body_delta += len(body)
+                super().on_body(body)
+
             def on_message_complete(self):
                 self._head_done = False
+                self._head_started = False
                 self._head_bytes = 0
                 self._parsed_head_bytes = 0
                 self._head_tail = b""
+                self._framing_bytes = 0
+                self._msg_seq += 1
                 super().on_message_complete()
         else:
             def on_response_complete(self):
                 self._head_done = False
+                self._head_started = False
                 self._head_bytes = 0
                 self._head_tail = b""
                 super().on_response_complete()

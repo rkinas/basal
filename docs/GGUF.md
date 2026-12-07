@@ -142,7 +142,7 @@ git clone https://github.com/rkinas/basal ~/basal
 #   any, make it once with --clear)
 uv venv --python 3.12 --allow-existing ~/gguf-env
 uv pip install --python ~/gguf-env 'numpy~=2.2.6' 'sentencepiece>=0.1.98,<0.3.0' 'protobuf>=4.21,<5' 'transformers==5.17.0' 'torch==2.11.0'
-uv pip install --python ~/gguf-env -e "$HOME/basal-engine[gguf-export]"
+uv pip install --python ~/gguf-env -e "$HOME/basal[gguf-export]"
 hf download Remek/basal-2.0-4.5B --local-dir basal-2.0-4.5B
 ~/gguf-env/bin/basal-export-gguf basal-2.0-4.5B basal-2.0-4.5B-F16.gguf  --outtype f16  --llama-cpp ~/llama.cpp
 ~/gguf-env/bin/basal-export-gguf basal-2.0-4.5B basal-2.0-4.5B-Q8_0.gguf --outtype q8_0 --llama-cpp ~/llama.cpp

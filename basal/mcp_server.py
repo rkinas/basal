@@ -343,13 +343,18 @@ def http(server, host, models=None, navigate=None):
                                 transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 
     def with_request_id(endpoint):
-        """The endpoint with the request's id (auth.request_ids) in the context its tool calls run in, as a decision
-        route sets it: the --log-decisions line names the id the client got back."""
-        from .server import REQUEST_ID
+        """The endpoint with the request's id (auth.request_ids) and API key record in the context its tool calls run
+        in, as a decision route sets them: the --log-decisions line names the id and --ui attributes /mcp calls."""
+        from .server import API_KEY, REQUEST_ID
 
         async def endpoint_with_id(scope, receive, send):
-            REQUEST_ID.set(scope.get("basal.request_id"))
-            await endpoint(scope, receive, send)
+            rid_tok = REQUEST_ID.set(scope.get("basal.request_id"))
+            key_tok = API_KEY.set(scope.get("basal.api_key"))
+            try:
+                await endpoint(scope, receive, send)
+            finally:
+                API_KEY.reset(key_tok)
+                REQUEST_ID.reset(rid_tok)
         return endpoint_with_id
     routes = [Route(r.path, CancelOnDisconnect(with_request_id(r.endpoint)), methods=r.methods, name=r.name)
               if isinstance(r, Route) and not inspect.isroutine(r.endpoint) else r  # (the ASGI app at /mcp)
