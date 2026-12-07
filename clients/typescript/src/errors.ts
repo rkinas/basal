@@ -69,7 +69,7 @@ const RETRY_NUM = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
 
 // An HTTP date (IMF-fixdate, RFC 850, or RFC 2822's with a zone) and asctime's (no zone: UTC), matching basal_sdk.
 const HTTP_DATE =
-  /^(?:[A-Za-z]{3,9}, )?(\d{1,2})[ -]([A-Za-z]{3})[ -](\d{2}|\d{4}) (\d{2}):(\d{2})(?::(\d{2}))? (GMT|UTC|UT|[+-](?:[01]\d|2[0-3])[0-5]\d)$/;
+  /^(?:[A-Za-z]{3,9}, )?(\d{1,2})([ -])([A-Za-z]{3})\2(\d{2}|\d{4}) (\d{2}):(\d{2})(?::(\d{2}))? (GMT|UTC|UT|[+-](?:[01]\d|2[0-3])[0-5]\d)$/;
 const ASCTIME = /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) ([A-Za-z]{3}) ([ \d]\d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/i;
 const MONTHS: Record<string, number> = Object.assign(Object.create(null), {
   jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
@@ -87,8 +87,9 @@ export function retryAfterOf(value: string | null | undefined): number | undefin
 function utcDate(year: number, mon: string, day: number, hour: number, min: number, sec: number, tzOffsetMin = 0): number {
   const m = MONTHS[mon.toLowerCase()];
   if (m === undefined || hour > 23 || min > 59 || sec > 59) return NaN;
-  const d = new Date(Date.UTC(year, m, day, hour, min, sec));
-  if (year < 100) d.setUTCFullYear(year);
+  const d = new Date(0);
+  d.setUTCFullYear(year, m, day);
+  d.setUTCHours(hour, min, sec, 0);
   if (d.getUTCFullYear() !== year || d.getUTCMonth() !== m || d.getUTCDate() !== day) return NaN;
   return d.getTime() - tzOffsetMin * 60_000;
 }
@@ -96,7 +97,7 @@ function utcDate(year: number, mon: string, day: number, hour: number, min: numb
 function dateOf(v: string): number {
   const hm = HTTP_DATE.exec(v);
   if (hm) {
-    const [, ds = "", mon = "", ys = "", hrs = "", mins = "", secs, tz = ""] = hm;
+    const [, ds = "", , mon = "", ys = "", hrs = "", mins = "", secs, tz = ""] = hm;
     let year = Number(ys);
     if (ys.length === 2) year += year < 69 ? 2000 : 1900;
     let offset = 0;

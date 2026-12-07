@@ -100,6 +100,7 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import re
 import sys
 from collections import defaultdict
@@ -2168,6 +2169,21 @@ def parser():
     return ap
 
 
+def same_destination(a, b):
+    """Whether two output paths resolve to the same file (including symlinks and existing hard-link aliases)."""
+    pa, pb = Path(a), Path(b)
+    try:
+        if pa.resolve() == pb.resolve():
+            return True
+    except (OSError, RuntimeError):
+        if os.path.abspath(pa) == os.path.abspath(pb):
+            return True
+    try:
+        return pa.exists() and pb.exists() and pa.samefile(pb)
+    except OSError:
+        return False
+
+
 def options(a):
     """The checked targets, conformal levels (into a.conformal) and LOFO reference of the command line -> (targets,
     reference values, reference name)."""
@@ -2204,6 +2220,8 @@ def options(a):
             raise SystemExit(f"--save-rows {a.save_rows}: is a directory")
         if not rows_p.parent.is_dir():
             raise SystemExit(f"--save-rows {a.save_rows}: directory {rows_p.parent} does not exist")
+    if not a.report_only and a.out and a.save_rows and same_destination(a.out, a.save_rows):
+        raise SystemExit(f"--out {a.out} and --save-rows {a.save_rows} point to the same file: give two different paths")
     if a.strict and a.reference is None:
         raise SystemExit("--strict needs --reference (basal-1.5 or a calibration file with gates.ece_lofo)")
     return (targets, *reference_values(a.reference))
@@ -2263,9 +2281,9 @@ QUANTS = ("fp8", "nvfp4", "int8", "q8")  # basal-serve --quant's choices
 
 
 def external_content_id(md, kind, gguf=None):
-    """Content digest for gguf / llamacpp / ollama when a local weights file is known (so stale calibrations on a
-    replaced GGUF are detected)."""
-    if kind not in ("gguf", "llamacpp", "ollama"):
+    """Content digest for gguf when a local weights file is known (so stale calibrations on a replaced GGUF are
+    detected)."""
+    if kind != "gguf":
         return None
     if gguf and Path(gguf).is_file():
         return path_digest(gguf)

@@ -288,11 +288,11 @@ def fails_open(e):
 
 _RETRY_NUM = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)\Z", re.ASCII)
 _HTTP_DATE = re.compile(
-    r"^(?:[A-Za-z]{3,9}, )?\d{1,2}[ -][A-Za-z]{3}[ -](?:\d{2}|\d{4}) \d{2}:\d{2}(?::\d{2})? "
+    r"^(?:[A-Za-z]{3,9}, )?\d{1,2}([ -])[A-Za-z]{3}\1(\d{2}|\d{4}) \d{2}:\d{2}(?::\d{2})? "
     r"(?:GMT|UTC|UT|[+-](?:[01]\d|2[0-3])[0-5]\d)\Z",
     re.ASCII,
 )
-_ASCTIME = re.compile(r"^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} \d{4}\Z", re.ASCII)
+_ASCTIME = re.compile(r"^[A-Za-z]{3} [A-Za-z]{3} [ \d]\d \d{2}:\d{2}:\d{2} (\d{4})\Z", re.ASCII)
 
 
 def _retry_after(r):
@@ -303,16 +303,23 @@ def _retry_after(r):
         return None
     if _RETRY_NUM.match(v):
         s = float(v)
-    elif _HTTP_DATE.match(v) or _ASCTIME.match(v):
+    else:
+        m = _HTTP_DATE.match(v)
+        ys = m.group(2) if m else None
+        if not m:
+            m = _ASCTIME.match(v)
+            ys = m.group(1) if m else None
+        if not m:
+            return None
         try:
             d = email.utils.parsedate_to_datetime(v)
         except (TypeError, ValueError, IndexError):
             return None
+        if len(ys) == 4 and int(ys) < 100:
+            return 0.0
         if d.tzinfo is None:  # "-0000" and asctime have no zone: UTC, as HTTP dates are
             d = d.replace(tzinfo=datetime.timezone.utc)
         s = d.timestamp() - time.time()
-    else:
-        return None
     return max(0.0, s) if math.isfinite(s) else None
 
 
@@ -403,11 +410,30 @@ def _fail_open_of(f):
     return f
 
 
+def _wire_keys(mapping):
+    """The dict keys as JSON carries them on the wire (plain str keys unchanged; int/float/bool/None via JSON)."""
+    if not isinstance(mapping, dict) or all(type(k) is str for k in mapping):
+        return mapping
+    return json.loads(json.dumps(dict.fromkeys(mapping)))
+
+
 def _opened(e, questions, answers):
     """The answers fail_open returned, by question name; a question it leaves out answers None."""
     if not isinstance(answers, dict):
         raise TypeError(f"fail_open must return the answers by question name, not {type(answers).__name__}") from e
-    return {**dict.fromkeys(questions), **answers}
+    base = dict.fromkeys(_wire_keys(questions))
+    if all(type(k) is str for k in answers):
+        return {**base, **answers}
+    norm = {}
+    for k, v in answers.items():
+        if type(k) is str:
+            norm[k] = v
+        else:
+            try:
+                norm[next(iter(json.loads(json.dumps({k: None}))))] = v
+            except (TypeError, ValueError):
+                norm[k] = v
+    return {**base, **norm}
 
 
 def _error(r):
@@ -452,7 +478,7 @@ def _answers(reply, questions=None):
     if not isinstance(answers, dict):
         raise ServerError(200, f"the reply has no answers: {str(reply)[:200]!r}")
     if isinstance(questions, dict):
-        sent = questions if all(type(k) is str for k in questions) else json.loads(json.dumps(dict.fromkeys(questions)))
+        sent = _wire_keys(questions)
         missing = [k for k in sent if k not in answers]
         if missing:
             raise ServerError(200, f"the reply is missing answers for: {', '.join(map(str, missing))}")
@@ -531,8 +557,8 @@ def _auth(api_key):
     key = api_key.strip()
     if not key:
         return {}
-    if any(c in key for c in ("\r", "\n", "\x00", "\x0b", "\x0c")) or not key.isascii():
-        raise ValueError("api_key must be ASCII without CR, LF or NUL characters")
+    if any(ord(c) < 0x20 or ord(c) >= 0x7F for c in key):
+        raise ValueError("api_key must be printable ASCII without control characters")
     return {"Authorization": f"Bearer {key}"}
 
 

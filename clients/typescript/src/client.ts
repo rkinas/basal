@@ -298,8 +298,9 @@ function checkUrl(url: string): void {
   if (u && (u.username || u.password))
     throw new TypeError("url: embedded credentials are not allowed; pass apiKey or headers instead");
   if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) {
-    const safe = url.replace(/(^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/?#\s]*@/, "$1");
-    throw new TypeError(`url: ${JSON.stringify(safe)} is not an http:// or https:// URL (e.g. http://127.0.0.1:8000)`);
+    if (url.includes("@"))
+      throw new TypeError("url: invalid URL (expected http:// or https:// without embedded credentials)");
+    throw new TypeError(`url: ${JSON.stringify(url)} is not an http:// or https:// URL (e.g. http://127.0.0.1:8000)`);
   }
 }
 
@@ -309,7 +310,7 @@ function checkHeaders(headers: Record<string, string>): void {
   const entries = Object.entries(headers);
   for (const [k, v] of entries) {
     if (!HEADER_NAME.test(k)) throw new TypeError(`headers: invalid header name ${JSON.stringify(k)}`);
-    if (/[\r\n\0]/.test(v) || /[^\x00-\xff]/.test(v))
+    if (/[\x00-\x08\x0a-\x1f\x7f]/.test(v) || /[^\x00-\xff]/.test(v))
       throw new TypeError(`headers: invalid value for header ${JSON.stringify(k)}`);
   }
   if (typeof Headers !== "undefined") {
@@ -364,7 +365,7 @@ export class Basal<C extends BasalOptions = {}> {
       if (typeof options.apiKey !== "string") throw new TypeError("apiKey: must be a string");
       const key = options.apiKey.trim();
       if (key) {
-        if (/[\r\n\0]/.test(key) || /[^\x00-\xff]/.test(key))
+        if (/[\x00-\x1f\x7f]/.test(key) || /[^\x00-\x7f]/.test(key))
           throw new TypeError("apiKey: invalid header value");
         this.headers["authorization"] = `Bearer ${key}`;
       }

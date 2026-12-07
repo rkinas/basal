@@ -38,6 +38,7 @@ only these temperatures: thresholds, coverage and the engine-level types (act, m
 """
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -298,9 +299,29 @@ def systemone_temperatures(cal):
     ):
         if isinstance(val, bool):
             raise ValueError(f"{where} is {val!r}, a temperature is a finite number above 0")
+    fitted = cal.get("fitted_on")
+    raw_orders = [("orders", cal.get("orders"))]
+    if isinstance(fitted, dict):
+        raw_orders.append(("fitted_on.orders", fitted.get("orders")))
+    for where, raw_o in raw_orders:
+        if raw_o is None:
+            continue
+        if isinstance(raw_o, (bool, np.bool_)):
+            raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+        if isinstance(raw_o, (float, np.floating)):
+            if not math.isfinite(raw_o) or not float(raw_o).is_integer():
+                raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
+        elif isinstance(raw_o, str):
+            if raw_o != "auto" and not raw_o.startswith("2le"):
+                try:
+                    int(raw_o)
+                except (ValueError, OverflowError) as e:
+                    raise ValueError(f"calibration has invalid {where} ({e})") from None
+        elif not isinstance(raw_o, (int, np.integer)):
+            raise ValueError(f"calibration has invalid {where} ({raw_o!r})")
     try:
         orders = calibration_orders(cal)
-    except (TypeError, ValueError) as e:
+    except (TypeError, ValueError, OverflowError) as e:
         raise ValueError(f"calibration has invalid orders ({e})") from None
     layout = calibration_layout(cal)
     if orders not in (None, 1) or layout != "canonical":

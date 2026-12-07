@@ -52,6 +52,7 @@ import datetime
 import hashlib
 import json
 import math
+import os
 import sys
 import zlib
 from collections import defaultdict
@@ -875,17 +876,29 @@ def gather(a, parts):
 def same_destination(a, b):
     """Whether two output paths resolve to the same file (including symlinks and existing hard-link aliases)."""
     pa, pb = Path(a), Path(b)
-    if pa.resolve() == pb.resolve():
-        return True
+    try:
+        if pa.resolve() == pb.resolve():
+            return True
+    except (OSError, RuntimeError):
+        if os.path.abspath(pa) == os.path.abspath(pb):
+            return True
     try:
         return pa.exists() and pb.exists() and pa.samefile(pb)
     except OSError:
         return False
 
 
+def check_output_destinations(outputs):
+    """Refuse colliding output flags before reading inputs or calling a server."""
+    present = [(flag, path) for flag, path in outputs if path]
+    for i, (f1, p1) in enumerate(present):
+        for f2, p2 in present[i + 1:]:
+            if same_destination(p1, p2):
+                raise FitError(f"{f1} {p1} and {f2} {p2} point to the same file: give two different paths")
+
+
 def cmd_fit(a):
-    if a.report and same_destination(a.out, a.report):
-        raise FitError(f"--out {a.out} and --report {a.report} point to the same file: give two different paths")
+    check_output_destinations([("--out", a.out), ("--report", a.report), ("--save-rows", a.save_rows)])
     header, rows, sources = gather(a, {"train": a.data, "test": a.test})
     if not any(r["part"] == "train" for r in rows):
         raise FitError("no training rows to fit on (rows of an evaluation hold test rows only)")
@@ -945,6 +958,7 @@ def numerics_compared(fitted, evaluated):
 
 
 def cmd_evaluate(a):
+    check_output_destinations([("--report", a.report), ("--save-rows", a.save_rows)])
     rules = dr.load(a.rules)
     header, rows, _ = gather(a, {"test": a.data})
     try:
