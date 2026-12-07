@@ -345,12 +345,58 @@ def http(server, host, models=None, navigate=None):
     def with_request_id(endpoint):
         """The endpoint with the request's id (auth.request_ids) and API key record in the context its tool calls run
         in, as a decision route sets them: the --log-decisions line names the id and --ui attributes /mcp calls."""
+        import asyncio
+
+        from .request import BIG_BODY, check_values
         from .server import API_KEY, REQUEST_ID
 
         async def endpoint_with_id(scope, receive, send):
             rid_tok = REQUEST_ID.set(scope.get("basal.request_id"))
             key_tok = API_KEY.set(scope.get("basal.api_key"))
             try:
+                if scope.get("type") == "http" and scope.get("method") == "POST":
+                    chunks = []
+                    while True:
+                        msg = await receive()
+                        if msg["type"] == "http.disconnect":
+                            return
+                        if msg["type"] == "http.request":
+                            chunk = msg.get("body", b"")
+                            if chunk:
+                                chunks.append(chunk)
+                            if not msg.get("more_body", False):
+                                break
+                    body = b"".join(chunks)
+                    try:
+                        if len(body) > BIG_BODY:
+                            await asyncio.to_thread(check_values, body)
+                        else:
+                            check_values(body)
+                    except ValueError as e:
+                        payload = json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": str(e)},
+                        }).encode()
+                        await send({
+                            "type": "http.response.start",
+                            "status": 400,
+                            "headers": [(b"content-type", b"application/json"),
+                                        (b"content-length", str(len(payload)).encode())],
+                        })
+                        await send({"type": "http.response.body", "body": payload})
+                        return
+                    sent_body = False
+
+                    async def replay():
+                        nonlocal sent_body
+                        if not sent_body:
+                            sent_body = True
+                            return {"type": "http.request", "body": body, "more_body": False}
+                        return await receive()
+
+                    await endpoint(scope, replay, send)
+                    return
                 await endpoint(scope, receive, send)
             finally:
                 API_KEY.reset(key_tok)

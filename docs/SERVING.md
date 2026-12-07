@@ -324,8 +324,8 @@ benchmarking a GPU.
   decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
   ([NAVIGATE.md](NAVIGATE.md)); from 3.0 each such line names the client's question and its step, `"rank":
   {"question", "step": "screen" | "choice", "chunk", "chunks"}` (a screening chunk's number and their count), and
-  takes the client request's `--review-sample` draw, which also marks the rank answer. A request with `"errors": "per_question"` is logged with the questions it answered;
-  one whose every question failed served no decision and writes no line. A response from `--response-cache-mb`
+  takes the client request's `--review-sample` draw, which also marks the rank answer. A request with `"errors": "per_question"` is logged with the questions it answered, and
+  one whose every question failed still writes one line with each question's error. A response from `--response-cache-mb`
   writes its request's lines again, each with the hit's own `request_id` and `"cache": "hit"`.
 
   From 3.0 every line also says, after those fields, which request and which configuration its decisions belong to,
@@ -407,8 +407,9 @@ benchmarking a GPU.
   reads (a batch already on the GPU finishes). Behind basal-router too (it cancels its own request to the replica, and
   with it any escalation, blend and fallback call), and for an MCP tool call at `/mcp`. `GET /health` returns the requests in flight
   as `running` and `queued` (waiting for the engine); both 0 means idle, for a process manager that stops or restarts
-  the server. Definitions: [API.md](API.md). `--error-format openai` answers errors as `{"error": {"message",
-  "type", "code"}}` (same status codes).
+  the server. Definitions: [API.md](API.md). `--error-format openai` answers route errors as `{"error": {"message",
+  "type", "code"}}` (same status codes); pre-route rejections (401, 403, 408, 413, 431) keep their middleware or HTTP
+  shape.
 - **LoRA adapters:** `--adapter DIR` (basal-serve, basal-calibrate, basal-bench) loads a
   LoRA adapter with the model: an mlx-lm directory (`adapter_config.json` + `adapters.safetensors`) or a PEFT one
   (`adapter_config.json` + `adapter_model.safetensors`; `use_rslora` read, DoRA and per-module ranks refused). An
@@ -636,8 +637,10 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
   `--blend` pool (one model per flag, repeat it), at the same time, and a plain choice, noul or score answer gets the
   weighted mean of the models' probabilities, `W0` for `--replicas` and then one weight per `--blend` in order:
   p = sum(w x p_model) / sum(w). The choice, noul, score and confidence follow from it, and the answer says
-  `"blend": {"models": [...], "weights": [...]}` (the names the replicas report) and `"calibrated": false`. A model
-  that is down or does not answer 200 is left out and the others' weights are used; the request does not fail.
+  `"blend": {"models": [...], "weights": [...]}` (the names the replicas report) and `"calibrated": false`. A `--blend`
+  model that is down or does not answer 200 is left out and the remaining positive-weight models' weights are used;
+  the primary `--replicas` model fails over to positive-weight `--blend` pools only when its own weight `W0` is 0 (a
+  positive-weight primary that is down returns 503).
   Multi, act, tool and task answers, and questions with `coverage`, `max_error` or `evidence`, keep the first
   replica's answer (its certificates hold for that one model). `/metrics` counts blended answers by the number of
   models in them (`basal_router_blend_answers_total`).

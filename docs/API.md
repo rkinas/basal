@@ -54,8 +54,8 @@ the answer, `--max-body-mb` (the whole body, before it is read), the media limit
 the pixel limit, the EXIF orientation, transparency, animated or multi-page images refused) and the decision log key
 are those of the same request sent as JSON. A part of another name, a second `request`, a media part of another type,
 `images` with media parts, or a body that is not multipart answers 422 with the reason; `/v1/decisions` takes JSON only
-(400). basal-router passes such a request on as it came, routed by load (it reads no parts, so `--escalate`,
-`--blend`, `--fallback` and `--route` apply to JSON requests only). In Python: `b.decide(state, questions,
+(400). A plain basal-router passes such a request on as it came, routed by load; under `--escalate`, `--blend`,
+`--fallback` or `--route`, multipart requests are refused with 422 (send JSON with inline media instead). In Python: `b.decide(state, questions,
 files=["photo.jpg"])` (paths, bytes or binary files); in TypeScript: `basal.decide(state, questions, { files: [blob]
 })` (`Blob` or `File`) ([INSTALL.md](INSTALL.md), [clients/typescript](../clients/typescript/README.md)).
 
@@ -166,8 +166,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   with jittered backoff, after the `Retry-After` the server sends, when they are given `retries`
   ([INSTALL.md](INSTALL.md), [clients/typescript](../clients/typescript/README.md)).
   A 422 adds `detail`, a one-item body-location validation error; `error` retains the message.
-  `basal-serve --error-format openai` answers `{"error": {"message": "...", "type": "validation_error" |
-  "server_error", "code": 422}}` instead, with the same status codes, for clients of OpenAI-style servers.
+  `basal-serve --error-format openai` answers route errors as `{"error": {"message": "...", "type":
+  "validation_error" | "server_error", "code": 422}}` instead, with the same status codes, for clients of OpenAI-style
+  servers; pre-route rejections (401, 403, 408, 413, 431) keep their middleware or HTTP shape.
 - **Trace (3.0)**: with `"trace": true` the response gains `"trace": {"<question>": {"candidates", "probabilities",
   "chosen", "threshold", "action", "reason"}}`, one object per question of the request, and its `answers` are the same
   bytes as without it. `candidates` are the options in order and `probabilities` the answer's; `chosen` the option,

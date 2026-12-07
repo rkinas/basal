@@ -582,8 +582,9 @@ def _parse_head_framing(head, ws_enabled, is_httptools):
         elif name == b"upgrade":
             upgrade_ws = val.lower() == b"websocket"
         elif name == b"transfer-encoding":
-            has_te = True
-            te_tokens.extend(t.strip(b" \t").lower() for t in val.split(b",") if t.strip(b" \t"))
+            if val or not is_httptools:
+                has_te = True
+                te_tokens.extend(t.strip(b" \t").lower() for t in val.split(b",") if t.strip(b" \t"))
         elif name == b"content-length":
             has_cl = True
             parts = [p.strip(b" \t") for p in val.split(b",")]
@@ -675,6 +676,11 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
         def _on_head_timeout(self):
             self._head_timer = None
             if self._state == _S_HEAD and not self._head_rejected:
+                if not self._head_started:
+                    cycle = getattr(self, "cycle", None)
+                    if cycle is not None and not getattr(cycle, "response_complete", True):
+                        self._arm_head_timer()
+                        return
                 self._send_head_error(b"HTTP/1.1 408 Request Timeout\r\n", "Request header timeout.")
 
         def send_400_response(self, msg):

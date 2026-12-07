@@ -44,7 +44,7 @@ basal-serve --model my-pico --mode eager --port 8000
    held-out lines are written to `my-pico/heldout.jsonl`.
 2. **Train.** LoRA (rank 16, the decoder's linear layers) on the prompt `basal-serve` builds, in the model's own format, with
    the loss on the option codes at the answer position, which is what the server reads. Each example is shown in the
-   option order you wrote and in the reversed one, the two orders `basal-serve` averages. Two epochs, 16 examples per
+   option order you wrote or the reversed one, picked at random each time, the two orders `basal-serve` averages. Two epochs, 16 examples per
    step, learning rate 1e-4 with warm-up and cosine decay, gradient clipping 1.0: conservative defaults, and every one
    is a flag (`--epochs`, `--batch`, `--lr`, `--rank`, `--alpha`, `--dropout`, `--max-steps`).
 3. **Report.** Top-1 accuracy on the held-out decisions before and after, in the model's given option order. It is

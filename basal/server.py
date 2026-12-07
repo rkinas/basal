@@ -67,8 +67,8 @@ from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warni
                         refused as gdn_refused)
 from . import decision_log, decision_rules, rank, tasks
 from .request import (BIG_BODY, BODY_TIMEOUT_S, CHECKED, HEAD_TIMEOUT_S, MAX_BODY_BYTES, MAX_HEAD_BYTES,
-                      bounded_http_protocol, check_json, is_multipart, json_key, limit_body, multipart_body,
-                      multipart_key, named_options, read_multipart, request_json, text_of)
+                      _find_head_end, bounded_http_protocol, check_json, is_multipart, json_key, limit_body,
+                      multipart_body, multipart_key, named_options, read_multipart, request_json, text_of)
 from .prompt import (FORMATS, HEADER_K, LAYOUTS, MAX_OPTIONS, OptionPrompt, RequestError, defang, header_block,
                      lang_of, letter_ids, max_options, media_messages, model_dual, model_format, model_layout,
                      model_option_isolation, model_prefix_bidir, model_two_way, once_ids, option_tokens, reads_request,
@@ -2095,13 +2095,41 @@ def calibration_layout(cal):
     return (fitted.get("layout") if isinstance(fitted, dict) else None) or cal.get("layout") or "canonical"
 
 
+def _parse_order_value(o):
+    if o is None:
+        return None
+    if isinstance(o, bool):
+        raise ValueError(f"invalid option orders: {o!r}")
+    if isinstance(o, int):
+        if o < 1:
+            raise ValueError(f"invalid option orders: {o!r}")
+        return o
+    if isinstance(o, float):
+        if not math.isfinite(o) or not o.is_integer() or o < 1:
+            raise ValueError(f"invalid option orders: {o!r}")
+        return int(o)
+    if isinstance(o, str):
+        if o == "auto":
+            return o
+        if o.startswith("2le"):
+            if not re.fullmatch(r"2le[0-9]+", o) or int(o[3:]) < 2:
+                raise ValueError(f"invalid option orders: {o!r}")
+            return o
+        s = o.strip()
+        if not re.fullmatch(r"[0-9]+", s) or int(s) < 1:
+            raise ValueError(f"invalid option orders: {o!r}")
+        return int(s)
+    raise ValueError(f"invalid option orders: {o!r}")
+
+
 def calibration_orders(cal):
     """The option orders a calibration file was fitted with: fitted_on.orders (basal-calibrate, where fitted_on is an
     object) or a top-level "orders" (the training side's files, where fitted_on is a text); None when the file does
     not say (the published basal-1.5 files)."""
+    top = _parse_order_value(cal.get("orders"))
     fitted = cal.get("fitted_on")
-    o = fitted.get("orders") if isinstance(fitted, dict) and fitted.get("orders") is not None else cal.get("orders")
-    return None if o is None else o if o == "auto" or str(o).startswith("2le") else int(o)
+    fit_o = _parse_order_value(fitted.get("orders")) if isinstance(fitted, dict) else None
+    return fit_o if fit_o is not None else top
 
 
 def model_identity(name, md):
@@ -2399,7 +2427,10 @@ def unvalidated_reason(data, name, orders, layout="canonical"):
         return None
     if calibration_layout(data) != (layout or "canonical"):  # another layout's thresholds do not hold here (2.4.1)
         return f"{name} was fitted on the {calibration_layout(data)} layout, served with --layout {layout or 'canonical'}"
-    fitted = calibration_orders(data)
+    try:
+        fitted = calibration_orders(data)
+    except (TypeError, ValueError, OverflowError):
+        return f"{name} has invalid option orders"
     if fitted is not None and orders is not None and fitted != orders:
         return f"{name} was fitted on {fitted} option order(s), served with {orders}"
     return None
@@ -2430,7 +2461,7 @@ def read_calibration(path):
         raise SystemExit(f"{path}: a calibration file is a JSON object, got {type(data).__name__}")
     try:
         calibration_orders(data)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise SystemExit(f"{path}: its option orders (fitted_on.orders or orders) are no number of orders, \"auto\" "
                          "or \"2le...\": fix the file, or refit it with basal-calibrate") from None
     return data
@@ -5503,14 +5534,8 @@ class Starting:
                             if len(first.rstrip(b"\r\n").split()) < 3:
                                 head = first
                                 break
-                            # look for end of headers (\r\n\r\n or \n\n) starting from request line
-                            p1 = buf.find(b"\r\n\r\n")
-                            p2 = buf.find(b"\n\n")
-                            end = -1
-                            if p1 >= 0 and (p2 < 0 or p1 <= p2):
-                                end = p1 + 4
-                            elif p2 >= 0:
-                                end = p2 + 2
+                            # look for end of headers (\r\n\r\n, \n\r\n, \r\n\n, or \n\n)
+                            end = _find_head_end(buf)
                             if end >= 0:
                                 if end > max_head:
                                     self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",

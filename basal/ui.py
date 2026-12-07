@@ -595,7 +595,7 @@ class UI:
         if isinstance(body, (bytes, bytearray)):  # (as sent: parsed here, as the route parsed it; else as text)
             try:
                 check_values(body)
-                body = json.loads(body, parse_constant=lambda s: s)
+                body = _sanitize_nonfinite(json.loads(body, parse_constant=lambda s: s))
             except (RequestError, ValueError, RecursionError):
                 body = body[:PREVIEW_BYTES].decode("utf-8", "replace")
         else:

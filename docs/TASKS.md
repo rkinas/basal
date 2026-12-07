@@ -131,7 +131,7 @@ same answer there reads `"automated": {"0.01": null, "0.05": true}`.)
   (a `choice` over the line's candidate spans: the parts between separators, the part after a colon, and runs of
   words). A value is therefore always exact text of the document, with `start` / `end` character offsets. Numbers are
   parsed from the span (`1 234,56` and `1,234.56`; `2.500` is 2500 in a Polish question and 2.5 in an English one;
-  `1, 2` is the number 1; integers stay exact). A number that the question's language decided that way (one `.` or
+  a span with multiple numbers such as `1, 2` is not parsed; integers stay exact). A number that the question's language decided that way (one `.` or
   `,` before three digits) carries `"ambiguous_separator": true`. All fields of a request are answered in two packed
   rounds.
 - `confidence` of a text field = P(line) × P(span); each factor is a calibrated decision.

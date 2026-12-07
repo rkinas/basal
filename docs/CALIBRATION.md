@@ -385,8 +385,8 @@ The files that ship in a model's directory are not checked. `basal-calibrate` ap
 compares with (`--calibration`, or the one a `--save-rows` run compared with, for `--from-rows`): fitted on another
 model, on a revision with other model files or with another adapter, it keeps its temperatures for the types with too
 few decisions, and its thresholds and task thresholds are neither compared nor kept (a run with task questions only
-no longer copies them into the new file). With `--url` and no `--model`, the served model is known only by
-the server's name, so the file is not checked.
+no longer copies them into the new file). With `--url` and no `--model`, the compared file is still checked against
+the server's reported `model_content` / `model_weights` (or `revision` / `model_files`) and `adapter`.
 
 With `--url` and `--model` (a repository ID), `fitted_on.revision` and `fitted_on.model_files` are the ones the server
 serves, as it reports them in `GET /v1/models` (2.8). Before, they were those of the revision the local cache resolves
