@@ -363,18 +363,22 @@ def _late(seconds, request):
     return httpx.ReadTimeout(f"no answer in {seconds:g} s (timeout)", request=request)
 
 
-_BODY_READ_ERRORS = (httpx.DecodingError, httpx.RemoteProtocolError, httpx.ReadError)
+_BODY_READ_ERRORS = (httpx.DecodingError, httpx.RemoteProtocolError, httpx.ReadError, httpx.TimeoutException)
 
 
 def _terminal_client_status(status):
-    """HTTP 3xx/4xx statuses the client must never retry or fail open on, even when body read or decode fails."""
+    """HTTP 3xx/4xx statuses the client must never retry or fail open on, even when body read, decode, or timeout fails."""
     return (300 <= status < 400) or (400 <= status < 500 and status not in (408, 429))
 
 
-def _undecoded_error(r):
-    """Status-only BasalError when a terminal 3xx/4xx response's body could not be read or decoded."""
+def _undecoded_error(r, reason="failed to decode response body"):
+    """Status-only BasalError when a terminal 3xx/4xx response's body could not be read, decoded, or finished in time."""
     cls = AuthError if r.status_code in (401, 403) else InvalidRequest if r.status_code == 422 else ServerError
-    return cls(r.status_code, f"HTTP {r.status_code} (failed to decode response body)", _retry_after(r))
+    return cls(r.status_code, f"HTTP {r.status_code} ({reason})", _retry_after(r))
+
+
+def _body_error_reason(exc):
+    return "timed out reading response body" if isinstance(exc, httpx.TimeoutException) else "failed to decode response body"
 
 
 def _read_sync(http, request):
@@ -386,23 +390,25 @@ def _read_sync(http, request):
     except _BODY_READ_ERRORS as exc:
         r.close()
         if _terminal_client_status(r.status_code):
-            raise _undecoded_error(r) from exc
+            raise _undecoded_error(r, _body_error_reason(exc)) from exc
         raise
     except BaseException:
         r.close()
         raise
 
 
-async def _read_async(http, request):
+async def _read_async(http, request, terminal=None):
     """await http.send(request), keeping a terminal 3xx/4xx status when reading or decoding the response body fails."""
     r = await http.send(request, stream=True)
     try:
+        if terminal is not None and _terminal_client_status(r.status_code):
+            terminal.append(_undecoded_error(r, "timed out reading response body"))
         await r.aread()
         return r
     except _BODY_READ_ERRORS as exc:
         await r.aclose()
         if _terminal_client_status(r.status_code):
-            raise _undecoded_error(r) from exc
+            raise _undecoded_error(r, _body_error_reason(exc)) from exc
         raise
     except BaseException:
         await r.aclose()
@@ -416,24 +422,28 @@ def _within(seconds, http, request):
     body nobody reads, and ends. Before the reply's headers, or when the server sends nothing more, httpx's own
     timeouts (the same seconds per read) end it."""
     deadline = time.monotonic() + seconds
-    done, box, ctx = threading.Event(), [], contextvars.copy_context()
+    done, box, terminal, ctx = threading.Event(), [], [], contextvars.copy_context()
 
     def attempt():
         r = http.send(request, stream=True)
         if r.is_stream_consumed:  # (a transport that answers with a reply already in memory: httpx.MockTransport)
             return r
         try:
+            if _terminal_client_status(r.status_code):
+                terminal.append(_undecoded_error(r, "timed out reading response body"))
             raw = []
             try:
                 for chunk in r.iter_raw():
                     if time.monotonic() > deadline:
+                        if _terminal_client_status(r.status_code):
+                            raise _undecoded_error(r, "timed out reading response body")
                         return None  # (the caller has its ReadTimeout already)
                     raw.append(chunk)
                 # (the bytes as sent: Content-Encoding is decoded as httpx decodes a reply it reads itself)
                 return httpx.Response(r.status_code, headers=r.headers, content=b"".join(raw), request=request)
             except _BODY_READ_ERRORS as exc:
                 if _terminal_client_status(r.status_code):
-                    raise _undecoded_error(r) from exc
+                    raise _undecoded_error(r, _body_error_reason(exc)) from exc
                 raise
         finally:
             r.close()
@@ -447,11 +457,15 @@ def _within(seconds, http, request):
             done.set()
     threading.Thread(target=run, name="basal-attempt", daemon=True).start()
     if not done.wait(max(0.0, deadline - time.monotonic())):
+        if terminal:
+            raise terminal[0]
         raise _late(seconds, request)
     ok, value = box[0]
     if not ok:
         raise value
     if value is None:  # (the attempt saw its deadline pass as the caller's wait ended)
+        if terminal:
+            raise terminal[0]
         raise _late(seconds, request)
     return value
 
@@ -600,17 +614,32 @@ def _client_timeout(timeout):
 
 
 def _check_url(url):
-    """Refuse embedded credentials in url without echoing the URL or password."""
+    """Validate url as an http(s) URL with a host and valid port, refusing embedded credentials without echoing."""
     if not isinstance(url, str):
         raise ValueError("url must be a string")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in url):
+        if "@" in url:
+            raise ValueError("url must not contain embedded credentials")
+        raise ValueError("invalid url")
     try:
         u = urllib.parse.urlsplit(url)
-    except ValueError:
+        _ = u.port
+        httpx.URL(url)
+    except (ValueError, httpx.InvalidURL):
         if "@" in url:
             raise ValueError("url must not contain embedded credentials") from None
         raise ValueError("invalid url") from None
     if u.username is not None or u.password is not None or "@" in u.netloc:
         raise ValueError("url must not contain embedded credentials")
+    if (
+        u.scheme.lower() not in ("http", "https")
+        or not u.hostname
+        or "\\" in u.netloc
+        or "\\" in url.split("?", 1)[0].split("#", 1)[0]
+    ):
+        if "@" in url:
+            raise ValueError("url must not contain embedded credentials")
+        raise ValueError("url must be an http:// or https:// URL with a host")
 
 
 def _auth(api_key):
@@ -930,9 +959,12 @@ class AsyncBasal(_Client):
                 if limit is None:
                     r = await _read_async(self.http, req)
                 else:
+                    terminal = []
                     try:
-                        r = await asyncio.wait_for(_read_async(self.http, req), limit)
+                        r = await asyncio.wait_for(_read_async(self.http, req, terminal), limit)
                     except asyncio.TimeoutError:
+                        if terminal:
+                            raise terminal[0] from None
                         raise _late(limit, req) from None
             except RETRIED_ERRORS as exc:
                 e = exc

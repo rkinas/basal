@@ -317,7 +317,22 @@ function checkFailOpen(f: unknown, what: string): void {
 /** The server's URL, refused when the client is made unless it is an http(s) URL (relative to the page's in a
  *  browser): a malformed one failed every call as a network error, retried and answered by failOpen, as Python's
  *  client raises at once. */
-function checkUrl(url: string): void {
+function checkUrl(url: unknown): asserts url is string {
+  if (typeof url !== "string") throw new TypeError("url: must be a string");
+  if (/[\x00-\x1f\x7f\s]/.test(url))
+    throw new TypeError("url: invalid URL (whitespace and control characters are not allowed)");
+  if ((url.split(/[?#]/, 1)[0] ?? "").includes("\\"))
+    throw new TypeError("url: invalid URL (backslashes are not allowed)");
+  if (url.startsWith("//"))
+    throw new TypeError("url: protocol-relative URLs are not allowed; use http:// or https://");
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) {
+    if (!/^https?:\/\/[^/?#]/i.test(url))
+      throw new TypeError("url: expected an http:// or https:// URL (e.g. http://127.0.0.1:8000)");
+    const sep = url.indexOf("://");
+    const authority = url.slice(sep + 3).split(/[/?#]/, 1)[0] ?? "";
+    if (authority.includes("@"))
+      throw new TypeError("url: embedded credentials are not allowed; pass apiKey or headers instead");
+  }
   let u: URL | undefined;
   try {
     u = new URL(url, (globalThis as { location?: { href?: string } }).location?.href);
@@ -326,11 +341,8 @@ function checkUrl(url: string): void {
   }
   if (u && (u.username || u.password))
     throw new TypeError("url: embedded credentials are not allowed; pass apiKey or headers instead");
-  if (!u || (u.protocol !== "http:" && u.protocol !== "https:")) {
-    if (url.includes("@"))
-      throw new TypeError("url: invalid URL (expected http:// or https:// without embedded credentials)");
-    throw new TypeError(`url: ${JSON.stringify(url)} is not an http:// or https:// URL (e.g. http://127.0.0.1:8000)`);
-  }
+  if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname)
+    throw new TypeError("url: expected an http:// or https:// URL (e.g. http://127.0.0.1:8000)");
 }
 
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -371,9 +383,10 @@ export class Basal<C extends BasalOptions = {}> {
   private readonly defaults: RequestOptions;
 
   constructor(options: C = {} as C) {
-    this.origin = (options.url ?? "http://127.0.0.1:8000").replace(/\/+$/, "");
+    const rawUrl = options.url ?? "http://127.0.0.1:8000";
+    checkUrl(rawUrl);
+    this.origin = rawUrl.replace(/\/+$/, "");
     this.url = `${this.origin}/v1/systemone`;
-    checkUrl(this.origin);
     this.timeoutMs = timeoutMs(options.timeout ?? 60);
     const retries = options.retries ?? 0;
     if (!Number.isInteger(retries) || retries < 0) throw new RangeError(`retries: an integer >= 0, not ${String(retries)}`);
@@ -469,16 +482,17 @@ export class Basal<C extends BasalOptions = {}> {
       try {  // the body too: it can stall or break after the headers came
         text = await r.text();
       } catch (e) {
-        if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
         if (signal?.aborted) throw e;
         if ((r.status >= 300 && r.status < 400) || (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429)) {
           const base = errorFromResponse(r.status, "", retryAfterOf(r.headers?.get("retry-after")));
-          throw new BasalError(base.kind, "failed to decode response body", {
+          const detail = timeout.aborted ? "timed out reading response body" : "failed to decode response body";
+          throw new BasalError(base.kind, detail, {
             status: r.status,
             retryAfter: base.retryAfter,
             cause: e,
           });
         }
+        if (timeout.aborted) throw new BasalError("timeout", `no answer in ${ms / 1000} s`, { cause: e });
         throw new BasalError("network", e instanceof Error ? e.message : String(e), { cause: e });
       }
     } finally {
