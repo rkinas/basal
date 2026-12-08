@@ -162,10 +162,11 @@ def write(path, recs, **kw):
 
 
 def write_json(path, obj, **kw):
-    """One JSON document (dumps(obj, **kw), then "\n") at path, whole or not at all (atomic); a NaN or an infinity
-    raises JSONLError "<path>: ..." and leaves path as it was."""
+    """One JSON document (dumps(obj, **kw), then "\n") at path, whole or not at all (atomic); a NaN, infinity or
+    unencodable string raises JSONLError "<path>: ..." and leaves path as it was."""
     try:
         text = dumps(obj, **kw)
+        text.encode("utf-8")
     except ValueError as e:
         raise JSONLError(f"{path}: {e}") from None
     with atomic(path) as f:

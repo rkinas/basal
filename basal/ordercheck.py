@@ -152,9 +152,13 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if any(K < 1 for K in a.average):
         raise SystemExit("--average: K >= 1 option orders")
-    if a.out and not Path(a.out).absolute().parent.is_dir():  # (before the model loads: not lost at the end)
-        raise SystemExit(f"--out {a.out}: the folder {Path(a.out).absolute().parent} does not exist: create it first, "
-                         "or give another path")
+    if a.out:
+        out_p = Path(a.out)
+        if out_p.exists() and out_p.is_dir():
+            raise SystemExit(f"--out {a.out}: is a directory; give a file path")
+        if not out_p.absolute().parent.is_dir():  # (before the model loads: not lost at the end)
+            raise SystemExit(f"--out {a.out}: the folder {out_p.absolute().parent} does not exist: create it first, "
+                             "or give another path")
     mode = a.mode or default_mode(a.model)
     md = resolve(a.model)
     fmt = model_format(md)

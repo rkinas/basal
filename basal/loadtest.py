@@ -116,14 +116,14 @@ async def run(a):
         wall = time.perf_counter() - t0
     ok = sorted(x for x, s in res if s == 200)  # p95: the nearest rank, ceil(0.95 n)-th smallest (as basal-bench)
     out = dict(url=a.url, p50_ms=statistics.median(lat) * 1000, p95_ms=lat[math.ceil(0.95 * len(lat)) - 1] * 1000,
-               concurrency=a.concurrency, decisions_per_s=len(ok) / wall, errors=len(res) - len(ok),
-               sequential_errors=seq_errors)
+               concurrency=a.concurrency, decisions_per_s=len(ok) * a.questions_per_request / wall,
+               errors=len(res) - len(ok), sequential_errors=seq_errors)
     out.update(sequential_p50_ms=out["p50_ms"], sequential_p95_ms=out["p95_ms"],
                concurrent_p50_ms=statistics.median(ok) * 1000 if ok else None,
                concurrent_p95_ms=ok[math.ceil(.95 * len(ok)) - 1] * 1000 if ok else None,
                concurrent_p99_ms=ok[math.ceil(.99 * len(ok)) - 1] * 1000 if ok else None,
                requests_per_s=len(ok) / wall)
-    if a.questions_per_request > 1:  # a request is several decisions; the rates above count requests
+    if a.questions_per_request > 1:  # a request is several decisions; requests_per_s counts requests
         out.update(questions_per_request=a.questions_per_request,
                    questions_per_s=len(ok) * a.questions_per_request / wall)
     print(json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in out.items()}))
@@ -306,6 +306,15 @@ def main():
     a = ap.parse_args()
     if a.concurrency < 1:
         raise SystemExit("basal-loadtest: --concurrency must be at least 1")
+    if a.out:
+        out_p = Path(a.out)
+        if out_p.exists() and out_p.is_dir():
+            raise SystemExit(f"basal-loadtest: --out {a.out}: is a directory; give a file path")
+        parent = out_p.absolute().parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if parent.exists() and not parent.is_dir():
+            raise SystemExit(f"basal-loadtest: --out {a.out}: {parent} is not a directory")
     if a.determinism:
         n = a.determinism
         bodies = request_bodies(a, 2 * n)

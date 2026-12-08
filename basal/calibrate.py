@@ -100,9 +100,7 @@ import datetime
 import hashlib
 import json
 import math
-import os
 import re
-import secrets
 import sys
 from collections import defaultdict
 from decimal import Decimal
@@ -115,6 +113,11 @@ from . import __version__
 from . import tasks as task_types
 from .auth import env_certs, proxied
 from .cli import add_api_key, headers, pool, positive, refused
+from .derive import (
+    _dir_case_insensitive,
+    _dir_norm_insensitive,
+    same_destination as _same_destination,
+)
 from .engine import resolve
 from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
@@ -568,6 +571,20 @@ def uncalibrated(entry, base):
     elif any(float(t) != 1.0 for t in temps.values()):
         raise SystemExit(f"{base} serves calibrated probabilities (temperatures {temps}); start basal-serve with "
                          "--no-calibration for basal-calibrate")
+    ptemps = entry.get("prefix_temperature_per_prim")
+    pbuckets = entry.get("prefix_temperature_per_bucket")
+    has_prefix_temps = ptemps is not None or pbuckets is not None
+    if entry.get("prefix_calibration_sha256") is not None and not has_prefix_temps:
+        raise SystemExit(f"{base} serves a prefix calibration without reporting its prefix temperatures; start "
+                         "basal-serve with --no-calibration for basal-calibrate")
+    if has_prefix_temps:
+        prefix_all = dict(ptemps or {})
+        for prim, per_bucket in (pbuckets or {}).items():
+            for bucket, t in (per_bucket or {}).items():
+                prefix_all[f"{prim}/{bucket}"] = t
+        if any(float(t) != 1.0 for t in prefix_all.values()):
+            raise SystemExit(f"{base} serves calibrated prefix probabilities (temperatures {prefix_all}); start "
+                             "basal-serve with --no-calibration for basal-calibrate")
     return entry
 
 
@@ -943,9 +960,9 @@ def accepted_needed(risk, errors=0, alpha=ALPHA, min_n=MIN_ACCEPTED):
 
 def sample_size(decisions, units, targets):
     """Before any readout: per question type (text decisions only; media decisions fit temperatures only) and task
-    (units) and per target, whether its FIT decisions (the groups outside CERT, about 70%, discounted by their Kish
-    design effect) could certify the target at all, i.e. with every one of them accepted and correct -> warnings for
-    those that cannot."""
+    (units) and per target, whether any subset of its FIT decisions (the groups outside CERT, about 70%) could certify
+    the target at all (the maximum Kish effective count across subsets is the number of distinct FIT groups) ->
+    warnings for those that cannot."""
     count = defaultdict(lambda: [0, [], set()])  # name -> [labelled decisions, FIT groups, all groups]
     for name, group in [(d["prim"], d["group"]) for d in decisions if d["prim"] != "multi" and not d.get("media")] + \
             [(u["task"], u["group"]) for u in units if not u.get("media")]:
@@ -956,12 +973,13 @@ def sample_size(decisions, units, targets):
     out = []
     for name, (n, fit_groups, all_groups) in count.items():
         n_fit = len(fit_groups)
+        n_fit_groups = len(set(fit_groups))
         deff = design_effect_of(fit_groups)
         n_eff = effective(n_fit, 0, deff)[0]
         what = {"verify": "claims", "extract": "fields"}.get(name, "questions")
         for risk in sorted(targets):
             need = accepted_needed(risk)
-            if n_eff >= need:
+            if n_fit_groups >= need:
                 continue
             falls = ("its answers report automated: null at this max_error" if name in TASKS else
                      f"basal-serve defers the automatic actions of act and tool on {name} at this max_error")
@@ -2090,6 +2108,25 @@ def refit(a, targets, reference, reference_name):
     if missing:
         raise SystemExit(f"{a.input}: its first line has no {', '.join(missing)}: not a file written by "
                          "basal-calibrate --save-rows")
+    row_layouts = {r.get("layout") for r in rows if isinstance(r.get("layout"), str) and r.get("layout")}
+    has_unlabelled = any(not (isinstance(r.get("layout"), str) and r.get("layout")) for r in rows)
+    if (len(row_layouts) > 1
+            or (head.get("layout") == "mixed" and (len(row_layouts) != 1 or has_unlabelled))
+            or (row_layouts and has_unlabelled)):
+        detail = ", ".join(sorted(row_layouts) + (["unlabelled"] if has_unlabelled else [])) or "mixed"
+        raise SystemExit(
+            f"{a.input}: rows mix multiple layouts ({detail}); a single "
+            "calibration file cannot certify mixed layouts (collect with --dual-reading two-way or "
+            "--dual-reading prefix)"
+        )
+    if len(row_layouts) == 1:
+        only_layout = next(iter(row_layouts))
+        if head.get("layout") not in (None, "mixed", only_layout):
+            raise SystemExit(
+                f"{a.input}: header layout {head.get('layout')!r} conflicts with row layout {only_layout!r}"
+            )
+        if head.get("layout") in (None, "mixed"):
+            head = dict(head, layout=only_layout)
     good, _ = clean_rows(rows)  # what fit() keeps (it reports the others): the counts below
     small = sample_size(good, [], targets)
     for w in small:
@@ -2203,166 +2240,10 @@ def parser():
     return ap
 
 
-def _swap_ascii(name):
-    return "".join(ch.swapcase() if ch.isascii() and ch.isalpha() else ch for ch in name)
-
-
-def _dir_case_insensitive_readonly(parent):
-    """Read-only fallback: probe case-insensitivity via existing entries or same-device ancestors without writing."""
-    def _probe_entries(d):
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    swapped = _swap_ascii(e.name)
-                    if swapped == e.name:
-                        continue
-                    p = d / e.name
-                    try:
-                        os.stat(p)
-                    except OSError:
-                        continue
-                    try:
-                        return os.path.samefile(p, d / swapped)
-                    except OSError:
-                        return False
-        except OSError:
-            pass
-        return None
-
-    res = _probe_entries(parent)
-    if res is not None:
-        return res
-    try:
-        dev = os.stat(parent).st_dev
-    except OSError:
-        return False
-    cur = parent
-    while cur.parent != cur:
-        try:
-            p_st = os.stat(cur.parent)
-        except OSError:
-            break
-        if p_st.st_dev != dev:
-            break
-        swapped = _swap_ascii(cur.name)
-        if swapped != cur.name:
-            try:
-                return os.path.samefile(cur, cur.parent / swapped)
-            except OSError:
-                return False
-        cur = cur.parent
-    if cur != parent:
-        res = _probe_entries(cur)
-        if res is not None:
-            return res
-    return False
-
-
-def _dir_case_insensitive(parent):
-    """Probe whether an existing directory treats ASCII filename case identically."""
-    parent = Path(parent)
-    for _ in range(16):
-        token = f".{os.getpid()}.{secrets.token_hex(8)}"
-        lo = parent / (token + "a")
-        hi = parent / (token + "A")
-        try:
-            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            continue
-        except OSError:
-            return _dir_case_insensitive_readonly(parent)
-        try:
-            os.close(fd_num)
-            try:
-                return hi.exists() and os.path.samefile(lo, hi)
-            except OSError:
-                return False
-        finally:
-            try:
-                lo.unlink()
-            except OSError:
-                pass
-    return _dir_case_insensitive_readonly(parent)
-
-
-def _ci_equal(a, b):
-    """Simple 1-to-1 case-insensitive name equality (avoids full Unicode casefold expansions like 'ß' -> 'ss')."""
-    return len(a) == len(b) and a.lower() == b.lower()
-
-
-def _split_existing(p):
-    """Split a path into (deepest existing ancestor Path, tuple of trailing non-existent path parts)."""
-    cur = Path(p)
-    rel = []
-    while True:
-        try:
-            if cur.exists():
-                return cur, tuple(reversed(rel))
-        except OSError:
-            pass
-        parent = cur.parent
-        if parent == cur:
-            return None, tuple(reversed(rel))
-        rel.append(cur.name)
-        cur = parent
-
-
-def _common_existing(ra, rb):
-    """Return (deepest common existing ancestor, tail_a, tail_b) for two resolved paths, or (None, (), ())."""
-    def _chain(p):
-        anc, rel = _split_existing(p)
-        if anc is None:
-            return []
-        chain = []
-        tail = list(rel)
-        cur = anc
-        while True:
-            chain.append((cur, tuple(tail)))
-            parent = cur.parent
-            if parent == cur:
-                break
-            tail.insert(0, cur.name)
-            cur = parent
-        return chain
-
-    chain_a = _chain(ra)
-    chain_b = _chain(rb)
-    for anc_a, tail_a in chain_a:
-        for anc_b, tail_b in chain_b:
-            try:
-                if anc_a == anc_b or os.path.samefile(anc_a, anc_b):
-                    return anc_a, tail_a, tail_b
-            except OSError:
-                continue
-    return None, (), ()
-
-
 def same_destination(a, b):
-    """Whether two paths resolve to the same file (including symlinks, hard-link aliases, and case-insensitive
-    directory aliases even when files or intermediate subdirectories do not exist yet)."""
-    pa, pb = Path(a), Path(b)
-    try:
-        ra, rb = pa.resolve(), pb.resolve()
-    except (OSError, RuntimeError):
-        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
-    if ra == rb:
-        return True
-    try:
-        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
-            return True
-    except OSError:
-        pass
-    anc, tail_a, tail_b = _common_existing(ra, rb)
-    if anc is not None:
-        if tail_a == tail_b:
-            return True
-        if len(tail_a) == len(tail_b) and all(_ci_equal(x, y) for x, y in zip(tail_a, tail_b)):
-            try:
-                if anc.is_dir():
-                    return _dir_case_insensitive(anc)
-            except OSError:
-                pass
-    return False
+    """Whether two paths resolve to the same file (including symlinks, hard-link aliases, and case-/normalization-
+    insensitive directory aliases even when files or intermediate subdirectories do not exist yet)."""
+    return _same_destination(a, b, ci_fn=_dir_case_insensitive, ni_fn=_dir_norm_insensitive)
 
 
 def options(a):
@@ -2561,6 +2442,7 @@ def http_context(a):
     c = argparse.Namespace(base=base, mode=served_mode or a.mode)
     c.llama_graph = entry.get("llama_graph") == "on" or str(c.mode or "").startswith("llamagraph")
     c.mlx_metal = entry.get("mlx_forward") == "metal" or str(c.mode or "").startswith("mlx.metal")
+    c.fp8_experimental = str(c.mode or "") == "fp8 (experimental)"
     if a.mode and served_mode and a.mode != served_mode and a.mode != _base_cli_mode(served_mode):
         raise SystemExit(f"--url {base}: --mode {a.mode} conflicts with the server's reported mode {served_mode!r} "
                          "(omit --mode to use the server's mode)")
@@ -2589,6 +2471,8 @@ def http_context(a):
         raise SystemExit(f"--url {base}: --mlx-forward basal conflicts with the server's reported mode {served_mode!r}")
     if getattr(a, "llama_graph", None) == "on" and not c.llama_graph:
         raise SystemExit(f"--url {base}: --llama-graph on conflicts with the server's reported mode {served_mode!r}")
+    if getattr(a, "fp8_experimental", None) == "on" and not c.fp8_experimental:
+        raise SystemExit(f"--url {base}: --fp8-experimental on conflicts with the server's reported mode {served_mode!r}")
     c.preset = entry.get("vllm_preset")  # --mode vllm: the server's preset (servers before 2.2.1: none)
     md = resolve(a.model, a.revision, metadata_only=True) if a.model else None
     c.model, c.revision = model_identity(a.model, md) if md is not None else (a.model or entry.get("name"), None)
@@ -2603,26 +2487,47 @@ def http_context(a):
     c.fmt = entry.get("prompt_format") or (model_format(md) if md is not None else 1)
     # The live server's layout is authoritative when reported ("layout": null means canonical).
     cli_layout = getattr(a, "layout", None)
+    dual_reading = entry.get("dual_reading")
+    prefix_layout = entry.get("prefix_layout")
     if "layout" in entry:
         served_layout = entry["layout"] or "canonical"
+    else:
+        served_layout = model_layout(md) if md is not None else "canonical"
+    if dual_reading == "prefix":
+        effective_layout = prefix_layout or served_layout
+        if cli_layout is not None and cli_layout != effective_layout:
+            raise SystemExit(f"--url {base}: --layout {cli_layout} conflicts with the server's reported layout "
+                             f"{effective_layout!r} (omit --layout to use the server's layout)")
+        a.layout = effective_layout
+    elif dual_reading == "auto" and prefix_layout and prefix_layout != served_layout:
+        if cli_layout is not None and cli_layout not in (served_layout, prefix_layout):
+            raise SystemExit(f"--url {base}: --layout {cli_layout} conflicts with the server's reported layouts "
+                             f"{served_layout!r} / {prefix_layout!r} (omit --layout to use the server's layout)")
+        a.layout = served_layout
+    elif "layout" in entry:
         if cli_layout is not None and cli_layout != served_layout:
             raise SystemExit(f"--url {base}: --layout {cli_layout} conflicts with the server's reported layout "
                              f"{served_layout!r} (omit --layout to use the server's layout)")
         a.layout = served_layout
     else:
-        a.layout = cli_layout or (model_layout(md) if md is not None else "canonical")
+        a.layout = cli_layout or served_layout
     c.layout = a.layout
+    c.served_layout = served_layout
+    c.dual_reading = dual_reading
+    c.prefix_layout = prefix_layout
+    c.cli_layout = cli_layout
     c.explicit_layout = cli_layout is not None
     # the compared file is checked against the weights the server reports (its model_content and model_weights), with
     # or without --model; without --model the server's name stands in for the model (its --name, or the folder's name
     # with "+adapter"), which is no identity: the digests and the adapter decide (remote_mismatch)
     identity = (c.model, c.revision, c.adapter) if md is not None else None
-    c.baseline, c.base_file, c.base_why = compared(md, c.kind, a.calibration, c.quant, c.orders, a.no_calibration,
-                                                   c.preset, a.layout, fmt=c.fmt, identity=identity, served=c.served,
-                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
-                                                   content=entry.get("model_content"), weights=entry.get("model_weights"),
-                                                   remote=(c.model, c.adapter, entry.get("revision"),
-                                                           entry.get("model_files")) if md is None else None)
+    c._recompare = lambda layout: compared(
+        md, c.kind, a.calibration, c.quant, c.orders, a.no_calibration, c.preset, layout, fmt=c.fmt,
+        identity=identity, served=c.served, llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
+        content=entry.get("model_content"), weights=entry.get("model_weights"),
+        remote=(c.model, c.adapter, entry.get("revision"), entry.get("model_files")) if md is None else None,
+    )
+    c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
     return c
 
 
@@ -2648,27 +2553,66 @@ def local_context(a):
     srv = Server(argparse.Namespace(**{**vars(a), "mode": mode, "name": None, "calibration": None,
                                        "no_calibration": True, "log_decisions": None}))
     cli_layout = getattr(a, "layout", None)
-    c = argparse.Namespace(mode=mode, kind=srv.kind, quant=a.quant or MODES[mode][1], fmt=srv.fmt, orders=srv.orders,
-                           preset=getattr(srv.backend, "preset", None), llama_graph=getattr(srv, "llama_graph", False),
-                           mlx_metal=getattr(srv, "mlx_metal", False), served_name=None,
-                           layout=srv.layout, explicit_layout=cli_layout is not None)
-    a.layout = srv.layout  # --layout, else the model's basal.json "layout"
+    dual = bool(getattr(srv, "dual", False))
+    dual_reading = getattr(srv, "dual_reading", None) if dual else None
+    prefix_layout = getattr(srv, "prefix_layout", None) if dual else None
+    if dual_reading == "two-way" and cli_layout is not None and cli_layout != srv.layout:
+        raise SystemExit(
+            f"--layout {cli_layout} conflicts with --dual-reading two-way, which reads in layout {srv.layout!r} "
+            "(omit --layout to use the model's layout)"
+        )
+    eff_layout = (prefix_layout or srv.layout) if dual_reading == "prefix" else srv.layout
+    c = argparse.Namespace(mode=getattr(srv, "mode_label", None) or mode, kind=srv.kind, quant=a.quant or MODES[mode][1],
+                           fmt=srv.fmt, orders=srv.orders, preset=getattr(srv.backend, "preset", None),
+                           llama_graph=getattr(srv, "llama_graph", False),
+                           mlx_metal=getattr(srv, "mlx_metal", False),
+                           fp8_experimental=getattr(srv, "fp8_experimental", False),
+                           served_name=None, layout=eff_layout, served_layout=srv.layout,
+                           dual_reading=dual_reading, prefix_layout=prefix_layout, cli_layout=cli_layout,
+                           explicit_layout=cli_layout is not None)
+    a.layout = eff_layout  # --layout, else the model's basal.json "layout" (or prefix_layout under --dual-reading prefix)
     c.model, c.revision = model_identity(a.model, srv.md)
     c.files = model_files_id(srv.md, srv.kind)
     c.content = model_content_id(srv.md, srv.kind) or external_content_id(srv.md, srv.kind, getattr(a, "gguf", None))
     c.weights = model_weights_id(srv.md, srv.kind)
     c.adapter = srv.adapter.identity if srv.adapter else None
-    c.baseline, c.base_file, c.base_why = compared(srv.md, srv.kind, a.calibration, c.quant, c.orders,
-                                                   a.no_calibration, c.preset, a.layout, srv.adapter,
-                                                   identity=(c.model, c.revision, c.adapter), fmt=c.fmt,
-                                                   llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
-                                                   content=c.content)
+    c._recompare = lambda layout: compared(
+        srv.md, srv.kind, a.calibration, c.quant, c.orders, a.no_calibration, c.preset, layout, srv.adapter,
+        identity=(c.model, c.revision, c.adapter), fmt=c.fmt, llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
+        content=c.content,
+    )
+    c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
     c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
         + (f" --vllm-preset {c.preset}" if c.preset not in (None, "default") else "") \
+        + (" --fp8-experimental on" if c.fp8_experimental else "") \
         + (" --llama-graph on" if c.llama_graph else "") \
         + (" --mlx-forward metal" if c.mlx_metal else "") \
         + (f" --adapter {srv.adapter.name}" if srv.adapter else "")
     return srv, c
+
+
+def _request_layout(body, served_layout, prefix_layout):
+    """The layout a dual server in --dual-reading auto uses for one request body."""
+    qs = body.get("questions") if isinstance(body, dict) else None
+    has_media = bool(body.get("media") or body.get("images")) if isinstance(body, dict) else False
+    return prefix_layout if (isinstance(qs, dict) and len(qs) > 1 and not has_media) else served_layout
+
+
+def _save_rows_file(path, a, c, rows, n_requests, layout_override=None):
+    head = dict(basal_calibrate_rows=1, fmt=c.fmt, kind=c.kind, quant=c.quant, vllm_preset=c.preset,
+                llama_graph=getattr(c, "llama_graph", False), mlx_metal=getattr(c, "mlx_metal", False),
+                model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=n_requests,
+                baseline=str(c.base_file) if c.baseline else None, orders=c.orders)
+    head.update(layout=layout_override if layout_override is not None else a.layout, adapter=c.adapter,
+                revision=c.revision, model_files=c.files, model_content=c.content, model_weights=c.weights,
+                baseline_why=c.base_why if c.baseline else None)  # (its thresholds left out: the refit too)
+    if getattr(c, "dual_reading", None):
+        head["dual_reading"] = c.dual_reading
+    if getattr(c, "prefix_layout", None):
+        head["prefix_layout"] = c.prefix_layout
+    # whole or not at all; a readout without a probability (a NaN) is written as null, which --from-rows drops
+    # with the same reason (it wrote the token NaN, which is not JSON)
+    write(path, (finite(x) for x in [head] + rows))
 
 
 def main(argv=None):
@@ -2679,7 +2623,7 @@ def main(argv=None):
     if a.from_rows:
         return refit(a, targets, reference, reference_name)
     bodies, decisions, task_bodies, units, small = labelled(a, targets)
-    fitted, c = {}, None  # settle(): the decision rows, the file to serve and the report; c: the engine context
+    fitted, c, req_layouts = {}, None, None  # settle(): decision rows, file and report; c: engine context
 
     def settle(responses):
         """The decision part: the fit on the decision questions, else the compared calibration kept as it is."""
@@ -2695,6 +2639,29 @@ def main(argv=None):
                   file=sys.stderr)
         if decisions and not rows:
             raise SystemExit("no decisions to fit")
+        n_answered = sum(not isinstance(r, Exception) for r in responses)
+        if req_layouts is not None and rows:
+            rows = [dict(r, layout=req_layouts[r["req"]]) for r in rows]
+            used = sorted({r["layout"] for r in rows})
+            if len(used) > 1:
+                if a.save_rows:
+                    _save_rows_file(a.save_rows, a, c, rows, n_answered, layout_override="mixed")
+                raise SystemExit(
+                    f"the server runs --dual-reading auto ({c.served_layout!r} for 1-question requests, "
+                    f"{c.prefix_layout!r} for multi-question requests) and this input mixes both ({', '.join(used)}): "
+                    "a single calibration file cannot certify mixed layouts; start basal-serve with "
+                    "--dual-reading two-way or --dual-reading prefix"
+                )
+            actual = used[0]
+            if getattr(c, "cli_layout", None) is not None and c.cli_layout != actual:
+                raise SystemExit(
+                    f"--layout {c.cli_layout} conflicts with the layout {actual!r} used by --dual-reading auto "
+                    "for these requests"
+                )
+            if actual != c.layout:
+                c.layout = a.layout = actual
+                if getattr(c, "_recompare", None):
+                    c.baseline, c.base_file, c.base_why = c._recompare(actual)
         if rows:
             check_keep_engine(check_keep(a.keep_shipped, c.baseline), c.baseline, c.base_file, c.kind, c.quant,
                               c.preset, getattr(c, "llama_graph", False), getattr(c, "mlx_metal", False))
@@ -2705,8 +2672,36 @@ def main(argv=None):
         else:  # task questions only: the temperatures and thresholds of the compared file stay as they are
             cal, report = {k: v for k, v in c.baseline.items() if k not in KEPT_OUT}, None
         fitted.update(rows=rows, failed=failed, cal=cal, report=report,
-                      requests=sum(not isinstance(r, Exception) for r in responses))  # (answered: not per question)
+                      requests=n_answered)  # (answered: not per question)
         return cal
+
+    def check_auto_dual():
+        nonlocal req_layouts
+        if getattr(c, "dual_reading", None) != "auto" or not getattr(c, "prefix_layout", None):
+            return
+        served_layout = getattr(c, "served_layout", c.layout)
+        if c.prefix_layout == served_layout or not bodies:
+            return
+        req_layouts = [_request_layout(b, served_layout, c.prefix_layout) for b in bodies]
+        used = sorted(set(req_layouts))
+        if len(used) == 1:
+            actual = used[0]
+            if getattr(c, "cli_layout", None) is not None and c.cli_layout != actual:
+                raise SystemExit(
+                    f"--layout {c.cli_layout} conflicts with the layout {actual!r} used by --dual-reading auto "
+                    "for these requests"
+                )
+            if actual != c.layout:
+                c.layout = a.layout = actual
+                if getattr(c, "_recompare", None):
+                    c.baseline, c.base_file, c.base_why = c._recompare(actual)
+        elif not a.save_rows:
+            raise SystemExit(
+                f"the server runs --dual-reading auto ({served_layout!r} for 1-question requests, "
+                f"{c.prefix_layout!r} for multi-question requests) and this input mixes both: a single calibration "
+                "file cannot certify mixed layouts; start basal-serve with --dual-reading two-way or "
+                "--dual-reading prefix"
+            )
 
     why = None if a.url else branch_refused(a.orders, getattr(a, "reread", None))  # (before the model loads)
     if why:
@@ -2716,10 +2711,12 @@ def main(argv=None):
         why = branch_refused(c.orders, c.reread)
         if why:
             raise SystemExit(f"--url {a.url}: the server runs with {why}")
+        check_auto_dual()
         settle(asyncio.run(over_http(c.base + "/v1/systemone", bodies, a.concurrency, a.api_key)) if bodies else [])
         task_responses = []
     else:
         srv, c = local_context(a)
+        check_auto_dual()
         _, task_responses = asyncio.run(two_passes(srv, bodies, task_bodies, a.concurrency, settle))
     finish(a, c, fitted, targets, small, len(bodies), units, len(task_bodies), task_responses)
 
@@ -2747,7 +2744,7 @@ def _serve_hint(a, c):
     parts = [f"basal-serve --model {a.model or '<model>'}"]
     if mode:
         parts.append(f"--mode {mode}")
-    if str(c.mode or "") == "fp8 (experimental)":
+    if getattr(c, "fp8_experimental", False) or str(c.mode or "") == "fp8 (experimental)":
         parts.append("--fp8-experimental on")
     if getattr(c, "mlx_metal", False):
         parts.append("--mlx-forward metal")
@@ -2793,16 +2790,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
     if task_report:
         cal["task_gates"] = task_report
     if a.save_rows and rows:
-        head = dict(basal_calibrate_rows=1, fmt=c.fmt, kind=c.kind, quant=c.quant, vllm_preset=c.preset,
-                    llama_graph=getattr(c, "llama_graph", False), mlx_metal=getattr(c, "mlx_metal", False),
-                    model=str(c.model), engine=c.engine, data=Path(a.input).name, requests=fitted["requests"],
-                    baseline=str(c.base_file) if c.baseline else None, orders=c.orders)
-        head.update(layout=a.layout, adapter=c.adapter, revision=c.revision, model_files=c.files,
-                    model_content=c.content, model_weights=c.weights,
-                    baseline_why=c.base_why if c.baseline else None)  # (its thresholds left out: the refit too)
-        # whole or not at all; a readout without a probability (a NaN) is written as null, which --from-rows drops
-        # with the same reason (it wrote the token NaN, which is not JSON)
-        write(a.save_rows, (finite(x) for x in [head] + rows))
+        _save_rows_file(a.save_rows, a, c, rows, fitted["requests"])
     cal["engine"] = engine_name(c.kind, c.quant, c.preset, getattr(c, "llama_graph", False),
                                 getattr(c, "mlx_metal", False))
     good = clean_rows(rows)[0]

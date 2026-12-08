@@ -24,6 +24,8 @@ import math
 import shutil
 from pathlib import Path
 
+from . import derive
+
 CALIBRATIONS = "CALIBRATION*.json"
 # the final norm's scale per decoder (config.json model_type, a multimodal config's text_config): "scale" multiplies by
 # the weight (transformers' LlamaRMSNorm, Gemma4RMSNorm), "offset" by 1 + weight (Qwen3_5RMSNorm). A decoder not here
@@ -160,6 +162,8 @@ def fold_checkpoint(md, out, T):
     from safetensors import safe_open
     from safetensors.torch import save_file
     md, out = Path(md), Path(out)
+    if derive.paths_overlap(out, md):
+        raise SystemExit(f"--out {out}: overlaps the source model directory {md}; choose another --out")
     why = looped_refused(md, md)
     if why:
         raise SystemExit(why)
@@ -169,7 +173,6 @@ def fold_checkpoint(md, out, T):
     where = shards(md)  # (the index's weight map when there is one: the shards the loader reads, at their paths)
     name = norm_name(list(where))
     if not (md / "model.safetensors.index.json").exists():  # no index: one top-level file must hold the norm
-        from . import derive
         held = []
         for f in sorted(md.glob("*.safetensors")):
             if derive.stale(f.name):
@@ -233,6 +236,8 @@ def main(argv=None):
     if why:
         raise SystemExit(why)
     md = Path(resolve(a.model, a.revision))
+    if derive.paths_overlap(out, md):
+        raise SystemExit(f"--out {out}: overlaps the source model directory {md}; choose another --out")
     from .server import UNVALIDATED_OUT, calibration_mismatch, foreign_calibration, read_calibration
     calp = Path(a.calibration) if a.calibration else md / "CALIBRATION.json"
     if a.calibration and not calp.is_file():  # (a misspelt path folded temperature 1 without a word)
@@ -241,12 +246,27 @@ def main(argv=None):
     # a given file that is not one of the model's own CALIBRATION files is written into --out rescaled as well (served
     # as it is with the folded model, its temperatures were applied twice), under its own name: refused when one of the
     # model's files takes that name, unless it is a copy of that file
-    given = a.calibration and calp.resolve() not in {f.resolve() for f in md.glob(CALIBRATIONS)}
-    same = md / calp.name
-    if given and (calp.name in ("config.json", "basal.json") or same.exists() and same.resolve() != calp.resolve()):
-        if same.exists() and same.match(CALIBRATIONS) and read_calibration(same) == cal:
-            given = False
-        else:
+    model_cals = list(md.glob(CALIBRATIONS))
+    given = bool(a.calibration) and not any(derive.same_destination(calp, f) for f in model_cals)
+    if given:
+        reserved = (
+            calp.name.lower() in ("config.json", "basal.json")
+            or derive.same_destination(out / calp.name, out / "config.json")
+            or derive.same_destination(out / calp.name, out / "basal.json")
+        )
+        if reserved:
+            raise SystemExit(f"--calibration {calp}: the folded folder gets the model's own {calp.name}; give the file "
+                             "another name to have it written there rescaled as well")
+        for f in sorted(md.iterdir()):
+            if not f.is_file() or f.name in ("MANIFEST.md", "SHA256SUMS"):
+                continue
+            if not derive.same_destination(out / calp.name, out / f.name):
+                continue
+            if derive.same_destination(f, calp):
+                continue
+            if any(derive.same_destination(f, mc) for mc in model_cals) and read_calibration(f) == cal:
+                given = False
+                break
             raise SystemExit(f"--calibration {calp}: the folded folder gets the model's own {calp.name}; give the file "
                              "another name to have it written there rescaled as well")
     T = a.temperature if a.temperature is not None else pick(cal, a.q_type, a.bucket)

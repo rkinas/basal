@@ -70,12 +70,14 @@ def readout(tok, fmt):
 
 def check_out(src, out):
     """SystemExit before anything is written when the output directory is the base's own directory (also through a
-    symlink), lies inside it or contains it: the links would replace the base's files with links to themselves."""
-    s, o = Path(src).resolve(), Path(out).resolve()
-    if o == s:
+    symlink or case-/normalization-insensitive alias), lies inside it or contains it: the links would replace the
+    base's files with links to themselves."""
+    if derive.same_destination(src, out):
         raise SystemExit(f"--out {out}: the base model's own directory; give a new directory")
-    if o.is_relative_to(s) or s.is_relative_to(o):
-        raise SystemExit(f"--out {out}: {'inside' if o.is_relative_to(s) else 'contains'} the base model's directory "
+    if derive.paths_overlap(src, out):
+        s, o = Path(src).resolve(), Path(out).resolve()
+        inside = o.is_relative_to(s) or (not s.is_relative_to(o) and len(o.parts) > len(s.parts))
+        raise SystemExit(f"--out {out}: {'inside' if inside else 'contains'} the base model's directory "
                          f"{src}; give a directory outside it")
 
 
@@ -128,7 +130,8 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
         forget_previous(out, {f.name for f in src.iterdir()})
     files = []
     for f in sorted(src.iterdir()):
-        if f.name in OWN or f.name == "chat_template.jinja" and chat_template:
+        if any(derive.same_destination(out / f.name, out / o) for o in OWN) \
+                or (chat_template and derive.same_destination(out / f.name, out / "chat_template.jinja")):
             continue
         files.append(f.name)
         link = out / f.name
@@ -170,9 +173,11 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
                          "files": files},
             "readout": {"codes": "".join(FORMATS[fmt]["codes"]) if fmt == 1 else list(FORMATS[fmt]["codes"]),
                         "ids": ids["en"] if ids["en"] == ids["pl"] else ids}}
+    (out / "basal.json").unlink(missing_ok=True)
     (out / "basal.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     cal = {"prompt": fmt, "temperature_per_prim": {}, "thresholds": {},
            "source_tag": "basal-attach defaults, uncalibrated: fit with basal-calibrate"}
+    (out / "CALIBRATION.json").unlink(missing_ok=True)
     (out / "CALIBRATION.json").write_text(json.dumps(cal, indent=1) + "\n", encoding="utf-8")
     return meta
 

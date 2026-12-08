@@ -20,9 +20,7 @@ import argparse
 import hashlib
 import json
 import math
-import os
 import random
-import secrets
 import shutil
 import sys
 import time
@@ -32,8 +30,14 @@ import torch
 import torch.nn.functional as F
 
 from . import __version__, derive
-from .cli import positive
 from .calibrate import InputError, load, read
+from .cli import non_negative, positive
+from .derive import (
+    _dir_case_insensitive,
+    _dir_norm_insensitive,
+    paths_overlap as _derive_paths_overlap,
+    same_destination as _same_destination,
+)
 from .engine import default_device, mps_host_tables, resolve
 from .facts import inject as inject_facts
 from .jsonl import read_lines
@@ -51,10 +55,11 @@ def in_holdout(group, holdout, seed):
 
 def split(path, holdout=0.25, seed=0):
     """Labelled JSONL -> (train decisions with their bodies, held-out line texts, skipped counts: multi questions on the
-    training side, task questions on either). Lines that share a group on any of their decisions (a per-question
-    "group") form one unit, so no group is on both sides; a unit goes with the group of the first decision of its first
-    line (a line that shares no group: its first decision's group)."""
-    bodies, decisions, task_bodies, _ = read(path)
+    training side, task questions on either). Lines that share a group on any of their decisions or co-located task
+    questions (a per-question "group") form one unit, so no group is on both sides; a unit goes with the group of the
+    first decision of its first line (a line that shares no group: its first decision's group). Task-only lines stay
+    in neither part."""
+    bodies, decisions, task_bodies, units = read(path)
     lines = read_lines(path)
     root, first, owner = {}, {}, {}  # line -> parent line (union-find), line -> its first group, group -> a line
 
@@ -63,13 +68,21 @@ def split(path, holdout=0.25, seed=0):
             root[x] = root[root[x]]
             x = root[x]
         return x
+
+    def link(n, group):
+        other = owner.setdefault(group, n)
+        a, b = find(n), find(other)
+        root[max(a, b)] = min(a, b)  # the unit's root is its first line
+
     for d in decisions:
         n = d["line"]
         root.setdefault(n, n)
         first.setdefault(n, d["group"])
-        other = owner.setdefault(d["group"], n)
-        a, b = find(n), find(other)
-        root[max(a, b)] = min(a, b)  # the unit's root is its first line
+        link(n, d["group"])
+    for u in units:
+        n = u["line"]
+        if n in root:  # eligible lines only; task-only lines stay excluded from training and holdout
+            link(n, u["group"])
     side = {n: in_holdout(first[find(n)], holdout, seed) for n in root}
     train, skipped = [], {}
     tasks = sum(len(b["questions"]) for b in task_bodies)
@@ -149,13 +162,20 @@ def lora_targets(model):
     return sorted(n for n, mod in model.named_modules() if isinstance(mod, torch.nn.Linear) and _LAYER.match(n))
 
 
+STALE_EXACT = ("chat_template.jinja", "varloop.json", "adapter_config.json", "hf_quant_config.json")
+
+
+def _is_stale_name(name):
+    return (derive.stale(name) or name in STALE_EXACT
+            or name.endswith(".index.json") or name.endswith(".safetensors"))
+
+
 def clean_stale(out):
     """Remove files in `out` that must not survive from an earlier model under --force: stale calibrations and
-    derived files (derive.stale), varloop.json, chat_template.jinja, adapter_config.json, *.index.json and
-    *.safetensors."""
+    derived files (derive.stale), varloop.json, chat_template.jinja, adapter_config.json, hf_quant_config.json,
+    *.index.json and *.safetensors."""
     for f in list(Path(out).iterdir()):
-        if derive.stale(f.name) or f.name in ("chat_template.jinja", "varloop.json", "adapter_config.json") \
-                or f.name.endswith(".index.json") or f.name.endswith(".safetensors"):
+        if _is_stale_name(f.name):
             shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
 
 
@@ -220,162 +240,46 @@ def pick_dtype(name, device):
     return torch.bfloat16 if device == "mps" else torch.float32
 
 
-def _swap_ascii(name):
-    return "".join(ch.swapcase() if ch.isascii() and ch.isalpha() else ch for ch in name)
-
-
-def _dir_case_insensitive_readonly(parent):
-    """Read-only fallback: probe case-insensitivity via existing entries or same-device ancestors without writing."""
-    def _probe_entries(d):
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    swapped = _swap_ascii(e.name)
-                    if swapped == e.name:
-                        continue
-                    p = d / e.name
-                    try:
-                        os.stat(p)
-                    except OSError:
-                        continue
-                    try:
-                        return os.path.samefile(p, d / swapped)
-                    except OSError:
-                        return False
-        except OSError:
-            pass
-        return None
-
-    res = _probe_entries(parent)
-    if res is not None:
-        return res
-    try:
-        dev = os.stat(parent).st_dev
-    except OSError:
-        return False
-    cur = parent
-    while cur.parent != cur:
-        try:
-            p_st = os.stat(cur.parent)
-        except OSError:
-            break
-        if p_st.st_dev != dev:
-            break
-        swapped = _swap_ascii(cur.name)
-        if swapped != cur.name:
-            try:
-                return os.path.samefile(cur, cur.parent / swapped)
-            except OSError:
-                return False
-        cur = cur.parent
-    if cur != parent:
-        res = _probe_entries(cur)
-        if res is not None:
-            return res
-    return False
-
-
-def _dir_case_insensitive(parent):
-    """Probe whether an existing directory treats ASCII filename case identically."""
-    parent = Path(parent)
-    for _ in range(16):
-        token = f".{os.getpid()}.{secrets.token_hex(8)}"
-        lo = parent / (token + "a")
-        hi = parent / (token + "A")
-        try:
-            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            continue
-        except OSError:
-            return _dir_case_insensitive_readonly(parent)
-        try:
-            os.close(fd_num)
-            try:
-                return hi.exists() and os.path.samefile(lo, hi)
-            except OSError:
-                return False
-        finally:
-            try:
-                lo.unlink()
-            except OSError:
-                pass
-    return _dir_case_insensitive_readonly(parent)
-
-
-def _ci_equal(a, b):
-    """Simple 1-to-1 case-insensitive name equality (avoids full Unicode casefold expansions like 'ß' -> 'ss')."""
-    return len(a) == len(b) and a.lower() == b.lower()
-
-
-def _split_existing(p):
-    """Split a path into (deepest existing ancestor Path, tuple of trailing non-existent path parts)."""
-    cur = Path(p)
-    rel = []
-    while True:
-        try:
-            if cur.exists():
-                return cur, tuple(reversed(rel))
-        except OSError:
-            pass
-        parent = cur.parent
-        if parent == cur:
-            return None, tuple(reversed(rel))
-        rel.append(cur.name)
-        cur = parent
-
-
-def _common_existing(ra, rb):
-    """Return (deepest common existing ancestor, tail_a, tail_b) for two resolved paths, or (None, (), ())."""
-    def _chain(p):
-        anc, rel = _split_existing(p)
-        if anc is None:
-            return []
-        chain = []
-        tail = list(rel)
-        cur = anc
-        while True:
-            chain.append((cur, tuple(tail)))
-            parent = cur.parent
-            if parent == cur:
-                break
-            tail.insert(0, cur.name)
-            cur = parent
-        return chain
-
-    chain_a = _chain(ra)
-    chain_b = _chain(rb)
-    for anc_a, tail_a in chain_a:
-        for anc_b, tail_b in chain_b:
-            try:
-                if anc_a == anc_b or os.path.samefile(anc_a, anc_b):
-                    return anc_a, tail_a, tail_b
-            except OSError:
-                continue
-    return None, (), ()
+def same_destination(a, b):
+    """Whether two paths resolve to the same destination (including symlinks, hard-link aliases, and
+    case-/normalization-insensitive aliases)."""
+    return _same_destination(a, b, ci_fn=_dir_case_insensitive, ni_fn=_dir_norm_insensitive)
 
 
 def _paths_overlap(a, b):
     """Whether two directory paths refer to the same directory or one lies inside the other, including symlinks and
-    case-insensitive filesystem aliases (even when directories or intermediate subdirectories do not exist yet)."""
-    pa, pb = Path(a), Path(b)
-    try:
-        ra, rb = pa.resolve(), pb.resolve()
-    except (OSError, RuntimeError):
-        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
-    if ra == rb or ra in rb.parents or rb in ra.parents:
-        return True
-    anc, tail_a, tail_b = _common_existing(ra, rb)
-    if anc is not None:
-        n = min(len(tail_a), len(tail_b))
-        if tail_a[:n] == tail_b[:n]:
-            return True
-        if all(_ci_equal(x, y) for x, y in zip(tail_a, tail_b)):
-            try:
-                if anc.is_dir():
-                    return _dir_case_insensitive(anc)
-            except OSError:
-                pass
-    return False
+    case-/normalization-insensitive filesystem aliases (even when directories or intermediate subdirectories do not
+    exist yet)."""
+    return _derive_paths_overlap(a, b, ci_fn=_dir_case_insensitive, ni_fn=_dir_norm_insensitive)
+
+
+def _check_labelled_collision(labelled, out, src=None):
+    """Refuse when the labelled input collides with any output file written or stale target removed by --force."""
+    heldout = out / "heldout.jsonl"
+    if same_destination(labelled, heldout):
+        raise SystemExit(f"labelled input {labelled} collides with {heldout}: copy the input elsewhere or give "
+                         "another --out")
+    if _paths_overlap(out / "lora", labelled):
+        raise SystemExit(f"labelled input {labelled} collides with {out / 'lora'}: copy the input elsewhere or give "
+                         "another --out")
+    for name in ("basal.json", "CALIBRATION.json", "finetune.json", "config.json",
+                 "generation_config.json", "model.safetensors", "model.safetensors.index.json"):
+        if same_destination(labelled, out / name):
+            raise SystemExit(f"labelled input {labelled} collides with {out / name}: copy the input elsewhere or give "
+                             "another --out")
+    if out.is_dir():
+        for f in out.iterdir():
+            if _is_stale_name(f.name) and (same_destination(labelled, f) or _paths_overlap(f, labelled)):
+                raise SystemExit(f"labelled input {labelled} collides with {f} (removed on write): copy the input "
+                                 "elsewhere or give another --out")
+    if src is not None and Path(src).is_dir():
+        for f in Path(src).iterdir():
+            if f.is_file() and not f.name.endswith(WEIGHT_SUFFIXES) and not f.name.endswith(".index.json") \
+                    and f.name not in ("basal.json", ".gitattributes", "heldout.jsonl", "adapter_config.json") \
+                    and not derive.stale(f.name):
+                if same_destination(labelled, out / f.name):
+                    raise SystemExit(f"labelled input {labelled} collides with {out / f.name}: copy the input "
+                                     "elsewhere or give another --out")
 
 
 def main(argv=None):
@@ -399,23 +303,17 @@ def main(argv=None):
     ap.add_argument("--device", default=None, choices=["cuda", "mps", "cpu"])
     ap.add_argument("--grad-checkpointing", dest="grad_ckpt", action="store_true",
                     help="less memory, about a third slower (use it on a 16 GB GPU with a model of 3B or more)")
-    ap.add_argument("--eval-max", dest="eval_max", type=int, default=200, help="held-out decisions scored before and after")
+    ap.add_argument("--eval-max", dest="eval_max", type=non_negative, default=200,
+                    help="held-out decisions scored before and after")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--force", action="store_true", help="write into a directory that is not empty")
     a = ap.parse_args(argv)
 
     out = Path(a.out).resolve()
+    if out.exists() and not out.is_dir():
+        raise SystemExit(f"--out {out}: not a directory")
     labelled = Path(a.labelled)
-    heldout = out / "heldout.jsonl"
-    try:
-        same_heldout = labelled.resolve() == heldout.resolve() or (
-            labelled.exists() and heldout.exists() and os.path.samefile(labelled, heldout)
-        )
-    except (OSError, RuntimeError):
-        same_heldout = False
-    if same_heldout:
-        raise SystemExit(f"labelled input {a.labelled} collides with {heldout}: copy the input elsewhere or give "
-                         "another --out")
+    _check_labelled_collision(labelled, out)
     meta = resolve(a.model, metadata_only=True)
     why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on") or refused(meta, a.model)
     if why:  # (from its metadata, before the weights download)
@@ -425,8 +323,7 @@ def main(argv=None):
     src = Path(resolve(a.model)).resolve()
     if _paths_overlap(out, src):
         raise SystemExit("--out and the input checkpoint must not overlap")
-    if out.exists() and not out.is_dir():
-        raise SystemExit(f"--out {out}: not a directory")
+    _check_labelled_collision(labelled, out, src)
     if out.exists() and any(out.iterdir()) and not a.force:
         raise SystemExit(f"--out {out}: not empty (--force writes into it)")
 

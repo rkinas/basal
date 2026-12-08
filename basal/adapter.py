@@ -367,6 +367,10 @@ def fuse_checkpoint(md, ad, out):
     from safetensors import safe_open
     from safetensors.torch import save_file
     md, out = Path(md), Path(out)
+    if derive.paths_overlap(out, md):
+        raise SystemExit(f"--out {out}: overlaps the source model directory {md}; choose another --out")
+    if derive.paths_overlap(out, ad.path):
+        raise SystemExit(f"--out {out}: overlaps the adapter directory {ad.path}; choose another --out")
     if why := derive.varloop_refused(md, md, "basal-fuse-adapter", LOOPED_FUSE):  # (before anything is written)
         raise SystemExit(why)
     names = _weight_names(ad, md)
@@ -495,6 +499,10 @@ def main():
         raise SystemExit(why)
     ad = read(a.adapter)
     md = resolve(a.model, a.revision)
+    if derive.paths_overlap(out, md):
+        raise SystemExit(f"--out {out}: overlaps the source model directory {md}; choose another --out")
+    if derive.paths_overlap(out, ad.path):
+        raise SystemExit(f"--out {out}: overlaps the adapter directory {ad.path}; choose another --out")
     check_space(md, out, f"--out {out}: the merged checkpoint has the size of the model's weights")
     n = fuse_checkpoint(md, ad, out)
     for f in sorted(ad.path.glob("CALIBRATION*.json")):  # fitted with this adapter

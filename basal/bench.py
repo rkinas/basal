@@ -351,6 +351,15 @@ def main():
     ap.add_argument("--mlx-forward", dest="mlx_forward", choices=["mlx-lm", "basal", "metal"], default="mlx-lm",
                     help="mlx modes: mlx-lm's forward (default), basal's own, or pure-Metal kernels (3.0.1)")
     a = ap.parse_args()
+    if a.out:
+        out_p = Path(a.out)
+        if out_p.exists() and out_p.is_dir():
+            raise SystemExit(f"basal-bench: --out {a.out}: is a directory; give a file path")
+        parent = out_p.absolute().parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if parent.exists() and not parent.is_dir():
+            raise SystemExit(f"basal-bench: --out {a.out}: {parent} is not a directory")
     a.modes = a.modes or default_modes(a.model)
     unknown = [m for m in a.modes if not mode_kind(m)]  # (before the model is resolved: a download)
     if unknown:

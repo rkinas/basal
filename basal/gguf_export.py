@@ -172,11 +172,10 @@ def systemone_template(head, mid, tail, trims=False, specials=()):
         f"{{%- for c in [{pl}] -%}}{{%- if c in q -%}}{{%- set ns.pl = true -%}}{{%- endif -%}}{{%- endfor -%}}",
         "{%- endif -%}",
         f"{{%- set codes = [{codes}] -%}}",
-        # LM Studio's /v1/decisions passes OpenAI choices as {"value", "description"} and levels as {"label",
-        # "description"}: shown as the System One request {value: description} / {label: description} would be. Its
-        # description is optional: a lone {"value"} / {"label"} is taken as one when every option has that shape and
-        # the choices are keyed "0", "1", ... as LM Studio keys them (in a System One request, an object description
-        # stays JSON, as basal-serve shows it)
+        # LM Studio's /v1/decisions passes OpenAI choices as {"value", "description"?} (keyed "0", "1", ...) and
+        # score levels as {"label", "description"?}: shown as the System One request {value: description} /
+        # {label: description} would be only when every option has that wrapper shape (otherwise, in a System One
+        # request, an object description stays JSON, as basal-serve shows it)
         f"{{%- set idx = [{', '.join(_lit(str(i)) for i in range(SYSTEMONE_MAX_OPTIONS))}] -%}}",
         "{%- for o in options -%}{%- set d = o.description -%}",
         "{%- if not (d is mapping and ((type == \"choice\" and \"value\" in d and o.key == idx[loop.index0])"
@@ -185,8 +184,7 @@ def systemone_template(head, mid, tail, trims=False, specials=()):
         "{%- endfor -%}",
         "{%- for o in options -%}",
         "{%- set d = o.description -%}{%- set k = o.key -%}{%- set keyed = type == \"choice\" -%}{%- set bare = false -%}",
-        "{%- if d is mapping and ((type == \"choice\" and \"value\" in d) or (type == \"score\" and \"label\" in d))"
-        " and ((d | length == 2 and \"description\" in d) or (d | length == 1 and ns.lm)) -%}",
+        "{%- if ns.lm -%}",
         "{%- set k = (d.value if d.value is string else d.value | tojson) if type == \"choice\" else d.label -%}",
         "{%- if \"description\" in d -%}{%- set d = d.description -%}{%- else -%}{%- set bare = true -%}{%- endif -%}",
         "{%- set keyed = true -%}",

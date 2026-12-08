@@ -19,6 +19,7 @@ import re
 import sys
 from pathlib import Path
 
+from .derive import same_destination
 from .jsonl import records
 from .tasks import units
 
@@ -257,13 +258,13 @@ def documents(inputs, skip=(), pdf=None):
     """(id, title, group, kind, text) of every document under the inputs (folders: in sorted order); skip: files to
     leave out (the tree being written, which a second build in the same folder would read as documents); a PDF gives
     one document per page (pdf_pages; pdf: its limits)."""
-    skip = {Path(x).resolve() for x in skip}
+    skip = tuple(Path(x) for x in skip)
     for inp in inputs:
         root = Path(inp)
         files = sorted(p for p in root.rglob("*") if p.is_file() and p.suffix.lower() in SUFFIXES) \
             if root.is_dir() else [root]
         for f in files:
-            if skip and f.resolve() in skip:
+            if skip and any(same_destination(f, s) for s in skip):
                 continue
             kind = SUFFIXES.get(f.suffix.lower())
             if kind is None:

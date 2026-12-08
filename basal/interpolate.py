@@ -41,7 +41,7 @@ from . import derive
 # not copied from --meta-from: .gitattributes, and what does not hold for the merged weights (derive.stale: the model
 # card, manifest and checksums describe the source checkpoint; its NVFP4 activation scales, evidence head, early-exit
 # heads and thinking adapter were measured or trained on its weights). Its calibrations are copied (derive.CALIBRATIONS)
-SKIP = {".gitattributes"}
+SKIP = {".gitattributes", "hf_quant_config.json"}
 # weight files of any format, and their indexes: the merged weights are the only ones in the output
 WEIGHT_SUFFIXES = {".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf", ".h5", ".msgpack", ".onnx"}
 WEIGHT_PREFIXES = ("model.safetensors.index", "pytorch_model", "tf_model", "flax_model", "model.onnx")
@@ -143,6 +143,22 @@ def tokenization_difference(po, pn):
     return None
 
 
+def _quantized_file(model_dir):
+    """'quantization_config' or 'hf_quant_config.json' when `model_dir` declares quantized weights, else None."""
+    d = Path(model_dir)
+    cfg = d / "config.json"
+    if cfg.is_file():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict) and "quantization_config" in data:
+            return "quantization_config"
+    if (d / "hf_quant_config.json").exists():
+        return "hf_quant_config.json"
+    return None
+
+
 def check_pair(old, new, allow_tokenizer_difference=False):
     """Refuses (SystemExit) a pair that cannot be interpolated; returns the tensor -> shard maps of both and
     tensor -> (safetensors dtype, shape) of the new checkpoint, read from the headers."""
@@ -154,9 +170,7 @@ def check_pair(old, new, allow_tokenizer_difference=False):
             raise SystemExit(f"{name} missing in {missing[0]}: cannot check that the checkpoints share an "
                              "architecture / tokenizer")
     for d in (old, new):
-        quantised = ("quantization_config" if "quantization_config" in json.loads(
-            (Path(d) / "config.json").read_text(encoding="utf-8")) else
-            "hf_quant_config.json" if (Path(d) / "hf_quant_config.json").exists() else None)  # (ModelOpt's own file)
+        quantised = _quantized_file(d)
         if quantised:
             raise SystemExit(f"{d} is quantized ({quantised}): interpolate the unquantized checkpoints and "
                              "quantize the result")
@@ -201,12 +215,17 @@ def check_pair(old, new, allow_tokenizer_difference=False):
 
 def check_meta(new, meta):
     """--meta-from a checkpoint other than the two: its config.json and tokenizer.json become the merged model's, so
-    they must describe the checkpoints' architecture and vocabulary (SystemExit otherwise, before anything is
-    written)."""
+    they must describe the checkpoints' architecture and vocabulary and be unquantized (SystemExit otherwise, before
+    anything is written)."""
+    if why := derive.modelopt_refused(meta, meta, "basal-interpolate", "interpolate"):
+        raise SystemExit(why)
+    for name in ("config.json", "tokenizer.json"):
+        if not (Path(meta) / name).is_file():
+            raise SystemExit(f"--meta-from {meta}: no {name}; the merged model takes its {name} from there")
+    if quantised := _quantized_file(meta):
+        raise SystemExit(f"--meta-from {meta} is quantized ({quantised}): copy metadata from an unquantized checkpoint")
     for name, key, what in (("config.json", config_key, "architecture"), ("tokenizer.json", tokenizer_key, "vocabulary")):
         p, q = Path(meta) / name, Path(new) / name
-        if not p.is_file():
-            raise SystemExit(f"--meta-from {meta}: no {name}; the merged model takes its {name} from there")
         if p.read_bytes() != q.read_bytes() and key(p) != key(q):
             raise SystemExit(f"--meta-from {meta}: its {name} differs from the checkpoints' (another {what}); the "
                              f"merged model would be served with it")
@@ -259,12 +278,15 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
     old, new, out = Path(old), Path(new), Path(out).resolve()  # (--out .: the staging folder went inside out)
     meta_from = Path(meta_from or new)
     for m in (old, new, meta_from):
-        if why := looped_refused(m, m):
+        if why := derive.modelopt_refused(m, m, "basal-interpolate", "interpolate") or looped_refused(m, m):
             raise SystemExit(why)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise SystemExit(f"{out} exists and is not empty; remove it or choose another --out")
+    for m in (old, new, meta_from):
+        if derive.paths_overlap(out, m):
+            raise SystemExit(f"--out {out} overlaps input checkpoint {m}; choose another --out")
     a, b, specs = check_pair(old, new, allow_tokenizer_difference)
-    if meta_from.resolve() not in (old.resolve(), new.resolve()):
+    if not (derive.same_destination(meta_from, old) or derive.same_destination(meta_from, new)):
         check_meta(new, meta_from)
     # a staging folder of this run's own, created anew (never one that exists), next to out (the same file system, so
     # the rename publishes it whole): a fixed name was removed before writing, and two runs to one --out mixed shards
@@ -293,7 +315,7 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
         for f in meta_from.rglob("*"):
             rel = f.relative_to(meta_from)
             if not f.is_file() or rel.name in SKIP or derive.stale(rel, calibrations=False) \
-                    or rel.parts[0].startswith("."):
+                    or any(p.startswith(".") for p in rel.parts):
                 continue
             if f.suffix in WEIGHT_SUFFIXES or rel.name.startswith(WEIGHT_PREFIXES):
                 continue
@@ -346,11 +368,16 @@ def main(argv=None):
     def local(m):
         return Path(m) if Path(m).exists() else Path(snapshot_download(m))
 
-    for m in (a.old, a.new):  # (from their metadata, before any weights download)
+    checks = [a.old, a.new]
+    if a.meta_from not in (None, "old", "new"):
+        checks.append(a.meta_from)
+    for m in checks:  # (from their metadata, before any weights download)
         meta = resolve(m, metadata_only=True)
         why = derive.modelopt_refused(meta, m, "basal-interpolate", "interpolate") or looped_refused(meta, m)
         if why:
             raise SystemExit(why)
+        if m == a.meta_from and (quantised := _quantized_file(meta)):
+            raise SystemExit(f"--meta-from {m} is quantized ({quantised}): copy metadata from an unquantized checkpoint")
     old, new = local(a.old), local(a.new)
     meta = {"old": old, "new": new, None: new}.get(a.meta_from) or local(a.meta_from)
     for alpha, out in zip(a.alpha, names):

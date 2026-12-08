@@ -70,10 +70,10 @@ def orders(tok, fmt, state, question, options):
     k = len(options)
     prompts = [render(tok, state, question, [options[c] for c in perm], fmt=fmt)
                for perm in (list(range(k)), list(range(k))[::-1])]
-    ids = letter_ids(tok, prompts[0], k, fmt)
-    if ids is None:
+    ids = [letter_ids(tok, p, k, fmt) for p in prompts]
+    if any(x is None for x in ids):
         raise ValueError("option codes are not single tokens for this tokenizer")
-    return tok(prompts, add_special_tokens=False).input_ids, [ids, ids]
+    return tok(prompts, add_special_tokens=False).input_ids, ids
 
 
 def build(tok, fmt, n_single, n_multi, n_long, seed=0, questions=None):
@@ -301,8 +301,13 @@ def cached_reference(path, make, sets):
     if path is not None and path.exists():
         return json.loads(path.read_text(encoding="utf-8")), True
     be = make()
-    ref = {k: regroup(flat(run_groups(be, alone(v), 1)), v) for k, v in sets.items()}
-    free(be)
+    try:
+        ref = {k: regroup(flat(run_groups(be, alone(v), 1)), v) for k, v in sets.items()}
+    finally:
+        if hasattr(be, "llm"):
+            del be.llm
+        be = None
+        free(be)
     if path is not None:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + f".{os.getpid()}.tmp")  # a kill mid-write must not leave a truncated cache
@@ -311,9 +316,9 @@ def cached_reference(path, make, sets):
     return ref, False
 
 
-def free(be):
+def free(be=None):
     from .bench import reset_memory
-    if hasattr(be, "llm"):
+    if be is not None and hasattr(be, "llm"):
         del be.llm
     del be
     gc.collect()
@@ -360,6 +365,26 @@ def cache_home():
     return Path(x) if x and os.path.isabs(x) else Path.home() / ".cache"
 
 
+def _check_alt_tokenizer(spec, w, base_model, fmt, a, qs, expected):
+    """Validate an alternate weights checkpoint's tokenizer against the exact rendered prompt token IDs and
+    option-code IDs of the evaluation items before reusing the reference inputs."""
+    from transformers import AutoTokenizer
+
+    from .engine import resolve
+    other_tok = AutoTokenizer.from_pretrained(resolve(w))
+    try:
+        got = build(other_tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
+    except (ValueError, TypeError, KeyError) as e:
+        raise SystemExit(
+            f"{spec}: the weights {w} have a different tokenizer from {base_model} ({e})"
+        ) from None
+    if got != expected:
+        raise SystemExit(
+            f"{spec}: the weights {w} have a different tokenizer from {base_model} "
+            "(rendered prompt token IDs or option-code IDs differ on the evaluation items)"
+        )
+
+
 def main(argv=None):
     import sys
     argv = sys.argv[1:] if argv is None else argv
@@ -389,6 +414,15 @@ def main(argv=None):
     ap.add_argument("--llamacpp-url", dest="llamacpp_url", default=LLAMACPP_URL)
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
+    if a.out:
+        out_p = Path(a.out)
+        if out_p.exists() and out_p.is_dir():
+            raise SystemExit(f"basal-agree: --out {a.out}: is a directory; give a file path")
+        parent = out_p.absolute().parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if parent.exists() and not parent.is_dir():
+            raise SystemExit(f"basal-agree: --out {a.out}: {parent} is not a directory")
     if a.n_single == 0 and a.n_multi == 0 and a.n_long == 0 and (not a.questions or a.n_questions == 0):
         raise SystemExit("basal-agree: nothing to check (--n-single, --n-multi and --n-long are all 0 and no --questions)")
     from transformers import AutoTokenizer
@@ -399,16 +433,18 @@ def main(argv=None):
     md = resolve(a.model)
     fmt = model_format(md)
     tok = AutoTokenizer.from_pretrained(md)
-    for spec in a.backends:
-        w = spec.partition("=")[2]
-        if w and AutoTokenizer.from_pretrained(resolve(w))(PROBE).input_ids != tok(PROBE).input_ids:
-            raise SystemExit(f"{spec}: the weights {w} have a different tokenizer from {a.model}")
     qs = []
     if a.questions:
         qs = own_questions(a.questions, fmt, a.n_questions)
     single, multi, long = build(tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
     if not (single or multi or long):
         raise SystemExit("basal-agree: nothing to check (no synthetic items and no usable --questions items)")
+    seen_w = set()
+    for spec in [a.reference, *a.backends]:
+        w = spec.partition("=")[2]
+        if w and w not in seen_w:
+            seen_w.add(w)
+            _check_alt_tokenizer(spec, w, a.model, fmt, a, qs, (single, multi, long))
     sets = {"single": single, "multi": multi, "long": long}
     gold = gold_items(qs, a.n_single)
     model, revision = model_identity(a.model, md)
@@ -424,12 +460,17 @@ def main(argv=None):
     for spec in a.backends:
         t0 = time.time()
         be = backend_factory(spec, md, a, fmt)()
-        load_s = time.time() - t0
-        t0 = time.time()
-        got = {k: run_groups(be, v, a.per_call) for k, v in sets.items()}  # per set, per group, readouts
-        run_s = time.time() - t0
-        ind = flat(run_groups(be, alone(multi), 1)) if a.independence == "on" else None
-        free(be)
+        try:
+            load_s = time.time() - t0
+            t0 = time.time()
+            got = {k: run_groups(be, v, a.per_call) for k, v in sets.items()}  # per set, per group, readouts
+            run_s = time.time() - t0
+            ind = flat(run_groups(be, alone(multi), 1)) if a.independence == "on" else None
+        finally:
+            if hasattr(be, "llm"):
+                del be.llm
+            be = None
+            free(be)
         row = dict(backend=spec, load_s=round(load_s, 1), run_s=round(run_s, 1), **score(sets, ref, got, ind, gold,
                                                                                     orders=default_orders(None, fmt)))
         row["readouts_multi"] = len(flat(ref["multi"]))

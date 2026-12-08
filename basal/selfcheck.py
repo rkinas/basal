@@ -87,9 +87,19 @@ def call(url, path, body=None, timeout=300, key=None):
 
 def uncalibrated(entry):
     """Whether a GET /v1/models entry serves raw probabilities: every temperature 1.0, the per-type ones and the
-    per-option-count ones of a format-2 calibration (as basal-calibrate checks a server)."""
+    per-option-count ones of a format-2 calibration (including a dual model's prefix calibration, as basal-calibrate
+    checks a server)."""
     temps = list((entry.get("temperature_per_prim") or {}).values())
     for per_bucket in (entry.get("temperature_per_bucket") or {}).values():
+        temps += list((per_bucket or {}).values())
+    has_prefix_temps = (
+        entry.get("prefix_temperature_per_prim") is not None
+        or entry.get("prefix_temperature_per_bucket") is not None
+    )
+    if entry.get("prefix_calibration_sha256") is not None and not has_prefix_temps:
+        return False
+    temps += list((entry.get("prefix_temperature_per_prim") or {}).values())
+    for per_bucket in (entry.get("prefix_temperature_per_bucket") or {}).values():
         temps += list((per_bucket or {}).values())
     return all(float(t) == 1.0 for t in temps)
 
@@ -113,12 +123,20 @@ def find(reference):
 
 
 def make_reference(url, out, note="", key=None):
+    out_p = Path(out)
+    if out_p.exists() and out_p.is_dir():
+        raise SystemExit(f"basal-selfcheck: --make-reference {out}: is a directory")
     info = server_info(url, key)
     if not info["uncalibrated"]:
         raise SystemExit("the reference needs raw probabilities: start the server with --no-calibration")
+    if not out_p.absolute().parent.is_dir():
+        raise SystemExit(f"basal-selfcheck: --make-reference {out}: directory {out_p.absolute().parent} does not exist")
     items = []
     for req in build_requests():
         res = call(url, "/v1/systemone", {"state": req["state"], "questions": req["questions"]}, key=key)
+        if isinstance(res, dict) and isinstance(res.get("usage"), dict) and res["usage"].get("truncated"):
+            raise SystemExit(f"basal-selfcheck: {req['id']}: the server truncated the request (usage.truncated); "
+                             "a reference needs the full prompt (increase the server's context limit)")
         ans = res.get("answers") if isinstance(res, dict) else None
         if not isinstance(ans, dict):
             raise SystemExit(f"basal-selfcheck: {req['id']}: the reply has no answers object")

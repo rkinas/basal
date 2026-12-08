@@ -34,13 +34,15 @@ request id).
 """
 import argparse
 import json
-import os
-import secrets
 import sys
 from collections import Counter, OrderedDict
-from pathlib import Path
 
 from .decision_log import has_media, request_key
+from .derive import (
+    _dir_case_insensitive,
+    _dir_norm_insensitive,
+    same_destination as _same_destination,
+)
 from .jsonl import JSONLError, records, write
 
 REASONS = {
@@ -104,6 +106,18 @@ def kept_lines(lines, serving):
     return kept, dropped
 
 
+def _json_eq(a, b):
+    """Type-preserving JSON equality: distinguishes bool, int, and float (unlike Python's True == 1), compares dicts
+    independent of key order, and compares lists in order."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_json_eq(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_json_eq(x, y) for x, y in zip(a, b))
+    return a == b
+
+
 def read_labels(path):
     """{id: (line, gold)}; a label with no id or no gold object is an error with its line; a question whose gold is
     null is not labelled; two labels of one id are merged when they agree, and a question they disagree on is left
@@ -123,7 +137,7 @@ def read_labels(path):
             continue
         first = labels[key][1]
         for q, v in gold.items():
-            if q in first and first[q] != v:
+            if q in first and not _json_eq(first[q], v):
                 conflicts.add((key, q))
             first.setdefault(q, v)
     for key, (n, gold) in labels.items():
@@ -186,7 +200,7 @@ def join(log_path, labels_path, serving="latest"):
         gold, bad = {}, {q for ident, _ in golds for i, q in conflicts if i == ident}  # (two labels of one id)
         for _, g in golds:
             for q, v in g.items():
-                if q in gold and gold[q] != v:
+                if q in gold and not _json_eq(gold[q], v):
                     bad.add(q)
                 gold.setdefault(q, v)
         clashes |= {(name, q) for q in bad}
@@ -226,166 +240,10 @@ def summary(report, out):
     return "\n".join(lines)
 
 
-def _swap_ascii(name):
-    return "".join(ch.swapcase() if ch.isascii() and ch.isalpha() else ch for ch in name)
-
-
-def _dir_case_insensitive_readonly(parent):
-    """Read-only fallback: probe case-insensitivity via existing entries or same-device ancestors without writing."""
-    def _probe_entries(d):
-        try:
-            with os.scandir(d) as it:
-                for e in it:
-                    swapped = _swap_ascii(e.name)
-                    if swapped == e.name:
-                        continue
-                    p = d / e.name
-                    try:
-                        os.stat(p)
-                    except OSError:
-                        continue
-                    try:
-                        return os.path.samefile(p, d / swapped)
-                    except OSError:
-                        return False
-        except OSError:
-            pass
-        return None
-
-    res = _probe_entries(parent)
-    if res is not None:
-        return res
-    try:
-        dev = os.stat(parent).st_dev
-    except OSError:
-        return False
-    cur = parent
-    while cur.parent != cur:
-        try:
-            p_st = os.stat(cur.parent)
-        except OSError:
-            break
-        if p_st.st_dev != dev:
-            break
-        swapped = _swap_ascii(cur.name)
-        if swapped != cur.name:
-            try:
-                return os.path.samefile(cur, cur.parent / swapped)
-            except OSError:
-                return False
-        cur = cur.parent
-    if cur != parent:
-        res = _probe_entries(cur)
-        if res is not None:
-            return res
-    return False
-
-
-def _dir_case_insensitive(parent):
-    """Probe whether an existing directory treats ASCII filename case identically."""
-    parent = Path(parent)
-    for _ in range(16):
-        token = f".{os.getpid()}.{secrets.token_hex(8)}"
-        lo = parent / (token + "a")
-        hi = parent / (token + "A")
-        try:
-            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            continue
-        except OSError:
-            return _dir_case_insensitive_readonly(parent)
-        try:
-            os.close(fd_num)
-            try:
-                return hi.exists() and os.path.samefile(lo, hi)
-            except OSError:
-                return False
-        finally:
-            try:
-                lo.unlink()
-            except OSError:
-                pass
-    return _dir_case_insensitive_readonly(parent)
-
-
-def _ci_equal(a, b):
-    """Simple 1-to-1 case-insensitive name equality (avoids full Unicode casefold expansions like 'ß' -> 'ss')."""
-    return len(a) == len(b) and a.lower() == b.lower()
-
-
-def _split_existing(p):
-    """Split a path into (deepest existing ancestor Path, tuple of trailing non-existent path parts)."""
-    cur = Path(p)
-    rel = []
-    while True:
-        try:
-            if cur.exists():
-                return cur, tuple(reversed(rel))
-        except OSError:
-            pass
-        parent = cur.parent
-        if parent == cur:
-            return None, tuple(reversed(rel))
-        rel.append(cur.name)
-        cur = parent
-
-
-def _common_existing(ra, rb):
-    """Return (deepest common existing ancestor, tail_a, tail_b) for two resolved paths, or (None, (), ())."""
-    def _chain(p):
-        anc, rel = _split_existing(p)
-        if anc is None:
-            return []
-        chain = []
-        tail = list(rel)
-        cur = anc
-        while True:
-            chain.append((cur, tuple(tail)))
-            parent = cur.parent
-            if parent == cur:
-                break
-            tail.insert(0, cur.name)
-            cur = parent
-        return chain
-
-    chain_a = _chain(ra)
-    chain_b = _chain(rb)
-    for anc_a, tail_a in chain_a:
-        for anc_b, tail_b in chain_b:
-            try:
-                if anc_a == anc_b or os.path.samefile(anc_a, anc_b):
-                    return anc_a, tail_a, tail_b
-            except OSError:
-                continue
-    return None, (), ()
-
-
 def same_destination(a, b):
-    """Whether two paths resolve to the same file (including symlinks, hard-link aliases, and case-insensitive
-    directory aliases even when files or intermediate subdirectories do not exist yet)."""
-    pa, pb = Path(a), Path(b)
-    try:
-        ra, rb = pa.resolve(), pb.resolve()
-    except (OSError, RuntimeError):
-        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
-    if ra == rb:
-        return True
-    try:
-        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
-            return True
-    except OSError:
-        pass
-    anc, tail_a, tail_b = _common_existing(ra, rb)
-    if anc is not None:
-        if tail_a == tail_b:
-            return True
-        if len(tail_a) == len(tail_b) and all(_ci_equal(x, y) for x, y in zip(tail_a, tail_b)):
-            try:
-                if anc.is_dir():
-                    return _dir_case_insensitive(anc)
-            except OSError:
-                pass
-    return False
+    """Whether two paths resolve to the same file (including symlinks, hard-link aliases, and case-/normalization-
+    insensitive directory aliases even when files or intermediate subdirectories do not exist yet)."""
+    return _same_destination(a, b, ci_fn=_dir_case_insensitive, ni_fn=_dir_norm_insensitive)
 
 
 def check_destinations(inputs, outputs):

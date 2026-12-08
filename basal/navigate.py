@@ -46,6 +46,7 @@ import time
 from pathlib import Path
 
 from .cli import add_api_key
+from .derive import same_destination
 from .jsonl import JSONLError, records, write
 from .prompt import lang_of
 from .rank import chunks
@@ -524,9 +525,12 @@ def _tree(path):
 
 
 def _out_folder(path, cmd):
-    """-o / --out before the work (a build, a calibration's requests): SystemExit when its folder does not exist, so
-    the work is not lost at the final write."""
-    folder = Path(path).absolute().parent
+    """-o / --out before the work (a build, a calibration's requests): SystemExit when -o is an existing directory or
+    its folder does not exist, so the work is not lost at the final write."""
+    p = Path(path)
+    if p.exists() and p.is_dir():
+        raise SystemExit(f"basal-navigate {cmd}: -o {path}: is a directory; give a file path")
+    folder = p.absolute().parent
     if not folder.is_dir():
         raise SystemExit(f"basal-navigate {cmd}: -o {path}: the folder {folder} does not exist: create it first, or "
                          "give another path")
@@ -601,6 +605,12 @@ def _calibrate(a):
     if a.chunk < 0:
         raise SystemExit(f"basal-navigate calibrate: --chunk must be at least 0, not {a.chunk}")
     _out_folder(a.out, "calibrate")
+    for what, src in (("the tree file", a.tree), ("the labels file", a.labels)):
+        if same_destination(a.out, src):
+            raise SystemExit(f"basal-navigate calibrate: -o {a.out} points to {what} {src}: give another output path")
+    if a.levels and a.levels.startswith("@") and same_destination(a.out, a.levels[1:]):
+        raise SystemExit(f"basal-navigate calibrate: -o {a.out} points to --levels file {a.levels[1:]}: give another "
+                         "output path")
     tree = _tree(a.tree)
     settings = {"style": a.style, "lang": a.lang, "chunk": a.chunk, "order": a.order}
     try:
@@ -636,6 +646,9 @@ def main(argv=None):
     if a.cmd == "build":
         from .navtree import build
         _out_folder(a.out, "build")
+        for inp in a.inputs:
+            if same_destination(a.out, inp):
+                raise SystemExit(f"basal-navigate build: -o {a.out} points to input {inp}: give another output path")
         if a.max_chars < 0 or a.min_chars < 0:
             raise SystemExit("basal-navigate build: --max-chars and --min-chars: 0 (off) or more characters")
         for flag, v in (("--split-long", a.split_long), ("--clusters", a.clusters), ("--max-children", a.max_children)):

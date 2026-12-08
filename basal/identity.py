@@ -135,6 +135,15 @@ def main(argv=None):
                     help="Gemma 4 models: the attention kernel of the engine under test (basal-serve --gemma-attn)")
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
+    if a.out:
+        out_p = Path(a.out)
+        if out_p.exists() and out_p.is_dir():
+            raise SystemExit(f"basal-identity: --out {a.out}: is a directory; give a file path")
+        parent = out_p.absolute().parent
+        while not parent.exists() and parent != parent.parent:
+            parent = parent.parent
+        if parent.exists() and not parent.is_dir():
+            raise SystemExit(f"basal-identity: --out {a.out}: {parent} is not a directory")
     if a.n_single == 0 and a.n_multi == 0 and a.n_long == 0 and (not a.questions or a.n_questions == 0):
         raise SystemExit("basal-identity: nothing to check (--n-single, --n-multi and --n-long are all 0 and no "
                          "--questions)")

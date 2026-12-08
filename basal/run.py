@@ -606,6 +606,10 @@ async def locked_run(a, transport, files):
             except ValueError as e:  # a NaN or an infinity (another server's answer): no JSON line, so an error line
                 r = failed(finite(r.get("id")), f"the answer cannot be written as JSON: {e}")
                 line = dumps(r)
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError:  # lone surrogate in id / answer text: escape as \uXXXX so UTF-8 write succeeds
+                line = dumps(r, ensure_ascii=True)
             f.write(line + "\n")
             count(r)
 

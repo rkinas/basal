@@ -28,7 +28,11 @@ The single readers these tools share live beside: adapter.read (LoRA files in an
 gemma4_graph.load_nvfp4_amax (NVFP4_AMAX.json, wrapped or plain).
 """
 import json
+import os
 import re
+import secrets
+import sys
+import unicodedata
 from fnmatch import fnmatch
 from pathlib import Path, PurePath
 
@@ -115,3 +119,302 @@ def modelopt_refused(model_dir, given, tool, doing):
     return (f"{tool}: {given} is a ModelOpt {algo} checkpoint: its {algo} weights keep their scales in tensors of their "
             f"own, which {tool} does not apply, so it would {doing} the {algo} values as if they were the weights. "
             f"Use its bf16 model{f' ({base})' if base else ''} instead")
+
+
+def _swap_ascii(name):
+    return "".join(ch.swapcase() if ch.isascii() and ch.isalpha() else ch for ch in name)
+
+
+def _dir_case_insensitive_readonly(parent):
+    """Read-only fallback: probe case-insensitivity via existing entries or same-device ancestors without writing."""
+    def _probe_entries(d):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    swapped = _swap_ascii(e.name)
+                    if swapped == e.name:
+                        continue
+                    p = d / e.name
+                    try:
+                        os.stat(p)
+                    except OSError:
+                        continue
+                    try:
+                        return os.path.samefile(p, d / swapped)
+                    except OSError:
+                        return False
+        except OSError:
+            pass
+        return None
+
+    res = _probe_entries(parent)
+    if res is not None:
+        return res
+    try:
+        dev = os.stat(parent).st_dev
+    except OSError:
+        return False
+    cur = parent
+    while cur.parent != cur:
+        try:
+            p_st = os.stat(cur.parent)
+        except OSError:
+            break
+        if p_st.st_dev != dev:
+            break
+        swapped = _swap_ascii(cur.name)
+        if swapped != cur.name:
+            try:
+                return os.path.samefile(cur, cur.parent / swapped)
+            except OSError:
+                return False
+        cur = cur.parent
+    if cur != parent:
+        res = _probe_entries(cur)
+        if res is not None:
+            return res
+    return False
+
+
+def _dir_case_insensitive(parent):
+    """Probe whether an existing directory treats ASCII filename case identically."""
+    parent = Path(parent)
+    for _ in range(16):
+        token = f".{os.getpid()}.{secrets.token_hex(8)}"
+        lo = parent / (token + "a")
+        hi = parent / (token + "A")
+        try:
+            fd_num = os.open(lo, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return _dir_case_insensitive_readonly(parent)
+        try:
+            os.close(fd_num)
+            try:
+                return hi.exists() and os.path.samefile(lo, hi)
+            except OSError:
+                return False
+        finally:
+            try:
+                lo.unlink()
+            except OSError:
+                pass
+    return _dir_case_insensitive_readonly(parent)
+
+
+def _norm_alt(name):
+    """Return the alternate NFC/NFD spelling of `name` when they differ, else None."""
+    nfc = unicodedata.normalize("NFC", name)
+    nfd = unicodedata.normalize("NFD", name)
+    if nfc == nfd:
+        return None
+    return nfd if name != nfd else nfc
+
+
+def _dir_norm_insensitive_readonly(parent):
+    """Read-only fallback: probe NFC/NFD equivalence via existing entries or same-device ancestors without writing,
+    falling back to macOS platform default when no decomposable name is present."""
+    def _probe_entries(d):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    alt = _norm_alt(e.name)
+                    if alt is None:
+                        continue
+                    p = d / e.name
+                    try:
+                        os.stat(p)
+                    except OSError:
+                        continue
+                    try:
+                        return os.path.samefile(p, d / alt)
+                    except OSError:
+                        return False
+        except OSError:
+            pass
+        return None
+
+    res = _probe_entries(parent)
+    if res is not None:
+        return res
+    try:
+        dev = os.stat(parent).st_dev
+    except OSError:
+        return sys.platform == "darwin"
+    cur = parent
+    while cur.parent != cur:
+        try:
+            p_st = os.stat(cur.parent)
+        except OSError:
+            break
+        if p_st.st_dev != dev:
+            break
+        alt = _norm_alt(cur.name)
+        if alt is not None:
+            try:
+                return os.path.samefile(cur, cur.parent / alt)
+            except OSError:
+                return False
+        cur = cur.parent
+    if cur != parent:
+        res = _probe_entries(cur)
+        if res is not None:
+            return res
+    return sys.platform == "darwin"
+
+
+def _dir_norm_insensitive(parent):
+    """Probe whether an existing directory treats Unicode NFC and NFD filenames identically (e.g. macOS APFS/HFS+)."""
+    parent = Path(parent)
+    for _ in range(16):
+        token = f".{os.getpid()}.{secrets.token_hex(8)}"
+        nfc = parent / (token + "\u00e9")
+        nfd = parent / (token + "e\u0301")
+        try:
+            fd_num = os.open(nfc, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return _dir_norm_insensitive_readonly(parent)
+        try:
+            os.close(fd_num)
+            try:
+                return nfd.exists() and os.path.samefile(nfc, nfd)
+            except OSError:
+                return False
+        finally:
+            try:
+                nfc.unlink()
+            except OSError:
+                pass
+    return _dir_norm_insensitive_readonly(parent)
+
+
+def _name_equal(a, b, ci, ni):
+    """Filename equality under case-insensitivity (`ci`) and Unicode NFC/NFD normalization-insensitivity (`ni`).
+    Uses NFC normalization for canonical equivalence and 1-to-1 `.lower()` (preserving distinct lengths like 'ß' vs 'ss')."""
+    if ni:
+        a = unicodedata.normalize("NFC", a)
+        b = unicodedata.normalize("NFC", b)
+    if ci:
+        return len(a) == len(b) and a.lower() == b.lower()
+    return a == b
+
+
+def _split_existing(p):
+    """Split a path into (deepest existing ancestor Path, tuple of trailing non-existent path parts)."""
+    cur = Path(p)
+    rel = []
+    while True:
+        try:
+            if cur.exists():
+                return cur, tuple(reversed(rel))
+        except OSError:
+            pass
+        parent = cur.parent
+        if parent == cur:
+            return None, tuple(reversed(rel))
+        rel.append(cur.name)
+        cur = parent
+
+
+def _common_existing(ra, rb):
+    """Return (deepest common existing ancestor, tail_a, tail_b) for two resolved paths, or (None, (), ())."""
+    def _chain(p):
+        anc, rel = _split_existing(p)
+        if anc is None:
+            return []
+        chain = []
+        tail = list(rel)
+        cur = anc
+        while True:
+            chain.append((cur, tuple(tail)))
+            parent = cur.parent
+            if parent == cur:
+                break
+            tail.insert(0, cur.name)
+            cur = parent
+        return chain
+
+    chain_a = _chain(ra)
+    chain_b = _chain(rb)
+    for anc_a, tail_a in chain_a:
+        for anc_b, tail_b in chain_b:
+            try:
+                if anc_a == anc_b or os.path.samefile(anc_a, anc_b):
+                    return anc_a, tail_a, tail_b
+            except OSError:
+                continue
+    return None, (), ()
+
+
+def _tails_match(anc, pairs, ci_fn=None, ni_fn=None):
+    """Check whether path-part pairs match under `anc`'s case and Unicode normalization semantics."""
+    if all(_name_equal(x, y, False, False) for x, y in pairs):
+        return True
+    if not all(_name_equal(x, y, True, True) for x, y in pairs):
+        return False
+    try:
+        if not anc.is_dir():
+            return False
+    except OSError:
+        return False
+    ci_only = all(_name_equal(x, y, True, False) for x, y in pairs)
+    ni_only = all(_name_equal(x, y, False, True) for x, y in pairs)
+    if ci_only:
+        if (ci_fn or _dir_case_insensitive)(anc):
+            return True
+        return ni_only and bool((ni_fn or _dir_norm_insensitive)(anc))
+    if ni_only:
+        return bool((ni_fn or _dir_norm_insensitive)(anc))
+    return bool((ci_fn or _dir_case_insensitive)(anc)) and bool((ni_fn or _dir_norm_insensitive)(anc))
+
+
+def same_destination(a, b, *, ci_fn=None, ni_fn=None):
+    """Whether two paths resolve to the same destination (including symlinks, hard-link aliases, and
+    case-/normalization-insensitive directory aliases even when files or intermediate subdirectories do not exist yet)."""
+    pa, pb = Path(a), Path(b)
+    try:
+        ra, rb = pa.resolve(), pb.resolve()
+    except (OSError, RuntimeError):
+        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
+    if ra == rb:
+        return True
+    try:
+        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
+            return True
+    except OSError:
+        pass
+    anc, tail_a, tail_b = _common_existing(ra, rb)
+    if anc is not None:
+        if tail_a == tail_b:
+            return True
+        if len(tail_a) == len(tail_b):
+            return _tails_match(anc, list(zip(tail_a, tail_b)), ci_fn=ci_fn, ni_fn=ni_fn)
+    return False
+
+
+def paths_overlap(a, b, *, ci_fn=None, ni_fn=None):
+    """Whether two paths refer to the same destination or one lies inside the other, including symlinks, hard links,
+    and case-/normalization-insensitive filesystem aliases (even when paths or intermediate subdirectories do not exist
+    yet)."""
+    pa, pb = Path(a), Path(b)
+    try:
+        ra, rb = pa.resolve(), pb.resolve()
+    except (OSError, RuntimeError):
+        ra, rb = Path(os.path.abspath(pa)), Path(os.path.abspath(pb))
+    if ra == rb or ra in rb.parents or rb in ra.parents:
+        return True
+    try:
+        if pa.exists() and pb.exists() and os.path.samefile(pa, pb):
+            return True
+    except OSError:
+        pass
+    anc, tail_a, tail_b = _common_existing(ra, rb)
+    if anc is not None:
+        n = min(len(tail_a), len(tail_b))
+        if tail_a[:n] == tail_b[:n]:
+            return True
+        return _tails_match(anc, list(zip(tail_a, tail_b)), ci_fn=ci_fn, ni_fn=ni_fn)
+    return False
