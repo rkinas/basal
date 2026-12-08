@@ -27,11 +27,13 @@ def linear(x, w, b=None):
 
 
 def swiglu(x, wg, bg, wu, bu):
-    """silu(x @ wg + bg) * (x @ wu + bu); biases are added before the activation (Llama mlp_bias)."""
+    """silu(x @ wg + bg) * (x @ wu + bu); biases are added before the activation (Llama mlp_bias). Rounds gate, up, and
+    silu(gate) to x.dtype before multiplying, matching transformers' LlamaMLP."""
     prec = dot_precision(x.dtype)
-    g = jnp.dot(x, wg, preferred_element_type=jnp.float32, precision=prec) + bg.astype(jnp.float32)
-    u = jnp.dot(x, wu, preferred_element_type=jnp.float32, precision=prec) + bu.astype(jnp.float32)
-    return (g * jax.nn.sigmoid(g) * u).astype(x.dtype)
+    g = (jnp.dot(x, wg, preferred_element_type=jnp.float32, precision=prec) + bg.astype(jnp.float32)).astype(x.dtype)
+    u = (jnp.dot(x, wu, preferred_element_type=jnp.float32, precision=prec) + bu.astype(jnp.float32)).astype(x.dtype)
+    g32 = g.astype(jnp.float32)
+    return ((g32 * jax.nn.sigmoid(g32)).astype(x.dtype) * u).astype(x.dtype)
 
 
 def rope_cache(n, head_dim, theta):

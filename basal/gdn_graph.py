@@ -659,15 +659,12 @@ def _linr(x, w):
         return x.new_empty((*shape[:-1], q.shape[0]))
     sx = x2.float().abs().amax(-1, keepdim=True).clamp(min=1e-12) / FP8_MAX
     xq = (x2.float() / sx).clamp(-FP8_MAX, FP8_MAX).to(E4M3)
-    if x.is_cuda:
+    if x.is_cuda and dt == torch.bfloat16:
         m = xq.shape[0]
         if m % 16:
             xq = F.pad(xq.view(torch.uint8), (0, 0, 0, -m % 16)).view(E4M3)
             sx = F.pad(sx, (0, 0, 0, -m % 16), value=1.0)
-        mm_dt = torch.bfloat16 if dt != torch.bfloat16 else dt
-        y = torch._scaled_mm(xq, q.t(), scale_a=sx, scale_b=sw, out_dtype=mm_dt, use_fast_accum=FP8_FAST_ACCUM[0])[:m]
-        if mm_dt != dt:
-            y = y.to(dt)
+        y = torch._scaled_mm(xq, q.t(), scale_a=sx, scale_b=sw, out_dtype=dt, use_fast_accum=FP8_FAST_ACCUM[0])[:m]
     else:
         y = ((xq.float() * sx) @ (q.float() * sw.t()).t()).to(dt)
     return y.reshape(*shape[:-1], q.shape[0])

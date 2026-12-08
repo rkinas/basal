@@ -546,7 +546,8 @@ def test_cuda_rowfp8_and_lossless_merged_fp8_biased_fp16_no_premature_overflow(m
     assert torch.isfinite(got_lg_plain).all(), f"_linear_mfp8_q overflowed: {got_lg_plain[0, :4]}"
     assert torch.equal(got_lg_plain, ref_vk)
 
-    assert len(calls) == 3 and all(c["out_dtype"] == torch.bfloat16 and not c["has_bias"] for c in calls)
+    # Non-BF16 float16 uses exact FP32 product + bias epilogue rather than narrowing through BF16 _scaled_mm
+    assert calls == []
 
 
 # ---------------------------------------------------------------------------

@@ -404,16 +404,17 @@ def test_r5_krn_03__rowfp8_mm_cuda_m0_and_out_dtypes(monkeypatch, out_dtype, wit
     assert tuple(y0.shape) == (0, N) and y0.dtype == out_dtype
     assert calls == []
 
-    # Non-empty m_orig with float32 / float16 must run _scaled_mm in bf16 without bias, then cast + add bias
+    # Non-empty m_orig: bfloat16 uses _scaled_mm; float16/float32 uses exact FP32 matmul + bias epilogue
     q = _FakeCudaTensor(torch.ones(16, K, dtype=torch.float8_e4m3fn))
     s = _FakeCudaTensor(torch.ones(16, 1, dtype=torch.float32))
     y = vk.rowfp8_mm(q, s, w_q, w_s, bias, out_dtype, 5, (5, N))
     assert tuple(y.shape) == (5, N) and y.dtype == out_dtype
     expected = torch.full((5, N), 16.5 if with_bias else 16.0, dtype=out_dtype)
     torch.testing.assert_close(torch.Tensor._make_subclass(torch.Tensor, y), expected)
-    assert len(calls) == 1 and calls[0]["out_dtype"] == torch.bfloat16
-    if out_dtype != torch.bfloat16:
-        assert not calls[0]["has_bias"]
+    if out_dtype == torch.bfloat16:
+        assert len(calls) == 1 and calls[0]["out_dtype"] == torch.bfloat16
+    else:
+        assert calls == []
 
 
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float16, torch.float32])
@@ -435,11 +436,14 @@ def test_r5_krn_03__gdn_linr_m0_and_cuda_out_dtypes(monkeypatch, dt):
     assert tuple(y0_cuda.shape) == (0, N) and y0_cuda.dtype == dt
     assert calls == []
 
-    # Mocked CUDA non-empty
+    # Mocked CUDA non-empty: bfloat16 uses _scaled_mm; float16/float32 uses exact FP32 matmul
     x = _FakeCudaTensor(torch.ones(3, K, dtype=dt))
     y = gdn_graph._linr(x, w_cuda)
     assert tuple(y.shape) == (3, N) and y.dtype == dt
-    assert len(calls) == 1 and calls[0]["out_dtype"] == torch.bfloat16
+    if dt == torch.bfloat16:
+        assert len(calls) == 1 and calls[0]["out_dtype"] == torch.bfloat16
+    else:
+        assert calls == []
 
 
 @pytest.mark.parametrize("dt", [torch.bfloat16, torch.float32])

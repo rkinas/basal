@@ -1264,9 +1264,8 @@ def _attention_lse(q, k, v, scale, mask=None):
     if mask is None:
         o, lse = flash(q.reshape(B, k.shape[1], r * S, d), k, v, scale=scale)
         return o.reshape(B, H, S, d), lse.reshape(B, H, S)
-    # finfo.min, not -inf: on a row of -inf only the kernel returns lse 0 instead of -inf (_block_plan gives every row
-    # a key, so this is a guard)
-    add = torch.zeros(mask.shape, dtype=q.dtype, device=q.device).masked_fill(~mask, torch.finfo(q.dtype).min)
+    # -inf so large FP16 scores cannot overwhelm a finite mask floor (_block_plan ensures every row sees at least one key)
+    add = torch.zeros(mask.shape, dtype=q.dtype, device=q.device).masked_fill(~mask, float("-inf"))
     if r > 1:
         k, v = k.repeat_interleave(r, 1), v.repeat_interleave(r, 1)
     return flash(q, k, v, attn_mask=add, scale=scale)
@@ -1774,10 +1773,14 @@ def kv_dequant(e, bits, keys):
         q = torch.stack([q & 15, q >> 4], -1).flatten()
     if keys:
         Tp = T + (-T % KV_GROUP)
-        x = q.view(H, Tp // KV_GROUP, KV_GROUP, D).float() * step.float() + lo.float()
-        return x.view(H, Tp, D)[:, :T].to(dtype).contiguous()
-    G = KV_GROUP_D if D % KV_GROUP_D == 0 else D
-    return (q.view(H, T, D // G, G).float() * step.float() + lo.float()).view(H, T, D).to(dtype)
+        x = (q.view(H, Tp // KV_GROUP, KV_GROUP, D).float() * step.float() + lo.float()).view(H, Tp, D)[:, :T]
+    else:
+        G = KV_GROUP_D if D % KV_GROUP_D == 0 else D
+        x = (q.view(H, T, D // G, G).float() * step.float() + lo.float()).view(H, T, D)
+    if dtype.is_floating_point:
+        lim = torch.finfo(dtype).max
+        x = x.clamp(-lim, lim)
+    return x.to(dtype).contiguous() if keys else x.to(dtype)
 
 
 class GraphOptions(NamedTuple):
@@ -3951,7 +3954,7 @@ class GraphBackend(EagerBackend):
         allow &= torch.ones(L, L, dtype=torch.bool, device=seg.device).tril()[None]
         allow |= torch.eye(L, dtype=torch.bool, device=seg.device)[None]
         dt = next(self.model.parameters()).dtype
-        return torch.where(allow, 0.0, torch.finfo(dt).min).to(dt)[:, None]
+        return torch.where(allow, 0.0, float("-inf")).to(dt)[:, None]
 
     @staticmethod
     def _pack(toks, cut=None):
@@ -4398,7 +4401,7 @@ class GraphBackend(EagerBackend):
             m2 = self._mask_from_seg(self._to_dev(seg2), par2)                             # [B, 1, S, S]
             Pr = self._to_dev(torch.tensor(P + [0] * (B - b)))
             root = Pr[:, None] > torch.arange(L, device=self.dev)[None]                     # [B, L]
-            pre = torch.where(root, 0.0, torch.finfo(m2.dtype).min).to(m2.dtype)[:, None, None].expand(B, 1, S, L)
+            pre = torch.where(root, 0.0, float("-inf")).to(m2.dtype)[:, None, None].expand(B, 1, S, L)
             if graph is None and self.gemma is not None:
                 h2, sel = self._gemma_suffix(ids2, torch.cat([pre, m2], -1), pos2, kv, sel, B)
             elif graph is None:
@@ -6213,18 +6216,21 @@ class MLXBackend(Capable):
         memo = self.__dict__.setdefault("_qmm_rows", {})
         if key not in memo:
             n = self.PROBE_ROWS
-            xs = mx.random.normal((n, x.shape[-1]), key=mx.random.key(0)).astype(x.dtype)
-            ref = f(xs)
-            mx.eval(ref)
+            xs = [mx.random.normal((n, x.shape[-1]), key=mx.random.key(k)).astype(x.dtype) for k in range(3)]
+            refs = [f(z) for z in xs]
+            mx.eval(*refs)
 
             def same(r):
-                return bool(mx.array_equal(f(xs[:r]), ref[:r]).item())
+                return all(bool(mx.array_equal(f(z[:r]), ref[:r]).item()) for z, ref in zip(xs, refs))
             lo, hi = 1, n
             while lo < hi:
                 mid = (lo + hi) // 2
                 lo, hi = (lo, mid) if same(mid) else (mid + 1, hi)
-            memo[key] = lo if all(same(r) for r in {lo + 1, lo + 31, lo + 32, 2 * lo, (lo + n) // 2} if r <= n) \
-                else None
+            if lo >= n:
+                memo[key] = None
+            else:
+                checks = sorted(set(range(lo + 1, min(n, lo + 64) + 1)) | {r for r in (2 * lo, (lo + n) // 2) if r < n})
+                memo[key] = lo if all(same(r) for r in checks) else None
         return memo[key]
 
     def _keys_padded(self, sdpa, q, k, v, mask, pad, kw):

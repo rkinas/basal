@@ -1226,21 +1226,12 @@ def rowfp8_mm(q: torch.Tensor, s: torch.Tensor, w_q: torch.Tensor, w_s: torch.Te
     other engines' FP8 GEMMs."""
     if m_orig == 0:
         return torch.empty(out_shape, dtype=out_dtype, device=q.device)
-    if q.is_cuda:
+    if q.is_cuda and out_dtype == torch.bfloat16:
         from .engine import FP8_FAST_ACCUM
-        if out_dtype != torch.bfloat16:
-            y = torch._scaled_mm(
-                q, w_q.t(), scale_a=s, scale_b=w_s,
-                bias=None, out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig]
-            if bias is not None:
-                y = (y.float() + bias.float()).to(out_dtype)
-            else:
-                y = y.to(out_dtype)
-        else:
-            y = torch._scaled_mm(
-                q, w_q.t(), scale_a=s, scale_b=w_s,
-                bias=None if bias is None else bias.to(out_dtype),
-                out_dtype=out_dtype, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig]
+        y = torch._scaled_mm(
+            q, w_q.t(), scale_a=s, scale_b=w_s,
+            bias=None if bias is None else bias.to(out_dtype),
+            out_dtype=out_dtype, use_fast_accum=FP8_FAST_ACCUM[0])[:m_orig]
         return y.reshape(out_shape)
     y = (q[:m_orig].float() * s[:m_orig]) @ (w_q.float() * w_s.t()).t()
     if bias is not None:

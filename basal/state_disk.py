@@ -746,7 +746,7 @@ class DiskTier:
             if key in self.entries:  # on disk already (a file's content is a function of its key)
                 self.entries.move_to_end(key)
                 if replaces is not None and replaces != key:
-                    self._forget(replaces)
+                    self._delete(replaces)
                 return True
             self.cancelled.discard(key)
             if key in self.pending:  # (the file it replaces goes once this one is written: a failed write keeps it)
@@ -910,7 +910,7 @@ class DiskTier:
             if key in self.trash:  # (its earlier file, forgotten before this one was stored: the name holds this one)
                 self.trash = [k for k in self.trash if k != key]
             for r in sorted({replaces, *also} - {None, key}):
-                self._forget(r)
+                self._delete(r)
             self._add(key, written, tokens, self.blocksfn(tokens))
             self.writes += 1
             self._evict()
@@ -1092,6 +1092,8 @@ class DiskTier:
             with self.lock:
                 while self._reads > 0:
                     self._cond.wait()
+            self._tidy()
+            with self.lock:
                 self._close_fds()
                 self.arena = None
                 self.keyfn = self.blocksfn = self.check = None

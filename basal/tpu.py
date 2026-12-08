@@ -76,7 +76,9 @@ def model_config(model_dir):
                   if v is not None), 10000.0)
     return dict(layers=cfg["num_hidden_layers"], hidden=cfg["hidden_size"], ffn=cfg["intermediate_size"], heads=nh,
                 kv_heads=n_kv, head_dim=hd, eps=eps, theta=float(theta),
-                max_pos=cfg.get("max_position_embeddings"))
+                max_pos=cfg.get("max_position_embeddings"),
+                attention_bias=bool(cfg.get("attention_bias", False)),
+                mlp_bias=bool(cfg.get("mlp_bias", False)))
 
 
 def stack_params(w, c, dtype="bfloat16"):
@@ -93,11 +95,14 @@ def stack_params(w, c, dtype="bfloat16"):
                   wg=(H, F), bg=(F,), wu=(H, F), bu=(F,), wd=(F, H), bd=(H,))
     lay = {k: np.zeros((L, *s), dt) for k, s in shapes.items()}
 
+    attn_bias = bool(c.get("attention_bias", False))
+    mlp_bias = bool(c.get("mlp_bias", False))
+
     def get(name):
         return np.asarray(w[name]).astype(dt)
 
-    def bias(name, out, sl=slice(None)):
-        if name in w:
+    def bias(name, out, enabled, sl=slice(None)):
+        if enabled and name in w:
             out[sl] = get(name)
 
     def fill(i):
@@ -105,12 +110,12 @@ def stack_params(w, c, dtype="bfloat16"):
         lay["ln1"][i], lay["ln2"][i] = get(f"{p}.input_layernorm.weight"), get(f"{p}.post_attention_layernorm.weight")
         for name, sl in (("q", slice(0, Q)), ("k", slice(Q, Q + KV)), ("v", slice(Q + KV, None))):
             lay["wqkv"][i, :, sl] = get(f"{p}.self_attn.{name}_proj.weight").T
-            bias(f"{p}.self_attn.{name}_proj.bias", lay["bqkv"][i], sl)
+            bias(f"{p}.self_attn.{name}_proj.bias", lay["bqkv"][i], attn_bias, sl)
         lay["wo"][i] = get(f"{p}.self_attn.o_proj.weight").T
-        bias(f"{p}.self_attn.o_proj.bias", lay["bo"][i])
+        bias(f"{p}.self_attn.o_proj.bias", lay["bo"][i], attn_bias)
         for name, wk, bk in (("gate", "wg", "bg"), ("up", "wu", "bu"), ("down", "wd", "bd")):
             lay[wk][i] = get(f"{p}.mlp.{name}_proj.weight").T
-            bias(f"{p}.mlp.{name}_proj.bias", lay[bk][i])
+            bias(f"{p}.mlp.{name}_proj.bias", lay[bk][i], mlp_bias)
 
     with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as ex:  # numpy copies release the GIL: ~5x faster load
         list(ex.map(fill, range(L)))

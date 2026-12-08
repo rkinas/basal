@@ -156,18 +156,13 @@ def _linear_mfp8_q(q2, w, ws_col, xs, b, dt, shape, fast_accum):
     m = q2.shape[0]
     if m == 0:
         return q2.new_empty((*shape[:-1], w.shape[0]), dtype=dt)
-    if q2.is_cuda:
+    if q2.is_cuda and dt == torch.bfloat16:
         if m % 16:
             q2 = F.pad(q2.view(torch.uint8), (0, 0, 0, -m % 16)).view(torch.float8_e4m3fn)
         sa = xs.reshape(1, 1).expand(q2.shape[0], 1).contiguous()
-        if dt == torch.bfloat16:
-            y = torch._scaled_mm(q2, w.t(), scale_a=sa, scale_b=ws_col,
-                                 bias=None if b is None else b.to(dt), out_dtype=dt,
-                                 use_fast_accum=fast_accum)[:m]
-        else:
-            y = torch._scaled_mm(q2, w.t(), scale_a=sa, scale_b=ws_col,
-                                 out_dtype=torch.bfloat16, use_fast_accum=fast_accum)[:m]
-            y = (y.float() + b.float()).to(dt) if b is not None else y.to(dt)
+        y = torch._scaled_mm(q2, w.t(), scale_a=sa, scale_b=ws_col,
+                             bias=None if b is None else b.to(dt), out_dtype=dt,
+                             use_fast_accum=fast_accum)[:m]
     else:
         y = (q2.float() * xs) @ (w.float() * ws_col.t()).t()
         y = (y if b is None else y + b.float()).to(dt)

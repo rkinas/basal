@@ -267,7 +267,7 @@ if HAS_TRITON:
             acc += tl.dot(x_hi, tl.trans(w_hi_t))
 
         out_ptrs = Out_ptr + rows[:, None] * stride_om + cols[None, :] * stride_on
-        tl.store(out_ptrs, acc.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
+        tl.store(out_ptrs, acc.to(Out_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
 
     @triton.jit
     def _u1_w4a16_skinny_kernel(
@@ -318,7 +318,7 @@ if HAS_TRITON:
             w_hi = (((b_u8 >> 4).to(tl.float32) - 8.0) * sc).to(tl.bfloat16).to(tl.float32)
             acc += tl.sum(w_lo * x_lo[None, :] + w_hi * x_hi[None, :], axis=1)
 
-        tl.store(Out_ptr + pid_m * stride_om + cols * stride_on, acc.to(tl.bfloat16), mask=mask_n)
+        tl.store(Out_ptr + pid_m * stride_om + cols * stride_on, acc.to(Out_ptr.dtype.element_ty), mask=mask_n)
 
 
 def u1_had16_w4a16_linear(
@@ -351,7 +351,8 @@ def u1_had16_w4a16_linear(
     x_lo = x_rot[:, :, 0, :].reshape(m, kp).contiguous()
     x_hi = x_rot[:, :, 1, :].reshape(m, kp).contiguous()
 
-    out = torch.empty((m, n), device=x.device, dtype=torch.bfloat16)
+    out_dt = torch.float32 if bias is not None else x.dtype
+    out = torch.empty((m, n), device=x.device, dtype=out_dt)
 
     if m <= 8:
         BLOCK_N = 128
@@ -384,8 +385,8 @@ def u1_had16_w4a16_linear(
         )
 
     if bias is not None:
-        out = out + bias.to(torch.bfloat16)
-    return out.to(x.dtype).reshape(*orig_shape[:-1], n)
+        out = (out + bias.float()).to(x.dtype)
+    return out.reshape(*orig_shape[:-1], n)
 
 
 class PackedU1A16Linear(nn.Module):
@@ -399,7 +400,7 @@ class PackedU1A16Linear(nn.Module):
         self.register_buffer("scales", scales_fp16.contiguous())
         self.register_buffer("r_mat", r_mat.to(torch.bfloat16).contiguous())
         if bias is not None:
-            self.register_buffer("bias", bias.to(torch.bfloat16).contiguous())
+            self.register_buffer("bias", bias.detach().contiguous())
         else:
             self.bias = None
 

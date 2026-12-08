@@ -36,7 +36,7 @@ _ADD_RMSNORM_SRC = r"""
     float reg[16];
     uint n_reg = 0;
     for (uint col = tid; col < D; col += TG) {
-        float rb = float(r[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
+        float rb = HAS_BIAS ? float(RB_T(float(r[base + col]) + float(bias[col]))) : float(r[base + col]);
         T hv = T(float(h[base + col]) + rb);
         h_out[base + col] = hv;
         float v = float(hv);
@@ -130,9 +130,10 @@ def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.arra
     r2 = r.reshape(rows, D)
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(h.dtype)
+    rb_dt = mx.result_type(r.dtype, bias.dtype) if has_bias else mx.float32
     h_out, x_norm = _add_rmsnorm_kernel()(
         inputs=[h2, r2, b, w, _eps_scalar(float(eps))],
-        template=[("T", h.dtype), ("HAS_BIAS", int(has_bias))],
+        template=[("T", h.dtype), ("RB_T", rb_dt), ("HAS_BIAS", int(has_bias))],
         grid=(256, rows, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, D), (rows, D)],
@@ -153,10 +154,12 @@ _SWIGLU_SRC = r"""
     uint I = gu_shape[gu_ndim - 1] / 2;
     if (col >= I) return;
     ulong base = ulong(row) * (2 * I);  // 64-bit: the merged input holds twice the output's elements.
-    float g = float(gu[base + col]) + (HAS_BIAS ? float(bias[col]) : 0.0f);
-    float u = float(gu[base + I + col]) + (HAS_BIAS ? float(bias[I + col]) : 0.0f);
-    float s = g / (1.0f + metal::exp(-g));
-    out[ulong(row) * I + col] = T(s * u);
+    RB_T g = HAS_BIAS ? RB_T(float(gu[base + col]) + float(bias[col])) : RB_T(gu[base + col]);
+    RB_T u = HAS_BIAS ? RB_T(float(gu[base + I + col]) + float(bias[I + col])) : RB_T(gu[base + I + col]);
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+    RB_T sig = RB_T((g < RB_T(0)) ? y : 1 - y);
+    RB_T s = g * sig;
+    out[ulong(row) * I + col] = T(float(s) * float(u));
 """
 
 
@@ -187,9 +190,10 @@ def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
     tg = 256
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(gu.dtype)
+    rb_dt = mx.result_type(gu.dtype, bias.dtype) if has_bias else gu.dtype
     (out,) = _swiglu_kernel()(
         inputs=[gu.reshape(rows, 2 * I), b],
-        template=[("T", out_dt), ("HAS_BIAS", int(has_bias))],
+        template=[("T", out_dt), ("RB_T", rb_dt), ("HAS_BIAS", int(has_bias))],
         grid=(((I + tg - 1) // tg) * tg, rows, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(rows, I)],
@@ -204,10 +208,12 @@ _SWIGLU_SEP_SRC = r"""
     uint I = g_in_shape[g_in_ndim - 1];
     if (col >= I) return;
     ulong idx = ulong(thread_position_in_grid.y) * I + col;
-    float g = float(g_in[idx]) + (HAS_G_BIAS ? float(g_bias[col]) : 0.0f);
-    float u = float(u_in[idx]) + (HAS_U_BIAS ? float(u_bias[col]) : 0.0f);
-    float s = g / (1.0f + metal::exp(-g));
-    out[idx] = T(s * u);
+    G_T g = HAS_G_BIAS ? G_T(float(g_in[idx]) + float(g_bias[col])) : G_T(g_in[idx]);
+    U_T u = HAS_U_BIAS ? U_T(float(u_in[idx]) + float(u_bias[col])) : U_T(u_in[idx]);
+    auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
+    G_T sig = G_T((g < G_T(0)) ? y : 1 - y);
+    G_T s = g * sig;
+    out[idx] = T(float(s) * float(u));
 """
 
 
@@ -252,9 +258,17 @@ def swiglu_sep(g: mx.array, u: mx.array, g_bias: mx.array | None = None, u_bias:
     # Each bias is added on its own: a gate bias without an up bias (or the reverse) is not dropped.
     gb = g_bias if g_bias is not None else _dummy_bias(g.dtype)
     ub = u_bias if u_bias is not None else _dummy_bias(u.dtype)
+    g_dt = mx.result_type(g.dtype, g_bias.dtype) if g_bias is not None else g.dtype
+    u_dt = mx.result_type(u.dtype, u_bias.dtype) if u_bias is not None else u.dtype
     (out,) = _swiglu_sep_kernel()(
         inputs=[g.reshape(rows, I), u.reshape(rows, I), gb, ub],
-        template=[("T", out_dt), ("HAS_G_BIAS", int(g_bias is not None)), ("HAS_U_BIAS", int(u_bias is not None))],
+        template=[
+            ("T", out_dt),
+            ("G_T", g_dt),
+            ("U_T", u_dt),
+            ("HAS_G_BIAS", int(g_bias is not None)),
+            ("HAS_U_BIAS", int(u_bias is not None)),
+        ],
         grid=(((I + tg - 1) // tg) * tg, rows, 1),
         threadgroup=(tg, 1, 1),
         output_shapes=[(rows, I)],
@@ -287,8 +301,8 @@ _QKV_ROPE_SRC = r"""
     for (uint h = 0; h < H; ++h) {
         uint col0 = h * D + d0;
         uint col1 = h * D + d1;
-        float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
-        float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+        float x0 = HAS_BIAS ? float(RB_T(float(qkv[row_base + col0]) + float(bias[col0]))) : float(qkv[row_base + col0]);
+        float x1 = HAS_BIAS ? float(RB_T(float(qkv[row_base + col1]) + float(bias[col1]))) : float(qkv[row_base + col1]);
         ulong o_base = (BHD ? (ulong(h) * T_len + t) : (ulong(t) * H + h)) * D;
         q_out[o_base + d0] = T(x0 * c - x1 * s);
         q_out[o_base + d1] = T(x0 * s + x1 * c);
@@ -296,8 +310,8 @@ _QKV_ROPE_SRC = r"""
     for (uint hk = 0; hk < HKV; ++hk) {
         uint col0 = (H + hk) * D + d0;
         uint col1 = (H + hk) * D + d1;
-        float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
-        float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+        float x0 = HAS_BIAS ? float(RB_T(float(qkv[row_base + col0]) + float(bias[col0]))) : float(qkv[row_base + col0]);
+        float x1 = HAS_BIAS ? float(RB_T(float(qkv[row_base + col1]) + float(bias[col1]))) : float(qkv[row_base + col1]);
         ulong o_base = (BHD ? (ulong(hk) * T_len + t) : (ulong(t) * HKV + hk)) * D;
         k_out[o_base + d0] = T(x0 * c - x1 * s);
         k_out[o_base + d1] = T(x0 * s + x1 * c);
@@ -305,8 +319,8 @@ _QKV_ROPE_SRC = r"""
     for (uint hv = 0; hv < HKV; ++hv) {
         uint col0 = (H + HKV + hv) * D + d0;
         uint col1 = (H + HKV + hv) * D + d1;
-        float x0 = float(qkv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
-        float x1 = float(qkv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+        float x0 = HAS_BIAS ? float(RB_T(float(qkv[row_base + col0]) + float(bias[col0]))) : float(qkv[row_base + col0]);
+        float x1 = HAS_BIAS ? float(RB_T(float(qkv[row_base + col1]) + float(bias[col1]))) : float(qkv[row_base + col1]);
         ulong o_base = (BHD ? (ulong(hv) * T_len + t) : (ulong(t) * HKV + hv)) * D;
         v_out[o_base + d0] = T(x0);
         v_out[o_base + d1] = T(x1);
@@ -328,8 +342,8 @@ _KV_ROPE_SRC = r"""
     uint d1 = TRAD ? (2 * d + 1) : (d + half_d);
 
     ulong row_base = ulong(t) * stride_in;  // Offsets are 64-bit, as in _QKV_ROPE_SRC.
-    float x0 = float(kv[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
-    float x1 = float(kv[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+    float x0 = HAS_BIAS ? float(RB_T(float(kv[row_base + col0]) + float(bias[col0]))) : float(kv[row_base + col0]);
+    float x1 = HAS_BIAS ? float(RB_T(float(kv[row_base + col1]) + float(bias[col1]))) : float(kv[row_base + col1]);
 
     if (h < HKV) {
         float angle = float(pos[t]) * inv_freq[d];
@@ -360,8 +374,8 @@ _Q_ROPE_SRC = r"""
     uint d1 = TRAD ? (2 * d + 1) : (d + half_d);
 
     ulong row_base = ulong(t) * (H * D);  // Offsets are 64-bit, as in _QKV_ROPE_SRC.
-    float x0 = float(q_in[row_base + col0]) + (HAS_BIAS ? float(bias[col0]) : 0.0f);
-    float x1 = float(q_in[row_base + col1]) + (HAS_BIAS ? float(bias[col1]) : 0.0f);
+    float x0 = HAS_BIAS ? float(RB_T(float(q_in[row_base + col0]) + float(bias[col0]))) : float(q_in[row_base + col0]);
+    float x1 = HAS_BIAS ? float(RB_T(float(q_in[row_base + col1]) + float(bias[col1]))) : float(q_in[row_base + col1]);
     float angle = float(pos[t]) * inv_freq[d];
     float s, c;
     s = metal::sincos(angle, c);
@@ -475,12 +489,14 @@ def qkv_rope(
     tg_y = max(1, min(T, 256 // tg_x))
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(qkv.dtype)
+    rb_dt = mx.result_type(qkv.dtype, bias.dtype) if has_bias else qkv.dtype
     out_dt = mx.float32 if qkv.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else qkv.dtype
     shapes = [(1, H, T, D), (1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, H, D), (T, Hkv, D), (T, Hkv, D)]
     q, k, v = _qkv_rope_kernel()(
         inputs=[qkv, b, pos.astype(mx.int32), inv_freq],
         template=[
             ("T", out_dt),
+            ("RB_T", rb_dt),
             ("H", H),
             ("HKV", Hkv),
             ("D", D),
@@ -515,12 +531,14 @@ def kv_rope(
     tg_y = max(1, min(tot_h, 256 // tg_x))
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(kv.dtype)
+    rb_dt = mx.result_type(kv.dtype, bias.dtype) if has_bias else kv.dtype
     out_dt = mx.float32 if kv.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else kv.dtype
     shapes = [(1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, Hkv, D), (T, Hkv, D)]
     k, v = _kv_rope_kernel()(
         inputs=[kv, b, pos.astype(mx.int32), inv_freq],
         template=[
             ("T", out_dt),
+            ("RB_T", rb_dt),
             ("HKV", Hkv),
             ("D", D),
             ("TRAD", int(traditional)),
@@ -553,12 +571,14 @@ def q_rope(
     tg_y = max(1, min(H, 256 // tg_x))
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(q_in.dtype)
+    rb_dt = mx.result_type(q_in.dtype, bias.dtype) if has_bias else q_in.dtype
     out_dt = mx.float32 if q_in.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else q_in.dtype
     shape = (1, H, R, D) if bhd else (R, H, D)
     (q,) = _q_rope_kernel()(
         inputs=[q_in.reshape(R, H * D), b, pos.astype(mx.int32), inv_freq],
         template=[
             ("T", out_dt),
+            ("RB_T", rb_dt),
             ("H", H),
             ("D", D),
             ("TRAD", int(traditional)),

@@ -541,21 +541,13 @@ class LosslessMergedFP8Linear(torch.nn.Module):
         m = q2.shape[0]
         if m == 0:
             return q.new_empty((*shape[:-1], self.out_features), dtype=out_dtype)
-        if q2.is_cuda:
+        if q2.is_cuda and out_dtype == torch.bfloat16:
             if m % 16:
                 q2 = F.pad(q2.view(torch.uint8), (0, 0, 0, -m % 16)).view(E4M3)
             sa = self.input_scale.reshape(1, 1).expand(q2.shape[0], 1).contiguous()
-            if out_dtype == torch.bfloat16:
-                y = torch._scaled_mm(q2, self.weight.t(), scale_a=sa, scale_b=self.weight_scale_col,
-                                     bias=None if self.bias is None else self.bias.to(out_dtype), out_dtype=out_dtype,
-                                     use_fast_accum=FP8_FAST_ACCUM[0])[:m]
-            else:
-                y = torch._scaled_mm(q2, self.weight.t(), scale_a=sa, scale_b=self.weight_scale_col,
-                                     out_dtype=torch.bfloat16, use_fast_accum=FP8_FAST_ACCUM[0])[:m]
-                if self.bias is not None:
-                    y = (y.float() + self.bias.float()).to(out_dtype)
-                else:
-                    y = y.to(out_dtype)
+            y = torch._scaled_mm(q2, self.weight.t(), scale_a=sa, scale_b=self.weight_scale_col,
+                                 bias=None if self.bias is None else self.bias.to(out_dtype), out_dtype=out_dtype,
+                                 use_fast_accum=FP8_FAST_ACCUM[0])[:m]
         else:
             y = (q2.float() * self.input_scale) @ (self.weight.float() * self.weight_scale_col.t()).t()
             y = (y if self.bias is None else y + self.bias.float()).to(out_dtype)
