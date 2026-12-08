@@ -198,7 +198,7 @@ async function check(b: Basal) {
   void [key, certification, rulesId, decided.decision?.index, refused, notRuled];
   // GET /v1/models' decision_rules: per rule its request conditions too
   const info = (await b.models())[0]?.decision_rules;
-  const conditions: { facts: "off" | "auto"; early_exit: string | null; media: false } | undefined =
+  const conditions: { early_exit: string | null; media: false; reading?: "two-way" | "prefix" | null } | undefined =
     info?.rules["refund"]?.request;
   const typed: DecisionRulesInfo | null | undefined = info;
   void [conditions, typed];

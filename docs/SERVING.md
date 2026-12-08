@@ -338,7 +338,7 @@ benchmarking a GPU.
     `request_id`;
   - `request_key` (3.0.5): the request's identity for `basal-feedback`, `v2:` and the sha256 of the request as
     `--log-requests` stores it, without its `id` and `group`, in the order it was sent. A score question's levels and
-    a choice's options keep their order, and `facts`, `think`, `early_exit` and every other setting the request sends
+    a choice's options keep their order, and `think`, `early_exit` and every other setting the request sends
     are part of it, so a label joins only the request it was given for. `request_sha256` is unchanged (the audit
     sample draws with it);
   - `serving`: `model`, `revision`, `adapter`, `mode`, `layout`, `orders` and `calibration_sha256` (the sha256 of
@@ -1049,7 +1049,7 @@ Each input line is either a **simple item** or a **full request** (the formats c
 ```
 
 Simple items are sent with placeholder keys and `"option_keys": "hide"`, so the model sees exactly the option texts.
-A full request is sent with all its fields (`media`, `facts`, `lang`, `think`, ...), except the line's own `id`, `gold`,
+A full request is sent with all its fields (`media`, `lang`, `think`, ...), except the line's own `id`, `gold`,
 `group`, `family` and fields whose name starts with `_`.
 Each output line contains `id`, the full `answers` (probabilities, confidence) and the server `latency_ms`; simple items
 also get `prediction` (index of the chosen option), `option`, `confidence` and, when `gold` is given, `correct`. A line

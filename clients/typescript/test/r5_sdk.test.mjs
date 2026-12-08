@@ -70,18 +70,15 @@ describe("defaults preservation and eager header validation", () => {
       sent.push(JSON.parse(init.body));
       return new Response(JSON.stringify({ model: "m", answers: { q: { type: "noul", noul: 0.7 } } }));
     };
-    const c = new Basal({ url: "http://basal", fetch, facts: "auto", earlyExit: "balanced" });
-    await c.request("s", { q: { type: "noul", instructions: "Ok?" } }, { facts: undefined, early_exit: undefined });
-    assert.equal(sent[0].facts, "auto");
-    assert.equal(sent[0].early_exit, "balanced");
+    const c = new Basal({ url: "http://basal", fetch, earlyExit: "0.99" });
+    await c.request("s", { q: { type: "noul", instructions: "Ok?" } }, { early_exit: undefined });
+    assert.equal(sent[0].early_exit, "0.99");
 
-    await c.decide("s", { q: { type: "noul", instructions: "Ok?" } }, { facts: undefined, early_exit: undefined });
-    assert.equal(sent[1].facts, "auto");
-    assert.equal(sent[1].early_exit, "balanced");
+    await c.decide("s", { q: { type: "noul", instructions: "Ok?" } }, { early_exit: undefined });
+    assert.equal(sent[1].early_exit, "0.99");
 
-    await c.request("s", { q: { type: "noul", instructions: "Ok?" } }, { facts: "off" });
-    assert.equal(sent[2].facts, "off");
-    assert.equal(sent[2].early_exit, "balanced");
+    await c.request("s", { q: { type: "noul", instructions: "Ok?" } }, { early_exit: "off" });
+    assert.equal(sent[2].early_exit, "off");
   });
 
   test("constructor validates apiKey and headers eagerly with TypeError", () => {

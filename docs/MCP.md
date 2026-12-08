@@ -8,7 +8,7 @@ calls basal as a tool:
 - `decide`: one `choice`, `noul`, `score` or `multi` question about a state (`state`, `question`, `type`, `options`,
   `lang`). Returns that question's answer as in the HTTP API, plus `model`.
 - `decide_many`: several questions over one state in one pass, every question type, including `act` with
-  `max_error` and `tool` (`state`, `questions` as in the HTTP API, `lang`, `facts`). Returns the HTTP API response.
+  `max_error` and `tool` (`state`, `questions` as in the HTTP API, `lang`). Returns the HTTP API response.
 
 Both tools are read-only, as are `navigate` and `read_page` (below). The server's MCP instructions give the agent the rules of [how to ask](API.md#how-to-ask), and an
 invalid request (for example a question with one option) returns a tool error with the server's message. A call whose

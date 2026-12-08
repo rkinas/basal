@@ -77,7 +77,7 @@ their own flags (the [README's quick start](../README.md#quick-start)), and basa
 
 **`basal-serve` is the decision layer in every row but LM Studio's.** vLLM, SGLang, MLX, Ollama and llama.cpp only run the weights;
 the typed, calibrated answers (a probability for each of your options, the state shared by several questions,
-`multi`, `act`, `tool` and `facts`) come from `basal-serve --mode <engine>` in front of them, with the same HTTP API
+`multi`, `act` and `tool`) come from `basal-serve --mode <engine>` in front of them, with the same HTTP API
 in every mode. A plain `ollama run`, `llama-cli` or `mlx_lm.generate` gives free text only. vLLM and SGLang start with
 a 4,096-token context (longer states are cut or refused, see `--context-overflow`); raise it with `--max-len` (e.g.
 32768 for long documents). LM Studio is the exception: with the decision metadata of `basal-export-gguf --systemone` it
@@ -548,7 +548,7 @@ curl http://127.0.0.1:1234/v1/systemone -H "Content-Type: application/json" -d '
   `basal-serve`, from the calibration file the tool names when it writes the file: `CALIBRATION.llamacpp.json`, else
   `CALIBRATION.gguf.json`, else `CALIBRATION.json` (basal-2.0-4.5B: `CALIBRATION.llamacpp.json`, basal-omni-pico:
   `CALIBRATION.gguf.json`). Nothing else of basal's calibration: no certified thresholds, `coverage` or `max_error`.
-- **Not in LM Studio:** `act`, `multi`, `tool`, `facts`, `ask_if`, `option_keys: "hide"`, more than one option order,
+- **Not in LM Studio:** `act`, `multi`, `tool`, `ask_if`, `option_keys: "hide"`, more than one option order,
   images. Run `basal-serve --mode gguf` (or `--mode llamacpp`) on the same file for those.
 - **A 30-second limit per request:** LM Studio stops a `/v1/systemone` request after 30 s with HTTP 504. On an Apple
   M4 Pro the 4.5B reads about 400 prompt tokens per second, so a long state with several questions can hit it. Split

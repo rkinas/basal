@@ -70,11 +70,11 @@ def test_each_method_sends_its_question_and_returns_its_answer(call, question):
 
 def test_defaults_and_fields_of_decide():
     sent, handler = recording()
-    b = client(handler, facts="auto", lang="pl", early_exit="0.99")
+    b = client(handler, lang="pl", early_exit="0.99")
     qs = {"dept": C.choice("Which?", ["a", "b"]), "late": C.yes_no("Late?")}
     assert b.decide(STATE, qs, lang="en", think=None, media=[{"type": "image", "data": "x"}]) == {
         "dept": {"n": "dept"}, "late": {"n": "late"}}
-    assert sent[0] == {"state": STATE, "questions": qs, "facts": "auto", "lang": "en", "early_exit": "0.99",
+    assert sent[0] == {"state": STATE, "questions": qs, "lang": "en", "early_exit": "0.99",
                        "media": [{"type": "image", "data": "x"}]}
     assert b.request({"state": STATE, "questions": qs})["usage"] == {}
 

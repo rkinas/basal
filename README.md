@@ -364,8 +364,8 @@ models from a stock `vllm serve` through a thin client (community-maintained, no
   `choice` with `basal-2.0-max-GGUF`'s `CALIBRATION.ollama.json`, confidence 0.989); use 0.05 or fit thresholds on your
   data. At the 1% target on Werdykt, basal-2.0 (4.5B) and max automate fewer decisions than basal-1.5.
 - A small model's Polish world knowledge is limited, and it does not know rules introduced after its training: supply
-  the facts and rules in the state. Compute exact arithmetic and thresholds in code, or use `"facts": "auto"` for
-  Polish dates and amounts. basal-2.0-mini has an 8,192-token context; longer states are cut in the middle.
+  the facts and rules in the state. Compute exact arithmetic and thresholds in code before passing the state.
+  basal-2.0-mini has an 8,192-token context; longer states are cut in the middle.
 - Experimental: the thinking mode (less accurate, less calibrated and slower on Werdykt); `act`, `tool`, `multi` over
   many labels and evidence spans; the task types (`automated` needs task thresholds: only basal-omni-1.1-max ships one,
   `classify` at 5%); basal-omni's images and audio, read zero-shot by Gemma 4's encoders with the text calibration.

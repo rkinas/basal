@@ -183,7 +183,7 @@ describe("choice(), yesNo() and score() put a question's own fields on the quest
     await client.yesNo("s", "Late?", {}, { evidence: true, max_error: 0.05, decision_rule: "builtin:argmax-v1",
       think: "off" });
     await client.score("s", "How bad?", ["low", "high"], { evidence: true, ask_if: { x: ["a"] }, depends_on: ["x"],
-      facts: "auto" });
+      early_exit: "0.99" });
     const [c, y, s] = sent.map(body);
     assert.deepEqual(c.questions.q, { type: "choice", instructions: "Which?", criteria: ["a", "b"],
       evidence: true, option_keys: "hide", coverage: 0.9 });
@@ -196,7 +196,7 @@ describe("choice(), yesNo() and score() put a question's own fields on the quest
     assert.equal(y.evidence, undefined);
     assert.deepEqual(s.questions.q, { type: "score", instructions: "How bad?", criteria: ["low", "high"], evidence: true,
       ask_if: { x: ["a"] }, depends_on: ["x"] });
-    assert.equal(s.facts, "auto");
+    assert.equal(s.early_exit, "0.99");
     assert.equal(s.ask_if, undefined);
   });
 });

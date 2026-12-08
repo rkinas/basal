@@ -56,8 +56,6 @@ export interface BasalOptions {
   failOpen?: FailOpen;
   /** Default early_exit of every request (--mode fast-exit servers, basal-1.0). */
   earlyExit?: RequestOptions["early_exit"];
-  /** Default facts of every request: "auto" appends computed calendar / arithmetic facts to a Polish state. */
-  facts?: RequestOptions["facts"];
   /** Extra headers, by name in any case: one replaces the client's own of that name (Content-Type), and `apiKey`
    *  replaces an Authorization given here. */
   headers?: Record<string, string>;
@@ -455,7 +453,6 @@ export class Basal<C extends BasalOptions = {}> {
     this.fetchImpl = given ? (input, init) => given(input, init) : (input, init) => fetch(input, init);
     this.defaults = {};
     if (options.earlyExit) this.defaults.early_exit = options.earlyExit;
-    if (options.facts) this.defaults.facts = options.facts;
   }
 
   /** One call: attempts until one succeeds, the error is not retryable or the retries are spent (then it throws). */

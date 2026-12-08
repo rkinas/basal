@@ -164,8 +164,11 @@ probable level, not the rounded expected level.
 - **One question.** A rule applies only to the exact question it was fitted on: its type, language (as the server
   reads it from the state and the question), instructions, options and `option_keys`. Another question, or the same
   question in another language, is refused (`schema_mismatch`).
-- **Requests like the fitted ones.** A rule records the `facts` mode and the effective `early_exit` policy of the
-  requests it was fitted on; a request with others is refused (`request_mismatch`).
+- **Requests like the fitted ones.** A rule records the request conditions it was fitted under
+  (`{"early_exit": <policy> | null, "media": false, "reading": "two-way" | "prefix" | null}`, where `reading` applies on
+  dual models); a request with another `early_exit` policy, reading, or media is refused (`request_mismatch`). Legacy
+  rule files written with `"facts": "off"` normalize cleanly without `"facts"`; legacy rule files fitted with
+  `"facts": "auto"` are rejected at start-up (`invalid_file`).
 - **Text only.** Requests with media are refused (`unsupported_media`).
 - **`noul` and `score` only.** Not `choice`, `multi`, `act`, `tool`, `rank` or the task types (`unsupported_type`).
 - **Not in think mode.** A rules file needs a server without `--think`: think mode is in the inference signature, so
@@ -184,7 +187,7 @@ On `/v1/systemone` and `/v1/basal` a refused rule answers HTTP 422 before any en
 | `no_rules` | the server has no `--decision-rules` file (only `builtin:argmax-v1` needs none) |
 | `unknown_rule` | the file has no rule of that id |
 | `schema_mismatch` | the rule was fitted on another question |
-| `request_mismatch` | the rule was fitted on requests with another `facts` mode or `early_exit` policy |
+| `request_mismatch` | the rule was fitted on requests with another `early_exit` policy, reading, or media setting |
 | `unsupported_type` | not a `noul` or `score` question |
 | `invalid_selector` | `decision_rule` is not a non-empty string |
 | `unsupported_media` | the request has media |

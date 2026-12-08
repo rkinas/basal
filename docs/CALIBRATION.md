@@ -97,7 +97,7 @@ Task questions (`classify`, `verify`, `extract`, see [TASKS.md](TASKS.md)) carry
 | `verify` | `{claim key: verdict}`, or a list in the order of the claims; `supported` / `contradicted` / `not_stated` (`binary: true`: `supported` / `not_supported`, or `true` / `false`); `null` = not labelled |
 | `extract` | the field values, nested as in the schema; `null` = not stated in the document; a field left out is not labelled |
 
-Send the requests exactly as in production: the same `option_keys`, `facts` and language of the state. The simple
+Send the requests exactly as in production: the same `option_keys` and language of the state. The simple
 items of `basal-run` and `basal-bench` (`{"state", "question", "options", "type", "gold": <index>}`) are accepted
 too. Every problem in the file is reported with its line before any model is loaded.
 

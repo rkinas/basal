@@ -150,10 +150,10 @@ follows 3.0.3.
 - **Correct cascade fallback provenance** (`basal-router`): fallback after one escalation names the model that produced
   the replaced basal answer, or null if no model was reported, without changing ordinary cascade response fields.
   Contributed by Paweł Kiszczak (@pawelkiszczak), [#152](https://github.com/rkinas/basal/pull/152).
-- **What `"facts": "auto"` reads** ([FEATURES](FEATURES.md#facts-auto)): the facts are computed from the state before
-  the questions are read, so dates and amounts in a question's instructions are never related to the state's. The
-  guide says so, and that such a rule belongs in the state. Contributed by Greg Brzezinka (@agentGreg),
-  [#151](https://github.com/rkinas/basal/pull/151).
+- **Removed `"facts": "auto"`:** the experimental Polish `"facts": "auto"` request option was removed in 3.0.5 so
+  applications compute derived arithmetic and calendar values directly before passing `state` (keeping the inference
+  server leaner). Legacy decision-rule files fitted with `"facts": "off"` normalize cleanly; legacy files fitted with
+  `"facts": "auto"` are rejected at start-up.
 
 ## Fixes from the pre-release review
 
@@ -280,20 +280,6 @@ Each line names the engine and the condition: most of these answers were wrong, 
   range to 0..255 (it was white or clipped). 8-bit images are unchanged.
 - `"evidence": true`: a state token of no width (a special token broken by a zero-width space, or a token without
   offsets) no longer gives an empty or inverted span; the next valid span takes its place.
-- `"facts": "auto"`: VAT lines and money comparisons are exact to the grosz for every amount they state, so the facts
-  text changes only for amounts of 24 or more digits, which were rounded. An amount too long to write to the grosz gives
-  no fact instead of an HTTP 500.
-- `"facts": "auto"` (Polish states, every engine; also the training-time function) reads dot-thousands amounts,
-  decimal durations, a capitalised verb, negative amounts and the 2011 / 2018 day-off rules right:
-  - "14.500 euro" was read as 500 euro and "2.000.000 euro" as 0;
-  - "1,5 roku" or "pół roku" was "+ 1 rok", and now gives no duration fact;
-  - "Wykorzystano 3 000 zł." at the start of a sentence was left out of the budget remainder. A spending named in the
-    sentence after the budget's two could make the remainder wrong (8 000 where 5 000 was left): none is given then;
-  - "-500 zł" lost its minus;
-  - 6 January was a day off in every year, not only from 2011, and 12 November 2018 was missing.
-
-  Every other state gets the same facts text, byte for byte: 480 generated snippets and every facts input of the test
-  suite were checked against 3.0.3's code.
 - `--merge on` with an FP8 checkpoint whose merged projections have different input scales: those layers stay unmerged
   (they shared the largest scale, which quantised the other projections' inputs at a coarser step). `--merge auto` never
   merges FP8 checkpoints, and equal scales merge as before.
@@ -461,7 +447,7 @@ Each refusal names what to use instead.
   automated.
 - A prompt too long for any tokenization to fit the context is refused (422, as before) before it is tokenized; under
   truncate, a state of more than 4 × context × token_chars characters is cut from its start and end without tokenizing
-  all of it. `"errors": "per_question"` with a long dependency chain, `"facts": "auto"`, and `--chat-classify on` with a
+  all of it. `"errors": "per_question"` with a long dependency chain and `--chat-classify on` with a
   long prompt no longer hold the server or delay other requests' engine calls.
 - Rank: each of a rank question's requests, which holds the whole state, is built only when it starts, so memory stays
   bounded by the parallel limit, with the same answers. Its requests no longer count against `--max-requests`: two rank
@@ -683,7 +669,7 @@ Each refusal names what to use instead.
   basal-fold-temperature no longer copies the source's MANIFEST.md and SHA256SUMS into the folded folder.
 - basal-selfcheck counts a null, text or boolean probability as the largest change. basal-feedback joins a decision line
   without `request_id` by its body's id, and treats a request with its score levels or options in another order, or sent
-  with other `facts`, `think` or `early_exit`, as a request of its own (it was dropped as a repeat, and its label joined
+  with other `think` or `early_exit`, as a request of its own (it was dropped as a repeat, and its label joined
   to the other request). A log of an earlier release is keyed from the requests it stored, and a line stored without its
   request is listed as unmatched. Weights replaced in the same local folder, or another numerical setting under the same
   name, start another serving configuration, and `--serving latest` keeps only the last start's decisions; in a log that

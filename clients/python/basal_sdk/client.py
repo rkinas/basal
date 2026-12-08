@@ -12,7 +12,7 @@ basal-sdk distribution (httpx only); with basal-engine installed, basal.client i
 
 A method returns the answer of its question (API.md, "Response"); decide returns the answers by name, request the whole
 response (with "usage"). Keyword options of a method go into the question ("option_keys", "max_error", "rank", ...);
-request fields ("facts", "lang", "think", "media", ...) are client defaults or keywords of decide.
+request fields ("lang", "think", "media", ...) are client defaults or keywords of decide.
 
 Errors follow the server's status codes, all a BasalError (a RuntimeError) with .status: InvalidRequest (422, change the
 request), OutOfMemory (503, the GPU ran out of memory), NotReady (an OutOfMemory: a 503 of a server still starting or
@@ -748,11 +748,11 @@ class _Client:
     """What Basal and AsyncBasal share: the request body and one method per question type (in AsyncBasal each
     returns a coroutine)."""
 
-    def __init__(self, url, early_exit, facts, lang, retries, backoff, fail_open):
+    def __init__(self, url, early_exit, lang, retries, backoff, fail_open):
         _check_url(url)
         self.base = _normalize_base(url)
         self.url = _join_url(self.base, "/v1/systemone")
-        self.defaults = {k: v for k, v in (("early_exit", early_exit), ("facts", facts), ("lang", lang)) if v}
+        self.defaults = {k: v for k, v in (("early_exit", early_exit), ("lang", lang)) if v}
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise ValueError(f"retries must be an integer >= 0, not {retries!r}")
         if isinstance(backoff, bool) or not isinstance(backoff, (int, float)) or not 0 <= backoff < math.inf:
@@ -849,9 +849,9 @@ class Basal(_Client):
     host (a server on this machine directly). api_key: sent as "Authorization: Bearer <key>". timeout, retries, backoff and
     fail_open: the module's docstring."""
 
-    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
+    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, lang=None, retries=0,
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
-        super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
+        super().__init__(url, early_exit, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)  # (a timeout of -1 or NaN failed every call as a timeout)
         self.auth = _auth(api_key)  # per request: a shared http stays untouched
         self.owned = http is None  # (an http client of the caller's stays open: it may serve other clients)
@@ -884,7 +884,7 @@ class Basal(_Client):
         return _reply(self._send("POST", self.url, timeout, **_multipart(body, files)))
 
     def decide(self, state, questions, *, timeout=None, fail_open=None, files=None, **fields):
-        """{name: answer} for {name: question}; fields: request fields (facts, lang, think, media, trace, errors, ...).
+        """{name: answer} for {name: question}; fields: request fields (lang, think, media, trace, errors, ...).
         timeout: of this call; fail_open: of this call (False: none), else the client's; files: media as files."""
         _fail_open_of(fail_open)
         body = self._body(state, questions, fields)
@@ -903,7 +903,7 @@ class Basal(_Client):
     def decision(self, state, question, rule=BUILTIN_RULE, *, timeout=None, **fields):
         """The Decision of one yes_no(...) or score(...) question under a decision rule (experimental): rule, its id in
         the server's --decision-rules file, or BUILTIN_RULE. A refused rule raises InvalidRequest with
-        .decision_rules_code; fields: request fields (lang, facts, ...)."""
+        .decision_rules_code; fields: request fields (lang, early_exit, ...)."""
         q = self._ruled(question, rule)
         return self._decision(self.decide(state, {"q": q}, timeout=timeout, fail_open=False, **fields)["q"])
 
@@ -939,7 +939,7 @@ class Basal(_Client):
     def capabilities(self, *, timeout=None):
         """GET /v1/capabilities (basal 3.0 servers): what the server takes, as a dict: "version", "model", "mode",
         "endpoints", "question_types", "decisions_question_types", "options" ({"min", "max"} per question), "request"
-        (the values each request field takes, an empty list for a field the server does not take: "facts", "lang",
+        (the values each request field takes, an empty list for a field the server does not take: "lang",
         "media", "detail", "early_exit", "think", "evidence", "coverage", "max_error", "trace" ([False, True]),
         "errors" (["request", "per_question"]), "media_upload" (["base64", "multipart"] on a server with media, so
         files= works)) and "limits" ("max_branches", "max_body_bytes", "max_prompt_bytes", "max_requests",
@@ -970,9 +970,9 @@ class AsyncBasal(_Client):
     """The asyncio client: the methods of Basal as coroutines. http: an httpx.AsyncClient of your own, which aclose()
     leaves open."""
 
-    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
+    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, lang=None, retries=0,
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
-        super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
+        super().__init__(url, early_exit, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)
         self.auth = _auth(api_key)  # per request: a shared http stays untouched
         self.owned = http is None

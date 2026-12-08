@@ -3,7 +3,7 @@
 basal 1.5 runs outside PyTorch in three more serving modes. Every mode uses the same prompt, the same tokens and the
 same letter readout as the PyTorch modes (the softmax over the option letters' logits at the prefilled
 `{"answer": "` position, both option orders averaged, per-type temperatures from `CALIBRATION.json`), so the HTTP API,
-the answer types (`choice`, `noul`, `score`, `act`, `multi`), `facts`, the confidence thresholds and the propensity
+the answer types (`choice`, `noul`, `score`, `act`, `multi`), the confidence thresholds and the propensity
 log behave as in `--mode fast`. Not available in the ports: the evidence output (it needs the PyTorch hidden states).
 
 | mode | weights | engine | how the letters are read |

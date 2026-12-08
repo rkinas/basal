@@ -156,7 +156,7 @@ describe("errors", () => {
   });
 
   test("a body the server cannot use through a raw field", async () => {
-    await assert.rejects(b.decide("x", { q: { type: "choice", instructions: "w", criteria: CHOICE } }, { facts: "sometimes" }), (e) => e.status === 422 && /facts/.test(e.detail));
+    await assert.rejects(b.decide("x", { q: { type: "choice", instructions: "w", criteria: CHOICE } }, { lang: "fr" }), (e) => e.status === 422 && /lang/.test(e.detail));
   });
 
   test("--error-format openai bodies are read as well", async () => {
@@ -257,10 +257,10 @@ describe("request bodies (a recording fetch)", () => {
 
   test("the same shapes as the Python client", async () => {
     const { seen, fetch } = recorder({ q: { type: "noul", noul: 0.8, probabilities: { true: 0.8, false: 0.2 }, confidence: 0.8 } });
-    const c = new Basal({ url: "http://server/", fetch, earlyExit: "0.99", facts: "auto", apiKey: "k" });
+    const c = new Basal({ url: "http://server/", fetch, earlyExit: "0.99", apiKey: "k" });
     await c.yesNo("x", "Urgent?");
     assert.equal(seen[0].url, "http://server/v1/systemone");
-    assert.deepEqual(seen[0].body, { state: "x", questions: { q: { type: "noul", instructions: "Urgent?" } }, early_exit: "0.99", facts: "auto" });
+    assert.deepEqual(seen[0].body, { state: "x", questions: { q: { type: "noul", instructions: "Urgent?" } }, early_exit: "0.99" });
     assert.equal(seen[0].init.headers.authorization, "Bearer k");
     await c.choice("x", "Which team?", ["billing", "tech"]);
     assert.deepEqual(seen[1].body.questions.q.criteria, ["billing", "tech"]);

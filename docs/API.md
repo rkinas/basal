@@ -3,7 +3,7 @@
 The HTTP API implements the *System One* JSON interface (`POST /v1/systemone`, `GET /v1/models`); responses validate
 against the official OpenAPI schema (`tests/test_server.py`). Clients that use this subset work by changing the base
 URL (the official SDK was not tested). `POST /v1/basal` is the same endpoint; the extensions below (`multi`, `act`,
-`tool`, `evidence`, `facts`, `option_keys`, `think`, `early_exit`, and from 3.0 `errors`, `trace` and media as
+`tool`, `evidence`, `option_keys`, `think`, `early_exit`, and from 3.0 `errors`, `trace` and media as
 `multipart/form-data` parts) are accepted on both.
 
 ## Request
@@ -34,7 +34,6 @@ URL (the official SDK was not tested). `POST /v1/basal` is the same endpoint; th
     // optional on noul and score questions (3.0, experimental; see DECISION_RULES.md):
     //   "decision_rule": "<rule id>"     (a rule of --decision-rules, or "builtin:argmax-v1": the answer's "decision")
   },
-  "facts": "off" | "auto",                          // optional, default "off" (Polish calendar / money facts)
   "think": "auto" | "off" | "force",                // optional, --think auto servers only (basal-2.0 4.5B)
   "think_text": true,                               // optional, returns the reasoning note
   "early_exit": "off" | "0.999" | "0.995" | "0.99" | "0.98",  // optional, --mode fast-exit only (basal-1.0)
@@ -136,7 +135,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
     would take more than 8 times its size in memory and more than 64 MiB, refused before it is parsed, as 32 MiB of
     empty arrays; objects and arrays nested more than 256 levels, a string with a lone surrogate
     such as `"\udead"`, a NaN or an infinity among the questions' numbers). Every check that needs no engine work
-    runs before any of it (the facts, media decoding, rendering, the queue); the context is checked once the prompts
+    runs before any of it (media decoding, rendering, the queue); the context is checked once the prompts
     are tokenized, before the engine runs;
   - **401**: with `--api-keys`, a request without a valid key (`code` `UNAUTHORIZED`, header `WWW-Authenticate:
     Bearer`), on every route but `GET` / `HEAD /health`; refused before the request is read
@@ -203,7 +202,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   answered). A valid request is answered as without the field. Per question are a question's own fields (its type,
   options, task or rank fields, evidence, numbers, text), its `ask_if` / `depends_on` (unknown names, values, a
   question it names that has an error), and a prompt over the context. The request's own checks still fail it as
-  before: the body, `state`, `media`, `lang`, `facts`, `early_exit`, an `ask_if` cycle, `--max-branches` and
+  before: the body, `state`, `media`, `lang`, `early_exit`, an `ask_if` cycle, `--max-branches` and
   `--max-prompt-mb`. `"errors": "request"` is the default; any other value answers 422. On `/v1/systemone` and
   `/v1/basal` (and through basal-router); `/v1/decisions` keeps OpenAI's error shape. A question's error object is
   `{"error", "code"}` under `--error-format openai` too (it is an answer, not the response's error). The Python
@@ -232,7 +231,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   `decisions_question_types` for `/v1/decisions`), `options` (`min` and `max` per question: 255 for prompt-format-2
   models, 10 for prompt-format-1, at most 20 in `ollama` mode), `request` (the fields this server and model serve:
   `media` kinds, `detail` and `media_upload` (`base64`, and `multipart` for media as files), `think` modes,
-  `early_exit` levels, `evidence`, the `coverage` levels and `max_error` targets its calibration certifies, `facts`,
+  `early_exit` levels, `evidence`, the `coverage` levels and `max_error` targets its calibration certifies,
   `lang`, `trace` and `errors`; an empty list means the server does not take the field) and `limits`
   (`max_branches`, `max_body_bytes`, `max_prompt_bytes`, `max_requests`, `request_timeout_s`, `rank_max_candidates`,
   `context_tokens`, `max_depth`, `decisions_max_questions`, and `response_cache`: `{"max_bytes", "ttl_s"}` with
@@ -252,7 +251,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
                       "extract"],
    "decisions_question_types": ["predicate", "choice", "score"],
    "options": {"min": 2, "max": 255},
-   "request": {"facts": ["off", "auto"], "lang": ["pl", "en"], "media": [], "detail": [], "early_exit": [],
+   "request": {"lang": ["pl", "en"], "media": [], "detail": [], "early_exit": [],
                "think": [], "evidence": false, "coverage": [0.9], "max_error": [0.01, 0.05], "trace": [false, true],
                "errors": ["request", "per_question"], "media_upload": []},
    "limits": {"max_branches": 4096, "max_body_bytes": 268435456, "max_prompt_bytes": 536870912, "max_requests": 1024,
@@ -327,7 +326,7 @@ print(decision.answers[0].probability, decision.answers[1].choice)
 
 Answers come in question order with the question's `name` (null without one); `usage` counts the prompt tokens.
 `model` and the prompt-cache fields are accepted and ignored; the served model answers. The engine-level types
-(`multi`, `act`, `tool`), `coverage`, `max_error` and `facts` stay on `/v1/systemone`. Errors have OpenAI's shape,
+(`multi`, `act`, `tool`), `coverage` and `max_error` stay on `/v1/systemone`. Errors have OpenAI's shape,
 `{"error": {"message", "type", "param", "code"}}`: HTTP 400 `invalid_request_error` for a request to change (the SDK
 raises `BadRequestError`), 5xx `server_error` otherwise. So do the errors made before the route (3.0): 401
 `authentication_error` (`code` `UNAUTHORIZED`) with `--api-keys`, 403 `permission_error` (`FORBIDDEN`), 413
@@ -458,12 +457,6 @@ screening in shared-context requests of 50 candidates, then one choice question 
 [NAVIGATE.md](NAVIGATE.md#rank-thousands-of-candidates), which also covers `basal-navigate`, retrieval by navigating a
 document tree with these questions.
 
-**Facts**: `"facts": "auto"` appends a block of computed facts to a Polish state: the weekday of every date and
-whether it is a Saturday or a statutory day off, gaps between dates, date + stated durations, net/gross amounts for
-a stated VAT rate, euro × a stated exchange rate, budget remainders, quantity × price and list totals, and
-comparisons of amounts (as symbols only, never a verdict). Only arithmetic and calendar facts are added, never a rule
-or an answer. The facts come from the state only ([FEATURES.md](FEATURES.md#facts-auto)).
-
 ## Using the confidence
 
 The server applies the per-type temperatures of the calibration file (for basal-2.0 also per option-count bucket:
@@ -510,7 +503,7 @@ basal-serve --model Remek/basal-2.0-4.5B --mode fast --template-prefix off --cal
 - **Put the facts and rules in the state.** The model decides from what it reads; a small model's world knowledge is
   limited, and legal rules change.
 - **Let code compute, let basal decide.** Exact arithmetic and thresholds are a weak spot of one-pass models: compute
-  numbers in code (or send `"facts": "auto"` for Polish dates and amounts) and ask the typed question on top.
+  numbers and calendar values in code and ask the typed question on top.
 - **Offer "cannot be determined"** (or "none of the options") when the state may not contain the answer.
 - **Use `criteria` descriptions** that say what each option means, not only a label; keep keys stable and send
   `"option_keys": "hide"` when keys are placeholders.

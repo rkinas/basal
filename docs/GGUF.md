@@ -197,7 +197,7 @@ on 620 prompts per model, llama.cpp's tokens of the rendered prompt equal the Hu
 - **26 options per question.** llama.cpp labels options 27-52 `a`-`z`, basal codes them `AA`, `AB`, ...; the template
   refuses a question with more than 26 options (or fewer than 2) with an HTTP error, never with a wrong answer.
 - **choice, noul and score only**, one option order, the keys always shown (no `option_keys: "hide"`), the language
-  picked from the text. `act`, `multi`, `tool`, `coverage`, `max_error`, the certified thresholds, `facts` and
+  picked from the text. `act`, `multi`, `tool`, `coverage`, `max_error`, the certified thresholds and
   `ask_if` need `basal-serve` (`--mode gguf` or `--mode llamacpp` on the same file).
 - **Calibration**: the temperatures above, nothing else. For your own data, fit them with `basal-calibrate` on the same
   file in process (`--model ./basal-2.0-4.5B-GGUF --mode gguf --gguf <file>`) or against

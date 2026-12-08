@@ -26,7 +26,6 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 - **The state cache with `--llama-graph on`** (Llama models read one way, `--state-cache-gb`): a cached state continued, or a shared prompt longer than one forward, failed with HTTP 500. It is now read in parts, as on the Gemma 4 engine. The basal-3.0 models read two-way and were not affected. Found and fixed by Miłosz Kucharski (@Butterski).
 - **`--mode eager` on Apple Silicon:** memory freed by a long request is given back, so the server no longer grows with each long request until MPS runs out of memory. Reported by @suchysuchar.
 - **basal-router:** cascade fallback names the model that produced the replaced answer. Contributed by Paweł Kiszczak (@pawelkiszczak).
-- **Docs:** what `"facts": "auto"` reads, and where a rule with dates or amounts belongs. Contributed by Greg Brzezinka (@agentGreg).
 
 ## Fixes from the pre-release review
 
@@ -58,6 +57,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 - **A local model folder that ships prepared kernels** compiles at its first start, as with `--prepared off`, unless you set `BASAL_PREPARED_LOCAL=1` or pass `--prepared <dir>`.
 - **`--adapter` on a basal-cortex model** serves without the early exit after the first pass: the core gate head was fitted on the base model.
 - **The `media` extra** requires Pillow 12.2 or later.
+- **Removed `"facts": "auto"`:** the experimental Polish `"facts": "auto"` request option was removed in 3.0.5 so applications compute derived arithmetic and calendar values directly before passing `state` (keeping the inference server leaner). Legacy decision-rule files fitted with `"facts": "off"` normalize cleanly; legacy files fitted with `"facts": "auto"` are rejected at start-up.
 - **Some configurations that ran wrongly are refused at start-up,** each with what to use instead ([WHATS_NEW](WHATS_NEW.md#refused-at-start-up)).
 
 ## Launch models

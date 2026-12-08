@@ -6,7 +6,6 @@ basal-1.5 adds request features on top of the three System One types. They are a
 | feature | what it does | status |
 |---|---|---|
 | [SOAM](SOAM.md) | all questions of a request over one shared state | stable, on by default |
-| [`facts`](#facts-auto) | computed calendar and money facts appended to a Polish state | stable (the models are trained with it) |
 | [`multi`](#multi-which-labels-apply) | independent probability per label and the selected set (threshold, or the set with the best expected IoU / F1 / exact match) | stable API; labels are answered as yes/no questions |
 | [`act`](#act-cost-aware-actions) | the action with the lowest expected cost, or defer to a person | **experimental** |
 | [`tool`](#tool-which-tool-next) | the next tool of an agent from its OpenAI / MCP tool definitions, or answer directly / ask the user / no suitable tool | **experimental** |
@@ -15,44 +14,6 @@ basal-1.5 adds request features on top of the three System One types. They are a
 
 *Experimental* means: the API may change in a minor release, and the measured quality is below what we would call
 production-ready; use it with a person in the loop and check it on your own data.
-
-## `facts: "auto"`
-
-Exact arithmetic is a weak spot of one-pass decisions: a model that answers in one forward pass cannot reliably add
-14 days to a date or compare two gross amounts. With `"facts": "auto"` the server computes such facts from a Polish
-state and appends them, under the header *Fakty pomocnicze (wyliczone automatycznie, bez oceny prawnej)*:
-
-- every date: its weekday, and whether it is a Saturday or a statutory day off (with the holiday's name);
-- gaps in days between consecutive dates, and "today minus N days" when the text states today's date;
-- date + duration for the durations the text mentions ("14 dni", "2 tygodnie", "6 miesięcy");
-- net / gross amounts for a VAT rate the text states (23%, 8%, 5% with "VAT" in the sentence);
-- euro × a stated exchange rate, budget minus what was spent, quantity × unit price and list totals, the tier of a
-  quantity-tiered price list and a stated delivery fee;
-- comparisons of the amounts, as symbols only (`>`, `<`, `=`).
-
-Only arithmetic and calendar facts are added, never a rule ("the deadline is shifted to Monday") or a verdict ("the
-amount exceeds the limit"): which fact matters is the model's decision. The models were trained with and without the
-block, so they work either way; in development tests on Polish date and amount decisions the block raised accuracy by
-about 5 points. Evidence spans never point into the facts block.
-
-```json
-{"state": "Towar odebrano 3 marca 2025 r. Oświadczenie o odstąpieniu wysłano 20 marca 2025 r. ...",
- "facts": "auto",
- "questions": {"in_time": {"type": "noul", "instructions": "Czy odstąpienie od umowy złożono w terminie?"}}}
-```
-
-Polish only (dates in Polish formats, amounts in zł / PLN / euro). The same code is importable:
-`from basal.facts import inject`.
-
-Amounts may use space or dot thousands separators ("14 500", "14.500") and a decimal comma, and a minus right before an
-amount is kept. A fraction of a duration ("1,5 roku", "pół roku") gives no duration fact. A duration's plural is written
-as the models were trained on it ("+ 6 miesiące", "+ 5 lata"): the numbers are right, and the wording changes with the
-next training.
-
-The facts are computed from the state only. Dates, durations and amounts written in a question's `instructions` or
-`criteria`, such as a rule "zwrot w ciągu 14 dni od doręczenia" placed in the question, are not seen, so the block
-cannot relate them to the dates of the state. Put such a rule in the state, after the facts of the case: the block
-reads the first dates of the text.
 
 ## `multi`: which labels apply?
 
@@ -418,7 +379,7 @@ how the shared state is reused, the calibration file and evidence.
 
 | | basal engine (`fast`, `fp8`, …) | `eager` (CUDA / MPS / CPU) | `vllm` | `sglang` | `mlx` | `ollama` / `llamacpp` |
 |---|---|---|---|---|---|---|
-| choice / noul / score, `multi`, `act`, `tool`, `facts` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| choice / noul / score, `multi`, `act`, `tool` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | two option orders | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | calibration file | `CALIBRATION.json` (validated) | `CALIBRATION.json` | `CALIBRATION.vllm.json` if shipped, else `CALIBRATION.json` (1.5: agreement 0.997) | `CALIBRATION.sglang.json` if shipped, else `CALIBRATION.json` | `CALIBRATION.mlx.json` if shipped, else the bf16 file (not validated) | `CALIBRATION.<mode>.json` if shipped, else the bf16 file (not validated) |
 | shared state (SOAM) | one packed row | – (same answers, no speed-up) | prefix caching | RadixAttention | shared-prefix KV cache | the runtime's prompt cache (sequential requests) |

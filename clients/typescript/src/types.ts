@@ -428,7 +428,6 @@ export interface MediaItem {
 
 /** Request fields next to state and questions. */
 export interface RequestOptions {
-  facts?: "off" | "auto";
   think?: "auto" | "off" | "force";
   think_text?: boolean;
   early_exit?: "off" | "0.999" | "0.995" | "0.99" | "0.98";
@@ -516,12 +515,12 @@ export interface DecisionRulesInfo {
   basal_version: string;
   metric: string;
   /** Per rule: its question type, method, parameters and the request conditions it was fitted under (a request with
-   *  another facts mode or early-exit policy is refused, `request_mismatch`). */
+   *  another early-exit policy, reading, or media is refused, `request_mismatch`). */
   rules: Record<string, {
     type: "noul" | "score";
     method: string;
     parameters: { threshold?: number };
-    request: { facts: "off" | "auto"; early_exit: string | null; media: false };
+    request: { early_exit: string | null; media: false; reading?: "two-way" | "prefix" | null };
   }>;
 }
 
@@ -549,7 +548,6 @@ export interface Capabilities {
   decisions_question_types: string[];
   options: { min: number; max: number };
   request: {
-    facts: string[];
     lang: string[];
     media: ("image" | "audio")[];
     detail: string[];

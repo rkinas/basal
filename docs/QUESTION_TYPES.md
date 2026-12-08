@@ -41,8 +41,7 @@ release and their measured quality is below what we call production-ready: check
   ([API.md](API.md#using-the-confidence)).
 - **Options:** `option_keys: "hide"` shows the model only the descriptions (`"show"`, the default, shows `key: description`).
 - **Media** (basal-omni with `--media on`): images and audio in `"media"`; every decision type reads them.
-- **Optional extras:** `"facts": "auto"` (computed calendar and money facts for Polish states), `"evidence": true`
-  (supporting spans, models with an evidence head) — see [FEATURES.md](FEATURES.md).
+- **Optional extras:** `"evidence": true` (supporting spans, models with an evidence head) — see [FEATURES.md](FEATURES.md).
 
 ## choice
 ```json

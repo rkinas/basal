@@ -29,7 +29,7 @@ cd clients/typescript && npm install && npm run build      # dist/
 import { Basal, imageFromBytes } from "basal-client";
 
 const basal = new Basal({ url: "http://127.0.0.1:8000" });   // apiKey, timeout (s), retries, backoff, failOpen,
-                                                              // earlyExit, facts, headers, fetch
+                                                              // earlyExit, headers, fetch
 
 // one question
 const a = await basal.choice(ticket, "Which department should handle this?", {
@@ -62,7 +62,7 @@ a model. For a certified decision pass `maxError` (`preset(state, name, lang, ma
 uses the model's calibration (`certified` in `GET /v1/models`), which was not fitted on these questions, so check it on
 your own labelled data ([SERVING.md](https://github.com/rkinas/basal/blob/main/docs/SERVING.md#guardrails-and-routing-25)).
 
-Per-request fields (`facts`, `think`, `early_exit`, `lang`, `detail`, `media`, `images`, `trace`, `errors`, and any
+Per-request fields (`think`, `early_exit`, `lang`, `detail`, `media`, `images`, `trace`, `errors`, and any
 other field, sent as it is) go in the last argument, with an optional `signal` (`AbortSignal`) to cancel, the call's
 own `timeout` and `failOpen` (below), and `files` (media as files, below). Question fields `ask_if`,
 `depends_on`, `coverage`, `max_error`, `option_keys` and `evidence` are in the types, as are rank questions
