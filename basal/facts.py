@@ -50,7 +50,7 @@ YEAR_BEFORE = re.compile(r"\d{4}(?:-\d{2}-\d{2})?\s+$")  # "2025 roku", "2025-03
 # "1,5 roku", "2.5 tygodnia", "1/2 roku", "pół roku", "półtora miesiąca": a fraction of the unit, not one (it was read
 # as + 1 rok / tydzień / miesiąc)
 FRACTION_BEFORE = re.compile(
-    r"(?:\d(?:[.,]|\s*/\s*)\d+|[½¼¾]|(?<!\w)(?:[Pp]ół(?:tora|torej)?|[Ćć]wierć|[Tt]rzy\s+czwarte))\s+$"
+    r"(?:\d(?:[.,]|\s*[/\u2044\u2215]\s*)\d+|[½¼¾]|(?<!\w)(?:[Pp]ół(?:tora|torej)?|[Ćć]wierć|[Tt]rzy\s+czwarte))\s+$"
 )
 DUR_ORD_BEFORE = re.compile(r"(?:\d{4}-\d{2}-\d{2}|(?<!\d)(?!1\s+$)\d+\.?|\bdnia)\s+$", re.I)
 TEMU_AFTER = re.compile(r"\s+[Tt]emu\b")
@@ -374,13 +374,38 @@ FEE_COND_AFTER = re.compile(
     r"|\bw" + ZS + r"+cenie(?!" + ZS + r"+(?:netto\b|brutto\b|\d))\b"
     r"|\b(?:ponosi|pokrywa|opłaca|po" + ZS + r"+stronie)" + ZS
     + r"+(?:sprzedaw\w*|sprzedając\w*|dostawc\w*|sklep\w*|nadawc\w*)\b"
-    r"|\b(?:od|do|lub)" + ZS + r"+(?:(?:kwoty|sumy|wartości|wysokości|zamówie\w*)" + ZS + r"+)?" + _FEE_NUM_UNIT,
+    r"|\b(?:od|do|lub|albo|bądź)" + ZS + r"+(?:(?:kwoty|sumy|wartości|wysokości|zamówie\w*)" + ZS + r"+)?" + _FEE_NUM_UNIT
+    + r"|\b(?:lub|albo|bądź)" + ZS + r"+(?:osobist\w*" + ZS + r"+)?odbi(?:ór|oru|orem)\b",
     re.I,
 )
+_ALT_CONJ = re.compile(r"\b(?:lub|albo|bądź)\b", re.I)
+_ALT_INTRO = re.compile(r"\b(?:alternatywn\w*|do" + _HWS + r"+wyboru)\b", re.I)
+_ALT_LABEL = re.compile(r"\b(?:wariant\w*|opcj\w*|ofert\w*)\b", re.I)
+_ADD_CONJ = re.compile(r"\b(?:i|oraz)\b", re.I)
+_ALT_SLASH = re.compile(r"(?:" + _HWS + r"*(?:netto|brutto))?" + _HWS + r"*/" + _HWS + r"*", re.I)
+_FEE_ALT_WORD = re.compile(
+    r"\b(?:dostaw\w*|wysyłk\w*|przesyłk\w*|transport\w*|kurier\w*|paczkomat\w*"
+    r"|ekspres\w*|priorytet\w*|standardow\w*|ekonomiczn\w*|pobrani\w*|odbi(?:ór|oru|orem|orze))\b",
+    re.I,
+)
+_FEE_UNREL_NOUN = re.compile(
+    r"\b(?:limit\w*|kaucj\w*|faktur\w*|rachun\w*|paragon\w*|zaliczk\w*|zaliczek|przedpłat\w*|zadat(?:ek|k\w*)"
+    r"|budżet\w*|rabat\w*|zniżk\w*|upust\w*|kar(?:a|y|ze|ę|ą))\b",
+    re.I,
+)
+_FEE_PRE_PICKUP = re.compile(
+    r"\b(?:osobist\w*" + _HWS + r"+)?odbi(?:ór|oru|orem)\b"
+    r"(?:" + _HWS + r"+(?!(?:lub|albo|bądź|nie|niemożliw\w*|niedostępn\w*|brak)\b)[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+){0,3}"
+    + _HWS + r"*(?:\b(?:lub|albo|bądź)\b|/)",
+    re.I,
+)
+_FEE_PRE_ADJ_LINK = re.compile(r"\A" + _HWS + r"*(?:(?:za|na)" + _HWS + r"+)?\Z", re.I)
+_FEE_SLASH_ALT = re.compile(r"\A(?:" + _HWS + r"*(?:netto|brutto))?" + _HWS + r"*/", re.I)
+_HAS_LETTER = re.compile(r"[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]")
 # the end of a number that the digits right after it continue: "2." or "1," (dot thousands or a decimal part),
-# a fraction denominator ("1/"), an apostrophe group ("2'"), or space-separated groups ("2 ", "1 000 "), which a
-# group of exactly three digits continues
-NUM_TAIL = re.compile(r"(?:\d[.,'’]|\d\s*/\s*|(?<![\d.,'’])\d{1,3}(?:" + ZS + r"\d{3})*" + ZS + r")\Z")
+# a fraction denominator ("1/", "1⁄", "1∕"), an apostrophe group ("2'"), or space-separated groups ("2 ", "1 000 "),
+# which a group of exactly three digits continues
+NUM_TAIL = re.compile(r"(?:\d[.,'’]|\d\s*[/\u2044\u2215]\s*|(?<![\d.,'’])\d{1,3}(?:" + ZS + r"\d{3})*" + ZS + r")\Z")
 
 
 # a minus right before an amount's digits, after a space, a tab, an opening bracket or quote, a colon or "=";
@@ -441,7 +466,48 @@ def _continues(text, a, digits):
     """Whether the digits at text[a:] are the last group, decimal part or denominator of a longer number ("2.500 dni",
     "2 500 dni", "1,5 dnia", "1/2 dnia", "2'500 dni"): the count is not those digits alone."""
     t = NUM_TAIL.search(text, max(0, a - 48), a)
-    return t is not None and (t.group().rstrip().endswith((".", ",", "/", "'", "’")) or len(digits) == 3)
+    return t is not None and (t.group().rstrip().endswith((".", ",", "/", "\u2044", "\u2215", "'", "’")) or len(digits) == 3)
+
+
+_FRAC_PRE_OK = frozenset("([{:;=„\"«")
+
+
+def _is_fraction_denom(text, pos):
+    """Whether the number at text[pos:] is the denominator of a fraction (e.g. '1/2 zł', '1 / 2 euro'),
+    not a table/field separator after a date, invoice code or decimal (e.g. '2026-01-15 / 100 zł',
+    '12/2026 / 100 zł')."""
+    i = pos - 1
+    while i >= 0 and text[i] in _HWS_CHARS:
+        i -= 1
+    if i < 0 or text[i] not in ("/", "\u2044", "\u2215"):
+        return False
+    i -= 1
+    while i >= 0 and text[i] in _HWS_CHARS:
+        i -= 1
+    if i < 0 or not text[i].isdecimal():
+        return False
+    while i >= 0 and text[i].isdecimal():
+        i -= 1
+    if i >= 0 and text[i] in ("-", "\u2212", "+"):
+        i -= 1
+    return i < 0 or text[i].isspace() or text[i] in _FRAC_PRE_OK
+
+
+def _strip_parens(s):
+    """Remove balanced parenthesised spans (including nested parentheses) in linear time, leaving unmatched '(' intact."""
+    if "(" not in s:
+        return s
+    out, opens = [], []
+    for ch in s:
+        if ch == "(":
+            opens.append(len(out))
+            out.append(ch)
+        elif ch == ")" and opens:
+            del out[opens.pop():]
+            out.append(" ")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _easter(y):
@@ -634,7 +700,7 @@ def _scan_rates(text):
         if idx + 1 < len(kurs_ms):
             hi = min(hi, kurs_ms[idx + 1].start())
         w = _cut(text, m.end(), hi - m.end())
-        rs = list(RATE_ANY.finditer(w))
+        rs = [r for r in RATE_ANY.finditer(w) if not _is_fraction_denom(text, m.end() + r.start(1))]
         if not rs or not _is_rate_between(w[:rs[0].start(1)]):
             continue
         for r in rs:
@@ -647,11 +713,12 @@ def _scan_rates(text):
             or EUR_NAMED.search(clause_after) is not None
         ):
             rates.append((m.end() + r0.start(1), r0.group(1)))
-    for rx in (RATE_PER, RATE_EQ):
-        found = [(m.start(1), m.group(1)) for m in rx.finditer(text)]
+    for rx, grp in ((RATE_PER, 1), (RATE_EQ, 0)):
+        found = [(m.start(1), m.group(1)) for m in rx.finditer(text) if not _is_fraction_denom(text, m.start(grp))]
         rates += found
         all_rates += found
-    explicit = {m.start(1): (m.start(2), m.group(2)) for m in EURO_X_RATE.finditer(text)}
+    explicit = {m.start(1): (m.start(2), m.group(2)) for m in EURO_X_RATE.finditer(text)
+                if not _is_fraction_denom(text, m.start(1))}
     ext_vals = list(explicit.values())
     rates += ext_vals
     all_rates += ext_vals
@@ -732,7 +799,9 @@ def _vat_rates(text):
     prev_end = 0
     for m in VAT_PCT.finditer(text):
         raw_rate = m.group(1)
-        if "," in raw_rate or "." in raw_rate:
+        if _is_fraction_denom(text, m.start(1)):
+            rate = -1
+        elif "," in raw_rate or "." in raw_rate:
             if int(re.split(r"[.,]", raw_rate, maxsplit=1)[0]) > 30:
                 prev_end = m.end()
                 continue
@@ -804,11 +873,19 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
 
     # stated zł amounts; use: None (free), "rate", "alias" (a stated equivalent of a conversion), "op" (an operand:
     # unit price, fee, budget, spending), "subj" (a labelled amount or a lone line price, compared via the pool)
-    st = [dict(s=m.start(), e=m.end(), v=_signed(text, m.start(1), _dec(m.group(1))), use=None,
-               lab=(LABEL.match(text, m.end()) or [None, None])[1])
-          for m in STATED.finditer(text)]
+    st, frac_starts, frac_ends = [], [], []
+    for m in STATED.finditer(text):
+        if _is_fraction_denom(text, m.start(1)):
+            frac_starts.append(m.start())
+            frac_ends.append(m.end())
+            continue
+        st.append(dict(s=m.start(), e=m.end(), v=_signed(text, m.start(1), _dec(m.group(1))), use=None,
+                       lab=(LABEL.match(text, m.end()) or [None, None])[1]))
     at = {a["s"]: a for a in st}  # (in text order: lookups by position, not scans of every amount per lookup)
     starts = [a["s"] for a in st]
+
+    def has_frac(lo, hi):
+        return bisect_left(frac_starts, lo) < bisect_left(frac_starts, hi)
 
     def stated_at(pos):
         return at.get(pos)
@@ -832,11 +909,11 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
     for _, r in rates:
         distinct.setdefault(_dec(r), r)
     distinct_all = {_dec(r) for _, r in all_rates}
-    rate_per_spans = [(m.start(), m.end()) for m in RATE_PER.finditer(text)]
+    rate_per_spans = [(m.start(), m.end()) for m in RATE_PER.finditer(text) if not _is_fraction_denom(text, m.start(1))]
     eur, seen = [], set()
     for m in EURO.finditer(text):
-        if _in_spans(rate_per_spans, m.start()) or EQ_NEXT.match(text, m.end()):
-            continue  # the "za 1 euro" / "/1 euro" / "1 EUR =" of a rate
+        if _in_spans(rate_per_spans, m.start()) or EQ_NEXT.match(text, m.end()) or _is_fraction_denom(text, m.start(1)):
+            continue  # the "za 1 euro" / "/1 euro" / "1 EUR =" of a rate, or a fraction denominator ("1/2 euro")
         v = _signed(text, m.start(1), _dec(m.group(1)))
         if v == 1 and RATE_EUR_PRE.search(text, max(0, m.start() - 8), m.start()):
             continue
@@ -930,6 +1007,7 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         bad = (b_clause_free != 1 or is_delta or is_sub_budget
                or BUDGET_SCALE_AMT.search(text, b["e"], first_u_in_sb) is not None
                or _NON_PLN_AMT.search(text, m.end(), first_u_in_sb) is not None
+               or has_frac(m.end(), first_u_in_sb)
                or SPEND_NON_TOTAL_PRE.search(text, m.end(), b["s"]) is not None
                or SPEND_RANGE_AFTER.match(text, b["e"], min(first_u_in_sb, b["e"] + 24)) is not None
                or POST_NEG.search(text, m.end(), b["s"]) is not None
@@ -950,28 +1028,35 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                                 if k_u + 1 < len(in_win) and sent(in_win[k_u + 1].start()) == su else u_sent_end)
                 u_clause_start = max(
                     u_sent_start,
-                    b["e"] if sb == su else 0,
+                    b["e"] if sb == su and b["e"] <= u.start() else 0,
                     in_win[k_u - 1].end() if k_u > 0 and sent(in_win[k_u - 1].start()) == su else 0,
                 )
-                if (BUDGET_SCALE_AMT.search(text, u.end(), next_u_start) is not None
-                        or _NON_PLN_AMT.search(text, u_clause_start, next_u_start) is not None
-                        or _SPEND_RECUR_CLAUSE.search(text, u_clause_start, next_u_start) is not None):
+                if sb == su and m.start() >= u.end():
+                    u_clause_end = min(next_u_start, m.start())
+                elif sb == su and b["s"] >= u.end():
+                    u_clause_end = min(next_u_start, b["s"])
+                else:
+                    u_clause_end = next_u_start
+                if (BUDGET_SCALE_AMT.search(text, u.end(), u_clause_end) is not None
+                        or _NON_PLN_AMT.search(text, u_clause_start, u_clause_end) is not None
+                        or has_frac(u_clause_start, u_clause_end)
+                        or _SPEND_RECUR_CLAUSE.search(text, u_clause_start, u_clause_end) is not None):
                     bad = True
                     break
-                u_free = sum(1 for i in range(bisect_left(starts, u.end()), bisect_left(starts, next_u_start))
+                u_free = sum(1 for i in range(bisect_left(starts, u.end()), bisect_left(starts, u_clause_end))
                              if st[i]["use"] is None and st[i] is not b)
                 if u_free > 1:
                     bad = True
                     break
-                x = first_free(u.end(), max(0, min(40, next_u_start - u.end())))
+                x = first_free(u.end(), max(0, min(40, u_clause_end - u.end())))
                 if (not (x and x is not b and x["s"] not in taken)
                         or POST_NEG.search(text, u.end(), x["s"])
                         or BUDGET_DELTA.search(text, u.end(), x["s"])
                         or NESTED_SPEND.search(text, u.end(), x["s"])
                         or SPEND_NON_TOTAL_PRE.search(text, u.end(), x["s"])
-                        or SPEND_RANGE_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 24))
-                        or _SPEND_REL_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 48))
-                        or _SPEND_PER_UNIT_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 80))):
+                        or SPEND_RANGE_AFTER.match(text, x["e"], min(u_clause_end, x["e"] + 24))
+                        or _SPEND_REL_AFTER.match(text, x["e"], min(u_clause_end, x["e"] + 48))
+                        or _SPEND_PER_UNIT_AFTER.match(text, x["e"], min(u_clause_end, x["e"] + 80))):
                     bad = True
                     break
                 used.append((u.group(1).lower(), x))
@@ -996,32 +1081,49 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                     or _CHAIN_MUL_BEFORE.search(text, max(s_lo, m.start(1) - 40), m.start(1)) is not None
                     or SPEND_RANGE_AFTER.match(text, a["e"], min(s_hi, a["e"] + 24)) is not None):
                 bad_lists.add(s_idx)
-            lists.setdefault(s_idx, []).append((int(m.group(1)), a))
+            lists.setdefault(s_idx, []).append((int(m.group(1)), a, m.start(1)))
     for s_idx in bad_lists:
-        for _, a in lists.pop(s_idx, ()):
+        for _, a, _ in lists.pop(s_idx, ()):
             a["use"] = "op"
-    for items in list(lists.values())[:2]:
-        explicit_labs = {a["lab"] for _, a in items if a["lab"]}
+    for s_idx, items in list(lists.items())[:2]:
+        explicit_labs = {a["lab"] for _, a, _ in items if a["lab"]}
         mixed = len(explicit_labs) > 1
-        labs = {a["lab"] for _, a in items}
+        labs = {a["lab"] for _, a, _ in items}
         lab = labs.pop() if len(labs) == 1 else None
         if len(items) == 1 and items[0][0] == 1:  # "1 szt. × P": the price is the total
             items[0][1]["use"] = "subj"
             subjects.append((items[0][1]["v"], lab, items[0][1]))
             continue
+        alt = False
+        if len(items) > 1:
+            s_lo = bounds[s_idx - 1] + 1 if s_idx > 0 else 0
+            lead = _strip_parens(text[s_lo:items[0][2]])
+            has_lead_label = _ALT_LABEL.search(lead) is not None
+            alt = _ALT_INTRO.search(text, s_lo, items[0][2]) is not None
+            if not alt:
+                for i in range(len(items) - 1):
+                    clean = _strip_parens(text[items[i][1]["e"]:items[i + 1][2]])
+                    if _ALT_CONJ.search(clean) or _ALT_SLASH.fullmatch(clean):
+                        alt = True
+                        break
+                    if has_lead_label:
+                        lm = _ALT_LABEL.search(clean)
+                        if lm and not _ADD_CONJ.search(clean[:lm.start()]):
+                            alt = True
+                            break
         tots = []
-        for idx, (n, a) in enumerate(items):
+        for idx, (n, a, _) in enumerate(items):
             if n > 1 and idx < 5:
                 calc.append(f"{n} × {_pl_amount(a['v'])} = {_pl_amount(n * a['v'])}")
             tots.append(n * a["v"])
             a["use"] = "op"
-        if not mixed:
+        if not mixed and not alt:
             if len(tots) > 1:
                 calc.append(" + ".join(_pl_amount(t) for t in tots) + f" = {_pl_amount(sum(tots))}")
             subjects.append((sum(tots), lab, None))
 
     # 4. a quantity-tiered price list and the ordered quantity
-    tiers = list(TIER.finditer(text))
+    tiers = [m for m in TIER.finditer(text) if not _is_fraction_denom(text, m.start(1))]
     if len(tiers) >= 2:
         spans = [(m.start(), m.end()) for m in tiers]
         qs = {int(m.group(1)) for m in QTY.finditer(text)
@@ -1058,7 +1160,133 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
 
     # 5. the delivery fee added to the one total
     if len(subjects) == 1:
-        for m in FEE.finditer(text):
+        free_st = [a for a in st if a["use"] is None]
+        free_starts = [a["s"] for a in free_st]
+        fee_matches = list(FEE.finditer(text))
+        sent_alt_fee = {}
+        sent_non_pln = {}
+
+        def _sent_has_non_pln(sm_idx):
+            res = sent_non_pln.get(sm_idx)
+            if res is None:
+                s_lo = bounds[sm_idx - 1] + 1 if sm_idx > 0 else 0
+                s_hi = bounds[sm_idx] if sm_idx < len(bounds) else len(text)
+                res = _NON_PLN_AMT.search(text, s_lo, s_hi) is not None
+                sent_non_pln[sm_idx] = res
+            return res
+
+        def _window_amts(sm_idx, lo, hi):
+            cands = []
+            for idx_f in range(bisect_left(free_starts, lo), bisect_left(free_starts, hi)):
+                a = free_st[idx_f]
+                cands.append((a["s"], a["e"], a["v"]))
+            for idx_fr in range(bisect_left(frac_starts, lo), bisect_left(frac_starts, hi)):
+                cands.append((frac_starts[idx_fr], frac_ends[idx_fr], None))
+            if _sent_has_non_pln(sm_idx):
+                for nm in _NON_PLN_AMT.finditer(text, lo, hi):
+                    ns_, ne_ = nm.start(), nm.end()
+                    while ns_ > lo and (text[ns_ - 1].isdigit() or text[ns_ - 1] in ",."):
+                        ns_ -= 1
+                    while ne_ < hi and (text[ne_].isdigit() or text[ne_] in ",."):
+                        ne_ += 1
+                    cands.append((ns_, ne_, None))
+            return cands
+
+        def _is_competing_after(f_e, q_s, q_e, sent_hi):
+            gap = _strip_parens(text[f_e:q_s])
+            sep_pos = max(gap.rfind(","), gap.rfind(";"))
+            last_clause = gap[sep_pos + 1:] if sep_pos >= 0 else gap
+            if _FEE_UNREL_NOUN.search(last_clause):
+                return False
+            if _ALT_CONJ.search(last_clause):
+                return True
+            if sep_pos < 0 and _FEE_SLASH_ALT.match(gap):
+                return True
+            if _FEE_ALT_WORD.search(last_clause) and not FEE_SKIP_BETWEEN.search(last_clause):
+                return True
+            if not _HAS_LETTER.search(last_clause):
+                after_q = text[q_e:min(sent_hi, q_e + 32)]
+                asep = min((i for i in (after_q.find(","), after_q.find(";")) if i >= 0), default=len(after_q))
+                after_q = after_q[:asep]
+                if _FEE_ALT_WORD.search(after_q) and not _FEE_UNREL_NOUN.search(after_q):
+                    return True
+            return False
+
+        def _has_competing_before(sm_idx, sent_lo, m, f):
+            pre_lo = max(sent_lo, m.start() - 200)
+            pre = text[pre_lo:m.start()]
+            if "odbi" in pre.lower() and _FEE_PRE_PICKUP.search(_strip_parens(pre)):
+                return True
+            between_mf = None
+            for p_s, p_e, p_v in _window_amts(sm_idx, pre_lo, m.start()):
+                if p_v is not None and p_v == f["v"]:
+                    continue
+                after_p = text[p_e:m.start()]
+                cut_p = min((i for i in (after_p.find(","), after_p.find(";")) if i >= 0), default=len(after_p))
+                clause_after = after_p[:cut_p]
+                if (_FEE_SHIP_WORD.search(clause_after)
+                        and not _FEE_UNREL_NOUN.search(clause_after)
+                        and not FEE_SKIP_BETWEEN.search(clause_after)):
+                    return True
+                if _FEE_PRE_ADJ_LINK.match(after_p):
+                    if between_mf is None:
+                        between_mf = _strip_parens(text[m.end():f["s"]])
+                    if _ALT_CONJ.search(between_mf):
+                        return True
+                if cut_p == len(after_p):
+                    clean_after = _strip_parens(after_p)
+                    if not _FEE_UNREL_NOUN.search(clean_after) and (
+                        _ALT_CONJ.search(clean_after) or _FEE_SLASH_ALT.match(clean_after)
+                    ):
+                        return True
+                before_slice = text[pre_lo:p_s]
+                bsep = max(before_slice.rfind(","), before_slice.rfind(";"))
+                clause_before = before_slice[bsep + 1:] if bsep >= 0 else before_slice
+                if (_FEE_SHIP_WORD.search(clause_before)
+                        and not _FEE_UNREL_NOUN.search(clause_before)
+                        and not FEE_SKIP_BETWEEN.search(clause_before)):
+                    return True
+            return False
+
+        def _has_competing_after(sm_idx, sent_hi, f):
+            post_hi = min(sent_hi, f["e"] + 200)
+            for q_s, q_e, q_v in _window_amts(sm_idx, f["e"], post_hi):
+                if q_v is not None and q_v == f["v"]:
+                    continue
+                if _is_competing_after(f["e"], q_s, q_e, sent_hi):
+                    return True
+            return False
+
+        def _sent_has_alt_fee(sm_idx, lo, hi):
+            key = (sm_idx, lo, hi)
+            res = sent_alt_fee.get(key)
+            if res is not None:
+                return res
+            seg = text[lo:hi]
+            if "odbi" in seg.lower() and _FEE_PRE_PICKUP.search(_strip_parens(seg)):
+                sent_alt_fee[key] = True
+                return True
+            cands = sorted(_window_amts(sm_idx, lo, hi))
+            res = False
+            for idx_a, (a_s, a_e, a_v) in enumerate(cands):
+                before_a = text[lo:a_s]
+                bsep = max(before_a.rfind(","), before_a.rfind(";"))
+                clause_a = before_a[bsep + 1:] if bsep >= 0 else before_a
+                if _FEE_UNREL_NOUN.search(clause_a) or FEE_SKIP_BETWEEN.search(clause_a):
+                    continue
+                for b_s, b_e, b_v in cands[idx_a + 1:]:
+                    if a_v is not None and b_v is not None and a_v == b_v:
+                        continue
+                    if _is_competing_after(a_e, b_s, b_e, hi):
+                        res = True
+                        break
+                if res:
+                    break
+            sent_alt_fee[key] = res
+            return res
+
+        fee_hits = []
+        for m in fee_matches:
             f = first_free(m.end(), 30)
             if f:
                 sm = sent(m.start())
@@ -1075,7 +1303,8 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                     ns = bounds[next_sm - 1] + 1
                     ne = min(bounds[next_sm] if next_sm < len(bounds) else len(text), ns + 250)
                     adj_cond = (_FEE_SHIP_WORD.search(text, ns, ne) is not None
-                                and FEE_COND_AFTER.search(text, ns, ne) is not None)
+                                and (FEE_COND_AFTER.search(text, ns, ne) is not None
+                                     or _sent_has_alt_fee(next_sm, ns, ne)))
                 if not adj_cond and sm > 0:
                     prev_sm = sm - 1
                     for _ in range(2):
@@ -1087,7 +1316,8 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                     ps = bounds[prev_sm - 1] + 1 if prev_sm > 0 else 0
                     pe = min(bounds[prev_sm], ps + 250)
                     adj_cond = (_FEE_SHIP_WORD.search(text, ps, pe) is not None
-                                and FEE_COND_AFTER.search(text, ps, pe) is not None)
+                                and (FEE_COND_AFTER.search(text, ps, pe) is not None
+                                     or _sent_has_alt_fee(prev_sm, ps, pe)))
                 if (FEE_FREE_BEFORE.search(text, max(sent_start, m.start() - 32), m.start())
                         or FEE_SKIP_BETWEEN.search(text, m.end(), f["s"])
                         or _FEE_BREAK_BETWEEN.search(text, m.end(), f["s"])
@@ -1098,13 +1328,18 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                         or FEE_PER_UNIT.match(text, f["e"], min(sent_end, f["e"] + 80))
                         or FEE_RANGE_OR_MUL_AFTER.match(text, f["e"], min(sent_end, f["e"] + 24))
                         or FEE_COND_AFTER.search(text, f["e"], min(sent_end, f["e"] + 200))
+                        or _has_competing_before(sm, sent_start, m, f)
+                        or _has_competing_after(sm, sent_end, f)
                         or adj_cond
                         or (subjects[0][1] and f["lab"] and subjects[0][1] != f["lab"])):
                     continue
-                t = subjects[0][0]
-                calc.append(f"{_pl_amount(t)} + {_pl_amount(f['v'])} = {_pl_amount(t + f['v'])}")
+                fee_hits.append(f)
+        if fee_hits and len({f["v"] for f in fee_hits}) == 1:
+            t = subjects[0][0]
+            f0 = fee_hits[0]
+            calc.append(f"{_pl_amount(t)} + {_pl_amount(f0['v'])} = {_pl_amount(t + f0['v'])}")
+            for f in fee_hits:
                 f["use"] = "op"
-                break
 
     # 6. net/gross of the labelled amounts and totals, for the one VAT rate stated
     for a in st:
@@ -1204,7 +1439,8 @@ def facts(text):
     covered = set()
     scanned_rates = _scan_rates(text)
     rate_at = {p for p, _ in scanned_rates[2]}  # an exchange rate is not an amount to put VAT on
-    for m in [m for m in AMOUNT.finditer(text) if m.start() not in rate_at][:MAX_AMOUNTS]:
+    for m in [m for m in AMOUNT.finditer(text)
+              if m.start() not in rate_at and not _is_fraction_denom(text, m.start(1))][:MAX_AMOUNTS]:
         x = _signed(text, m.start(1), _dec(m.group(1)))
         for r in rates:
             k = 1 + Decimal(r) / 100

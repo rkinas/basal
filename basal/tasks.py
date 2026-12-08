@@ -22,6 +22,7 @@ calibration file ("task_thresholds"); basal-calibrate fits them on labelled task
 import json
 import math
 import re
+import unicodedata
 from collections import Counter
 from decimal import Decimal, InvalidOperation
 
@@ -600,7 +601,7 @@ def _with_leading_sign(state, s0, txt):
         if before and not _blocks_sign(before):
             return "-" + txt[1:].lstrip(_HWS_CHARS)
         return txt
-    if txt[0] not in "0123456789.,$€£¥":
+    if not (txt[0].isdecimal() or txt[0] in ".,$€£¥"):
         return txt
     pre = state[line_start:s0]
     m = (_LEADING_SIGN if txt[0] in _CURR_SYMBOLS else _LEADING_SIGN_CURR).search(pre)
@@ -664,6 +665,8 @@ def parse_number(text, integer=False, lang=None):
             raw = rest.lstrip(" \t")
         if raw[:1] in "$€£¥":
             raw = raw[1:].lstrip(" \t")
+    if not raw.isascii():
+        raw = "".join(str(unicodedata.decimal(ch)) if not ch.isascii() and ch.isdecimal() else ch for ch in raw)
     point, comma = raw.rfind("."), raw.rfind(",")
     sep = "." if point > comma else ","
     split = max(point, comma)
