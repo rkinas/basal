@@ -984,6 +984,7 @@ def test_tpu_model_config_and_stack_params_handle_null_kv_heads_and_head_dim(tmp
     KV = c["kv_heads"] * c["head_dim"]
     w = {
         "model.embed_tokens.weight": np.ones((16, H), dtype=np.float32),
+        "lm_head.weight": np.ones((16, H), dtype=np.float32),
         "model.norm.weight": np.ones((H,), dtype=np.float32),
     }
     for i in range(L):

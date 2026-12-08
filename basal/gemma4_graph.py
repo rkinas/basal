@@ -95,6 +95,14 @@ def supports(model):
     if getattr(text_model(model).config, "enable_moe_block", False):
         return "Gemma 4 MoE layers (26B-A4B) are not in the CUDA graph engine; use --mode eager or vllm"
     cfg = text_model(model).config
+    uba_c = getattr(cfg, "use_bidirectional_attention", None)
+    uba_m = getattr(model.config, "use_bidirectional_attention", None)
+    if (uba_c == "all" or uba_c is True
+            or uba_m == "all" or uba_m is True
+            or getattr(cfg, "is_causal", True) is False
+            or getattr(model.config, "is_causal", True) is False):
+        return ('the Gemma graph supports causal text attention only (not use_bidirectional_attention="all"/True or '
+                "is_causal=False); use --mode eager")
     if getattr(cfg, "hidden_activation", "gelu_pytorch_tanh") != "gelu_pytorch_tanh":
         return "the Gemma graph requires the gelu_pytorch_tanh activation; use --mode eager"
     if getattr(cfg, "attention_bias", False):
@@ -240,6 +248,14 @@ class Gemma4Graph:
                  nvfp4_scope="all", stream=None, global_attn="flex"):
         lm = self.lm = text_model(model)
         cfg = self.cfg = lm.config
+        uba_c = getattr(cfg, "use_bidirectional_attention", None)
+        uba_m = getattr(model.config, "use_bidirectional_attention", None)
+        if (uba_c == "all" or uba_c is True
+                or uba_m == "all" or uba_m is True
+                or getattr(cfg, "is_causal", True) is False
+                or getattr(model.config, "is_causal", True) is False):
+            raise ValueError('the Gemma graph supports causal text attention only (not use_bidirectional_attention="all"/True '
+                             "or is_causal=False); use --mode eager")
         n = cfg.num_hidden_layers
         self.layers = list(lm.layers[:n])
         self.types = list(cfg.layer_types[:n])
@@ -368,11 +384,13 @@ class Gemma4Graph:
         `keep` layers stay bf16 (--fp8-bf16-layers). layers: their indices (default every layer). int8: block-scaled
         int8 instead (basal/int8block.py, --mode int8; the same blocks). -> the number of GEMMs."""
         from .fp8block import BLOCK, BlockFP8Linear, fits, sm90
+        idxs = range(len(self.layers)) if layers is None else layers
+        dev = next((p.device for i in idxs for p in self.layers[i].parameters()), self.lm.embed_tokens.weight.device)
         if int8:
             from .int8block import Int8BlockLinear as BlockFP8Linear, build
             build()  # the Triton kernel, before any layer is compiled
         else:
-            sm90()  # which GEMM the layers run, decided before they are compiled
+            sm90(dev)  # which GEMM the layers run, decided before they are compiled
         n = 0
 
         def ok(merged):
@@ -385,7 +403,7 @@ class Gemma4Graph:
                 o += k
             return f
 
-        for i in range(len(self.layers)) if layers is None else layers:
+        for i in idxs:
             if i < keep or i >= len(self.layers) - keep:
                 continue
             layer = self.layers[i]

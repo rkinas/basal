@@ -126,11 +126,14 @@ def is_llama(model):
     layers = getattr(mm, "layers", None)
     if not layers:
         return False
+    uba = getattr(model.config, "use_bidirectional_attention", None)
     return (all(type(layer).__name__ == "LlamaDecoderLayer"
                 and type(layer.self_attn).__name__ == "LlamaAttention"
                 and type(layer.mlp).__name__ == "LlamaMLP" for layer in layers)
             and getattr(model.config, "hidden_act", "silu") == "silu"
-            and not getattr(model.config, "sliding_window", None))
+            and not getattr(model.config, "sliding_window", None)
+            and getattr(model.config, "is_causal", True) is not False
+            and uba != "all" and uba is not True)
 
 
 def _params(m):
@@ -318,6 +321,10 @@ class LlamaGraph:
 
     def __init__(self, model, compile=False, merge=True, fp8=None, fp8_bf16_layers=2, bidir_layers=None,
                  stream=None, deterministic=False):
+        from .engine import noncausal_reason_cfg
+        if why_nc := noncausal_reason_cfg(model.config):
+            raise ValueError(f"LlamaGraph supports causal attention only ({why_nc} is unsupported; "
+                             "serve this model with --mode eager)")
         if not is_llama(model):
             raise ValueError("LlamaGraph requires a standard LlamaForCausalLM decoder with SiLU MLP")
         self.lm = model.model
@@ -444,11 +451,13 @@ class LlamaGraph:
         """Pure-Triton 128x128 Block-FP8 (or Block-INT8) quantization for Llama layers (preserving biases on 1.5B/4.5B).
         Every Bielik 3.0 projection dimension (1536, 2048, 4096, 256, 1024, 8960, 11008, 14336) is a multiple of 128."""
         cls = int8block.Int8BlockLinear if int8 else fp8block.BlockFP8Linear
+        idxs = range(len(self.layers)) if layers is None else layers
+        dev = next((p.device for i in idxs for p in self.layers[i].parameters()), self.lm.embed_tokens.weight.device)
         if int8:
             int8block.build()
         else:
             fp8block.FORMAT.build()  # pure Triton (no FlashInfer dependency required)
-            fp8block.sm90()  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
+            fp8block.sm90(dev)  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
         n = 0
 
         def ok_merged(pair):
@@ -461,7 +470,7 @@ class LlamaGraph:
                 o += k
             return f
 
-        for i in (range(len(self.layers)) if layers is None else layers):
+        for i in idxs:
             if i < keep or i >= len(self.layers) - keep:
                 continue
             layer = self.layers[i]

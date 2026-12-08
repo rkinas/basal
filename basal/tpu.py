@@ -53,6 +53,9 @@ def model_config(model_dir):
     cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     if cfg.get("model_type") != "llama":
         raise ValueError(f"TPU backend supports Llama-architecture checkpoints, got {cfg.get('model_type')!r}")
+    if cfg.get("is_causal") is False:
+        raise ValueError("TPU backend supports causal attention only, got is_causal=False: "
+                         "serve this checkpoint with --mode eager")
     act = cfg.get("hidden_act", "silu")  # (transformers' LlamaConfig default)
     if act != "silu":  # the forward's MLP is SwiGLU (tpu_kernels.swiglu): another activation would be read as SiLU
         raise ValueError(f"TPU backend implements the SiLU-gated MLP (hidden_act 'silu'), got hidden_act {act!r}: "
@@ -78,7 +81,8 @@ def model_config(model_dir):
                 kv_heads=n_kv, head_dim=hd, eps=eps, theta=float(theta),
                 max_pos=cfg.get("max_position_embeddings"),
                 attention_bias=bool(cfg.get("attention_bias", False)),
-                mlp_bias=bool(cfg.get("mlp_bias", False)))
+                mlp_bias=bool(cfg.get("mlp_bias", False)),
+                tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)))
 
 
 def stack_params(w, c, dtype="bfloat16"):
@@ -102,7 +106,7 @@ def stack_params(w, c, dtype="bfloat16"):
         return np.asarray(w[name]).astype(dt)
 
     def bias(name, out, enabled, sl=slice(None)):
-        if enabled and name in w:
+        if enabled:
             out[sl] = get(name)
 
     def fill(i):
@@ -119,8 +123,22 @@ def stack_params(w, c, dtype="bfloat16"):
 
     with ThreadPoolExecutor(min(16, os.cpu_count() or 1)) as ex:  # numpy copies release the GIL: ~5x faster load
         list(ex.map(fill, range(L)))
-    embed = get("model.embed_tokens.weight")
-    head = get("lm_head.weight") if "lm_head.weight" in w else embed  # tied embeddings
+    tied = bool(c.get("tie_word_embeddings", False))
+    has_emb = "model.embed_tokens.weight" in w
+    has_head = "lm_head.weight" in w
+    if tied:
+        if has_emb and has_head:
+            embed = get("model.embed_tokens.weight")
+            head = get("lm_head.weight")
+        elif has_emb:
+            embed = head = get("model.embed_tokens.weight")
+        elif has_head:
+            embed = head = get("lm_head.weight")
+        else:
+            raise KeyError("model.embed_tokens.weight")
+    else:
+        embed = get("model.embed_tokens.weight")
+        head = get("lm_head.weight")
     return dict(embed=embed, norm=get("model.norm.weight"), lm_head=head, layers=lay)
 
 

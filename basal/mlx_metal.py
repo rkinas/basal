@@ -276,7 +276,8 @@ class MLXMetalForward:
                     pv = pk
                     k_all, v_all = k_bhd, v_bhd
                 kv_out.append((k_all, v_all))
-                o_2d = ma.past_kv_attn(q[None], k[None], v[None], pk, pv, ly.scale).reshape(P, ly.H * ly.D)
+                q_a, k_a, v_a, pk_a, pv_a = _align_qkv(q[None], k[None], v[None], pk, pv)
+                o_2d = ma.past_kv_attn(q_a, k_a, v_a, pk_a, pv_a, ly.scale).reshape(P, ly.H * ly.D)
             else:
                 # Write directly in BHD [1, H, P, D] for zero-transpose Steel FlashAttention!
                 q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
@@ -373,12 +374,13 @@ class MLXMetalForward:
             pk, pv = past[i]
             use_zerocopy = T <= 64 or (S <= 8 and S * ly.H > 32 * ly.Hkv)
             if use_zerocopy:
-                o = ma.past_kv_attn(
+                q_a, k_a, v_a, pk_a, pv_a = _align_qkv(
                     q.reshape(B, S, ly.H, ly.D),
                     k.reshape(B, S, ly.Hkv, ly.D),
                     v.reshape(B, S, ly.Hkv, ly.D),
-                    pk, pv, ly.scale,
-                ).reshape(T, ly.H * ly.D)
+                    pk, pv,
+                )
+                o = ma.past_kv_attn(q_a, k_a, v_a, pk_a, pv_a, ly.scale).reshape(T, ly.H * ly.D)
             else:
                 q4 = q.reshape(B, S, ly.H, ly.D).transpose(0, 2, 1, 3)
                 k4 = k.reshape(B, S, ly.Hkv, ly.D).transpose(0, 2, 1, 3)
@@ -501,16 +503,29 @@ class MLXMetalForward:
           groups through the 2-pass KV path and `> 512` two-way prompts through `hidden_two_way_single`).
         - Layer `N-1` always uses Split-KV FP32 `readout_attn` strictly on the `R` readout tokens.
         """
+        if ids.ndim != 1 or ids.shape[0] < 1:
+            raise ValueError(f"MLXMetalForward.hidden_flat expects non-empty 1D ids [T], got shape {tuple(ids.shape)}")
+        if ro_idx.ndim != 1 or ro_idx.shape[0] < 1:
+            raise ValueError(
+                f"MLXMetalForward.hidden_flat expects non-empty 1D ro_idx [R], got shape {tuple(ro_idx.shape)}"
+            )
         T = int(ids.shape[0])
         R = int(ro_idx.shape[0])
+        if pos.ndim != 1 or pos.shape[0] < T or grp.ndim != 1 or grp.shape[0] < T or seg.ndim != 1 or seg.shape[0] < T:
+            raise ValueError(f"MLXMetalForward.hidden_flat expects 1D pos/grp/seg of length >= {T}")
+        ro_idx = ro_idx.astype(mx.int32)
+        ro_idx = mx.where(ro_idx < 0, ro_idx + T, ro_idx)
+        if int(mx.min(ro_idx).item()) < 0 or int(mx.max(ro_idx).item()) >= T:
+            raise ValueError(f"MLXMetalForward.hidden_flat: readout index out of range [0, {T})")
+        pos_t, grp_t, seg_t = pos[:T], grp[:T], seg[:T]
         h = self.m.embed_tokens(ids)  # [T, D_model]
         x = self._first_norm(h)
 
         use_steel_flat = (T <= self.STEEL_FLAT_TOKENS)
         flat_mask = None
         if use_steel_flat:
-            gi, gj = grp[:, None], grp[None, :]
-            si, sj = seg[:, None], seg[None, :]
+            gi, gj = grp_t[:, None], grp_t[None, :]
+            si, sj = seg_t[:, None], seg_t[None, :]
             causal = mx.tril(mx.ones((T, T), dtype=mx.bool_)) & ((sj == 0) | (sj == si))
             if two_way:
                 vis = (gi >= 0) & (gj == gi) & (((si == 0) & (sj == 0)) | causal)
@@ -526,11 +541,11 @@ class MLXMetalForward:
             ly = self.layers[i]
             qkv_raw, qkv_b = ly.proj_qkv(x)
             if use_steel_flat and not (not _is_fp32_proj(qkv_raw, qkv_b) and T <= 8 and T * ly.H > 32 * ly.Hkv):
-                q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
+                q, k, v = mk.qkv_rope(qkv_raw, pos_t, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=True)
                 o = scaled_dot_product_attention(q, k, v, cache=None, scale=ly.scale, mask=flat_mask)
                 o_2d = o[0].transpose(1, 0, 2).reshape(T, ly.H * ly.D)
             elif use_hybrid:
-                q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
+                q, k, v = mk.qkv_rope(qkv_raw, pos_t, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
                 if not _is_fp32_proj(qkv_raw, qkv_b) and P <= 8 and P * ly.H > 32 * ly.Hkv:
                     empty = mx.zeros((1, ly.Hkv, 0, ly.D), dtype=q.dtype)
                     op = ma.past_kv_attn(q[:P][None], k[:P][None], v[:P][None], empty, empty, ly.scale)[0]
@@ -543,9 +558,9 @@ class MLXMetalForward:
                 osfx = ma.suffix_soam_attn(q[P:], k, v, sfx_bstart, P, ly.scale)
                 o_2d = mx.concatenate([op, osfx], axis=0).reshape(T, ly.H * ly.D)
             else:
-                q, k, v = mk.qkv_rope(qkv_raw, pos, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
+                q, k, v = mk.qkv_rope(qkv_raw, pos_t, ly.inv_freq, ly.H, ly.Hkv, ly.D, ly.trad, bias=qkv_b, bhd=False)
                 bb = blk_bounds if blk_bounds is not None else mx.array([[0, 1]], dtype=mx.int32)
-                o_2d = ma.flat_soam_attn(q, k, v, grp, seg, bb, ly.scale, two_way=two_way).reshape(T, ly.H * ly.D)
+                o_2d = ma.flat_soam_attn(q, k, v, grp_t, seg_t, bb, ly.scale, two_way=two_way).reshape(T, ly.H * ly.D)
             r = ly.o_proj(o_2d)
             h, x2 = mk.add_rmsnorm(h, r, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)
             d_raw = ly.mlp_step(x2)
@@ -557,14 +572,14 @@ class MLXMetalForward:
         # Last layer: K/V for all T tokens, then Split-KV FP32 readout attention ONLY on R readout tokens!
         ly = self.layers[self.last]
         kv_raw, kv_b = ly.proj_kv(x)
-        k, v = mk.kv_rope(kv_raw, pos, ly.inv_freq, ly.Hkv, ly.D, ly.trad, bias=kv_b, bhd=False)
+        k, v = mk.kv_rope(kv_raw, pos_t, ly.inv_freq, ly.Hkv, ly.D, ly.trad, bias=kv_b, bhd=False)
         h_ro = h[ro_idx]
         x_ro = x[ro_idx]
-        pos_ro = pos[ro_idx]
+        pos_ro = pos_t[ro_idx]
         q_raw = ly.q_proj(x_ro)
         q_ro = mk.q_rope(q_raw, pos_ro, ly.inv_freq, ly.H, ly.D, ly.trad, bias=ly.q_proj.bias, bhd=False)
         q_ro, k, v = _align_qkv(q_ro, k, v)
-        o_ro = ma.readout_attn(q_ro, k, v, ro_idx, grp, seg, ly.scale, two_way=two_way).reshape(R, ly.H * ly.D)
+        o_ro = ma.readout_attn(q_ro, k, v, ro_idx, grp_t, seg_t, ly.scale, two_way=two_way).reshape(R, ly.H * ly.D)
         r_ro = ly.o_proj(o_ro)
         h_ro, x2_ro = mk.add_rmsnorm(h_ro, r_ro, ly.post_w, ly.post_eps, bias=ly.o_proj.bias)
         d_ro = ly.mlp_step(x2_ro)
@@ -578,6 +593,10 @@ class MLXMetalForward:
         mask memory even at `L = 4096`) and Split-KV FP32 `readout_attn(..., two_way=True)` on
         layer `N-1` strictly for token `L - 1`.
         """
+        if ids.ndim != 1 or ids.shape[0] < 1:
+            raise ValueError(
+                f"MLXMetalForward.hidden_two_way_single expects non-empty 1D ids [L], got shape {tuple(ids.shape)}"
+            )
         L = int(ids.shape[0])
         pos = mx.arange(L, dtype=mx.int32)
         h = self.m.embed_tokens(ids)

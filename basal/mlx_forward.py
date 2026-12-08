@@ -45,10 +45,13 @@ def bits_equal(a, b):
 def _stacked(mods):
     """One linear layer of the class of mods[0] whose arrays (weight; scales and biases when quantised; bias) are those
     of mods stacked along the output dimension; None if they do not stack."""
+    if not mods:
+        return None
     m0 = mods[0]
     if any(type(m) is not type(m0) or set(m.keys()) != set(m0.keys()) for m in mods):
         return None
-    if any(getattr(m, k, None) != getattr(m0, k, None) for m in mods for k in ("group_size", "bits", "mode")):
+    if any((hasattr(m, k), getattr(m, k, None)) != (hasattr(m0, k), getattr(m0, k, None))
+           for m in mods for k in ("group_size", "bits", "mode")):
         return None
     new = type(m0).__new__(type(m0))
     nn.Module.__init__(new)
@@ -56,7 +59,9 @@ def _stacked(mods):
         if hasattr(m0, k):
             setattr(new, k, getattr(m0, k))
     for k, v in m0.items():
-        if not isinstance(v, mx.array) or v.ndim == 0 or any(m[k].shape[1:] != v.shape[1:] for m in mods):
+        if (not isinstance(v, mx.array) or v.ndim == 0
+                or any(not isinstance(m[k], mx.array) or m[k].shape[1:] != v.shape[1:] or m[k].dtype != v.dtype
+                       for m in mods)):
             return None
         new[k] = mx.concatenate([m[k] for m in mods], axis=0)
     mx.eval(new.parameters())

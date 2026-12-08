@@ -178,7 +178,8 @@ def test_r5_eng_02__mistral_omitted_sliding_window_refused_and_explicit_null_all
     probs = be.run([[2, 3, 4, 5]], [[10, 11, 12]])
     assert len(probs) == 1 and abs(sum(probs[0]) - 1.0) < 1e-5
 
-    # Control: explicit sliding_window=0 or layer_types all full_attention -> allowed
+    # Control: explicit sliding_window=0 -> allowed; extraneous all-full layer_types still refused
+    # because HF Mistral ignores layer_types and applies its sliding window.
     zero_dir = tmp_path / "mistral_zero"
     zero_dir.mkdir()
     (zero_dir / "config.json").write_text(json.dumps({**raw_cfg, "sliding_window": 0}), encoding="utf-8")
@@ -189,7 +190,7 @@ def test_r5_eng_02__mistral_omitted_sliding_window_refused_and_explicit_null_all
     (full_lt_dir / "config.json").write_text(
         json.dumps({**raw_cfg, "layer_types": ["full_attention", "full_attention"]}), encoding="utf-8"
     )
-    assert mlx_sliding_mistral_refused(full_lt_dir) is None
+    assert mlx_sliding_mistral_refused(full_lt_dir) is not None
 
 
 # ---------------------------------------------------------------------------

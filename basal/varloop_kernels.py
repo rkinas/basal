@@ -904,7 +904,14 @@ def _build():
     @triton_op("basal::varloop_attn512_twoway", mutates_args=())
     def op_attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, twl: torch.Tensor,
                           scale: float, has_tw: bool) -> torch.Tensor:
+        _check_attn_qkv(q, k, v, name="basal::varloop_attn512_twoway", same_len=True)
         B, Hq, L, D = q.shape
+        if has_tw:
+            twl = _expand_twl(twl, B, q.device, "basal::varloop_attn512_twoway")
+        same = v is k
+        q = q if q.stride(-1) == 1 else q.contiguous()
+        k = k if k.stride(-1) == 1 else k.contiguous()
+        v = k if same else (v if v.stride(-1) == 1 else v.contiguous())
         o = torch.empty_like(q)
         if L == 0:
             return o
@@ -928,8 +935,16 @@ def _build():
     @triton_op("basal::varloop_workset_attn", mutates_args=())
     def op_workset_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, qpos: torch.Tensor,
                         twl: torch.Tensor, scale: float, window: int, has_tw: bool) -> torch.Tensor:
+        _check_attn_qkv(q, k, v, name="basal::varloop_workset_attn", same_len=False)
         B, Hq, M_q, D = q.shape
+        qpos = _expand_qpos(qpos, B, M_q, q.device, "basal::varloop_workset_attn")
+        if has_tw:
+            twl = _expand_twl(twl, B, q.device, "basal::varloop_workset_attn")
         Lk = k.shape[2]
+        same = v is k
+        q = q if q.stride(-1) == 1 else q.contiguous()
+        k = k if k.stride(-1) == 1 else k.contiguous()
+        v = k if same else (v if v.stride(-1) == 1 else v.contiguous())
         o = torch.empty_like(q)
         if M_q == 0:
             return o
@@ -1438,19 +1453,58 @@ def grouped_moe_forward_fp8(x: torch.Tensor, top_k_index: torch.Tensor, top_k_we
     return out_mk.view(M, K, D).sum(dim=1).to(x.dtype)
 
 
+_INT_DTYPES = (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)
+
+
+def _check_attn_qkv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, *, name: str, same_len: bool) -> None:
+    if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
+        raise ValueError(f"{name}: expected 4D q/k/v tensors, got {q.ndim}D/{k.ndim}D/{v.ndim}D")
+    if k.device != q.device or v.device != q.device or k.is_cuda != q.is_cuda or v.is_cuda != q.is_cuda:
+        raise ValueError(f"{name}: q/k/v must be on the same device, got {q.device}/{k.device}/{v.device}")
+    if k.dtype != q.dtype or v.dtype != q.dtype:
+        raise ValueError(f"{name}: q/k/v must have the same dtype, got {q.dtype}/{k.dtype}/{v.dtype}")
+    B, Hq, L, D = q.shape
+    Hkv = k.shape[1]
+    if Hq <= 0 or Hkv <= 0 or Hq % Hkv != 0:
+        raise ValueError(f"{name}: query heads ({Hq}) must be a positive multiple of key/value heads ({Hkv})")
+    if k.shape[0] != B or k.shape[3] != D or (same_len and k.shape[2] != L):
+        raise ValueError(f"{name}: k shape {tuple(k.shape)} incompatible with q shape {tuple(q.shape)}")
+    if v.shape != k.shape:
+        raise ValueError(f"{name}: v shape {tuple(v.shape)} does not match k shape {tuple(k.shape)}")
+
+
+def _expand_twl(twl: torch.Tensor, B: int, device, name: str) -> torch.Tensor:
+    if twl.dtype not in _INT_DTYPES:
+        raise ValueError(f"{name}: twl must have an integer dtype, got {twl.dtype}")
+    if twl.ndim != 1 or twl.shape[0] not in (1, B):
+        raise ValueError(f"{name}: twl must have shape ({B},) or (1,), got {tuple(twl.shape)}")
+    return twl.to(dtype=torch.int64, device=device).expand(B).contiguous()
+
+
+def _expand_qpos(qpos: torch.Tensor, B: int, M_q: int, device, name: str) -> torch.Tensor:
+    if qpos.dtype not in _INT_DTYPES:
+        raise ValueError(f"{name}: qpos must have an integer dtype, got {qpos.dtype}")
+    if qpos.ndim != 2 or qpos.shape[0] not in (1, B) or qpos.shape[1] != M_q:
+        raise ValueError(f"{name}: qpos must have shape ({B}, {M_q}) or (1, {M_q}), got {tuple(qpos.shape)}")
+    return qpos.to(dtype=torch.int64, device=device).expand(B, M_q).contiguous()
+
+
 def attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float,
                    twl: torch.Tensor | None = None) -> torch.Tensor:
     """Fused Triton FlashAttention for 512D (and 256D) global Gemma 4 heads with native GQA & exact Two-Way `twl`.
     Eliminates O(L^2) HBM SDPBackend.MATH materialization on Blackwell sm_120, Hopper sm_90, Ada sm_89, Ampere sm_80!"""
+    _check_attn_qkv(q, k, v, name="attn512_twoway", same_len=True)
     B, Hq, L, D = q.shape
-    if (q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512) and k.shape[2] == L
-            and prepare()):
+    tw_exp = _expand_twl(twl, B, q.device, "attn512_twoway") if twl is not None else None
+    if (q.is_cuda and k.is_cuda and v.is_cuda and q.dtype in (torch.bfloat16, torch.float16)
+            and k.dtype == q.dtype and v.dtype == q.dtype and k.device == q.device and v.device == q.device
+            and D in (64, 128, 256, 512) and k.shape[2] == L and prepare()):
         same = v is k
         q_c = q if q.stride(-1) == 1 else q.contiguous()
         k_c = k if k.stride(-1) == 1 else k.contiguous()
         v_c = k_c if same else (v if v.stride(-1) == 1 else v.contiguous())
-        has_tw = twl is not None
-        tw_arg = twl.to(dtype=torch.int64, device=q.device).contiguous() if has_tw else q.new_empty(1, dtype=torch.int64)
+        has_tw = tw_exp is not None
+        tw_arg = tw_exp if has_tw else q.new_empty(1, dtype=torch.int64)
         return torch.ops.basal.varloop_attn512_twoway(q_c, k_c, v_c, tw_arg, float(scale), has_tw)
     # Exact PyTorch reference fallback (CPU / fp32)
     g = Hq // k.shape[1]
@@ -1458,8 +1512,8 @@ def attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: flo
     v_e = v.repeat_interleave(g, dim=1) if g > 1 else v
     i = torch.arange(L, device=q.device)
     causal = (i[:, None] >= i[None, :])[None]
-    if twl is not None:
-        in_tw = (i[:, None] <= twl[:, None, None]) & (i[None, :] <= twl[:, None, None])
+    if tw_exp is not None:
+        in_tw = (i[:, None] <= tw_exp[:, None, None]) & (i[None, :] <= tw_exp[:, None, None])
         mask = (causal | in_tw)[:, None]
     else:
         mask = causal[:, None].expand(B, 1, L, L)
@@ -1469,26 +1523,31 @@ def attn512_twoway(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: flo
 def workset_gqa_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, qpos: torch.Tensor,
                      scale: float, window: int = 0, twl: torch.Tensor | None = None) -> torch.Tensor:
     """Sparse Working-Set Query [B, Hq, M, D] attending to Full Shared KV [B, Hkv, L, D] at true positions `qpos`."""
+    _check_attn_qkv(q, k, v, name="workset_gqa_attn", same_len=False)
     B, Hq, M_q, D = q.shape
     Lk = k.shape[2]
-    if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16) and D in (64, 128, 256, 512) and prepare():
+    qp_exp = _expand_qpos(qpos, B, M_q, q.device, "workset_gqa_attn")
+    tw_exp = _expand_twl(twl, B, q.device, "workset_gqa_attn") if twl is not None else None
+    if (q.is_cuda and k.is_cuda and v.is_cuda and q.dtype in (torch.bfloat16, torch.float16)
+            and k.dtype == q.dtype and v.dtype == q.dtype and k.device == q.device and v.device == q.device
+            and D in (64, 128, 256, 512) and prepare()):
+        same = v is k
         q_c = q if q.stride(-1) == 1 else q.contiguous()
         k_c = k if k.stride(-1) == 1 else k.contiguous()
-        v_c = v if v.stride(-1) == 1 else v.contiguous()
-        qp_c = qpos.to(dtype=torch.int64, device=q.device).contiguous()
-        has_tw = (twl is not None) and (window <= 0)
-        tw_arg = twl.to(dtype=torch.int64, device=q.device).contiguous() if has_tw else q.new_empty(1, dtype=torch.int64)
-        return torch.ops.basal.varloop_workset_attn(q_c, k_c, v_c, qp_c, tw_arg, float(scale), int(window), has_tw)
+        v_c = k_c if same else (v if v.stride(-1) == 1 else v.contiguous())
+        has_tw = (tw_exp is not None) and (window <= 0)
+        tw_arg = tw_exp if has_tw else q.new_empty(1, dtype=torch.int64)
+        return torch.ops.basal.varloop_workset_attn(q_c, k_c, v_c, qp_exp, tw_arg, float(scale), int(window), has_tw)
     # Exact PyTorch reference fallback
     g = Hq // k.shape[1]
     k_e = k.repeat_interleave(g, dim=1) if g > 1 else k
     v_e = v.repeat_interleave(g, dim=1) if g > 1 else v
     k_idx = torch.arange(Lk, device=q.device)[None, None, :]
-    qp = qpos[:, :, None]
+    qp = qp_exp[:, :, None]
     if window > 0:
         mask = (qp >= k_idx) & ((qp - k_idx) < window)
-    elif twl is not None:
-        in_tw = (qp <= twl[:, None, None]) & (k_idx <= twl[:, None, None])
+    elif tw_exp is not None:
+        in_tw = (qp <= tw_exp[:, None, None]) & (k_idx <= tw_exp[:, None, None])
         mask = (qp >= k_idx) | in_tw
     else:
         mask = qp >= k_idx

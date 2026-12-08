@@ -211,10 +211,26 @@ def _one_call(f):
 
 def has_sliding_window(cfg):
     """Whether a decoder config has sliding-window attention layers (Gemma 4's layer_types, or a sliding_window in use)."""
+    sw = getattr(cfg, "sliding_window", None)
+    sw_pos = isinstance(sw, int) and not isinstance(sw, bool) and sw > 0
+    mt = getattr(cfg, "model_type", None)
+    if mt == "mistral":
+        return sw_pos
     types = getattr(cfg, "layer_types", None)
     if types:
+        if mt in ("qwen2", "qwen3") and not (getattr(cfg, "use_sliding_window", False) and sw_pos):
+            return False
         return "sliding_attention" in types
-    return bool(getattr(cfg, "sliding_window", None)) and getattr(cfg, "use_sliding_window", True) is not False
+    if mt in ("qwen2", "qwen3"):
+        if not (getattr(cfg, "use_sliding_window", False) and sw_pos):
+            return False
+        n_layers = getattr(cfg, "num_hidden_layers", None)
+        max_wl = getattr(cfg, "max_window_layers", None)
+        if (isinstance(n_layers, int) and not isinstance(n_layers, bool)
+                and isinstance(max_wl, int) and not isinstance(max_wl, bool)):
+            return max_wl < n_layers
+        return True
+    return sw_pos and getattr(cfg, "use_sliding_window", True) is not False
 
 
 class Refused(SystemExit, ValueError):
@@ -295,10 +311,14 @@ class EagerBackend(Capable):
         if why:
             raise ValueError(f"{model_dir}: {why}")
         from .varloop import is_varloop_dir
-        if media and is_varloop_dir(model_dir):  # (run_media runs the transformers forward: no loop)
-            raise ValueError(f"{model_dir}: --media on: a looped model (varloop.json) reads text requests only in this "
-                             "version; its media requests would run its base model without the loop. Serve it with "
-                             "--media off")
+        if is_varloop_dir(model_dir):
+            if media:  # (run_media runs the transformers forward: no loop)
+                raise ValueError(f"{model_dir}: --media on: a looped model (varloop.json) reads text requests only in this "
+                                 "version; its media requests would run its base model without the loop. Serve it with "
+                                 "--media off")
+            if why := _noncausal_reason_dir(model_dir):
+                raise ValueError(f"{model_dir}: a looped model (varloop.json) supports causal text attention only "
+                                 f"({why} is unsupported)")
         two_way = model_two_way(model_dir)  # basal.json "two_way": read as the model was trained (here: Gemma 4 only)
         iso = model_option_isolation(model_dir)  # basal.json "option_isolation": isolated option blocks (Gemma 4 only)
         prefix = model_prefix_bidir(model_dir)  # basal.json "prefix_bidir": the state prefix read both ways
@@ -369,7 +389,7 @@ class EagerBackend(Capable):
             forward = forward or os.environ.get("BASAL_EAGER_FORWARD") or "basal"
             if forward not in EAGER_FORWARDS:
                 raise ValueError(f"eager forward {forward!r} (one of {', '.join(EAGER_FORWARDS)})")
-            if forward == "basal":
+            if forward == "basal" and noncausal_reason_cfg(self.model.config) is None:
                 from .gemma4 import Gemma4Forward, attention_plan
                 self.g4 = Gemma4Forward(self.model, attn=attention_plan(attn), two_way=two_way, option_isolation=iso,
                                         prefix=prefix)
@@ -513,22 +533,28 @@ class EagerBackend(Capable):
             for (enc, n, n_media), lid in zip(encs, ids_list):
                 x = {k: (v.to(self.dev, self.model.dtype) if v.is_floating_point() else v.to(self.dev))
                      for k, v in enc.items() if isinstance(v, torch.Tensor)}
+                kw = {"use_cache": False} if self._is_noncausal() else {}
                 with self.lock:
                     try:
-                        self._forward(**x, logits_to_keep=1)
+                        self._forward(**x, logits_to_keep=1, **kw)
                         p = self._codes(self._head_in[:, -1, :].float(), [lid])[0]
                     finally:
                         self._mps_release()
                 out.append((p, n, n_media))
             return out
 
+    def _is_noncausal(self):
+        m = getattr(self, "model", None)
+        return bool(m is not None and noncausal_reason_cfg(getattr(m, "config", None)) is not None)
+
     @torch.no_grad()
     def _run(self, prompts, ids_list):
         enc = self.encode(prompts)
         out, cur = [None] * len(enc), []
+        noncausal = self._is_noncausal()
         for k in sorted(range(len(enc)), key=lambda k: len(enc[k])):
             if len(enc[k]) > self.CHUNK:
-                out[k] = self._chunked(enc[k], ids_list[k])
+                out[k] = self._whole(enc[k], ids_list[k]) if noncausal else self._chunked(enc[k], ids_list[k])
                 continue
             if cur and ((len(cur) + 1) * len(enc[k]) > self.MAX_BATCH_TOKENS or self.rope_limit is not None):
                 for j, p in zip(cur, self._batch([enc[j] for j in cur], [ids_list[j] for j in cur])):
@@ -540,8 +566,17 @@ class EagerBackend(Capable):
                 out[j] = p
         return out
 
+    def _whole(self, e, lid):
+        """One whole prompt without causal KV-cache chunking (for non-causal models where earlier tokens attend to later tokens)."""
+        ids = torch.tensor([list(e)], device=self.dev)
+        with self._rope_pinned(ids.shape[1]):
+            self._forward(input_ids=ids, use_cache=False, logits_to_keep=1)
+        return self._codes(self._head_in[:, -1, :].float(), [lid])[0]
+
     def _chunked(self, e, lid):
         """One long prompt, prefilled in CHUNK-token parts through the KV cache (exact up to float rounding)."""
+        if self._is_noncausal():
+            return self._whole(e, lid)
         from transformers import DynamicCache
         # a hybrid model (Qwen3.5: Gated DeltaNet and attention layers) needs its layer types in the cache, so the
         # linear-attention layers carry their conv and recurrent states from part to part (an empty DynamicCache()
@@ -592,7 +627,8 @@ class EagerBackend(Capable):
         # positions that skip the left pads, so a padded prompt reads as it does alone: on Gemma 4 (basal-omni) the
         # default arange moved a 44-option distribution by 0.12 with 1,458 pads (RoPE is relative only up to rounding)
         pos = (att.cumsum(-1) - 1).clamp_min(0)
-        self._forward(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=1)
+        kw = {"use_cache": False} if self._is_noncausal() else {}
+        self._forward(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=1, **kw)
         return self._codes(self._head_in[:, -1, :].float(), ids_list)
 
     def _code_readout(self):
@@ -947,6 +983,62 @@ def one_way_refused(model_dir, mode):
     how = reading_refused(model_dir)
     return how and (f"{model_dir}: {how}; --mode {mode} reads every prompt one way (causally) and would serve another "
                     "reading than the model's. Serve it with --mode eager, which reads every such model as trained")
+
+
+def noncausal_reason_cfg(cfg):
+    """Reason string if a config dict or HF PreTrainedConfig specifies native non-causal text attention
+    (`is_causal=False` or `use_bidirectional_attention` set to `"all"` or `True`), else None."""
+    if cfg is None:
+        return None
+    if isinstance(cfg, dict):
+        cfgs = [cfg]
+        if isinstance(cfg.get("text_config"), dict):
+            cfgs.append(cfg["text_config"])
+        for c in cfgs:
+            uba = c.get("use_bidirectional_attention")
+            if uba == "all" or uba is True:
+                return "use_bidirectional_attention=True" if uba is True else 'use_bidirectional_attention="all"'
+        for c in cfgs:
+            if c.get("is_causal") is False:
+                return "is_causal=False"
+        return None
+    cfgs = [cfg]
+    if hasattr(cfg, "get_text_config"):
+        tc = cfg.get_text_config()
+        if tc is not None and tc is not cfg:
+            cfgs.append(tc)
+    else:
+        tc = getattr(cfg, "text_config", None)
+        if tc is not None:
+            cfgs.append(tc)
+    for c in cfgs:
+        uba = getattr(c, "use_bidirectional_attention", None)
+        if uba == "all" or uba is True:
+            return "use_bidirectional_attention=True" if uba is True else 'use_bidirectional_attention="all"'
+    for c in cfgs:
+        if getattr(c, "is_causal", True) is False:
+            return "is_causal=False"
+    return None
+
+
+def _noncausal_reason_dir(model_dir):
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    return noncausal_reason_cfg(cfg)
+
+
+def noncausal_refused(model_dir, mode):
+    """Why a causal-only backend cannot serve a checkpoint whose config.json enables native non-causal text attention
+    (`is_causal=False` or `use_bidirectional_attention` set to `"all"` or `True`), or None."""
+    why = _noncausal_reason_dir(model_dir)
+    if not why:
+        return None
+    return (f"its config.json sets {why} (non-causal text attention), which --mode {mode} cannot represent; "
+            "serve this model with --mode eager")
 
 
 def code_logprobs(got, ids, engine):
@@ -1836,6 +1928,8 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
     why = rope_length_refused(model_dir)
     if why:
         raise ValueError(f"{model_dir}: {why}")
+    if why := noncausal_refused(model_dir, "fast"):
+        raise ValueError(f"{model_dir}: {why}")
     if model_option_isolation(model_dir):
         raise ValueError(f"{model_dir}: isolated options (basal.json \"option_isolation\") run in --mode eager "
                          "(Gemma 4, --eager-forward basal) only")
@@ -2696,9 +2790,10 @@ class GraphBackend(EagerBackend):
         state continued from a cached one, _continue: the tokens of the prefix it read and its own)."""
         keep = self.gemma.kv_lens(n) if self.gemma is not None else [n] * len(self.kv_shapes)
         sliding = [self.gemma is not None and x == "sliding_attention" for x in
-                   (self.gemma.types if self.gemma is not None else [None] * len(keep))]
+                   (self.gemma.types[: len(keep)] if self.gemma is not None else [None] * len(keep))]
         if len(kv) != len(self.kv_shapes):
             raise ValueError(f"{len(kv)} layers, not {len(self.kv_shapes)}")
+        sw_len = None
         for i, ((k, v), (H, D), t, sw) in enumerate(zip(kv, self.kv_shapes, keep, sliding)):
             # (a sliding layer: a window back at least, also in a state no longer than kv_lens keeps, continued from a
             # longer one whose sliding layers held its last tokens only)
@@ -2708,6 +2803,13 @@ class GraphBackend(EagerBackend):
                         or not (x.shape[1] == n or lo <= x.shape[1] <= t):
                     want = n if lo >= n else f"{n} or {lo}..{t}"
                     raise ValueError(f"layer {i}: {tuple(x.shape)} {x.dtype}, not [{H}, {want}, {D}] {self._dtype}")
+            if k.shape != v.shape:
+                raise ValueError(f"layer {i}: key shape {tuple(k.shape)} != value shape {tuple(v.shape)}")
+            if sw:
+                if sw_len is None:
+                    sw_len = k.shape[1]
+                elif k.shape[1] != sw_len:
+                    raise ValueError(f"layer {i}: sliding-layer token length {k.shape[1]} != {sw_len}")
 
     def _init_packing(self, dev, shared=True):
         """The packing state of an engine that runs its own forwards over GraphBackend's packing (the prefix trie, SOAM,
@@ -3508,7 +3610,16 @@ class GraphBackend(EagerBackend):
         sliding layers of a long state hold its last tokens only, which must reach a window back from m."""
         if self.gemma is None:
             return m
-        for k, _ in kv:
+        types = getattr(self.gemma, "types", None)
+        sw_len = None
+        for i, (k, v) in enumerate(kv):
+            if k.shape[1] != v.shape[1]:
+                return 0
+            if types is not None and i < len(types) and types[i] == "sliding_attention":
+                if sw_len is None:
+                    sw_len = k.shape[1]
+                elif k.shape[1] != sw_len:
+                    return 0
             if n - k.shape[1] > max(0, m - self.gemma.window):
                 return 0
         return m
@@ -5164,6 +5275,8 @@ class MPSBackend(GraphBackend):
         why = rope_length_refused(model_dir, "mps")
         if why:
             raise ValueError(f"{model_dir}: {why}")
+        if shared and (why := noncausal_refused(model_dir, "mps")):
+            raise ValueError(f"{model_dir}: {why}")
         what = recurrent_layers(model_dir) if shared else None  # without sharing: EagerBackend's forwards (exact)
         if what:
             from .gdn_graph import is_gdn
@@ -5397,6 +5510,8 @@ class VLLMBackend(Capable):
         refuse_looped(model_dir, "vllm")
         if why := one_way_refused(model_dir, "vllm"):
             raise Refused(why)
+        if why := noncausal_refused(model_dir, "vllm"):
+            raise Refused(f"{model_dir}: {why}")
         # --adapter: vLLM serves a copy of the checkpoint with the adapter merged (adapter.fused_copy), the weights
         # basal-fuse-adapter writes, so its answers are those of the fused checkpoint
         self.adapter_modules = len(adapter.deltas) if adapter else 0
@@ -5504,6 +5619,8 @@ class SGLangBackend(Capable):
         refuse_looped(model_dir, "sglang")
         if why := one_way_refused(model_dir, "sglang"):
             raise Refused(why)
+        if why := noncausal_refused(model_dir, "sglang"):
+            raise Refused(f"{model_dir}: {why}")
         import sglang
         # --adapter: SGLang serves a copy of the checkpoint with the adapter merged, as vLLM (VLLMBackend)
         self.adapter_modules = len(adapter.deltas) if adapter else 0
@@ -5568,24 +5685,31 @@ def _qwen35_interval(cfg):
     return k, None
 
 
-def mlx_config_overrides(cfg):
+def mlx_config_overrides(cfg, _parent_type=None):
     """transformers 5 writes the rotary settings as `rope_parameters`; mlx-lm reads `rope_theta` / `rope_scaling` only
-    (without this override it silently uses rope_theta = 10000). HF Llama / Mistral / Qwen2 configs default
-    `tie_word_embeddings` to False while mlx-lm defaults it to True, and HF LlamaForCausalLM ignores `layer_types` /
-    `sliding_window` while mlx-lm honors them. Gemma 4 (basal-omni): transformers 5 writes the global layers' head size
-    (and KV heads) in `per_layer_config`; mlx-lm reads `global_head_dim` / `num_global_key_value_heads` only (without,
-    it assumes 512). Qwen3.5 (basal-omni-pico): transformers writes the text-only decoder as model_type `qwen3_5_text`,
-    which mlx-lm does not know; its `qwen3_5` reads a config without `text_config` as that decoder, and transformers
-    omits `full_attention_interval` when `layer_types` is written. A multimodal config gets its `text_config` back
-    whole."""
+    (without this override it silently uses rope_theta = 10000). HF Llama / Mistral / Qwen2 / Qwen3 configs default
+    `tie_word_embeddings` to False while mlx-lm defaults it to True or requires it, and HF LlamaForCausalLM ignores
+    `layer_types` / `sliding_window` while mlx-lm honors them. Gemma 4 (basal-omni): transformers 5 writes the global
+    layers' head size (and KV heads) in `per_layer_config`; mlx-lm reads `global_head_dim` /
+    `num_global_key_value_heads` only (without, it assumes 512), and HF defaults `final_logit_softcapping` to None
+    while mlx-lm defaults it to 30.0. Qwen3.5 (basal-omni-pico): transformers writes the text-only decoder as
+    model_type `qwen3_5_text`, which mlx-lm does not know; its `qwen3_5` reads a config without `text_config` as that
+    decoder, and transformers omits `full_attention_interval` when `layer_types` is written. A multimodal config gets
+    its `text_config` back whole."""
     if isinstance(cfg.get("text_config"), dict):
-        t = mlx_config_overrides(cfg["text_config"])
+        t = mlx_config_overrides(cfg["text_config"], _parent_type=cfg.get("model_type") or _parent_type)
         return {"text_config": {**cfg["text_config"], **t}} if t else {}
     rp = cfg.get("rope_parameters") or {}
     mt = cfg.get("model_type")
+    eff_mt = mt or _parent_type or ""
     out = {"model_type": "qwen3_5"} if mt == "qwen3_5_text" else {}
-    if mt in ("llama", "mistral", "qwen2") and "tie_word_embeddings" not in cfg:
+    if mt in ("llama", "mistral", "qwen2", "qwen3") and "tie_word_embeddings" not in cfg:
         out["tie_word_embeddings"] = False
+    if str(eff_mt).startswith("gemma4") and "final_logit_softcapping" not in cfg:
+        if _parent_type is None and mt in ("gemma4", "gemma4_unified") and cfg.get("text_config") is None:
+            out["text_config"] = {"final_logit_softcapping": None}
+        else:
+            out["final_logit_softcapping"] = None
     if mt == "llama":
         if cfg.get("layer_types") is not None:
             out["layer_types"] = None
@@ -5647,13 +5771,16 @@ def qwen35_norms(model_dir):
 
 
 def mlx_sliding_mistral_refused(model_dir):
-    """Why --mode mlx cannot serve a sliding-window Mistral checkpoint: mlx-lm remaps mistral to llama, which
-    defaults layer_types to full_attention and ignores sliding_window."""
+    """Why --mode mlx cannot serve a sliding-window Mistral checkpoint: HF Mistral applies positive sliding_window on
+    every layer regardless of extraneous layer_types, whereas mlx-lm remaps mistral to llama full attention."""
     try:
         cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    if not isinstance(cfg, dict):
+        return None
+    tc = cfg.get("text_config")
+    text = tc if isinstance(tc, dict) else cfg
     mt = str(text.get("model_type") or cfg.get("model_type") or "")
     if mt != "mistral":
         return None
@@ -5671,21 +5798,57 @@ def mlx_sliding_mistral_refused(model_dir):
         if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
             return None
         how = f"omits sliding_window (defaults to {sw})"
+    return (f"its config.json {how} on a mistral model, which mlx-lm maps to Llama full "
+            "attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
+
+
+def mlx_sliding_window_refused(model_dir):
+    """Why --mode mlx cannot serve a checkpoint whose HF sliding-window schedule mlx-lm cannot reproduce (Mistral,
+    Qwen2, Qwen3)."""
+    if why := mlx_sliding_mistral_refused(model_dir):
+        return why
+    try:
+        cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    tc = cfg.get("text_config")
+    text = tc if isinstance(tc, dict) else cfg
+    mt = str(text.get("model_type") or cfg.get("model_type") or "")
+    if mt not in ("qwen2", "qwen3"):
+        return None
+    if not text.get("use_sliding_window"):
+        return None
+    sw = text["sliding_window"] if "sliding_window" in text else 4096
+    if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
+        return None
     lt = text.get("layer_types")
-    if lt is None or (isinstance(lt, list) and "sliding_attention" in lt):
-        return (f"its config.json {how} on a mistral model, which mlx-lm maps to Llama full "
-                "attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
-    return None
+    if isinstance(lt, list):
+        has_sw = "sliding_attention" in lt
+    else:
+        n_layers = text.get("num_hidden_layers", 32)
+        max_wl = text.get("max_window_layers", 28)
+        has_sw = (isinstance(n_layers, int) and not isinstance(n_layers, bool)
+                  and isinstance(max_wl, int) and not isinstance(max_wl, bool)
+                  and max_wl < n_layers)
+    if not has_sw:
+        return None
+    return (f"its config.json enables sliding-window attention (sliding_window={sw}) on a {mt} model, which "
+            "mlx-lm runs with full attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
 
 
 # The MLP activation that mlx-lm's forward computes for each architecture the MLX backend serves, whatever the checkpoint's
 # config says (mlx-lm reads no activation from it; basal's MLX forwards run the same modules): the config key, the values
-# for which transformers computes the same function, and the key's default. A model type is matched whole or as its
-# prefix before "_" (qwen3_5_text, gemma4_text, gemma4_unified_text).
+# for which transformers computes the same function, and the key's default. Exact model types match first; families in
+# _MLX_ACTIVATION_PREFIXES also match subtypes with a "_" suffix (qwen3_5_text, gemma4_text, gemma4_unified_text).
 MLX_ACTIVATIONS = {"llama": ("hidden_act", ("silu", "swish"), "silu"),
                    "mistral": ("hidden_act", ("silu", "swish"), "silu"),
+                   "qwen2": ("hidden_act", ("silu", "swish"), "silu"),
+                   "qwen3": ("hidden_act", ("silu", "swish"), "silu"),
                    "qwen3_5": ("hidden_act", ("silu", "swish"), "silu"),
                    "gemma4": ("hidden_activation", ("gelu_pytorch_tanh",), "gelu_pytorch_tanh")}
+_MLX_ACTIVATION_PREFIXES = ("qwen3_5", "gemma4")
 
 
 def mlx_activation_refused(model_dir):
@@ -5696,9 +5859,15 @@ def mlx_activation_refused(model_dir):
         cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    if not isinstance(cfg, dict):
+        return None
+    tc = cfg.get("text_config")
+    text = tc if isinstance(tc, dict) else cfg
     mt = str(text.get("model_type") or cfg.get("model_type") or "")
-    family = next((f for f in MLX_ACTIVATIONS if mt == f or mt.startswith(f + "_")), None)
+    if mt in MLX_ACTIVATIONS:
+        family = mt
+    else:
+        family = next((f for f in _MLX_ACTIVATION_PREFIXES if mt.startswith(f + "_")), None)
     if family is None:
         return None
     key, same, default = MLX_ACTIVATIONS[family]
@@ -5839,7 +6008,9 @@ class MLXBackend(Capable):
         if model_option_isolation(md):
             raise Refused(f"{md}: isolated options (basal.json \"option_isolation\") are not supported on "
                           "--mode mlx; serve this model with --mode eager")
-        if why_sw := mlx_sliding_mistral_refused(md):
+        if why_nc := noncausal_refused(md, "mlx"):
+            raise Refused(f"{md}: {why_nc}")
+        if why_sw := mlx_sliding_window_refused(md):
             raise Refused(f"{md}: {why_sw}")
         why = modelopt_refused(md, "mlx") or mlx_activation_refused(md)  # (mlx-lm's loader: no ModelOpt scales, and
         if why:  # one MLP activation per architecture)
@@ -6698,6 +6869,8 @@ class GGUFBackend(GraphBackend):
         refuse_looped(model_dir, "gguf")  # (a -GGUF repository of a looped model: llama.cpp has no loop either)
         if why := one_way_refused(model_dir, "gguf"):
             raise Refused(why)
+        if why := noncausal_refused(model_dir, "gguf"):
+            raise Refused(f"{model_dir}: {why}")
         why = rope_length_refused(model_dir, "gguf")
         if why:
             raise ValueError(f"{model_dir}: {why}")
@@ -6861,15 +7034,27 @@ class _HTTPLetters(Capable):
         refuse_looped(model_dir, self.KIND)  # (the GGUF file it serves has no loop)
         if why := one_way_refused(model_dir, self.KIND):
             raise Refused(why)
+        if why := noncausal_refused(model_dir, self.KIND or "http"):
+            raise Refused(f"{model_dir}: {why}")
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.prefill = PREFILL
         from .auth import env_certs, proxied  # (an engine server on this machine: directly, never through a proxy)
-        self.http = httpx.Client(base_url=url.rstrip("/"), timeout=timeout, trust_env=proxied(url), **env_certs(url))
+        from .urlutil import normalize_base_url
+        self.base_url = normalize_base_url(url)
+        self.http = httpx.Client(base_url=self.base_url, timeout=timeout, trust_env=proxied(self.base_url),
+                                 **env_certs(self.base_url))
         self.parallel = parallel
         self.pool = None
         if parallel > 1:
             from concurrent.futures import ThreadPoolExecutor
             self.pool = ThreadPoolExecutor(max_workers=parallel)
+
+    def _url(self, path):
+        base = getattr(self, "base_url", None)
+        if not base:
+            return path
+        from .urlutil import join_url
+        return join_url(base, path)
 
     def _post(self, path, body):
         """POST with a few retries on dropped connections (an engine restarting or closing an idle keep-alive). A read
@@ -6878,9 +7063,10 @@ class _HTTPLetters(Capable):
         import time
 
         import httpx
+        target = self._url(path)
         for k in range(self.RETRIES + 1):
             try:
-                r = self.http.post(path, json=body)
+                r = self.http.post(target, json=body)
                 r.raise_for_status()
                 return r.json()
             except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout):
@@ -6991,7 +7177,7 @@ class LlamaCppBackend(_HTTPLetters):
     def slot_context(self):
         """The context of one slot from GET /props (llama-server -c divided by -np), None for a server without it."""
         try:
-            r = self.http.get("/props")
+            r = self.http.get(self._url("/props"))
             if r.status_code != 200:
                 return None
             props = r.json()

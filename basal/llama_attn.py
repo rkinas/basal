@@ -123,8 +123,11 @@ def reference(q, k, v, scale=1.0, **meta):
     m = visible(B, Mq, k.shape[2], device=q.device, **meta)
     kk, vv = k.to(dt).repeat_interleave(g, 1), v.to(dt).repeat_interleave(g, 1)
     s = (q.to(dt) @ kk.transpose(-1, -2)) * scale
+    has_vis = m.any(-1, keepdim=True)[:, None]
     s = s.masked_fill(~m[:, None], float("-inf"))
-    return (torch.softmax(s, -1) @ vv).to(q.dtype).transpose(1, 2)
+    p = torch.softmax(s.masked_fill(~has_vis, 0.0), -1)
+    out = torch.where(has_vis, p @ vv, 0.0)
+    return out.to(q.dtype).transpose(1, 2)
 
 
 def _build():

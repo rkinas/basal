@@ -174,6 +174,14 @@ class Gemma4Forward:
         self.two_way = dict(two_way) if two_way else None
         lm = self.lm = text_model(model)
         cfg = self.cfg = lm.config
+        uba_c = getattr(cfg, "use_bidirectional_attention", None)
+        uba_m = getattr(model.config, "use_bidirectional_attention", None)
+        if (uba_c == "all" or uba_c is True
+                or uba_m == "all" or uba_m is True
+                or getattr(cfg, "is_causal", True) is False
+                or getattr(model.config, "is_causal", True) is False):
+            raise ValueError('Gemma4Forward supports causal text attention only (not use_bidirectional_attention="all"/True '
+                             "or is_causal=False); use the transformers forward")
         self.layers = list(lm.layers[: cfg.num_hidden_layers])
         self.types = list(cfg.layer_types)
         self.window = cfg.sliding_window

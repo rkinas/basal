@@ -246,6 +246,9 @@ class VarLoopLlamaGraph:
                  compile: bool = False, merge: bool = True, fp8=None, fp8_bf16_layers: int = 2,
                  bidir_layers=None, stream=None, deterministic: bool = False,
                  contrast_omega: float | None = None, auto_mode: str = "auto", has_adapter: bool = False):
+        from .engine import noncausal_reason_cfg
+        if why_nc := noncausal_reason_cfg(model.config):
+            raise ValueError(f"VarLoopLlamaGraph supports causal attention only ({why_nc} is unsupported)")
         if not is_llama(model):
             raise ValueError("VarLoopLlamaGraph requires a standard LlamaForCausalLM decoder with SiLU MLP")
         if v67.has_v6v7_controller(model_dir):
@@ -436,11 +439,13 @@ class VarLoopLlamaGraph:
     def _quant_block(self, keep_start, coda_start, layers=None, int8=False):
         """Quantize Prelude (>= keep_start) and Core body layers ONLY; Coda (>= coda_start) stays BF16!"""
         cls = int8block.Int8BlockLinear if int8 else fp8block.BlockFP8Linear
+        idxs = range(len(self.layers)) if layers is None else layers
+        dev = next((p.device for i in idxs for p in self.layers[i].parameters()), self.lm.embed_tokens.weight.device)
         if int8:
             int8block.build()
         else:
             fp8block.FORMAT.build()
-            fp8block.sm90()  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
+            fp8block.sm90(dev)  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
         n = 0
 
         def ok_merged(pair):
@@ -453,7 +458,7 @@ class VarLoopLlamaGraph:
                 o += k
             return f
 
-        for i in (range(len(self.layers)) if layers is None else layers):
+        for i in idxs:
             if i < keep_start or i >= coda_start:
                 continue  # Keep initial layers AND ALL Coda layers in BF16!
             layer = self.layers[i]
@@ -1533,9 +1538,13 @@ class VarLoopGemma4Graph:
                  weights_digest: str | None = None, has_adapter: bool = False):
         if not vl.is_gemma4_varloop(model):
             raise ValueError("VarLoopGemma4Graph requires a Gemma 4 model")
-        self.cfg_vl = vl.load_varloop_config(model_dir)
         self.lm = vl.text_model(model)
         self.cfg = cfg = self.lm.config
+        from .engine import noncausal_reason_cfg
+        why_nc = noncausal_reason_cfg(model.config) or noncausal_reason_cfg(cfg)
+        if why_nc is not None:
+            raise ValueError(f"VarLoopGemma4Graph supports causal text attention only ({why_nc} is unsupported)")
+        self.cfg_vl = vl.load_varloop_config(model_dir)
         self.layers = list(self.lm.layers[: cfg.num_hidden_layers])
         n = len(self.layers)
         if self.cfg_vl.n_total != n:
@@ -2053,11 +2062,12 @@ class VarLoopGemma4Graph:
     def _quant_block(self, keep_start, coda_start, int8=False):
         """Quantize dense Prelude (>= keep_start) & Core linears (+ opt-in/V6 FP8 MoE experts); ALL Coda & gates stay BF16!"""
         cls = int8block.Int8BlockLinear if int8 else fp8block.BlockFP8Linear
+        dev = next((p.device for layer in self.layers for p in layer.parameters()), self.dev)
         if int8:
             int8block.build()
         else:
             fp8block.FORMAT.build()
-            fp8block.sm90()  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
+            fp8block.sm90(dev)  # which GEMM the layers run (FlashInfer's on Hopper), decided before they are compiled
         n = 0
         for i, layer in enumerate(self.layers):
             if i < keep_start or i >= coda_start:

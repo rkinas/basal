@@ -705,9 +705,13 @@ class VarLoopForward:
                 "require the Gemma 4 CUDA graph backend (--mode fast or --mode fp8); eager mode does not apply them"
             )
         self.model = model
-        self.cfg = load_varloop_config(model_dir)
         self.lm = text_model(model)
         self.tcfg = text_config(model)
+        from .engine import noncausal_reason_cfg
+        why_nc = noncausal_reason_cfg(model.config) or noncausal_reason_cfg(self.tcfg)
+        if why_nc is not None:
+            raise ValueError(f"VarLoopForward supports causal text attention only ({why_nc} is unsupported)")
+        self.cfg = load_varloop_config(model_dir)
         self.is_gemma4 = is_gemma4_varloop(model)
         self.layers = list(self.lm.layers[: self.tcfg.num_hidden_layers])
         if self.cfg.n_total != len(self.layers):

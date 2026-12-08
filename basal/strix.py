@@ -245,6 +245,8 @@ class StrixHaloFastBackend(GraphBackend):
         hidden, inter = cfg.hidden_size, cfg.intermediate_size
         pow2 = lambda n: n > 0 and n & (n - 1) == 0  # noqa: E731
         out = []
+        if getattr(cfg, "is_causal", True) is False:
+            out.append("is_causal=False (causal attention only; serve with --mode eager)")
         if cfg.hidden_act != "silu":
             out.append(f"activation {cfg.hidden_act} (silu only)")
         if not pow2(hidden):

@@ -56,8 +56,9 @@ from .blockquant import fuse
 from .fp8block import E4M3, FP8_MAX
 from .engine import (FP8_FAST_ACCUM, GraphBackend, MPSBackend, PREFILL, Refused, StateCache, _copy_same, _varlen_attention,
                      compact_refused, compile_set, compile_untimed, compiled_calls_beside_compiles, fix_dynamic_rope,
-                     fp8_refused, graph_memory_bytes, modelopt_refused, mps_host_tables, one_way_refused,
-                     persist_compile_cache, refuse_looped, rope_length_refused, set_attention, torch_varlen_available)
+                     fp8_refused, graph_memory_bytes, modelopt_refused, mps_host_tables, noncausal_refused,
+                     one_way_refused, persist_compile_cache, refuse_looped, rope_length_refused, set_attention,
+                     torch_varlen_available)
 
 # the decoders this forward implements: Qwen3.5 text models (dense MLP) of these layer kinds
 GDN_MODEL_TYPES = ("qwen3_5_text", "qwen3_5")
@@ -75,17 +76,42 @@ def _decoder_config(model_dir, strict=False):
         if strict and not isinstance(e, FileNotFoundError):
             raise
         return None
-    return cfg.get("text_config") or cfg
+    if not isinstance(cfg, dict):
+        return None
+    tc = cfg.get("text_config")
+    if tc is not None:
+        return tc or cfg if isinstance(tc, dict) else None
+    return cfg
+
+
+def _qwen35_layer_types(c):
+    """Explicit layer_types list when present, else derived from num_hidden_layers and full_attention_interval
+    (matching HF Qwen3_5TextConfig: default num_hidden_layers 32, default interval 4, every interval-th layer is
+    full_attention)."""
+    types = c.get("layer_types")
+    if types is not None:
+        return types if isinstance(types, list) and all(isinstance(x, str) for x in types) else ()
+    if "num_hidden_layers" not in c and "full_attention_interval" not in c:
+        return ()
+    n = c["num_hidden_layers"] if "num_hidden_layers" in c else 32
+    if not isinstance(n, int) or isinstance(n, bool) or n <= 0:
+        return ()
+    interval = c["full_attention_interval"] if "full_attention_interval" in c else 4
+    if not isinstance(interval, int) or isinstance(interval, bool) or interval <= 0:
+        return ()
+    return ["linear_attention" if (i + 1) % interval else "full_attention" for i in range(n)]
 
 
 def is_gdn(model_dir, strict=False):
     """A Qwen3.5 decoder of Gated DeltaNet and full-attention layers (what GDNGraphBackend serves), from config.json.
     Other recurrent models (Qwen3-Next, Mamba and hybrids) stay refused by the graph engine."""
     c = _decoder_config(model_dir, strict)
-    if not c or c.get("model_type") not in GDN_MODEL_TYPES:
+    if not isinstance(c, dict) or c.get("model_type") not in GDN_MODEL_TYPES:
         return False
-    kinds = set(c.get("layer_types") or ())
-    return "linear_attention" in kinds and kinds <= GDN_LAYERS
+    lt = _qwen35_layer_types(c)
+    if not all(isinstance(x, str) for x in lt):
+        return False
+    return set(lt) == GDN_LAYERS
 
 
 def fla_rule():
@@ -537,7 +563,8 @@ def _this_gpu(tables):
     """The table of this GPU and fla version among tables, None if there is none."""
     import fla
     gpu = torch.cuda.get_device_name()
-    return next((t for t in tables if t.get("gpu") == gpu and t.get("fla") == fla.__version__), None)
+    return next((t for t in tables if isinstance(t, dict) and t.get("gpu") == gpu and t.get("fla") == fla.__version__),
+                None)
 
 
 def fla_pin(path=None):
@@ -556,26 +583,40 @@ def fla_pin(path=None):
     if os.environ.get("BASAL_FLA_PIN", "1") != "1" or not torch.cuda.is_available():
         return 0
     from triton.runtime.autotuner import Config
-    table = _this_gpu(fla_tables(path)) if Path(path).exists() else None
+    table = None
+    if Path(path).exists():
+        try:
+            table = _this_gpu(fla_tables(path))
+        except (OSError, ValueError, KeyError, TypeError):
+            table = None
     keep = None
     if table is None:
         keep = kept_fla_configs()
         if keep is not None and keep.exists():
             try:
                 table = _this_gpu(fla_tables(keep))
-            except (OSError, ValueError):  # a broken file: timed again, and written anew
+            except (OSError, ValueError, KeyError, TypeError):  # a broken file: timed again, and written anew
                 table = None
     n = 0
     def cfg(d):
         return Config(d["kwargs"], num_warps=d["num_warps"], num_stages=d["num_stages"], num_ctas=d["num_ctas"],
                       maxnreg=d["maxnreg"])
     tuners = _fla_autotuners()
+    kernels = table.get("kernels") if isinstance(table, dict) else None
+    if not isinstance(kernels, dict):
+        kernels = {}
     for name, t in tuners.items():
-        e = (table or {}).get("kernels", {}).get(name)
-        if e is not None:
-            t.cache = _PinnedCache({tuple(k): cfg(c) for k, c in e["keys"]}, cfg(e["default"]))
-            n += 1
-        elif keep is not None:
+        e = kernels.get(name)
+        pinned = False
+        if isinstance(e, dict):
+            try:
+                t.cache = _PinnedCache({tuple(k): cfg(c) for k, c in e["keys"]}, cfg(e["default"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+            else:
+                pinned = True
+                n += 1
+        if not pinned and keep is not None:
             _keep(t, tuners, keep)
     FLA_PINNED = ("timed" if not n else ("kept" if keep is not None else "pinned") if n == len(tuners) else
                   f"kept {n} of {len(tuners)}, the others timed and kept if launched" if keep is not None else
@@ -755,6 +796,10 @@ class Qwen35Graph:
         from transformers.models.qwen3_5 import modeling_qwen3_5 as q35
         self.m = model.model
         cfg = self.m.config
+        from .engine import noncausal_reason_cfg
+        if why_nc := noncausal_reason_cfg(model.config) or noncausal_reason_cfg(cfg):
+            raise ValueError(f"the Qwen3.5 graph engine supports causal attention only ({why_nc}); "
+                             "serve this model with --mode eager")
         # the functions above compute SiLU (the MLP, the gated norm) and merge projections without biases: a config with
         # another activation or attention biases (no released Qwen3.5 has them) would answer wrongly without an error
         if getattr(cfg, "hidden_act", "silu") != "silu":
@@ -762,6 +807,9 @@ class Qwen35Graph:
                              "\"silu\"); serve this model with --mode eager")
         self.layers = list(self.m.layers[: cfg.num_hidden_layers])
         self.kinds = [cfg.layer_types[i] for i in range(len(self.layers))]
+        if set(self.kinds) != GDN_LAYERS:
+            raise ValueError(f"the Qwen3.5 graph engine requires both linear_attention and full_attention layers "
+                             f"(got {sorted(set(self.kinds))}); serve this model with --mode eager")
         self.eps = cfg.rms_norm_eps
         # fla's kernel on CUDA; transformers' torch version on the CPU (the tests: the same arguments; unwrapped, as
         # transformers routes that name to fla whenever fla is installed)
@@ -865,9 +913,10 @@ class Qwen35Graph:
         number of FP8 GEMMs."""
         BLOCK, BlockFP8Linear = fp8block.BLOCK, fp8block.BlockFP8Linear
         row = scaling == "row"
-        cuda = next(self.m.parameters()).device.type == "cuda"
+        dev = next(self.m.parameters()).device
+        cuda = dev.type == "cuda"
         if cuda and not row:
-            fp8block.sm90()  # which GEMM the layers run, decided before they are compiled
+            fp8block.sm90(dev)  # which GEMM the layers run, decided before they are compiled
         n, L = 0, len(self.layers)
 
         def quant(w, mod=None, names=(), sizes=()):
@@ -1135,6 +1184,8 @@ class GDNGraphBackend(GraphBackend):
         why_ow = one_way_refused(model_dir, mode_name)
         if why_ow:
             raise Refused(why_ow)
+        if why_nc := noncausal_refused(model_dir, mode_name):
+            raise Refused(f"{model_dir}: {why_nc}")
         if state_cache_match != "prefix":
             raise ValueError("--state-cache-match whole requires the attention graph backend")
         self._superseded_lock = threading.Lock()

@@ -220,6 +220,8 @@ def _build():
     @triton_op("basal::llama_rmsnorm", mutates_args=())
     def op_rms(h: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
         _validate_rms(h, None, w, name="basal::llama_rmsnorm")
+        if h.dtype != w.dtype:
+            return _rms_ref(h, w, eps)
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
@@ -235,6 +237,9 @@ def _build():
     def op_add_rms(h: torch.Tensor, res: torch.Tensor, w: torch.Tensor,
                    eps: float) -> tuple[torch.Tensor, torch.Tensor]:
         _validate_rms(h, res, w, name="basal::llama_add_rmsnorm")
+        if h.dtype != w.dtype or res.dtype != h.dtype:
+            ho = h + res
+            return ho, _rms_ref(ho, w, eps)
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
@@ -251,6 +256,9 @@ def _build():
     @triton_op("basal::llama_rmsnorm_fp8", mutates_args=())
     def op_rms_fp8(h: torch.Tensor, w: torch.Tensor, eps: float, xs: torch.Tensor) -> torch.Tensor:
         _validate_rms(h, None, w, xs, name="basal::llama_rmsnorm_fp8")
+        if h.dtype != w.dtype:
+            x = _rms_ref(h, w, eps)
+            return (x.float() / xs).clamp(-FP8_MAX, FP8_MAX).to(E4M3)
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
@@ -266,6 +274,10 @@ def _build():
     def op_add_rms_fp8(h: torch.Tensor, res: torch.Tensor, w: torch.Tensor,
                        eps: float, xs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         _validate_rms(h, res, w, xs, name="basal::llama_add_rmsnorm_fp8")
+        if h.dtype != w.dtype or res.dtype != h.dtype:
+            ho = h + res
+            x = _rms_ref(ho, w, eps)
+            return ho, (x.float() / xs).clamp(-FP8_MAX, FP8_MAX).to(E4M3)
         shape = h.shape
         D = shape[-1]
         h2 = h.reshape(-1, D).contiguous()
@@ -391,7 +403,8 @@ def prepare():
 def add_rmsnorm(h, res, w, eps):
     """Fused residual add + RMSNorm -> (h_out, x_norm)."""
     _validate_rms(h, res, w, name="add_rmsnorm")
-    if h.is_cuda:
+    uniform = h.dtype == w.dtype and (res is None or res.dtype == h.dtype)
+    if h.is_cuda and uniform:
         prepare()
         if res is None:
             return h, torch.ops.basal.llama_rmsnorm(h, w, float(eps))
@@ -403,7 +416,8 @@ def add_rmsnorm(h, res, w, eps):
 def add_rmsnorm_fp8(h, res, w, eps, xs):
     """Fused residual add + RMSNorm + static FP8 quantization -> (h_out, q_fp8)."""
     _validate_rms(h, res, w, xs, name="add_rmsnorm_fp8")
-    if h.is_cuda:
+    uniform = h.dtype == w.dtype and (res is None or res.dtype == h.dtype)
+    if h.is_cuda and uniform:
         prepare()
         if res is None:
             return h, torch.ops.basal.llama_rmsnorm_fp8(h, w, float(eps), xs)
