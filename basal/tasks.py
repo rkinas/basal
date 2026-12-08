@@ -209,8 +209,8 @@ def _type(s):
 def _consts(s):
     for key in ("oneOf", "anyOf"):
         alts = s.get(key)
-        if alts and all(isinstance(a, dict) and "const" in a for a in alts):
-            return [(a["const"], a.get("description") or a.get("title")) for a in alts]
+        if isinstance(alts, list) and alts and all(isinstance(a, dict) and "const" in a for a in alts):
+            return [(a["const"], a.get("description") or a.get("title")) for a in alts if a["const"] is not None]
     if "enum" in s:  # ([] when it has no value: _leaves refuses it)
         return [(v, None) for v in s["enum"] if v is not None] if isinstance(s["enum"], list) else []
     return None
@@ -246,7 +246,9 @@ def _leaves(schema, keys=()):
         raise ValueError(f"extract: schema at {path or 'root'!r} must be an object")
     t = _type(schema)
     if t == "object" or "properties" in schema:
-        props = schema.get("properties") or {}
+        props = schema.get("properties")
+        if props is not None and not isinstance(props, dict):
+            raise ValueError(f"extract: object {path or 'root'!r}: properties must be an object")
         if not props:
             raise ValueError(f"extract: object {path or 'root'!r} has no properties")
         for k, sub in props.items():
@@ -546,19 +548,28 @@ def _set_path(obj, path, value):
     obj[last] = value
 
 
-_HWS = r"[\t \u00a0\u202f]"
-_HWS_CHARS = "\t \u00a0\u202f"
+_ZS = r"[ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_ZS_RE = re.compile(_ZS)
+_HWS = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
+_HWS_CHARS = "\t \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
 _SIGN_AFTER_SKIP = "°%‰.)]}"
 _CURR_SYMBOLS = "€$£¥"
 # digits with their separators: a space only before a digit, "." and "," only between digits ("1, 2" is two numbers)
 NUM = re.compile(
-    r"(?:[-+\u2212\u2013]" + _HWS + r"*(?:[$€£¥]" + _HWS + r"*)?)?(?:[.,](?=\d))?\d(?:\d|[.,'’ \u00a0\u202f](?=\d))*"
+    r"(?:[-+\u2212\u2013]" + _HWS + r"*(?:[$€£¥]" + _HWS + r"*)?)?(?:[.,](?=\d))?\d"
+    r"(?:\d|[.,'’ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000](?=\d))*"
 )
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
-_LEADING_SIGN = re.compile(r"([-+\u2212\u2013])([\t \u00a0\u202f]*)\Z")
-_LEADING_SIGN_CURR = re.compile(r"([-+\u2212\u2013])([\t \u00a0\u202f]*)(?:[$€£¥][\t \u00a0\u202f]*)?\Z")
-_VULGAR_FRAC = "½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉"
-_SUPER_OR_FRAC_SLASH = "\u2044\u00b2\u00b3\u00b9\u2070\u2074\u2075\u2076\u2077\u2078\u2079"
+_LEADING_SIGN = re.compile(r"([-+\u2212\u2013])(" + _HWS + r"*)\Z")
+_LEADING_SIGN_CURR = re.compile(r"([-+\u2212\u2013])(" + _HWS + r"*)(?:[$€£¥]" + _HWS + r"*)?\Z")
+_VULGAR_FRAC = frozenset("½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉⅟")
+_SUPER_DIGITS = "\u00b2\u00b3\u00b9\u2070\u2074\u2075\u2076\u2077\u2078\u2079"
+_SUB_DIGITS = "\u2080\u2081\u2082\u2083\u2084\u2085\u2086\u2087\u2088\u2089"
+_SUPER_OR_FRAC_SLASH = "\u2044\u2215\u207a\u207b" + _SUPER_DIGITS + _SUB_DIGITS
+_INVIS_CF = "\u200b\u200c\u200d\u2060\ufeff"
+_SUPER_SUB_FRAC = re.compile(
+    r"[" + _SUPER_DIGITS + r"]+" + _HWS + r"*[/\u2044\u2215]" + _HWS + r"*[" + _SUB_DIGITS + r"]+"
+)
 _SCALE_AFTER = re.compile(
     _HWS + r"*(?:"
     r"(?i:tys(?:\.(?!\w))?|tysią\w*|tysię\w*|mln(?:\.(?!\w))?|milion\w*|mld(?:\.(?!\w))?|miliard\w*"
@@ -627,6 +638,16 @@ def ambiguous_separator(text, integer=False):
     return pl is not None and en is not None and pl != en
 
 
+def _has_vulgar_fraction(text):
+    if text.isascii():
+        return False
+    return any(
+        ch in _VULGAR_FRAC
+        or (not ch.isascii() and unicodedata.category(ch) == "No" and 0 < unicodedata.numeric(ch, 0) < 1)
+        for ch in text
+    )
+
+
 def parse_number(text, integer=False, lang=None):
     """One numeric value in a source span, allowing units and validated thousands groups."""
     text = text or ""
@@ -634,21 +655,38 @@ def parse_number(text, integer=False, lang=None):
     match = next(matches, None)
     if match is None or next(matches, None) is not None:
         return None
+    if _has_vulgar_fraction(text) or (not text.isascii() and _SUPER_SUB_FRAC.search(text)):
+        return None
     if match.start() > 0 and (text[match.start() - 1].isalnum() or text[match.start() - 1] == "_"):
         return None
     pre_num = text[:match.start()].rstrip(_HWS_CHARS)
+    had_cf = False
+    pre_cf = pre_num.rstrip(_INVIS_CF)
+    if pre_cf != pre_num:
+        had_cf = True
+        pre_num = pre_cf.rstrip(_HWS_CHARS)
     if pre_num and pre_num[-1] in _CURR_SYMBOLS:
         pre_num = pre_num[:-1].rstrip(_HWS_CHARS)
-    if (pre_num and pre_num[-1] in "\u00b1\u2213") or (match.start() > 0 and text[match.start() - 1] in _SUPER_OR_FRAC_SLASH):
+        pre_cf = pre_num.rstrip(_INVIS_CF)
+        if pre_cf != pre_num:
+            had_cf = True
+            pre_num = pre_cf.rstrip(_HWS_CHARS)
+    else:
+        pre_cf = pre_num
+    if ((pre_cf and (pre_cf[-1] in "\u00b1\u2213\u2212" or (had_cf and pre_cf[-1] in "-\u2013")))
+            or (match.start() > 0 and text[match.start() - 1] in _SUPER_OR_FRAC_SLASH)
+            or (pre_num and pre_num[-1] in "\u2044\u2215")
+            or (pre_num and pre_num[-1] == "/" and pre_num[:-1].rstrip(_HWS_CHARS)[-1:] in _SUPER_DIGITS)):
         return None
     after = text[match.end():]
     after_ws = after.lstrip(_HWS_CHARS)
-    if ((after_ws and after_ws[0] in _VULGAR_FRAC)
-            or (after and after[0] in _SUPER_OR_FRAC_SLASH)
-            or (after_ws and after_ws[0] in _SUPER_OR_FRAC_SLASH and "\u2044" in after_ws[:4])
+    if ((after and after[0] in _SUPER_OR_FRAC_SLASH)
+            or (after_ws and after_ws[0] in "/\u2044\u2215" and after_ws[1:].lstrip(_HWS_CHARS)[:1] in _SUB_DIGITS)
+            or (after_ws and after_ws[0] in _SUPER_OR_FRAC_SLASH
+                and any(s in after_ws[:4] for s in ("\u2044", "\u2215", "/")))
             or _SCALE_AFTER.match(after)):
         return None
-    raw = match.group().replace("\u00a0", " ").replace("\u202f", " ")
+    raw = _ZS_RE.sub(" ", match.group())
     sign = ""
     if raw[:1] in "+-\u2212\u2013":
         ch, rest = raw[0], raw[1:]
