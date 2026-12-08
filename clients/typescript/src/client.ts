@@ -191,18 +191,27 @@ async function mediaFiles(files: unknown): Promise<MediaFile[]> {
 /** Serializes a request payload to JSON, rejecting non-finite numbers (NaN, Infinity, -Infinity). */
 function jsonStringify(value: unknown): string {
   return JSON.stringify(value, (_k, v: unknown) => {
-    let n: unknown = v;
-    if (typeof v === "object" && v !== null && (
-      Object.prototype.toString.call(v) === "[object Number]" || Symbol.toStringTag in v
-    )) {
-      try {
-        n = Number.prototype.valueOf.call(v);
-      } catch {
-        n = v;
+    if (typeof v === "number") {
+      if (!Number.isFinite(v)) {
+        throw new TypeError("request contains a non-finite number (NaN or Infinity)");
       }
+      return v;
     }
-    if (typeof n === "number" && !Number.isFinite(n)) {
-      throw new TypeError("request contains a non-finite number (NaN or Infinity)");
+    if (typeof v === "object" && v !== null) {
+      let isBoxedNumber = false;
+      try {
+        Number.prototype.valueOf.call(v);
+        isBoxedNumber = true;
+      } catch {
+        isBoxedNumber = false;
+      }
+      if (isBoxedNumber) {
+        const num = +(v as unknown as number);
+        if (!Number.isFinite(num)) {
+          throw new TypeError("request contains a non-finite number (NaN or Infinity)");
+        }
+        return num;
+      }
     }
     return v;
   });

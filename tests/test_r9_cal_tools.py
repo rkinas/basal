@@ -346,3 +346,65 @@ def test_readonly_system_dir_on_macos():
     assert finetune._dir_case_insensitive(sys_dir) is True
     assert finetune._paths_overlap(sys_dir / "newdir", sys_dir / "NEWDIR" / "sub") is True
     assert finetune._paths_overlap(sys_dir / "ß", sys_dir / "ss" / "sub") is False
+
+
+def test_dir_case_insensitive_readonly_walks_same_device_ancestors_and_stops_at_mount(tmp_path, monkeypatch):
+    """Read-only probe walks up numeric-only ancestors on the same st_dev and stops at mount boundaries."""
+    num_dir = tmp_path / "AlphaParent" / "38"
+    num_dir.mkdir(parents=True)
+    (num_dir / "8514").write_text("x", encoding="utf-8")
+
+    real_ci = calibrate._dir_case_insensitive(tmp_path)
+
+    def deny_open(*args, **kwargs):
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(os, "open", deny_open)
+
+    # Same device: walks past numeric '38' (containing only numeric '8514') to 'AlphaParent'
+    for mod in (calibrate, fd, feedback, finetune):
+        assert mod._dir_case_insensitive(num_dir) is real_ci
+
+    # Simulated case-insensitive mount on same st_dev returns True even on case-sensitive Linux
+    real_samefile = os.path.samefile
+
+    def fake_ci_samefile(a, b):
+        if str(Path(a)).lower() == str(Path(b)).lower():
+            return True
+        return real_samefile(a, b)
+
+    monkeypatch.setattr(os.path, "samefile", fake_ci_samefile)
+    for mod in (calibrate, fd, feedback, finetune):
+        assert mod._dir_case_insensitive(num_dir) is True
+
+    # Mount boundary: num_dir has a different st_dev from AlphaParent -> must NOT cross into AlphaParent!
+    real_stat = os.stat
+    num_dir_resolved = num_dir.resolve()
+
+    def mount_boundary_stat(path, *args, **kwargs):
+        st = real_stat(path, *args, **kwargs)
+        try:
+            if Path(path).resolve() == num_dir_resolved:
+                return SimpleNamespace(st_dev=st.st_dev + 9999)
+        except OSError:
+            pass
+        return st
+
+    monkeypatch.setattr(os, "stat", mount_boundary_stat)
+    for mod in (calibrate, fd, feedback, finetune):
+        assert mod._dir_case_insensitive(num_dir) is False
+
+
+def test_readonly_numeric_terminfo_dir_on_macos():
+    """On macOS APFS, /usr/share/terminfo/38 (numeric name + numeric entries) still detects case-insensitivity."""
+    term_dir = Path("/usr/share/terminfo/38")
+    if not term_dir.is_dir():
+        pytest.skip("/usr/share/terminfo/38 not present")
+    if not os.path.samefile(Path("/usr/share/terminfo"), Path("/usr/share/TERMINFO")):
+        pytest.skip("/usr/share/terminfo is not case-insensitive")
+
+    for mod in (calibrate, fd, feedback):
+        assert mod._dir_case_insensitive(term_dir) is True
+        assert mod.same_destination(term_dir / "foo.json", term_dir / "FOO.json") is True
+    assert finetune._dir_case_insensitive(term_dir) is True
+    assert finetune._paths_overlap(term_dir / "foo", term_dir / "FOO") is True

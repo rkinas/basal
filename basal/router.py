@@ -479,19 +479,19 @@ def _gate_deps(q):
     return list(dict.fromkeys(x for x in names if isinstance(x, str)))
 
 
-def _is_dep_error(answer):
+def _is_dep_error(name, answer, deps):
     """Whether an answer is a dependency-propagated per-question error (from a failed ask_if / depends_on parent,
     rather than the question's own error)."""
     if not failed(answer) or answer.get("code") != "INVALID_REQUEST":
         return False
-    msg = str(answer.get("error", ""))
-    return "depends on question " in msg and ", which has an error" in msg
+    msg = answer.get("error")
+    return isinstance(msg, str) and msg in {
+        f"question {name!r}: depends on question {d!r}, which has an error" for d in deps
+    }
 
 
-def gate_order(questions):
-    """[(name, ask_if)] of the questions with an ask_if or depends_on, each after every question its ask_if /
-    depends_on names (ask_if is {} for a depends_on-only question); [] without gates or when they do not form an order
-    (the replica that answered the request checked them)."""
+def _kahn_order(questions):
+    """Run Kahn's topological sort over gated/dependent questions -> (order, remaining, dependents)."""
     gates, deps = {}, {}
     for n, q in questions.items():
         if not isinstance(q, dict):
@@ -502,7 +502,7 @@ def gate_order(questions):
             gates[n] = ask
             deps[n] = d
     if not gates:
-        return []
+        return [], set(), {}
     pos = {n: i for i, n in enumerate(gates)}
     in_deg = {}
     dependents = {}
@@ -524,7 +524,16 @@ def gate_order(questions):
                 if in_deg[dep] == 0:
                     nxt.append(dep)
         layer = sorted(nxt, key=pos.__getitem__)
-    return order if len(order) == len(gates) else []
+    rem = {n for n in gates if in_deg[n] > 0}
+    return order, rem, dependents
+
+
+def gate_order(questions):
+    """[(name, ask_if)] of the questions with an ask_if or depends_on, each after every question its ask_if /
+    depends_on names (ask_if is {} for a depends_on-only question); [] without gates or when they do not form an order
+    (the replica that answered the request checked them)."""
+    order, rem, _ = _kahn_order(questions)
+    return order if not rem else []
 
 
 def answer_key(answer):
@@ -1083,19 +1092,49 @@ class Router:
         try:
             resp = json.loads(content)
             qs, answers = req["questions"], resp["answers"]
-            order = gate_order(qs)
         except (ValueError, KeyError, TypeError, AttributeError):
             return 200, content, ctype
-        if not order or not isinstance(answers, dict):
+        if not isinstance(qs, dict) or not isinstance(answers, dict):
+            return 200, content, ctype
+        active_qs = {
+            n: q for n, q in qs.items()
+            if not (failed(answers.get(n)) and not _is_dep_error(n, answers.get(n), _gate_deps(q)))
+        }
+        order, rem, dependents = _kahn_order(active_qs)
+        if rem:
+            out_deg = {n: 0 for n in rem}
+            preds = {n: [] for n in rem}
+            for n in rem:
+                for dep in dependents.get(n, ()):
+                    if dep in out_deg:
+                        out_deg[n] += 1
+                        preds[dep].append(n)
+            stack = [n for n, d in out_deg.items() if d == 0]
+            core = set(rem)
+            while stack:
+                n = stack.pop()
+                core.discard(n)
+                for p in preds[n]:
+                    out_deg[p] -= 1
+                    if out_deg[p] == 0:
+                        stack.append(p)
+            drop = {n for n in core if failed(answers.get(n))}
+            order = gate_order({n: q for n, q in active_qs.items() if n not in drop}) if drop else []
+        if not order:
             return 200, content, ctype
         tried, traces = set(), traces_of(resp)
         deps_by = {name: _gate_deps(qs.get(name)) for name, _ in order}
+        err_map = (
+            dict.fromkeys(resp["usage"]["errors"])
+            if isinstance(resp.get("usage"), dict) and isinstance(resp["usage"].get("errors"), list)
+            else {}
+        )
         for _ in range(len(order) + 1):
             todo, open_ = [], set()  # (open: asked now, or gated on a question that is)
             for name, ask in order:
                 all_deps = deps_by[name]
                 if failed(answers.get(name)):
-                    if not _is_dep_error(answers.get(name)):  # ("errors": "per_question": the question's own error stays)
+                    if not _is_dep_error(name, answers.get(name), all_deps):  # ("errors": "per_question": own error stays)
                         continue
                     bad_dep = next((x for x in all_deps if failed(answers.get(x))), None)
                     if bad_dep is not None:
@@ -1105,18 +1144,10 @@ class Router:
                             if traces is not None:
                                 traces[name] = {"candidates": None, "probabilities": None, "chosen": None,
                                                 "threshold": None, "action": "error", "reason": msg}
-                        usage = resp.setdefault("usage", {})
-                        if isinstance(usage, dict):
-                            errs = usage.setdefault("errors", [])
-                            if isinstance(errs, list) and name not in errs:
-                                errs.append(name)
+                        err_map[name] = None
                         continue
                     answers[name] = None
-                    usage = resp.get("usage")
-                    if isinstance(usage, dict) and isinstance(usage.get("errors"), list):
-                        usage["errors"] = [eq for eq in usage["errors"] if eq != name]
-                        if not usage["errors"]:
-                            usage.pop("errors", None)
+                    err_map.pop(name, None)
                 bad_dep = next((x for x in all_deps if failed(answers.get(x))), None)
                 if bad_dep is not None:
                     msg = f"question {name!r}: depends on question {bad_dep!r}, which has an error"
@@ -1124,11 +1155,7 @@ class Router:
                     if traces is not None:
                         traces[name] = {"candidates": None, "probabilities": None, "chosen": None,
                                         "threshold": None, "action": "error", "reason": msg}
-                    usage = resp.setdefault("usage", {})
-                    if isinstance(usage, dict):
-                        errs = usage.setdefault("errors", [])
-                        if isinstance(errs, list) and name not in errs:
-                            errs.append(name)
+                    err_map[name] = None
                 elif any(x in open_ for x in all_deps):
                     open_.add(name)
                 elif ask and not gates_pass(answers, ask):
@@ -1195,24 +1222,18 @@ class Router:
                             resp[k][f] += r2[k][f]
             r2_errs = r2.get("usage", {}).get("errors") if isinstance(r2.get("usage"), dict) else None
             if isinstance(r2_errs, list):
-                usage = resp.setdefault("usage", {})
-                if isinstance(usage, dict):
-                    errs = usage.setdefault("errors", [])
-                    if isinstance(errs, list):
-                        for eq in r2_errs:
-                            if eq not in errs:
-                                errs.append(eq)
+                for eq in r2_errs:
+                    err_map[eq] = None
         skipped = [name for name, ask in order if ask and answers.get(name) is None]
+        skipped_set = set(skipped)
         for k, f in (("cascade", "escalated"), ("fallback", "asked"), ("fallback", "answered")):
             if isinstance(resp.get(k), dict) and isinstance(resp[k].get(f), list):
-                resp[k][f] = [q for q in resp[k][f] if q not in skipped and not failed(answers.get(q))]
+                resp[k][f] = [q for q in resp[k][f] if q not in skipped_set and not failed(answers.get(q))]
         usage = resp.setdefault("usage", {})
         if isinstance(usage, dict):
-            if isinstance(usage.get("errors"), list):
-                seen_err = []
-                for eq in usage["errors"]:
-                    if eq not in skipped and (eq not in answers or failed(answers.get(eq))) and eq not in seen_err:
-                        seen_err.append(eq)
+            if err_map or isinstance(usage.get("errors"), list):
+                seen_err = [eq for eq in err_map
+                            if eq not in skipped_set and (eq not in answers or failed(answers.get(eq)))]
                 if seen_err:
                     usage["errors"] = seen_err
                 else:

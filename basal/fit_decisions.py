@@ -937,33 +937,53 @@ def _swap_ascii(name):
 
 
 def _dir_case_insensitive_readonly(parent):
-    """Read-only fallback: probe case-insensitivity via existing entries or parent without writing."""
-    checked_entry = False
+    """Read-only fallback: probe case-insensitivity via existing entries or same-device ancestors without writing."""
+    def _probe_entries(d):
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    swapped = _swap_ascii(e.name)
+                    if swapped == e.name:
+                        continue
+                    p = d / e.name
+                    try:
+                        os.stat(p)
+                    except OSError:
+                        continue
+                    try:
+                        return os.path.samefile(p, d / swapped)
+                    except OSError:
+                        return False
+        except OSError:
+            pass
+        return None
+
+    res = _probe_entries(parent)
+    if res is not None:
+        return res
     try:
-        with os.scandir(parent) as it:
-            for e in it:
-                swapped = _swap_ascii(e.name)
-                if swapped == e.name:
-                    continue
-                p = parent / e.name
-                try:
-                    os.stat(p)
-                except OSError:
-                    continue
-                checked_entry = True
-                try:
-                    return os.path.samefile(p, parent / swapped)
-                except OSError:
-                    return False
+        dev = os.stat(parent).st_dev
     except OSError:
-        pass
-    if not checked_entry and parent.parent != parent:
-        swapped = _swap_ascii(parent.name)
-        if swapped != parent.name:
+        return False
+    cur = parent
+    while cur.parent != cur:
+        try:
+            p_st = os.stat(cur.parent)
+        except OSError:
+            break
+        if p_st.st_dev != dev:
+            break
+        swapped = _swap_ascii(cur.name)
+        if swapped != cur.name:
             try:
-                return os.path.samefile(parent, parent.parent / swapped)
+                return os.path.samefile(cur, cur.parent / swapped)
             except OSError:
                 return False
+        cur = cur.parent
+    if cur != parent:
+        res = _probe_entries(cur)
+        if res is not None:
+            return res
     return False
 
 

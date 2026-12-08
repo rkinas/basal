@@ -69,7 +69,12 @@ DUR_CTX_BEFORE = re.compile(
     r"(?:" + _HWS + r"+(?:1|jed(?:en|nego)))?" + _HWS + r"+\Z",
     re.I,
 )
-DUR_YEAR_AFTER = re.compile(_HWS + r"+\d{4}\b")
+DUR_YEAR_AFTER = re.compile(
+    _HWS + r"+(?:19|20)\d{2}\b(?![,.]\d|" + _HWS + r"*(?:zł\b|PLN\b|EUR\b|euro\b|€|USD\b|CHF\b|GBP\b|\$|£"
+    r"|netto\b|brutto\b|osób\b|osoby\b|osoba\b|klient\w*|uczni\w*|pracowni\w*|użytkowni\w*|mieszkańc\w*"
+    r"|szt\.?|tys\.?|mln\.?|mld\.?))",
+    re.I,
+)
 DUR_MONTH_AFTER = re.compile(_HWS + r"+(?:" + "|".join((*MONTHS, *_MONTHS_NOM)) + r")\b", re.I)
 _DUR_NA_BEFORE = re.compile(r"\bna" + _HWS + r"+\Z", re.I)
 # Not the start of an amount: a digit group whose group before it is itself a group of the same run ("… 111 111").
@@ -135,15 +140,30 @@ _VAT_NON_VAT_NOUN = (
     + r"|klient\w*|zamówie\w*|pozycj\w*|wartoś\w*|kwot\w*"
     + r"|cen(?:a|y|ie|ę|ą|om|ami|ach)?|koszt\w*|sum(?:a|y|ie|ę|ą|om|ami|ach)?|wynagrodzen\w*)\b"
 )
+_VAT_OPT_MOD = (
+    r"(?:(?!(?:na|dla|przy|od|do|z|ze|po|bez|gdy|jeśli|jeżeli)\b)[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+" + ZS + r"+)?"
+)
 VAT_NON_VAT_AFTER = re.compile(
-    r"(?:" + ZS + r"+\(?|" + ZS + r"*\()"
+    r"(?:" + ZS + r"*(?:[–—:\-]" + ZS + r"*\(?|\()|" + ZS + r"+)"
     + r"(?:" + _VAT_NON_VAT_NOUN
-    + r"|(?:jako|tytułem|w" + ZS + r"+formie)" + ZS + r"+" + _VAT_NON_VAT_NOUN
-    + r"|w" + ZS + r"+skali" + ZS + r"+roku\b"
+    + r"|" + _VAT_OPT_MOD + r"(?:(?:jako|tytułem|w" + ZS + r"+formie)" + ZS + r"+"
+    + r"(?:[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+" + ZS + r"+)?" + _VAT_NON_VAT_NOUN
+    + r"|w" + ZS + r"+skali" + ZS + r"+roku\b)"
     + r"|(?!" + _VAT_POST_PREP + r")[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+" + ZS + r"+" + _VAT_NON_VAT_NOUN
     + r")",
     re.I,
 )
+_VAT_JOIN_PRED = re.compile(
+    r"(?:" + _HWS + r"*[–—:\-(]" + _HWS + r"*(?:to" + _HWS + r"+)?|" + _HWS + r"+)"
+    r"(?:jest|są|był[ao]?|były|będzi\w*|będą|może|mogą|ma|mają|miał[ao]?|miały"
+    r"|wynos\w*|wyniós\w*|wynios\w*|dolicz\w*|nalicz\w*|stanowi\w*|to)\b",
+    re.I,
+)
+_VAT_TAIL_NON_VAT_PREP = re.compile(
+    r"\b(?:od|dla|na|przy|bez|po|przed|z|ze|odliczeni\w*|uwzględnieni\w*|przypadk\w*|razie|wobec)" + ZS + r"+\Z",
+    re.I,
+)
+_VAT_PER_YEAR = re.compile(r"\bw" + ZS + r"+skali" + ZS + r"+roku\b", re.I)
 VAT_BEFORE_NON_VAT = re.compile(r"\b" + _VAT_NON_VAT_RATE_NOUN + r"\b", re.I)
 VAT_ATTACH_LINK = re.compile(
     r"\+|\b(?:z|ze|plus|zawiera\w*|obejmuj\w*|objęt\w*|dolicz\w*|powiększon\w*|wraz|opodatkowan\w*|stawk\w*)\b",
@@ -284,8 +304,11 @@ FEE_RANGE_OR_MUL_AFTER = re.compile(
 )
 _FEE_NUM_UNIT = (
     r"\d+(?:(?:" + ZS + r"|\.)\d{3})*(?:[.,]\d{1,2})?"
+    r"(?:" + _HWS + r"*[-\u2013\u2014]" + _HWS + r"*\d+(?:(?:" + ZS + r"|\.)\d{3})*(?:[.,]\d{1,2})?)?"
     + ZS + r"*(?:(?:tys\.?|mln\.?|mld\.?)" + ZS + r"*)?"
-    + r"(?:zł\b|PLN\b|EUR\b|euro\b|€|szt\.(?!\w)|szt\b|sztuk\w*\b)"
+    + r"(?:zł\b|PLN\b|EUR\b|euro\b|€|szt\.(?!\w)|szt\b|sztuk\w*\b"
+    + r"|kg\b|g(?![-\w])|km\b|m2\b|m3\b|m²|m³|m(?![-\w])|ton\w*\b|t(?![-\w])|l(?![-\w])"
+    + r"|palet\w*\b|paczk\w*\b|paczek\b|opak\.(?!\w)|opakowa\w*\b)"
 )
 FEE_COND_AFTER = re.compile(
     r"\b(?:darmow\w*|gratis|bezpłatn\w*|nieodpłatn\w*|tylko|poniżej|powyżej"
@@ -450,12 +473,12 @@ def _durations(text):
             out.setdefault((n, unit))
     for m in DUR_WORD.finditer(text):  # "w terminie tygodnia", "miesiąca", "roku" = 1 unit
         before = text[max(0, m.start() - 32):m.start()]
-        after_hi = min(len(text), m.end() + 24)
+        after_hi = min(len(text), m.end() + 32)
         word = m.group(1)
         if (YEAR_BEFORE.search(before) or DUR_ORD_BEFORE.search(before)
                 or FRACTION_BEFORE.search(before) or TEMU_AFTER.match(text, m.end())
-                or DUR_MONTH_AFTER.match(text, m.end(), after_hi)
-                or (DUR_YEAR_AFTER.match(text, m.end(), after_hi)
+                or (word in ("miesiąc", "miesiąca") and DUR_MONTH_AFTER.match(text, m.end(), after_hi))
+                or (word in ("rok", "roku") and DUR_YEAR_AFTER.match(text, m.end(), after_hi)
                     and not (word == "rok" and _DUR_NA_BEFORE.search(before)))
                 or not DUR_CTX_BEFORE.search(before)):
             continue
@@ -599,8 +622,16 @@ def _is_vat_after(between, text, m_end, sent_end):
         return False
     if VAT_AFTER_JOIN.search(between):
         hi = min(sent_end, m_end + 48)
-        return (VAT_JOIN_OK.match(text, m_end, hi) is not None
-                and VAT_NON_VAT_AFTER.match(text, m_end, hi) is None)
+        if VAT_JOIN_OK.match(text, m_end, hi) is None or VAT_NON_VAT_AFTER.match(text, m_end, hi) is not None:
+            return False
+        if _VAT_JOIN_PRED.match(text, m_end, hi) is not None:
+            clause_tail = re.split(r"[,;.\n%)]", text[m_end:hi], maxsplit=1)[0]
+            if _VAT_PER_YEAR.search(clause_tail):
+                return False
+            m_nv = VAT_BEFORE_NON_VAT.search(clause_tail)
+            if m_nv and not _VAT_TAIL_NON_VAT_PREP.search(clause_tail[:m_nv.start()]):
+                return False
+        return True
     return True
 
 
@@ -662,15 +693,20 @@ def _vat_rates(text):
         # exclude percentages labelled as discounts or negated in their own local clause
         pre_lo = max(a, m.start() - 32, prev_end, prev_ctx[1] if prev_ctx else 0)
         pre_seg = text[pre_lo:m.start()]
+        same_clause_prev = prev_end > a and (prev_ctx is None or prev_ctx[1] <= prev_end)
         for sep in (",", ";", "(", "+"):
             p = pre_seg.rfind(sep)
             if p >= 0:
                 pre_seg = pre_seg[p + 1:]
-        last_cm = None
-        for cm in _VAT_CONJ_SEP.finditer(pre_seg):
-            last_cm = cm
-        if last_cm:
-            pre_seg = pre_seg[last_cm.end():]
+                same_clause_prev = False
+        if same_clause_prev and next_ok and "(" not in text[m.end():next_ctx[0]]:
+            last_cm = None
+            for cm in _VAT_CONJ_SEP.finditer(pre_seg):
+                last_cm = cm
+            if last_cm:
+                tail_after_conj = pre_seg[last_cm.end():]
+                if all(w in VAT_BEFORE_WORDS for w in re.findall(r"\w+", tail_after_conj.lower())):
+                    pre_seg = tail_after_conj
         post_hi = min(b, m.end() + 20, next_ctx[0] if next_ctx else b)
         post_seg = text[m.end():post_hi]
         for sep in (",", ";", ")", ".", "%"):

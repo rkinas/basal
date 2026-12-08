@@ -633,6 +633,284 @@ def test_count_excludes_errored_gated_questions_from_metrics():
     assert 'basal_router_fallback_total{result="answered"} 0' in metrics_text
 
 
+def test_is_dep_error_requires_exact_propagated_message_and_preserves_own_validation_error():
+    """A question's own INVALID_REQUEST error whose text happens to mention 'depends on question ..., which has an
+    error' must not be misclassified as a stale dependency-propagated error and cleared."""
+    tricky_msg = "question 'q2': custom rule 'depends on question X, which has an error' is invalid"
+    assert router_mod._is_dep_error(
+        "q2", {"error": tricky_msg, "code": "INVALID_REQUEST"}, ["q1"]
+    ) is False
+    assert router_mod._is_dep_error(
+        "q2", {"error": "question 'q2': depends on question 'other', which has an error", "code": "INVALID_REQUEST"},
+        ["q1"],
+    ) is False
+    assert router_mod._is_dep_error(
+        "q2", {"error": "question 'q2': depends on question 'q1', which has an error", "code": "INVALID_REQUEST"},
+        ["q1"],
+    ) is True
+
+    calls = []
+
+    def handler(req):
+        base = f"{req.url.scheme}://{req.url.host}"
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        qs = json.loads(req.content)["questions"]
+        calls.append((base, sorted(qs)))
+        if base == SMALL:
+            return httpx.Response(200, json={
+                "model": "model-small",
+                "answers": {
+                    "q1": _choice({"yes": 0.9, "no": 0.1}),
+                    "q2": {"error": tricky_msg, "code": "INVALID_REQUEST"},
+                },
+                "usage": {"errors": ["q2"]},
+            })
+        return httpx.Response(200, json={
+            "model": "model-mid",
+            "answers": {"q1": _choice({"yes": 0.8, "no": 0.2})},
+            "usage": {},
+        })
+
+    rt = router_mod.Router([SMALL], transport=httpx.MockTransport(handler),
+                           blend=[([MID], 0.5)], blend_weight=0.5)
+    body = {
+        "state": "Doc",
+        "errors": "per_question",
+        "questions": {
+            "q1": {"type": "choice", "criteria": ["yes", "no"]},
+            "q2": {"type": "multi", "criteria": {"L1": "a", "L2": "b"}, "ask_if": {"q1": ["yes"]}},
+        },
+    }
+    with TestClient(router_mod.app(rt, poll_s=60)) as cl:
+        asyncio.run(rt.poll())
+        r = cl.post("/v1/systemone", json=body)
+        assert r.status_code == 200, r.text
+        d = r.json()
+
+    assert d["answers"]["q2"] == {"error": tricky_msg, "code": "INVALID_REQUEST"}
+    assert d["usage"]["errors"] == ["q2"]
+    assert (SMALL, ["q2"]) not in calls
+
+
+def test_gates_reopens_valid_gated_question_when_unrelated_cycle_failed_per_question():
+    """Under errors=per_question, a failed self-dependent or cyclic question must not abort gate_order() and prevent
+    unrelated ask_if questions from being reopened after a blend/cascade changes their parent."""
+    calls = []
+
+    def handler(req):
+        base = f"{req.url.scheme}://{req.url.host}"
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        qs = json.loads(req.content)["questions"]
+        calls.append((base, sorted(qs)))
+        if base == SMALL:
+            if "q0" in qs:
+                return httpx.Response(200, json={
+                    "model": "model-small",
+                    "answers": {
+                        "q0": _choice({"yes": 0.2, "no": 0.8}),
+                        "q1": None,
+                        "q_self": {"error": "question 'q_self': ask_if / depends_on forms a cycle",
+                                   "code": "INVALID_REQUEST"},
+                        "q_a": {"error": "question 'q_a': ask_if / depends_on forms a cycle",
+                                "code": "INVALID_REQUEST"},
+                        "q_b": {"error": "question 'q_b': ask_if / depends_on forms a cycle",
+                                "code": "INVALID_REQUEST"},
+                    },
+                    "usage": {"skipped": ["q1"], "errors": ["q_self", "q_a", "q_b"]},
+                })
+            # Re-ask of q1 after blend flips q0 -> yes
+            return httpx.Response(200, json={
+                "model": "model-small",
+                "answers": {"q1": {"type": "multi", "selected": ["L1"], "probabilities": {"L1": 0.9, "L2": 0.1}}},
+                "usage": {},
+            })
+        # MID strongly flips q0 to "yes"
+        return httpx.Response(200, json={
+            "model": "model-mid",
+            "answers": {
+                "q0": _choice({"yes": 0.99, "no": 0.01}),
+                "q_self": {"error": "question 'q_self': ask_if / depends_on forms a cycle", "code": "INVALID_REQUEST"},
+                "q_a": {"error": "question 'q_a': ask_if / depends_on forms a cycle", "code": "INVALID_REQUEST"},
+                "q_b": {"error": "question 'q_b': ask_if / depends_on forms a cycle", "code": "INVALID_REQUEST"},
+            },
+            "usage": {"errors": ["q_self", "q_a", "q_b"]},
+        })
+
+    rt = router_mod.Router([SMALL], transport=httpx.MockTransport(handler),
+                           blend=[([MID], 0.8)], blend_weight=0.2)
+    body = {
+        "state": "Doc",
+        "errors": "per_question",
+        "questions": {
+            "q0": {"type": "choice", "criteria": ["yes", "no"]},
+            "q1": {"type": "multi", "criteria": {"L1": "a", "L2": "b"}, "ask_if": {"q0": ["yes"]}},
+            "q_self": {"type": "choice", "criteria": ["a", "b"], "depends_on": ["q_self"]},
+            "q_a": {"type": "choice", "criteria": ["a", "b"], "depends_on": ["q_b"]},
+            "q_b": {"type": "choice", "criteria": ["a", "b"], "depends_on": ["q_a"]},
+        },
+    }
+    with TestClient(router_mod.app(rt, poll_s=60)) as cl:
+        asyncio.run(rt.poll())
+        r = cl.post("/v1/systemone", json=body)
+        assert r.status_code == 200, r.text
+        d = r.json()
+
+    assert d["answers"]["q0"]["choice"] == "yes"
+    assert d["answers"]["q1"] == {"type": "multi", "selected": ["L1"], "probabilities": {"L1": 0.9, "L2": 0.1}}
+    assert set(d["usage"]["errors"]) == {"q_self", "q_a", "q_b"}
+    assert "skipped" not in d["usage"]
+    assert (SMALL, ["q1"]) in calls
+
+
+def test_gates_reopens_valid_gate_when_dep_errored_nodes_form_cycle_or_self_loop():
+    """When Server.decide_each propagates an upstream error onto cyclic/self-looping dependents (so _is_dep_error is
+    True on those cycle nodes), Router._gates must still peel the failed cycle and reopen unrelated valid gates."""
+    for variant, extra_qs, extra_ans, extra_errs in [
+        (
+            "dep_errored_cycle",
+            {
+                "q_a": {"type": "choice", "criteria": ["only_one"]},
+                "q_b": {"type": "choice", "criteria": ["x", "y"], "depends_on": ["q_a", "q_c"]},
+                "q_c": {"type": "choice", "criteria": ["x", "y"], "depends_on": ["q_b"]},
+            },
+            {
+                "q_a": {"error": "question 'q_a': choice needs at least 2 criteria", "code": "INVALID_REQUEST"},
+                "q_b": {"error": "question 'q_b': depends on question 'q_a', which has an error",
+                        "code": "INVALID_REQUEST"},
+                "q_c": {"error": "question 'q_c': depends on question 'q_b', which has an error",
+                        "code": "INVALID_REQUEST"},
+            },
+            ["q_a", "q_b", "q_c"],
+        ),
+        (
+            "dep_errored_self_loop",
+            {
+                "q_a": {"type": "choice", "criteria": ["only_one"]},
+                "q_b": {"type": "choice", "criteria": ["x", "y"], "depends_on": ["q_a", "q_b"]},
+            },
+            {
+                "q_a": {"error": "question 'q_a': choice needs at least 2 criteria", "code": "INVALID_REQUEST"},
+                "q_b": {"error": "question 'q_b': depends on question 'q_a', which has an error",
+                        "code": "INVALID_REQUEST"},
+            },
+            ["q_a", "q_b"],
+        ),
+    ]:
+        calls = []
+
+        def handler(req, _extra_ans=extra_ans, _extra_errs=extra_errs, _calls=calls):
+            base = f"{req.url.scheme}://{req.url.host}"
+            if req.url.path == "/health":
+                return httpx.Response(200, json={"status": "ok"})
+            qs = json.loads(req.content)["questions"]
+            _calls.append((base, sorted(qs)))
+            if base == SMALL:
+                if "q0" in qs:
+                    return httpx.Response(200, json={
+                        "model": "model-small",
+                        "answers": {"q0": _choice({"yes": 0.2, "no": 0.8}), "q1": None, **_extra_ans},
+                        "usage": {"skipped": ["q1"], "errors": list(_extra_errs)},
+                    })
+                return httpx.Response(200, json={
+                    "model": "model-small",
+                    "answers": {"q1": {"type": "multi", "selected": ["L1"], "probabilities": {"L1": 0.9, "L2": 0.1}}},
+                    "usage": {},
+                })
+            return httpx.Response(200, json={
+                "model": "model-mid",
+                "answers": {"q0": _choice({"yes": 0.99, "no": 0.01}), **_extra_ans},
+                "usage": {"errors": list(_extra_errs)},
+            })
+
+        rt = router_mod.Router([SMALL], transport=httpx.MockTransport(handler),
+                               blend=[([MID], 0.8)], blend_weight=0.2)
+        body = {
+            "state": "Doc",
+            "errors": "per_question",
+            "questions": {
+                "q0": {"type": "choice", "criteria": ["yes", "no"]},
+                "q1": {"type": "multi", "criteria": {"L1": "a", "L2": "b"}, "ask_if": {"q0": ["yes"]}},
+                **extra_qs,
+            },
+        }
+        with TestClient(router_mod.app(rt, poll_s=60)) as cl:
+            asyncio.run(rt.poll())
+            r = cl.post("/v1/systemone", json=body)
+            assert r.status_code == 200, (variant, r.text)
+            d = r.json()
+
+        assert d["answers"]["q0"]["choice"] == "yes", variant
+        assert d["answers"]["q1"] == {"type": "multi", "selected": ["L1"], "probabilities": {"L1": 0.9, "L2": 0.1}}, (
+            variant, d
+        )
+        assert set(d["usage"]["errors"]) == set(extra_errs), variant
+        assert "skipped" not in d["usage"], variant
+        assert (SMALL, ["q1"]) in calls, variant
+
+
+def test_gates_cycle_sink_peeling_scales_linearly_on_4096_node_chain():
+    """Reverse-Kahn cycle-core peeling in Router._gates must run in O(V + E), not O(N^2), when a failed cycle feeds
+    a 4,096-node downstream chain."""
+    import time
+
+    n_chain = 4096
+    qs = {
+        "q0": {"type": "choice", "criteria": ["yes", "no"]},
+        "q1": {"type": "multi", "criteria": {"L1": "a", "L2": "b"}, "ask_if": {"q0": ["yes"]}},
+        "q_a": {"type": "choice", "criteria": ["only_one"]},
+        "c1": {"type": "choice", "criteria": ["x", "y"], "depends_on": ["q_a", "c2"]},
+        "c2": {"type": "choice", "criteria": ["x", "y"], "depends_on": ["c1"]},
+    }
+    answers = {
+        "q0": _choice({"yes": 0.99, "no": 0.01}),
+        "q1": None,
+        "q_a": {"error": "question 'q_a': choice needs at least 2 criteria", "code": "INVALID_REQUEST"},
+        "c1": {"error": "question 'c1': depends on question 'q_a', which has an error", "code": "INVALID_REQUEST"},
+        "c2": {"error": "question 'c2': depends on question 'c1', which has an error", "code": "INVALID_REQUEST"},
+    }
+    errs = ["q_a", "c1", "c2"]
+    prev = "c2"
+    for i in range(n_chain):
+        name = f"n{i}"
+        qs[name] = {"type": "choice", "criteria": ["x", "y"], "depends_on": [prev]}
+        answers[name] = {
+            "error": f"question {name!r}: depends on question {prev!r}, which has an error",
+            "code": "INVALID_REQUEST",
+        }
+        errs.append(name)
+        prev = name
+
+    def handler(req):
+        if req.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        return httpx.Response(200, json={
+            "model": "model-small",
+            "answers": {"q1": {"type": "multi", "selected": ["L1"], "probabilities": {"L1": 0.9, "L2": 0.1}}},
+            "usage": {},
+        })
+
+    rt = router_mod.Router([SMALL], transport=httpx.MockTransport(handler))
+    req = {"state": "Doc", "errors": "per_question", "questions": qs}
+    content = json.dumps({
+        "model": "model-small",
+        "answers": answers,
+        "usage": {"skipped": ["q1"], "errors": errs},
+    }).encode()
+
+    async def run_once():
+        await rt.poll()
+        t0 = time.perf_counter()
+        st, out, _ = await rt._gates("main", "/v1/systemone", req, content, {}, None)
+        return st, json.loads(out), time.perf_counter() - t0
+
+    st, data, elapsed = asyncio.run(run_once())
+    assert st == 200
+    assert data["answers"]["q1"] == {"type": "multi", "selected": ["L1"], "probabilities": {"L1": 0.9, "L2": 0.1}}
+    assert elapsed < 1.0, f"Router._gates cycle peeling took {elapsed:.3f}s on {n_chain}-node chain"
+
+
 # -- 3. basal/prepared.py: NUL-byte handling in ships()/startup() and Path handling in _under() ----------------------
 
 

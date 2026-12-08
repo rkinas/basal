@@ -220,3 +220,101 @@ def test_new_regexes_linear_time_on_200k_adversarial_inputs(name, text):
     facts.facts(text)
     elapsed = time.perf_counter() - t0
     assert elapsed < 3.0, f"{name}: facts() took {elapsed:.3f}s on {len(text)}-char input"
+
+
+# ------------------------------------------------------------------ Pre-submission edge cases (VAT, durations, fees)
+
+@pytest.mark.parametrize("text", [
+    "Kwota 100 zł netto, VAT 23% i 10% – prowizja.",
+    "Kwota 100 zł netto, VAT 23% i 8% – prowizja.",
+    "Kwota 100 zł netto, VAT 23% i 8% - prowizja.",
+    "Kwota 100 zł netto, VAT 23% i 8%: marża.",
+    "Kwota 100 zł netto, VAT 23% i 8% - odsetki ustawowe.",
+    "Kwota 100 zł netto, VAT 23% i 8% – zaliczka.",
+    "Kwota 100 zł netto, VAT 23% i 8% – w skali roku.",
+    "Kwota 100 zł netto, VAT 23% i 5% jest dodatkową marżą.",
+    "Kwota 100 zł netto, VAT 23% i 5% (jest to prowizja).",
+    "Kwota 100 zł netto, VAT 23% i 5% jest w skali roku.",
+    "Cena 1 000 zł netto, VAT 23% i 10% wyłącznie jako marża.",
+    "Cena 1 000 zł netto, VAT 23% i 8% stosowane jako prowizja.",
+    "Cena 1 000 zł netto, VAT 23% i 8% netto jako prowizja.",
+    "Cena 1 000 zł netto, VAT 23% i 8% wyłącznie w skali roku.",
+])
+def test_vat_join_dash_colon_or_copula_non_vat_rate_excluded(text):
+    assert facts._vat_rates(text) == {23}
+    out = facts.facts(text)
+    assert any("× 1,23 =" in line for line in out), out
+    assert not any("1,08" in line or "1,05" in line or "1,10" in line for line in out), out
+
+
+@pytest.mark.parametrize("text", [
+    "Cena 1 000 zł netto, VAT 23% lub 0% (po odliczeniu rabatu).",
+    "Cena 1 000 zł netto, VAT 23% lub 0% (z uwzględnieniem rabatu).",
+    "Cena 1 000 zł netto, VAT 23% lub 0% (w przypadku zaliczki).",
+    "Cena 1 000 zł netto, VAT 23% lub 0% – po odliczeniu rabatu.",
+    "Cena 1 000 zł netto, VAT 23% lub 0% jest naliczane po odliczeniu rabatu.",
+])
+def test_vat_join_parenthetical_or_dash_qualification_preserves_unsupported_rate_suppression(text):
+    assert facts._vat_rates(text) == set()
+    assert facts.facts(text) == []
+
+
+def test_vat_join_supported_copula_sentence_preserved():
+    text = "Kwota 100 zł netto, VAT 23% i 8% są stosowane na towary."
+    assert facts._vat_rates(text) == {23, 8}
+
+
+@pytest.mark.parametrize("text, want", [
+    ("Kwota 100 zł netto. Rabat na towary i usługi 5% (VAT 23%).", {23}),
+    ("Kwota 100 zł netto. Prowizja za kupno i sprzedaż 5% (VAT 23%).", {23}),
+    ("Kwota 100 zł netto. Nie dotyczy towarów i usług 8% VAT.", set()),
+    ("Kwota 100 zł netto. Nie obowiązuje dla firm i osób 8% VAT.", set()),
+    ("Kwota 100 zł netto, 10% marży, prowizja na towary i 5% VAT.", set()),
+    ("Kwota 1 000 zł netto. 10% rabatu i 5% (VAT 23%).", {23}),
+    ("Kwota 1 000 zł netto. 10% zaliczki i 5% (VAT 23%).", {23}),
+    ("Kwota 1 000 zł netto. 10% prowizji oraz 5% (VAT 23%).", {23}),
+])
+def test_vat_pre_seg_does_not_split_noun_phrase_conjunction(text, want):
+    assert facts._vat_rates(text) == want
+
+
+@pytest.mark.parametrize("text, want", [
+    ("Umowa z 10 stycznia 2025 r., czynsz za miesiąc 2500 zł.", [(1, "m")]),
+    ("Umowa z 10 stycznia 2025 r., czynsz za miesiąc 2000 zł.", [(1, "m")]),
+    ("Umowa z 10 stycznia 2025 r., wynajem na tydzień 1500 zł.", [(1, "w")]),
+    ("Umowa z 10 stycznia 2025 r., przez tydzień 2000 osób odwiedziło targi.", [(1, "w")]),
+    ("Umowa z 10 stycznia 2025 r., składka za rok 2400 zł.", [(1, "y")]),
+    ("Umowa z 10 stycznia 2025 r., składka za rok 2020 zł.", [(1, "y")]),
+    ("Składka za rok 2020,00 zł od 01.01.2026.", [(1, "y")]),
+    ("Abonament za rok 1999,99 zł od 01.01.2026.", [(1, "y")]),
+    ("Abonament za rok 2000,50 PLN od 01.01.2026.", [(1, "y")]),
+    ("Abonament za rok 2000 netto od 01.01.2026.", [(1, "y")]),
+    ("Umowa z 10 stycznia 2025 r., przez rok 3000 uczniów skorzystało z kursu.", [(1, "y")]),
+    ("Umowa z 10 stycznia 2025 r., przez rok 2000 osób skorzystało z kursu.", [(1, "y")]),
+    ("Umowa z 10 stycznia 2025 r., w ciągu tygodnia marzec przyniósł wzrost.", [(1, "w")]),
+])
+def test_durations_preserves_numeric_amounts_and_counts_after_duration_word(text, want):
+    assert facts._durations(text) == want
+    out = facts.facts(text)
+    assert any("+" in line for line in out), out
+
+
+@pytest.mark.parametrize("fee_clause", [
+    "Dostawa 25 zł do 5 kg.",
+    "Dostawa 25 zł do 500 g.",
+    "Transport 40 zł do 30 km.",
+    "Dostawa 25 zł do 10 paczek.",
+    "Dostawa 25 zł do 2 palet.",
+    "Dostawa 25 zł do 3 opak.",
+    "Dostawa 25 zł do 50 m².",
+    "Dostawa 25 zł od 100–500 zł.",
+    "Dostawa 25 zł od 100 - 500 zł.",
+])
+def test_delivery_fee_physical_units_and_ranges_suppressed(fee_clause):
+    out = facts.facts(f"Zamówiono 2 szt. × 100 zł. {fee_clause}")
+    assert not any(" + " in line for line in out), out
+
+
+def test_delivery_fee_month_abbreviation_still_emitted():
+    out = facts.facts("Zamówiono 2 szt. × 100 zł. Dostawa 15 zł do 3 m-cy.")
+    assert "200,00 zł + 15,00 zł = 215,00 zł" in out, out

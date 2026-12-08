@@ -108,6 +108,12 @@ describe("cross-realm and same-realm boxed Number non-finite validation", () => 
       vm.runInNewContext("new Number(Infinity)"),
       vm.runInNewContext("new Number(-Infinity)"),
       Object.assign(new Number(Number.NaN), { [Symbol.toStringTag]: "Custom" }),
+      Object.assign(new Number(42), { valueOf: () => Number.NaN }),
+      Object.assign(new Number(42), { valueOf: () => Number.POSITIVE_INFINITY }),
+      Object.assign(new Number(42), { [Symbol.toPrimitive]: () => Number.NaN }),
+      Object.assign(new Number(42), { [Symbol.toPrimitive]: () => Number.NEGATIVE_INFINITY }),
+      vm.runInNewContext("Object.assign(new Number(42), { valueOf: () => NaN })"),
+      vm.runInNewContext("Object.assign(new Number(42), { [Symbol.toPrimitive]: () => Infinity })"),
     ];
 
     for (const bad of boxedBad) {
@@ -124,7 +130,7 @@ describe("cross-realm and same-realm boxed Number non-finite validation", () => 
     assert.equal(opened, 0);
   });
 
-  test("allows cross-realm finite boxed Number and plain objects with Symbol.toStringTag='Number'", async () => {
+  test("allows cross-realm finite boxed Number, stateful valueOf once, and spoofed plain objects", async () => {
     const seen = [];
     const fetch = async (_url, init) => {
       seen.push(init.body);
@@ -133,15 +139,23 @@ describe("cross-realm and same-realm boxed Number non-finite validation", () => 
     const c = new Basal({ url: "http://basal", fetch });
 
     const crossFinite = vm.runInNewContext("new Number(42)");
-    const spoofedPlain = { [Symbol.toStringTag]: "Number", ok: true };
+    let calls = 0;
+    const stateful = Object.assign(new Number(1), {
+      valueOf() {
+        return calls++ === 0 ? 7 : Number.NaN;
+      },
+    });
+    const spoofedPlain = { [Symbol.toStringTag]: "Number", valueOf: () => Number.NaN, ok: true };
     const ans = await c.decide(
-      { n: crossFinite, meta: spoofedPlain },
+      { n: crossFinite, s: stateful, meta: spoofedPlain },
       { q: { type: "noul", instructions: "Ok?" } },
     );
     assert.equal(ans.q.noul, 0.7);
     assert.equal(seen.length, 1);
     const parsed = JSON.parse(seen[0]);
     assert.equal(parsed.state.n, 42);
+    assert.equal(parsed.state.s, 7);
+    assert.equal(calls, 1);
     assert.equal(parsed.state.meta.ok, true);
   });
 });
