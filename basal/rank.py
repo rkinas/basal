@@ -130,6 +130,7 @@ def parse(name, q, max_options, lang, max_candidates=MAX_CANDIDATES):
     for k, v in (("label", label), ("list_title", title), ("choice_instructions", choice)):
         if (v is not None or k != "list_title") and (not isinstance(v, str) or not v.strip()):
             raise RequestError(f"question {name!r}: {k} must be a non-empty string")
+    chunk_explicit = "chunk" in q
     chunk = _int(name, q, "chunk", CHUNK, 0, MAX_CHUNK)
     if ctx == "screen" and min(top, len(cands)) >= 2 and chunk > 0:
         n_parts = len(chunks(cands, chunk))
@@ -137,7 +138,7 @@ def parse(name, q, max_options, lang, max_candidates=MAX_CANDIDATES):
             raise RequestError(f"question {name!r}: choice_context screen needs every candidate in one request "
                                f"(they took {n_parts}; raise chunk or use shortlist)")
     return dict(name=name, instructions=instr, cands=cands, label=label, title=title, choice=choice, top=top,
-                chunk=chunk, context=ctx, order=order,
+                chunk=chunk, chunk_explicit=chunk_explicit, context=ctx, order=order,
                 prior={str(k): float(v) for k, v in prior.items()},
                 limit=_int(name, q, "limit", len(cands), 1, max_candidates))
 
@@ -286,13 +287,17 @@ def shared_gate(srv):
 
 
 def _effective_chunks(srv, state, spec, fields):
+    from .server import MAX_BRANCHES
     chunk = spec["chunk"]
-    if not chunk and getattr(srv, "dual", False):
+    auto_chunk = min(CHUNK, max(1, getattr(srv, "max_branches", MAX_BRANCHES)))
+    if not spec.get("chunk_explicit", True):
+        chunk = auto_chunk
+    elif not chunk and getattr(srv, "dual", False):
         # a dual model reads a request of several questions in header groups of at most 4, each reading the whole
         # state again (its trained reading): one shared context of a long list would be read once per 4 candidates,
-        # so chunk 0 reads requests of CHUNK there (a chunk the client sets is kept)
-        chunk = CHUNK
-    size = chunk or (len(spec["cands"]) if fits(srv, state, spec, fields) else CHUNK)
+        # so chunk 0 reads requests of auto_chunk there (a chunk the client sets is kept)
+        chunk = auto_chunk
+    size = chunk or (len(spec["cands"]) if fits(srv, state, spec, fields) else auto_chunk)
     return chunks(spec["cands"], size)
 
 
@@ -463,4 +468,7 @@ async def decide(srv, body, review=None):
         usage["reasoning_tokens"] = sum(o["usage"].get("reasoning_tokens", 0) for o in subs)
     if others and rest["usage"].get("skipped"):
         usage["skipped"] = list(rest["usage"]["skipped"])
+    if others and rest["usage"].get("truncated"):
+        trunc = rest["usage"]["truncated"]
+        usage["truncated"] = dict(trunc) if isinstance(trunc, dict) else trunc
     return {"model": srv.name, "answers": answers, "usage": usage}

@@ -203,8 +203,9 @@ another serving (`signature_mismatch`), or loaded on a server whose weights the 
 Every 3.0 entry carries every field of the inference signature, with or without a file: `null` where it does not
 apply, otherwise the value the server runs with (resolved where the server resolves it, such as the attention kernel;
 a file such as a `--gguf` file or exit heads by a digest of its content). They cover the model (`engine_version`,
-`model_content`, `model_weights`, `revision`, `model_files`, `adapter`, ...; `model_weights` samples every tensor of a
-local folder, so rules fitted on a checkpoint are refused on one that differs from it in a single tensor), the engine
+`model_content`, `model_weights`, `revision`, `model_files`, `adapter`, ...; `model_content` and `model_weights` are
+full-file SHA-256 digests over the model files of a local folder, so rules fitted on a checkpoint are refused on one
+that differs from it in a single byte or tensor), the engine
 and its numerics (`mode`, `quant`, `dtype`, `device`, the kernel and cache options, ...), how a request is read
 (`layout`, `soam`, `context`, `orders`, `orders_auto`, `reread`, `early_exit_default`, `think`, ...) and the
 calibration (`temperature_per_prim`, `temperature_per_bucket`, `calibration_sha256`, `prefix_calibration_sha256`).

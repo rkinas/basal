@@ -31,7 +31,6 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 import torch
@@ -42,10 +41,12 @@ from .cli import add_api_key, positive
 from .engine import resolve
 from .jsonl import read_lines, write
 from .prompt import PREFILL, RequestError, render
+from .request import json_key
 from .server import (Server, act_answer, certified, check_calibration, plain_limits, refuse_lean_flex, temper,
                      temperature)
 from .signals import end_group, on_hard_exit
 from .tools import answer as tool_answer
+from .urlutil import join_url, normalize_base_url
 
 TYPES = ("choice", "noul", "score", "act", "tool")  # single-readout types
 OPEN, CLOSE = "<think>\n", "</think>"
@@ -56,11 +57,7 @@ PARALLEL = 256  # think calls of one request at once (each holds one of the 512 
 def _join_url(base, suffix):
     """Join an endpoint suffix onto a server base URL, preserving any query string and avoiding /v1/health or
     /v1/v1/... when base already ends in /v1."""
-    u = urlsplit(base)
-    p = u.path.rstrip("/")
-    if p.endswith("/v1") and (suffix.startswith("/v1/") or suffix == "/health"):
-        p = p[:-3]
-    return urlunsplit((u.scheme, u.netloc, p + suffix, u.query, ""))
+    return join_url(base, suffix, dedup_v1=True)
 
 
 class Sidecar:
@@ -78,7 +75,7 @@ class Sidecar:
         # 127.0.0.1, which a proxy cannot reach (think mode never started) and where it would see every document
         self.trust_env = bool(url) and proxied(url)
         if url:  # a running server: --served-model-name base, and --lora-modules think=<adapter> with an adapter
-            self.url = url.rstrip("/")
+            self.url = normalize_base_url(url)
             return
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -256,18 +253,20 @@ def answer(q, pl, cal):
     """Readout 2's probabilities (canonical order) -> the answer of the question's type, as Server.decide builds it,
     with the question's coverage / max_error under readout 2's calibration (cal)."""
     probs = {k: float(v) for k, v in zip(q["keys"], pl)}
+    out_probs = {json_key(k): v for k, v in probs.items()}
     conf = float(max(pl))
     if q["type"] == "act":
         return act_answer(q, probs, conf, cal)
     if q["type"] == "tool":
         return tool_answer(q, probs, conf, cal)
     if q["type"] == "noul":
-        ans = {"type": "noul", "noul": probs["true"], "probabilities": probs, "confidence": conf}
+        ans = {"type": "noul", "noul": probs["true"], "probabilities": out_probs, "confidence": conf}
     elif q["type"] == "score":
         ans = {"type": "score", "score": float(sum(i * v for i, v in enumerate(pl))),
-               "legend": dict(zip(q["keys"], q["options"])), "probabilities": probs, "confidence": conf}
+               "legend": {json_key(k): o for k, o in zip(q["keys"], q["options"])},
+               "probabilities": out_probs, "confidence": conf}
     else:
-        ans = {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": probs, "confidence": conf}
+        ans = {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": out_probs, "confidence": conf}
     return plain_limits(ans, q, probs, conf, cal) if "coverage" in q or "max_error" in q else ans
 
 
@@ -508,13 +507,11 @@ def rows_main(argv):
         if a.text:
             b["think_text"] = True
     t0 = time.time()
-    u = urlsplit(a.url)
-    p = u.path.rstrip("/")
-    for sfx in ("/v1/systemone", "/v1/basal"):
-        if p.endswith(sfx):
-            p = p[:-len(sfx)]
-            break
-    endpoint = urlunsplit((u.scheme, u.netloc, p + "/v1/basal", u.query, ""))
+    try:
+        base = normalize_base_url(a.url, strip_endpoints=("/v1/systemone", "/v1/basal"))
+    except ValueError as e:
+        raise SystemExit(f"--url: {e}") from None
+    endpoint = join_url(base, "/v1/basal")
     responses = asyncio.run(over_http(endpoint, bodies, a.concurrency, api_key=a.api_key))
     rows, failed = [], 0
     for d in decisions:
@@ -526,8 +523,8 @@ def rows_main(argv):
         if ans is None:
             continue
         th = ans.get("think") if "tokens" in ans.get("think", {}) else None
-        p = [float(ans["probabilities"][k]) for k in d["keys"]]
-        p0 = [float(th["no_think"]["probabilities"][k]) for k in d["keys"]] if th else p
+        p = [float(ans["probabilities"][json_key(k)]) for k in d["keys"]]
+        p0 = [float(th["no_think"]["probabilities"][json_key(k)]) for k in d["keys"]] if th else p
         row = dict(id=json.loads(lines[d["line"] - 1]).get("id"), family=d["family"], group=d["group"], prim=d["prim"],
                    gold=d["gold"], k=len(p), p=p, p0=p0, latency_ms=r["usage"]["latency_ms"])
         if th:

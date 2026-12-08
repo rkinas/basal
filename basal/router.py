@@ -127,13 +127,14 @@ import signal
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 from .metrics import prometheus
 from .request import (BIG_BODY, BODY_TIMEOUT_S, MAX_BODY_BYTES, RequestError, bounded_http_protocol, error_object,
                       is_multipart, json_key, limit_body, named_options, parse_body, read_multipart, text_of)
 from .signals import end_group
 from .trace import _f as fmt, routed, skipped as skip_trace
+from .urlutil import join_url, normalize_base_url
 
 LOAD_FACTOR = 1.25
 VNODES = 64
@@ -349,7 +350,8 @@ def _script(ch):
 def top_probability(answer):
     """The top probability of an answer (its option probabilities), None for answers without one (multi, tasks)."""
     p = answer.get("probabilities") if isinstance(answer, dict) else None
-    if answer.get("type") == "multi" or not isinstance(p, dict) or not p:
+    if not isinstance(answer, dict) or answer.get("type") == "multi" or answer.get("multi") \
+            or not isinstance(p, dict) or not p:
         return None
     return max(p.values())
 
@@ -565,7 +567,7 @@ def _has_invalid_gate(name, q, questions):
             if ids is None:
                 return True
             for v in vals:
-                if v is None or isinstance(v, bool) or (isinstance(v, (int, float)) and math.isfinite(v)):
+                if v is None or isinstance(v, (bool, int)) or (isinstance(v, float) and math.isfinite(v)):
                     v = json_key(v)
                 if not isinstance(v, str) or v not in ids:
                     return True
@@ -794,7 +796,7 @@ def fallback_parse(data, n):
     try:  # (logprobs of another shape than OpenAI's: the answer kept without them, as one without logprobs)
         entries = ((choice.get("logprobs") or {}).get("content") or []) if isinstance(choice, dict) else []
         probs = _letter_probs(entries, ans["answer"], n) if entries else None
-    except (AttributeError, TypeError, ValueError, KeyError):
+    except (AttributeError, TypeError, ValueError, KeyError, OverflowError):
         probs = None
     return LETTERS.index(ans["answer"]), probs, "answered"
 
@@ -884,16 +886,30 @@ class Ring:
 
 def _normalize_base_url(url):
     """Validate and normalize a base URL: reject '#' fragments and strip trailing '/' from the path only."""
-    if "#" in url:
-        raise ValueError(f"{shown(url)!r}: URL fragment (#...) is not allowed")
-    u = urlsplit(url)
-    return urlunsplit((u.scheme, u.netloc, u.path.rstrip("/"), u.query, ""))
+    return normalize_base_url(url)
 
 
 def _join_url(base, path):
     """Join an endpoint `path` onto `base`'s path before any '?query', preserving the query string."""
-    u = urlsplit(base)
-    return urlunsplit((u.scheme, u.netloc, u.path.rstrip("/") + path, u.query, ""))
+    return join_url(base, path)
+
+
+def _bind_host(host):
+    """Strip outer brackets from a bracketed IPv6 literal such as '[::1]' for socket/uvicorn binding."""
+    h = host.strip()
+    return h[1:-1] if h.startswith("[") and h.endswith("]") else h
+
+
+def _socket_family(host, port):
+    """Resolve the socket address family for (host, port) via getaddrinfo, falling back cleanly."""
+    import socket
+    try:
+        infos = socket.getaddrinfo(host or None, port, type=socket.SOCK_STREAM)
+        if infos:
+            return infos[0][0]
+    except OSError:
+        pass
+    return socket.AF_INET6 if ":" in host else socket.AF_INET
 
 
 class Router:
@@ -1366,7 +1382,7 @@ class Router:
                 if traces is not None:  # (its own trace: it was asked, through the stages, as the others were)
                     t2 = (traces_of(r2) or {}).get(q)
                     traces[q] = t2 if isinstance(t2, dict) else skip_trace(qs[q]) if answers[q] is None else routed(
-                        answers[q], "asked once the router applied its ask_if to the final answers")
+                        answers[q], "asked once the router applied its ask_if to the final answers", question=qs[q])
             for k in ("cascade", "fallback"):  # what the stages did to them
                 if isinstance(r2.get(k), dict) and k not in resp:
                     resp[k] = r2[k]
@@ -1438,9 +1454,10 @@ class Router:
             if traces_of(resp) is not None:
                 resp["trace"][q] = routed({"choice": chosen, "probabilities": p}, (
                     f"basal's top probability {top_probability(a):.4f} is below --fallback-below "
-                    f"{self.fallback['below']:g}: the fallback LLM ({model}) answered {chosen!r}, not calibrated"), keys)
+                    f"{self.fallback['below']:g}: the fallback LLM ({model}) answered {chosen!r}, not calibrated"), keys,
+                    question=qs.get(q))
             answers[q] = {"type": "choice", "choice": chosen, "probabilities": p,
-                          "confidence": None if p is None else max(p.values()), "answered_by": "fallback",
+                          "confidence": None if probs is None else probs[i], "answered_by": "fallback",
                           "model": model, "calibrated": False,
                           "basal": {"choice": a.get("choice"), "confidence": top_probability(a),
                                     "model": origin.get(q) if level is not None else a.get("model", resp.get("model"))}}
@@ -1597,7 +1614,7 @@ class Router:
                     traces[q] = dict(traces[q], reason=f"{traces[q].get('reason')}; the only model of the blend that "
                                                        f"answered")
                 else:
-                    t = routed(answers[q], "")
+                    t = routed(answers[q], "", question=qs.get(q))
                     conf = answers[q].get("confidence")
                     conf = conf if isinstance(conf, (int, float)) and not isinstance(conf, bool) else \
                         top_probability(answers[q])
@@ -1657,7 +1674,7 @@ class Router:
                         why = (f"escalated to level {k + 1} ({r2.get('model')}): level {k}'s top probability "
                                f"{top_probability(answers[q]):.4f} is below {below:g}")
                         traces[q] = (dict(t2[q], reason=f"{t2[q].get('reason')}; {why}") if isinstance(t2.get(q), dict)
-                                     else routed(a, why))
+                                     else routed(a, why, question=(req.get("questions") or {}).get(q)))
                     a["answered_by"] = "escalated"
                     if named:
                         a["level"], a["model"] = k + 1, r2.get("model")
@@ -2089,6 +2106,19 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                 out["routes"] = {sc: await _pool_models(pool) for sc, pool in script_pools}
             return out
 
+        def _relayed_headers(resp):
+            out = {}
+            for k, v in resp.headers.items():
+                if k.lower() not in RELAYED:
+                    continue
+                try:
+                    k.encode("latin-1")
+                    v.encode("latin-1")
+                except (UnicodeEncodeError, AttributeError):
+                    continue
+                out[k] = v
+            return out
+
         for r in main_ready():
             try:
                 resp = await router.client.get(_join_url(r, request.url.path), timeout=10, headers=req_headers)
@@ -2108,7 +2138,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                         return JSONResponse(dict(data, router=router_info(),
                                                  **({"router_models": extra} if extra else {})))
                     return JSONResponse(dict(data, blend=await _blend_members(data.get("models"))))
-            return Response(resp.content, status_code=resp.status_code, media_type="application/json")
+            return Response(resp.content, status_code=resp.status_code, media_type="application/json",
+                            headers=_relayed_headers(resp))
         if not caps and router.blends and router.blend_weight == 0:
             for pool, w in router.blends:
                 if w <= 0:
@@ -2129,9 +2160,11 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                         if not isinstance(data, dict):
                             continue
                         return JSONResponse(dict(data, blend=await _blend_members(None, {pool: data.get("models")})))
-                    return Response(resp.content, status_code=resp.status_code, media_type="application/json")
+                    return Response(resp.content, status_code=resp.status_code, media_type="application/json",
+                                    headers=_relayed_headers(resp))
         if last is not None:
-            return Response(last.content, status_code=last.status_code, media_type="application/json")
+            return Response(last.content, status_code=last.status_code, media_type="application/json",
+                            headers=_relayed_headers(last))
         return JSONResponse({"error": "no basal replica is ready"}, status_code=503)
 
     async def metrics(_):
@@ -2413,7 +2446,7 @@ def main(argv=None):
     ap.add_argument("--gpus", default=None, help="start one basal-serve per GPU, e.g. 0,1,2,3 (arguments after --); "
                     "with CUDA_VISIBLE_DEVICES set, indexes of the GPUs it lists")
     ap.add_argument("--replica-port", dest="replica_port", type=int, default=8001)
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", type=_bind_host, default="127.0.0.1")
     ap.add_argument("--allowed-hosts", dest="allowed_hosts", default=None, metavar="H[,H...]",
                     help="the Host names a request may give besides localhost / 127.0.0.1 / ::1 (others: 403); "
                          "checked by default when bound to a loopback --host (DNS rebinding); \"*\": never checked")
@@ -2529,14 +2562,14 @@ def main(argv=None):
     import uvicorn
     sock = None
     if a.port == 0:
-        family = socket.AF_INET6 if ":" in a.host else socket.AF_INET
+        family = _socket_family(a.host, 0)
         sock = socket.socket(family, socket.SOCK_STREAM)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.bind((a.host, 0))
             sock.listen()
             a.port = sock.getsockname()[1]
-        except Exception:
+        except BaseException:
             sock.close()
             raise
     try:

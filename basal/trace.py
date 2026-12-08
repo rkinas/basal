@@ -8,6 +8,10 @@ or without a certificate), or a multi question's label threshold; action is what
 answer, abstain, defer, act, select, skip (ask_if), error ("errors": "per_question"); reason says it in a sentence.
 Task and rank answers, read from several decisions, have an action and a reason only."""
 import json
+import math
+
+from . import decision_log
+from .request import json_key
 
 ACTIONS = ("answer", "abstain", "defer", "act", "select", "skip", "error")
 
@@ -36,7 +40,7 @@ def trace(questions, answers, cal, think_cal=None):
         thought = isinstance(a, dict) and isinstance(a.get("think"), dict) and "tokens" in a["think"]
         try:
             out[name] = one(q, a, think_cal if thought and think_cal is not None else cal, certified)
-        except (KeyError, TypeError, ValueError, AttributeError):  # (an answer shape this reader does not know)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):  # (an answer shape this reader does not know)
             out[name] = {"candidates": None, "probabilities": None, "chosen": None, "threshold": None,
                          "action": "answer", "reason": "an answer of a kind the trace does not read"}
     return out
@@ -50,17 +54,37 @@ def skipped(q):
             else "not answered"}
 
 
-def routed(a, reason, candidates=None):
+def routed(a, reason, candidates=None, question=None):
     """The trace of an answer basal-router made or chose (a blend, the fallback LLM's, a cascade level's that came
     without one): the answer's options (else candidates) and probabilities and the option it gives; no threshold (no
     calibration certifies it)."""
+    if "error" in a and "type" not in a:
+        return {"candidates": None, "probabilities": None, "chosen": None, "threshold": None,
+                "action": "error", "reason": str(a["error"])}
     probs = a.get("probabilities") if isinstance(a.get("probabilities"), dict) else None
-    chosen = next((a[k] for k in ("choice", "tool", "action", "selected") if a.get(k) is not None), None)
+    costs = a.get("expected_costs") if a.get("type") == "act" and isinstance(a.get("expected_costs"), dict) else None
+    chosen = next((a[k] for k in ("choice", "tool", "tools", "action", "selected") if a.get(k) is not None), None)
     if chosen is None and probs and a.get("type") in ("noul", "score"):
         chosen = ("true" if probs.get("true", 0) >= probs.get("false", 0) else "false") if a["type"] == "noul" else \
             max(probs, key=probs.get)
-    return {"candidates": list(probs) if probs else candidates, "probabilities": probs, "chosen": chosen,
-            "threshold": None, "action": "answer", "reason": reason}
+    if a.get("type") == "multi" or a.get("multi"):
+        action = "select"
+    elif a.get("deferred"):
+        action = "defer"
+    elif a.get("type") == "act":
+        if question is not None:
+            q_act = question if isinstance(question, dict) and question.get("type") == "act" else (
+                {**question, "type": "act"} if isinstance(question, dict) else None)
+            action = "defer" if decision_log.deferred(a, q_act) else "act"
+        else:
+            action = "defer" if a.get("action") in ("defer", "human") else "act"
+    elif a.get("abstain"):
+        action = "abstain"
+    else:
+        action = "answer"
+    cands = list(costs) if costs is not None else (list(probs) if probs else candidates)
+    return {"candidates": cands, "probabilities": probs, "chosen": chosen,
+            "threshold": None, "action": action, "reason": reason}
 
 
 def one(q, a, cal, certified):
@@ -79,9 +103,15 @@ def one(q, a, cal, certified):
             v = float(raw_target)
         except (TypeError, ValueError, OverflowError):
             v = None
-        target = v if v is not None and 0 < v < 1 else None
+        target = v if v is not None and math.isfinite(v) and 0 < v < 1 else None
+    elif isinstance(raw_target, (int, float)) and not isinstance(raw_target, bool):
+        try:
+            v = float(raw_target)
+        except (TypeError, ValueError, OverflowError):
+            v = None
+        target = v if v is not None and math.isfinite(v) else None
     else:
-        target = float(raw_target) if isinstance(raw_target, (int, float)) and not isinstance(raw_target, bool) else None
+        target = None
     if t in ("choice", "noul", "score"):
         rule = a.get("decision") if isinstance(a.get("decision"), dict) else None
         argmax = (a["choice"] if t == "choice" else (
@@ -95,6 +125,8 @@ def one(q, a, cal, certified):
                 prob = rule.get("probability")
                 if prob is None and probs is not None:
                     prob = probs.get(chosen)
+                    if prob is None:
+                        prob = probs.get(json_key(chosen))
                 method, rid = rule.get("method"), rule.get("rule_id")
                 by = (f"decision rule {rid!r} ({method})" if rid and method else
                       f"decision rule {rid!r}" if rid else
@@ -123,7 +155,8 @@ def one(q, a, cal, certified):
         costs = a["expected_costs"]
         base.update(candidates=list(costs), chosen=a["action"])
         cheapest = a.get("refused", a["action"])
-        why = f"the lowest expected cost is {cheapest!r} ({_f(costs[cheapest])})"
+        cost_val = costs[cheapest] if cheapest in costs else costs[json_key(cheapest)]
+        why = f"the lowest expected cost is {cheapest!r} ({_f(cost_val)})"
         if target is not None:
             crit = q.get("criteria") or {}
             kind = "noul" if (isinstance(crit, dict) and set(crit) <= {"true", "false"}) or q.get("base") == "noul" \
@@ -132,8 +165,9 @@ def one(q, a, cal, certified):
             if "refused" in a:  # (the cheapest action was automatic, and the confidence did not allow it)
                 _, below = _against(a.get("confidence"), base["threshold"], kind, target)
                 return {**base, "action": "defer", "reason": f"{why}, but {below}: deferred to {a['action']!r}"}
-            if a.get("deferred"):  # (the defer action is the cheapest)
-                return {**base, "action": "defer", "reason": f"{why}: the defer action"}
+        q_act = q if q.get("type") == "act" else {**q, "type": "act"}
+        if decision_log.deferred(a, q_act):  # (the defer action is the cheapest, with or without max_error)
+            return {**base, "action": "defer", "reason": f"{why}: the defer action"}
         return {**base, "action": "act", "reason": f"{why}: {a['action']!r}"}
     if t == "tool":
         if a.get("multi"):

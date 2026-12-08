@@ -28,12 +28,13 @@ import torch
 
 from . import derive
 from .engine import EagerBackend, default_device, resolve
-from .facts import inject as inject_facts
+from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gemma4 import is_gemma4, text_model
 from .jsonl import read_lines
-from .prompt import FORMATS, PREFILL, RequestError
+from .prompt import FORMATS, PREFILL, RequestError, model_layout
+from .request import json_key
 from .run import to_request
-from .server import Server, _port, certified, http_status, temperature, to_items
+from .server import Server, _bind_host, _port, _socket_family, certified, http_status, temperature, to_items
 from .server import parser as serve_parser
 
 HERE = Path(__file__).resolve().parent
@@ -159,14 +160,21 @@ def packing(toks):
 def viz_refused(model_dir, given):
     """Why the page cannot explain a model, or None. Its lens (torch_lens, mlx_lens) and the per-order probabilities
     shown are those of the plain causal forward, one pass of every layer and one prompt at a time: a looped model
-    (varloop.json) would show its base model without the loop, and a model read two-way, with isolated options or its
-    state prefix both ways (derive.reading_refused) another reading than the served one."""
+    (varloop.json) would show its base model without the loop, and a model read two-way, with isolated options, its
+    state prefix both ways (derive.reading_refused), or the header layout another reading than the served one."""
     why = derive.varloop_refused(model_dir, given, "basal-viz", "reads its layers with the plain forward, one pass of "
                                  "every layer, and would show its base model's reading, not the served one. Ask "
                                  "basal-serve for its answers")
-    how = derive.reading_refused(model_dir)
-    return why or how and (f"{given}: {how}; basal-viz reads its layers with the plain causal forward, one prompt at a "
-                           "time, and would show another reading than the served one. Ask basal-serve for its answers")
+    if why:
+        return why
+    try:
+        how = derive.reading_refused(model_dir)
+        if not how and model_layout(model_dir) == "header":
+            how = 'it uses the header layout (basal.json "layout": "header")'
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        return f"{given}: {e}"
+    return how and (f"{given}: {how}; basal-viz reads its layers with the plain causal forward, one prompt at a "
+                    "time, and would show another reading than the served one. Ask basal-serve for its answers")
 
 
 class Explainer:
@@ -287,6 +295,7 @@ class Explainer:
         label = q["labels"][bi] if multi and q.get("labels") else None
         return dict(
             name=q["name"] + (f" · {label}" if label else ""), qname=q["name"], label_key=q["keys"][bi] if multi else None,
+            multi=bool(multi),
             type=t, kind=q["type"], lang=q["lang"], keys=keys, options=list(options), question=question, orders=orders,
             packing=packing(toks),
             layers=[[sum(o["layers_canon"][L][j] for o in orders) / len(orders) for j in range(k)] for L in range(n_layers)],
@@ -304,13 +313,19 @@ class Explainer:
             raise RequestError("basal-viz reads text only: remove the media to inspect this request")
         if hasattr(self.srv, "admit"):
             self.srv.admit(body)
+        raw_text = None
+        if body.get("facts") == "auto":
+            state = body["state"]
+            raw_text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+            if len(raw_text) > FACTS_MAX_CHARS:
+                raise RequestError(f'facts "auto" reads a state of at most {FACTS_MAX_CHARS} characters, this one has '
+                                   f'{len(raw_text)}: send "facts": "off" or a shorter state')
         with self.lock:
             t0 = time.perf_counter()
             state = body["state"]
             state_pl = None
             if body.get("facts") == "auto":
                 from .prompt import lang_of
-                raw_text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
                 state_pl = (lang_of(raw_text) == "pl") if not body.get("lang") else None
                 state = inject_facts(raw_text)
             items = to_items(state, body["questions"], self.srv.max_options, force_lang=body.get("lang"),
@@ -324,10 +339,10 @@ def compare_served(res, served):
     for q in res["questions"]:
         a = served["answers"].get(q["qname"])  # (null: a question its ask_if skipped; it failed with a 500)
         a = (a.get("probabilities") if isinstance(a, dict) else None) or {}
-        if q["label_key"] is not None:
-            ours = {q["label_key"]: q["calibrated"][0]}  # multi: P(yes) per label
+        if q["multi"] if "multi" in q else (q.get("label_key") is not None):
+            ours = {json_key(q["label_key"]): q["calibrated"][0]}  # multi: P(yes) per label
         else:
-            ours = dict(zip(q["keys"], q["calibrated"]))
+            ours = {json_key(k): v for k, v in zip(q["keys"], q["calibrated"])}
         q["served_max_diff"] = max((abs(v - a[k]) for k, v in ours.items() if k in a), default=None)
     res["served"] = served["answers"]
     return res
@@ -359,7 +374,7 @@ def main():
     ap.add_argument("--orders", type=int, choices=[1, 2], default=None,
                     help="option orders per question (default: the model's, 1 for prompt-format-2 models)")
     ap.add_argument("--calibration", default=None, help="a calibration file instead of the model's (as basal-serve)")
-    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--host", type=_bind_host, default="127.0.0.1")
     ap.add_argument("--port", type=_port, default=8080)
     a = ap.parse_args()
 
@@ -409,18 +424,42 @@ def main():
         Route("/api/examples", lambda _: JSONResponse(exs)),
         Route("/api/explain", explain, methods=["POST"]),
     ], lifespan=lifespan)
+    import socket
     # as basal-serve: a body over its default limit answers 413 before it is read whole, a page of another site is
     # refused, and on a loopback --host (the default) so is a request that names another host (DNS rebinding)
+    a.host = _bind_host(a.host)
     hosts = allowed_hosts(a.host)
     app = host_check(limit_body(app, MAX_BODY_BYTES), hosts)
-    if not loopback(a.host):
-        print(f"basal-viz: warning: --host {a.host}: anyone who can reach port {a.port} can use this server"
-              + (", and a web page can reach it through DNS rebinding" if hosts is None else "")
-              + "; pass --host 127.0.0.1 to serve this machine only", file=sys.stderr, flush=True)
-    url_host = f"[{a.host}]" if ":" in a.host and not a.host.startswith("[") else a.host
-    print(f"basal-viz: {ex.name} on {ex.dev} ready in {time.time() - t0:.0f}s -> http://{url_host}:{a.port}",
-          flush=True)
-    uvicorn.run(app, host=a.host, port=a.port, http=bounded_http_protocol(), ws="none", log_level="warning")
+    sock = None
+    if a.port == 0:
+        family = _socket_family(a.host, 0)
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind((a.host, 0))
+            sock.listen()
+            a.port = sock.getsockname()[1]
+        except BaseException:
+            sock.close()
+            raise
+    try:
+        if not loopback(a.host):
+            print(f"basal-viz: warning: --host {a.host}: anyone who can reach port {a.port} can use this server"
+                  + (", and a web page can reach it through DNS rebinding" if hosts is None else "")
+                  + "; pass --host 127.0.0.1 to serve this machine only", file=sys.stderr, flush=True)
+        url_host = f"[{a.host}]" if ":" in a.host and not a.host.startswith("[") else a.host
+        print(f"basal-viz: {ex.name} on {ex.dev} ready in {time.time() - t0:.0f}s -> http://{url_host}:{a.port}",
+              flush=True)
+        if sock is not None and (getattr(uvicorn.run, "__module__", "").startswith("uvicorn")
+                                 or not getattr(uvicorn.Server, "__module__", "").startswith("uvicorn")):
+            config = uvicorn.Config(app, host=a.host, port=a.port, http=bounded_http_protocol(), ws="none",
+                                    log_level="warning")
+            uvicorn.Server(config).run(sockets=[sock])
+        else:
+            uvicorn.run(app, host=a.host, port=a.port, http=bounded_http_protocol(), ws="none", log_level="warning")
+    finally:
+        if sock is not None:
+            sock.close()
 
 
 if __name__ == "__main__":

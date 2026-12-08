@@ -392,7 +392,9 @@ def json_key(k):
         return "null"
     if isinstance(k, bool):
         return "true" if k else "false"
-    return json.dumps(k) if isinstance(k, (int, float)) and math.isfinite(k) else str(k)
+    if isinstance(k, int):
+        return str(k)
+    return json.dumps(k) if isinstance(k, float) and math.isfinite(k) else str(k)
 
 
 def parse_body(raw):

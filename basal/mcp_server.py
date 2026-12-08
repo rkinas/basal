@@ -15,6 +15,7 @@ import json
 from typing import Annotated, Any, Literal
 
 from .auth import env_certs, proxied  # (the bridge's requests to a server on this machine never go through a proxy)
+from .urlutil import join_url, normalize_base_url
 
 INSTALL = 'MCP needs the mcp package: uv pip install "basal-engine[mcp]"'
 READ_CHILDREN = 100  # the children read_page lists (children_total: how many there are, when more)
@@ -413,15 +414,17 @@ def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
     server's error message on HTTP errors, and what failed when there is no answer (a timeout: --timeout)."""
     import httpx
 
+    base = normalize_base_url(url, strip_endpoints=("/v1/systemone", "/v1/basal"))
+    endpoint = join_url(base, "/v1/systemone")
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-    client = httpx.AsyncClient(base_url=url.rstrip("/"), timeout=timeout, transport=transport, headers=headers,
-                               trust_env=proxied(url), **env_certs(url))
+    client = httpx.AsyncClient(timeout=timeout, transport=transport, headers=headers,
+                               trust_env=proxied(base), **env_certs(base))
 
     async def decide(body):
         if model is not None:
             body = {"model": model, **body}
         try:
-            r = await client.post("/v1/systemone", json=body)
+            r = await client.post(endpoint, json=body)
         except httpx.TimeoutException as e:  # (str() of httpx's timeouts is empty: the agent saw no reason)
             raise ValueError(f"the basal server at {url} did not answer within {timeout} s (basal-mcp --timeout; "
                              f"{type(e).__name__})") from None
@@ -443,10 +446,11 @@ def model_name(url, timeout=5.0, api_key=None):
     """The served model's name from GET /v1/models; "basal" when the server does not answer yet."""
     import httpx
 
+    base = normalize_base_url(url, strip_endpoints=("/v1/systemone", "/v1/basal"))
     try:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        return httpx.get(url.rstrip("/") + "/v1/models", timeout=timeout, headers=headers,
-                         trust_env=proxied(url), **env_certs(url)).json()["models"][0]["name"]
+        return httpx.get(join_url(base, "/v1/models"), timeout=timeout, headers=headers,
+                         trust_env=proxied(base), **env_certs(base)).json()["models"][0]["name"]
     except Exception:  # noqa: BLE001
         return "basal"
 
@@ -517,9 +521,13 @@ def main(argv=None):
         raise SystemExit(msg)
     if a.navigate is not None and a.tree is None:
         raise SystemExit("basal-mcp: --navigate needs --tree")
+    try:
+        base_url = normalize_base_url(a.url, strip_endpoints=("/v1/systemone", "/v1/basal"))
+    except ValueError as e:
+        raise SystemExit(f"basal-mcp: --url: {e}") from None
     nav = navigation(a.tree, a.navigate) if a.tree else None
-    name = a.model or model_name(a.url, api_key=a.api_key)
-    serve_stdio(build(remote(a.url, a.timeout, model=a.model, api_key=a.api_key), name, navigate=nav))
+    name = a.model or model_name(base_url, api_key=a.api_key)
+    serve_stdio(build(remote(base_url, a.timeout, model=a.model, api_key=a.api_key), name, navigate=nav))
 
 
 if __name__ == "__main__":

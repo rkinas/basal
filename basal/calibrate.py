@@ -130,6 +130,8 @@ from .server import (ENGINE_FILES, MODES, QUESTION_TYPES, UNVALIDATED_OUT, VARLO
 from .sets import label_set_id
 from .sets import select as select_set
 from .textio import read_text
+from .ui import redact
+from .urlutil import join_url, normalize_base_url
 
 PRIMS = ("choice", "noul", "score")
 BUCKETS = (("2-10", 2, 10), ("11-26", 11, 26), ("27-255", 27, 255))  # option-count buckets of calibration file 2
@@ -541,8 +543,8 @@ async def two_passes(srv, bodies, task_bodies, concurrency, settle, observed=Non
     had_own_prepare = "prepare" in getattr(srv, "__dict__", {})
     wrap = observed is not None and callable(orig_prepare)
     if wrap:
-        def _spy_prepare(qs, media=False):
-            orig_prepare(qs, media)
+        def _spy_prepare(qs, media=False, *args, **kw):
+            orig_prepare(qs, media, *args, **kw)
             box = _OBSERVED_LAYOUT.get()
             if box is not None and qs:
                 box.add(qs[0].get("layout") or getattr(srv, "layout", "canonical"))
@@ -596,7 +598,7 @@ async def over_http(endpoint, bodies, concurrency, api_key=None):
         return await collect(decide, bodies, concurrency)
 
 
-def uncalibrated(entry, base):
+def uncalibrated(entry, base, warn=True):
     """The GET /v1/models entry of a running server -> the entry; refuses a server that applies temperatures."""
     temps = entry.get("temperature_per_prim")
     buckets = entry.get("temperature_per_bucket") or {}  # {type: {bucket: T}}, a server with a file-2 calibration
@@ -606,8 +608,9 @@ def uncalibrated(entry, base):
             for bucket, t in per_bucket.items():
                 temps[f"{prim}/{bucket}"] = t
     if temps is None:
-        print(f"warning: {base} does not report its temperatures (basal-serve before 2.0.0); make sure it runs with "
-              "--no-calibration", file=sys.stderr)
+        if warn:
+            print(f"warning: {base} does not report its temperatures (basal-serve before 2.0.0); make sure it runs with "
+                  "--no-calibration", file=sys.stderr)
     elif any(float(t) != 1.0 for t in temps.values()):
         raise SystemExit(f"{base} serves calibrated probabilities (temperatures {temps}); start basal-serve with "
                          "--no-calibration for basal-calibrate")
@@ -2188,7 +2191,7 @@ def refit(a, targets, reference, reference_name):
                              head.get("model_weights"))) \
         if baseline else None
     head_vl = {k: head.get(k) for k in VARLOOP_CAL_FIELDS} if head.get("varloop_passes") is not None else None
-    if baseline and not why and head_vl is not None:
+    if baseline and not why:
         vl_why = varloop_mismatch(baseline, head_vl)
         if vl_why:
             why = f"{base_file.name}: {vl_why}"
@@ -2458,7 +2461,7 @@ def check_no_blend(base, api_key, models_data=None):
                          "single model and cannot bind blended probabilities to one replica's weights (calibrate each "
                          "replica directly)")
     try:
-        rc = httpx.get(base + "/v1/capabilities", timeout=30, headers=headers(api_key), trust_env=proxied(base),
+        rc = httpx.get(join_url(base, "/v1/capabilities"), timeout=30, headers=headers(api_key), trust_env=proxied(base),
                        **env_certs(base))
         if getattr(rc, "status_code", None) == 200:
             reasons = _active_routing(rc.json())
@@ -2501,20 +2504,27 @@ def http_context(a):
     context (base URL, mode, engine text, adapter identity, orders, kind, quant, preset, model, revision, model files,
     prompt format, baseline and its file)."""
     import httpx
-    base = a.url.rstrip("/").removesuffix("/v1/systemone").removesuffix("/v1/basal")
+    try:
+        base = normalize_base_url(a.url, strip_endpoints=("/v1/systemone", "/v1/basal"))
+    except ValueError as e:
+        raise SystemExit(f"--url: {e}") from None
     if not (a.model or a.calibration or a.no_calibration):
         raise SystemExit("with --url, give --model (its shipped calibration is compared with and kept for small "
                          "types), --calibration FILE or --no-calibration")
     try:
-        r = httpx.get(base + "/v1/models", timeout=30, headers=headers(a.api_key), trust_env=proxied(base),
+        r = httpx.get(join_url(base, "/v1/models"), timeout=30, headers=headers(a.api_key), trust_env=proxied(base),
                       **env_certs(base))
         if refused(base, r.status_code, a.api_key):
-            raise SystemExit(f"--url {a.url}: {refused(base, r.status_code, a.api_key)}")
+            raise SystemExit(f"--url {redact('url', a.url)}: {refused(redact('url', base), r.status_code, a.api_key)}")
+        if r.status_code != 200:
+            raise SystemExit(f"--url {redact('url', a.url)}: GET /v1/models returned HTTP {r.status_code}")
         data = r.json()
         check_no_blend(base, a.api_key, data)
         entry = uncalibrated(data["models"][0], base)
+    except SystemExit:
+        raise
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
-        raise SystemExit(f"--url {a.url}: no basal server answers ({e})") from None
+        raise SystemExit(f"--url {redact('url', a.url)}: no basal server answers ({e})") from None
     served_mode = entry.get("mode")
     c = argparse.Namespace(base=base, mode=served_mode or a.mode)
     c.llama_graph = entry.get("llama_graph") == "on" or str(c.mode or "").startswith("llamagraph")
@@ -2611,7 +2621,45 @@ def http_context(a):
         varloop=c.varloop,
     )
     c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
+    c.models_entry = entry
     return c
+
+
+def _verify_http_unchanged(c, a):
+    """Re-read GET /v1/models (and routing capabilities) after collecting over HTTP, before writing rows or
+    calibration, and abort if the serving identity, weight digests, raw-serving settings, or operating point changed."""
+    import httpx
+
+    from . import decision_rules as dr
+
+    safe_url = redact("url", a.url)
+    try:
+        r = httpx.get(join_url(c.base, "/v1/models"), timeout=30, headers=headers(a.api_key),
+                      trust_env=proxied(c.base), **env_certs(c.base))
+        if refused(c.base, r.status_code, a.api_key):
+            raise SystemExit(f"--url {safe_url}: {refused(redact('url', c.base), r.status_code, a.api_key)}")
+        if r.status_code != 200:
+            raise SystemExit(f"--url {safe_url}: GET /v1/models returned HTTP {r.status_code}")
+        data = r.json()
+        check_no_blend(c.base, a.api_key, data)
+        after = uncalibrated(data["models"][0], c.base, warn=False)
+        before = getattr(c, "models_entry", None)
+        if not isinstance(before, dict):
+            return
+        diff = dr.signature_diff(dr.inference_signature(before), dr.inference_signature(after))
+        extra = [k for k in ("name", "prefix_temperature_per_prim", "prefix_temperature_per_bucket")
+                 if json.dumps(before.get(k), sort_keys=True, allow_nan=False)
+                 != json.dumps(after.get(k), sort_keys=True, allow_nan=False)]
+    except SystemExit:
+        raise
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
+        raise SystemExit(f"--url {safe_url}: could not re-verify the server after collection ({e})") from None
+    changed = sorted(set(diff) | set(extra))
+    if changed:
+        raise SystemExit(
+            f"--url {redact('url', c.base)}: the server's serving configuration changed during collection "
+            f"({', '.join(changed)}); collect again on a server that keeps its weights and settings"
+        )
 
 
 def branch_refused(orders, reread):
@@ -2842,7 +2890,12 @@ def main(argv=None):
         if why:
             raise SystemExit(f"--url {a.url}: the server runs with {why}")
         check_auto_dual()
-        settle(asyncio.run(over_http(c.base + "/v1/systemone", bodies, a.concurrency, a.api_key)) if bodies else [])
+        if bodies:
+            responses = asyncio.run(over_http(join_url(c.base, "/v1/systemone"), bodies, a.concurrency, a.api_key))
+            _verify_http_unchanged(c, a)
+        else:
+            responses = []
+        settle(responses)
         task_responses = []
     else:
         srv, c = local_context(a)
@@ -2941,10 +2994,10 @@ def _serve_hint(a, c):
             parts.append("--varloop-exit-tau off")
         elif tau is not None and (getattr(a, "varloop_exit_tau", None) is not None
                                   or "varloop_exit_tau" not in vl_def or tau != def_tau):
-            parts.append(f"--varloop-exit-tau {float(tau):g}")
+            parts.append(f"--varloop-exit-tau {repr(float(tau))}")
         omega = vl.get("varloop_contrast_omega")
         if omega is not None and float(omega) > 0.0:
-            parts.append(f"--varloop-contrast-omega {float(omega):g}")
+            parts.append(f"--varloop-contrast-omega {repr(float(omega))}")
     if getattr(a, "adapter", None):
         parts.append(f"--adapter {a.adapter}")
     parts.append(f"--calibration {a.out}")
@@ -2992,7 +3045,7 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["fitted_on"]["model_files"] = c.files
     if c.content:  # a local folder: matched by its files, not its name (server.identity_mismatch)
         cal["fitted_on"]["model_content"] = c.content
-    if c.weights:  # ... and by every tensor, which model_content's samples of each file can miss
+    if c.weights:  # full-file SHA-256 digest (same digest as model_content in 3.0; kept for compatibility)
         cal["fitted_on"]["model_weights"] = c.weights
     if report and report["kept"]:  # their temperatures and thresholds are the compared file's, not fitted here
         cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(c.base_file, c.baseline))

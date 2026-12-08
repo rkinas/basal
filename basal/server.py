@@ -750,7 +750,11 @@ def answer_id(q, ans):
         return ans["decision"]["key"]
     if q["type"] == "noul":
         return "true" if ans["probabilities"]["true"] >= ans["probabilities"]["false"] else "false"
-    return ans["choice"] if q["type"] == "choice" else max(ans["probabilities"], key=ans["probabilities"].get)
+    if q["type"] == "choice":
+        return ans["choice"]
+    best = max(ans["probabilities"], key=ans["probabilities"].get)
+    by_jk = {json_key(k): k for k in q["keys"]}
+    return by_jk.get(best, best)
 
 
 GATES = ("ask_if", "depends_on")
@@ -796,8 +800,8 @@ def ask_gates(questions, qs):
                 raise RequestError(f"question {name!r}: ask_if names {x!r}, not a choice, noul or score question")
             ids = answer_ids(plain[x])
             # (true / false / null / finite numbers: canonical JSON text form via json_key)
-            vals = [json_key(v) if v is None or isinstance(v, bool)
-                    or (isinstance(v, (int, float)) and math.isfinite(v)) else v for v in vals]
+            vals = [json_key(v) if v is None or isinstance(v, (bool, int))
+                    or (isinstance(v, float) and math.isfinite(v)) else v for v in vals]
             bad = [v for v in vals if not isinstance(v, str) or v not in ids]
             if bad:
                 raise RequestError(f"question {name!r}: ask_if values {bad} for {x!r} must be among {sorted(ids)}")
@@ -934,8 +938,9 @@ def act_answer(q, probs, conf, cal):
     spec = q["act"]
     exp = expected_costs(spec, probs)
     action = min(exp, key=exp.get)
-    ans = {"type": "act", "action": action, "expected_costs": {a: round(v, 6) for a, v in exp.items()},
-           "answer": max(probs, key=probs.get), "probabilities": probs, "confidence": conf}
+    ans = {"type": "act", "action": action, "expected_costs": {json_key(a): round(v, 6) for a, v in exp.items()},
+           "answer": max(probs, key=probs.get), "probabilities": {json_key(k): v for k, v in probs.items()},
+           "confidence": conf}
     if spec["max_error"] is not None:
         thr = certified(cal, spec["max_error"], q["base"])
         if thr is None:
@@ -958,11 +963,12 @@ def multi_answer(q, p_yes):
     conf = 1.0
     for k, v in probs.items():
         conf *= v if k in sel else 1 - v
+    out_probs = {json_key(k): v for k, v in probs.items()}
     if objective == "threshold":  # the 1.5 response (plus constraints_applied when the request has constraints)
-        ans = {"type": "multi", "selected": sel, "probabilities": probs, "threshold": q["threshold"],
+        ans = {"type": "multi", "selected": sel, "probabilities": out_probs, "threshold": q["threshold"],
                "set_confidence": conf}
     else:
-        ans = {"type": "multi", "selected": sel, "probabilities": probs, "objective": objective,
+        ans = {"type": "multi", "selected": sel, "probabilities": out_probs, "objective": objective,
                "expected_score": score, "set_confidence": conf}
     if applied is not None:
         if q.get("fallback") is not None:  # request, the calibration file's fit for this label set, or the default
@@ -1022,7 +1028,7 @@ def _share(path, where, v, key=False):
         return None
     try:
         x = float(v) if not isinstance(v, bool) else math.nan
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         x = math.nan
     if not math.isfinite(x) or not 0 <= x <= 1:
         what = "a max_error or coverage level" if key else "a threshold"
@@ -1105,7 +1111,7 @@ def check_calibration(cal, fmt, path):
     for where, T in temps:  # temper() divides by T: 0 or NaN gives NaN probabilities (HTTP 500), T < 0 inverts the ranking
         try:
             x = float(T)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             x = float("nan")
         if not math.isfinite(x) or x <= 0:
             raise SystemExit(f"{path}: {where} is {T!r}, a temperature is a finite number above 0")
@@ -1847,11 +1853,15 @@ def models_entry(srv, mode):
     as "layout" null for the canonical layout) and its "decision_rules" (rules_block)."""
     dual = bool(getattr(srv, "dual", False))
     dual_reading = getattr(srv, "dual_reading", "auto")
-    if dual and dual_reading == "prefix" and not srv.cal and isinstance(getattr(srv, "cal_prefix", None), dict):
+    prefix_primary = dual and dual_reading == "prefix" and isinstance(getattr(srv, "cal_prefix", None), dict)
+    if prefix_primary:
         cert = None if getattr(srv, "cal_prefix_mismatch", None) else certified_table(srv.cal_prefix)
     else:
         cert = None if getattr(srv, "cal_mismatch", None) else certified_table(srv.cal)
-    entry = models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps, srv.fmt, srv.orders,
+    temps = srv.temps if srv.cal else (dict(srv.cal_prefix.get("temperature_per_prim") or {}) if prefix_primary else srv.temps)
+    buckets = srv.cal.get("temperature_per_bucket") if srv.cal else (
+        srv.cal_prefix.get("temperature_per_bucket") if prefix_primary else None)
+    entry = models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), temps, srv.fmt, srv.orders,
                           getattr(srv.backend, "media_kinds", ()), calibration_warning_of(srv),
                           getattr(srv.backend, "preset", None), getattr(srv, "layout", None),
                           getattr(srv, "two_way", None), getattr(srv, "iso", False),
@@ -1859,7 +1869,7 @@ def models_entry(srv, mode):
                           context={"limit": srv.context[0] if srv.context else None, "overflow": srv.overflow,
                                    "truncate_head": srv.trunc_head},
                           adapter=srv.adapter.identity if getattr(srv, "adapter", None) else None,
-                          buckets=srv.cal.get("temperature_per_bucket"), revision=getattr(srv, "revision", None),
+                          buckets=buckets, revision=getattr(srv, "revision", None),
                           model_content=getattr(srv, "model_content", None), model_files=getattr(srv, "model_files", None),
                           serving=serving_fields(srv))["models"][0]
     for k in decision_rules.SIGNATURE_FIELDS:  # (every one, null where it does not apply: adapter, layout, media, ...)
@@ -1927,11 +1937,17 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
     from . import __version__
     from .decisions import MAX_QUESTIONS
     from .request import MAX_DEPTH
-    cal = getattr(srv, "cal", None) or {}
+    dual = bool(getattr(srv, "dual", False))
+    dual_reading = getattr(srv, "dual_reading", "auto")
+    if dual and dual_reading == "prefix" and isinstance(getattr(srv, "cal_prefix", None), dict):
+        cal = srv.cal_prefix
+        mismatch = getattr(srv, "cal_prefix_mismatch", None)
+    else:
+        cal = getattr(srv, "cal", None) or {}
+        mismatch = getattr(srv, "cal_mismatch", None)
     media = list(getattr(srv.backend, "media_kinds", ()) or ())
     cap = getattr(srv.backend, "max_codes", None)
     ev = getattr(srv, "evidence", None)
-    mismatch = getattr(srv, "cal_mismatch", None)
     levels = ((cal.get("conformal") or {}).get("levels") or {}) if not mismatch else {}
     context = getattr(srv, "context", None)
     timeout = getattr(srv, "request_timeout", None)
@@ -3186,16 +3202,13 @@ class Server:
                 md, kind, a.calibration, quant, self.orders, False, getattr(a, "vllm_preset", None),
                 self.prefix_layout, self.adapter, self.llama_graph, self.mlx_metal)
             check_calibration(self.cal_prefix, self.fmt, self.cal_prefix_file)
-            if self.dual_reading == "prefix":
-                self.cal, cal, self.cal_unvalidated = {}, None, None
-            else:
-                self.cal, cal, self.cal_unvalidated = load_calibration(
-                    md, kind, None, quant, self.orders, False, getattr(a, "vllm_preset", None),
-                    self.layout, self.adapter, self.llama_graph, self.mlx_metal)
-                check_calibration(self.cal, self.fmt, cal)
-                note = gguf_calibration_note(kind, a, cal, self.cal)
-                if note:
-                    print(f"basal: {note}", flush=True)
+            self.cal, cal, self.cal_unvalidated = load_calibration(
+                md, kind, None, quant, self.orders, False, getattr(a, "vllm_preset", None),
+                self.layout, self.adapter, self.llama_graph, self.mlx_metal)
+            check_calibration(self.cal, self.fmt, cal)
+            note = gguf_calibration_note(kind, a, cal, self.cal)
+            if note:
+                print(f"basal: {note}", flush=True)
             self.cal_file = cal
         else:
             cal_layout = self.prefix_layout if dual_prefix_explicit else self.layout
@@ -3210,7 +3223,7 @@ class Server:
             self.cal_file = cal  # --ui on: named in the configuration view
             # a dual model: the temperatures of its prefix reading (requests of several questions) from the model's file for
             # that layout (CALIBRATION[.<engine>].<layout>.json) when it ships one; else the file above serves both readings
-            if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
+            if getattr(self, "dual", False) and self.dual_reading != "two-way" and not a.no_calibration and not a.calibration:
                 self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders,
                                                                getattr(a, "vllm_preset", None), self.prefix_layout,
                                                                self.adapter, self.llama_graph, self.mlx_metal)
@@ -3230,6 +3243,7 @@ class Server:
                 return ext_content
             return None
 
+        p_unval = self.cal_prefix_unvalidated
         if explicit_prefix:
             p_content = _cal_ext_content(self.cal_prefix, self.cal_prefix_file, True)
             self.cal_prefix_mismatch = (
@@ -3238,7 +3252,6 @@ class Server:
                                    self.llama_graph, self.mlx_metal)
                 or varloop_mismatch(self.cal_prefix, served_vl)
             )
-            p_unval = self.cal_prefix_unvalidated
             if self.cal_prefix_mismatch:
                 if strict_cal:
                     raise SystemExit(f"{self.cal_prefix_file}: {self.cal_prefix_mismatch} (--strict-calibration)")
@@ -3253,10 +3266,26 @@ class Server:
                 raise SystemExit(f"{self.cal_prefix_file}: {vl_why} (--strict-calibration)")
             elif note := matched_by_name(self.cal_prefix):
                 print(f"basal: warning: {self.cal_prefix_file.name}: {note}", flush=True)
-            if p_unval:
-                print(f"basal: warning: {self.cal_prefix_unvalidated}; its answers are marked "
-                      "\"calibration\": \"unvalidated\" and max_error defers (fit a file for this serving with "
-                      "basal-calibrate, or serve with the file's orders and layout)", flush=True)
+            # The shipped canonical file is an optional fallback for empty-state/media requests when the caller
+            # explicitly supplied a prefix calibration; discard it if it does not validate for this serving so an
+            # incompatible fallback neither blocks --strict-calibration nor poisons calibration warnings.
+            if self.cal:
+                canon_own = bool(self.adapter) and cal is not None and cal.parent == self.adapter.path
+                canon_content = _cal_ext_content(self.cal, cal, canon_own)
+                canon_bad = (
+                    self.cal_unvalidated
+                    or (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=canon_content)
+                        if canon_own else
+                        (foreign_calibration(self.cal, a.model, md, kind, content=canon_content)
+                         if not self.adapter else None))
+                    or engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
+                                       self.llama_graph, self.mlx_metal)
+                    or varloop_mismatch(self.cal, served_vl,
+                                        require_recorded=bool(strict_cal and served_vl is not None))
+                )
+                if canon_bad:
+                    self.cal, cal, self.cal_file = {}, None, None
+                    self.cal_unvalidated = None
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = (bool(a.calibration) and not explicit_prefix) or (
@@ -3278,10 +3307,6 @@ class Server:
                              or prefix_layout_mismatch) \
             if own and not a.no_calibration else None
         unvalidated = self.cal_unvalidated
-        # both opt-in engines (LlamaGraph and MLX Metal) refuse a file they would apply unvalidated, as they report it
-        # (calibration_warning_of, load_calibration)
-        if (self.llama_graph or self.mlx_metal) and unvalidated and (not a.calibration or explicit_prefix) and strict_cal:
-            raise SystemExit(f"{cal}: {unvalidated} (--strict-calibration)")
         if self.cal_mismatch:
             if strict_cal:
                 raise SystemExit(f"{cal}: {self.cal_mismatch} (--strict-calibration)")
@@ -3294,7 +3319,14 @@ class Server:
         elif own and not a.no_calibration and strict_cal and served_vl is not None and self.cal and (
                 vl_why := varloop_mismatch(self.cal, served_vl, require_recorded=True)):
             raise SystemExit(f"{cal}: {vl_why} (--strict-calibration)")
-        elif own and not a.no_calibration and (note := matched_by_name(self.cal)):
+        # both opt-in engines (LlamaGraph and MLX Metal) refuse a file they would apply unvalidated, as they report it
+        # (calibration_warning_of, load_calibration)
+        if (self.llama_graph or self.mlx_metal) and strict_cal:
+            if unvalidated:
+                raise SystemExit(f"{cal}: {unvalidated} (--strict-calibration)")
+            if p_unval:
+                raise SystemExit(f"{self.cal_prefix_file}: {p_unval} (--strict-calibration)")
+        if not self.cal_mismatch and own and not a.no_calibration and (note := matched_by_name(self.cal)):
             print(f"basal: warning: {cal.name}: {note}", flush=True)
         if unvalidated:
             base_file = self.adapter and (not a.calibration or explicit_prefix) and cal is not None \
@@ -3302,6 +3334,14 @@ class Server:
             print(f"basal: warning: {self.cal_unvalidated}; its answers are marked \"calibration\": \"unvalidated\" "
                   "and max_error defers (" + ("fit a file for the adapter with basal-calibrate --adapter and put it in "
                                               "the adapter directory)" if base_file else
+                                              "fit a file for this serving with basal-calibrate, or serve with the "
+                                              "file's orders and layout)"), flush=True)
+        if p_unval:
+            base_p = self.adapter and not explicit_prefix and self.cal_prefix_file is not None \
+                and self.cal_prefix_file.parent != self.adapter.path
+            print(f"basal: warning: {self.cal_prefix_unvalidated}; its answers are marked \"calibration\": \"unvalidated\" "
+                  "and max_error defers (" + ("fit a file for the adapter with basal-calibrate --adapter and put it in "
+                                              "the adapter directory)" if base_p else
                                               "fit a file for this serving with basal-calibrate, or serve with the "
                                               "file's orders and layout)"), flush=True)
         # a file in the model's own folder fitted on another model (copied by basal-interpolate, or by hand): warned,
@@ -4095,12 +4135,15 @@ class Server:
 
     HEADER_K = HEADER_K  # most questions in a header, as the model was trained (a row lists itself and up to 3 others)
 
-    def prepare(self, qs, media=False):
+    def prepare(self, qs, media=False, forced_mode=None):
         """The reading of a request: a dual model's mode (--dual-reading auto: two-way for one question or with media,
         prefix + header for several; each question's "mode" and "layout"), then the header (set_header)."""
         if getattr(self, "dual", False):
             reading = getattr(self, "dual_reading", "auto")
-            mode = reading if reading != "auto" else "prefix" if len(qs) > 1 and not media else "two-way"
+            if forced_mode in ("prefix", "two-way"):
+                mode = forced_mode
+            else:
+                mode = reading if reading != "auto" else "prefix" if len(qs) > 1 and not media else "two-way"
             if media:
                 mode = "two-way"  # media are read in the canonical layout only
             for q in qs:
@@ -4623,20 +4666,21 @@ class Server:
     async def reread_image_pass(self, qs, branches, outs, m):
         """--reread-image B: a request with an image whose uncertain answers (to_reread) were read with fewer image
         tokens reads them again with every image at B soft tokens (canonical layout, the option orders read so far)
-        -> ({branch index: (perms, position probabilities)}, prompt tokens, media tokens)."""
+        -> ({branch index: (perms, position probabilities)}, prompt tokens, media tokens, longest per branch)."""
         if not m["images"] or m["max_soft_tokens"] >= self.reread_image:
-            return {}, 0, 0
+            return {}, 0, 0, []
         redo = self.to_reread(qs, branches, outs)
         if not redo:
-            return {}, 0, 0
-        o2, n_tok, _, n_media = await self.ask_media(qs, [branches[j] for j in redo],
-                                                     dict(m, max_soft_tokens=self.reread_image))
-        return {j: (branches[j][2], o) for j, o in zip(redo, o2)}, n_tok, n_media
+            return {}, 0, 0, []
+        o2, n_tok, r_longest, n_media = await self.ask_media(qs, [branches[j] for j in redo],
+                                                             dict(m, max_soft_tokens=self.reread_image))
+        return {j: (branches[j][2], o) for j, o in zip(redo, o2)}, n_tok, n_media, r_longest
 
     def reread_branches(self, qs, branches, redo):
         """--reread: the branches redo (indices) in the state_twice layout -> (the indices whose prompts fit the
-        context, their branches, their prompt tokens). The state comes twice, so a branch whose first prompt fit can
-        be over the context here: it keeps its first answer (it was sent to the engine over the context)."""
+        context, their branches, their prompt tokens, longest per branch). The state comes twice, so a branch whose
+        first prompt fit can be over the context here: it keeps its first answer (it was sent to the engine over the
+        context)."""
         def build(js):
             return [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], list(branches[j][2]), "state_twice")
                     for j in js]
@@ -4646,25 +4690,26 @@ class Server:
         if limit and max(longest, default=0) > limit[0]:  # (rare: built again without them, for their token count)
             redo = [j for j, n in zip(redo, longest) if n <= limit[0]]
             again = build(redo)
-            n_tok = self.encode(again)[0] if again else 0
-        return redo, again, n_tok
+            n_tok, longest = self.encode(again) if again else (0, [])
+        return redo, again, n_tok, longest
 
     async def reread_pass(self, qs, branches, outs, longest, pol, lane, big=False):
         """--reread T: the single-branch choice and yes / no questions of a request whose longest prompt has at most
         --reread-max-tokens tokens and whose calibrated top probability is below T, read again in the state_twice
-        layout (in the option orders read so far) -> ({branch index: (perms, position probabilities)}, prompt tokens)."""
+        layout (in the option orders read so far) -> ({branch index: (perms, position probabilities)}, prompt tokens,
+        longest per branch)."""
         if max(longest, default=0) > self.reread_max:
-            return {}, 0
+            return {}, 0, []
         redo = self.to_reread(qs, branches, outs)
         if not redo:
-            return {}, 0
-        redo, again, n_tok = await self.in_prep(big, self.reread_branches, qs, branches, redo)
+            return {}, 0, []
+        redo, again, n_tok, r_longest = await self.in_prep(big, self.reread_branches, qs, branches, redo)
         if not again:
-            return {}, 0
+            return {}, 0, []
         o2 = await self.ask(again, pol, None, lane)  # (no state-cache cut: the state comes twice)
-        return {j: (b2[2], o) for j, b2, o in zip(redo, again, o2)}, n_tok
+        return {j: (b2[2], o) for j, b2, o in zip(redo, again, o2)}, n_tok, r_longest
 
-    async def decide(self, body, log=True, review=None, part=None, request=None):
+    async def decide(self, body, log=True, review=None, part=None, request=None, _dual_mode=None):
         """A request's response. log: write its line of --log-decisions (False: a task's second round, whose decisions
         go on the client request's line; one line per request the server is sent). review: the client request's
         draw (decision_log.review_of) for a request a rank question sends, else drawn here; part: such a request's
@@ -4711,7 +4756,10 @@ class Server:
                 if q["name"] not in orig["questions"] and head in plans:
                     q["client_name"] = head
         rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
-        self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
+        if _dual_mode is not None:
+            self.prepare(qs, m is not None, forced_mode=_dual_mode)
+        else:
+            self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
         for q in qs:  # (the fitted fallback thresholds of that reading's calibration)
             stored_fallback(self.cal_of(q) if m is None else {}, q)
         if log and part is None:  # (not a task's second round or a rank sub-request: the trace reads the client's reading)
@@ -4727,37 +4775,46 @@ class Server:
             branches = await self.in_prep(big, self.branches_of, qs)
             outs, n_tok, longest, n_media = await self.ask_media(qs, branches, m)
         else:
-            qs, branches, outs, n_tok, longest, truncation, cut, lane = await self.ask_text(body, qs, None, pol, big)
+            qs, branches, outs, n_tok, longest, truncation, cut, lane = await self.ask_text(
+                body, qs, None, pol, big, forced_mode=_dual_mode)
+        all_longest = list(longest)
         second = []
         if self.orders == "auto":  # the reversed option order, only for the branches that are uncertain in order 1
             redo = [j for j, (b, o) in enumerate(zip(branches, outs)) if self.uncertain(qs[b[0]], b[2], o)]
             if redo:
-                second, n2 = await self.in_prep(big, self.second_order, qs, branches, redo, m is None)
+                second, n2, long2 = await self.in_prep(big, self.second_order, qs, branches, redo, m is None)
                 if m is not None:
-                    o2, n2, _, nm2 = await self.ask_media(qs, second, m)
+                    o2, n2, long2, nm2 = await self.ask_media(qs, second, m)
                     n_tok, n_media = n_tok + n2, n_media + nm2
                 else:
                     n_tok += n2
                     o2 = await self.ask(second, pol, cut, lane)
+                all_longest.extend(long2)
                 for j, b2, o in zip(redo, second, o2):
                     for k in (2, 3, 4):  # its permutation with its prompt and code ids: --reread-image reads each order
                         branches[j][k].extend(b2[k])
                     outs[j] = outs[j] + o
         reread = None
         if getattr(self, "reread", None) is not None and m is None:  # a second read of the uncertain short answers
-            reread, n2 = await self.reread_pass(qs, branches, outs, longest, pol, lane, big)
+            reread, n2, r_long = await self.reread_pass(qs, branches, outs, longest, pol, lane, big)
             n_tok += n2
+            all_longest.extend(r_long)
         elif getattr(self, "reread_image", None) is not None and m is not None:  # ... with the image at more tokens
-            reread, n2, nm2 = await self.reread_image_pass(qs, branches, outs, m)
+            reread, n2, nm2, r_long = await self.reread_image_pass(qs, branches, outs, m)
             n_tok, n_media = n_tok + n2, n_media + nm2
-        out = await self.assemble(body, qs, branches, outs, m, n_tok, n_media, longest, second, truncation, lane, t0,
+            all_longest.extend(r_long)
+        out = await self.assemble(body, qs, branches, outs, m, n_tok, n_media, all_longest, second, truncation, lane, t0,
                                   reread, rules)
         a2 = None
         if plans:  # extract's spans need a second round of decisions
             r2 = tasks.second_round(out, orig, plans, self.option_cap())
             if r2 is not None:
+                dual_mode = qs[0].get("mode") if getattr(self, "dual", False) and qs else None
                 try:
-                    out2 = await self.decide(r2, log=False)
+                    if dual_mode is not None:
+                        out2 = await self.decide(r2, log=False, _dual_mode=dual_mode)
+                    else:
+                        out2 = await self.decide(r2, log=False)
                 except RequestError as e:
                     if getattr(e, "questions", None):
                         mapped = {}
@@ -4769,6 +4826,15 @@ class Server:
                 a2 = out2["answers"]
                 for k in ("input_tokens", "output_tokens", "branches"):
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
+                out["usage"]["longest_prompt_tokens"] = max(
+                    out["usage"].get("longest_prompt_tokens", 0),
+                    out2["usage"].get("longest_prompt_tokens", 0),
+                )
+                trunc2 = out2["usage"].get("truncated")
+                if trunc2:
+                    trunc1 = out["usage"].get("truncated")
+                    if not trunc1 or trunc2.get("dropped_tokens", 0) > trunc1.get("dropped_tokens", 0):
+                        out["usage"]["truncated"] = dict(trunc2)
                 if "think_questions" in out2["usage"]:
                     out["usage"]["think_questions"] = (
                         out["usage"].get("think_questions", 0) + out2["usage"]["think_questions"]
@@ -4911,18 +4977,21 @@ class Server:
 
     def second_order(self, qs, branches, redo, text=True):
         """--orders auto: the branches redo (indices) in the reversed option order -> (branches, their prompt tokens:
-        tokenized for the text path, 0 for media)."""
+        tokenized for the text path, 0 for media, longest per branch)."""
         second = [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], [branches[j][2][0][::-1]])
                   for j in redo]
-        return second, self.encode(second)[0] if text else 0
+        if text:
+            n_tok, longest = self.encode(second)
+            return second, n_tok, longest
+        return second, 0, []
 
-    async def ask_text(self, body, qs, branches, pol, big=False):
+    async def ask_text(self, body, qs, branches, pol, big=False, forced_mode=None):
         """The text path (as before media): prompts rendered and tokenized, the context checked (or the state
         truncated, which rebuilds the questions and branches: prepare_text, in the preparation thread when big); then
         the queue -> (questions, branches, outs, prompt tokens, the longest prompt of each branch, truncation, state
         cut, lane)."""
-        qs, branches, n_tok, longest, truncation, cut = await self.in_prep(big, self.prepare_text, body, qs,
-                                                                                 branches)
+        qs, branches, n_tok, longest, truncation, cut = await self.in_prep(
+            big, self.prepare_text, body, qs, branches, forced_mode)
         lane = self.lane_of(branches, longest, cut[0] if isinstance(cut, dict) else cut)
         answered = [lane]
         tok_lane = ANSWERED_LANE.set(answered)
@@ -4935,7 +5004,7 @@ class Server:
             lane = "main"
         return qs, branches, outs, n_tok, longest, truncation, cut, lane
 
-    def prepare_text(self, body, qs, branches=None):
+    def prepare_text(self, body, qs, branches=None, forced_mode=None):
         """ask_text's work before the queue (in the preparation thread) -> (questions, branches, prompt tokens, the
         longest prompt of each branch, truncation, state cut, lane)."""
         if branches is None:
@@ -4958,7 +5027,10 @@ class Server:
                 q["lang"] = langs[q["name"]]  # the language of the whole state
                 if q["name"] in clients:
                     q["client_name"] = clients[q["name"]]
-            self.prepare(qs)
+            if forced_mode is not None:
+                self.prepare(qs, forced_mode=forced_mode)
+            else:
+                self.prepare(qs)
             for q in qs:
                 stored_fallback(self.cal_of(q), q)
             branches = [self.branch(i, bi, q) for i, q in enumerate(qs) for bi in range(len(q["branches"]))]
@@ -4999,6 +5071,7 @@ class Server:
             else:
                 pl = self.canonical(q.get("base", q["type"]), perms, o, q)
             probs = {k: float(v) for k, v in zip(q["keys"], pl)}
+            out_probs = {json_key(k): v for k, v in probs.items()}
             conf = float(max(pl))
             cal = self.cal_of(q) if m is None else {}  # current threshold files cover text
             if q["type"] == "act":
@@ -5006,12 +5079,14 @@ class Server:
             elif q["type"] == "tool":
                 ans = tool_answer(q, probs, conf, cal)
             elif q["type"] == "noul":
-                ans = {"type": "noul", "noul": probs["true"], "probabilities": probs, "confidence": conf}
+                ans = {"type": "noul", "noul": probs["true"], "probabilities": out_probs, "confidence": conf}
             elif q["type"] == "score":
                 ans = {"type": "score", "score": float(sum(i * v for i, v in enumerate(pl))),
-                       "legend": dict(zip(q["keys"], q["options"])), "probabilities": probs, "confidence": conf}
+                       "legend": {json_key(k): o for k, o in zip(q["keys"], q["options"])},
+                       "probabilities": out_probs, "confidence": conf}
             else:
-                ans = {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": probs, "confidence": conf}
+                ans = {"type": "choice", "choice": max(probs, key=probs.get), "probabilities": out_probs,
+                       "confidence": conf}
             if qi in again:
                 ans["reread"] = True
             rule = rules.get(q["name"]) if rules else None
@@ -5520,6 +5595,24 @@ def _probability(text):
     return v
 
 
+def _bind_host(host):
+    """Strip outer brackets from a bracketed IPv6 literal such as '[::1]' for socket/uvicorn binding."""
+    h = host.strip()
+    return h[1:-1] if h.startswith("[") and h.endswith("]") else h
+
+
+def _socket_family(host, port):
+    """Resolve the socket address family for (host, port) via getaddrinfo, falling back cleanly."""
+    import socket
+    try:
+        infos = socket.getaddrinfo(host or None, port, type=socket.SOCK_STREAM)
+        if infos:
+            return infos[0][0]
+    except OSError:
+        pass
+    return socket.AF_INET6 if ":" in host else socket.AF_INET
+
+
 def _port(text):
     """argparse type: a TCP port, 0 to 65535 (0: one the system picks). 99999 was taken and failed only at bind."""
     try:
@@ -5680,7 +5773,7 @@ def parser():
                          "localhost / 127.0.0.1 / ::1; others answer 403. Default: checked only when bound to a "
                          "loopback --host without --api-keys (a web page cannot reach the server through DNS "
                          "rebinding); \"*\": never checked")
-    ap.add_argument("--host", default="127.0.0.1",
+    ap.add_argument("--host", type=_bind_host, default="127.0.0.1",
                     help="the address to listen on (default %(default)s: this machine only; 0.0.0.0: every "
                          "interface, to serve other machines, with --api-keys)")
     ap.add_argument("--port", type=_port, default=8000)
@@ -5847,13 +5940,16 @@ class Starting:
                 pass
         import socket
 
+        bind_host = _bind_host(host)
+        family = _socket_family(bind_host, port)
+
         class Placeholder(ThreadingHTTPServer):  # (its own class: setting ThreadingHTTPServer's changed it everywhere)
-            # an IPv6 host (--host ::) too; HTTPServer already reuses the address
-            address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            # an IPv6 host (--host :: or an IPv6-only hostname) too; HTTPServer already reuses the address
+            address_family = family
         self.ephemeral = port == 0
         self.port = None
         try:
-            self.httpd = Placeholder((host, port), H)
+            self.httpd = Placeholder((bind_host, port), H)
         except OSError as e:  # the port is taken: start without it (uvicorn reports the port when it binds)
             print(f"basal: warning: no 503 answers during start-up on port {port}: {e}", flush=True)
             self.httpd = None
@@ -6413,16 +6509,17 @@ def run_http(app, a, sockets=None, **kw):
     without bound for every open request (a stream, a slow client), and `docker stop` / systemd then killed the
     process before its exit handlers ran."""
     import uvicorn
+    host = _bind_host(a.host)
     if kw.get("http") in (None, "auto", "httptools", "h11"):
         kw["http"] = bounded_http_protocol()
     if kw.get("ws") in (None, "auto"):
         kw["ws"] = "none"
     if sockets is not None:
-        config = uvicorn.Config(app, host=a.host, port=a.port, log_level="warning",
+        config = uvicorn.Config(app, host=host, port=a.port, log_level="warning",
                                 timeout_graceful_shutdown=getattr(a, "shutdown_timeout", SHUTDOWN_S), **kw)
         uvicorn.Server(config).run(sockets=sockets)
     else:
-        uvicorn.run(app, host=a.host, port=a.port, log_level="warning",
+        uvicorn.run(app, host=host, port=a.port, log_level="warning",
                     timeout_graceful_shutdown=getattr(a, "shutdown_timeout", SHUTDOWN_S), **kw)
 
 
