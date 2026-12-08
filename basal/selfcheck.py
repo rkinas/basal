@@ -146,10 +146,13 @@ def make_reference(url, out, note="", key=None):
         out_answers = {}
         for k in req["questions"]:
             a = ans[k]
-            if not isinstance(a, dict) or "type" not in a or not isinstance(a.get("probabilities"), dict) \
-                    or not a["probabilities"]:
+            probs = a.get("probabilities") if isinstance(a, dict) else None
+            if not isinstance(a, dict) or "type" not in a or not isinstance(probs, dict) or not probs:
                 raise SystemExit(f"basal-selfcheck: {req['id']} {k}: malformed answer in reply")
-            out_answers[k] = {"type": a["type"], "probabilities": a["probabilities"]}
+            if any(not _valid_prob(v) and not (isinstance(v, float) and not math.isfinite(v)) for v in probs.values()):
+                raise SystemExit(f"basal-selfcheck: {req['id']} {k}: malformed answer in reply "
+                                 "(probabilities must be finite numbers in [0, 1])")
+            out_answers[k] = {"type": a["type"], "probabilities": probs}
         items.append({**req, "answers": out_answers})
     ref = {"format": 1, "model": (info["name"] or "").removesuffix("-GGUF"), "engine": info["mode"], "basal": __version__,
            "note": note or "probabilities of basal's native engine, uncalibrated", "items": items}

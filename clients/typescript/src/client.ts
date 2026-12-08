@@ -105,7 +105,8 @@ const signs = (patterns: RegExp[], text: string) => patterns.reduce((n, p) => n 
  *  English words, else "en": basal_sdk/presets.py's lang_of, checked on the cases of test/presets_fixture.json. A state
  *  that is not a string (an object or array: JSON) is read as the server reads it, as its JSON text (it threw). */
 export function langOf(text: unknown): "pl" | "en" {
-  const t = typeof text === "string" ? text : text == null ? "" : JSON.stringify(text) ?? "";
+  const raw = typeof text === "string" ? text : text == null ? "" : JSON.stringify(text) ?? "";
+  const t = raw.normalize("NFC");
   return signs(PL, t) > signs(EN, t) ? "pl" : "en";
 }
 
@@ -343,6 +344,25 @@ function checkUrl(url: unknown): asserts url is string {
     throw new TypeError("url: embedded credentials are not allowed; pass apiKey or headers instead");
   if (!u || (u.protocol !== "http:" && u.protocol !== "https:") || !u.hostname)
     throw new TypeError("url: expected an http:// or https:// URL (e.g. http://127.0.0.1:8000)");
+  if (u.hash || url.includes("#"))
+    throw new TypeError("url: URL fragments (#...) are not allowed");
+}
+
+function splitBase(rawUrl: string): [string, string] {
+  const q = rawUrl.indexOf("?");
+  const base = (q === -1 ? rawUrl : rawUrl.slice(0, q)).replace(/\/+$/, "");
+  const query = q === -1 ? "" : rawUrl.slice(q);
+  return [base, query === "?" ? "" : query];
+}
+
+function normalizeOrigin(rawUrl: string): string {
+  const [base, query] = splitBase(rawUrl);
+  return `${base}${query}`;
+}
+
+function joinUrl(origin: string, path: string): string {
+  const [base, query] = splitBase(origin);
+  return `${base}${path}${query}`;
 }
 
 const HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -385,8 +405,8 @@ export class Basal<C extends BasalOptions = {}> {
   constructor(options: C = {} as C) {
     const rawUrl = options.url ?? "http://127.0.0.1:8000";
     checkUrl(rawUrl);
-    this.origin = rawUrl.replace(/\/+$/, "");
-    this.url = `${this.origin}/v1/systemone`;
+    this.origin = normalizeOrigin(rawUrl);
+    this.url = joinUrl(this.origin, "/v1/systemone");
     this.timeoutMs = timeoutMs(options.timeout ?? 60);
     const retries = options.retries ?? 0;
     if (!Number.isInteger(retries) || retries < 0) throw new RangeError(`retries: an integer >= 0, not ${String(retries)}`);
@@ -462,7 +482,7 @@ export class Basal<C extends BasalOptions = {}> {
     const ownType = typeof body === "string";
     try {
       try {
-        r = await this.fetchImpl(`${this.origin}${path}`, {
+        r = await this.fetchImpl(joinUrl(this.origin, path), {
           method,
           headers: ownType ? this.headers : withoutContentType(this.headers),
           body: body instanceof Multipart ? body.form() : body,

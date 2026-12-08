@@ -437,7 +437,10 @@ def save(d, fields, fla=False, flags=None):
         prev = json.loads((d / "manifest.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         prev = {}
-    sets = prev.get("flag_sets", {}) if prev.get("fields") == fields else {}
+    if not isinstance(prev, dict):
+        prev = {}
+    raw_sets = prev.get("flag_sets") if prev.get("fields") == fields else None
+    sets = dict(raw_sets) if isinstance(raw_sets, dict) else {}
     sets[inductor_file(flags)] = flags or {}
     files = sorted(p.name for p in d.iterdir() if p.name in FILES or p.name in sets) + ["manifest.json"]
     man = dict(fields=fields, key=key(fields), saved=saved, files=sorted(set(files)), flag_sets=sets,

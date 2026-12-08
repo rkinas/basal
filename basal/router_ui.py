@@ -19,7 +19,7 @@ import time
 from collections import deque
 from contextvars import ContextVar
 
-from .router import POLL_S, _effective_fallback_model, key_headers
+from .router import POLL_S, _effective_fallback_model, _join_url, key_headers
 from .ui import END, FOLD, MEMO_S, RECENT, RING, Hist, _ms, exact, owner, redact, with_page
 from .ui import versions as ui_versions
 
@@ -226,7 +226,7 @@ class RouterUI:
         if url not in self.router.ready:
             return None, "not ready", None
         try:
-            r = await self.router.client.get(url + "/ui/state", headers=keys, timeout=REPLICA_TIMEOUT)
+            r = await self.router.client.get(_join_url(url, "/ui/state"), headers=keys, timeout=REPLICA_TIMEOUT)
         except Exception as e:  # noqa: BLE001  (down, refused, slower than REPLICA_TIMEOUT)
             return None, "unreachable", type(e).__name__
         if r.status_code != 200:

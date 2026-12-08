@@ -30,7 +30,7 @@ from .cli import positive
 from .engine import (EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, LlamaCppBackend, MLXBackend,
                      MPSBackend, OllamaBackend, SGLangBackend, VLLMBackend, resolve)
 from .jsonl import records, write_json
-from .prompt import letter_ids, max_options, model_format, render
+from .prompt import letter_ids, max_options, model_format, model_layout, render
 from .server import MODES, adapter_refused, adapter_refused_kind, default_mode
 
 GGUF_KINDS = ("gguf", "ollama", "llamacpp")  # the engine serves GGUF weights: --model gives tokenizer and calibration
@@ -50,6 +50,31 @@ def mode_kind(mode):
     if mode.startswith("vllm@"):
         return "vllm"
     return MODES.get(mode, ("",))[0]
+
+
+def offline_reading_refused(md, tool):
+    """Why an offline tool that passes plain canonical prompts without per-request state-prefix cuts or isolated option
+    blocks (basal-bench, basal-agree, basal-bench --order-check) refuses the model at `md`, or None."""
+    from .prompt import model_option_isolation, model_prefix_bidir
+    try:
+        pb = model_prefix_bidir(md)
+        iso = model_option_isolation(md)
+        layout = model_layout(md)
+    except (ValueError, TypeError) as e:
+        return f"{tool}: {md}: {e}"
+    if iso:
+        return (f"{tool}: {md}: isolated options (basal.json \"option_isolation\") require piece-by-piece OptionIds "
+                "blocks that this offline tool does not build; serve the model with basal-serve and check it with "
+                "basal-selfcheck")
+    if pb:
+        return (f"{tool}: {md}: prefix-bidirectional reading (basal.json \"prefix_bidir\") requires the serving prompt "
+                "layout and per-request state-prefix cut that this offline tool does not build; serve the model with "
+                "basal-serve and check it with basal-selfcheck")
+    if layout == "header":
+        return (f"{tool}: {md}: header layout (basal.json \"layout\": \"header\") requires per-request question headers "
+                "that this offline tool does not build; serve the model with basal-serve and check it with "
+                "basal-selfcheck")
+    return None
 
 
 def mode_refused(md, mode, mlx_forward="mlx-lm"):
@@ -235,7 +260,7 @@ def check_gold(located):
                              f"0..{len(opts) - 1}")
 
 
-def groups_for(tok, qs, fmt=1):
+def groups_for(tok, qs, fmt=1, layout="canonical"):
     """The questions this prompt format can show (2..max_options(fmt) options) in two orders -> [(question, perms,
     prompts, code ids per prompt)]."""
     out = []
@@ -244,7 +269,8 @@ def groups_for(tok, qs, fmt=1):
         if not 2 <= k <= max_options(fmt):
             continue
         perms = [list(range(k)), list(range(k))[::-1]]
-        prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt) for p in perms]
+        prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt, layout=layout)
+                   for p in perms]
         ids = letter_ids(tok, prompts[0], k, fmt)
         if ids:
             out.append((q, perms, prompts, [ids, ids]))
@@ -370,6 +396,9 @@ def main():
         if why:
             raise SystemExit(adapter_refused(adapter.name, f"--modes {m}", why))
     md = resolve(a.model, metadata_only=all(MODES.get(m.split("@")[0], ("",))[0] in GGUF_KINDS for m in a.modes))
+    why = offline_reading_refused(md, "basal-bench")
+    if why:
+        raise SystemExit(why)
     for m in a.modes:  # before anything is loaded: an engine basal-serve refuses for the model's reading
         why = mode_refused(md, m, a.mlx_forward)
         if why:
@@ -381,7 +410,7 @@ def main():
     if len(qs) < MIN_ITEMS:  # before any engine is loaded
         raise SystemExit(f"basal-bench: {len(qs)} simple items with options in --questions (--n {a.n}); at least "
                          f"{MIN_ITEMS} are needed (5 warm up the latency runs)")
-    fmt = model_format(md)
+    fmt, layout = model_format(md), model_layout(md)
     ref, rows = None, []
     for mode in a.modes:
         reset_memory()
@@ -389,7 +418,7 @@ def main():
         be = build(mode, md, vm, a.gguf, a.ollama_model, a.ollama_url, a.llamacpp_url, fmt, a.mlx_packed,
                    a.mlx_forward, adapter)
         load_s = time.time() - t0
-        groups = groups_for(be.tok, qs, fmt)
+        groups = groups_for(be.tok, qs, fmt) if layout == "canonical" else groups_for(be.tok, qs, fmt, layout=layout)
         if len(groups) < MIN_ITEMS:
             raise SystemExit(f"basal-bench --modes {mode}: {len(groups)} of the {len(qs)} items fit this model's prompt "
                              f"format (at most {max_options(fmt)} options); at least {MIN_ITEMS} are needed")

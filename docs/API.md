@@ -64,6 +64,9 @@ curl -s http://127.0.0.1:8000/v1/systemone -F 'media=@photo.jpg;type=image/jpeg'
   -F 'request={"state": "", "questions": {"receipt": {"type": "noul", "instructions": "A receipt?"}}};type=application/json'
 ```
 
+`basal-serve` serves HTTP/1.1 without cleartext upgrades: do not send `Upgrade: h2c` (use `curl --http1.1` if your
+`curl` defaults to HTTP/2 over cleartext).
+
 2–255 options per question for prompt-format-2 models (basal-2.0), 2–10 for prompt-format-1 models (basal-1.0 to 1.5);
 `ollama` mode: at most 20 (see [FORMATS.md](FORMATS.md)). Several questions per request are answered over
 one shared state (SOAM); asking them in one request is faster than separate requests and gives the same answers.

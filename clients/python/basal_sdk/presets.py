@@ -12,6 +12,7 @@ import copy
 import json
 import math
 import re
+import unicodedata
 
 LEVELS = {"pl": ["niska", "średnia", "wysoka"], "en": ["low", "medium", "high"]}  # score levels, lowest first
 SEVERITY = {"pl": ["brak", "niska", "umiarkowana", "poważna"], "en": ["none", "low", "moderate", "severe"]}  # 0-3
@@ -148,6 +149,7 @@ def lang_of(text):
     text = text or ""
     if not isinstance(text, str):
         text = json.dumps(text, ensure_ascii=False)
+    text = unicodedata.normalize("NFC", text)
     return "pl" if len(_PL.findall(text)) > len(_EN.findall(text)) else "en"
 
 

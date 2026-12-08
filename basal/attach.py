@@ -27,6 +27,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 from . import __version__, derive
@@ -81,16 +82,38 @@ def check_out(src, out):
                          f"{src}; give a directory outside it")
 
 
+WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".pt", ".bin")
+
+
+def _previous_attached(out):
+    """Read out/basal.json's "attached" object safely -> dict (empty if missing, unreadable, or malformed)."""
+    try:
+        raw = json.loads((Path(out) / "basal.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    attached = raw.get("attached")
+    return attached if isinstance(attached, dict) else {}
+
+
+def _previous_linked(before):
+    files = before.get("files")
+    return {x for x in files if isinstance(x, str)} if isinstance(files, list) else set()
+
+
+def _own_chat_template_removed(before):
+    ct = before.get("chat_template")
+    return isinstance(ct, str) and ct.startswith("chat_template.jinja (")
+
+
 def forget_previous(out, names):
     """--force onto a directory basal-attach wrote for another base: its links to files the new base does not have
     (they would stay and be read: the tokenizer, a chat template), and the chat template it wrote (plain or
     --chat-template), are removed before the new base's files are linked; files of the user's own stay. basal.json's
     "attached.files" names what it linked or copied (a directory written before 3.0.5: its links only)."""
-    try:
-        before = json.loads((out / "basal.json").read_text(encoding="utf-8")).get("attached") or {}
-    except (OSError, ValueError, AttributeError):
-        before = {}
-    linked = set(before.get("files") or ()) if isinstance(before.get("files"), list) else set()
+    before = _previous_attached(out)
+    linked = _previous_linked(before)
     for f in list(out.iterdir()):  # (a link; or a hard link or copy it made where links cannot be made: "files")
         if f.name in OWN:
             continue
@@ -98,9 +121,43 @@ def forget_previous(out, names):
                 and f.name not in names:
             shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
     template = out / "chat_template.jinja"
-    if str(before.get("chat_template", "")).startswith("chat_template.jinja (") and template.is_file() \
-            and not template.is_symlink():
+    if _own_chat_template_removed(before) and template.is_file() and not template.is_symlink():
         template.unlink()
+
+
+def _chat_template_survives(out, src_names, force):
+    """Whether a pre-existing user-owned chat_template.jinja in `out` would survive forget_previous and linking `src`."""
+    tpl = out / "chat_template.jinja"
+    if not tpl.is_file() or tpl.is_symlink():
+        return False
+    if any(derive.same_destination(out / n, tpl) for n in src_names):
+        return False
+    if not force:
+        return True
+    before = _previous_attached(out)
+    if "chat_template.jinja" in _previous_linked(before) or _own_chat_template_removed(before):
+        return False
+    return True
+
+
+def _link_entries(entries, dst, skip_weights=False):
+    for f in entries:
+        if skip_weights and f.name.endswith(WEIGHT_SUFFIXES):
+            continue
+        link = dst / f.name
+        if link.is_symlink() or link.exists():
+            shutil.rmtree(link) if link.is_dir() and not link.is_symlink() else link.unlink()
+        target = f.resolve() if f.is_symlink() else f.absolute()
+        try:
+            link.symlink_to(target, target_is_directory=target.is_dir())
+        except OSError:
+            if target.is_dir():
+                shutil.copytree(target, link)
+            else:
+                try:
+                    os.link(target, link)
+                except OSError:
+                    shutil.copy2(target, link)
 
 
 def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
@@ -125,46 +182,49 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
             chat_template_text = Path(chat_template).read_text(encoding="utf-8")
         except OSError as e:
             raise SystemExit(f"--chat-template {chat_template}: {e}") from None
-    out.mkdir(parents=True, exist_ok=True)
-    if force:
-        forget_previous(out, {f.name for f in src.iterdir()})
-    files = []
-    for f in sorted(src.iterdir()):
-        if any(derive.same_destination(out / f.name, out / o) for o in OWN) \
-                or (chat_template and derive.same_destination(out / f.name, out / "chat_template.jinja")):
-            continue
-        files.append(f.name)
-        link = out / f.name
-        if link.is_symlink() or link.exists():
-            shutil.rmtree(link) if link.is_dir() and not link.is_symlink() else link.unlink()
-        target = f.resolve() if f.is_symlink() else f.absolute()
-        try:
-            link.symlink_to(target, target_is_directory=target.is_dir())
-        except OSError:
-            if target.is_dir():
-                shutil.copytree(target, link)
-            else:
-                try:
-                    os.link(target, link)
-                except OSError:
-                    shutil.copy2(target, link)
-    tok = AutoTokenizer.from_pretrained(out)
-    template = None
-    if not chat_template and getattr(tok, "chat_template", None) and (out / "chat_template.jinja").is_file() \
-            and tok.chat_template != getattr(AutoTokenizer.from_pretrained(src), "chat_template", None):
-        raise SystemExit(f"--out {out}: its chat_template.jinja is not the base's (a file of your own, or of a base "
-                         "attached there before); remove it, or give --chat-template")
-    if chat_template_text is not None or not getattr(tok, "chat_template", None):
-        template = chat_template_text if chat_template_text is not None else PLAIN_TEMPLATE
-        (out / "chat_template.jinja").unlink(missing_ok=True)
-        (out / "chat_template.jinja").write_text(template, encoding="utf-8")
-        tok = AutoTokenizer.from_pretrained(out)
-        if tok.chat_template != template:
-            raise SystemExit(f"{out}: the tokenizer does not use chat_template.jinja (its tokenizer_config.json has a "
-                             "chat template of its own)")
-    ids = readout(tok, fmt)
+    src_entries = sorted(src.iterdir())
+    src_names = {f.name for f in src_entries}
+    to_link = [
+        f for f in src_entries
+        if not any(derive.same_destination(out / f.name, out / o) for o in OWN)
+        and not (chat_template and derive.same_destination(out / f.name, out / "chat_template.jinja"))
+    ]
+    # Validate the tokenizer, chat template and option-code readout in a temporary staging directory before mutating
+    # `out`, so a failed `--force` leaves any previous attachment intact.
+    with tempfile.TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        _link_entries(to_link, stage, skip_weights=True)
+        if not chat_template and _chat_template_survives(out, src_names, force):
+            shutil.copy2(out / "chat_template.jinja", stage / "chat_template.jinja")
+        tok = AutoTokenizer.from_pretrained(stage)
+        template = None
+        if not chat_template and getattr(tok, "chat_template", None) and (stage / "chat_template.jinja").is_file() \
+                and tok.chat_template != getattr(AutoTokenizer.from_pretrained(src), "chat_template", None):
+            raise SystemExit(f"--out {out}: its chat_template.jinja is not the base's (a file of your own, or of a base "
+                             "attached there before); remove it, or give --chat-template")
+        if chat_template_text is not None or not getattr(tok, "chat_template", None):
+            template = chat_template_text if chat_template_text is not None else PLAIN_TEMPLATE
+            (stage / "chat_template.jinja").unlink(missing_ok=True)
+            (stage / "chat_template.jinja").write_text(template, encoding="utf-8")
+            tok = AutoTokenizer.from_pretrained(stage)
+            if tok.chat_template != template:
+                raise SystemExit(f"{out}: the tokenizer does not use chat_template.jinja (its tokenizer_config.json has a "
+                                 "chat template of its own)")
+        ids = readout(tok, fmt)
     config = json.loads((src / "config.json").read_text(encoding="utf-8")) if (src / "config.json").exists() else {}
     name, rev = model_identity(base, src)
+    files = [f.name for f in to_link]
+    out.mkdir(parents=True, exist_ok=True)
+    if force:
+        forget_previous(out, src_names)
+    _link_entries(to_link, out)
+    if template is not None:
+        tpl_path = out / "chat_template.jinja"
+        if tpl_path.is_dir() and not tpl_path.is_symlink():
+            shutil.rmtree(tpl_path)
+        else:
+            tpl_path.unlink(missing_ok=True)
+        tpl_path.write_text(template, encoding="utf-8")
     meta = {"prompt": fmt, "layout": "canonical",
             "attached": {"base": name, "revision": rev, "model_type": config.get("model_type"),
                          "chat_template": "chat_template.jinja (--chat-template)" if chat_template_text is not None

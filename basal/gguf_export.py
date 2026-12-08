@@ -438,6 +438,32 @@ def model_config(model_dir):
     return {**cfg, **(cfg.get("text_config") or {})}
 
 
+def reading_refused(model_dir, given, one_way=False):
+    """Why a model's reading (basal.json "two_way", "prefix_bidir", "option_isolation") cannot be exported to GGUF ->
+    (refusal message or None, two_way flag). Models with option_isolation or prefix_bidir without two_way are always
+    refused; two_way models (including dual models) require explicit --one-way."""
+    from .prompt import model_option_isolation, model_prefix_bidir, model_two_way
+    try:
+        two_way = model_two_way(model_dir)
+        prefix_bidir = model_prefix_bidir(model_dir)
+        iso = model_option_isolation(model_dir)
+    except (ValueError, TypeError) as e:
+        return f"basal-export-gguf: {e}", False
+    if iso:
+        return (f"basal-export-gguf: {given} is trained with isolated options (basal.json \"option_isolation\"), "
+                "which llama.cpp does not support: a GGUF reads prompts causally, so its answers differ from "
+                "basal-serve's"), bool(two_way)
+    if prefix_bidir and not two_way:
+        return (f"basal-export-gguf: {given} is trained with prefix-bidirectional reading "
+                "(basal.json \"prefix_bidir\"), which llama.cpp does not support: a GGUF reads prompts causally, "
+                "so its answers differ from basal-serve's"), False
+    if two_way and not one_way:
+        return (f"basal-export-gguf: {given} is trained to read two ways (basal.json \"two_way\"), but llama.cpp "
+                "reads a GGUF one way (causally), so its answers differ from basal-serve's (on a two-way model we "
+                "measured, 61% of the top answers agreed). Pass --one-way to export it for that reading anyway."), True
+    return None, bool(two_way)
+
+
 def looped_refused(model_dir, given):
     """Why a looped model (varloop.json) is not exported (derive.varloop_refused), None for any other."""
     from . import derive
@@ -529,11 +555,13 @@ def main(argv=None):
         if not a.llama_cpp or not converter.is_file():
             ap.error(f"{converter} not found; clone https://github.com/ggml-org/llama.cpp and pass it as --llama-cpp "
                      "(or fix an existing file with --gguf)")
-    if not a.gguf:  # converting the weights: a ModelOpt or looped checkpoint is refused from its metadata, before they
-        from . import derive  # download
+    if not a.gguf:  # converting the weights: a ModelOpt, looped or unsupported-reading checkpoint is refused from its
+        from . import derive  # metadata, before they download
         from .engine import resolve
         meta = resolve(a.model, a.revision, metadata_only=True)
-        why = derive.modelopt_refused(meta, a.model, "basal-export-gguf", "convert") or looped_refused(meta, a.model)
+        why = (derive.modelopt_refused(meta, a.model, "basal-export-gguf", "convert")
+               or looped_refused(meta, a.model)
+               or reading_refused(meta, a.model, a.one_way)[0])
         if why:
             sys.exit(why)
     try:
@@ -551,15 +579,9 @@ def main(argv=None):
         sys.exit(why)
     if not (model_dir / "tokenizer.json").is_file():
         ap.error(f"{a.model} has no tokenizer.json; pass the basal model the GGUF was converted from")
-    from .prompt import model_two_way
-    try:
-        two_way = model_two_way(model_dir)
-    except ValueError as e:
-        sys.exit(f"basal-export-gguf: {e}")
-    if two_way and not a.one_way:  # before the converter runs
-        sys.exit(f"basal-export-gguf: {a.model} is trained to read two ways (basal.json \"two_way\"), but llama.cpp "
-                 "reads a GGUF one way (causally), so its answers differ from basal-serve's (on a two-way model we "
-                 "measured, 61% of the top answers agreed). Pass --one-way to export it for that reading anyway.")
+    why, two_way = reading_refused(model_dir, a.model, a.one_way)
+    if why:  # before the converter runs
+        sys.exit(why)
     if a.one_way and not two_way:
         ap.error("--one-way is for a two-way model (basal.json \"two_way\"); this one is read one way already")
     decision = cal = None

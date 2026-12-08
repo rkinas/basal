@@ -882,6 +882,20 @@ class Ring:
         return min(names, key=lambda n: load.get(n, 0))
 
 
+def _normalize_base_url(url):
+    """Validate and normalize a base URL: reject '#' fragments and strip trailing '/' from the path only."""
+    if "#" in url:
+        raise ValueError(f"{shown(url)!r}: URL fragment (#...) is not allowed")
+    u = urlsplit(url)
+    return urlunsplit((u.scheme, u.netloc, u.path.rstrip("/"), u.query, ""))
+
+
+def _join_url(base, path):
+    """Join an endpoint `path` onto `base`'s path before any '?query', preserving the query string."""
+    u = urlsplit(base)
+    return urlunsplit((u.scheme, u.netloc, u.path.rstrip("/") + path, u.query, ""))
+
+
 class Router:
     def __init__(self, replicas, transport=None, factor=LOAD_FACTOR, seed=0, escalate=(), below=0.0, routes=None,
                  levels=None, blend=None, blend_weight=1.0, fallback=None, timeout=None, max_requests=None,
@@ -894,23 +908,25 @@ class Router:
         prefix_affinity, state_holders: --prefix-affinity, --state-holders (off: routed as before 3.0)."""
         import httpx
         # (a URL given with a trailing "/": its /health was asked at "//health", and the replica was never ready)
-        replicas = [u.rstrip("/") for u in replicas]
+        replicas = [_normalize_base_url(u) for u in replicas]
         self.max_requests = MAX_REQUESTS * max(1, len(replicas)) if max_requests is None else max_requests
         self.max_per_key = max_per_key
         self.in_flight, self.by_key, self.by_key_id, self._by_key_tracked = 0, {}, {}, {}
         self.overloaded = dict.fromkeys(LIMITS, 0)
-        levels = [([x.rstrip("/") for x in u], b) for u, b in (levels if levels is not None else [(escalate, below)])
-                  if u]
+        levels = [([_normalize_base_url(x) for x in u], b)
+                  for u, b in (levels if levels is not None else [(escalate, below)]) if u]
         self.levels = [(f"level:{k}", b) for k, (_, b) in enumerate(levels, start=2)]  # (level k's pool, k - 1's threshold)
-        blend = [([x.rstrip("/") for x in u], w) for u, w in (blend or []) if u]
+        blend = [([_normalize_base_url(x) for x in u], w) for u, w in (blend or []) if u]
         self.blends = [(f"blend:{k}", w) for k, (_, w) in enumerate(blend, start=2)]
         self.blend_weight = blend_weight
         self.blended = {}
+        if fallback is not None and "url" in fallback:
+            fallback = {**fallback, "url": _normalize_base_url(fallback["url"])}
         self.fallback = fallback
         self.fallback_counts = {k: 0 for k in FALLBACK_RESULTS}
         self.pools = {"main": list(replicas), **{f"level:{k}": u for k, (u, _) in enumerate(levels, start=2)},
                       **{f"blend:{k}": u for k, (u, _) in enumerate(blend, start=2)},
-                      **{f"script:{k}": [x.rstrip("/") for x in v] for k, v in (routes or {}).items()}}
+                      **{f"script:{k}": [_normalize_base_url(x) for x in v] for k, v in (routes or {}).items()}}
         self.replicas = list(dict.fromkeys(u for urls in self.pools.values() for u in urls))
         self.rings = {name: Ring(urls) for name, urls in self.pools.items() if urls}
         self.ring = self.rings.get("main")
@@ -1041,7 +1057,7 @@ class Router:
         """Readiness of every replica (GET /health: 200 = ready)."""
         async def one(r):
             try:
-                ok = (await self.client.get(r + "/health", timeout=5)).status_code == 200
+                ok = (await self.client.get(_join_url(r, "/health"), timeout=5)).status_code == 200
             except Exception:  # noqa: BLE001  (down or still binding)
                 ok = False
             (self.set_ready if ok else self.set_unready)(r)
@@ -1442,8 +1458,7 @@ class Router:
         if os.environ.get("BASAL_FALLBACK_API_KEY"):
             headers["authorization"] = "Bearer " + os.environ["BASAL_FALLBACK_API_KEY"]
         deadline = time.monotonic() + f.get("timeout", 60.0)  # (both attempts together)
-        u = urlsplit(f["url"])
-        fb_url = urlunsplit((u.scheme, u.netloc, u.path.rstrip("/") + "/chat/completions", u.query, ""))
+        fb_url = _join_url(f["url"], "/chat/completions")
         for attempt in (0, 1):
             left = deadline - time.monotonic()
             try:
@@ -1695,7 +1710,7 @@ class Router:
             cached[1].move_to_end(kd)
             return cached[1][kd]
         try:
-            resp = await self.client.get(r + "/v1/models", timeout=10, headers=headers)
+            resp = await self.client.get(_join_url(r, "/v1/models"), timeout=10, headers=headers)
             if resp.status_code in (401, 403):  # (the client's key: never kept, the next request has its own)
                 return Denied(resp)
             entry = resp.json()["models"][0] if resp.status_code == 200 else {}
@@ -1782,9 +1797,9 @@ class Router:
                 try:
                     if stream:  # (identity: the chunks go on as they come, so the replica is asked not to compress them)
                         return await self.client.send(self.client.build_request(
-                            "POST", r + path, content=body, headers={**sent, "accept-encoding": b"identity"}),
+                            "POST", _join_url(r, path), content=body, headers={**sent, "accept-encoding": b"identity"}),
                             stream=True)
-                    return await self.client.post(r + path, content=body, headers=sent)
+                    return await self.client.post(_join_url(r, path), content=body, headers=sent)
                 except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
                     if attempt:
                         raise
@@ -1846,7 +1861,7 @@ class Router:
         key), or None when it does not say."""
         key = {k: v for k, v in sent.items() if k.lower() in KEY_HEADERS}
         try:
-            resp = await self.client.get(r + "/v1/capabilities", headers=key, timeout=5.0)
+            resp = await self.client.get(_join_url(r, "/v1/capabilities"), headers=key, timeout=5.0)
             limit = resp.json()["limits"]["max_body_bytes"] if resp.status_code == 200 else None
         except Exception:  # noqa: BLE001  (unreachable, or no such answer: the call stays a 502)
             return None
@@ -2034,7 +2049,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
             peer_models = None
             for u in sorted(u for u in router.pools[pool] if u in router.ready):
                 try:
-                    pr = await router.client.get(u + "/v1/models", timeout=10, headers=req_headers)
+                    pr = await router.client.get(_join_url(u, "/v1/models"), timeout=10, headers=req_headers)
                 except Exception:  # noqa: BLE001
                     continue
                 if pr.status_code >= 500:
@@ -2076,7 +2091,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
 
         for r in main_ready():
             try:
-                resp = await router.client.get(r + request.url.path, timeout=10, headers=req_headers)
+                resp = await router.client.get(_join_url(r, request.url.path), timeout=10, headers=req_headers)
             except Exception:  # noqa: BLE001
                 continue
             if resp.status_code >= 500:
@@ -2100,7 +2115,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                     continue
                 for u in sorted(u for u in router.pools[pool] if u in router.ready):
                     try:
-                        resp = await router.client.get(u + "/v1/models", timeout=10, headers=req_headers)
+                        resp = await router.client.get(_join_url(u, "/v1/models"), timeout=10, headers=req_headers)
                     except Exception:  # noqa: BLE001
                         continue
                     if resp.status_code >= 500:
@@ -2262,9 +2277,9 @@ def route_options(given):
 
 
 def check_urls(*groups):
-    """Every replica URL (--replicas, --route, --escalate, --blend) is http(s)://host[:port][/path]: one without a
-    scheme (127.0.0.1:8001) started the router and failed every request sent to it."""
-    from urllib.parse import urlsplit
+    """Every replica URL (--replicas, --route, --escalate, --blend) is http(s)://host[:port][/path][?query]: one
+    without a scheme (127.0.0.1:8001) started the router and failed every request sent to it, and fragments are
+    refused."""
     for url in (u for g in groups for u in g):
         try:
             parts = urlsplit(url)
@@ -2273,6 +2288,8 @@ def check_urls(*groups):
             parts = None
         if parts is None or parts.scheme not in ("http", "https") or not parts.hostname:
             raise SystemExit(f"basal-router: {url!r} is no replica URL: give http://host:port (or https://)")
+        if parts.fragment or "#" in url:
+            raise SystemExit(f"basal-router: {shown(url)!r} must not contain a URL fragment (#...)")
 
 
 def spawn(gpus, port0, serve_args, max_body_mb=None, procs=None):

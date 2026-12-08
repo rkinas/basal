@@ -632,6 +632,8 @@ async def locked_run(a, transport, files):
                 "models": await served_models(c, a.url)}
         skip = 0
         if part.exists() and not getattr(a, "restart", False):
+            if part.is_symlink():
+                raise SystemExit(f"basal-run: {part}: refuses to resume through a symlink")
             try:
                 record = json.loads(record_path.read_text(encoding="utf-8")) if record_path.exists() else None
             except ValueError:
@@ -655,12 +657,18 @@ async def locked_run(a, transport, files):
             write_new(tmp, json.dumps(want, ensure_ascii=False))
             # clear the partial output BEFORE replacing the checkpoint record so an interruption between the two can
             # never pair a new input's record with old answers
+            if part.is_symlink():
+                part.unlink()
             with open(part, "wb"):
                 pass
             os.replace(tmp, record_path)
 
         done = False
         t0 = time.perf_counter()
+        if part.is_symlink():
+            if skip:
+                raise SystemExit(f"basal-run: {part}: refuses to resume through a symlink")
+            part.unlink()
         with open(part, "a" if skip else "w", encoding="utf-8") as f:
             try:  # (KeyRefused ends the run below, after the answers so far are kept)
                 for i, it in enumerate(lines(a.input)):

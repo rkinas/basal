@@ -170,13 +170,22 @@ def _is_stale_name(name):
             or name.endswith(".index.json") or name.endswith(".safetensors"))
 
 
+def _unlink_symlink(path):
+    """Unlink `path` when it is a symbolic link so writes never follow a destination symlink."""
+    p = Path(path)
+    if p.is_symlink():
+        p.unlink()
+
+
 def clean_stale(out):
-    """Remove files in `out` that must not survive from an earlier model under --force: stale calibrations and
-    derived files (derive.stale), varloop.json, chat_template.jinja, adapter_config.json, hf_quant_config.json,
-    *.index.json and *.safetensors."""
+    """Remove files and symlinks in `out` that must not survive from an earlier model under --force: any symlink
+    directly inside `out`, stale calibrations and derived files (derive.stale), varloop.json, chat_template.jinja,
+    adapter_config.json, hf_quant_config.json, *.index.json and *.safetensors."""
     for f in list(Path(out).iterdir()):
-        if _is_stale_name(f.name):
-            shutil.rmtree(f) if f.is_dir() and not f.is_symlink() else f.unlink()
+        if f.is_symlink():
+            f.unlink()
+        elif _is_stale_name(f.name):
+            shutil.rmtree(f) if f.is_dir() else f.unlink()
 
 
 def copy_side_files(src, out):
@@ -188,7 +197,12 @@ def copy_side_files(src, out):
         if f.is_file() and not f.name.endswith(WEIGHT_SUFFIXES) and not f.name.endswith(".index.json") \
                 and f.name not in ("basal.json", ".gitattributes", "heldout.jsonl", "adapter_config.json") \
                 and not derive.stale(f.name):
-            shutil.copy2(f, Path(out) / f.name)
+            dst = Path(out) / f.name
+            if dst.is_symlink():
+                dst.unlink()
+            elif dst.exists():
+                shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
+            shutil.copy2(f, dst)
 
 
 def code_logits(model, ids, codes, softcap, device):
@@ -377,6 +391,7 @@ def main(argv=None):
     if not examples:
         raise SystemExit(f"no trainable decision ({skipped})")
     out.mkdir(parents=True, exist_ok=True)
+    _unlink_symlink(out / "heldout.jsonl")
     (out / "heldout.jsonl").write_text("\n".join(held) + "\n", encoding="utf-8")
     bodies, decisions = load(out / "heldout.jsonl")
     dev_pairs = [(bodies[d["req"]], d) for d in decisions
@@ -438,7 +453,13 @@ def main(argv=None):
     model.eval()
     after = accuracy(model, dev, softcap, device) if dev else None
 
-    model.save_pretrained(out / "lora")
+    lora_dir = out / "lora"
+    _unlink_symlink(lora_dir)
+    if lora_dir.is_dir():
+        for f in list(lora_dir.iterdir()):
+            if f.is_symlink():
+                f.unlink()
+    model.save_pretrained(lora_dir)
     merged = model.merge_and_unload()
     clean_stale(out)
     copy_side_files(src, out)
@@ -447,12 +468,15 @@ def main(argv=None):
     meta.pop("test_metrics", None)
     meta["finetuned"] = {"base": str(a.model), "method": f"LoRA rank {a.rank}", "decisions": len(examples),
                          "epochs": a.epochs, "tool": f"basal-finetune {__version__}"}
+    _unlink_symlink(out / "basal.json")
     (out / "basal.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     cal = {"prompt": fmt, "temperature_per_prim": {}, "thresholds": {},
            "source_tag": "basal-finetune defaults, uncalibrated: fit with basal-calibrate on heldout.jsonl"}
+    _unlink_symlink(out / "CALIBRATION.json")
     (out / "CALIBRATION.json").write_text(json.dumps(cal, indent=1) + "\n", encoding="utf-8")
     report = {"train_decisions": len(examples), "heldout_lines": len(held), "scored": len(dev), "skipped": skipped,
               "top1_before": before, "top1_after": after, "steps": steps, "seconds": round(time.time() - t0)}
+    _unlink_symlink(out / "finetune.json")
     (out / "finetune.json").write_text(json.dumps(report, indent=1) + "\n", encoding="utf-8")
     print(f"basal-finetune: held-out top-1 {before:.3f} -> {after:.3f}" if dev else "basal-finetune: done", file=sys.stderr)
     print(f"wrote {out} (uncalibrated). Next:\n"

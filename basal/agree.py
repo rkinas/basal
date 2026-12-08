@@ -43,7 +43,7 @@ from pathlib import Path
 from . import synth
 from .cli import non_negative, positive
 from .jsonl import JSONLError, finite, records, write_json
-from .prompt import letter_ids, model_format, render
+from .prompt import letter_ids, model_format, model_layout, render
 
 GATE = 0.99
 OLLAMA_URL, LLAMACPP_URL = "http://127.0.0.1:11434", "http://127.0.0.1:8080"
@@ -65,10 +65,10 @@ QUESTIONS = {
 }
 
 
-def orders(tok, fmt, state, question, options):
+def orders(tok, fmt, state, question, options, layout="canonical"):
     """Both option orders of one question -> (token lists, code ids)."""
     k = len(options)
-    prompts = [render(tok, state, question, [options[c] for c in perm], fmt=fmt)
+    prompts = [render(tok, state, question, [options[c] for c in perm], fmt=fmt, layout=layout)
                for perm in (list(range(k)), list(range(k))[::-1])]
     ids = [letter_ids(tok, p, k, fmt) for p in prompts]
     if any(x is None for x in ids):
@@ -76,17 +76,17 @@ def orders(tok, fmt, state, question, options):
     return tok(prompts, add_special_tokens=False).input_ids, ids
 
 
-def build(tok, fmt, n_single, n_multi, n_long, seed=0, questions=None):
+def build(tok, fmt, n_single, n_multi, n_long, seed=0, questions=None, layout="canonical"):
     """Synthetic single questions (plus the simple items of `questions`, a list of dicts with state / question /
     options), five-question requests over one state, long states."""
     items = synth.items(n_single, 1500, seed=seed) + list(questions or [])
-    single = [orders(tok, fmt, it["state"], it["question"], it["options"]) for it in items]
+    single = [orders(tok, fmt, it["state"], it["question"], it["options"], layout=layout) for it in items]
     multi = []
     for i, it in enumerate(synth.items(n_multi, 1500, seed=seed + 1)):
         lang = "pl" if i % 2 == 0 else "en"
-        req = [orders(tok, fmt, it["state"], q, o) for q, o in QUESTIONS[lang]]
+        req = [orders(tok, fmt, it["state"], q, o, layout=layout) for q, o in QUESTIONS[lang]]
         multi.append(([t for r in req for t in r[0]], [x for r in req for x in r[1]]))
-    long = [orders(tok, fmt, it["state"], it["question"], it["options"])
+    long = [orders(tok, fmt, it["state"], it["question"], it["options"], layout=layout)
             for it in synth.items(n_long, 5600, seed=seed + 2, spread=0.4)]
     return single, multi, long
 
@@ -365,7 +365,7 @@ def cache_home():
     return Path(x) if x and os.path.isabs(x) else Path.home() / ".cache"
 
 
-def _check_alt_tokenizer(spec, w, base_model, fmt, a, qs, expected):
+def _check_alt_tokenizer(spec, w, base_model, fmt, a, qs, expected, layout="canonical"):
     """Validate an alternate weights checkpoint's tokenizer against the exact rendered prompt token IDs and
     option-code IDs of the evaluation items before reusing the reference inputs."""
     from transformers import AutoTokenizer
@@ -373,7 +373,7 @@ def _check_alt_tokenizer(spec, w, base_model, fmt, a, qs, expected):
     from .engine import resolve
     other_tok = AutoTokenizer.from_pretrained(resolve(w))
     try:
-        got = build(other_tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
+        got = build(other_tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs, layout=layout)
     except (ValueError, TypeError, KeyError) as e:
         raise SystemExit(
             f"{spec}: the weights {w} have a different tokenizer from {base_model} ({e})"
@@ -428,15 +428,19 @@ def main(argv=None):
     from transformers import AutoTokenizer
 
     from . import __version__
+    from .bench import offline_reading_refused
     from .engine import resolve
     from .server import default_orders, model_identity
     md = resolve(a.model)
-    fmt = model_format(md)
+    why = offline_reading_refused(md, "basal-agree")
+    if why:
+        raise SystemExit(why)
+    fmt, layout = model_format(md), model_layout(md)
     tok = AutoTokenizer.from_pretrained(md)
     qs = []
     if a.questions:
         qs = own_questions(a.questions, fmt, a.n_questions)
-    single, multi, long = build(tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
+    single, multi, long = build(tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs, layout=layout)
     if not (single or multi or long):
         raise SystemExit("basal-agree: nothing to check (no synthetic items and no usable --questions items)")
     seen_w = set()
@@ -444,7 +448,10 @@ def main(argv=None):
         w = spec.partition("=")[2]
         if w and w not in seen_w:
             seen_w.add(w)
-            _check_alt_tokenizer(spec, w, a.model, fmt, a, qs, (single, multi, long))
+            why = offline_reading_refused(resolve(w), "basal-agree")
+            if why:
+                raise SystemExit(why)
+            _check_alt_tokenizer(spec, w, a.model, fmt, a, qs, (single, multi, long), layout=layout)
     sets = {"single": single, "multi": multi, "long": long}
     gold = gold_items(qs, a.n_single)
     model, revision = model_identity(a.model, md)

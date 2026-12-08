@@ -640,6 +640,20 @@ def _check_url(url):
         if "@" in url:
             raise ValueError("url must not contain embedded credentials")
         raise ValueError("url must be an http:// or https:// URL with a host")
+    if u.fragment or "#" in url:
+        raise ValueError("url must not contain a fragment")
+
+
+def _normalize_base(url):
+    """Normalize a validated base URL: strip trailing '/' from the path only, preserving any '?query'."""
+    u = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path.rstrip("/"), u.query, ""))
+
+
+def _join_url(base, path):
+    """Join an endpoint `path` onto `base`'s path before any '?query', preserving the query string."""
+    u = urllib.parse.urlsplit(base)
+    return urllib.parse.urlunsplit((u.scheme, u.netloc, u.path.rstrip("/") + path, u.query, ""))
 
 
 def _auth(api_key):
@@ -724,8 +738,8 @@ class _Client:
 
     def __init__(self, url, early_exit, facts, lang, retries, backoff, fail_open):
         _check_url(url)
-        self.base = url.rstrip("/")
-        self.url = self.base + "/v1/systemone"
+        self.base = _normalize_base(url)
+        self.url = _join_url(self.base, "/v1/systemone")
         self.defaults = {k: v for k, v in (("early_exit", early_exit), ("facts", facts), ("lang", lang)) if v}
         if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
             raise ValueError(f"retries must be an integer >= 0, not {retries!r}")
@@ -904,7 +918,7 @@ class Basal(_Client):
         return {**route(answers, min_confidence, max_error), "answers": answers}
 
     def models(self, *, timeout=None):
-        return _models(self._send("GET", self.base + "/v1/models", timeout))
+        return _models(self._send("GET", _join_url(self.base, "/v1/models"), timeout))
 
     def capabilities(self, *, timeout=None):
         """GET /v1/capabilities (basal 3.0 servers): what the server takes, as a dict: "version", "model", "mode",
@@ -919,10 +933,10 @@ class Basal(_Client):
         options, which apply first ("replicas", "ready", "max_requests", "max_requests_per_key", "max_body_bytes",
         "api_keys", "replica_timeout_s", "load_factor", "prefix_affinity", "state_holders", "cascade_levels",
         "blend_models", "fallback", "routes"). docs/API.md has an example."""
-        return self._send("GET", self.base + "/v1/capabilities", timeout)
+        return self._send("GET", _join_url(self.base, "/v1/capabilities"), timeout)
 
     def health(self, *, timeout=None):
-        return self._send("GET", self.base + "/health", timeout)
+        return self._send("GET", _join_url(self.base, "/health"), timeout)
 
     def close(self):
         """Closes the client's own http client; an http client given to it stays open."""
@@ -1024,14 +1038,14 @@ class AsyncBasal(_Client):
         return {**route(answers, min_confidence, max_error), "answers": answers}
 
     async def models(self, *, timeout=None):
-        return _models(await self._send("GET", self.base + "/v1/models", timeout))
+        return _models(await self._send("GET", _join_url(self.base, "/v1/models"), timeout))
 
     async def capabilities(self, *, timeout=None):
         """As Basal.capabilities."""
-        return await self._send("GET", self.base + "/v1/capabilities", timeout)
+        return await self._send("GET", _join_url(self.base, "/v1/capabilities"), timeout)
 
     async def health(self, *, timeout=None):
-        return await self._send("GET", self.base + "/health", timeout)
+        return await self._send("GET", _join_url(self.base, "/health"), timeout)
 
     async def aclose(self):
         """Closes the client's own http client; an http client given to it stays open."""

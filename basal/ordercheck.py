@@ -28,7 +28,7 @@ from pathlib import Path
 from .cli import non_negative, positive
 from .engine import resolve
 from .jsonl import finite, write_json
-from .prompt import letter_ids, max_options, model_format, render
+from .prompt import letter_ids, max_options, model_format, model_layout, render
 
 
 def top(p):
@@ -50,7 +50,7 @@ def mean(rows):
     return [sum(x) / len(rows) for x in zip(*rows)]
 
 
-def groups_for(tok, qs, m, fmt=1):
+def groups_for(tok, qs, m, fmt=1, layout="canonical"):
     """Each question this prompt format can show (2..max_options(fmt) options) in its first m option orders ->
     [(question, perms, prompts, code ids per prompt)]."""
     from .server import option_orders
@@ -60,7 +60,8 @@ def groups_for(tok, qs, m, fmt=1):
         if not 2 <= k <= max_options(fmt):
             continue
         perms = option_orders(k, m)
-        prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt) for p in perms]
+        prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt, layout=layout)
+                   for p in perms]
         ids = letter_ids(tok, prompts[0], k, fmt)
         if ids and k >= 2:
             out.append((q, perms, prompts, [ids] * len(perms)))
@@ -119,9 +120,9 @@ def latencies(be, groups, averages, lat_n):
     return out
 
 
-def run(be, qs, fmt, averages, lat_n):
+def run(be, qs, fmt, averages, lat_n, layout="canonical"):
     m = max([3] + list(averages))
-    groups = groups_for(be.tok, qs, m, fmt)
+    groups = groups_for(be.tok, qs, m, fmt) if layout == "canonical" else groups_for(be.tok, qs, m, fmt, layout=layout)
     if not groups:  # (a StatisticsError of the timing, after the model loaded)
         raise SystemExit(f"basal-bench --order-check: none of the {len(qs)} items has 2 to {max_options(fmt)} options "
                          "(this model's prompt format)")
@@ -136,7 +137,7 @@ def run(be, qs, fmt, averages, lat_n):
 
 
 def main(argv=None):
-    from .bench import DEFAULT_QUESTIONS, build, check_gold, device_name, questions_or_exit
+    from .bench import DEFAULT_QUESTIONS, build, check_gold, device_name, offline_reading_refused, questions_or_exit
     from .server import default_mode
     ap = argparse.ArgumentParser(prog="basal-bench --order-check", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -161,14 +162,18 @@ def main(argv=None):
                              "or give another path")
     mode = a.mode or default_mode(a.model)
     md = resolve(a.model)
-    fmt = model_format(md)
+    why = offline_reading_refused(md, "basal-bench --order-check")
+    if why:
+        raise SystemExit(why)
+    fmt, layout = model_format(md), model_layout(md)
     located = questions_or_exit(a.questions, a.n, located=True)
     check_gold(located)
     qs = [q for _, q in located]
     t0 = time.time()
     be = build(mode, md, fmt=fmt)
-    r = dict(mode=mode, model=a.model, gpu=device_name(be), load_s=round(time.time() - t0, 1),
-             **run(be, qs, fmt, sorted(set(a.average)), a.lat_n))
+    res = run(be, qs, fmt, sorted(set(a.average)), a.lat_n) if layout == "canonical" else run(
+        be, qs, fmt, sorted(set(a.average)), a.lat_n, layout=layout)
+    r = dict(mode=mode, model=a.model, gpu=device_name(be), load_s=round(time.time() - t0, 1), **res)
     print(json.dumps({k: round(v, 4) if isinstance(v, float) else v for k, v in r.items() if k != "by_k"}), flush=True)
     for label, b in r["by_k"].items():
         print(f"  {label} options: n {b['n']}, flip reversed {b['flip_reversed']:.3f}, rotated "
