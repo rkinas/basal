@@ -248,11 +248,20 @@ async def sub(srv, body, review=None, part=None):
     srv.in_flight += 1
     try:
         out = await srv.decide(body, review=review, part=part)
+    except RequestError as e:
+        if isinstance(part, dict) and "question" in part:
+            e.questions = {part["question"]: str(e)}
+            if hasattr(e, "codes"):
+                e.codes = None
+        raise
     finally:
         srv.in_flight -= 1
     if out["usage"].get("truncated"):
-        raise RequestError("a rank request is longer than the context (--context-overflow truncate would cut its "
+        err = RequestError("a rank request is longer than the context (--context-overflow truncate would cut its "
                            "list); lower chunk")
+        if isinstance(part, dict) and "question" in part:
+            err.questions = {part["question"]: str(err)}
+        raise err
     return out
 
 
@@ -338,8 +347,10 @@ async def rank_one(srv, state, spec, fields, review=None, gate=None):
     if k >= 2:
         short = sorted(order[:k])  # the list's order
         if spec["context"] == "screen" and len(parts) > 1:
-            raise RequestError(f"question {spec['name']!r}: choice_context screen needs every candidate in one request "
+            err = RequestError(f"question {spec['name']!r}: choice_context screen needs every candidate in one request "
                                f"(they took {len(parts)}; raise chunk or use shortlist)")
+            err.questions = {spec["name"]: str(err)}
+            raise err
         if spec["context"] != "shortlist" and len(parts) == 1:
             body, names = body1, parts[0][1]
         else:
@@ -386,7 +397,31 @@ def admit(srv, body):
     for s in specs:
         if s["context"] == "screen" and min(s["top"], len(s["cands"])) >= 2:
             _check_screen_context(s, len(_effective_chunks(srv, state, s, fields)))
-    others = {n: q for n, q in body["questions"].items() if not is_rank(q)}
+    rank_names = {s["name"] for s in specs}
+    others = {}
+    for n, q in body["questions"].items():
+        if is_rank(q):
+            continue
+        if isinstance(q, dict):
+            if "depends_on" in q and q["depends_on"] is not None:
+                dep = q["depends_on"]
+                if not isinstance(dep, list) or not all(isinstance(x, str) for x in dep):
+                    raise RequestError(f"question {n!r}: depends_on must be a list of question names")
+            if "ask_if" in q and q["ask_if"] is not None:
+                ask = q["ask_if"]
+                if not isinstance(ask, dict) or not all(isinstance(v, list) and v for v in ask.values()):
+                    raise RequestError(f"question {n!r}: ask_if must map a question name to a non-empty list of its answers")
+                for x in ask:
+                    if x in rank_names:
+                        raise RequestError(f"question {n!r}: ask_if names {x!r}, not a choice, noul or score question")
+            if isinstance(q.get("depends_on"), list) and any(x in rank_names for x in q["depends_on"]):
+                q = dict(q)
+                kept = [x for x in q["depends_on"] if x not in rank_names]
+                if kept:
+                    q["depends_on"] = kept
+                else:
+                    q.pop("depends_on", None)
+        others[n] = q
     if others:  # (decided alongside the rank requests: an invalid one would fail the request after they ran)
         srv.admit(dict(body, questions=others))
     return state, specs, others
@@ -424,6 +459,8 @@ async def decide(srv, body, review=None):
              "longest_prompt_tokens": max(o["usage"].get("longest_prompt_tokens", 0) for o in subs)}
     if any("think_questions" in o["usage"] for o in subs):  # (a think server's count, as its other responses have)
         usage["think_questions"] = sum(o["usage"].get("think_questions", 0) for o in subs)
+    if any("reasoning_tokens" in o["usage"] for o in subs):
+        usage["reasoning_tokens"] = sum(o["usage"].get("reasoning_tokens", 0) for o in subs)
     if others and rest["usage"].get("skipped"):
         usage["skipped"] = list(rest["usage"]["skipped"])
     return {"model": srv.name, "answers": answers, "usage": usage}

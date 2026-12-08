@@ -380,8 +380,8 @@ API_KEY = contextvars.ContextVar("basal_api_key", default=None)  # the authentic
 #                                                                         served (auth.request_ids), for the log
 ADMITTED = contextvars.ContextVar("basal_admitted", default=None)  # the Slot of the HTTP request being served (its
 #                                                                     serve task copies the route's context)
-READING_CAL = contextvars.ContextVar("basal_reading_cal", default=None)  # the calibration of the reading the request
-#                                                                          being decided took (cal_of), for its trace
+READING_CAL = contextvars.ContextVar("basal_reading_cal", default=None)  # a mutable 1-item list [cal]: the calibration
+#                                                                          of the reading the request took (cal_of), for trace
 UNCACHEABLE = contextvars.ContextVar("basal_uncacheable", default=None)  # a mutable list: non-empty when the response
 ANSWERED_LANE = contextvars.ContextVar("basal_answered_lane", default=None)  # a mutable 1-item list: lane that ran ask()
 #                                                                          must not be stored in --response-cache-mb
@@ -510,13 +510,13 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
             instr = instr or TOOL_Q[lang]
         elif t == "act":
             crit = q.get("criteria") or {}
+            if "base" in q and q["base"] not in ("choice", "noul"):
+                raise RequestError(f'question {name!r}: base must be "choice" or "noul", got {q["base"]!r}')
             if isinstance(crit, dict) and set(crit) <= {"true", "false"} or q.get("base") == "noul":
                 keys, opts = yes_no(lang, crit if isinstance(crit, dict) else None)
                 base = "noul"
             else:
                 base = q.get("base", "choice")
-                if base not in ("choice", "noul"):
-                    raise RequestError(f"question {name!r}: base must be \"choice\" or \"noul\", got {base!r}")
                 if isinstance(crit, list):
                     crit = listed_options(name, crit)
                 keys, opts = named_options(crit, q.get("option_keys", "show"))
@@ -1828,12 +1828,15 @@ def calibration_warning_of(srv):
     or on other orders / layout: thresholds dropped), which the start-up log warns of too; else None. The models in
     it are named without their local folders (without_local_paths)."""
     fitted = (getattr(srv, "cal", None) or {}).get("fitted_on")
-    known = (fitted.get("model") if isinstance(fitted, dict) else None, getattr(srv, "md", None))
-    mismatch = getattr(srv, "cal_mismatch", None)
+    fitted_p = (getattr(srv, "cal_prefix", None) or {}).get("fitted_on")
+    known = (fitted.get("model") if isinstance(fitted, dict) else None,
+             fitted_p.get("model") if isinstance(fitted_p, dict) else None,
+             getattr(srv, "md", None))
+    mismatch = getattr(srv, "cal_mismatch", None) or getattr(srv, "cal_prefix_mismatch", None)
     if mismatch:
         return without_local_paths(mismatch, known)
     if getattr(srv, "llama_graph", False) or getattr(srv, "mlx_metal", False):
-        why = getattr(srv, "cal_unvalidated", None)
+        why = getattr(srv, "cal_unvalidated", None) or getattr(srv, "cal_prefix_unvalidated", None)
         return without_local_paths(why, known) if why else None
     return None
 
@@ -1842,11 +1845,17 @@ def models_entry(srv, mode):
     """A server's GET /v1/models entry (mode: the mode it names, served_mode), with serving_fields, every field of
     decision_rules.SIGNATURE_FIELDS (null where it does not apply; a field the entry had before keeps its form, such
     as "layout" null for the canonical layout) and its "decision_rules" (rules_block)."""
+    dual = bool(getattr(srv, "dual", False))
+    dual_reading = getattr(srv, "dual_reading", "auto")
+    if dual and dual_reading == "prefix" and not srv.cal and isinstance(getattr(srv, "cal_prefix", None), dict):
+        cert = None if getattr(srv, "cal_prefix_mismatch", None) else certified_table(srv.cal_prefix)
+    else:
+        cert = None if getattr(srv, "cal_mismatch", None) else certified_table(srv.cal)
     entry = models_payload(srv.name, mode, getattr(srv.backend, "policies", {}), srv.temps, srv.fmt, srv.orders,
                           getattr(srv.backend, "media_kinds", ()), calibration_warning_of(srv),
                           getattr(srv.backend, "preset", None), getattr(srv, "layout", None),
                           getattr(srv, "two_way", None), getattr(srv, "iso", False),
-                          certified=None if getattr(srv, "cal_mismatch", None) else certified_table(srv.cal),
+                          certified=cert,
                           context={"limit": srv.context[0] if srv.context else None, "overflow": srv.overflow,
                                    "truncate_head": srv.trunc_head},
                           adapter=srv.adapter.identity if getattr(srv, "adapter", None) else None,
@@ -1855,12 +1864,11 @@ def models_entry(srv, mode):
                           serving=serving_fields(srv))["models"][0]
     for k in decision_rules.SIGNATURE_FIELDS:  # (every one, null where it does not apply: adapter, layout, media, ...)
         entry.setdefault(k, None)
-    if getattr(srv, "dual", False):
-        entry["prefix_layout"] = getattr(srv, "prefix_layout", None)
-        if isinstance(getattr(srv, "cal_prefix", None), dict):
-            entry["prefix_temperature_per_prim"] = dict(srv.cal_prefix.get("temperature_per_prim") or {})
-            if srv.cal_prefix.get("temperature_per_bucket"):
-                entry["prefix_temperature_per_bucket"] = srv.cal_prefix.get("temperature_per_bucket")
+    entry["prefix_layout"] = getattr(srv, "prefix_layout", None) if (dual and dual_reading != "two-way") else None
+    if dual and isinstance(getattr(srv, "cal_prefix", None), dict):
+        entry["prefix_temperature_per_prim"] = dict(srv.cal_prefix.get("temperature_per_prim") or {})
+        if srv.cal_prefix.get("temperature_per_bucket"):
+            entry["prefix_temperature_per_bucket"] = srv.cal_prefix.get("temperature_per_bucket")
     entry["serving_numerics"] = serving_numerics(srv)
     entry["decision_rules"] = rules_block(getattr(srv, "decision_rules", None))
     return entry
@@ -2431,6 +2439,83 @@ def engine_mismatch(cal, kind, quant, preset=None, llama_graph=False, mlx_metal=
         return None
     return (f"it was fitted on the {cal['engine']} engine ({have}), served on the {want} one, whose probabilities "
             "differ")
+
+
+VARLOOP_CAL_FIELDS = ("varloop_passes", "varloop_exit_tau", "varloop_contrast_omega", "varloop_options")
+
+
+def _server_varloop_point(backend, engine_fields=None):
+    """Resolved VarLoop operating point of the served model, or None for a non-VarLoop model."""
+    fn = getattr(backend, "varloop_resolved", None)
+    if callable(fn):
+        res = fn()
+        return {k: res.get(k) for k in VARLOOP_CAL_FIELDS} if isinstance(res, dict) else None
+    if isinstance(engine_fields, dict) and engine_fields.get("varloop_passes") is not None:
+        return {k: engine_fields.get(k) for k in VARLOOP_CAL_FIELDS}
+    return None
+
+
+def _vl_norm_val(val):
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, numbers.Integral):
+        return int(val)
+    if isinstance(val, numbers.Real):
+        fv = float(val)
+        return int(fv) if math.isfinite(fv) and fv.is_integer() else fv
+    if isinstance(val, dict):
+        return {k: _vl_norm_val(v) for k, v in val.items()}
+    if isinstance(val, (list, tuple)):
+        return [_vl_norm_val(v) for v in val]
+    return val
+
+
+def _vl_norm(key, val):
+    if val is None or isinstance(val, bool):
+        return val
+    if key == "varloop_passes":
+        if isinstance(val, numbers.Integral):
+            return int(val)
+        if isinstance(val, numbers.Real):
+            fv = float(val)
+            return int(fv) if math.isfinite(fv) and fv.is_integer() else fv
+        return val
+    if key == "varloop_exit_tau" and isinstance(val, numbers.Real):
+        return float(val)
+    if key == "varloop_contrast_omega" and isinstance(val, numbers.Real):
+        fv = float(val)
+        return None if fv == 0.0 else fv
+    if key == "varloop_options":
+        if isinstance(val, dict) and not val:
+            return None
+        return _vl_norm_val(val)
+    return val
+
+
+def varloop_mismatch(cal, served_vl, require_recorded=False):
+    """Why a calibration file's recorded VarLoop operating point does not match the served VarLoop operating point
+    `served_vl`, or None when compatible. When `require_recorded` is True (--strict-calibration on a VarLoop model), a
+    non-empty calibration file that records no VarLoop operating point is also refused."""
+    if not isinstance(cal, dict) or not cal:
+        return None
+    fitted = cal.get("fitted_on")
+    has_vl = isinstance(fitted, dict) and any(k in fitted for k in VARLOOP_CAL_FIELDS)
+    if served_vl is None:
+        if has_vl and fitted.get("varloop_passes") is not None:
+            return "it was fitted on a VarLoop model, served on a non-VarLoop model"
+        return None
+    if not has_vl:
+        if require_recorded:
+            return "it records no VarLoop operating point (varloop_passes); refit with basal-calibrate"
+        return None
+    diffs = []
+    for k in VARLOOP_CAL_FIELDS:
+        fv, sv = _vl_norm(k, fitted.get(k)), _vl_norm(k, served_vl.get(k))
+        if json.dumps(fv, sort_keys=True) != json.dumps(sv, sort_keys=True):
+            diffs.append(f"{k} (fitted {fv!r}, served {sv!r})")
+    if diffs:
+        return "it was fitted on another VarLoop operating point: " + "; ".join(diffs)
+    return None
 
 
 def unvalidated_reason(data, name, orders, layout="canonical"):
@@ -3083,51 +3168,122 @@ class Server:
             None if self.revision else model_content_id(md, kind)
         )
         self.context = context_limit(md, self.backend)
-        self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
-                                                                a.no_calibration, getattr(a, "vllm_preset", None),
-                                                                self.layout, self.adapter, self.llama_graph,
-                                                                self.mlx_metal)
-        check_calibration(self.cal, self.fmt, cal)
-        note = gguf_calibration_note(kind, a, cal, self.cal)
-        if note:
-            print(f"basal: {note}", flush=True)
-        self.cal_file = cal  # --ui on: named in the configuration view
-        # a dual model: the temperatures of its prefix reading (requests of several questions) from the model's file for
-        # that layout (CALIBRATION[.<engine>].<layout>.json) when it ships one; else the file above serves both readings
-        self.cal_prefix = self.cal_prefix_file = None
-        if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
-            self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders, getattr(a, "vllm_preset", None),
-                                                           self.prefix_layout, self.adapter, self.llama_graph,
-                                                           self.mlx_metal)
-            self.cal_prefix_file = alt
-            if alt is not None:
-                check_calibration(self.cal_prefix, self.fmt, alt)
-                self.cal_prefix_unvalidated = why
+        served_vl = _server_varloop_point(self.backend, self.engine_fields)
+        explicit_prefix = False
+        raw_explicit_cal = None
+        if (getattr(self, "dual", False) and not a.no_calibration and a.calibration
+                and self.dual_reading != "two-way" and Path(a.calibration).exists()):
+            raw_explicit_cal = read_calibration(Path(a.calibration))
+            if self.prefix_layout != self.layout and calibration_layout(raw_explicit_cal) == self.prefix_layout:
+                explicit_prefix = True
+        dual_prefix_explicit = (
+            getattr(self, "dual", False) and self.dual_reading == "prefix"
+            and bool(a.calibration) and not a.no_calibration and not explicit_prefix
+        )
+        self.cal_prefix = self.cal_prefix_file = self.cal_prefix_unvalidated = self.cal_prefix_mismatch = None
+        if explicit_prefix:
+            self.cal_prefix, self.cal_prefix_file, self.cal_prefix_unvalidated = load_calibration(
+                md, kind, a.calibration, quant, self.orders, False, getattr(a, "vllm_preset", None),
+                self.prefix_layout, self.adapter, self.llama_graph, self.mlx_metal)
+            check_calibration(self.cal_prefix, self.fmt, self.cal_prefix_file)
+            if self.dual_reading == "prefix":
+                self.cal, cal, self.cal_unvalidated = {}, None, None
+            else:
+                self.cal, cal, self.cal_unvalidated = load_calibration(
+                    md, kind, None, quant, self.orders, False, getattr(a, "vllm_preset", None),
+                    self.layout, self.adapter, self.llama_graph, self.mlx_metal)
+                check_calibration(self.cal, self.fmt, cal)
+                note = gguf_calibration_note(kind, a, cal, self.cal)
+                if note:
+                    print(f"basal: {note}", flush=True)
+            self.cal_file = cal
+        else:
+            cal_layout = self.prefix_layout if dual_prefix_explicit else self.layout
+            self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
+                                                                    a.no_calibration, getattr(a, "vllm_preset", None),
+                                                                    cal_layout, self.adapter, self.llama_graph,
+                                                                    self.mlx_metal)
+            check_calibration(self.cal, self.fmt, cal)
+            note = gguf_calibration_note(kind, a, cal, self.cal)
+            if note:
+                print(f"basal: {note}", flush=True)
+            self.cal_file = cal  # --ui on: named in the configuration view
+            # a dual model: the temperatures of its prefix reading (requests of several questions) from the model's file for
+            # that layout (CALIBRATION[.<engine>].<layout>.json) when it ships one; else the file above serves both readings
+            if getattr(self, "dual", False) and not a.no_calibration and not a.calibration:
+                self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders,
+                                                               getattr(a, "vllm_preset", None), self.prefix_layout,
+                                                               self.adapter, self.llama_graph, self.mlx_metal)
+                self.cal_prefix_file = alt
+                if alt is not None:
+                    check_calibration(self.cal_prefix, self.fmt, alt)
+                    self.cal_prefix_unvalidated = why
+        strict_cal = getattr(a, "strict_calibration", False)
+
+        def _cal_ext_content(data, path, is_own):
+            if ext_content is None:
+                return None
+            if _is_external_calibration(data, path):
+                return ext_content
+            if (is_own and isinstance(data, dict) and isinstance(data.get("fitted_on"), dict)
+                    and data["fitted_on"].get("model_content") and not _is_non_external_calibration(data)):
+                return ext_content
+            return None
+
+        if explicit_prefix:
+            p_content = _cal_ext_content(self.cal_prefix, self.cal_prefix_file, True)
+            self.cal_prefix_mismatch = (
+                calibration_mismatch(self.cal_prefix, a.model, md, self.adapter, kind, content=p_content)
+                or engine_mismatch(self.cal_prefix, kind, quant, getattr(a, "vllm_preset", None),
+                                   self.llama_graph, self.mlx_metal)
+                or varloop_mismatch(self.cal_prefix, served_vl)
+            )
+            p_unval = self.cal_prefix_unvalidated
+            if self.cal_prefix_mismatch:
+                if strict_cal:
+                    raise SystemExit(f"{self.cal_prefix_file}: {self.cal_prefix_mismatch} (--strict-calibration)")
+                self.cal_prefix = {k: v for k, v in self.cal_prefix.items() if k not in UNVALIDATED_OUT}
+                self.cal_prefix_unvalidated = p_unval or f"{self.cal_prefix_file.name}: {self.cal_prefix_mismatch}"
+                print(f"basal: warning: {self.cal_prefix_file.name}: {self.cal_prefix_mismatch}; its thresholds were "
+                      "certified on that model and engine, so they are not applied: max_error defers and the answers "
+                      "are marked \"calibration\": \"unvalidated\" (refit with basal-calibrate, or "
+                      "--strict-calibration to refuse such a file)", flush=True)
+            elif strict_cal and served_vl is not None and self.cal_prefix and (
+                    vl_why := varloop_mismatch(self.cal_prefix, served_vl, require_recorded=True)):
+                raise SystemExit(f"{self.cal_prefix_file}: {vl_why} (--strict-calibration)")
+            elif note := matched_by_name(self.cal_prefix):
+                print(f"basal: warning: {self.cal_prefix_file.name}: {note}", flush=True)
+            if p_unval:
+                print(f"basal: warning: {self.cal_prefix_unvalidated}; its answers are marked "
+                      "\"calibration\": \"unvalidated\" and max_error defers (fit a file for this serving with "
+                      "basal-calibrate, or serve with the file's orders and layout)", flush=True)
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
-        own = a.calibration or (bool(self.adapter) and cal.parent == self.adapter.path)
-        cal_content = ext_content if (
-            ext_content is not None and (
-                _is_external_calibration(self.cal, cal)
-                or (own and isinstance(self.cal, dict)
-                    and isinstance(self.cal.get("fitted_on"), dict)
-                    and self.cal["fitted_on"].get("model_content")
-                    and not _is_non_external_calibration(self.cal))
-            )
-        ) else None
+        own = (bool(a.calibration) and not explicit_prefix) or (
+            bool(self.adapter) and cal is not None and cal.parent == self.adapter.path
+        )
+        cal_content = _cal_ext_content(self.cal, cal, own)
         # (and on another engine: the file's "engine", as basal-calibrate --keep-shipped checks it)
+        prefix_layout_mismatch = None
+        if (dual_prefix_explicit and raw_explicit_cal
+                and calibration_layout(raw_explicit_cal) != (self.prefix_layout or "canonical")):
+            prefix_layout_mismatch = (
+                f"it was fitted on the {calibration_layout(raw_explicit_cal)} layout, served with --dual-reading "
+                f"prefix ({self.prefix_layout or 'canonical'} layout)"
+            )
         self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=cal_content)
                              or engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
-                                                self.llama_graph, self.mlx_metal)) \
+                                                self.llama_graph, self.mlx_metal)
+                             or varloop_mismatch(self.cal, served_vl)
+                             or prefix_layout_mismatch) \
             if own and not a.no_calibration else None
         unvalidated = self.cal_unvalidated
         # both opt-in engines (LlamaGraph and MLX Metal) refuse a file they would apply unvalidated, as they report it
         # (calibration_warning_of, load_calibration)
-        if (self.llama_graph or self.mlx_metal) and unvalidated and not a.calibration \
-                and getattr(a, "strict_calibration", False):
+        if (self.llama_graph or self.mlx_metal) and unvalidated and (not a.calibration or explicit_prefix) and strict_cal:
             raise SystemExit(f"{cal}: {unvalidated} (--strict-calibration)")
         if self.cal_mismatch:
-            if getattr(a, "strict_calibration", False):
+            if strict_cal:
                 raise SystemExit(f"{cal}: {self.cal_mismatch} (--strict-calibration)")
             # its thresholds were certified on that model: kept for the temperatures only, as a file of other orders
             self.cal = {k: v for k, v in self.cal.items() if k not in UNVALIDATED_OUT}
@@ -3135,10 +3291,14 @@ class Server:
             print(f"basal: warning: {cal.name}: {self.cal_mismatch}; its thresholds were certified on that model "
                   "and engine, so they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
                   "(refit with basal-calibrate, or --strict-calibration to refuse such a file)", flush=True)
+        elif own and not a.no_calibration and strict_cal and served_vl is not None and self.cal and (
+                vl_why := varloop_mismatch(self.cal, served_vl, require_recorded=True)):
+            raise SystemExit(f"{cal}: {vl_why} (--strict-calibration)")
         elif own and not a.no_calibration and (note := matched_by_name(self.cal)):
             print(f"basal: warning: {cal.name}: {note}", flush=True)
         if unvalidated:
-            base_file = self.adapter and not a.calibration and cal.parent != self.adapter.path
+            base_file = self.adapter and (not a.calibration or explicit_prefix) and cal is not None \
+                and cal.parent != self.adapter.path
             print(f"basal: warning: {self.cal_unvalidated}; its answers are marked \"calibration\": \"unvalidated\" "
                   "and max_error defers (" + ("fit a file for the adapter with basal-calibrate --adapter and put it in "
                                               "the adapter directory)" if base_file else
@@ -3146,22 +3306,28 @@ class Server:
                                               "file's orders and layout)"), flush=True)
         # a file in the model's own folder fitted on another model (copied by basal-interpolate, or by hand): warned,
         # served as it is (--strict-calibration refuses it)
-        self.cal_foreign = foreign_calibration(self.cal, a.model, md, kind, content=cal_content) \
+        self.cal_foreign = (foreign_calibration(self.cal, a.model, md, kind, content=cal_content)
+                            or varloop_mismatch(self.cal, served_vl)) \
             if not own and not self.adapter and not a.no_calibration and self.cal else None
         # a dual model's file for its prefix reading (CALIBRATION[.<engine>].<layout>.json), in the model's own folder
         # too: the same check
-        prefix_content = ext_content if _is_external_calibration(self.cal_prefix, self.cal_prefix_file) else None
-        self.cal_prefix_foreign = foreign_calibration(self.cal_prefix, a.model, md, kind, content=prefix_content) \
-            if self.cal_prefix and not self.adapter else None
+        prefix_content = ext_content if (not explicit_prefix and _is_external_calibration(self.cal_prefix, self.cal_prefix_file)) else None
+        self.cal_prefix_foreign = (foreign_calibration(self.cal_prefix, a.model, md, kind, content=prefix_content)
+                                   or varloop_mismatch(self.cal_prefix, served_vl)) \
+            if not explicit_prefix and self.cal_prefix and not self.adapter else None
         for attr, f, why in (("cal", cal, self.cal_foreign),
                              ("cal_prefix", self.cal_prefix_file, self.cal_prefix_foreign)):
-            if not why:
-                continue
-            if getattr(a, "strict_calibration", False):
-                raise SystemExit(f"{f}: {why} (--strict-calibration)")
-            setattr(self, attr, {k: v for k, v in getattr(self, attr).items() if k not in UNVALIDATED_OUT})
-            setattr(self, attr + "_unvalidated", why)
-            print(f"basal: warning: {f.name}: {why}; automatic thresholds disabled for this reading", flush=True)
+            if why:
+                if strict_cal:
+                    raise SystemExit(f"{f}: {why} (--strict-calibration)")
+                setattr(self, attr, {k: v for k, v in getattr(self, attr).items() if k not in UNVALIDATED_OUT})
+                setattr(self, attr + "_unvalidated", why)
+                print(f"basal: warning: {f.name}: {why}; automatic thresholds disabled for this reading", flush=True)
+            elif (strict_cal and served_vl is not None and not self.adapter and getattr(self, attr)
+                  and not (attr == "cal" and own) and not (attr == "cal_prefix" and explicit_prefix)):
+                vl_why = varloop_mismatch(getattr(self, attr), served_vl, require_recorded=True)
+                if vl_why:
+                    raise SystemExit(f"{f}: {vl_why} (--strict-calibration)")
         self.temps = self.cal.get("temperature_per_prim", {})
         # --log-decisions (basal/decision_log.py: 0600, the serving configuration of every line, --log-requests) and the
         # audit sample of --review-sample
@@ -3171,7 +3337,7 @@ class Server:
         self.review_key = decision_log.secret(getattr(a, "review_secret", None)) if self.review_rate else None
         # the calibration file this server applies, hashed; none (null) without one: load_calibration reads nothing
         # with --no-calibration or when the file does not exist
-        applied = None if a.no_calibration or not Path(self.cal_file).exists() else self.cal_file
+        applied = None if a.no_calibration or self.cal_file is None or not Path(self.cal_file).exists() else self.cal_file
         dual = (self.dual_reading, self.cal_prefix_file) if getattr(self, "dual", False) else None  # (its prefix file)
         self.log_serving = decision_log.serving(
             self.name, self.revision, self.adapter.identity if self.adapter else None, self.mode_label or a.mode,
@@ -3341,7 +3507,8 @@ class Server:
         e.questions = {}
         for j in sorted(range(len(longest)), key=longest.__getitem__, reverse=True):
             if longest[j] > cap:
-                e.questions.setdefault(qs[branches[j][0]]["name"].split(tasks.SEP)[0], message(j))
+                q = qs[branches[j][0]]
+                e.questions.setdefault(q.get("client_name", q["name"]), message(j))
         raise e
 
     async def serve(self, body):
@@ -3388,14 +3555,18 @@ class Server:
         if not isinstance(want, bool):
             raise RequestError("trace must be true or false")
         rest = {k: v for k, v in body.items() if k != "trace"}
-        READING_CAL.set(None)
-        out = await (self.decide_each(rest) if "errors" in rest else self.decide(rest))
-        if want and isinstance(rest.get("questions"), dict):
-            from .trace import trace
-            cal = READING_CAL.get()  # (a media request's reading has no calibration: {}, not this server's text one)
-            out["trace"] = trace(rest["questions"], out["answers"], self.cal if cal is None else cal,
-                                 getattr(self, "think_cal", None))
-        return out
+        tok = READING_CAL.set([None])
+        try:
+            out = await (self.decide_each(rest) if "errors" in rest else self.decide(rest))
+            if want and isinstance(rest.get("questions"), dict):
+                from .trace import trace
+                cur = READING_CAL.get()  # (a media request's reading has no calibration: {}, not this server's text one)
+                cal = cur[0] if isinstance(cur, list) else cur
+                out["trace"] = trace(rest["questions"], out["answers"], self.cal if cal is None else cal,
+                                     getattr(self, "think_cal", None))
+            return out
+        finally:
+            READING_CAL.reset(tok)
 
     async def decide_each(self, body):
         """A request with "errors" (3.0): "request" (the default) decides it as without the field, so one invalid
@@ -3474,9 +3645,11 @@ class Server:
                 raise first  # (over --max-branches, or a state per question over --max-prompt-mb: as a whole)
             small = {k: v for k, v in rest.items() if k not in ("questions", "media", "images")}
             if rest.get("media") is not None or rest.get("images") is not None:
-                # The request's media passed its own checks above. An empty list stands for it, so that a question
-                # that does not take media (evidence, rank) fails on its own, as in a request without the others.
-                small["media"] = []
+                # The request's media passed its own checks above. A non-empty placeholder stands for it, so that a
+                # question that does not take media (evidence, rank) fails on its own, as in a request without the others.
+                kinds = getattr(self.backend, "media_kinds", None)
+                media_kind = next(iter(kinds)) if kinds else "image"
+                small["media"] = [{"type": media_kind, "data": ""}]
             # The request's own checks above read the state. A question that reads no text of it (not a task, not
             # rank) is checked over an empty state, which fails it exactly where the state does: walking the whole
             # state once per question held the event loop for seconds.
@@ -3619,12 +3792,25 @@ class Server:
         lang = body.get("lang")  # the prompt language when the text alone does not show it (a state that is only media)
         if lang is not None and lang not in ("pl", "en"):
             raise RequestError('lang must be "pl" or "en"')
+        img_items = None
         if body.get("images") is not None:  # the alias of vLLM's structured-diffusion example
             if body.get("media") is not None:
                 raise RequestError("give media or images, not both")
-            images_as_media(body["images"])
-        if body.get("media") is not None or body.get("images") is not None:
+            img_items = images_as_media(body["images"])
+        if body.get("media") is not None or img_items is not None:
             self.media_refused(body, pol)
+            items = body["media"] if body.get("media") is not None else img_items
+            if not isinstance(items, list) or not items:
+                raise RequestError('media must be a non-empty list of {"type": "image" | "audio", "data": "<base64>"}')
+            kinds = getattr(self.backend, "media_kinds", ())
+            for i, m in enumerate(items):
+                t = m.get("type") if isinstance(m, dict) else None
+                if t not in ("image", "audio"):
+                    raise RequestError(f'media {i}: type must be "image" or "audio"')
+                if kinds and t not in kinds:
+                    raise RequestError(f"media {i}: this model does not take {t} (it takes: {', '.join(kinds)})")
+                if not isinstance(m.get("data"), str):
+                    raise RequestError(f"media {i}: data must be a base64 string")
         if any(rank.is_rank(q) for q in body["questions"].values()):
             rank.admit(self, body)  # (its own requests are admitted as they are made)
             return body, None, None
@@ -4519,12 +4705,22 @@ class Server:
         m = self.media_of(body, pol) if body.get("media") is None else \
             await asyncio.get_running_loop().run_in_executor(self.prep_pool(), self.media_of, body, pol)
         qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), state_pl=state_pl)
+        if plans:
+            for q in qs:
+                head = q["name"].split(tasks.SEP, 1)[0]
+                if q["name"] not in orig["questions"] and head in plans:
+                    q["client_name"] = head
         rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
         self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
         for q in qs:  # (the fitted fallback thresholds of that reading's calibration)
             stored_fallback(self.cal_of(q) if m is None else {}, q)
-        if log:  # (not a task's second round, another request: the trace reads the client request's reading)
-            READING_CAL.set(self.cal_of(qs[0] if qs else None) if m is None else {})
+        if log and part is None:  # (not a task's second round or a rank sub-request: the trace reads the client's reading)
+            cal = self.cal_of(qs[0] if qs else None) if m is None else {}
+            box = READING_CAL.get()
+            if isinstance(box, list):
+                box[0] = cal
+            else:
+                READING_CAL.set(cal)
         big = self.check_prompts(qs) > PREP_INLINE  # (counted before any prompt is rendered)
         truncation, cut, lane, n_media = None, None, "main", 0
         if m is not None:  # media: one forward per prompt (eager) or one vLLM call per request; no queue or truncation
@@ -4560,13 +4756,26 @@ class Server:
         if plans:  # extract's spans need a second round of decisions
             r2 = tasks.second_round(out, orig, plans, self.option_cap())
             if r2 is not None:
-                out2 = await self.decide(r2, log=False)
+                try:
+                    out2 = await self.decide(r2, log=False)
+                except RequestError as e:
+                    if getattr(e, "questions", None):
+                        mapped = {}
+                        for k, msg in e.questions.items():
+                            head = k.split(tasks.SEP, 1)[0]
+                            mapped.setdefault(head if head in plans else k, msg)
+                        e.questions = mapped
+                    raise
                 a2 = out2["answers"]
                 for k in ("input_tokens", "output_tokens", "branches"):
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
                 if "think_questions" in out2["usage"]:
                     out["usage"]["think_questions"] = (
                         out["usage"].get("think_questions", 0) + out2["usage"]["think_questions"]
+                    )
+                if "reasoning_tokens" in out2["usage"]:
+                    out["usage"]["reasoning_tokens"] = (
+                        out["usage"].get("reasoning_tokens", 0) + out2["usage"]["reasoning_tokens"]
                     )
         decisions = {**out["answers"], **(a2 or {})}  # (the log's: before finish turns them into the task answers)
         if plans:  # the task answers from their decision answers
@@ -4743,9 +4952,12 @@ class Server:
                 break
             truncation = t
             langs = {q["name"]: q["lang"] for q in qs}
+            clients = {q["name"]: q["client_name"] for q in qs if "client_name" in q}
             qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), langs=langs)
             for q in qs:
                 q["lang"] = langs[q["name"]]  # the language of the whole state
+                if q["name"] in clients:
+                    q["client_name"] = clients[q["name"]]
             self.prepare(qs)
             for q in qs:
                 stored_fallback(self.cal_of(q), q)
@@ -4755,7 +4967,7 @@ class Server:
             e = RequestError("evidence is not available for a state truncated to the context (shorten the state)")
             # (each question that asks for evidence, by its name: "errors": "per_question" answers each with this
             # error and decides the others, as for a prompt over the context)
-            e.questions = {q["name"]: f"question {q['name']!r}: {e}" for q in qs
+            e.questions = {q.get("client_name", q["name"]): f"question {q['name']!r}: {e}" for q in qs
                            if body["questions"][q["name"]].get("evidence")}
             raise e
         self.check_context(qs, branches, longest)
@@ -4850,9 +5062,16 @@ class Server:
         has them (a request without either keeps the key of before 2.8); the "images" alias is keyed as the media items
         it stands for. The log's request_sha256, and with the id what the audit sample draws (decision_log.drawn)."""
         payload = [body.get("state"), body.get("questions")]
-        items = body.get("media") if body.get("media") is not None else \
-            images_as_media(body["images"]) if body.get("images") is not None else []
-        media = [hashlib.sha256(str(m.get("data", "") if isinstance(m, dict) else m).encode()).hexdigest()
+        if body.get("media") is not None:
+            items = body["media"] if isinstance(body["media"], list) else []
+        elif body.get("images") is not None:
+            try:
+                items = images_as_media(body["images"])
+            except RequestError:
+                items = []
+        else:
+            items = []
+        media = [hashlib.sha256(str(m.get("data", "") if isinstance(m, dict) else m).encode("utf-8", "surrogatepass")).hexdigest()
                  for m in items]
         if media or body.get("lang"):  # (a request without them keeps the key it always had)
             payload += [media, body.get("lang")]
@@ -6153,7 +6372,9 @@ def main():
         + (" compute bfloat16" if getattr(srv.backend, "compute", None) == "bfloat16" else "") \
         + (f" adapter {srv.adapter.name} ({srv.backend.adapter_modules} layers)" if srv.adapter else "") \
         + long_lane_note(srv) \
-        + (f" calibration {srv.cal_file if srv.adapter else Path(srv.cal_file).name}" if srv.cal else " uncalibrated")
+        + (f" calibration {srv.cal_file if srv.adapter else Path(srv.cal_file).name}" if srv.cal and srv.cal_file
+           else f" calibration {srv.cal_prefix_file if srv.adapter else Path(srv.cal_prefix_file).name}"
+           if getattr(srv, "cal_prefix", None) and getattr(srv, "cal_prefix_file", None) else " uncalibrated")
     # everything built so far (weights, graphs, compiled code) lives as long as the server: out of the garbage
     # collector's sight, so a full collection no longer walks it (up to 1.4 s each at the end of start-up on 4.5B, and
     # a 2.9 s stall of one request under nsys, 20 Oct)

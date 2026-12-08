@@ -75,7 +75,7 @@ SIGNATURE_FIELDS = (
     "fp8_scaling", "fp8_bf16_layers", "fp8_accum", "nvfp4_amax", "nvfp4_scope",
     "varloop_passes", "varloop_exit_tau", "varloop_contrast_omega", "varloop_options",
     # how a request is read
-    "prompt_format", "layout", "option_isolation", "soam", "dual_reading", "media", "context",
+    "prompt_format", "layout", "prefix_layout", "option_isolation", "soam", "dual_reading", "media", "context",
     "orders", "orders_auto", "reread", "early_exit", "early_exit_default", "exit_heads", "think",
     # the calibration
     "temperature_per_prim", "temperature_per_bucket", "calibration_sha256", "prefix_calibration_sha256",
@@ -183,8 +183,8 @@ def schema_hash(item):
 
 # signature fields added after files were written: a file without one was written by a server where it was this value
 # (llama_graph: "off" on graph modes before 3.0.1, else null; state_cache_match: incremental state matching;
-# varloop_passes / varloop_exit_tau: null before 3.0.3; varloop_contrast_omega / varloop_options: null before 3.0.5)
-_GRAPH_MODES = frozenset({"fast", "fast-nocompile", "fp8", "nvfp4", "int8"})
+# varloop_passes / varloop_exit_tau: null before 3.0.3; varloop_contrast_omega / varloop_options / prefix_layout: null before 3.0.5)
+_GRAPH_MODES = frozenset({"fast", "fast-nocompile", "fp8", "fp8 (experimental)", "nvfp4", "int8"})
 ADDED_FIELDS = {
     "state_cache_match": None,
     "llama_graph": None,
@@ -192,6 +192,7 @@ ADDED_FIELDS = {
     "varloop_exit_tau": None,
     "varloop_contrast_omega": None,
     "varloop_options": None,
+    "prefix_layout": None,
 }
 
 
@@ -199,7 +200,8 @@ def with_added_fields(sig):
     """A signature read from a file, with the fields added since (ADDED_FIELDS) filled where it lacks them, so an older
     file is compared field by field (and refused for the field that differs) instead of being an invalid file."""
     out = {**ADDED_FIELDS, **sig}
-    if "llama_graph" not in sig and sig.get("mode") in _GRAPH_MODES:
+    mode = sig.get("mode")
+    if "llama_graph" not in sig and isinstance(mode, str) and mode in _GRAPH_MODES:
         out["llama_graph"] = "off"
     return out
 

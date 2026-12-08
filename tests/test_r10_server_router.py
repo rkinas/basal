@@ -1108,7 +1108,7 @@ def test_idle_main_worker_waits_for_long_lane_exclusive_hold(one_request):
 def test_models_entry_exposes_dual_prefix_metadata_and_temperatures():
     srv = dr_server(2)
     plain_entry = server_mod.models_entry(srv, "eager")
-    assert "prefix_layout" not in plain_entry
+    assert plain_entry["prefix_layout"] is None
     assert "prefix_temperature_per_prim" not in plain_entry
     assert "prefix_temperature_per_bucket" not in plain_entry
 

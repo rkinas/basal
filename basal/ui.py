@@ -273,7 +273,17 @@ def facts(srv, a, mode):
         kind, quant, comp = MODES.get(mode, (None, None, False))
     b = srv.backend
     cal = getattr(srv, "cal_file", None)
-    fitted = (getattr(srv, "cal", None) or {}).get("fitted_on") or {}
+    cal_data = getattr(srv, "cal", None)
+    cal_prefix = getattr(srv, "cal_prefix_file", None)
+    if (cal is None or (not cal.exists() and not cal_data)) and cal_prefix is not None:
+        cal = cal_prefix
+        cal_data = getattr(srv, "cal_prefix", None)
+    elif not cal_data:
+        cal_data = getattr(srv, "cal_prefix", None)
+    fitted = (cal_data or {}).get("fitted_on") or {}
+    cal_warning = (getattr(srv, "cal_mismatch", None) or getattr(srv, "cal_prefix_mismatch", None)
+                   or getattr(srv, "cal_unvalidated", None) or getattr(srv, "cal_prefix_unvalidated", None)
+                   or getattr(srv, "cal_foreign", None) or getattr(srv, "cal_prefix_foreign", None))
     prep = getattr(srv, "prepared", None)
     ctx = getattr(srv, "context", None)
     out = [
@@ -281,8 +291,7 @@ def facts(srv, a, mode):
          "none (no file found)"],
         ["calibration fitted on", " @ ".join(str(fitted[k])[:12] if k == "revision" else str(fitted[k])
                                            for k in ("model", "revision") if fitted.get(k)) or None],
-        ["calibration warning", getattr(srv, "cal_mismatch", None) or getattr(srv, "cal_unvalidated", None)
-         or getattr(srv, "cal_foreign", None)],
+        ["calibration warning", cal_warning],
         ["prepared start-up", None if prep is None else
          f"loaded ({prep['inductor']} compiled kernels)" if isinstance(prep.get("inductor"), int) else "loaded"],
         ["engine", f"{type(b).__name__} ({kind})" if kind else type(b).__name__],

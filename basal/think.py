@@ -388,6 +388,7 @@ class ThinkServer(Server):
                     ans[k] = old[k]
             out["answers"][q["name"]] = ans
             out["usage"]["output_tokens"] = out["usage"].get("output_tokens", 0) + n
+            out["usage"]["reasoning_tokens"] = out["usage"].get("reasoning_tokens", 0) + n
             n_think += 1
         if failed:  # (one line per request: the vLLM server gone, an HTTP error)
             skip = server.UNCACHEABLE.get()

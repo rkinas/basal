@@ -96,6 +96,7 @@ Method (the one the shipped files were fitted with):
 """
 import argparse
 import asyncio
+import contextvars
 import datetime
 import hashlib
 import json
@@ -121,10 +122,11 @@ from .derive import (
 from .engine import resolve
 from .jsonl import JSONLError, finite, read_lines, write, write_json
 from .prompt import max_options, model_format, model_layout
-from .server import (ENGINE_FILES, MODES, QUESTION_TYPES, UNVALIDATED_OUT, Server, _text, add_engine_args, answer_set,
-                     calibration_file, calibration_name, certified, check_calibration, default_mode, engine_family, identity_mismatch,
-                     load_calibration, model_content_id, model_files_id, model_identity, model_weights_id, path_digest,
-                     refuse_lean_flex, temper, temperature, to_items, validate_baseline)
+from .server import (ENGINE_FILES, MODES, QUESTION_TYPES, UNVALIDATED_OUT, VARLOOP_CAL_FIELDS, Server, _server_varloop_point,
+                     _text, add_engine_args, answer_set, calibration_file, calibration_name, certified,
+                     check_calibration, default_mode, engine_family, identity_mismatch, load_calibration,
+                     model_content_id, model_files_id, model_identity, model_weights_id, path_digest, refuse_lean_flex,
+                     temper, temperature, to_items, validate_baseline, varloop_mismatch)
 from .sets import label_set_id
 from .sets import select as select_set
 from .textio import read_text
@@ -527,20 +529,58 @@ async def collect(decide, bodies, concurrency=32):
     return await asyncio.gather(*(one(b) for b in bodies))
 
 
-async def two_passes(srv, bodies, task_bodies, concurrency, settle):
+_OBSERVED_LAYOUT = contextvars.ContextVar("basal_cal_observed_layout", default=None)
+
+
+async def two_passes(srv, bodies, task_bodies, concurrency, settle, observed=None):
     """In process: the decision requests without calibration, then settle(responses) -> the calibration to serve, and
     the task requests served with it (their thresholds are certified on the answers as served). One event loop for
     both: the server's queue belongs to it."""
     worker = asyncio.get_running_loop().create_task(srv.worker())
+    orig_prepare = getattr(srv, "prepare", None)
+    had_own_prepare = "prepare" in getattr(srv, "__dict__", {})
+    wrap = observed is not None and callable(orig_prepare)
+    if wrap:
+        def _spy_prepare(qs, media=False):
+            orig_prepare(qs, media)
+            box = _OBSERVED_LAYOUT.get()
+            if box is not None and qs:
+                box.add(qs[0].get("layout") or getattr(srv, "layout", "canonical"))
+        srv.prepare = _spy_prepare
+
+    async def _run_batch(bs, kind_key):
+        if not bs:
+            return []
+        if not wrap:
+            return await collect(srv.decide, bs, concurrency)
+        rec = [None] * len(bs)
+        observed[kind_key] = rec
+
+        async def _call(pair):
+            idx, b = pair
+            box = set()
+            tok = _OBSERVED_LAYOUT.set(box)
+            try:
+                return await srv.decide(b)
+            finally:
+                _OBSERVED_LAYOUT.reset(tok)
+                rec[idx] = sorted(box)
+        return await collect(_call, list(enumerate(bs)), concurrency)
+
     try:
-        responses = await collect(srv.decide, bodies, concurrency) if bodies else []
+        responses = await _run_batch(bodies, "decisions")
         cal = settle(responses)
         if not task_bodies:
             return responses, []
         print(f"  task requests, served with the {'fitted' if bodies else 'kept'} calibration", file=sys.stderr)
         srv.cal, srv.temps = cal, cal.get("temperature_per_prim", {})
-        return responses, await collect(srv.decide, task_bodies, concurrency)
+        return responses, await _run_batch(task_bodies, "tasks")
     finally:
+        if wrap:
+            if had_own_prepare:
+                srv.prepare = orig_prepare
+            else:
+                srv.__dict__.pop("prepare", None)
         worker.cancel()
 
 
@@ -1684,7 +1724,8 @@ def content_for_file(kind, data, path, content):
 
 
 def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None, identity=None,
-             fmt=None, served=None, llama_graph=False, mlx_metal=False, content=None, weights=None, remote=None):
+             fmt=None, served=None, llama_graph=False, mlx_metal=False, content=None, weights=None, remote=None,
+             varloop=None):
     """The calibration to compare with and keep, as basal-serve would apply it with these option orders
     (server.load_calibration: the model's file for those orders when it ships one; a file fitted on other orders
     without its thresholds; with --adapter the adapter's file, else the model's without its thresholds) and, with
@@ -1716,6 +1757,10 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
         mismatch = remote_mismatch(data, *remote, content=cmp_content, weights=weights)  # (name, adapter, revision, files)
         if mismatch:
             why, data = f"{f.name}: {mismatch}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
+    if why is None and data:
+        vl_why = varloop_mismatch(data, varloop)
+        if vl_why:
+            why, data = f"{f.name}: {vl_why}", {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
     if why is None and adapter is None and identity is not None and identity[2] and not path and data:
         why = f"{f.name} belongs to the base model, read with --adapter {identity[2]}"
         data = {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}
@@ -2142,6 +2187,11 @@ def refit(a, targets, reference, reference_name):
                              content_for_file(head.get("kind"), baseline, base_file, head.get("model_content")),
                              head.get("model_weights"))) \
         if baseline else None
+    head_vl = {k: head.get(k) for k in VARLOOP_CAL_FIELDS} if head.get("varloop_passes") is not None else None
+    if baseline and not why and head_vl is not None:
+        vl_why = varloop_mismatch(baseline, head_vl)
+        if vl_why:
+            why = f"{base_file.name}: {vl_why}"
     if baseline and not why and not a.calibration and head.get("baseline_why"):
         why = head["baseline_why"]  # the run left out this file's thresholds (the base model's under --adapter)
     if why:  # basal-serve's rule, for the model, orders and layout the rows were read with
@@ -2171,6 +2221,9 @@ def refit(a, targets, reference, reference_name):
                             split="FIT 70% / CERT 30% by group", tool=f"basal-calibrate {__version__} (--from-rows)")
     cal["fitted_on"].update({k: head[k] for k in ("layout", "adapter", "revision", "model_files", "model_content",
                                                   "model_weights") if head.get(k) is not None})
+    if head_vl is not None:
+        for k in VARLOOP_CAL_FIELDS:
+            cal["fitted_on"][k] = head_vl[k]
     if report["kept"]:
         cal["fitted_on"].update(kept_shipped=report["kept"], kept_shipped_from=kept_from(base_file, baseline))
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
@@ -2419,6 +2472,30 @@ def check_no_blend(base, api_key, models_data=None):
         pass
 
 
+def _varloop_defaults(md, kind, has_adapter=False):
+    """Default VarLoop operating point (passes, exit_tau) for model directory `md`, or None if unavailable."""
+    if md is None:
+        return None
+    p = Path(md)
+    if not (p / "varloop.json").exists():
+        return None
+    try:
+        from . import varloop as vl
+        cfg = vl.load_varloop_config(p)
+    except Exception:  # noqa: BLE001
+        return None
+    default_tau = None
+    if not has_adapter and cfg.default_passes > 1:
+        if cfg.default_exit_tau is not None:
+            default_tau = cfg.default_exit_tau
+        elif (kind == "graph" and not getattr(cfg, "default_exit_tau_off", False)
+              and (p / vl.CORE_GATE_FILE).exists()):
+            from . import v6v7_ext as v67
+            if v67.has_v6v7_controller(p):
+                default_tau = 0.88
+    return {"varloop_passes": cfg.default_passes, "varloop_exit_tau": default_tau}
+
+
 def http_context(a):
     """--url: the running server (it must serve raw probabilities) and the calibration to compare with -> the engine
     context (base URL, mode, engine text, adapter identity, orders, kind, quant, preset, model, revision, model files,
@@ -2453,11 +2530,13 @@ def http_context(a):
     c.reread = entry.get("reread")  # its --reread settings (null: off; servers before 3.0: unknown)
     if str(c.mode or "").startswith("llamagraph"):
         c.kind = "graph"
-        c.quant = c.mode.split(".", 1)[1] if "." in c.mode else entry.get("quant")
+        raw_q = c.mode.split(".", 1)[1] if "." in c.mode else str(entry.get("quant") or "").split("+", 1)[0]
+        c.quant = raw_q if raw_q in QUANTS else None
     elif str(c.mode or "").startswith("mlx.metal"):
         c.kind = "mlx"
         parts = c.mode.split(".")
-        c.quant = parts[2] if len(parts) >= 3 else entry.get("quant")
+        raw_q = parts[2] if len(parts) >= 3 else str(entry.get("quant") or "").split("+", 1)[0]
+        c.quant = raw_q if raw_q in QUANTS else None
     else:  # the server's quantisation (its --quant, or the mode's: in process, a.quant or the mode's), the mode's for a
         # server that does not report it; a VarLoop tag after "+" is no quantisation of the file's name
         c.kind, c.quant = MODES.get(_base_cli_mode(c.mode), ("", None, False))[:2]
@@ -2517,6 +2596,9 @@ def http_context(a):
     c.prefix_layout = prefix_layout
     c.cli_layout = cli_layout
     c.explicit_layout = cli_layout is not None
+    c.varloop = ({k: entry.get(k) for k in VARLOOP_CAL_FIELDS}
+                 if entry.get("varloop_passes") is not None else None)
+    c.varloop_defaults = _varloop_defaults(md, c.kind, has_adapter=bool(c.adapter)) if c.varloop else None
     # the compared file is checked against the weights the server reports (its model_content and model_weights), with
     # or without --model; without --model the server's name stands in for the model (its --name, or the folder's name
     # with "+adapter"), which is no identity: the digests and the adapter decide (remote_mismatch)
@@ -2526,6 +2608,7 @@ def http_context(a):
         identity=identity, served=c.served, llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
         content=entry.get("model_content"), weights=entry.get("model_weights"),
         remote=(c.model, c.adapter, entry.get("revision"), entry.get("model_files")) if md is None else None,
+        varloop=c.varloop,
     )
     c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
     return c
@@ -2576,10 +2659,12 @@ def local_context(a):
     c.content = model_content_id(srv.md, srv.kind) or external_content_id(srv.md, srv.kind, getattr(a, "gguf", None))
     c.weights = model_weights_id(srv.md, srv.kind)
     c.adapter = srv.adapter.identity if srv.adapter else None
+    c.varloop = _server_varloop_point(getattr(srv, "backend", None), getattr(srv, "engine_fields", None))
+    c.varloop_defaults = _varloop_defaults(srv.md, srv.kind, has_adapter=bool(srv.adapter)) if c.varloop else None
     c._recompare = lambda layout: compared(
         srv.md, srv.kind, a.calibration, c.quant, c.orders, a.no_calibration, c.preset, layout, srv.adapter,
         identity=(c.model, c.revision, c.adapter), fmt=c.fmt, llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
-        content=c.content,
+        content=c.content, varloop=c.varloop,
     )
     c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
     c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
@@ -2591,11 +2676,48 @@ def local_context(a):
     return srv, c
 
 
-def _request_layout(body, served_layout, prefix_layout):
-    """The layout a dual server in --dual-reading auto uses for one request body."""
-    qs = body.get("questions") if isinstance(body, dict) else None
-    has_media = bool(body.get("media") or body.get("images")) if isinstance(body, dict) else False
-    return prefix_layout if (isinstance(qs, dict) and len(qs) > 1 and not has_media) else served_layout
+def _request_layout(body, served_layout, prefix_layout, dual_reading="auto", option_cap=None):
+    """The layout a dual server in --dual-reading auto or prefix uses for one request body, mirroring Server.prepare."""
+    if dual_reading not in ("auto", "prefix") or not prefix_layout or prefix_layout == served_layout:
+        return served_layout
+    if not isinstance(body, dict):
+        return served_layout
+    has_media = body.get("media") is not None or body.get("images") is not None
+    if has_media:
+        return served_layout
+    if not _text(body.get("state", "")):
+        return served_layout
+    if dual_reading == "prefix":
+        return prefix_layout
+    qs = body.get("questions")
+    if not isinstance(qs, dict):
+        return served_layout
+    n_qs = len(qs)
+    if any(task_types.is_task(q) for q in qs.values() if isinstance(q, dict)):
+        try:
+            expanded, _ = task_types.expand(body, option_cap or max_options(2))
+            n_qs = len(expanded["questions"])
+        except Exception:  # noqa: BLE001
+            pass
+    return prefix_layout if n_qs > 1 else served_layout
+
+
+def _mixed_dual_message(c, used):
+    served_layout = getattr(c, "served_layout", c.layout)
+    detail = f" ({', '.join(used)})" if used else ""
+    if getattr(c, "dual_reading", None) == "prefix":
+        return (
+            f"the server runs --dual-reading prefix ({c.prefix_layout!r}, falling back to {served_layout!r} "
+            f"for empty-state or media requests) and this input mixes both{detail}: a single calibration file "
+            "cannot certify mixed layouts; separate empty-state or media requests or serve with "
+            "--dual-reading two-way"
+        )
+    return (
+        f"the server runs --dual-reading auto ({served_layout!r} for 1-question requests, "
+        f"{c.prefix_layout!r} for multi-question requests) and this input mixes both{detail}: "
+        "a single calibration file cannot certify mixed layouts; start basal-serve with "
+        "--dual-reading two-way or --dual-reading prefix"
+    )
 
 
 def _save_rows_file(path, a, c, rows, n_requests, layout_override=None):
@@ -2610,6 +2732,10 @@ def _save_rows_file(path, a, c, rows, n_requests, layout_override=None):
         head["dual_reading"] = c.dual_reading
     if getattr(c, "prefix_layout", None):
         head["prefix_layout"] = c.prefix_layout
+    vl = getattr(c, "varloop", None)
+    if isinstance(vl, dict) and vl.get("varloop_passes") is not None:
+        for k in VARLOOP_CAL_FIELDS:
+            head[k] = vl.get(k)
     # whole or not at all; a readout without a probability (a NaN) is written as null, which --from-rows drops
     # with the same reason (it wrote the token NaN, which is not JSON)
     write(path, (finite(x) for x in [head] + rows))
@@ -2623,10 +2749,21 @@ def main(argv=None):
     if a.from_rows:
         return refit(a, targets, reference, reference_name)
     bodies, decisions, task_bodies, units, small = labelled(a, targets)
-    fitted, c, req_layouts = {}, None, None  # settle(): decision rows, file and report; c: engine context
+    fitted, c, req_layouts, task_layouts = {}, None, None, None  # settle(): decision rows, file and report; c: engine context
+    observed = {"decisions": None, "tasks": None}
+
+    def _merge_observed(layouts, obs):
+        if layouts is None or not obs:
+            return layouts
+        merged = list(layouts)
+        for i, seen in enumerate(obs):
+            if seen:
+                merged[i] = seen[0] if len(seen) == 1 else "mixed"
+        return merged
 
     def settle(responses):
         """The decision part: the fit on the decision questions, else the compared calibration kept as it is."""
+        nonlocal req_layouts
         expected_model = getattr(c, "served_name", None)
         for r in responses:
             why = _routed_response_reason(r, expected_model)
@@ -2640,23 +2777,19 @@ def main(argv=None):
         if decisions and not rows:
             raise SystemExit("no decisions to fit")
         n_answered = sum(not isinstance(r, Exception) for r in responses)
+        req_layouts = _merge_observed(req_layouts, observed["decisions"])
         if req_layouts is not None and rows:
             rows = [dict(r, layout=req_layouts[r["req"]]) for r in rows]
             used = sorted({r["layout"] for r in rows})
-            if len(used) > 1:
+            if len(used) > 1 or "mixed" in used:
                 if a.save_rows:
                     _save_rows_file(a.save_rows, a, c, rows, n_answered, layout_override="mixed")
-                raise SystemExit(
-                    f"the server runs --dual-reading auto ({c.served_layout!r} for 1-question requests, "
-                    f"{c.prefix_layout!r} for multi-question requests) and this input mixes both ({', '.join(used)}): "
-                    "a single calibration file cannot certify mixed layouts; start basal-serve with "
-                    "--dual-reading two-way or --dual-reading prefix"
-                )
+                raise SystemExit(_mixed_dual_message(c, [u for u in used if u != "mixed"]))
             actual = used[0]
             if getattr(c, "cli_layout", None) is not None and c.cli_layout != actual:
                 raise SystemExit(
-                    f"--layout {c.cli_layout} conflicts with the layout {actual!r} used by --dual-reading auto "
-                    "for these requests"
+                    f"--layout {c.cli_layout} conflicts with the layout {actual!r} used by --dual-reading "
+                    f"{c.dual_reading} for these requests"
                 )
             if actual != c.layout:
                 c.layout = a.layout = actual
@@ -2675,33 +2808,30 @@ def main(argv=None):
                       requests=n_answered)  # (answered: not per question)
         return cal
 
-    def check_auto_dual():
-        nonlocal req_layouts
-        if getattr(c, "dual_reading", None) != "auto" or not getattr(c, "prefix_layout", None):
+    def check_auto_dual(option_cap=None):
+        nonlocal req_layouts, task_layouts
+        if getattr(c, "dual_reading", None) not in ("auto", "prefix") or not getattr(c, "prefix_layout", None):
             return
         served_layout = getattr(c, "served_layout", c.layout)
-        if c.prefix_layout == served_layout or not bodies:
+        if c.prefix_layout == served_layout or (not bodies and not task_bodies):
             return
-        req_layouts = [_request_layout(b, served_layout, c.prefix_layout) for b in bodies]
-        used = sorted(set(req_layouts))
+        cap = option_cap or max_options(c.fmt)
+        req_layouts = [_request_layout(b, served_layout, c.prefix_layout, c.dual_reading, cap) for b in bodies]
+        task_layouts = [_request_layout(b, served_layout, c.prefix_layout, c.dual_reading, cap) for b in task_bodies]
+        used = sorted(set(req_layouts) | set(task_layouts))
         if len(used) == 1:
             actual = used[0]
             if getattr(c, "cli_layout", None) is not None and c.cli_layout != actual:
                 raise SystemExit(
-                    f"--layout {c.cli_layout} conflicts with the layout {actual!r} used by --dual-reading auto "
-                    "for these requests"
+                    f"--layout {c.cli_layout} conflicts with the layout {actual!r} used by --dual-reading "
+                    f"{c.dual_reading} for these requests"
                 )
             if actual != c.layout:
                 c.layout = a.layout = actual
                 if getattr(c, "_recompare", None):
                     c.baseline, c.base_file, c.base_why = c._recompare(actual)
-        elif not a.save_rows:
-            raise SystemExit(
-                f"the server runs --dual-reading auto ({served_layout!r} for 1-question requests, "
-                f"{c.prefix_layout!r} for multi-question requests) and this input mixes both: a single calibration "
-                "file cannot certify mixed layouts; start basal-serve with --dual-reading two-way or "
-                "--dual-reading prefix"
-            )
+        elif not (a.save_rows and bodies):
+            raise SystemExit(_mixed_dual_message(c, used))
 
     why = None if a.url else branch_refused(a.orders, getattr(a, "reread", None))  # (before the model loads)
     if why:
@@ -2716,8 +2846,32 @@ def main(argv=None):
         task_responses = []
     else:
         srv, c = local_context(a)
-        check_auto_dual()
-        _, task_responses = asyncio.run(two_passes(srv, bodies, task_bodies, a.concurrency, settle))
+        opt_cap = srv.option_cap() if hasattr(srv, "option_cap") and callable(srv.option_cap) else max_options(c.fmt)
+        check_auto_dual(opt_cap)
+        _, task_responses = asyncio.run(two_passes(srv, bodies, task_bodies, a.concurrency, settle, observed=observed))
+        task_layouts = _merge_observed(task_layouts, observed["tasks"])
+    if task_layouts is not None and task_responses:
+        surviving = {r["layout"] for r in fitted["rows"] if r.get("layout")}
+        for i, r in enumerate(task_responses):
+            if not isinstance(r, Exception) and i < len(task_layouts) and task_layouts[i]:
+                surviving.add(task_layouts[i])
+        if len(surviving) > 1 or "mixed" in surviving:
+            if a.save_rows and fitted["rows"]:
+                row_lays = {r.get("layout") for r in fitted["rows"]}
+                _save_rows_file(a.save_rows, a, c, fitted["rows"], fitted["requests"],
+                                layout_override="mixed" if len(row_lays) > 1 else None)
+            raise SystemExit(_mixed_dual_message(c, sorted(surviving - {"mixed"})))
+        if len(surviving) == 1:
+            actual = next(iter(surviving))
+            if getattr(c, "cli_layout", None) is not None and c.cli_layout != actual:
+                raise SystemExit(
+                    f"--layout {c.cli_layout} conflicts with the layout {actual!r} used by --dual-reading "
+                    f"{c.dual_reading} for these requests"
+                )
+            if actual != c.layout:
+                c.layout = a.layout = actual
+                if getattr(c, "_recompare", None):
+                    c.baseline, c.base_file, c.base_why = c._recompare(actual)
     finish(a, c, fitted, targets, small, len(bodies), units, len(task_bodies), task_responses)
 
 
@@ -2759,8 +2913,38 @@ def _serve_hint(a, c):
         else:
             parts.append(f"--orders {c.orders}")
     layout = getattr(c, "layout", None) or getattr(a, "layout", None)
+    dual_reading = getattr(c, "dual_reading", None)
+    prefix_layout = getattr(c, "prefix_layout", None)
+    if dual_reading == "two-way":
+        parts.append("--dual-reading two-way")
+    elif dual_reading == "prefix":
+        if prefix_layout and layout != prefix_layout:
+            parts.append("--dual-reading two-way")
+        else:
+            parts.append("--dual-reading prefix")
     if layout and (layout != "canonical" or getattr(c, "explicit_layout", False)):
         parts.append(f"--layout {layout}")
+    vl = getattr(c, "varloop", None)
+    if isinstance(vl, dict) and vl.get("varloop_passes") is not None:
+        vl_def = getattr(c, "varloop_defaults", None) or {}
+        if getattr(a, "varloop_auto", "auto") == "off" or (
+                isinstance(vl.get("varloop_options"), dict) and vl["varloop_options"].get("auto") == "off"):
+            parts.append("--varloop-auto off")
+        passes = vl["varloop_passes"]
+        if getattr(a, "varloop_passes", None) is not None or (
+                "varloop_passes" in vl_def and passes != vl_def["varloop_passes"]) or "varloop_passes" not in vl_def:
+            parts.append(f"--varloop-passes {passes}")
+        tau = vl.get("varloop_exit_tau")
+        def_tau = vl_def.get("varloop_exit_tau")
+        if getattr(a, "varloop_exit_tau", None) == "off" or (
+                tau is None and def_tau is not None and getattr(a, "varloop_auto", "auto") != "off"):
+            parts.append("--varloop-exit-tau off")
+        elif tau is not None and (getattr(a, "varloop_exit_tau", None) is not None
+                                  or "varloop_exit_tau" not in vl_def or tau != def_tau):
+            parts.append(f"--varloop-exit-tau {float(tau):g}")
+        omega = vl.get("varloop_contrast_omega")
+        if omega is not None and float(omega) > 0.0:
+            parts.append(f"--varloop-contrast-omega {float(omega):g}")
     if getattr(a, "adapter", None):
         parts.append(f"--adapter {a.adapter}")
     parts.append(f"--calibration {a.out}")
@@ -2824,6 +3008,10 @@ def finish(a, c, fitted, targets, small, n_bodies, units, n_task_bodies, task_re
         cal["fitted_on"]["layout"] = layout
     else:
         cal.pop("layout", None)
+    vl = getattr(c, "varloop", None)
+    if isinstance(vl, dict) and vl.get("varloop_passes") is not None:
+        for k in VARLOOP_CAL_FIELDS:
+            cal["fitted_on"][k] = vl.get(k)
     cal["certified_on"] = "CERT split of fitted_on.data (30% by group)"
     cal["baseline"] = (str(a.calibration or f"{a.model}/{c.base_file.name}") if c.baseline else "none") + \
         (f" ({c.baseline['source_tag']})" if c.baseline.get("source_tag") else "")

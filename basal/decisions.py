@@ -145,10 +145,20 @@ def to_decision(out, specs):
             answers.append({"type": "score", "name": name, "score": a["score"], "confidence": a["confidence"],
                             "probabilities": [{"label": lab, "probability": p[str(k)], "value": k}
                                               for k, lab in enumerate(extra)]})
-    n = int(out.get("usage", {}).get("input_tokens", 0))
+    usage = out.get("usage") or {}
+    n = int(usage.get("input_tokens", 0))
+    out_tok = int(usage.get("output_tokens", 0))
+    if "reasoning_tokens" in usage:
+        reason_tok = int(usage.get("reasoning_tokens", 0))
+    elif usage.get("think_questions"):
+        reason_tok = out_tok
+    else:
+        reason_tok = sum(int((a.get("think") or {}).get("tokens", 0))
+                         for a in (out.get("answers") or {}).values() if isinstance(a, dict))
     return {"model": out.get("model"), "answers": answers,
             "usage": {"input_tokens": n, "input_tokens_details": {"cache_write_tokens": 0, "cached_tokens": 0},
-                      "output_tokens": 0, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": n}}
+                      "output_tokens": out_tok, "output_tokens_details": {"reasoning_tokens": reason_tok},
+                      "total_tokens": n + out_tok}}
 
 
 def error_body(e, status):
