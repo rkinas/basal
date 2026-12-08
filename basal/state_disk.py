@@ -179,6 +179,14 @@ def private_dir(name, dir_fd=None, label=None):
     return fd
 
 
+def _ancestor_check_target(base):
+    """DIR, or the first missing part above it, so check_ancestors() inspects every existing ancestor."""
+    top = base
+    while not os.path.lexists(top.parent) and top.parent != top:
+        top = top.parent
+    return top
+
+
 def preflight(root):
     """The checks of DIR that need no model, made before a server loads one (basal-serve): ValueError (what to fix,
     one line) for a DIR under a directory all users can write without the sticky bit, or a DIR there already that is a
@@ -187,10 +195,9 @@ def preflight(root):
     if not supported():
         raise ValueError(POSIX)
     base = resolved_dir(root)
-    top = base  # (DIR, or the first part of it that does not exist yet: the directories above it are checked)
-    while not os.path.lexists(top.parent) and top.parent != top:
-        top = top.parent
-    check_ancestors(top)
+    if not base.name:
+        raise ValueError(f"--state-cache-dir: {base} cannot be the filesystem root")
+    check_ancestors(_ancestor_check_target(base))
     if os.path.lexists(base):
         parent = os.open(os.path.realpath(base.parent), DIR_FLAGS)
         try:
@@ -335,13 +342,20 @@ class DiskTier:
         if not supported():  # (basal-serve refuses it before loading the model: state_disk_supported)
             raise ValueError(POSIX)
         base = resolved_dir(root)
+        if not base.name:
+            raise ValueError(f"--state-cache-dir: {base} cannot be the filesystem root")
+        warnings = check_ancestors(_ancestor_check_target(base))
+        raced = False
         for d in reversed([p for p in base.parents if not p.exists()]):  # (made 0700, whatever the umask)
             try:
                 os.mkdir(d, 0o700)
             except FileExistsError:
-                pass
-        for line in [] if quiet else check_ancestors(base):  # (quiet: a later attempt, the warnings printed once)
-            print(line, file=sys.stderr, flush=True)
+                raced = True
+        if raced:
+            warnings = check_ancestors(base)
+        if not quiet:  # (quiet: a later attempt, the warnings printed once)
+            for line in warnings:
+                print(line, file=sys.stderr, flush=True)
         self.fds = []  # every descriptor this tier holds, closed by close() or a failed start
         self._closed_done = False
         try:

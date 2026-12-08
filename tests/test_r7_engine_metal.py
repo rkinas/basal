@@ -93,13 +93,16 @@ def test_add_rmsnorm_fp16_with_fp32_inputs_matches_mlx_promotion():
     assert h0_out.shape == (0, D) and h0_out.dtype == mx.float32
     assert x0_out.shape == (0, D) and x0_out.dtype == mx.float32
 
-    # Control: pure FP16 and BF16+FP32 keep their original dtypes.
+    # Control: pure FP16 stays FP16; BF16 residual with FP32 norm weight promotes x_norm to FP32 like MLX.
     h_p16, x_p16 = mk.add_rmsnorm(h16, r16, w16, eps)
     assert h_p16.dtype == mx.float16 and x_p16.dtype == mx.float16
     h_bf16 = mx.full((2, D), 1.0, dtype=mx.bfloat16)
     r_bf16 = mx.full((2, D), 0.5, dtype=mx.bfloat16)
     h_b, x_b = mk.add_rmsnorm(h_bf16, r_bf16, w32_big, eps)
-    assert h_b.dtype == mx.bfloat16 and x_b.dtype == mx.bfloat16
+    ref_x_b = mx.fast.rms_norm(h_bf16 + r_bf16, w32_big, eps)
+    mx.eval(h_b, x_b, ref_x_b)
+    assert h_b.dtype == mx.bfloat16 and x_b.dtype == mx.float32
+    np.testing.assert_allclose(np.array(x_b), np.array(ref_x_b), rtol=1e-5, atol=1e-2)
 
 
 def _build_fp16_mixed_llama(path: Path, case: str):

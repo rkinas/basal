@@ -349,7 +349,7 @@ def test_r4_mtl_02__layer_kernels_validate_shapes():
 
 
 def test_r4_mtl_03__metal_mixed_dtype_rmsnorm_keeps_layer0_consistent():
-    """bf16 embeddings + fp32 norm weights keep Layer 0 activations/KV in bf16 matching Layers 1..N-1."""
+    """bf16 embeddings + fp32 norm weights promote all layers and readout to fp32, matching mlx-lm and MLXForward."""
     m = _mlx_llama(H=4, Hkv=2, D=64, layers=2, dtype=mx.bfloat16)
     for layer in m.model.layers:
         layer.input_layernorm.weight = layer.input_layernorm.weight.astype(mx.float32)
@@ -357,19 +357,36 @@ def test_r4_mtl_03__metal_mixed_dtype_rmsnorm_keeps_layer0_consistent():
     m.model.norm.weight = m.model.norm.weight.astype(mx.float32)
     mx.eval(m.parameters())
 
-    fwd = MLXMetalForward.build(m)
     prefix_ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    sfx_ids = mx.array([[7, 8, 9, 10]])
+    full_ids = mx.concatenate([prefix_ids, sfx_ids], axis=1)
+
+    # Reference: mlx-lm and MLXForward both promote mixed bf16 + fp32 norm weights to float32 across all layers.
+    ref_lm = m.model(full_ids)[:, -1:, :]
+    ref_fwd = MLXForward(m, merge=False)
+    ref_kv = ref_fwd.prefix(prefix_ids)
+    ref_out = ref_fwd.hidden(sfx_ids, mx.array([[3]]), past=ref_kv)
+    mx.eval(ref_lm, ref_kv, ref_out)
+    assert ref_lm.dtype == mx.float32
+    assert ref_kv[0][0].dtype == mx.float32
+    assert ref_kv[1][0].dtype == mx.float32
+    assert ref_out.dtype == mx.float32
+
+    fwd = MLXMetalForward.build(m)
     kv = fwd.prefix(prefix_ids)
     mx.eval(kv)
-    assert kv[0][0].dtype == mx.bfloat16, f"Layer 0 KV promoted to {kv[0][0].dtype}"
-    assert kv[1][0].dtype == mx.bfloat16
+    assert kv[0][0].dtype == mx.float32, f"Layer 0 KV dtype {kv[0][0].dtype} != float32"
+    assert kv[1][0].dtype == mx.float32, f"Layer 1 KV dtype {kv[1][0].dtype} != float32"
 
-    # Continuing from cached prefix must also succeed without dtype mismatch.
-    sfx_ids = mx.array([[7, 8, 9, 10]])
+    # Continuing from cached prefix must promote consistently and closely agree with MLXForward / mlx-lm.
     out = fwd.hidden(sfx_ids, mx.array([[3]]), past=kv)
     mx.eval(out)
-    assert out.dtype == mx.bfloat16
-    assert mx.all(mx.isfinite(out.astype(mx.float32))).item()
+    assert out.dtype == mx.float32
+    assert mx.all(mx.isfinite(out)).item()
+    np.testing.assert_allclose(np.array(kv[0][0]), np.array(ref_kv[0][0]), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.array(kv[1][0]), np.array(ref_kv[1][0]), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.array(out), np.array(ref_out), rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(np.array(out), np.array(ref_lm), rtol=1e-4, atol=1e-4)
 
 
 def test_r4_mtl_03__mlx_forward_merge_uses_promoted_dtype(monkeypatch):

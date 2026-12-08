@@ -271,6 +271,7 @@ class VarLoopConfig:
     arch: str = "llama"
     base: str = ""
     default_exit_tau: float | None = None
+    default_exit_tau_off: bool = False
 
     @property
     def n_core(self) -> int:
@@ -315,7 +316,9 @@ class VarLoopConfig:
             raise ValueError(f"{VARLOOP_CONFIG_FILE}: rms_eps must be a finite number > 0, got {eps!r}")
         fields["rms_eps"] = float(eps)
         raw_tau = d.get("default_exit_tau")
-        if raw_tau is None or (isinstance(raw_tau, str) and raw_tau.strip().lower() == "off"):
+        tau_off = isinstance(raw_tau, str) and raw_tau.strip().lower() == "off"
+        fields["default_exit_tau_off"] = tau_off
+        if raw_tau is None or tau_off:
             fields["default_exit_tau"] = None
         elif (isinstance(raw_tau, bool) or not isinstance(raw_tau, (int, float))
               or not (math.isfinite(raw_tau) and 0.0 <= raw_tau <= 1.0)):
@@ -714,6 +717,10 @@ class VarLoopForward:
                 raise ValueError("VarLoop does not support Gemma 4 cross-layer KV sharing (num_kv_shared_layers > 0)")
             if getattr(self.tcfg, "hidden_size_per_layer_input", 0):
                 raise ValueError("VarLoop does not support Gemma 4 per-layer embeddings")
+        self._gemma4_tanh_gelu = (
+            not self.is_gemma4
+            or getattr(self.tcfg, "hidden_activation", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
+        )
 
         self.num_passes = self.cfg.default_passes if num_passes is None else int(num_passes)
         if not 1 <= self.num_passes <= self.cfg.max_passes:
@@ -825,6 +832,33 @@ class VarLoopForward:
                 return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale)
         return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, scale=scale, enable_gqa=True)
 
+    def _moe_forward(self, layer, x_in: torch.Tensor, top_k_index: torch.Tensor,
+                     top_k_weights: torch.Tensor) -> torch.Tensor:
+        if self._gemma4_tanh_gelu:
+            return vk.grouped_moe_forward(
+                x_in, top_k_index, top_k_weights,
+                layer.experts.gate_up_proj, layer.experts.down_proj)
+        act_fn = layer.experts.act_fn
+        M = x_in.shape[0]
+        if M == 0:
+            return torch.zeros_like(x_in)
+        out = torch.zeros_like(x_in)
+        K = top_k_index.shape[1]
+        flat_e = top_k_index.reshape(-1)
+        flat_w = top_k_weights.reshape(-1)
+        tok_ids = torch.arange(M, device=x_in.device).repeat_interleave(K)
+        for e in torch.unique(flat_e):
+            ei = int(e.item())
+            sel = flat_e == e
+            t_idx = tok_ids[sel]
+            w_sel = flat_w[sel]
+            gu = F.linear(x_in.index_select(0, t_idx), layer.experts.gate_up_proj[ei])
+            g, u = gu.chunk(2, dim=-1)
+            mid = act_fn(g) * u
+            ye = F.linear(mid, layer.experts.down_proj[ei]) * w_sel[:, None]
+            out.index_copy_(0, t_idx, out.index_select(0, t_idx) + ye.to(out.dtype))
+        return out
+
     def _run_layer(self, phys_idx: int, logical_idx: int, h: torch.Tensor, rope_ctx, masks: dict,
                    kv_in: dict | None, grp: torch.Tensor | None, kv_out: dict | None,
                    core_j: int | None = None, v2_hat: torch.Tensor | None = None,
@@ -911,9 +945,7 @@ class VarLoopForward:
                 if has_moe:
                     h1 = layer.post_feedforward_layernorm_1(ff_out)
                     _, top_k_weights, top_k_index = layer.router(x_ff.reshape(-1, D))
-                    h2 = vk.grouped_moe_forward(
-                        h_ff2.reshape(-1, D), top_k_index, top_k_weights,
-                        layer.experts.gate_up_proj, layer.experts.down_proj)
+                    h2 = self._moe_forward(layer, h_ff2.reshape(-1, D), top_k_index, top_k_weights)
                     ff_out = h1 + layer.post_feedforward_layernorm_2(h2.reshape_as(x_ff))
             else:
                 ff_out = layer.mlp(layer.pre_feedforward_layernorm(h))
@@ -921,9 +953,7 @@ class VarLoopForward:
                     h1 = layer.post_feedforward_layernorm_1(ff_out)
                     x_flat = h.reshape(-1, D)
                     _, top_k_weights, top_k_index = layer.router(x_flat)
-                    h2 = vk.grouped_moe_forward(
-                        layer.pre_feedforward_layernorm_2(x_flat), top_k_index, top_k_weights,
-                        layer.experts.gate_up_proj, layer.experts.down_proj)
+                    h2 = self._moe_forward(layer, layer.pre_feedforward_layernorm_2(x_flat), top_k_index, top_k_weights)
                     ff_out = h1 + layer.post_feedforward_layernorm_2(h2.reshape_as(h))
 
             h = (residual + layer.post_feedforward_layernorm(ff_out)) * layer.layer_scalar

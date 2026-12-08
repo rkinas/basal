@@ -35,8 +35,8 @@ STATIC_ROPES = (nn.RoPE, Llama3RoPE)
 
 
 def _is_fp32_proj(raw: mx.array, bias: mx.array | None) -> bool:
-    """Whether a projection + fused bias runs in float32 (including fp16 matmul promoted by an fp32 bias)."""
-    return raw.dtype == mx.float32 or (raw.dtype == mx.float16 and bias is not None and bias.dtype == mx.float32)
+    """Whether a projection + fused bias runs in float32 (including mixed-dtype promotion to float32)."""
+    return raw.dtype == mx.float32 or (bias is not None and mx.result_type(raw.dtype, bias.dtype) == mx.float32)
 
 
 def _align_qkv(*ts: mx.array):
@@ -237,13 +237,10 @@ class MLXMetalForward:
                 f"gate/up={'merged' if gu_ok else 'sep'})")
 
     def _first_norm(self, h: mx.array) -> mx.array:
-        """Layer 0 input RMSNorm: preserve fp32 promotion when fp16 embeddings meet fp32 norm weights so large
-        finite norm outputs do not overflow fp16 before Q/K/V projections; cast back for other dtypes (e.g. bf16)."""
+        """Layer 0 input RMSNorm using MLX's standard dtype promotion (`mx.result_type(h.dtype, ly0.in_w.dtype)`),
+        matching `mlx-lm`, `MLXForward`, and `mk.add_rmsnorm` on layers `1..N-1`."""
         ly0 = self.layers[0]
-        x = mx.fast.rms_norm(h, ly0.in_w, ly0.in_eps)
-        if h.dtype != mx.float16:
-            x = x.astype(h.dtype)
-        return x
+        return mx.fast.rms_norm(h, ly0.in_w, ly0.in_eps)
 
     # ---- Path 1: Prefix KV computation (for 2-pass SOAM & StateCache) -------------------------
 

@@ -5570,17 +5570,27 @@ def _qwen35_interval(cfg):
 
 def mlx_config_overrides(cfg):
     """transformers 5 writes the rotary settings as `rope_parameters`; mlx-lm reads `rope_theta` / `rope_scaling` only
-    (without this override it silently uses rope_theta = 10000). Gemma 4 (basal-omni): transformers 5 writes the global
-    layers' head size (and KV heads) in `per_layer_config`; mlx-lm reads `global_head_dim` /
-    `num_global_key_value_heads` only (without, it assumes 512). Qwen3.5 (basal-omni-pico): transformers writes the
-    text-only decoder as model_type `qwen3_5_text`, which mlx-lm does not know; its `qwen3_5` reads a config without
-    `text_config` as that decoder, and transformers omits `full_attention_interval` when `layer_types` is written.
-    A multimodal config gets its `text_config` back whole."""
+    (without this override it silently uses rope_theta = 10000). HF Llama / Mistral / Qwen2 configs default
+    `tie_word_embeddings` to False while mlx-lm defaults it to True, and HF LlamaForCausalLM ignores `layer_types` /
+    `sliding_window` while mlx-lm honors them. Gemma 4 (basal-omni): transformers 5 writes the global layers' head size
+    (and KV heads) in `per_layer_config`; mlx-lm reads `global_head_dim` / `num_global_key_value_heads` only (without,
+    it assumes 512). Qwen3.5 (basal-omni-pico): transformers writes the text-only decoder as model_type `qwen3_5_text`,
+    which mlx-lm does not know; its `qwen3_5` reads a config without `text_config` as that decoder, and transformers
+    omits `full_attention_interval` when `layer_types` is written. A multimodal config gets its `text_config` back
+    whole."""
     if isinstance(cfg.get("text_config"), dict):
         t = mlx_config_overrides(cfg["text_config"])
         return {"text_config": {**cfg["text_config"], **t}} if t else {}
     rp = cfg.get("rope_parameters") or {}
-    out = {"model_type": "qwen3_5"} if cfg.get("model_type") == "qwen3_5_text" else {}
+    mt = cfg.get("model_type")
+    out = {"model_type": "qwen3_5"} if mt == "qwen3_5_text" else {}
+    if mt in ("llama", "mistral", "qwen2") and "tie_word_embeddings" not in cfg:
+        out["tie_word_embeddings"] = False
+    if mt == "llama":
+        if cfg.get("layer_types") is not None:
+            out["layer_types"] = None
+        if cfg.get("sliding_window") is not None:
+            out["sliding_window"] = None
     k, err = _qwen35_interval(cfg)
     if err is not None:
         raise Refused(err)
@@ -5847,6 +5857,7 @@ class MLXBackend(Capable):
             # a value already set stays
             os.environ.setdefault("MLX_ENABLE_TF32", "0")
         import mlx.core as mx
+        from mlx.utils import tree_flatten, tree_unflatten
         from mlx_lm.utils import load_model
         self.mx = mx
         cfg = json.loads((md / "config.json").read_text(encoding="utf-8"))
@@ -5872,13 +5883,23 @@ class MLXBackend(Capable):
         self.softcap = getattr(self.lm.args, "final_logit_softcapping", None)
         self.quantization = self.config.get("quantization")
         if what:
-            self._exact_norms(md)
             # Qwen3.5 computes in float32, its bf16 weights upcast here: with bf16 activations the 0.8B pico's readouts
             # moved with the rounding (17,000 held-out readouts against CUDA eager fp32: top-1 99.33%, 8 flips at a margin
-            # >= 0.05; CUDA's own bf16 path 99.48%, 3); --mlx-compute bf16 (opt-in) keeps bf16
-            if compute != "bf16":
+            # >= 0.05; CUDA's own bf16 path 99.48%, 3); --mlx-compute bf16 (opt-in) casts non-protected weights to bf16
+            # while preserving float32 Gated DeltaNet state/norm parameters (A_log, dt_bias, linear_attn.norm.weight)
+            # and exact (1 + w) RMSNorm weights (rounded back to the input dtype on call).
+            if compute == "bf16":
+                keep_fp32 = (".A_log", ".dt_bias", ".linear_attn.norm.weight")
+                self.model.update(tree_unflatten([
+                    (k, v if not mx.issubdtype(v.dtype, mx.floating) or v.dtype == mx.bfloat16
+                     or (v.dtype == mx.float32 and k.endswith(keep_fp32)) else v.astype(mx.bfloat16))
+                    for k, v in tree_flatten(self.model.parameters())
+                ]))
+                self._exact_norms(md)
+            else:
+                self._exact_norms(md)
                 self.model.set_dtype(mx.float32)
-                mx.eval(self.model.parameters())
+            mx.eval(self.model.parameters())
         self.compute = "bfloat16" if compute == "bf16" else "float32" if what else None
         if quant:
             if self.quantization:
@@ -5892,7 +5913,6 @@ class MLXBackend(Capable):
         # keep the weights resident (wired: under memory pressure macOS would page them out and every forward would
         # wait for them) and the buffer cache small (by default it grows towards the whole working set, one entry per
         # new shape, and on a 16-24 GB Mac pushes everything else into swap)
-        from mlx.utils import tree_flatten
         weights = sum(v.nbytes for _, v in tree_flatten(self.model.parameters()))
         if mx.metal.is_available():
             rec = mx.device_info().get("max_recommended_working_set_size", weights)

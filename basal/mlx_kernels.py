@@ -112,25 +112,24 @@ def add_rmsnorm(h: mx.array, r: mx.array, w: mx.array, eps: float, bias: mx.arra
         raise ValueError(f"add_rmsnorm: weight size {w.size} does not match D={D}")
     if bias is not None and bias.size != D:
         raise ValueError(f"add_rmsnorm: bias size {bias.size} does not match D={D}")
-    if h.dtype == mx.float16 and (
-        r.dtype == mx.float32
-        or w.dtype == mx.float32
-        or (bias is not None and bias.dtype == mx.float32)
-    ):
-        # Preserve MLX's standard fp16+fp32 promotion so fp32 residuals, biases, or norm weights
-        # do not narrow back to fp16 and overflow (> 65504 -> inf -> NaN).
+    r_dt = mx.result_type(r.dtype, bias.dtype) if bias is not None else r.dtype
+    h_dt = mx.result_type(h.dtype, r_dt)
+    x_dt = mx.result_type(h_dt, w.dtype)
+    rows = h.size // D
+    if rows == 0:
+        return mx.zeros(shape, dtype=h_dt), mx.zeros(shape, dtype=x_dt)
+    if h_dt != h.dtype or x_dt != h.dtype or r_dt != h.dtype:
+        # Preserve MLX's standard mixed-dtype promotion (e.g. fp16+bf16, bf16+fp32, fp16+fp32)
+        # so residuals, biases, or norm weights do not narrow back and overflow or lose precision.
         r_add = r + bias.reshape(D) if bias is not None else r
         h_out = h + r_add
         x_norm = mx.fast.rms_norm(h_out, w.reshape(D), float(eps))
         return h_out, x_norm
-    rows = h.size // D
-    if rows == 0:
-        return mx.zeros(shape, dtype=h.dtype), mx.zeros(shape, dtype=h.dtype)
     h2 = h.reshape(rows, D)
     r2 = r.reshape(rows, D)
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(h.dtype)
-    rb_dt = mx.result_type(r.dtype, bias.dtype) if has_bias else mx.float32
+    rb_dt = r_dt if has_bias else mx.float32
     h_out, x_norm = _add_rmsnorm_kernel()(
         inputs=[h2, r2, b, w, _eps_scalar(float(eps))],
         template=[("T", h.dtype), ("RB_T", rb_dt), ("HAS_BIAS", int(has_bias))],
@@ -184,13 +183,13 @@ def swiglu(gu: mx.array, bias: mx.array | None = None) -> mx.array:
     if bias is not None and bias.size != 2 * I:
         raise ValueError(f"swiglu: bias size {bias.size} does not match 2*I={2 * I}")
     rows = gu.size // (2 * I)
-    out_dt = mx.float32 if gu.dtype == mx.float16 and bias is not None and bias.dtype == mx.float32 else gu.dtype
+    has_bias = bias is not None
+    rb_dt = mx.result_type(gu.dtype, bias.dtype) if has_bias else gu.dtype
+    out_dt = rb_dt
     if rows == 0:
         return mx.zeros((*shape[:-1], I), dtype=out_dt)
     tg = 256
-    has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(gu.dtype)
-    rb_dt = mx.result_type(gu.dtype, bias.dtype) if has_bias else gu.dtype
     (out,) = _swiglu_kernel()(
         inputs=[gu.reshape(rows, 2 * I), b],
         template=[("T", out_dt), ("RB_T", rb_dt), ("HAS_BIAS", int(has_bias))],
@@ -242,24 +241,15 @@ def swiglu_sep(g: mx.array, u: mx.array, g_bias: mx.array | None = None, u_bias:
     if u_bias is not None and u_bias.size != I:
         raise ValueError(f"swiglu_sep: u_bias size {u_bias.size} does not match I={I}")
     rows = g.size // I
-    out_dt = (
-        mx.float32
-        if g.dtype == mx.float16
-        and (
-            u.dtype == mx.float32
-            or (g_bias is not None and g_bias.dtype == mx.float32)
-            or (u_bias is not None and u_bias.dtype == mx.float32)
-        )
-        else g.dtype
-    )
+    g_dt = mx.result_type(g.dtype, g_bias.dtype) if g_bias is not None else g.dtype
+    u_dt = mx.result_type(u.dtype, u_bias.dtype) if u_bias is not None else u.dtype
+    out_dt = mx.result_type(g_dt, u_dt)
     if rows == 0:
         return mx.zeros(shape, dtype=out_dt)
     tg = 256
     # Each bias is added on its own: a gate bias without an up bias (or the reverse) is not dropped.
     gb = g_bias if g_bias is not None else _dummy_bias(g.dtype)
     ub = u_bias if u_bias is not None else _dummy_bias(u.dtype)
-    g_dt = mx.result_type(g.dtype, g_bias.dtype) if g_bias is not None else g.dtype
-    u_dt = mx.result_type(u.dtype, u_bias.dtype) if u_bias is not None else u.dtype
     (out,) = _swiglu_sep_kernel()(
         inputs=[g.reshape(rows, I), u.reshape(rows, I), gb, ub],
         template=[
@@ -490,7 +480,7 @@ def qkv_rope(
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(qkv.dtype)
     rb_dt = mx.result_type(qkv.dtype, bias.dtype) if has_bias else qkv.dtype
-    out_dt = mx.float32 if qkv.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else qkv.dtype
+    out_dt = rb_dt
     shapes = [(1, H, T, D), (1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, H, D), (T, Hkv, D), (T, Hkv, D)]
     q, k, v = _qkv_rope_kernel()(
         inputs=[qkv, b, pos.astype(mx.int32), inv_freq],
@@ -532,7 +522,7 @@ def kv_rope(
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(kv.dtype)
     rb_dt = mx.result_type(kv.dtype, bias.dtype) if has_bias else kv.dtype
-    out_dt = mx.float32 if kv.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else kv.dtype
+    out_dt = rb_dt
     shapes = [(1, Hkv, T, D), (1, Hkv, T, D)] if bhd else [(T, Hkv, D), (T, Hkv, D)]
     k, v = _kv_rope_kernel()(
         inputs=[kv, b, pos.astype(mx.int32), inv_freq],
@@ -572,7 +562,7 @@ def q_rope(
     has_bias = bias is not None
     b = bias if has_bias else _dummy_bias(q_in.dtype)
     rb_dt = mx.result_type(q_in.dtype, bias.dtype) if has_bias else q_in.dtype
-    out_dt = mx.float32 if q_in.dtype == mx.float16 and has_bias and bias.dtype == mx.float32 else q_in.dtype
+    out_dt = rb_dt
     shape = (1, H, R, D) if bhd else (R, H, D)
     (q,) = _q_rope_kernel()(
         inputs=[q_in.reshape(R, H * D), b, pos.astype(mx.int32), inv_freq],

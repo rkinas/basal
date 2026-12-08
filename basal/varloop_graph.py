@@ -1542,6 +1542,11 @@ class VarLoopGemma4Graph:
             raise ValueError(f"varloop.json sums to {self.cfg_vl.n_total} layers, model has {n}")
         if getattr(cfg, "num_kv_shared_layers", 0) or getattr(cfg, "hidden_size_per_layer_input", 0):
             raise ValueError("VarLoopGemma4Graph requires num_kv_shared_layers == 0 and no PLE (Gemma 4 12B, 26B-A4B, or 31B, not E2B or E4B)")
+        act = getattr(cfg, "hidden_activation", "gelu_pytorch_tanh")
+        if act != "gelu_pytorch_tanh":
+            raise ValueError(
+                f"VarLoopGemma4Graph requires hidden_activation 'gelu_pytorch_tanh', got {act!r}; use --mode eager"
+            )
 
         dev = self.lm.embed_tokens.weight.device
         dt = self.lm.embed_tokens.weight.dtype
@@ -1600,13 +1605,10 @@ class VarLoopGemma4Graph:
                                                    has_adapter=has_adapter)  # (not read under --adapter)
         self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt, layers=self.layers, cfg_vl=self.cfg_vl)
         if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
-                and not has_adapter and self.num_passes > 1 and self.cfg_vl.default_exit_tau is not None):
-            self.exit_tau = self.cfg_vl.default_exit_tau
-        if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
                 and not has_adapter and self.num_passes > 1):
             if self.cfg_vl.default_exit_tau is not None:
                 self.exit_tau = self.cfg_vl.default_exit_tau
-            elif self.core_gate is not None and self.v6v7 is not None:
+            elif not self.cfg_vl.default_exit_tau_off and self.core_gate is not None and self.v6v7 is not None:
                 self.exit_tau = 0.88
 
         # Merge dense gate/up projections and optionally quantize dense linears + MoE experts (Coda/boundary stay BF16!)

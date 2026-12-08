@@ -247,9 +247,12 @@ def test_rej_mtl_09__serving_gives_no_explicit_mask_to_a_sliding_window_layer(tm
     """Rejected ("sliding window on an explicit mask: not a bug"): MLXForward ignores a layer's window when it is given
     an explicit mask, and serving never gives one to a sliding-window layer. Gemma 4 with packed rows asked for runs
     unpacked (packing needs a Llama without sliding windows), and every mask MLXForward builds for its sliding
-    layers is its own windowed one; a Llama with sliding-window layers keeps mlx-lm's forward, unpacked."""
+    layers is its own windowed one; a llama.Model with sliding-window layers (swa_idx is not None) is refused by both
+    MLXForward and MLXMetalForward, while loading an HF model_type="llama" checkpoint with layer_types/sliding_window
+    normalizes it to full attention to match Transformers LlamaForCausalLM."""
     _mlx()
-    from basal import mlx_forward
+    from mlx_lm.models import llama
+    from basal import mlx_forward, mlx_metal
     from tests.test_mlx import LIDS, TOKS, mlx_stub, tiny_gemma4, tiny_llama
 
     tiny_gemma4(tmp_path / "g4")
@@ -264,12 +267,32 @@ def test_rej_mtl_09__serving_gives_no_explicit_mask_to_a_sliding_window_layer(tm
     be.run([TOKS[0], TOKS[1][:30]], [LIDS[0], LIDS[1]])
     assert any(t == "sliding_attention" for t, _ in seen)
     assert all(mask is None for t, mask in seen if t == "sliding_attention"), "an explicit mask reached a window"
+
+    swa_lm = llama.Model(llama.ModelArgs(
+        model_type="llama",
+        hidden_size=256,
+        num_hidden_layers=2,
+        intermediate_size=512,
+        num_attention_heads=4,
+        rms_norm_eps=1e-5,
+        vocab_size=64,
+        head_dim=64,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+        layer_types=["sliding_attention", "full_attention"],
+        sliding_window=8,
+    ))
+    assert swa_lm.model.swa_idx is not None
+    assert mlx_forward.MLXForward.build(swa_lm) is None
+    assert mlx_metal.MLXMetalForward.build(swa_lm) is None
+
     tiny_llama(tmp_path / "swa")
     cfg = json.loads((tmp_path / "swa" / "config.json").read_text(encoding="utf-8"))
     cfg.update(layer_types=["sliding_attention", "full_attention"], sliding_window=8)
     (tmp_path / "swa" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
     be = mlx_stub(tmp_path / "swa", packed=True, forward=forward)
-    assert be.fwd is None and not be.packed
+    assert be.lm.model.swa_idx is None
+    assert all(not ly.use_sliding for ly in be.lm.model.layers)
 
 
 @pytest.mark.parametrize("dtype, quant, tol", [(torch.float32, None, 1e-5), (torch.bfloat16, "q8", 1.5e-2)])
