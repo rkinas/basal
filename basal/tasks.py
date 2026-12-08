@@ -27,6 +27,7 @@ from decimal import Decimal, InvalidOperation
 
 from .prompt import lang_of, reads_request
 from .request import json_key
+from .sets import _is_scalar_key, _key_id
 from .sets import validate as validate_set
 
 TASKS = ("classify", "verify", "compress", "extract")
@@ -110,33 +111,32 @@ def _norm_key(k):
     return k
 
 
+def _parse_labels(spec, name):
+    """{key: rubric}, [keys] or [{"name": key, "rubric": ...}] -> ({json_key: rubric or None}, {_key_id(raw_key)})."""
+    if isinstance(spec, list) and spec and all(isinstance(x, dict) and "name" in x for x in spec):
+        pairs = [(x["name"], x.get("rubric") or x.get("description")) for x in spec]
+    elif isinstance(spec, list) and spec:
+        pairs = [(k, None) for k in spec]
+    elif isinstance(spec, dict) and spec:
+        pairs = list(spec.items())
+    else:
+        raise ValueError(f"question {name!r}: labels must be a non-empty object {{key: rubric}} or a list of keys")
+    out, key_ids = {}, set()
+    for raw_k, v in pairs:
+        if not _is_scalar_key(raw_k):
+            raise ValueError(f"question {name!r}: criteria keys must be strings, booleans, null, or finite numbers, "
+                             f"got {raw_k!r}")
+        s = json_key(raw_k)
+        if s in out:
+            raise ValueError(f"question {name!r}: duplicate label {s!r}")
+        out[s] = v
+        key_ids.add(_key_id(raw_k))
+    return out, key_ids
+
+
 def _labels(spec, name):
     """{key: rubric}, [keys] or [{"name": key, "rubric": ...}] (the ScaleDown-style list) -> {key: rubric or None}."""
-    if isinstance(spec, list) and spec and all(isinstance(x, dict) and "name" in x for x in spec):
-        out = {}
-        for x in spec:
-            k = json_key(x["name"])
-            if k in out:
-                raise ValueError(f"question {name!r}: duplicate label {k!r}")
-            out[k] = x.get("rubric") or x.get("description")
-        return out
-    if isinstance(spec, list) and spec:
-        out = {}
-        for k in spec:
-            s = json_key(k)
-            if s in out:
-                raise ValueError(f"question {name!r}: duplicate label {s!r}")
-            out[s] = None
-        return out
-    if isinstance(spec, dict) and spec:
-        out = {}
-        for k, v in spec.items():
-            s = json_key(k)
-            if s in out:
-                raise ValueError(f"question {name!r}: duplicate label {s!r}")
-            out[s] = v
-        return out
-    raise ValueError(f"question {name!r}: labels must be a non-empty object {{key: rubric}} or a list of keys")
+    return _parse_labels(spec, name)[0]
 
 
 # --- compress units -------------------------------------------------------------------------------------------------
@@ -260,6 +260,7 @@ def _leaves(schema, keys=()):
     elif t == "boolean":
         yield path, keys, "boolean", schema
     elif t == "array":
+        _parse_max_items(schema, path)
         items = schema.get("items") or {}
         if not isinstance(items, dict):
             raise ValueError(f"extract: field {path!r}: an array's items must be one schema (an object)")
@@ -279,10 +280,20 @@ MAX_ITEMS = 50  # items of a list field without maxItems (each line taken as an 
 TEXT_KINDS = ("string", "number", "integer")
 
 
-def max_items(spec):
-    """The most items of a list field: its schema's maxItems (a whole number >= 1), else MAX_ITEMS."""
+def _parse_max_items(spec, path=""):
+    """Validate an array schema's optional maxItems: a non-negative integer, or None when omitted / null."""
     n = spec.get("maxItems")
-    return n if isinstance(n, int) and not isinstance(n, bool) and n >= 1 else MAX_ITEMS
+    if n is None:
+        return None
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError(f"extract: field {path!r}: maxItems must be a non-negative integer, got {n!r}")
+    return n
+
+
+def max_items(spec, path=""):
+    """The most items of a list field: its schema's maxItems (a whole number >= 0), else MAX_ITEMS."""
+    n = _parse_max_items(spec, path)
+    return MAX_ITEMS if n is None else n
 
 
 def item_fields(spec, path=""):
@@ -670,9 +681,10 @@ def parse_number(text, integer=False, lang=None):
         whole = re.sub(r"[^\d]", "", whole)
     if decimal and not fraction.isdecimal():
         return None
+    is_integral = not decimal or not fraction.strip("0")
     s = sign + whole + ("." + fraction if decimal else "")
     try:
-        v = int(s) if "." not in s else Decimal(s)  # an int is exact: 9007199254740993 stays itself (not ...992)
+        v = int(s) if not decimal else Decimal(s)  # an int is exact: 9007199254740993 stays itself (not ...992)
         f = float(v)
     except (ValueError, InvalidOperation, OverflowError):  # no number, more digits than int() takes, beyond a float
         return None
@@ -680,8 +692,13 @@ def parse_number(text, integer=False, lang=None):
         return None
     if isinstance(v, int):
         return v
+    if is_integral:
+        n = int(sign + (whole.lstrip("0") or "0"))
+        if integer or int(f) != n:
+            return n
+        return f
     if integer:
-        return int(v) if v == v.to_integral_value() else None
+        return None
     return f
 
 
@@ -709,7 +726,7 @@ def expand(body, max_options=255):
         w = W[lang]
         sub = {}
         if t == "classify":
-            labels = _labels(q.get("labels") or q.get("criteria"), name)
+            labels, label_ids = _parse_labels(q.get("labels") or q.get("criteria"), name)
             multi = bool(q.get("multi_label"))
             if q.get("none"):
                 if not multi:
@@ -717,11 +734,13 @@ def expand(body, max_options=255):
                         raise ValueError(f"question {name!r}: \"none\": true adds the label 'none', and a label of yours is "
                                          "named 'none': rename that label, or drop \"none\": true")
                     labels["none"] = w["none"]
+                    label_ids.add(_key_id("none"))
                 else:
                     if q.get("fallback") not in (None, "none"):
                         raise ValueError(f'question {name!r}: give "none": true or "fallback", not both')
                     if "none" not in labels:
                         labels["none"] = w["none"]
+                        label_ids.add(_key_id("none"))
             spec = {"type": "multi" if multi else "choice", "criteria": labels,
                     "instructions": q.get("instructions") or w["classify_multi" if multi else "classify"],
                     "option_keys": q.get("option_keys", "show")}
@@ -730,10 +749,21 @@ def expand(body, max_options=255):
                                                "exclusive", "fallback", "fallback_threshold") if k in q})
                 if q.get("none") and spec.get("fallback") is None:
                     spec["fallback"] = "none"
-                if isinstance(spec.get("exclusive"), list):
-                    spec["exclusive"] = [_norm_key(e) for e in spec["exclusive"]]
+                if spec.get("exclusive") is not None:
+                    excl = spec["exclusive"]
+                    if not isinstance(excl, list) or not all(_is_scalar_key(e) for e in excl):
+                        raise ValueError(f"question {name!r}: exclusive must be a list of label keys")
+                    bad = [e for e in excl if _key_id(e) not in label_ids]
+                    if bad:
+                        raise ValueError(f"question {name!r}: exclusive labels {bad} are not among the criteria")
+                    spec["exclusive"] = [_norm_key(e) for e in excl]
                 if spec.get("fallback") is not None:
-                    spec["fallback"] = _norm_key(spec["fallback"])
+                    fb = spec["fallback"]
+                    if not _is_scalar_key(fb, allow_none=False):
+                        raise ValueError(f"question {name!r}: fallback must be a label key, got {fb!r}")
+                    if _key_id(fb) not in label_ids:
+                        raise ValueError(f"question {name!r}: fallback {fb!r} is not among the criteria")
+                    spec["fallback"] = _norm_key(fb)
                 validate_set(name, spec.get("objective", "threshold"), list(labels), spec.get("threshold"),
                              spec.get("min"), spec.get("max"), spec.get("exclusive"), spec.get("fallback"),
                              spec.get("fallback_threshold"))
@@ -803,7 +833,7 @@ def expand(body, max_options=255):
                         sub[f"l{SEP}{fi}{SEP}{r}"] = {"type": "noul", "instructions": pre + w["item"].format(
                             line=_shown(text[a:b]), field=f)}
                     lists[path] = dict(index=fi, lines=lines, props=props, items=spec.get("items") or {},
-                                       max=max_items(spec), cap=max_options - 1)
+                                       max=max_items(spec, path), cap=max_options - 1)
                     continue
                 if kind in ("enum", "enum_list"):
                     vals = _consts(spec if kind == "enum" else spec["items"])
@@ -814,8 +844,12 @@ def expand(body, max_options=255):
                         sub[f"f{SEP}{path}"] = {"type": "choice", "criteria": crit, "option_keys": "hide",
                                                 "instructions": pre + w["enum"].format(field=f)}
                     else:
-                        sub[f"f{SEP}{path}"] = {"type": "multi", "criteria": crit,
-                                                "instructions": pre + w["enum_multi"].format(field=f)}
+                        q_spec = {"type": "multi", "criteria": crit,
+                                  "instructions": pre + w["enum_multi"].format(field=f)}
+                        cap = _parse_max_items(spec, path)
+                        if cap is not None:
+                            q_spec["max"] = cap
+                        sub[f"f{SEP}{path}"] = q_spec
                 elif kind == "boolean":
                     sub[f"f{SEP}{path}"] = {"type": "choice", "instructions": pre + w["enum"].format(field=f),
                                             "criteria": {"true": w["yes"], "false": w["no"], "__missing__": w["missing"]},

@@ -85,7 +85,7 @@ IN_RUN = r"(?!(?<=" + ZS + r"\d{3}" + ZS + r")\d{3})"  # (every pattern's groups
 AMOUNT = re.compile(r"(?<![\d,.'’])\b(" + IN_RUN + r"\d{1,3}(?:" + ZS + r"\d{3})+(?:,\d{2})?"
                     r"|\d{1,3}(?:\.\d{3})+(?:,\d{2})?|\d+(?:,\d{2})?)" + ZS + r"zł\b")
 VAT = re.compile(r"(?<![\d,.'’])\b(23|8|5)" + ZS + r"?%")
-VAT_PCT = re.compile(r"(?<![\d,.'’])\b(\d{1,2}(?:[.,]\d+)?)" + ZS + r"?%")
+VAT_PCT = re.compile(r"(?<![\d,.'’])\b(\d{1,3}(?:[.,]\d+)?)" + ZS + r"?%")
 VAT_SUPPORTED = frozenset({23, 8, 5})
 VAT_CTX = re.compile(r"\bVAT\b|\bpodat\w* od towarów")
 DISCOUNT_NEAR = re.compile(r"\b(?:rabat\w*|zniżk\w*|upust\w*)\b", re.I)
@@ -250,6 +250,36 @@ SPEND_RANGE_AFTER = re.compile(
     r"(?:" + _HWS + r"*\(?(?:netto|brutto)\)?)?" + _HWS + r"*(?:[×*]|(?<!\w)[xX])" + _HWS + r"*\d",
     re.I,
 )
+_SPEND_REL_AFTER = re.compile(
+    r"(?:" + _HWS + r"*\((?:netto|brutto)\)|" + _HWS + r"+(?:netto|brutto))?"
+    + _HWS + r"+(?:więcej|mniej|za" + _HWS + r"+dużo|za" + _HWS + r"+mało|ponad)\b",
+    re.I,
+)
+_NON_PLN_CURR = (
+    r"(?:(?<![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])(?:"
+    r"(?:EUR|USD|CHF|GBP|JPY|CZK|NOK|SEK|DKK|CAD|AUD|HUF|UAH|CNY|RUB|TRY)\b"
+    r"|(?i:(?:euro|eur|usd|chf|gbp|dolar\w*|frank(?:a|u|i|iem|ów|om|ami|ach)?|funt\w*|funci\w*)\b))"
+    r"|[$£€¥])"
+)
+_NON_PLN_AMT = re.compile(
+    r"\d" + _HWS + r"*(?:(?i:(?:tys\.?|mln\.?|mld\.?|tysiąc\w*|tysięc\w*|milion\w*|miliard\w*))" + _HWS + r"+)?"
+    + _NON_PLN_CURR
+    + r"|(?:[$£€¥]|\b(?:EUR|USD|CHF|GBP|JPY|CZK|NOK|SEK|DKK|CAD|AUD|HUF|UAH|CNY|RUB|TRY)\b)" + _HWS + r"*\d"
+)
+_SPEND_RECUR_CLAUSE = re.compile(
+    r"\b(?:miesięcznie|rocznie|tygodniowo|dziennie|codziennie|kwartalnie|godzinowo|dobowo"
+    r"|co" + _HWS + r"+(?:miesiąc|tydzień|dzień|rok|kwartał|godzinę|dobę))\b",
+    re.I,
+)
+_SPEND_MONTH_NAME = "(?:" + "|".join((*MONTHS, *_MONTHS_NOM)) + r")\b"
+_SPEND_UNIT_SG = (
+    r"(?:szt\.?|sztuk[ęi]|kg|kilogram|km|kilometr|op\.?|opak\.?|kpl\.?|osob[ęy]|os\.?"
+    r"|ton[ęy]|t\.?|m[23²³]|metr|pracownika|uczestnika|ucznia|klienta|egz\.?|egzemplarz)"
+)
+_CHAIN_MUL_BEFORE = re.compile(
+    r"\d(?:" + _HWS + r"*[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]{1,16}\.?(?:" + _HWS + r"+[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]{1,16}\.?)?)?"
+    + _HWS + r"*(?:[×*]|(?<![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])[xX](?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]))" + _HWS + r"*\Z"
+)
 W_TYM = re.compile(r"\bw\s+tym\b", re.I)
 # (also capitalised, as a sentence starts: "Wykorzystano 3 000 zł." was skipped; the fact writes the verb in lower case)
 USED = re.compile(r"\b([Ww]ykorzystano|[Ww]ydano|[Ww]ydatkowano|[Zz]użyto|[Zz]aangażowano|[Rr]ozdysponowano)\b")
@@ -271,10 +301,18 @@ QTY_PRE_RX = re.compile(
 EQ_NEXT = re.compile(r"\s*=")  # "1 EUR =": the euro of a rate
 TIMES_NEXT = re.compile(ZS + r"?×")  # "5 szt. × 12,00 zł": a product line, not the ordered quantity
 FEE = re.compile(r"\b(?:[Dd]ostawa|[Ww]ysyłka|[Tt]ransport|[Pp]rzesyłka|[Kk]oszty? (?:dostawy|wysyłki|transportu|przesyłki))\b")
+_FEE_SHIP_WORD = re.compile(r"\b(?:dostaw\w*|wysyłk\w*|przesyłk\w*|transport\w*|kurier\w*)\b", re.I)
 FEE_FREE_BEFORE = re.compile(r"\b(?:darmow\w*|bezpłatn\w*|nieodpłatn\w*|gratis)\b", re.I)
-FEE_SKIP_BETWEEN = re.compile(r"\b(?:gratis|darmow\w*|bezpłatn\w*|nieodpłatn\w*|nie|od|powyżej|poniżej|przy)\b", re.I)
+FEE_SKIP_BETWEEN = re.compile(r"\b(?:gratis|darmow\w*|bezpłatn\w*|nieodpłatn\w*|wliczon\w*|nie|od|powyżej|poniżej|przy)\b", re.I)
+_FEE_BREAK_BETWEEN = re.compile(
+    r"[,;]|\b(?:faktur\w*|rachun\w*|paragon\w*|płatnoś\w*|zaliczk\w*|przedpłat\w*|kaucj\w*|wartoś\w*)\b",
+    re.I,
+)
+_FEE_NON_COST_OBJ = re.compile(r"\b(?:towar\w*|zamówieni\w*|zamówie\w*)\b", re.I)
+_FEE_COST_WORD = re.compile(r"\b(?:koszt\w*|wynos\w*|wyniósł|wyniosła|opłat\w*|cen\w*)\b", re.I)
 FEE_DO_BEFORE = re.compile(r"\bdo(?:\s+(?:kwoty|sumy|wartości|wysokości))?\s+\Z", re.I)
 _FEE_DOBA = r"(?:dob(?:[aęyą]|ie|om|ami|ach)|dób)"
+_FEE_PER_MOD = r"(?:(?:rozpoczęt\w*|kolejn\w*|następn\w*|dodatkow\w*|pełn\w*)" + ZS + r"+)?"
 _FEE_PHYS_UNIT = (
     r"(?:szt\.?|sztuk\w*|kg|kilogram\w*|km|kilometr\w*|op\.?|opak\w*|kpl\.?|komplet\w*"
     r"|palet\w*|paczk\w*|paczek|produkt\w*|egz\.?|egzemplarz\w*|osob\w*|osób|os\.?"
@@ -287,14 +325,32 @@ _FEE_TIME_UNIT = (
 FEE_PER_UNIT = re.compile(
     r"(?:" + ZS + r"?\(?(?:netto|brutto)\)?)?" + ZS + r"*"
     r"(?:/" + ZS + r"*(?:\d+(?:[.,]\d+)?" + ZS + r"*)?(?:" + _FEE_PHYS_UNIT + r"|" + _FEE_TIME_UNIT
-    + r"|roczn\w*|dzienn\w*)"
-    r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+(?:\d+(?:[.,]\d+)?" + ZS + r"+)?|\d+(?:[.,]\d+)?"
-    + ZS + r"+|jedn\w*" + ZS + r"+)?" + _FEE_PHYS_UNIT
-    + r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+(?:\d+(?:[.,]\d+)?" + ZS + r"+)?|(?:1|jedn\w*)" + ZS + r"+)"
-    + _FEE_TIME_UNIT
+    + r"|m-?c\.?|kwart\.?|kwartał\w*|roczn\w*|dzienn\w*)"
+    r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+" + _FEE_PER_MOD + r"(?:\d+(?:[.,]\d+)?" + ZS + r"+)?"
+    + r"|" + _FEE_PER_MOD + r"\d+(?:[.,]\d+)?" + ZS + r"+"
+    + r"|(?:rozpoczęt\w*|kolejn\w*|następn\w*|dodatkow\w*|pełn\w*|jedn\w*)" + ZS + r"+)?" + _FEE_PHYS_UNIT
+    + r"|\b(?:za|od|na)" + ZS + r"+(?:każd\w*" + ZS + r"+" + _FEE_PER_MOD + r"(?:\d+(?:[.,]\d+)?" + ZS + r"+)?"
+    + r"|(?:1|jedn\w*|rozpoczęt\w*|kolejn\w*|następn\w*)" + ZS + r"+)" + _FEE_TIME_UNIT
     + r"|\b(?:za|na)" + ZS + r"+(?:godzin[ęy]|godz\.?|h|" + _FEE_DOBA + r")"
     r"|\bza" + ZS + r"+dzień(?!" + ZS + r"*\d)"
-    r"|\b(?:miesięczn\w*|roczn\w*|tygodniow\w*|dzienn\w*))"
+    r"|\b(?:miesięczn\w*|roczn\w*|tygodniow\w*|dzienn\w*|kwartaln\w*))"
+    r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż\d])",
+    re.I,
+)
+_SPEND_PER_UNIT_AFTER = re.compile(
+    r"(?:" + _HWS + r"*\((?:netto|brutto)\)|" + _HWS + r"+(?:netto|brutto))?" + _HWS + r"*(?:\(" + _HWS + r"*)?"
+    r"(?:/" + _HWS + r"*(?:\d+(?:[.,]\d+)?" + _HWS + r"*)?"
+    r"(?:" + _FEE_PHYS_UNIT + r"|" + _FEE_TIME_UNIT + r"|m-?c\.?|kwart\.?|kwartał\w*|roczn\w*|dzienn\w*)"
+    r"|\b(?:za|od|na)" + _HWS + r"+każd\w*" + _HWS + r"+" + _FEE_PER_MOD
+    + r"(?:\d+(?:[.,]\d+)?" + _HWS + r"+)?(?:" + _FEE_PHYS_UNIT + r"|" + _FEE_TIME_UNIT + r"|kwartał\w*)"
+    r"|\b(?:za|od|na)" + _HWS + r"+(?:(?:1|jedn\w*)" + _HWS + r"+)?" + _SPEND_UNIT_SG
+    + r"|\b(?:za|od|na)" + _HWS + r"+(?:1|jedn\w*)" + _HWS + r"+(?:" + _FEE_TIME_UNIT + r"|kwartał\w*)"
+    r"|\b(?:za|na)" + _HWS + r"+(?:godzin[ęy]|godz\.?|h|" + _FEE_DOBA + r"|tydzień|tyg\.?)"
+    r"|\b(?:za|na)" + _HWS + r"+(?:dzień(?!" + _HWS + r"*\d)"
+    r"|miesiąc(?!" + _HWS + r"+(?:\d|" + _SPEND_MONTH_NAME + r"))"
+    r"|rok(?!" + _HWS + r"+(?:19|20)\d{2}\b)"
+    r"|kwartał(?!" + _HWS + r"*(?:\d|[IVX]+\b)))"
+    r"|\b(?:miesięczn\w*|roczn\w*|tygodniow\w*|dzienn\w*|kwartaln\w*|godzinow\w*|dobow\w*))"
     r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż\d])",
     re.I,
 )
@@ -313,6 +369,11 @@ _FEE_NUM_UNIT = (
 FEE_COND_AFTER = re.compile(
     r"\b(?:darmow\w*|gratis|bezpłatn\w*|nieodpłatn\w*|tylko|poniżej|powyżej"
     r"|przy" + ZS + r"+zamówieni\w*|dla" + ZS + r"+zamówie\w*)\b"
+    r"|\bwliczon\w*" + ZS + r"+(?:w|do)" + ZS + r"+(?:cen\w*|kwot\w*|wartoś\w*)\b"
+    r"|\bzawart\w*" + ZS + r"+w" + ZS + r"+cen\w*\b"
+    r"|\bw" + ZS + r"+cenie(?!" + ZS + r"+(?:netto\b|brutto\b|\d))\b"
+    r"|\b(?:ponosi|pokrywa|opłaca|po" + ZS + r"+stronie)" + ZS
+    + r"+(?:sprzedaw\w*|sprzedając\w*|dostawc\w*|sklep\w*|nadawc\w*)\b"
     r"|\b(?:od|do|lub)" + ZS + r"+(?:(?:kwoty|sumy|wartości|wysokości|zamówie\w*)" + ZS + r"+)?" + _FEE_NUM_UNIT,
     re.I,
 )
@@ -371,7 +432,9 @@ def _signed(text, a, v):
     """v, negative when the amount at text[a:] is written with a minus ("saldo: -500 zł", "(−500 zł)", "− 100 zł"; it
     was read as positive). Not after a digit or a letter ("100-500 zł" is a range, "FV-500" a name), nor a hyphen at a
     line's start (a list's dash), nor binary subtraction ("1 000 zł − 200 zł")."""
-    return -v if v and _has_minus_before(text, a) else v
+    if not (v and _has_minus_before(text, a)):
+        return v
+    return v.copy_negate() if isinstance(v, Decimal) else -v
 
 
 def _continues(text, a, digits):
@@ -620,9 +683,10 @@ def _is_vat_after(between, text, m_end, sent_end):
         return False
     if not all(w in VAT_AFTER_WORDS for w in re.findall(r"\w+", s.lower())):
         return False
-    if VAT_AFTER_JOIN.search(between):
+    joined = VAT_AFTER_JOIN.search(between) is not None
+    if joined or _VAT_RATE_IN_BETWEEN.search(between):
         hi = min(sent_end, m_end + 48)
-        if VAT_JOIN_OK.match(text, m_end, hi) is None or VAT_NON_VAT_AFTER.match(text, m_end, hi) is not None:
+        if (joined and VAT_JOIN_OK.match(text, m_end, hi) is None) or VAT_NON_VAT_AFTER.match(text, m_end, hi) is not None:
             return False
         if _VAT_JOIN_PRED.match(text, m_end, hi) is not None:
             clause_tail = re.split(r"[,;.\n%)]", text[m_end:hi], maxsplit=1)[0]
@@ -631,7 +695,6 @@ def _is_vat_after(between, text, m_end, sent_end):
             m_nv = VAT_BEFORE_NON_VAT.search(clause_tail)
             if m_nv and not _VAT_TAIL_NON_VAT_PREP.search(clause_tail[:m_nv.start()]):
                 return False
-        return True
     return True
 
 
@@ -866,6 +929,7 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         # "w tym", holds more than one amount, or fails to bind a distinct unconsumed amount in its own clause.
         bad = (b_clause_free != 1 or is_delta or is_sub_budget
                or BUDGET_SCALE_AMT.search(text, b["e"], first_u_in_sb) is not None
+               or _NON_PLN_AMT.search(text, m.end(), first_u_in_sb) is not None
                or SPEND_NON_TOTAL_PRE.search(text, m.end(), b["s"]) is not None
                or SPEND_RANGE_AFTER.match(text, b["e"], min(first_u_in_sb, b["e"] + 24)) is not None
                or POST_NEG.search(text, m.end(), b["s"]) is not None
@@ -876,14 +940,22 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                     bad = True
                     break
                 su = sent(u.start())
-                pre_start = max(bounds[su - 1] + 1 if su > 0 else 0, u.start() - 30)
+                u_sent_start = bounds[su - 1] + 1 if su > 0 else 0
+                pre_start = max(u_sent_start, u.start() - 30)
                 if NEG_BEFORE.search(text[pre_start:u.start()]):
                     bad = True
                     break
                 u_sent_end = min(bounds[su] if su < len(bounds) else len(text), scope_hi)
                 next_u_start = (in_win[k_u + 1].start()
                                 if k_u + 1 < len(in_win) and sent(in_win[k_u + 1].start()) == su else u_sent_end)
-                if BUDGET_SCALE_AMT.search(text, u.end(), next_u_start) is not None:
+                u_clause_start = max(
+                    u_sent_start,
+                    b["e"] if sb == su else 0,
+                    in_win[k_u - 1].end() if k_u > 0 and sent(in_win[k_u - 1].start()) == su else 0,
+                )
+                if (BUDGET_SCALE_AMT.search(text, u.end(), next_u_start) is not None
+                        or _NON_PLN_AMT.search(text, u_clause_start, next_u_start) is not None
+                        or _SPEND_RECUR_CLAUSE.search(text, u_clause_start, next_u_start) is not None):
                     bad = True
                     break
                 u_free = sum(1 for i in range(bisect_left(starts, u.end()), bisect_left(starts, next_u_start))
@@ -894,9 +966,12 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                 x = first_free(u.end(), max(0, min(40, next_u_start - u.end())))
                 if (not (x and x is not b and x["s"] not in taken)
                         or POST_NEG.search(text, u.end(), x["s"])
+                        or BUDGET_DELTA.search(text, u.end(), x["s"])
                         or NESTED_SPEND.search(text, u.end(), x["s"])
                         or SPEND_NON_TOTAL_PRE.search(text, u.end(), x["s"])
-                        or SPEND_RANGE_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 24))):
+                        or SPEND_RANGE_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 24))
+                        or _SPEND_REL_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 48))
+                        or _SPEND_PER_UNIT_AFTER.match(text, x["e"], min(next_u_start, x["e"] + 80))):
                     bad = True
                     break
                 used.append((u.group(1).lower(), x))
@@ -915,7 +990,11 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         a = stated_at(m.end())
         if a and a["use"] is None and int(m.group(1)) > 0:
             s_idx = sent(m.start())
-            if _has_minus_before(text, m.start(1)) or _continues(text, m.start(1), m.group(1)):
+            s_lo = bounds[s_idx - 1] + 1 if s_idx > 0 else 0
+            s_hi = bounds[s_idx] if s_idx < len(bounds) else len(text)
+            if (_has_minus_before(text, m.start(1)) or _continues(text, m.start(1), m.group(1))
+                    or _CHAIN_MUL_BEFORE.search(text, max(s_lo, m.start(1) - 40), m.start(1)) is not None
+                    or SPEND_RANGE_AFTER.match(text, a["e"], min(s_hi, a["e"] + 24)) is not None):
                 bad_lists.add(s_idx)
             lists.setdefault(s_idx, []).append((int(m.group(1)), a))
     for s_idx in bad_lists:
@@ -985,13 +1064,41 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                 sm = sent(m.start())
                 sent_start = bounds[sm - 1] + 1 if sm > 0 else 0
                 sent_end = bounds[sm] if sm < len(bounds) else len(text)
+                adj_cond = False
+                if sm < len(bounds):
+                    next_sm = sm + 1
+                    for _ in range(2):
+                        if next_sm < len(bounds) and not text[bounds[next_sm - 1] + 1:bounds[next_sm]].strip():
+                            next_sm += 1
+                        else:
+                            break
+                    ns = bounds[next_sm - 1] + 1
+                    ne = min(bounds[next_sm] if next_sm < len(bounds) else len(text), ns + 250)
+                    adj_cond = (_FEE_SHIP_WORD.search(text, ns, ne) is not None
+                                and FEE_COND_AFTER.search(text, ns, ne) is not None)
+                if not adj_cond and sm > 0:
+                    prev_sm = sm - 1
+                    for _ in range(2):
+                        p_lo = bounds[prev_sm - 1] + 1 if prev_sm > 0 else 0
+                        if prev_sm > 0 and not text[p_lo:bounds[prev_sm]].strip():
+                            prev_sm -= 1
+                        else:
+                            break
+                    ps = bounds[prev_sm - 1] + 1 if prev_sm > 0 else 0
+                    pe = min(bounds[prev_sm], ps + 250)
+                    adj_cond = (_FEE_SHIP_WORD.search(text, ps, pe) is not None
+                                and FEE_COND_AFTER.search(text, ps, pe) is not None)
                 if (FEE_FREE_BEFORE.search(text, max(sent_start, m.start() - 32), m.start())
                         or FEE_SKIP_BETWEEN.search(text, m.end(), f["s"])
+                        or _FEE_BREAK_BETWEEN.search(text, m.end(), f["s"])
+                        or (_FEE_NON_COST_OBJ.search(text, m.end(), f["s"])
+                            and not _FEE_COST_WORD.search(text, m.start(), f["s"]))
                         or FEE_DO_BEFORE.search(text, m.end(), f["s"])
                         or SPEND_NON_TOTAL_PRE.search(text, m.end(), f["s"])
                         or FEE_PER_UNIT.match(text, f["e"], min(sent_end, f["e"] + 80))
                         or FEE_RANGE_OR_MUL_AFTER.match(text, f["e"], min(sent_end, f["e"] + 24))
                         or FEE_COND_AFTER.search(text, f["e"], min(sent_end, f["e"] + 200))
+                        or adj_cond
                         or (subjects[0][1] and f["lab"] and subjects[0][1] != f["lab"])):
                     continue
                 t = subjects[0][0]

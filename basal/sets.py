@@ -142,10 +142,23 @@ def select(probs, objective="threshold", threshold=0.5, min=None, max=None, excl
         if not math.isfinite(float(v)):
             raise ValueError(f"probability for {k!r} must be finite, got {v!r}")
         prob_keys[_key_id(k)] = k
-    if not math.isfinite(float(threshold)):
+    if isinstance(threshold, bool):
+        raise ValueError(f"threshold must be a finite number, got {threshold!r}")
+    try:
+        threshold = float(threshold)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"threshold must be a finite number, got {threshold!r}") from None
+    if not math.isfinite(threshold):
         raise ValueError(f"threshold must be finite, got {threshold!r}")
-    if fallback_threshold is not None and not math.isfinite(float(fallback_threshold)):
-        raise ValueError(f"fallback_threshold must be finite, got {fallback_threshold!r}")
+    if fallback_threshold is not None:
+        if isinstance(fallback_threshold, bool):
+            raise ValueError(f"fallback_threshold must be a finite number, got {fallback_threshold!r}")
+        try:
+            fallback_threshold = float(fallback_threshold)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"fallback_threshold must be a finite number, got {fallback_threshold!r}") from None
+        if not math.isfinite(fallback_threshold):
+            raise ValueError(f"fallback_threshold must be finite, got {fallback_threshold!r}")
     excl_map = {}
     for e in exclusive or ():
         if not _is_scalar_key(e):
