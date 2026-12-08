@@ -6,7 +6,7 @@ Two input formats are accepted (they can be mixed):
   simple   {"id": ..., "state": "...", "question": "...", "options": ["...", "..."], "type": "choice"|"noul"|"score",
             "gold": <index, optional>}      type defaults to "choice"; for "noul" the options are [yes-text, no-text]
   request  {"id": ..., "state": ..., "questions": {...}, "early_exit": ..., ...}   a full /v1/systemone request body:
-           every field is sent as it is (media, facts, lang, think, ...) except the line's own "id", "gold", "group",
+           every field is sent as it is (media, lang, think, ...) except the line's own "id", "gold", "group",
            "family" and fields whose name starts with "_"
 
 Output (one line per input line, same order): {"id", "answers", "latency_ms"} plus, for simple lines, "prediction"
@@ -310,8 +310,69 @@ def utf8_lines(raw):
             yield n, e
 
 
+def _has_special_device_prefix(p):
+    """Whether path string `p` starts with /dev/ or /proc/ (collapsing leading POSIX //)."""
+    if not p:
+        return False
+    if os.name == "posix" and p.startswith("//"):
+        p = "/" + p.lstrip("/")
+    return p.startswith(("/dev/", "/proc/"))
+
+
+def _is_special_device_path(path):
+    """Whether `path`, its resolved path, or any symlink hop along it enters /dev/ or /proc/ (such as a symlink to
+    /dev/stdin, /dev/fd/N, or /proc/self/fd/0, which on Linux realpath() resolves through to the underlying regular
+    file even though opening it still shares the descriptor's offset)."""
+    raw = str(path)
+    abs_p = os.path.abspath(raw)
+    try:
+        real_p = os.path.realpath(raw)
+    except OSError:
+        real_p = ""
+    if any(_has_special_device_prefix(p) for p in (raw, abs_p, real_p)):
+        return True
+    cur = abs_p
+    seen = set()
+    for _ in range(40):
+        if cur in seen:
+            break
+        seen.add(cur)
+        parent = os.path.dirname(cur)
+        try:
+            real_parent = os.path.realpath(parent)
+        except OSError:
+            real_parent = ""
+        if real_parent and _has_special_device_prefix(os.path.join(real_parent, os.path.basename(cur))):
+            return True
+        if not os.path.islink(cur):
+            break
+        try:
+            target = os.readlink(cur)
+        except OSError:
+            break
+        if os.path.isabs(target):
+            cur = os.path.abspath(target)
+            if _has_special_device_prefix(cur):
+                return True
+        else:
+            cand_logical = os.path.abspath(os.path.join(parent, target))
+            if _has_special_device_prefix(cand_logical):
+                return True
+            if real_parent and real_parent != parent:
+                cand_real = os.path.abspath(os.path.join(real_parent, target))
+                if _has_special_device_prefix(cand_real):
+                    return True
+                cur = cand_real
+            else:
+                cur = cand_logical
+    return False
+
+
 def fingerprint(path):
-    """The --input file's size and sha256, or None when it is not a file (a pipe cannot be read again to check it)."""
+    """The --input file's size and sha256, or None when it is not a regular path (a pipe or /dev/ / /proc/ stream
+    cannot be read again without consuming the descriptor's shared offset)."""
+    if _is_special_device_path(path):
+        return None
     p = Path(path)
     if not p.is_file():
         return None

@@ -7,33 +7,6 @@ import json
 import pytest
 import torch
 
-# ---------------------------------------------------------------------------------------------------- SF-H-15 facts
-
-FACTS_CASES = [
-    # (text, a substring no fact may start with, the reviewer's wrong reading)
-    ("Kwota 2.000.000 euro (kurs 4,3770 zł).", "0 euro ×", "2.000.000 read as 0"),
-    ("Kwota 14.500 euro (kurs 4,30 zł).", "500 euro ×", "14.500 read as 500"),
-    ("Umowa na 1,5 roku od 01.01.2025.", None, "1,5 roku read as + 1 rok"),
-    ("Zamówiono 1.500 × 10,00 zł.", "500 × 10,00 zł", "1.500 read as 500 in a product"),
-    ("Cennik: 174,00 zł za sztukę przy zamówieniu poniżej 20 szt.; 156,60 zł od 20 do 99 szt.; 139,20 zł od 100 szt. "
-     "Klient zamawia 1.500 szt.", "500 ≥ 100", "1.500 szt. read as 500"),
-    ("Termin 2.500 dni od 01.01.2025.", None, "2.500 dni read as 500 dni"),
-]
-
-
-@pytest.mark.parametrize("text, wrong, why", FACTS_CASES, ids=[c[2] for c in FACTS_CASES])
-def test_sf_h_15__dot_thousands_and_decimal_durations_are_not_misread(text, wrong, why):
-    """"facts": "auto" on dot-thousands amounts and a decimal duration: no fact reads the number's last group alone."""
-    from basal.facts import facts
-    out = facts(text)
-    if wrong is not None:
-        assert not any(x.startswith(wrong) for x in out), out
-    if "1,5 roku" in text:
-        assert not any("+ 1 rok" in x for x in out), out
-    if "2.500 dni" in text:
-        assert not any("+ 500 dni" in x for x in out), out
-
-
 # ------------------------------------------------------------------------------------------- SF-H-17.2 evidence spans
 
 def test_sf_h_17_2__best_spans_never_returns_empty_or_inverted_spans():
@@ -185,8 +158,9 @@ def test_sf_m_06_4__explicit_missing_calibration_is_refused(tmp_path):
 
 
 def test_sf_m_06_4__external_calibration_is_written_rescaled(tmp_path):
-    """An external --calibration is folded from and written into the folded folder rescaled, under its own name (served
-    with --calibration <name>); the folded folder's CALIBRATION.json is the model's own, rescaled by the same T."""
+    """An external --calibration is folded from and written into the folded folder rescaled under a CALIBRATION*.json
+    name (so NOT_MODEL_FILES excludes it from model_content/model_weights); the folded folder's CALIBRATION.json is
+    the model's own, rescaled by the same T."""
     from basal.fold import main
     src, out, ext = _tiny_llama(tmp_path / "m"), tmp_path / "folded", tmp_path / "ext.json"
     own = {"prompt": 2, "temperature_per_prim": {"choice": 1.8, "noul": 1.4},
@@ -194,7 +168,8 @@ def test_sf_m_06_4__external_calibration_is_written_rescaled(tmp_path):
     (src / "CALIBRATION.json").write_text(json.dumps(own), encoding="utf-8")
     ext.write_text(json.dumps(FOLD_CAL), encoding="utf-8")
     main(["--model", str(src), "--out", str(out), "--calibration", str(ext)])
-    cal = json.loads((out / "ext.json").read_text(encoding="utf-8"))
+    cal = json.loads((out / "CALIBRATION.folded.ext.json").read_text(encoding="utf-8"))
+    assert not (out / "CALIBRATION.ext.json").exists()
     assert cal["temperature_per_bucket"]["choice"]["2-10"] == pytest.approx(1.0)  # T = 1.5 folded out
     assert cal["temperature_per_prim"]["noul"] == pytest.approx(1.2 / 1.5)
     mine = json.loads((out / "CALIBRATION.json").read_text(encoding="utf-8"))

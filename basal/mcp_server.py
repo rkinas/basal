@@ -207,17 +207,13 @@ def build(decide, model="basal", models=None, navigate=None):
                                                    "min, max, objective; act: costs, max_error; tool: tools, extra, "
                                                    "rank, max_error; any: option_keys).")],
             lang: Lang = None,
-            facts: Annotated[Literal["off", "auto"] | None,
-                             Field(description="auto: append computed calendar and money facts to a Polish "
-                                               "state.")] = None,
             model: Model = None) -> dict[str, Any]:
         """Answer several typed questions about one state in one pass (every question type of the basal HTTP API,
         including cost-aware actions with deferral to a person, and the next tool of an agent). Returns the API
         response: answers by question name, the model name and usage."""
         body: dict[str, Any] = {"state": state, "questions": questions}
-        for k, v in (("lang", lang), ("facts", facts)):
-            if v:
-                body[k] = v
+        if lang:
+            body["lang"] = lang
         if model is not None:
             body["model"] = model
         return await ask(body)
@@ -414,8 +410,11 @@ def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
     server's error message on HTTP errors, and what failed when there is no answer (a timeout: --timeout)."""
     import httpx
 
+    from .ui import redact
+
     base = normalize_base_url(url, strip_endpoints=("/v1/systemone", "/v1/basal"))
     endpoint = join_url(base, "/v1/systemone")
+    shown_url = redact("url", url)
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     client = httpx.AsyncClient(timeout=timeout, transport=transport, headers=headers,
                                trust_env=proxied(base), **env_certs(base))
@@ -426,10 +425,10 @@ def remote(url, timeout=60.0, transport=None, model=None, api_key=None):
         try:
             r = await client.post(endpoint, json=body)
         except httpx.TimeoutException as e:  # (str() of httpx's timeouts is empty: the agent saw no reason)
-            raise ValueError(f"the basal server at {url} did not answer within {timeout} s (basal-mcp --timeout; "
+            raise ValueError(f"the basal server at {shown_url} did not answer within {timeout} s (basal-mcp --timeout; "
                              f"{type(e).__name__})") from None
         except httpx.HTTPError as e:
-            raise ValueError(f"the basal server at {url}: {type(e).__name__}: {e}") from None
+            raise ValueError(f"the basal server at {shown_url}: {type(e).__name__}: {redact('url', str(e))}") from None
         if r.status_code != 200:
             try:
                 err = r.json()["error"]

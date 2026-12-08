@@ -363,7 +363,7 @@ class Navigator:
         lang = self.lang or lang_of(_text_of(query))
         style = self.style or ("question" if isinstance(query, str) else "dialog")
         state = query_state(query, lang, self.turns)
-        pin = [p for p in pin if p in tree.nodes]
+        pin = [p for p in dict.fromkeys(pin) if p in tree.nodes]
         pin_depth = {p: self.depth(p) for p in pin}
         frontier, pool, score, rank_of, stages, depth = list(tree.roots), [], {}, {}, [], 0
         seen = set()

@@ -118,6 +118,7 @@ import bisect
 import collections
 import functools
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -361,16 +362,25 @@ PLAIN = ("coverage", "max_error", "evidence", "multi")  # question fields whose 
 CERTIFIED = ("abstain", "max_error", "answer_set", "coverage", "coverage_note", "calibration")  # one model's calibration
 
 
+def _is_plain_question(question):
+    """Whether a question has no active coverage, max_error, evidence, or multi fields (matching basal-serve)."""
+    return (isinstance(question, dict)
+            and question.get("coverage") is None
+            and question.get("max_error") is None
+            and not question.get("evidence")
+            and not question.get("multi"))
+
+
 def blendable(question, answer):
     """A plain choice / noul / score answer (its option probabilities only) to a question without limits or evidence."""
     return (isinstance(answer, dict) and answer.get("type") in BLENDS and isinstance(answer.get("probabilities"), dict)
-            and bool(answer["probabilities"]) and isinstance(question, dict) and not any(k in question for k in PLAIN))
+            and bool(answer["probabilities"]) and _is_plain_question(question))
 
 
 def _blendable_question(question):
     """A plain choice / noul / score question eligible for blending (without limits, evidence, multi or rules)."""
-    return (isinstance(question, dict) and not any(k in question for k in PLAIN)
-            and "decision_rule" not in question and question.get("type") in (None, *BLENDS))
+    return (_is_plain_question(question)
+            and "decision_rule" not in question and question.get("type", "choice") in BLENDS)
 
 
 def _question_keys(question, prob_keys):
@@ -431,8 +441,9 @@ def gated(req):
     """Whether a request's questions have an ask_if or depends_on, read from its parsed questions (the same key
     written with JSON escapes, "ask\\u005fif", is the same request)."""
     qs = req.get("questions") if isinstance(req, dict) else None
-    return isinstance(qs, dict) and any(isinstance(q, dict) and ("ask_if" in q or "depends_on" in q)
-                                        for q in qs.values())
+    return isinstance(qs, dict) and any(
+        isinstance(q, dict) and (q.get("ask_if") is not None or q.get("depends_on") is not None)
+        for q in qs.values())
 
 
 def selects_rule(req):
@@ -697,8 +708,7 @@ def fallback_options(question, answer):
     model (option_keys); None when the question does not go to the fallback (another type, limits, evidence, multi, keys
     that do not match the answer's, fewer than 2 or more than 26 options)."""
     if not (isinstance(answer, dict) and answer.get("type") == "choice" and isinstance(answer.get("probabilities"), dict)
-            and isinstance(question, dict) and question.get("type", "choice") == "choice"
-            and not any(k in question for k in PLAIN)):
+            and _is_plain_question(question) and question.get("type", "choice") == "choice"):
         return None
     crit = question.get("criteria") or {}
     if isinstance(crit, list):
@@ -2325,6 +2335,43 @@ def check_urls(*groups):
             raise SystemExit(f"basal-router: {shown(url)!r} must not contain a URL fragment (#...)")
 
 
+_HOST_FLAGS = ("--host", "--hos", "--ho")
+_HOST_EQ_FLAGS = ("--host=", "--hos=", "--ho=")
+
+
+def _spawn_target_host(serve_args):
+    """Connect host for replicas spawned with `serve_args`: follows the last user-supplied --host (matching argparse,
+    including --hos / --ho abbreviations), maps wildcard binds (0.0.0.0 -> 127.0.0.1, :: -> [::1]), and brackets bare
+    IPv6 literals."""
+    user_host = None
+    i = 0
+    while i < len(serve_args):
+        x = serve_args[i]
+        if x == "--":
+            break
+        if x in _HOST_FLAGS and i + 1 < len(serve_args):
+            user_host = serve_args[i + 1]
+            i += 2
+            continue
+        if x.startswith(_HOST_EQ_FLAGS):
+            user_host = x.split("=", 1)[1]
+        i += 1
+    if user_host is None:
+        return "127.0.0.1"
+    h = _bind_host(user_host)
+    if not h or h == "0.0.0.0":
+        return "127.0.0.1"
+    if h == "::":
+        return "[::1]"
+    try:
+        ip = ipaddress.ip_address(h)
+        if ip.is_unspecified:
+            return "[::1]" if ip.version == 6 else "127.0.0.1"
+    except ValueError:
+        pass
+    return f"[{h}]" if ":" in h else h
+
+
 def spawn(gpus, port0, serve_args, max_body_mb=None, procs=None):
     """One basal-serve per GPU of --gpus (devices: indexes of the user's CUDA_VISIBLE_DEVICES when it is set), on
     ports port0, port0 + 1, ... -> (processes, URLs). Each in its own process group (Replicas.stop ends the replica
@@ -2345,7 +2392,10 @@ def spawn(gpus, port0, serve_args, max_body_mb=None, procs=None):
     if any(x in ("--port", "--por", "--po") or x.startswith(("--port=", "--por=", "--po=")) for x in serve_args):
         raise SystemExit("basal-router: do not pass --port after -- with --gpus (each replica's port is assigned from "
                          "--replica-port)")
-    host = [] if given("--host") else ["--host", "127.0.0.1"]
+    before_dd = serve_args[:serve_args.index("--")] if "--" in serve_args else serve_args
+    given_host = any(x in _HOST_FLAGS or x.startswith(_HOST_EQ_FLAGS) for x in before_dd)
+    host = [] if given_host else ["--host", "127.0.0.1"]
+    target_host = _spawn_target_host(serve_args)
     if max_body_mb is not None and not given("--max-body-mb"):
         host += ["--max-body-mb", f"{max_body_mb:g}"]
     for i, dev in enumerate(devs):
@@ -2353,7 +2403,7 @@ def spawn(gpus, port0, serve_args, max_body_mb=None, procs=None):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=dev)
         procs.append(subprocess.Popen([*SERVE, "--port", str(port), *host, *serve_args], env=env,
                                       start_new_session=hasattr(os, "killpg"), preexec_fn=pre))
-        urls.append(f"http://127.0.0.1:{port}")
+        urls.append(f"http://{target_host}:{port}")
     return procs, urls
 
 

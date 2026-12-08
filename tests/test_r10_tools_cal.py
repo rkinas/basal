@@ -220,14 +220,29 @@ def test_fold_refuses_source_output_overlap_and_case_insensitive_basal_json_cali
             fold_mod.main(["--model", str(src), "--out", str(out), "--calibration", str(bad_cal)])
         assert not out.exists()
 
-    # Case-colliding external calibration.json (different contents from src/CALIBRATION.json) refused on case-insensitive FS
+    # Case-colliding external CALIBRATION.HEADER.json (different contents from src/CALIBRATION.header.json) refused
+    # on case-insensitive FS
     if derive._dir_case_insensitive(tmp_path):
-        diff_cal = cal_dir / "calibration.json"
-        diff_cal.write_text(json.dumps(dict(CAL, temperature_per_prim={"choice": 3.0})), encoding="utf-8")
+        (src / "CALIBRATION.header.json").write_text(json.dumps(CAL), encoding="utf-8")
+        diff_header = cal_dir / "CALIBRATION.HEADER.json"
+        diff_header.write_text(json.dumps(dict(CAL, temperature_per_prim={"choice": 3.0})), encoding="utf-8")
         out_ci = tmp_path / "out_ci"
-        with pytest.raises(SystemExit, match="calibration.json"):
-            fold_mod.main(["--model", str(src), "--out", str(out_ci), "--calibration", str(diff_cal)])
+        with pytest.raises(SystemExit, match="CALIBRATION.HEADER.json"):
+            fold_mod.main(["--model", str(src), "--out", str(out_ci), "--calibration", str(diff_header)])
         assert not out_ci.exists()
+
+    # Lowercase calibration.json writes safely to CALIBRATION.folded.calibration.json without colliding with
+    # out/CALIBRATION.json (even on case-insensitive FS)
+    lower_cal = cal_dir / "calibration.json"
+    lower_cal.write_text(json.dumps(dict(CAL, temperature_per_prim={"choice": 3.0, "noul": 1.2})), encoding="utf-8")
+    out_lower = tmp_path / "out_lower"
+    fold_mod.main(["--model", str(src), "--out", str(out_lower), "--calibration", str(lower_cal)])
+    assert (out_lower / "CALIBRATION.json").is_file()
+    assert (out_lower / "CALIBRATION.folded.calibration.json").is_file()
+    assert json.loads((out_lower / "CALIBRATION.folded.calibration.json").read_text(encoding="utf-8"))[
+        "temperature_per_prim"]["choice"] == pytest.approx(3.0 / 1.5)
+    assert json.loads((out_lower / "CALIBRATION.json").read_text(encoding="utf-8"))[
+        "temperature_per_prim"]["choice"] == pytest.approx(CAL["temperature_per_prim"]["choice"] / 1.5)
 
 
 def test_adapter_refuses_out_overlapping_model_or_adapter(tmp_path, monkeypatch):

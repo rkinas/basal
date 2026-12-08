@@ -58,10 +58,10 @@ def test_output_equal_to_input_is_refused(tmp_path):
 
 
 def test_request_lines_keep_every_request_field(tmp_path):
-    """A full-request line is sent as it is (media, facts, lang, model, detail, think, images and fields a later
+    """A full-request line is sent as it is (media, lang, model, detail, think, images and fields a later
     server may read), without the line's own id / gold / group / family / _notes."""
     req = {"state": "s", "questions": {"q": {"type": "noul", "instructions": "?"}}, "early_exit": "0.99",
-           "media": [{"type": "image", "data": "aGk="}], "facts": "auto", "lang": "pl", "model": "basal-x",
+           "media": [{"type": "image", "data": "aGk="}], "lang": "pl", "model": "basal-x",
            "detail": "high", "think": "off", "future_field": {"x": 1}}
     line = dict(req, id="r1", gold={"q": "yes"}, group="g", family="f", _note="mine")
     write(tmp_path / "in.jsonl", [line])

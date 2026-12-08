@@ -523,32 +523,3 @@ def test_req4_limits_refuses_max_error_on_multi():
     for val in (0.05, "x", True):
         with pytest.raises(server_mod.RequestError, match="max_error"):
             server_mod.to_items("Doc", {"m": {"type": "multi", "criteria": ["a", "b"], "max_error": val}})
-
-
-def test_req5_facts_auto_does_not_flip_english_prompt_to_polish():
-    srv = AppServer(Engine())
-    seen_prompts = []
-    orig_run = srv.backend.run_shared
-
-    def spy_run(groups, policy=None):
-        for prompts, _ in groups:
-            for p in prompts:
-                seen_prompts.append("".join(map(chr, p)))
-        return orig_run(groups, policy)
-
-    srv.backend.run_shared = spy_run
-
-    async def go():
-        w = asyncio.get_running_loop().create_task(srv.worker())
-        try:
-            # 2025-05-05 is Monday -> Polish "poniedziałek" (contains ł!)
-            return await srv.decide({"state": "Invoice date: 2025-05-05.", "facts": "auto",
-                                     "questions": {"q": {"type": "noul", "instructions": "Is it valid?"}}})
-        finally:
-            w.cancel()
-
-    asyncio.run(go())
-    assert seen_prompts
-    # Must stay English template ("Yes" / "No"), NOT Polish ("Tak" / "Nie")
-    assert any("Yes" in p for p in seen_prompts)
-    assert not any("Stan:" in p for p in seen_prompts)

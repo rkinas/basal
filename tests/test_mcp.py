@@ -47,6 +47,7 @@ def test_two_read_only_tools_without_models_keep_their_schemas():
     assert tools["decide"].input_schema["required"] == ["state", "question"]
     assert "model" not in tools["decide"].input_schema["properties"]
     assert "model" not in tools["decide_many"].input_schema["properties"]
+    assert "facts" not in tools["decide_many"].input_schema["properties"]
 
 
 def test_decide_asks_one_question():
@@ -77,9 +78,9 @@ def test_decide_many_passes_the_api_request_through():
     qs = {"route": {"type": "choice", "instructions": "Department?", "criteria": ["billing", "tech"]},
           "urgent": {"type": "noul", "instructions": "Urgent?"}}
     r = call(mcp_server.build(eng.decide), "decide_many", {"state": "Printer on fire.", "questions": qs,
-                                                           "facts": "auto"})
+                                                           "lang": "en"})
     assert not r.is_error
-    assert eng.bodies[-1] == {"state": "Printer on fire.", "questions": qs, "facts": "auto"}
+    assert eng.bodies[-1] == {"state": "Printer on fire.", "questions": qs, "lang": "en"}
     assert set(r.structured_content["answers"]) == {"route", "urgent"} and "usage" in r.structured_content
 
 

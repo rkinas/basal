@@ -409,12 +409,12 @@ def _gone(pids, seconds=20):
     return False
 
 
-@pytest.mark.parametrize("args,host", [
-    (["--model", "m"], "127.0.0.1"),  # (passed whatever basal-serve's default: 0.0.0.0 would expose the replicas)
-    (["--model", "m", "--host", "0.0.0.0"], "0.0.0.0"),  # the user's --host after --
-    (["--host=10.0.0.5", "--model", "m"], "10.0.0.5"),
+@pytest.mark.parametrize("args,host,url_host", [
+    (["--model", "m"], "127.0.0.1", "127.0.0.1"),  # (passed whatever basal-serve's default: 0.0.0.0 would expose the replicas)
+    (["--model", "m", "--host", "0.0.0.0"], "0.0.0.0", "127.0.0.1"),  # wildcard bind: router reaches via loopback
+    (["--host=10.0.0.5", "--model", "m"], "10.0.0.5", "10.0.0.5"),  # explicit bind host: router reaches that host
 ])
-def test_spawned_replicas_listen_on_localhost_unless_given_a_host(monkeypatch, args, host):
+def test_spawned_replicas_listen_on_localhost_unless_given_a_host(monkeypatch, args, host, url_host):
     argvs = []
 
     class Popen:
@@ -423,7 +423,7 @@ def test_spawned_replicas_listen_on_localhost_unless_given_a_host(monkeypatch, a
 
     monkeypatch.setattr(R.subprocess, "Popen", Popen)
     _, urls = R.spawn(["0", "1"], 9100, args)
-    assert urls == ["http://127.0.0.1:9100", "http://127.0.0.1:9101"]
+    assert urls == [f"http://{url_host}:9100", f"http://{url_host}:9101"]
     for argv in argvs:
         given = [a.split("=", 1)[1] if a.startswith("--host=") else argv[i + 1]
                  for i, a in enumerate(argv) if a == "--host" or a.startswith("--host=")]

@@ -22,6 +22,7 @@ import argparse
 import json
 import math
 import shutil
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from . import derive
@@ -248,10 +249,13 @@ def main(argv=None):
         raise SystemExit(f"--calibration {calp}: no such file")
     cal = read_calibration(calp) if calp.exists() else {}
     # a given file that is not one of the model's own CALIBRATION files is written into --out rescaled as well (served
-    # as it is with the folded model, its temperatures were applied twice), under its own name: refused when one of the
-    # model's files takes that name, unless it is a copy of that file
+    # as it is with the folded model, its temperatures were applied twice). Files matching CALIBRATION*.json keep their
+    # name (refused on collision with a model file unless identical); other names are mapped to
+    # CALIBRATION.folded.<stem>.json so server.NOT_MODEL_FILES excludes them from model_content / model_weights digests
+    # without colliding with basal-serve auto-discovery names (CALIBRATION.gguf.json, CALIBRATION.fp8.json, etc.).
     model_cals = list(md.glob(CALIBRATIONS))
     given = bool(a.calibration) and not any(derive.same_destination(calp, f) for f in model_cals)
+    given_name = None
     if given:
         reserved = (
             calp.name.lower() in ("config.json", "basal.json")
@@ -261,18 +265,34 @@ def main(argv=None):
         if reserved:
             raise SystemExit(f"--calibration {calp}: the folded folder gets the model's own {calp.name}; give the file "
                              "another name to have it written there rescaled as well")
-        for f in sorted(md.iterdir()):
-            if not f.is_file() or f.name in ("MANIFEST.md", "SHA256SUMS"):
-                continue
-            if not derive.same_destination(out / calp.name, out / f.name):
-                continue
-            if derive.same_destination(f, calp):
-                continue
-            if any(derive.same_destination(f, mc) for mc in model_cals) and read_calibration(f) == cal:
-                given = False
-                break
-            raise SystemExit(f"--calibration {calp}: the folded folder gets the model's own {calp.name}; give the file "
-                             "another name to have it written there rescaled as well")
+        existing = [f for f in sorted(md.iterdir()) if f.is_file() and f.name not in ("MANIFEST.md", "SHA256SUMS")]
+        if fnmatchcase(calp.name, CALIBRATIONS):
+            for f in existing:
+                if not derive.same_destination(out / calp.name, out / f.name):
+                    continue
+                if derive.same_destination(f, calp):
+                    continue
+                if any(derive.same_destination(f, mc) for mc in model_cals) and read_calibration(f) == cal:
+                    given = False
+                    break
+                raise SystemExit(f"--calibration {calp}: the folded folder gets the model's own {calp.name}; give the file "
+                                 "another name to have it written there rescaled as well")
+            if given:
+                given_name = calp.name
+        else:
+            stem = calp.stem.strip(".")
+            base = f"CALIBRATION.folded.{stem}" if stem else "CALIBRATION.folded"
+
+            def taken(name):
+                return any(derive.same_destination(out / name, out / f.name) for f in existing)
+
+            if not taken(f"{base}.json"):
+                given_name = f"{base}.json"
+            else:
+                n = 2
+                while taken(f"{base}.{n}.json"):
+                    n += 1
+                given_name = f"{base}.{n}.json"
     T = a.temperature if a.temperature is not None else pick(cal, a.q_type, a.bucket)
     if not (T > 0 and math.isfinite(T)):
         raise SystemExit(f"temperature {T}: give a positive number")
@@ -284,17 +304,17 @@ def main(argv=None):
     # each file is checked against the source as basal-serve checks it (the model's own files: foreign_calibration; the
     # given one: calibration_mismatch) before rescaled() binds it to the folded folder: rebound, a file of other weights
     # passed the server's identity check with its thresholds
-    todo = [(f, read_calibration(f), foreign_calibration) for f in sorted(md.glob(CALIBRATIONS))]
-    todo += [(calp, cal, calibration_mismatch)] if given else []
-    for f, c, check in todo:
+    todo = [(f, f.name, read_calibration(f), foreign_calibration) for f in sorted(md.glob(CALIBRATIONS))]
+    todo += [(calp, given_name, cal, calibration_mismatch)] if given else []
+    for f, dest_name, c, check in todo:
         foreign = check(c, a.model, md)
         if foreign and any(c.get(k) for k in UNVALIDATED_OUT):
             print(f"basal-fold-temperature: warning: {f.name}: {foreign}; its certified parts are left out of the "
                   "folded file (refit it on the folded checkpoint with basal-calibrate)")
         folded = rescaled(c, T, out, content, weights, foreign, a.model)
-        (out / f.name).write_text(json.dumps(folded, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+        (out / dest_name).write_text(json.dumps(folded, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
     if given:
-        print(f"basal-fold-temperature: {calp} rescaled to {out / calp.name}: serve the folded model with that file, "
+        print(f"basal-fold-temperature: {calp} rescaled to {out / given_name}: serve the folded model with that file, "
               f"not with {calp} (its temperatures would be applied twice)")
     form = f"{name} / T" if kind == "scale" else f"(1 + {name}) / T - 1"
     print(f"basal-fold-temperature: T = {T:g} folded into {out} ({form}"
