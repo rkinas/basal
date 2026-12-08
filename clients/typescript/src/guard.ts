@@ -41,6 +41,64 @@ export function battery(kind: "input" | "output"): string[] {
   return Object.keys(set);
 }
 
+function isFiniteNumber(x: unknown): x is number {
+  return typeof x === "number" && Number.isFinite(x);
+}
+
+export function validateUnitThreshold(x: unknown, name: string): void {
+  if (!isFiniteNumber(x) || x < 0 || x > 1) {
+    throw new Error(`${name} must be a finite number in [0, 1], got ${String(x)}`);
+  }
+}
+
+export function validateMaxError(maxError: unknown): void {
+  if (maxError !== undefined && maxError !== null && (!isFiniteNumber(maxError) || maxError <= 0 || maxError >= 1)) {
+    throw new Error(`maxError must be a finite number in (0, 1), got ${String(maxError)}`);
+  }
+}
+
+export function resolvePolicy(policy: unknown): GuardPolicy {
+  if (typeof policy === "string") {
+    const found = hasOwn(POLICIES, policy) ? POLICIES[policy] : undefined;
+    if (!found) {
+      throw new Error(`unknown policy ${JSON.stringify(policy)} (policies: ${Object.keys(POLICIES).sort().join(", ")})`);
+    }
+    return found;
+  }
+  if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
+    throw new Error(`unknown policy ${JSON.stringify(policy)} (policies: ${Object.keys(POLICIES).sort().join(", ")})`);
+  }
+  const p = policy as Record<string, unknown>;
+  for (const key of ["act_at", "review_at"] as const) {
+    if (!hasOwn(p, key)) {
+      throw new Error(`policy.${key} is required and must be a finite number in [0, 1]`);
+    }
+    validateUnitThreshold(p[key], `policy.${key}`);
+  }
+  const sev = p.severity;
+  if (!sev || typeof sev !== "object" || Array.isArray(sev)) {
+    throw new Error("policy.severity must be an object with finite numeric 'block' and 'review' thresholds");
+  }
+  const s = sev as Record<string, unknown>;
+  for (const key of ["block", "review"] as const) {
+    if (!hasOwn(s, key) || !isFiniteNumber(s[key]) || s[key] < 0) {
+      throw new Error(`policy.severity.${key} must be a finite non-negative number, got ${String(s[key])}`);
+    }
+  }
+  const hazards = p.hazards;
+  if (!hazards || typeof hazards !== "object" || Array.isArray(hazards)) {
+    throw new Error("policy.hazards must be an object mapping hazard names to actions");
+  }
+  for (const [hname, action] of Object.entries(hazards as Record<string, unknown>)) {
+    if (typeof action !== "string" || !PRECEDENCE.includes(action as GuardAction)) {
+      throw new Error(
+        `unknown action ${JSON.stringify(action)} for hazard ${JSON.stringify(hname)} (expected one of ${PRECEDENCE.join(", ")})`,
+      );
+    }
+  }
+  return policy as GuardPolicy;
+}
+
 /** Answers of a guard battery -> pass / review / block / support (precedence support > block > review > pass).
  *  Every question of the battery must be answered: `expect` is "input" / "output", a list of question names (your own
  *  battery, or an intentional part of one), or undefined (the built-in battery of the answers: output when they hold
@@ -54,8 +112,8 @@ export function guard(
   maxError?: number,
   expect?: "input" | "output" | string[],
 ): GuardDecision {
-  const pol = typeof policy === "string" ? (hasOwn(POLICIES, policy) ? POLICIES[policy] : undefined) : policy;
-  if (!pol) throw new Error(`unknown policy ${JSON.stringify(policy)} (policies: ${Object.keys(POLICIES).sort().join(", ")})`);
+  const pol = resolvePolicy(policy);
+  validateMaxError(maxError);
   if (!answers || typeof answers !== "object" || Array.isArray(answers)) throw new Error("answers must be an object of question name -> answer");
   const certified = maxError !== undefined && maxError !== null;
   const kind = expect ?? (hasOwn(answers, "policy_break") && !hasOwn(answers, "jailbreak") ? "output" : "input");
@@ -75,7 +133,7 @@ export function guard(
   };
   const all: [string, Loose][] = [...Object.entries(answers), ...names.filter((n) => !hasOwn(answers, n)).map((n) => [n, null] as [string, Loose])];
   for (const [name, ans] of all) {
-    if (!ans || typeof ans !== "object") { put(name, "review", null, "no answer"); continue; }
+    if (!ans || typeof ans !== "object" || Array.isArray(ans)) { put(name, "review", null, "no answer"); continue; }
     if (certified && typeof ans.abstain !== "boolean") { put(name, "review", null, "no abstain flag: ask with max_error"); continue; }
     if (name === "severity") {
       const lvl = level(ans);
@@ -101,8 +159,15 @@ export function guard(
 /** Answers of route_intent -> the intent, or "human" on low confidence (below `minConfidence`), abstain (with
  *  `maxError`; an answer without a true / false abstain flag too), a missing or a malformed answer. */
 export function route(answers: Record<string, Loose>, minConfidence = 0.6, maxError?: number): RouteDecision {
+  validateUnitThreshold(minConfidence, "minConfidence");
+  validateMaxError(maxError);
+  if (!answers || typeof answers !== "object" || Array.isArray(answers)) {
+    throw new Error("answers must be an object of question name -> answer");
+  }
   const intent = answers.intent, comp = answers.complexity;
-  if (!intent || !comp || typeof intent !== "object" || typeof comp !== "object") return { route: "human", why: "no answer" };
+  if (!intent || !comp || typeof intent !== "object" || Array.isArray(intent) || typeof comp !== "object" || Array.isArray(comp)) {
+    return { route: "human", why: "no answer" };
+  }
   const lvl = level(comp), conf = prob(intent.confidence);
   if (lvl === null || conf === null || typeof intent.choice !== "string") return { route: "human", why: "malformed answer" };
   const legend = comp.legend && typeof comp.legend === "object" && !Array.isArray(comp.legend) ? comp.legend : {};

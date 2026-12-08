@@ -659,9 +659,19 @@ def test_selfcheck_make_reference_rejects_truncated_response(tmp_path, monkeypat
             return {"models": [{"name": "m", "mode": "eager", "temperature_per_prim": {}}]}
         idx = calls["n"]
         calls["n"] += 1
+        def _keys(q):
+            t = q.get("type", "choice")
+            if t == "noul":
+                return ["true", "false"]
+            crit = q.get("criteria")
+            if t == "score" and isinstance(crit, list):
+                return [str(i) for i in range(len(crit))]
+            return list(crit) if isinstance(crit, dict) else [str(x) for x in (crit or ())]
+
         answers = {
-            k: {"type": q["type"], "probabilities": {"true": 0.5, "false": 0.5}}
+            k: {"type": q["type"], "probabilities": {opt: 1.0 / len(ks) for opt in ks}}
             for k, q in body["questions"].items()
+            for ks in [_keys(q)]
         }
         return {"answers": answers, "usage": {"truncated": idx == 1}}
 

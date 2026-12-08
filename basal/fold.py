@@ -162,6 +162,8 @@ def fold_checkpoint(md, out, T):
     from safetensors import safe_open
     from safetensors.torch import save_file
     md, out = Path(md), Path(out)
+    if (out.is_symlink() or out.exists()) and not out.is_dir():
+        raise SystemExit(f"--out {out}: not a directory")
     if derive.paths_overlap(out, md):
         raise SystemExit(f"--out {out}: overlaps the source model directory {md}; choose another --out")
     why = looped_refused(md, md)
@@ -228,6 +230,8 @@ def main(argv=None):
     ap.add_argument("--temperature", type=float, default=None, help="fold this temperature instead")
     a = ap.parse_args(argv)
     out = Path(a.out)
+    if (out.is_symlink() or out.exists()) and not out.is_dir():
+        raise SystemExit(f"--out {out}: not a directory")
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise SystemExit(f"--out {out}: exists and is not an empty directory")
     from .adapter import check_space

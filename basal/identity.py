@@ -47,7 +47,7 @@ from .agree import QUESTIONS, build, compare, decisions, orders, own_questions  
 from .engine import ATTN, GraphBackend, resolve
 from .jsonl import finite, write_json
 from .server import default_orders, lean_arg, merge_arg, nvfp4_args
-from .prompt import model_format
+from .prompt import model_format, model_layout
 
 GATE = 0.999
 
@@ -78,13 +78,26 @@ def reference_gemma(be, toks, ids):
 def identity_refused(model_dir, given):
     """Why the gate cannot check a model, or None: its reference (reference, reference_gemma) is the plain causal
     forward, one pass of every layer, one prompt at a time, so a looped model (varloop.json) would be compared with its
-    base model and a model read two-way, with isolated options or its state prefix both ways (derive.reading_refused)
-    with another reading than the engine's: every path would fail the gate for the reference's sake."""
+    base model and a model read two-way, with isolated options, its state prefix both ways, or header layout
+    (bench.offline_reading_refused, derive.reading_refused) with another reading than the engine's: every path would
+    fail the gate for the reference's sake."""
+    from .bench import offline_reading_refused
     why = derive.varloop_refused(model_dir, given, "the identity gate", "takes its reference from the plain forward, "
                                  "one pass of every layer, and would compare the looped engine with its base model")
-    how = derive.reading_refused(model_dir)
-    return why or how and (f"{given}: {how}; the identity gate takes its reference from the plain causal forward and "
-                           "would compare the engine with another reading than its own")
+    if why:
+        return why
+    try:
+        offline = offline_reading_refused(model_dir, "basal-bench --identity")
+    except (ValueError, TypeError, AttributeError) as e:
+        return f"basal-bench --identity: {given}: {e}"
+    if offline:
+        return offline
+    try:
+        how = derive.reading_refused(model_dir)
+    except (ValueError, TypeError, AttributeError) as e:
+        return f"basal-bench --identity: {given}: {e}"
+    return how and (f"{given}: {how}; the identity gate takes its reference from the plain causal forward and "
+                    "would compare the engine with another reading than its own")
 
 
 def run_path(be, groups, per_call):
@@ -149,16 +162,28 @@ def main(argv=None):
                          "--questions)")
     if (a.reference_merge or a.reference_lean) and not a.reference_attn:
         a.reference_attn = a.attn
-    why = identity_refused(resolve(a.model, metadata_only=True), a.model)  # (before the weights download)
+    if a.reference_attn and a.against:
+        raise SystemExit("--reference-attn and --against do not combine")
+    meta = resolve(a.model, metadata_only=True)
+    why = identity_refused(meta, a.model)  # (before the weights download)
     if why:
         raise SystemExit(why)
+    if a.against:
+        against_meta = resolve(a.against, metadata_only=True)
+        why_against = identity_refused(against_meta, a.against)
+        if why_against:
+            raise SystemExit(why_against)
+        if model_format(against_meta) != model_format(meta) or model_layout(against_meta) != model_layout(meta):
+            raise SystemExit(
+                f"--against {a.against}: prompt format/layout "
+                f"({model_format(against_meta)}/{model_layout(against_meta)}) differs from "
+                f"{a.model} ({model_format(meta)}/{model_layout(meta)})"
+            )
     md = resolve(a.model)
-    fmt = model_format(md)
+    fmt, layout = model_format(md), model_layout(md)
     quant_args = nvfp4_args(a, md, a.quant)  # basal-omni in NVFP4: the input amax, as basal-serve reads it
     early = None
     if a.reference_attn:  # the reference engine first: the attention kernel is process-wide and fixed at capture
-        if a.against:
-            raise SystemExit("--reference-attn and --against do not combine")
         t0 = time.time()
         early = [GraphBackend(md, a.dtype, a.quant, compile=a.compile, shared=True, warm=a.reference == "plain",
                               attn=a.reference_attn, merge=merge_arg(a.reference_merge or a.merge),
@@ -182,7 +207,7 @@ def main(argv=None):
     qs = None
     if a.questions:
         qs = own_questions(a.questions, fmt, a.n_questions)
-    single, multi, long = build(ref_be.tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs)
+    single, multi, long = build(ref_be.tok, fmt, a.n_single, a.n_multi, a.n_long, a.seed, qs, layout=layout)
     if not (single or multi or long):
         raise SystemExit("basal-identity: nothing to check (no synthetic items and no usable --questions items)")
     rnd = random.Random(a.seed)

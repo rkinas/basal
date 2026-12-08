@@ -323,7 +323,10 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true", help="write into a directory that is not empty")
     a = ap.parse_args(argv)
 
-    out = Path(a.out).resolve()
+    out_raw = Path(a.out)
+    if out_raw.is_symlink() and not out_raw.is_dir():
+        raise SystemExit(f"--out {out_raw}: not a directory")
+    out = out_raw.resolve()
     if out.exists() and not out.is_dir():
         raise SystemExit(f"--out {out}: not a directory")
     labelled = Path(a.labelled)
@@ -456,9 +459,9 @@ def main(argv=None):
     lora_dir = out / "lora"
     _unlink_symlink(lora_dir)
     if lora_dir.is_dir():
-        for f in list(lora_dir.iterdir()):
-            if f.is_symlink():
-                f.unlink()
+        shutil.rmtree(lora_dir)
+    elif lora_dir.exists():
+        lora_dir.unlink()
     model.save_pretrained(lora_dir)
     merged = model.merge_and_unload()
     clean_stale(out)

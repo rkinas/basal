@@ -35,7 +35,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import httpx
 from starlette.requests import ClientDisconnect
@@ -47,6 +47,7 @@ from .disconnect import CLIENT_GONE, until_disconnect
 from .prompt import RequestError
 from .request import BIG_BODY, check_values
 from .signals import end_group, on_hard_exit
+from .urlutil import join_url, normalize_base_url
 
 ROUTE = "/v1/chat/completions"
 READ_TIMEOUT_S = 600.0  # the longest wait for the chat server's next bytes (a generation's next chunk)
@@ -135,6 +136,11 @@ def refused(a, kind):
         return f"--chat-gpu-memory {a.chat_gpu_memory:g}: give a share of the GPU's memory between 0 and 1"
     if a.chat_max_requests < 1:
         return "--chat-max-requests: give at least 1"
+    if a.chat_url:
+        try:
+            normalize_base_url(a.chat_url)
+        except ValueError as e:
+            return f"--chat-url {e}"
     if a.chat_url and not (a.chat_name or a.chat_model):
         return "--chat-url needs --chat-name: the model name the chat server serves"
     if not a.chat_url:
@@ -196,11 +202,7 @@ def free_port():
 def _join_url(base, suffix):
     """Join an endpoint suffix (/health, /v1/models, /v1/chat/completions) onto a server base URL, preserving any
     query string and avoiding /v1/health or /v1/v1/... when base already ends in /v1."""
-    u = urlsplit(base)
-    p = u.path.rstrip("/")
-    if p.endswith("/v1") and (suffix.startswith("/v1/") or suffix == "/health"):
-        p = p[:-3]
-    return urlunsplit((u.scheme, u.netloc, p + suffix, u.query, ""))
+    return join_url(base, suffix, dedup_v1=True)
 
 
 MEDIA_PART_KEYS = (
@@ -325,7 +327,7 @@ class ChatSidecar:
         # 127.0.0.1 never go through a proxy, which would see the prompts
         self.trust_env = bool(url) and proxied(url)
         if url:
-            self.url = url.rstrip("/")
+            self.url = normalize_base_url(url)
             return
         self.spawn_args, self.ports = (python, mem, max_len, extra), []
         self.log_file = open(log, "ab")  # (vLLM's output, of every start; closed with the sidecar)

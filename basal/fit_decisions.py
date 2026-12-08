@@ -69,6 +69,7 @@ from .derive import (
     same_destination as _same_destination,
 )
 from .jsonl import JSONLError, read_lines, write, write_json
+from .urlutil import join_url, normalize_base_url
 
 ROWS_FORMAT = "basal.decision_rows/1"
 REPORT_FORMAT = "basal.decision_rules.report/1"
@@ -195,31 +196,43 @@ def read_labelled(path, part):
     return bodies, decisions
 
 
+def _safe_url(url):
+    from .ui import redact
+    return redact("url", url)
+
+
 # -- collection ----------------------------------------------------------------------------------------------------
 def base_url(url):
-    return url.rstrip("/").removesuffix("/v1/systemone").removesuffix("/v1/basal")
+    try:
+        return normalize_base_url(url, strip_endpoints=("/v1/systemone", "/v1/basal"))
+    except ValueError as e:
+        raise FitError(str(e)) from None
 
 
 def model_entry(base, api_key):
     """GET /v1/models of the server -> its first model entry; refuses a blending router."""
     import httpx
     try:
-        r = httpx.get(base + "/v1/models", timeout=30, headers=headers(api_key), trust_env=proxied(base),
+        models_url = join_url(base, "/v1/models")
+    except ValueError as e:
+        raise FitError(str(e)) from None
+    try:
+        r = httpx.get(models_url, timeout=30, headers=headers(api_key), trust_env=proxied(base),
                       **env_certs(base))
-        why = refused(base, r.status_code, api_key)
+        why = refused(_safe_url(base), r.status_code, api_key) if r.status_code in (401, 403) else None
         if why:
             raise FitError(why)
         r.raise_for_status()
         data = r.json()
         if isinstance(data, dict) and data.get("blend"):
-            raise FitError(f"{base}: the server blends multiple models (router blend): decision rules cannot bind "
-                           "blended probabilities to a single replica's inference signature (collect from each "
-                           "replica directly)")
+            raise FitError(f"{_safe_url(base)}: the server blends multiple models (router blend): decision rules "
+                           "cannot bind blended probabilities to a single replica's inference signature (collect from "
+                           "each replica directly)")
         return data["models"][0]
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
         if isinstance(e, FitError):
             raise
-        raise FitError(f"{base}: no basal server answers GET /v1/models ({e})") from None
+        raise FitError(f"{_safe_url(base)}: no basal server answers GET /v1/models ({_safe_url(str(e))})") from None
 
 
 def _active_routing(caps):
@@ -250,14 +263,18 @@ def check_no_blend(base, api_key):
     """Refuse a routing router (blend, cascade, fallback, script routes) via GET /v1/capabilities when served."""
     import httpx
     try:
-        r = httpx.get(base + "/v1/capabilities", timeout=30, headers=headers(api_key), trust_env=proxied(base),
+        caps_url = join_url(base, "/v1/capabilities")
+    except ValueError as e:
+        raise FitError(str(e)) from None
+    try:
+        r = httpx.get(caps_url, timeout=30, headers=headers(api_key), trust_env=proxied(base),
                       **env_certs(base))
         if getattr(r, "status_code", None) == 200:
             reasons = _active_routing(r.json())
             if reasons:
-                raise FitError(f"{base}: the server uses {', '.join(reasons)}: decision rules cannot bind routed or "
-                               "replaced probabilities to a single replica's inference signature (collect from each "
-                               "replica directly)")
+                raise FitError(f"{_safe_url(base)}: the server uses {', '.join(reasons)}: decision rules cannot bind "
+                               "routed or replaced probabilities to a single replica's inference signature (collect "
+                               "from each replica directly)")
     except FitError:
         raise
     except Exception:  # noqa: BLE001 (server may not serve /v1/capabilities)
@@ -307,10 +324,10 @@ def collect(url, parts, concurrency, api_key):
     try:
         dr.check_backend(sig)
     except dr.DecisionRulesError as e:
-        raise FitError(f"{base}: {e}") from None
+        raise FitError(f"{_safe_url(base)}: {e}") from None
     if sig["think"] not in (None, "off"):
-        raise FitError(f"{base}: the server runs --think, so requests without \"think\" reason before they are "
-                       "answered: decision rules are fitted on answers without think (start it without --think)")
+        raise FitError(f"{_safe_url(base)}: the server runs --think, so requests without \"think\" reason before they "
+                       "are answered: decision rules are fitted on answers without think (start it without --think)")
     warning = deterministic_warning(before)
     if warning:
         print(warning, file=sys.stderr)
@@ -318,16 +335,16 @@ def collect(url, parts, concurrency, api_key):
     rows, errors = [], []
     for part, (bodies, decisions) in parts.items():
         print(f"{part}: {len(bodies)} requests, {len(decisions)} labelled decisions", file=sys.stderr)
-        answers = asyncio.run(post_all(base + "/v1/systemone", bodies, concurrency, api_key))
+        answers = asyncio.run(post_all(join_url(base, "/v1/systemone"), bodies, concurrency, api_key))
         rows += answer_rows(decisions, bodies, answers, before.get("early_exit_default"), errors,
                             expected_model=expected_model)
     after = dr.inference_signature(model_entry(base, api_key))
     diff = dr.signature_diff(sig, after)
     if diff:
-        raise FitError(f"{base}: the server's inference signature changed during the collection ({', '.join(diff)}): "
-                       "collect again on a server that keeps its setup")
+        raise FitError(f"{_safe_url(base)}: the server's inference signature changed during the collection "
+                       f"({', '.join(diff)}): collect again on a server that keeps its setup")
     if errors:
-        raise problems(errors, f"{base}: requests without a usable answer")
+        raise problems(errors, f"{_safe_url(base)}: requests without a usable answer")
     header = {"format": ROWS_FORMAT, "experimental": True, "basal_version": __version__, "inference_signature": sig,
               "deterministic": before.get("deterministic"), "serving_numerics": before.get("serving_numerics")}
     return header, rows
@@ -374,7 +391,7 @@ def answer_rows(decisions, bodies, answers, early_exit_default, errors, expected
         if isinstance(r, Exception):
             if d["req"] not in failed:
                 failed.add(d["req"])
-                errors.append(f"{d['part']} line {d['line']}: {r}")
+                errors.append(f"{d['part']} line {d['line']}: {_safe_url(str(r))}")
             continue
         why = _routed_response_reason(r, expected_model)
         if why:

@@ -167,13 +167,13 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
 
     from .engine import resolve
     from .server import model_identity
+    out = Path(out)
+    if (out.is_symlink() or out.exists()) and not out.is_dir():
+        raise SystemExit(f"--out {out}: not a directory")
     src = resolve(base, revision)
     if (src / "basal.json").exists():
         raise SystemExit(f"{base} is already a basal model (it has basal.json): serve it as it is")
-    out = Path(out)
     check_out(src, out)
-    if out.exists() and not out.is_dir():
-        raise SystemExit(f"--out {out}: not a directory")
     if out.exists() and any(out.iterdir()) and not force:
         raise SystemExit(f"--out {out}: not empty (--force replaces the links and files basal-attach writes)")
     chat_template_text = None

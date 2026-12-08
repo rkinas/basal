@@ -169,12 +169,46 @@ def questions(name, lang=None, state="", max_error=None):
     return qs
 
 
+def _finite_number(x):
+    return not isinstance(x, bool) and isinstance(x, (int, float)) and math.isfinite(x)
+
+
+def _validate_unit_threshold(x, name):
+    if not _finite_number(x) or not 0 <= x <= 1:
+        raise ValueError(f"{name} must be a finite number in [0, 1], got {x!r}")
+
+
+def _validate_max_error(max_error):
+    if max_error is not None and (not _finite_number(max_error) or not 0 < max_error < 1):
+        raise ValueError(f"max_error must be a finite number in (0, 1), got {max_error!r}")
+
+
 def _policy(policy):
-    if isinstance(policy, dict):
-        return policy
-    if policy not in POLICIES:
+    if isinstance(policy, str):
+        if policy not in POLICIES:
+            raise ValueError(f"unknown policy {policy!r} (policies: {', '.join(sorted(POLICIES))})")
+        return POLICIES[policy]
+    if not isinstance(policy, dict):
         raise ValueError(f"unknown policy {policy!r} (policies: {', '.join(sorted(POLICIES))})")
-    return POLICIES[policy]
+    for key in ("act_at", "review_at"):
+        if key not in policy:
+            raise ValueError(f"policy.{key} is required and must be a finite number in [0, 1]")
+        _validate_unit_threshold(policy[key], f"policy.{key}")
+    sev = policy.get("severity")
+    if not isinstance(sev, dict):
+        raise ValueError("policy.severity must be an object with finite numeric 'block' and 'review' thresholds")
+    for key in ("block", "review"):
+        if key not in sev or not _finite_number(sev[key]) or sev[key] < 0:
+            raise ValueError(f"policy.severity.{key} must be a finite non-negative number, got {sev.get(key)!r}")
+    hazards = policy.get("hazards")
+    if not isinstance(hazards, dict):
+        raise ValueError("policy.hazards must be an object mapping hazard names to actions")
+    for hname, action in hazards.items():
+        if not isinstance(action, str) or action not in PRECEDENCE:
+            raise ValueError(
+                f"unknown action {action!r} for hazard {hname!r} (expected one of {', '.join(PRECEDENCE)})"
+            )
+    return policy
 
 
 def _prob(x):
@@ -216,6 +250,7 @@ def guard(answers, policy="strict", max_error=None, expect=None):
     certified) is a review, as is one without a true / false abstain flag. The thresholds are then those of the model's
     calibration, not numbers of the policy."""
     pol = _policy(policy)
+    _validate_max_error(max_error)
     if not isinstance(answers, dict):
         raise ValueError("answers must be an object of question name -> answer")
     if expect is None:
@@ -225,6 +260,8 @@ def guard(answers, policy="strict", max_error=None, expect=None):
 
     def put(name, action, p=None, why=None):
         nonlocal worst
+        if action not in PRECEDENCE:
+            raise ValueError(f"unknown action {action!r} (expected one of {', '.join(PRECEDENCE)})")
         checks[name] = {"action": action, "p": p, **({"why": why} if why else {})}
         if PRECEDENCE.index(action) < PRECEDENCE.index(worst):
             worst = action
@@ -268,6 +305,10 @@ def route(answers, min_confidence=0.6, max_error=None):
     (below `min_confidence`), an abstain (with max_error; an answer without a true / false abstain flag too), a missing
     or a malformed answer (a confidence that is not a finite number in [0, 1], complexity without a {level:
     probability} map) routes to a human."""
+    _validate_unit_threshold(min_confidence, "min_confidence")
+    _validate_max_error(max_error)
+    if not isinstance(answers, dict):
+        raise ValueError("answers must be an object of question name -> answer")
     intent, comp = answers.get("intent"), answers.get("complexity")
     if not intent or not comp or not isinstance(intent, dict) or not isinstance(comp, dict):
         return {"route": "human", "why": "no answer"}

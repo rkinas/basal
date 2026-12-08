@@ -502,9 +502,13 @@ def _opened(e, questions, answers):
     return {**base, **norm}
 
 
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
 def _error(r):
     try:
-        data = r.json()
+        data = r.json(parse_constant=_reject_constant)
     except ValueError:
         data = None
     err = data.get("error") if isinstance(data, dict) else None
@@ -534,7 +538,7 @@ def _error(r):
 def _json(r):
     """The JSON of a 200 reply; a body that is not JSON (a proxy's HTML page) is a ServerError, as every other failure."""
     try:
-        return r.json()
+        return r.json(parse_constant=_reject_constant)
     except ValueError:
         raise ServerError(r.status_code, f"the reply is not JSON: {r.text[:200]!r}") from None
 
@@ -543,6 +547,12 @@ def _answers(reply, questions=None):
     answers = reply.get("answers") if isinstance(reply, dict) else None
     if not isinstance(answers, dict):
         raise ServerError(200, f"the reply has no answers: {str(reply)[:200]!r}")
+    for k, a in answers.items():
+        if a is not None and not isinstance(a, dict):
+            raise ServerError(
+                200,
+                f"the reply has a malformed answer for {k!r}: expected an object or null, got {type(a).__name__}",
+            )
     if isinstance(questions, dict):
         sent = _wire_keys(questions)
         missing = [k for k in sent if k not in answers]
@@ -640,6 +650,8 @@ def _check_url(url):
         if "@" in url:
             raise ValueError("url must not contain embedded credentials")
         raise ValueError("url must be an http:// or https:// URL with a host")
+    if u.netloc.endswith(":"):
+        raise ValueError("url must not have an empty port")
     if u.fragment or "#" in url:
         raise ValueError("url must not contain a fragment")
 
@@ -907,13 +919,17 @@ class Basal(_Client):
     def guard(self, state, kind="input", policy="strict", lang=None, max_error=None, *, timeout=None, fail_open=None):
         """Run the guard_input / guard_output battery on state -> presets.guard(): {"action": pass | review | block |
         support, "reason", "checks"} plus "answers". max_error takes the thresholds from the model's calibration."""
-        from .presets import guard
+        from .presets import _policy, _validate_max_error, guard
+        _policy(policy)
+        _validate_max_error(max_error)
         answers = self.preset(state, "guard_" + kind, lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**guard(answers, policy, max_error, expect=kind), "answers": answers}
 
     def route(self, state, lang=None, min_confidence=0.6, max_error=None, *, timeout=None, fail_open=None):
         """Run route_intent on state -> presets.route(): the intent, or "human" on low confidence / abstain."""
-        from .presets import route
+        from .presets import _validate_max_error, _validate_unit_threshold, route
+        _validate_unit_threshold(min_confidence, "min_confidence")
+        _validate_max_error(max_error)
         answers = self.preset(state, "route_intent", lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**route(answers, min_confidence, max_error), "answers": answers}
 
@@ -1028,12 +1044,16 @@ class AsyncBasal(_Client):
 
     async def guard(self, state, kind="input", policy="strict", lang=None, max_error=None, *, timeout=None,
                     fail_open=None):
-        from .presets import guard
+        from .presets import _policy, _validate_max_error, guard
+        _policy(policy)
+        _validate_max_error(max_error)
         answers = await self.preset(state, "guard_" + kind, lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**guard(answers, policy, max_error, expect=kind), "answers": answers}
 
     async def route(self, state, lang=None, min_confidence=0.6, max_error=None, *, timeout=None, fail_open=None):
-        from .presets import route
+        from .presets import _validate_max_error, _validate_unit_threshold, route
+        _validate_unit_threshold(min_confidence, "min_confidence")
+        _validate_max_error(max_error)
         answers = await self.preset(state, "route_intent", lang, max_error, timeout=timeout, fail_open=fail_open)
         return {**route(answers, min_confidence, max_error), "answers": answers}
 

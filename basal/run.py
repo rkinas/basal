@@ -47,6 +47,7 @@ import statistics
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -61,6 +62,7 @@ from .auth import env_certs, proxied
 from .cli import add_api_key, headers, pool, positive, refused
 from .jsonl import dumps, finite
 from .textio import open_text
+from .urlutil import join_url, normalize_base_url
 
 LOCAL = ("id", "gold", "group", "family")  # a line's own fields (as basal-calibrate reads them), never sent
 GONE = (502, 503, 504)  # no answer from the server now: a proxy without its server, starting / overloaded, timed out
@@ -349,18 +351,21 @@ def _router_models_from_caps(caps):
 async def served_models(c, url):
     """GET /v1/models (and /v1/capabilities for active router cascade / fallback / route identity) of the server
     behind --url, or None when it does not answer /v1/models."""
-    if "/v1/" not in url:
+    u = urlsplit(normalize_base_url(url))
+    if "/v1/" not in u.path:
         return None
-    base = url.split("/v1/")[0]
+    base = normalize_base_url(url, strip_endpoints=("/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/decide"))
+    if urlsplit(base).path == u.path:
+        base = urlunsplit((u.scheme, u.netloc, u.path.rsplit("/v1/", 1)[0].rstrip("/"), u.query, ""))
     try:
-        r = await c.get(base + "/v1/models")
+        r = await c.get(join_url(base, "/v1/models"))
         data = r.json() if r.status_code == 200 else None
     except Exception:  # noqa: BLE001  (not served, not JSON, down)
         return None
     if not isinstance(data, dict):
         return data
     try:
-        rc = await c.get(base + "/v1/capabilities")
+        rc = await c.get(join_url(base, "/v1/capabilities"))
         caps = rc.json() if rc.status_code == 200 else None
     except Exception:  # noqa: BLE001  (not served, not JSON, down)
         caps = None
@@ -504,6 +509,10 @@ def kept(part, items):
 
 
 async def run(a, transport=None):
+    try:
+        normalize_base_url(a.url)
+    except ValueError as e:
+        raise SystemExit(f"basal-run: --url {e}") from None
     inp = Path(a.input)
     if not inp.exists():
         raise SystemExit(f"basal-run: --input {a.input}: no such file")

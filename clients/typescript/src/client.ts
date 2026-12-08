@@ -1,5 +1,5 @@
 import { BasalError, errorFromResponse, failsOpen, retryAfterOf } from "./errors.js";
-import { guard, route } from "./guard.js";
+import { guard, resolvePolicy, route, validateMaxError, validateUnitThreshold } from "./guard.js";
 import { PRESETS } from "./presets.js";
 import type {
   Answer,
@@ -315,10 +315,13 @@ function checkFailOpen(f: unknown, what: string): void {
     throw new TypeError(`${what}: a function (error, questions) => answers, not ${String(f)}`);
 }
 
+const HAS_SCHEME = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
 /** The server's URL, refused when the client is made unless it is an http(s) URL (relative to the page's in a
  *  browser): a malformed one failed every call as a network error, retried and answered by failOpen, as Python's
- *  client raises at once. */
-function checkUrl(url: unknown): asserts url is string {
+ *  client raises at once. Non-root relative browser URLs (e.g. "", "?tenant=blue", "api?tenant=blue") are resolved
+ *  against the page's directory URL so page subpaths are preserved. */
+function resolveBaseUrl(url: unknown): string {
   if (typeof url !== "string") throw new TypeError("url: must be a string");
   if (/[\x00-\x1f\x7f\s]/.test(url))
     throw new TypeError("url: invalid URL (whitespace and control characters are not allowed)");
@@ -326,17 +329,25 @@ function checkUrl(url: unknown): asserts url is string {
     throw new TypeError("url: invalid URL (backslashes are not allowed)");
   if (url.startsWith("//"))
     throw new TypeError("url: protocol-relative URLs are not allowed; use http:// or https://");
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(url)) {
+  const hasScheme = HAS_SCHEME.test(url);
+  if (hasScheme) {
     if (!/^https?:\/\/[^/?#]/i.test(url))
       throw new TypeError("url: expected an http:// or https:// URL (e.g. http://127.0.0.1:8000)");
     const sep = url.indexOf("://");
     const authority = url.slice(sep + 3).split(/[/?#]/, 1)[0] ?? "";
     if (authority.includes("@"))
       throw new TypeError("url: embedded credentials are not allowed; pass apiKey or headers instead");
+    if (authority.endsWith(":"))
+      throw new TypeError("url: invalid URL (empty port)");
   }
+  const locHref = (globalThis as { location?: { href?: string } }).location?.href;
   let u: URL | undefined;
   try {
-    u = new URL(url, (globalThis as { location?: { href?: string } }).location?.href);
+    if (hasScheme) {
+      u = new URL(url);
+    } else if (typeof locHref === "string") {
+      u = new URL(url, new URL(".", locHref));
+    }
   } catch {
     u = undefined;
   }
@@ -346,6 +357,10 @@ function checkUrl(url: unknown): asserts url is string {
     throw new TypeError("url: expected an http:// or https:// URL (e.g. http://127.0.0.1:8000)");
   if (u.hash || url.includes("#"))
     throw new TypeError("url: URL fragments (#...) are not allowed");
+  if (!hasScheme && !url.startsWith("/")) {
+    return u.href;
+  }
+  return url;
 }
 
 function splitBase(rawUrl: string): [string, string] {
@@ -357,6 +372,7 @@ function splitBase(rawUrl: string): [string, string] {
 
 function normalizeOrigin(rawUrl: string): string {
   const [base, query] = splitBase(rawUrl);
+  if (!base && rawUrl.startsWith("/") && query) return `/${query}`;
   return `${base}${query}`;
 }
 
@@ -404,8 +420,8 @@ export class Basal<C extends BasalOptions = {}> {
 
   constructor(options: C = {} as C) {
     const rawUrl = options.url ?? "http://127.0.0.1:8000";
-    checkUrl(rawUrl);
-    this.origin = normalizeOrigin(rawUrl);
+    const resolvedUrl = resolveBaseUrl(rawUrl);
+    this.origin = normalizeOrigin(resolvedUrl);
     this.url = joinUrl(this.origin, "/v1/systemone");
     this.timeoutMs = timeoutMs(options.timeout ?? 60);
     const retries = options.retries ?? 0;
@@ -543,7 +559,16 @@ export class Basal<C extends BasalOptions = {}> {
     if (found === null || typeof found !== "object" || Array.isArray(found))
       throw new BasalError("server", "the response has no answers", { status: 200, body: JSON.stringify(res) });
     const answers = Object.fromEntries(
-      Object.entries(found as DecisionResponse["answers"]).map(([k, a]) => [k, complete(a)]));
+      Object.entries(found as Record<string, unknown>).map(([k, a]) => {
+        if (a !== null && (typeof a !== "object" || Array.isArray(a))) {
+          throw new BasalError("server", `the response has a malformed answer for ${JSON.stringify(k)}`, {
+            status: 200,
+            body: JSON.stringify(res),
+          });
+        }
+        return [k, complete(a)];
+      }),
+    );
     return { ...(res as DecisionResponse), answers } as DecisionResponse<ResponseAnswersOf<Q, O>>;
   }
 
@@ -657,8 +682,11 @@ export class Basal<C extends BasalOptions = {}> {
     opts: { kind?: "input" | "output"; policy?: string | GuardPolicy; lang?: "pl" | "en"; maxError?: number } &
       CallFlow = {},
   ): Promise<GuardDecision & { answers: Record<string, Answer | null> }> {
+    const policy = opts.policy ?? "strict";
+    resolvePolicy(policy);
+    validateMaxError(opts.maxError);
     const answers = await this.preset(state, `guard_${opts.kind ?? "input"}`, opts.lang, opts.maxError, flow(opts));
-    return { ...guard(answers, opts.policy ?? "strict", opts.maxError, opts.kind ?? "input"), answers };
+    return { ...guard(answers, policy, opts.maxError, opts.kind ?? "input"), answers };
   }
 
   /** Runs "route_intent" on `state`: the intent, or "human" on low confidence or abstain. */
@@ -666,8 +694,11 @@ export class Basal<C extends BasalOptions = {}> {
     state: unknown,
     opts: { lang?: "pl" | "en"; minConfidence?: number; maxError?: number } & CallFlow = {},
   ): Promise<RouteDecision & { answers: Record<string, Answer | null> }> {
+    const minConfidence = opts.minConfidence ?? 0.6;
+    validateUnitThreshold(minConfidence, "minConfidence");
+    validateMaxError(opts.maxError);
     const answers = await this.preset(state, "route_intent", opts.lang, opts.maxError, flow(opts));
-    return { ...route(answers, opts.minConfidence, opts.maxError), answers };
+    return { ...route(answers, minConfidence, opts.maxError), answers };
   }
 
   /** GET /v1/models; `options.timeout`: of this call. */

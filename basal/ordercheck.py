@@ -137,8 +137,9 @@ def run(be, qs, fmt, averages, lat_n, layout="canonical"):
 
 
 def main(argv=None):
-    from .bench import DEFAULT_QUESTIONS, build, check_gold, device_name, offline_reading_refused, questions_or_exit
-    from .server import default_mode
+    from .bench import (DEFAULT_QUESTIONS, build, check_gold, device_name, mode_kind, offline_reading_refused,
+                        questions_or_exit)
+    from .server import MODES, default_mode
     ap = argparse.ArgumentParser(prog="basal-bench --order-check", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="local directory or Hugging Face repo id")
@@ -161,6 +162,18 @@ def main(argv=None):
             raise SystemExit(f"--out {a.out}: the folder {out_p.absolute().parent} does not exist: create it first, "
                              "or give another path")
     mode = a.mode or default_mode(a.model)
+    if not mode_kind(mode):
+        raise SystemExit(
+            f"basal-bench --order-check: unknown --mode {mode!r} "
+            f"(known: {', '.join(sorted(MODES))}, eager-fp32, tpu, tpu-fp32, fast-exit@..., vllm@..., gguf@...)"
+        )
+    try:
+        meta = resolve(a.model, metadata_only=True)
+    except TypeError:
+        meta = resolve(a.model)
+    why = offline_reading_refused(meta, "basal-bench --order-check")
+    if why:
+        raise SystemExit(why)
     md = resolve(a.model)
     why = offline_reading_refused(md, "basal-bench --order-check")
     if why:

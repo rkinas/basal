@@ -37,6 +37,7 @@ from .auth import proxied
 from .cli import add_api_key, headers, refused
 from .jsonl import JSONLError, write_json
 from .textio import read_text
+from .urlutil import join_url, normalize_base_url
 
 TIE = 0.02
 SHAPES = ((12, 200), (6, 800), (2, 1500))  # (requests, state tokens)
@@ -65,24 +66,79 @@ def build_requests():
     return reqs
 
 
+def _safe_url(url):
+    from .ui import redact
+    return redact("url", url)
+
+
+def _base_url(url):
+    try:
+        return normalize_base_url(url, strip_endpoints=("/v1/systemone", "/v1/basal"))
+    except ValueError as e:
+        raise SystemExit(f"basal-selfcheck: {e}") from None
+
+
+def _question_spec(name, qspec):
+    """Derive (expected_type, expected_prob_keys) from a request question spec, or (None, None) when qspec is an empty
+    stub dict. Raises ValueError for invalid or unsupported question specs."""
+    from .request import json_key
+    if not isinstance(qspec, dict):
+        raise ValueError("question spec must be an object")
+    if not qspec:
+        return None, None
+    qtype = qspec.get("type", "choice")
+    if qtype == "noul":
+        return "noul", {"true", "false"}
+    if qtype == "score":
+        crit = qspec.get("criteria") or qspec.get("levels")
+        if isinstance(crit, dict) and crit:
+            return "score", {json_key(k) for k in crit}
+        if isinstance(crit, list) and crit:
+            return "score", {str(i) for i in range(len(crit))}
+        raise ValueError("score question has no criteria or levels")
+    if qtype in ("choice", "multi"):
+        crit = qspec.get("criteria")
+        if isinstance(crit, dict) and crit:
+            return qtype, {json_key(k) for k in crit}
+        if isinstance(crit, list) and crit and not any(isinstance(x, (dict, list)) for x in crit):
+            return qtype, {json_key(x) for x in crit}
+        raise ValueError(f"{qtype} question has no criteria")
+    if qtype == "act":
+        crit = qspec.get("criteria") or {}
+        if (isinstance(crit, dict) and set(crit) <= {"true", "false"}) or qspec.get("base") == "noul":
+            return "act", {"true", "false"}
+        if isinstance(crit, dict) and crit:
+            return "act", {json_key(k) for k in crit}
+        if isinstance(crit, list) and crit and not any(isinstance(x, (dict, list)) for x in crit):
+            return "act", {json_key(x) for x in crit}
+        raise ValueError("act question has no criteria")
+    if qtype == "tool":
+        from .tools import parse as parse_tools
+        keys, _, _ = parse_tools(name, qspec, "en")
+        return "tool", {json_key(k) for k in keys}
+    raise ValueError(f"unsupported question type {qtype!r}")
+
+
 def call(url, path, body=None, timeout=300, key=None):
     """GET (body None) or POST url + path -> the JSON answer; key: the server's API key (basal.cli.headers)."""
-    req = urllib.request.Request(url.rstrip("/") + path, data=None if body is None else json.dumps(body).encode(),
+    target = join_url(_base_url(url), path)
+    req = urllib.request.Request(target, data=None if body is None else json.dumps(body).encode(),
                                  headers={"content-type": "application/json", **headers(key)},
                                  method="GET" if body is None else "POST")
     # (a server on this machine directly: urllib reads HTTP_PROXY / ALL_PROXY otherwise, and a proxy's error page
     # came back for 127.0.0.1)
-    fetch = urllib.request.urlopen if proxied(url) else urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+    fetch = urllib.request.urlopen if proxied(target) else urllib.request.build_opener(urllib.request.ProxyHandler({})).open
     try:
         with fetch(req, timeout=timeout) as r:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        raise SystemExit(refused(f"{url}{path}", e.code, key)
-                         or f"{url}{path}: HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
+        safe_target = _safe_url(target)
+        raise SystemExit(refused(safe_target, e.code, key)
+                         or f"{safe_target}: HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
     except OSError as e:
-        raise SystemExit(f"{url}{path}: {e} (is the server running?)") from None
+        raise SystemExit(f"{_safe_url(target)}: {_safe_url(str(e))} (is the server running?)") from None
     except ValueError as e:  # a 200 that is not JSON (a proxy's error page)
-        raise SystemExit(f"{url}{path}: the reply is not JSON ({e})") from None
+        raise SystemExit(f"{_safe_url(target)}: the reply is not JSON ({e})") from None
 
 
 def uncalibrated(entry):
@@ -105,10 +161,13 @@ def uncalibrated(entry):
 
 
 def server_info(url, key=None):
-    models = call(url, "/v1/models", key=key)
+    base = _base_url(url)
+    models = call(base, "/v1/models", key=key)
     models = models.get("models") if isinstance(models, dict) else None
     if not isinstance(models, list) or not models or not isinstance(models[0], dict):  # (a KeyError before)
-        raise SystemExit(f"{url}/v1/models: not the answer of a basal server (no \"models\" list): check --url")
+        raise SystemExit(
+            f"{_safe_url(join_url(base, '/v1/models'))}: not the answer of a basal server (no \"models\" list): check --url"
+        )
     m = models[0]
     return {"name": m.get("name"), "mode": m.get("mode"), "uncalibrated": uncalibrated(m)}
 
@@ -126,14 +185,15 @@ def make_reference(url, out, note="", key=None):
     out_p = Path(out)
     if out_p.exists() and out_p.is_dir():
         raise SystemExit(f"basal-selfcheck: --make-reference {out}: is a directory")
-    info = server_info(url, key)
+    base = _base_url(url)
+    info = server_info(base, key)
     if not info["uncalibrated"]:
         raise SystemExit("the reference needs raw probabilities: start the server with --no-calibration")
     if not out_p.absolute().parent.is_dir():
         raise SystemExit(f"basal-selfcheck: --make-reference {out}: directory {out_p.absolute().parent} does not exist")
     items = []
     for req in build_requests():
-        res = call(url, "/v1/systemone", {"state": req["state"], "questions": req["questions"]}, key=key)
+        res = call(base, "/v1/systemone", {"state": req["state"], "questions": req["questions"]}, key=key)
         if isinstance(res, dict) and isinstance(res.get("usage"), dict) and res["usage"].get("truncated"):
             raise SystemExit(f"basal-selfcheck: {req['id']}: the server truncated the request (usage.truncated); "
                              "a reference needs the full prompt (increase the server's context limit)")
@@ -144,14 +204,32 @@ def make_reference(url, out, note="", key=None):
         if missing:
             raise SystemExit(f"basal-selfcheck: {req['id']}: missing question(s) {', '.join(missing)} in reply")
         out_answers = {}
-        for k in req["questions"]:
+        for k, qspec in req["questions"].items():
             a = ans[k]
             probs = a.get("probabilities") if isinstance(a, dict) else None
             if not isinstance(a, dict) or "type" not in a or not isinstance(probs, dict) or not probs:
                 raise SystemExit(f"basal-selfcheck: {req['id']} {k}: malformed answer in reply")
+            try:
+                exp_type, exp_keys = _question_spec(k, qspec)
+            except ValueError as e:
+                raise SystemExit(f"basal-selfcheck: {req['id']} {k}: invalid question spec ({e})") from None
+            if exp_type is not None and a["type"] != exp_type:
+                raise SystemExit(f"basal-selfcheck: {req['id']} {k}: malformed answer in reply "
+                                 f"(expected type {exp_type!r}, got {a['type']!r})")
+            has_nonfinite = any(isinstance(v, float) and not math.isfinite(v) for v in probs.values())
             if any(not _valid_prob(v) and not (isinstance(v, float) and not math.isfinite(v)) for v in probs.values()):
                 raise SystemExit(f"basal-selfcheck: {req['id']} {k}: malformed answer in reply "
                                  "(probabilities must be finite numbers in [0, 1])")
+            if not has_nonfinite and exp_keys is not None and set(probs) != exp_keys:
+                miss_k = sorted(exp_keys - set(probs))
+                extra_k = sorted(set(probs) - exp_keys)
+                detail = []
+                if miss_k:
+                    detail.append(f"missing keys {miss_k}")
+                if extra_k:
+                    detail.append(f"extra keys {extra_k}")
+                raise SystemExit(f"basal-selfcheck: {req['id']} {k}: malformed answer in reply "
+                                 f"({', '.join(detail)})")
             out_answers[k] = {"type": a["type"], "probabilities": probs}
         items.append({**req, "answers": out_answers})
     ref = {"format": 1, "model": (info["name"] or "").removesuffix("-GGUF"), "engine": info["mode"], "basal": __version__,
@@ -185,9 +263,47 @@ def compare(ref, got):
     return a == b, a == b or r[a] - r[b] < TIE, max(dps), sum(dps), len(keys)
 
 
+def _validate_reference(ref, ref_path):
+    """Validate required fields of a loaded reference dict, raising SystemExit on malformed or missing fields."""
+    if not isinstance(ref.get("model"), str):
+        raise SystemExit(f"basal-selfcheck: {ref_path}: invalid reference file (missing or invalid 'model')")
+    if not isinstance(ref.get("basal"), str):
+        raise SystemExit(f"basal-selfcheck: {ref_path}: invalid reference file (missing or invalid 'basal')")
+    items = ref.get("items")
+    if not isinstance(items, list):
+        raise SystemExit(f"basal-selfcheck: {ref_path}: invalid reference file (missing or invalid 'items' list)")
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            raise SystemExit(f"basal-selfcheck: {ref_path}: invalid reference file (items[{idx}] must be an object)")
+        if not isinstance(it.get("id"), str):
+            raise SystemExit(
+                f"basal-selfcheck: {ref_path}: invalid reference file (items[{idx}] missing or invalid 'id')"
+            )
+        if "state" not in it or it["state"] is None:
+            raise SystemExit(
+                f"basal-selfcheck: {ref_path}: invalid reference file (items[{idx}] missing 'state')"
+            )
+        if not isinstance(it.get("questions"), dict):
+            raise SystemExit(
+                f"basal-selfcheck: {ref_path}: invalid reference file (items[{idx}] missing or invalid 'questions')"
+            )
+        if not isinstance(it.get("answers"), dict):
+            raise SystemExit(
+                f"basal-selfcheck: {ref_path}: invalid reference file (items[{idx}] missing or invalid 'answers')"
+            )
+
+
 def check(url, reference, gate, note, key=None):
-    ref = json.loads(read_text(find(reference)))
-    info = server_info(url, key)
+    base = _base_url(url)
+    ref_path = find(reference)
+    try:
+        ref = json.loads(read_text(ref_path))
+    except (OSError, UnicodeError, ValueError) as e:
+        raise SystemExit(f"basal-selfcheck: {ref_path}: invalid reference file ({e})") from None
+    if not isinstance(ref, dict):
+        raise SystemExit(f"basal-selfcheck: {ref_path}: invalid reference file (expected a JSON object)")
+    info = server_info(base, key)
+    _validate_reference(ref, ref_path)
     if info["name"] and ref["model"] and info["name"].removesuffix("-GGUF") != ref["model"].removesuffix("-GGUF"):
         print(f"warning: the server reports model {info['name']!r}, the reference is for {ref['model']!r}", file=sys.stderr)
     if not info["uncalibrated"]:
@@ -197,7 +313,7 @@ def check(url, reference, gate, note, key=None):
     for it in ref["items"]:
         t = time.perf_counter()
         try:
-            res = call(url, "/v1/systemone", {"state": it["state"], "questions": it["questions"]}, key=key)
+            res = call(base, "/v1/systemone", {"state": it["state"], "questions": it["questions"]}, key=key)
         except SystemExit as e:
             errors += 1
             print(f"{it['id']}: {e}", file=sys.stderr)
@@ -220,20 +336,65 @@ def check(url, reference, gate, note, key=None):
                 malformed += 1
                 print(f"{it['id']} {name}: missing from reference answers", file=sys.stderr)
                 continue
+            if name not in req_qs:
+                malformed += 1
+                print(f"{it['id']} {name}: malformed readout (missing originating question in reference)",
+                      file=sys.stderr)
+                continue
+            try:
+                exp_type, exp_keys = _question_spec(name, req_qs[name])
+            except ValueError as e:
+                malformed += 1
+                print(f"{it['id']} {name}: malformed readout (invalid reference question: {e})", file=sys.stderr)
+                continue
             if not isinstance(a, dict) or not isinstance(a.get("probabilities"), dict):
                 missing += 1  # unanswered or without probabilities: not a pass
                 continue
+            want_type, got_type = want.get("type"), a.get("type")
+            if exp_type is not None:
+                if want_type != exp_type:
+                    malformed += 1
+                    print(f"{it['id']} {name}: malformed readout (reference type {want_type!r}, expected {exp_type!r})",
+                          file=sys.stderr)
+                    continue
+                if got_type != exp_type:
+                    malformed += 1
+                    print(f"{it['id']} {name}: malformed readout (reply type {got_type!r}, expected {exp_type!r})",
+                          file=sys.stderr)
+                    continue
+            else:
+                if not isinstance(want_type, str) or not want_type:
+                    malformed += 1
+                    print(f"{it['id']} {name}: malformed readout (invalid reference type {want_type!r})",
+                          file=sys.stderr)
+                    continue
+                if "type" in a and got_type != want_type:
+                    malformed += 1
+                    print(f"{it['id']} {name}: malformed readout (reply type {got_type!r}, expected {want_type!r})",
+                          file=sys.stderr)
+                    continue
             ref_p, got_p = want.get("probabilities"), a["probabilities"]
             ref_keys = set(ref_p) if isinstance(ref_p, dict) else set()
-            if not isinstance(ref_p, dict) or not ref_p or not got_p or ref_keys != set(got_p):
+            got_keys = set(got_p)
+            if (not isinstance(ref_p, dict) or not ref_p or not got_p
+                    or (exp_keys is not None and ref_keys != exp_keys)
+                    or ref_keys != got_keys):
                 malformed += 1
-                miss_k = sorted(ref_keys - set(got_p))
-                extra_k = sorted(set(got_p) - ref_keys)
                 detail = []
                 if not got_p:
                     detail.append("empty probabilities")
                 if not isinstance(ref_p, dict) or not ref_p:
                     detail.append("invalid reference")
+                elif exp_keys is not None and ref_keys != exp_keys:
+                    ref_miss = sorted(exp_keys - ref_keys)
+                    ref_extra = sorted(ref_keys - exp_keys)
+                    if ref_miss:
+                        detail.append(f"reference missing keys {ref_miss}")
+                    if ref_extra:
+                        detail.append(f"reference extra keys {ref_extra}")
+                target_keys = exp_keys if exp_keys is not None else ref_keys
+                miss_k = sorted(target_keys - got_keys)
+                extra_k = sorted(got_keys - target_keys)
                 if miss_k:
                     detail.append(f"missing keys {miss_k}")
                 if extra_k:
@@ -245,7 +406,7 @@ def check(url, reference, gate, note, key=None):
                 print(f"{it['id']} {name}: malformed readout (probabilities must be finite numbers in [0, 1])",
                       file=sys.stderr)
                 continue
-            rows.append((it["id"], name, want["type"], *compare(ref_p, got_p)))
+            rows.append((it["id"], name, want_type, *compare(ref_p, got_p)))
     if not rows:
         raise SystemExit("no readouts compared (every request failed, was cut or came back without answers: "
                          f"{errors} failed, {cut} cut, {missing} answers missing"
@@ -256,7 +417,10 @@ def check(url, reference, gate, note, key=None):
     worst = max(rows, key=lambda r: r[5])
     options = sum(r[7] for r in rows)
     times.sort()
-    print(f"basal-selfcheck {__version__}  reference {ref['model']} ({ref['engine']}, basal {ref['basal']}): {ref['note']}")
+    print(
+        f"basal-selfcheck {__version__}  reference {ref['model']} "
+        f"({ref.get('engine', '')}, basal {ref['basal']}): {ref.get('note', '')}"
+    )
     print(f"server       {info['name']} ({info['mode']})" + (f"   {note}" if note else ""))
     print(f"requests     {len(ref['items'])}: {len(ref['items']) - cut - errors} compared, {cut} cut by the context "
           f"(usage.truncated), {errors} failed, {missing} answers missing"
@@ -265,7 +429,7 @@ def check(url, reference, gate, note, key=None):
     print(f"top-1        {top1:.4f}   outside near ties (server's top within {TIE} of the reference's top) {agree:.4f}")
     print(f"|dp|         mean {sum(r[6] for r in rows) / options:.4f}   max {worst[5]:.4f} ({worst[0]} {worst[1]})")
     print(f"seconds      p50 {times[len(times) // 2]:.2f}   max {times[-1]:.2f} per request" if times else "")
-    for t in ("choice", "noul", "score"):
+    for t in ("choice", "noul", "score", "multi", "act", "tool"):
         sub = [r for r in rows if r[2] == t]
         if sub:
             print(f"  {t:<7}    {len(sub):>4} readouts  top-1 {sum(r[3] for r in sub) / len(sub):.4f}  "
