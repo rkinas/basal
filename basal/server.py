@@ -782,7 +782,8 @@ def ask_gates(questions, qs):
     plain = {q["name"]: q for q in qs if q["type"] in PLAIN}
     deps, gates = {}, {}
     for name, q in questions.items():
-        d, ask = q.get("depends_on") or [], q.get("ask_if") or {}
+        d = [] if q.get("depends_on") is None else q["depends_on"]
+        ask = {} if q.get("ask_if") is None else q["ask_if"]
         if not isinstance(d, list) or not all(isinstance(x, str) for x in d):
             raise RequestError(f"question {name!r}: depends_on must be a list of question names")
         if not isinstance(ask, dict) or not all(isinstance(v, list) and v for v in ask.values()):
@@ -1570,7 +1571,7 @@ def served_orders(a, fmt):
 
 def orders_arg(value):
     """--orders values: 1, 2, auto, 2le<N> (N >= 2)."""
-    if value in ("1", "2", "auto") or (value.startswith("2le") and value[3:].isdigit() and int(value[3:]) >= 2):
+    if value in ("1", "2", "auto") or (re.fullmatch(r"2le[1-9][0-9]*", value) is not None and int(value[3:]) >= 2):
         return value
     raise argparse.ArgumentTypeError(f"--orders must be 1, 2, auto or 2le<N> (N >= 2), got {value!r}")
 
@@ -1604,7 +1605,7 @@ def option_orders(k, n):
 
 def order_average_arg(value):
     """--order-average K: K >= 2 option orders."""
-    if value.isdigit() and int(value) >= 2:
+    if re.fullmatch(r"[1-9][0-9]*", value) is not None and int(value) >= 2:
         return int(value)
     raise argparse.ArgumentTypeError(f"--order-average needs K >= 2 option orders, got {value!r}")
 
@@ -1854,6 +1855,12 @@ def models_entry(srv, mode):
                           serving=serving_fields(srv))["models"][0]
     for k in decision_rules.SIGNATURE_FIELDS:  # (every one, null where it does not apply: adapter, layout, media, ...)
         entry.setdefault(k, None)
+    if getattr(srv, "dual", False):
+        entry["prefix_layout"] = getattr(srv, "prefix_layout", None)
+        if isinstance(getattr(srv, "cal_prefix", None), dict):
+            entry["prefix_temperature_per_prim"] = dict(srv.cal_prefix.get("temperature_per_prim") or {})
+            if srv.cal_prefix.get("temperature_per_bucket"):
+                entry["prefix_temperature_per_bucket"] = srv.cal_prefix.get("temperature_per_bucket")
     entry["serving_numerics"] = serving_numerics(srv)
     entry["decision_rules"] = rules_block(getattr(srv, "decision_rules", None))
     return entry
@@ -4090,6 +4097,8 @@ class Server:
                 await gate.main_turn()  # after the slot, since the hold may begin while this lane waits for one)
             if getattr(self, "one_request", False):  # (no --scheduler backlog with it: one_request_refused)
                 first = await self.queue.get()
+                if gate is not None:
+                    await gate.main_turn()
                 task = loop.create_task(self.forward([first] + self.same_request(first), slots))
                 running.add(task)
                 task.add_done_callback(running.discard)
@@ -4115,6 +4124,8 @@ class Server:
                     batch.append(await asyncio.wait_for(self.queue.get(), left))
                 except asyncio.TimeoutError:
                     break
+            if gate is not None:
+                await gate.main_turn()
             if getattr(self, "backlog", None) is not None:
                 batch = self.schedule(batch)
             last = max(1, len(batch))
@@ -4551,8 +4562,12 @@ class Server:
             if r2 is not None:
                 out2 = await self.decide(r2, log=False)
                 a2 = out2["answers"]
-                for k in ("input_tokens", "branches"):
+                for k in ("input_tokens", "output_tokens", "branches"):
                     out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
+                if "think_questions" in out2["usage"]:
+                    out["usage"]["think_questions"] = (
+                        out["usage"].get("think_questions", 0) + out2["usage"]["think_questions"]
+                    )
         decisions = {**out["answers"], **(a2 or {})}  # (the log's: before finish turns them into the task answers)
         if plans:  # the task answers from their decision answers
             out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None) if m is None else {}, a2)
@@ -5523,6 +5538,7 @@ class Starting:
                 deadline = time.monotonic() + head_timeout
                 buf = bytearray()
                 head = None
+                lead = 0
                 try:
                     while True:
                         rem = deadline - time.monotonic()
@@ -5534,21 +5550,32 @@ class Starting:
                             self.close_connection = True
                             return
                         buf.extend(chunk)
-                        nl = buf.find(b"\n")
-                        if nl >= 0:
-                            first = bytes(buf[:nl + 1])
-                            if len(first.rstrip(b"\r\n").split()) < 3:
-                                head = first
-                                break
-                            # look for end of headers (\r\n\r\n, \n\r\n, \r\n\n, or \n\n)
-                            end = _find_head_end(buf)
-                            if end >= 0:
-                                if end > max_head:
-                                    self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
-                                                   "Request header fields too large.")
-                                    return
-                                head = bytes(buf[:end])
-                                break
+                        while lead < len(buf) and buf[lead] in (10, 13):
+                            lead += 1
+                        if lead > max_head:
+                            self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                           "Request header fields too large.")
+                            return
+                        if lead < len(buf):
+                            nl = buf.find(b"\n", lead)
+                            if nl >= 0:
+                                first = bytes(buf[lead:nl + 1])
+                                if len(first.rstrip(b"\r\n").split()) < 3:
+                                    if nl + 1 > max_head:
+                                        self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                                       "Request header fields too large.")
+                                        return
+                                    head = first
+                                    break
+                                # look for end of headers (\r\n\r\n, \n\r\n, \r\n\n, or \n\n)
+                                end = _find_head_end(buf[lead:])
+                                if end >= 0:
+                                    if lead + end > max_head:
+                                        self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
+                                                       "Request header fields too large.")
+                                        return
+                                    head = bytes(buf[lead:lead + end])
+                                    break
                         if len(buf) > max_head:
                             self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
                                            "Request header fields too large.")
@@ -5559,7 +5586,7 @@ class Starting:
                 except OSError:
                     self.close_connection = True
                     return
-                if len(head) > max_head:
+                if lead + len(head) > max_head:
                     self._send_raw(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
                                    "Request header fields too large.")
                     return
@@ -6132,17 +6159,18 @@ def main():
     gc.freeze()
     print(f"basal: model {a.model} mode {a.mode}{info} ready in {time.time() - t0:.0f}s on port {a.port}", flush=True)
 
+    url_host = f"[{a.host}]" if ":" in a.host and not a.host.startswith("[") else a.host
     mcp = None
     if a.mcp == "on":
         from .mcp_server import http
         mcp = http(srv, a.host, navigate=a.mcp_navigation)
-        print(f"basal: MCP (streamable HTTP) at http://{a.host}:{a.port}/mcp"
+        print(f"basal: MCP (streamable HTTP) at http://{url_host}:{a.port}/mcp"
               + (f", navigate over {a.mcp_tree}" if a.mcp_navigation else ""), flush=True)
     ui = None
     if a.ui != "off":  # basal/ui.py: the page at /ui, its state at /ui/state
         from .ui import UI
         ui = UI(srv, a, a.mode, vars(parser().parse_args([])), t0, full=a.ui == "full")
-        print(f"basal: web UI at http://{a.host}:{a.port}/ui" + (" (/ui/state needs an API key)" if a.api_keys else
+        print(f"basal: web UI at http://{url_host}:{a.port}/ui" + (" (/ui/state needs an API key)" if a.api_keys else
               " (open to whoever reaches this port; --api-keys to require a key)")
               + ("; --ui full keeps the last 200 requests' text in memory for it" if a.ui == "full" else ""), flush=True)
     app = served_app(srv, a, mcp, ui)
@@ -6164,6 +6192,8 @@ def run_http(app, a, sockets=None, **kw):
     import uvicorn
     if kw.get("http") in (None, "auto", "httptools", "h11"):
         kw["http"] = bounded_http_protocol()
+    if kw.get("ws") in (None, "auto"):
+        kw["ws"] = "none"
     if sockets is not None:
         config = uvicorn.Config(app, host=a.host, port=a.port, log_level="warning",
                                 timeout_graceful_shutdown=getattr(a, "shutdown_timeout", SHUTDOWN_S), **kw)

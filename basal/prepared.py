@@ -122,7 +122,9 @@ def locate(model_dir, fields, spec="auto"):
     if spec in (None, "off"):
         return None
     k = key(fields)
-    cands = [Path(spec)] if spec != "auto" else [Path(model_dir) / "prepared" / k, cache_root() / k]
+    cands = [Path(spec)] if spec != "auto" else (
+        ([Path(model_dir) / "prepared" / k] if model_dir is not None else []) + [cache_root() / k]
+    )
     for d in cands:
         if "\x00" in str(d):
             continue
@@ -175,6 +177,8 @@ def trusted(repo):
     (comma-separated owners, "*" = every one; default TRUSTED). A local model folder's own prepared/ needs its own
     opt-in (local_trusted); --prepared <dir> is trusted by whoever points to it, and the kernels basal-prepare wrote
     into the user cache on this machine are trusted as they are."""
+    if repo is None or "\x00" in str(repo):
+        return False
     env = os.environ.get("BASAL_PREPARED_TRUST")
     owners = TRUSTED if env is None else tuple(o.strip() for o in env.split(",") if o.strip())
     return "*" in owners or str(repo).split("/")[0] in owners
@@ -209,7 +213,7 @@ def startup(model_dir, fields, spec="auto", model=None, revision=None):
     these fields are on this disk (ships; no Hub request). A local model folder's own prepared/<key>/ loads only with
     BASAL_PREPARED_LOCAL=1 (local_trusted) or as --prepared <that dir>; otherwise the user cache, with one line naming
     the folder's directory. A given path that holds none for these fields stops the start."""
-    hub = spec == "auto" and model is not None and ("\x00" in str(model) or not Path(model).exists())
+    hub = spec == "auto" and model is not None and "\x00" not in str(model) and not Path(model).exists()
     if spec == "auto" and not hub and not local_trusted():
         k = key(fields)
         shipped = locate(None, fields, str(Path(model_dir) / "prepared" / k)) if model_dir is not None else None
@@ -377,10 +381,15 @@ def _fla_merged(old, new):
     if not (isinstance(old, dict) and isinstance(old.get("kernels"), dict)
             and (old.get("gpu"), old.get("fla")) == (new.get("gpu"), new.get("fla"))):
         return new
-    kernels = dict(old["kernels"])
+    kernels = {}
+    for name, prev in old["kernels"].items():
+        if not (isinstance(prev, dict) and isinstance(prev.get("keys"), list)
+                and all(isinstance(pair, (list, tuple)) and len(pair) == 2 for pair in prev["keys"])):
+            return new
+        kernels[name] = prev
     for name, e in new.get("kernels", {}).items():
         prev = kernels.get(name)
-        if isinstance(prev, dict) and isinstance(prev.get("keys"), list):
+        if prev is not None:
             keys = {json.dumps(k, sort_keys=True): [k, c] for k, c in prev["keys"]}
             keys.update({json.dumps(k, sort_keys=True): [k, c] for k, c in e["keys"]})
             e = dict(e, keys=list(keys.values()))

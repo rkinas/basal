@@ -73,16 +73,34 @@ def one(q, a, cal, certified):
     t = a.get("type", t)
     probs = a.get("probabilities") if isinstance(a.get("probabilities"), dict) else None
     base = {"candidates": list(probs) if probs else None, "probabilities": probs, "chosen": None, "threshold": None}
-    target = q.get("max_error")
-    target = float(target) if isinstance(target, (int, float)) and not isinstance(target, bool) else None
+    raw_target = q.get("max_error")
+    if t == "act" and raw_target is not None and not isinstance(raw_target, bool):
+        try:
+            v = float(raw_target)
+        except (TypeError, ValueError, OverflowError):
+            v = None
+        target = v if v is not None and 0 < v < 1 else None
+    else:
+        target = float(raw_target) if isinstance(raw_target, (int, float)) and not isinstance(raw_target, bool) else None
     if t in ("choice", "noul", "score"):
         rule = a.get("decision") if isinstance(a.get("decision"), dict) else None
-        chosen = rule["key"] if rule is not None and "key" in rule else (
-            a["choice"] if t == "choice" else (
-                ("true" if probs["true"] >= probs["false"] else "false") if t == "noul" else max(probs, key=probs.get)))
+        argmax = (a["choice"] if t == "choice" else (
+            ("true" if probs["true"] >= probs["false"] else "false") if t == "noul" else max(probs, key=probs.get)))
+        chosen = rule["key"] if rule is not None and "key" in rule else argmax
         base["chosen"], conf = chosen, a.get("confidence")
         extra = (f"; coverage {a['coverage']:g}: the answer set {a['answer_set']}" if "answer_set" in a else "")
         if target is None:
+            if rule is not None and "key" in rule and (
+                    chosen != argmax or rule.get("method") not in (None, "argmax", "baseline")):
+                prob = rule.get("probability")
+                if prob is None and probs is not None:
+                    prob = probs.get(chosen)
+                method, rid = rule.get("method"), rule.get("rule_id")
+                by = (f"decision rule {rid!r} ({method})" if rid and method else
+                      f"decision rule {rid!r}" if rid else
+                      f"decision rule ({method})" if method else "decision rule")
+                return {**base, "action": "answer",
+                        "reason": f"{by} selected {chosen!r} at {_f(prob)} (no max_error){extra}"}
             return {**base, "action": "answer", "reason": f"the most probable option, {chosen!r} at {_f(conf)} (no "
                                                           f"max_error){extra}"}
         base["threshold"] = certified(cal, target, t)

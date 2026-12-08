@@ -490,6 +490,95 @@ def _is_dep_error(name, answer, deps):
     }
 
 
+def _gate_answer_ids(q):
+    """Valid ask_if value strings for a target question q (matching basal/server.py:answer_ids), or None if q is not a
+    plain choice / noul / score question with valid options."""
+    if not isinstance(q, dict):
+        return None
+    t = q.get("type", "choice")
+    if t == "noul":
+        return {"yes", "true", "no", "false"}
+    if t == "choice":
+        if q.get("option_keys", "show") not in ("show", "hide"):
+            return None
+        crit = q.get("criteria") or {}
+        if isinstance(crit, list):
+            if any(isinstance(k, (dict, list)) or (isinstance(k, float) and not math.isfinite(k)) for k in crit):
+                return None
+            seen_raw, keys = set(), []
+            for k in crit:
+                if k in seen_raw:
+                    return None
+                seen_raw.add(k)
+                keys.append(json_key(k))
+            return set(keys) if len(keys) >= 2 and len(set(keys)) == len(keys) else None
+        if isinstance(crit, dict):
+            return {json_key(k) for k in crit} if len(crit) >= 2 else None
+        return None
+    if t == "score":
+        crit = q.get("criteria") or q.get("levels") or []
+        if isinstance(crit, dict):
+            if len(crit) < 2:
+                return None
+            try:
+                keys, opts = named_options(crit, q.get("option_keys", "show"))
+            except RequestError:
+                return None
+        elif isinstance(crit, list):
+            if len(crit) < 2:
+                return None
+            keys, opts = [str(i) for i in range(len(crit))], [text_of(v) for v in crit]
+        else:
+            return None
+        ids = {json_key(k): k for k in keys}
+        ambiguous = set()
+        for k, o in zip(keys, opts):
+            if o in ids and ids[o] != k:
+                ambiguous.add(o)
+            elif o not in ambiguous:
+                ids[o] = k
+        for o in ambiguous:
+            ids.pop(o, None)
+        return set(ids)
+    return None
+
+
+def _has_invalid_gate(name, q, questions):
+    """Whether question `name` has an invalid ask_if or depends_on definition (matching basal/server.py:ask_gates)."""
+    if not isinstance(q, dict):
+        return False
+    if "depends_on" in q and q["depends_on"] is not None:
+        d = q["depends_on"]
+        if not isinstance(d, list) or not all(isinstance(x, str) for x in d):
+            return True
+        if any(x not in questions or x == name for x in d):
+            return True
+    if "ask_if" in q and q["ask_if"] is not None:
+        ask = q["ask_if"]
+        if not isinstance(ask, dict) or not all(isinstance(k, str) and isinstance(v, list) and v
+                                                for k, v in ask.items()):
+            return True
+        for x, vals in ask.items():
+            if x not in questions or x == name:
+                return True
+            ids = _gate_answer_ids(questions[x])
+            if ids is None:
+                return True
+            for v in vals:
+                if v is None or isinstance(v, bool) or (isinstance(v, (int, float)) and math.isfinite(v)):
+                    v = json_key(v)
+                if not isinstance(v, str) or v not in ids:
+                    return True
+    return False
+
+
+def _is_gate_error(name, q, answer, questions, cyclic):
+    """Whether an errored question must not be rescued by sending ungated(qs, want) to secondary blend pools:
+    invalid gate definitions, cycle membership (or downstream of a cycle), or dependency-propagated errors."""
+    return (name in cyclic or _is_dep_error(name, answer, _gate_deps(q))
+            or _has_invalid_gate(name, q, questions))
+
+
 def _kahn_order(questions):
     """Run Kahn's topological sort over gated/dependent questions -> (order, remaining, dependents)."""
     gates, deps = {}, {}
@@ -643,6 +732,16 @@ def fallback_request(model, messages, n, extra=None, max_tokens=8192, seed=0):
             "response_format": {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema}}}
     body.update(extra or {})
     return body
+
+
+def _effective_fallback_model(f):
+    """The effective fallback model name after --fallback-extra merges over --fallback-model."""
+    if not isinstance(f, dict):
+        return None
+    extra = f.get("extra")
+    if isinstance(extra, dict) and isinstance(extra.get("model"), str) and extra["model"]:
+        return extra["model"]
+    return f.get("model")
 
 
 def _letter_probs(entries, letter, n):
@@ -1027,7 +1126,7 @@ class Router:
         if status == 200 and req is not None and (self.levels or self.blends or self.fallback):
             if relayed is not None:  # (the response the client gets is the router's, not this replica's)
                 relayed.clear()
-            tally = {"cascade": {}, "fallback": []}  # (counted once ask_if has decided which answers are returned)
+            tally = {"cascade": {}, "fallback": [], "blend": {}}  # (counted once ask_if has decided final answers)
             status, content = await self._stages(path, req, content, headers, key, tally, seed=seed)
             if status == 200 and gated(req):
                 status, content, ctype = await self._gates(seed[0] if seed else pool, path, req, content, headers, key,
@@ -1039,31 +1138,36 @@ class Router:
         """/metrics' counts of a request's stages (tally: Router._stages'), once ask_if / depends_on has decided which
         answers are returned (content: the response; None: the request failed). A question whose gate failed or errored
         on the final answers (usage.skipped / usage.errors) is left out of the response's "cascade" and "fallback": it
-        is not counted either, by a level or by the fallback."""
+        is not counted either, by a level, by a blend or by the fallback."""
+        if content is None:
+            return
         skipped, errored = set(), set()
-        if content is not None:
-            try:
-                resp = json.loads(content)
-                usage = resp.get("usage") if isinstance(resp, dict) else None
-                raw_skip = usage.get("skipped") if isinstance(usage, dict) else None
-                raw_err = usage.get("errors") if isinstance(usage, dict) else None
-                if isinstance(raw_skip, list) and all(isinstance(q, str) for q in raw_skip):
-                    skipped = set(raw_skip)
-                if isinstance(raw_err, list) and all(isinstance(q, str) for q in raw_err):
-                    errored = set(raw_err)
-                answers = resp.get("answers") if isinstance(resp, dict) else None
-                if isinstance(answers, dict):
-                    errored |= {q for q, a in answers.items() if isinstance(q, str) and failed(a)}
-            except (ValueError, KeyError, TypeError, AttributeError):
-                pass
+        try:
+            resp = json.loads(content)
+            usage = resp.get("usage") if isinstance(resp, dict) else None
+            raw_skip = usage.get("skipped") if isinstance(usage, dict) else None
+            raw_err = usage.get("errors") if isinstance(usage, dict) else None
+            if isinstance(raw_skip, list) and all(isinstance(q, str) for q in raw_skip):
+                skipped = set(raw_skip)
+            if isinstance(raw_err, list) and all(isinstance(q, str) for q in raw_err):
+                errored = set(raw_err)
+            answers = resp.get("answers") if isinstance(resp, dict) else None
+            if isinstance(answers, dict):
+                skipped |= {q for q, a in answers.items() if isinstance(q, str) and a is None}
+                errored |= {q for q, a in answers.items() if isinstance(q, str) and failed(a)}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass
         excluded = skipped | errored
-        for q, (by, lv) in tally["cascade"].items():
+        for q, (by, lv) in tally.get("cascade", {}).items():
             if q not in excluded:
                 self.answered[by] += 1
                 self.by_level[lv] += 1
-        for q, result in tally["fallback"]:
+        for q, result in tally.get("fallback", ()):
             if q not in excluded:
                 self.fallback_counts[result] += 1
+        for q, n_models in tally.get("blend", {}).items():
+            if q not in excluded and n_models > 0:
+                self.blended[n_models] = self.blended.get(n_models, 0) + 1
 
     async def _stages(self, path, req, content, headers, key, tally=None, seed=None):
         """The first replica's response (content) to the request req (parse_body) through the cascade, the blend and
@@ -1072,7 +1176,7 @@ class Router:
         if self.levels:
             content = await self._cascade(path, req, content, headers, key, level, origin, stuck, tally)
         if self.blends:
-            status, content = await self._blend(path, req, content, headers, key, seed=seed)
+            status, content = await self._blend(path, req, content, headers, key, tally=tally, seed=seed)
             if status != 200:
                 return status, content
         if self.fallback:
@@ -1096,11 +1200,15 @@ class Router:
             return 200, content, ctype
         if not isinstance(qs, dict) or not isinstance(answers, dict):
             return 200, content, ctype
+        traces = traces_of(resp)
         active_qs = {
             n: q for n, q in qs.items()
-            if not (failed(answers.get(n)) and not _is_dep_error(n, answers.get(n), _gate_deps(q)))
+            if not (failed(answers.get(n)) and (
+                not _is_dep_error(n, answers.get(n), _gate_deps(q)) or _has_invalid_gate(n, q, qs)
+            ))
         }
         order, rem, dependents = _kahn_order(active_qs)
+        drop, core_names = set(), []
         if rem:
             out_deg = {n: 0 for n in rem}
             preds = {n: [] for n in rem}
@@ -1119,13 +1227,43 @@ class Router:
                     if out_deg[p] == 0:
                         stack.append(p)
             drop = {n for n in core if failed(answers.get(n))}
+            core_names = sorted(core)
             order = gate_order({n: q for n, q in active_qs.items() if n not in drop}) if drop else []
+
+        def _rewrite_excluded_dep_errors():
+            changed = False
+            for n, q in qs.items():
+                if (failed(answers.get(n)) and _has_invalid_gate(n, q, qs)
+                        and _is_dep_error(n, answers.get(n), _gate_deps(q))):
+                    if not any(failed(answers.get(d)) and answers[n].get("error") ==
+                               f"question {n!r}: depends on question {d!r}, which has an error"
+                               for d in _gate_deps(q)):
+                        msg = f"question {n!r}: invalid ask_if / depends_on"
+                        answers[n] = {"error": msg, "code": "INVALID_REQUEST"}
+                        if traces is not None:
+                            traces[n] = {"candidates": None, "probabilities": None, "chosen": None,
+                                         "threshold": None, "action": "error", "reason": msg}
+                        changed = True
+            for n in drop:
+                if _is_dep_error(n, answers.get(n), _gate_deps(qs.get(n))):
+                    if not any(failed(answers.get(d)) and answers[n].get("error") ==
+                               f"question {n!r}: depends on question {d!r}, which has an error"
+                               for d in _gate_deps(qs.get(n))):
+                        msg = f"question {n!r}: depends_on / ask_if: a cycle among {core_names}"
+                        answers[n] = {"error": msg, "code": "INVALID_REQUEST"}
+                        if traces is not None:
+                            traces[n] = {"candidates": None, "probabilities": None, "chosen": None,
+                                         "threshold": None, "action": "error", "reason": msg}
+                        changed = True
+            return changed
+
         if not order:
-            return 200, content, ctype
-        tried, traces = set(), traces_of(resp)
+            mutated = _rewrite_excluded_dep_errors()
+            return 200, (json.dumps(resp, ensure_ascii=False).encode() if mutated else content), ctype
+        tried = set()
         deps_by = {name: _gate_deps(qs.get(name)) for name, _ in order}
         err_map = (
-            dict.fromkeys(resp["usage"]["errors"])
+            dict.fromkeys(eq for eq in resp["usage"]["errors"] if isinstance(eq, str))
             if isinstance(resp.get("usage"), dict) and isinstance(resp["usage"].get("errors"), list)
             else {}
         )
@@ -1223,7 +1361,9 @@ class Router:
             r2_errs = r2.get("usage", {}).get("errors") if isinstance(r2.get("usage"), dict) else None
             if isinstance(r2_errs, list):
                 for eq in r2_errs:
-                    err_map[eq] = None
+                    if isinstance(eq, str):
+                        err_map[eq] = None
+        _rewrite_excluded_dep_errors()
         skipped = [name for name, ask in order if ask and answers.get(name) is None]
         skipped_set = set(skipped)
         for k, f in (("cascade", "escalated"), ("fallback", "asked"), ("fallback", "answered")):
@@ -1327,9 +1467,9 @@ class Router:
         except ValueError:
             return None, None, "unparseable", None
         i, probs, result = fallback_parse(data, len(options))
-        return i, probs, result, (data.get("model") if isinstance(data, dict) else None) or f["model"]
+        return i, probs, result, (data.get("model") if isinstance(data, dict) else None) or _effective_fallback_model(f)
 
-    async def _blend(self, path, req, content, headers, key, seed=None):
+    async def _blend(self, path, req, content, headers, key, tally=None, seed=None):
         """The first replica's answers, the blendable ones mixed with the --blend pools' (asked at once, concurrently).
         -> (status, content): returns 503 if all positive-weight replicas fail for a question (unless errors is
         per_question, in which case an error entry is returned for that question)."""
@@ -1343,13 +1483,15 @@ class Router:
             resp = json.loads(content)
             answers = resp["answers"]
             qs = req.get("questions") or {}
+            _, cyclic, _ = _kahn_order(qs) if gated(req) else ([], set(), {})
             want = []
             for q, a in answers.items():
                 if q not in qs:
                     continue
                 if blendable(qs[q], a):
                     want.append(q)
-                elif has_other_pos and isinstance(a, dict) and "error" in a and _blendable_question(qs[q]):
+                elif (has_other_pos and isinstance(a, dict) and "error" in a
+                      and _blendable_question(qs[q]) and not _is_gate_error(q, qs[q], a, qs, cyclic)):
                     want.append(q)
         except (ValueError, KeyError, TypeError, AttributeError):
             return 200, content
@@ -1418,7 +1560,8 @@ class Router:
                             "candidates": None, "probabilities": None, "chosen": None, "threshold": None,
                             "action": "error", "reason": err_reason,
                         }
-                    self.blended[0] = self.blended.get(0, 0) + 1
+                    if tally is not None:
+                        tally["blend"].pop(q, None)
                     continue
                 return 503, json.dumps(error_object(path, 503, msg, "SERVICE_UNAVAILABLE")).encode()
             if len(members) > 1:
@@ -1446,7 +1589,10 @@ class Router:
                     note = ", not calibrated" if answers[q].get("calibrated") is False else ""
                     t["reason"] = f"{why}: {t['chosen']!r} at {fmt(conf)}{note}"
                     traces[q] = t
-            self.blended[len(members)] = self.blended.get(len(members), 0) + 1
+            if tally is not None:
+                tally["blend"][q] = len(members)
+            else:
+                self.blended[len(members)] = self.blended.get(len(members), 0) + 1
         return 200, json.dumps(resp, ensure_ascii=False).encode()
 
     async def _cascade(self, path, req, content, headers, key, level_out=None, origin=None, stuck=None, tally=None):
@@ -1919,7 +2065,8 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
             if router.levels:
                 out["cascade"] = [{"below": b, "models": await _pool_models(pool)} for pool, b in router.levels]
             if router.fallback is not None:
-                out["fallback"] = {"model": router.fallback.get("model"), "below": router.fallback.get("below")}
+                out["fallback"] = {"model": _effective_fallback_model(router.fallback),
+                                   "below": router.fallback.get("below")}
             script_pools = sorted(
                 (name.split(":", 1)[1], name) for name in router.rings if name.startswith("script:")
             )
@@ -2385,7 +2532,8 @@ def main(argv=None):
         if a.ui == "on":  # basal/router_ui.py: the page at /ui, its state at /ui/state
             from .router_ui import RouterUI
             ui = RouterUI(router, a, vars(ap.parse_args([])))
-            print(f"basal-router: web UI at http://{a.host}:{a.port}/ui " + (
+            url_host = f"[{a.host}]" if ":" in a.host and not a.host.startswith("[") else a.host
+            print(f"basal-router: web UI at http://{url_host}:{a.port}/ui " + (
                   "(its state needs an API key, as every route but /health)" if a.api_keys else
                   "(open to whoever reaches this port, as /metrics is; replicas started with --api-keys need the key on "
                   "the page)"), flush=True)
@@ -2412,11 +2560,11 @@ def main(argv=None):
                    cors_origins=cors_origins)
         if sock is not None and (getattr(uvicorn.run, "__module__", "").startswith("uvicorn")
                                  or not getattr(uvicorn.Server, "__module__", "").startswith("uvicorn")):
-            config = uvicorn.Config(asgi, host=a.host, port=a.port, http=bounded_http_protocol(),
+            config = uvicorn.Config(asgi, host=a.host, port=a.port, http=bounded_http_protocol(), ws="none",
                                     log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)
             uvicorn.Server(config).run(sockets=[sock])
         else:
-            uvicorn.run(asgi, host=a.host, port=a.port, http=bounded_http_protocol(),
+            uvicorn.run(asgi, host=a.host, port=a.port, http=bounded_http_protocol(), ws="none",
                         log_level="warning", timeout_graceful_shutdown=a.shutdown_timeout)  # (it waited without bound)
     finally:
         replicas.stop()

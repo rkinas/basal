@@ -317,7 +317,7 @@ class ThinkServer(Server):
             return False
         if mode == "force":
             return True
-        thr = certified(self.cal, MAX_ERROR, q.get("base", q["type"]))
+        thr = certified(self.cal_of(q), MAX_ERROR, q.get("base", q["type"]))
         return thr is None or ans["confidence"] < thr
 
     async def think_one(self, q):
@@ -387,7 +387,7 @@ class ThinkServer(Server):
                 if k in old:
                     ans[k] = old[k]
             out["answers"][q["name"]] = ans
-            out["usage"]["output_tokens"] += n
+            out["usage"]["output_tokens"] = out["usage"].get("output_tokens", 0) + n
             n_think += 1
         if failed:  # (one line per request: the vLLM server gone, an HTTP error)
             skip = server.UNCACHEABLE.get()
@@ -396,7 +396,7 @@ class ThinkServer(Server):
             print(f"basal think: {len(failed)} think call(s) failed ({type(failed[0]).__name__}: {str(failed[0])[:200]});"
                   " those questions keep readout 1's answer (\"think\": {\"skipped\": \"error\"})", file=sys.stderr,
                   flush=True)
-        out["usage"]["think_questions"] = n_think
+        out["usage"]["think_questions"] = out["usage"].get("think_questions", 0) + n_think
         for a in out["answers"].values():  # every answer of a think server says whether it used the reasoning
             if not isinstance(a, dict):  # (null: skipped by ask_if)
                 continue

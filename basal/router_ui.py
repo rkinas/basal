@@ -19,7 +19,7 @@ import time
 from collections import deque
 from contextvars import ContextVar
 
-from .router import POLL_S, key_headers
+from .router import POLL_S, _effective_fallback_model, key_headers
 from .ui import END, FOLD, MEMO_S, RECENT, RING, Hist, _ms, exact, owner, redact, with_page
 from .ui import versions as ui_versions
 
@@ -120,7 +120,7 @@ class RouterUI:
                                                      ("prefix", getattr(rt, "prefix", False))) if on) or None],
                ["cascade levels", len(rt.levels) + 1 if rt.levels else None],
                ["blend models", len(rt.blends) + 1 if rt.blends else None],
-               ["fallback model", rt.fallback["model"] if rt.fallback else None],
+               ["fallback model", _effective_fallback_model(rt.fallback) if rt.fallback else None],
                ["python", sys.version.split()[0]]]
         out += [[name, v] for name, v in versions().items()]
         return [[k, v] for k, v in out if v not in (None, "")]
@@ -294,7 +294,7 @@ class RouterUI:
             features["blend"] = {"weights": [rt.blend_weight] + [w for _, w in rt.blends],
                                  "blended": {str(k): n for k, n in sorted(rt.blended.items())}}
         if rt.fallback:
-            features["fallback"] = {"model": rt.fallback["model"], "below": rt.fallback["below"],
+            features["fallback"] = {"model": _effective_fallback_model(rt.fallback), "below": rt.fallback["below"],
                                     "results": dict(rt.fallback_counts)}
         scripts = [name[7:] for name in rt.pools if name.startswith("script:") and rt.pools[name]]
         if scripts:

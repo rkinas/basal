@@ -522,6 +522,7 @@ _S_CHUNK_DATA = 3
 _S_CHUNK_CRLF = 4
 _S_TRAILERS = 5
 _S_PASSTHROUGH = 6
+_S_UPGRADE_DROP = 7
 _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 
 
@@ -566,7 +567,9 @@ def _parse_head_framing(head, ws_enabled, is_httptools):
     cl_val = None
     has_cl = False
     conn_upgrade = False
-    upgrade_ws = False
+    last_conn_upgrade = False
+    has_upgrade = False
+    last_upgrade_ws = False
     for line in headers:
         colon = line.find(b":")
         if colon <= 0:
@@ -578,9 +581,11 @@ def _parse_head_framing(head, ws_enabled, is_httptools):
         val = line[colon + 1:].strip(b" \t")
         if name == b"connection":
             tokens = [t.strip(b" \t").lower() for t in val.split(b",")]
-            conn_upgrade = b"upgrade" in tokens
+            last_conn_upgrade = b"upgrade" in tokens
+            conn_upgrade |= last_conn_upgrade
         elif name == b"upgrade":
-            upgrade_ws = val.lower() == b"websocket"
+            has_upgrade |= bool(val)
+            last_upgrade_ws = val.lower() == b"websocket"
         elif name == b"transfer-encoding":
             if val or not is_httptools:
                 has_te = True
@@ -600,8 +605,13 @@ def _parse_head_framing(head, ws_enabled, is_httptools):
                 if cl_val is not None and cl_val != n:
                     return _S_PASSTHROUGH, 0
                 cl_val = n
-    if ws_enabled and conn_upgrade and upgrade_ws:
-        return _S_PASSTHROUGH, 0
+    if conn_upgrade and has_upgrade:
+        if ws_enabled and last_conn_upgrade and last_upgrade_ws:
+            return _S_PASSTHROUGH, 0
+        if is_httptools:
+            return _S_UPGRADE_DROP, 0
+    if is_httptools and lines[0].startswith(b"CONNECT "):
+        return _S_UPGRADE_DROP, 0
     is_chunked = bool(te_tokens) and te_tokens[-1] == b"chunked" and te_tokens.count(b"chunked") == 1
     if has_te and not is_chunked:
         return _S_PASSTHROUGH, 0
@@ -746,6 +756,10 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                         self._head_started = False
                         ws_enabled = getattr(self, "ws_protocol_class", None) is not None
                         nxt, body_rem = _parse_head_framing(head, ws_enabled, is_httptools)
+                        if nxt == _S_UPGRADE_DROP:
+                            self._state = _S_HEAD
+                            self._head_bytes = 0
+                            return True
                         self._state = nxt
                         if nxt == _S_HEAD:
                             self._head_bytes = 0

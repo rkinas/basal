@@ -398,4 +398,6 @@ async def decide(srv, body, review=None):
              "longest_prompt_tokens": max(o["usage"].get("longest_prompt_tokens", 0) for o in subs)}
     if any("think_questions" in o["usage"] for o in subs):  # (a think server's count, as its other responses have)
         usage["think_questions"] = sum(o["usage"].get("think_questions", 0) for o in subs)
+    if others and rest["usage"].get("skipped"):
+        usage["skipped"] = list(rest["usage"]["skipped"])
     return {"model": srv.name, "answers": answers, "usage": usage}

@@ -79,7 +79,8 @@ def lists(text):
         m = ITEM.match(line)
         n = int(next(g for g in m.groups()[:3] if g is not None)) if m else None
         item = m.group(4).rstrip() if m else None
-        if m and run and (n == run[-1][1] + 1 or n == 0 and all(k for _, k, _ in run)):
+        if m and run and ((n == run[-1][1] + 1 and (run[-1][1] != 0 or len(run) == 1))
+                          or (n == 0 and all(k for _, k, _ in run))):
             run.append((i, n, item))
             continue
         if sum(1 for _, k, _ in run if k) >= 2:

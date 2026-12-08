@@ -399,7 +399,7 @@ def main():
         task.cancel()
 
     from .auth import allowed_hosts, host_check, loopback
-    from .request import MAX_BODY_BYTES, check_json, limit_body, request_json
+    from .request import MAX_BODY_BYTES, bounded_http_protocol, check_json, limit_body, request_json
     from .server import check_body
     from .ui import page_headers  # (as basal-serve's UI page: nothing from outside, never framed, no referrer)
     page = page_headers((HERE / "viz.html").read_bytes())
@@ -417,8 +417,10 @@ def main():
         print(f"basal-viz: warning: --host {a.host}: anyone who can reach port {a.port} can use this server"
               + (", and a web page can reach it through DNS rebinding" if hosts is None else "")
               + "; pass --host 127.0.0.1 to serve this machine only", file=sys.stderr, flush=True)
-    print(f"basal-viz: {ex.name} on {ex.dev} ready in {time.time() - t0:.0f}s -> http://{a.host}:{a.port}", flush=True)
-    uvicorn.run(app, host=a.host, port=a.port, log_level="warning")
+    url_host = f"[{a.host}]" if ":" in a.host and not a.host.startswith("[") else a.host
+    print(f"basal-viz: {ex.name} on {ex.dev} ready in {time.time() - t0:.0f}s -> http://{url_host}:{a.port}",
+          flush=True)
+    uvicorn.run(app, host=a.host, port=a.port, http=bounded_http_protocol(), ws="none", log_level="warning")
 
 
 if __name__ == "__main__":
