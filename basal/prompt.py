@@ -217,11 +217,20 @@ class OptionIds(list):
 
 def option_pieces(prompt, options, fmt=2, tok=None):
     """(prefix, [option blocks], suffix) of a rendered prompt: prefix + "".join(blocks) + suffix == prompt. Block k is
-    "\n<code k>. <option k>": the newline that separates the options opens each block, so all blocks have one form."""
+    "\n<code k>. <option k>": the newline that separates the options opens each block, so all blocks have one form.
+    Chat templates that trim trailing whitespace on the user turn (e.g. Jinja `| trim`) drop trailing whitespace from
+    the final option line; the last block is trimmed to match the rendered prompt."""
     lines = [f"{FORMATS[fmt]['codes'][k]}. {option_text(o, tok)}" for k, o in enumerate(options)]
     body = "\n".join(lines)
     i = prompt.rfind(body)
-    if i < 1 or prompt[i - 1] != "\n":
+    ok = i >= 1 and prompt[i - 1] == "\n"
+    if lines and lines[-1].rstrip() != lines[-1]:
+        trimmed = lines[:-1] + [lines[-1].rstrip()]
+        t_body = "\n".join(trimmed)
+        ti = prompt.rfind(t_body)
+        if ti >= 1 and prompt[ti - 1] == "\n" and (not ok or ti > i):
+            return prompt[: ti - 1], ["\n" + x for x in trimmed], prompt[ti + len(t_body):]
+    if not ok:
         raise ValueError("the option block is not in the prompt")
     return prompt[: i - 1], ["\n" + x for x in lines], prompt[i + len(body):]
 

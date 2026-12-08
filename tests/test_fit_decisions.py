@@ -15,7 +15,7 @@ from basal import decision_rules as dr
 from basal import fit_decisions as fd
 from basal.server import to_items
 
-COND = {"facts": "off", "early_exit": None, "media": False}
+COND = {"early_exit": None, "media": False, "reading": None}
 SIG = dr.inference_signature({"mode": "eager", "engine_version": "3.0.0", "temperature_per_prim": {"noul": 1.1}})
 HEADER = {"format": fd.ROWS_FORMAT, "experimental": True, "basal_version": "3.0.0", "inference_signature": SIG,
           "deterministic": True}
@@ -240,9 +240,11 @@ FITTED = ("status", "method", "reason", "fit", "cv", "gate", "candidate", "reque
 
 
 def test_final_rows_never_change_the_fit_and_a_final_row_asked_otherwise_fails(tmp_path):
-    rows = bundle_rows()
+    dual_cond = dict(COND, reading="two-way")
+    dual_hdr = dict(HEADER, inference_signature=dict(SIG, dual_reading="auto"))
+    rows = [dict(r, request=dict(dual_cond)) for r in bundle_rows()]
     one = next(r for r in rows if r["answer_space"] == "good" and fd.split_of(r, False) == "final")
-    changed = [dict(r, request=dict(COND, facts="auto")) if r is one else r for r in rows]
+    changed = [dict(r, request=dict(dual_cond, reading="prefix")) if r is one else r for r in rows]
     base, tests, refused, _ = fd.fit_spaces(rows, args())
     got, tests2, refused2, _ = fd.fit_spaces(changed, args())
     assert refused2 == refused == {} and tests2 == tests
@@ -251,11 +253,11 @@ def test_final_rows_never_change_the_fit_and_a_final_row_asked_otherwise_fails(t
     fd.check_final(base)
     with pytest.raises(fd.FitError, match="1 problem") as e:  # a FINAL row its rule could never be served on
         fd.check_final(got)
-    assert f"line {one['line']}, question 'q'" in str(e.value) and "facts" in str(e.value)
+    assert f"line {one['line']}, question 'q'" in str(e.value) and "reading" in str(e.value)
     out = tmp_path / "R.json"
     with pytest.raises(SystemExit, match="could never be served"):
-        fd.main(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", changed), "--out", str(out), "--report",
-                 str(tmp_path / "P.json"), "--draws", "500"])
+        fd.main(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", changed, dual_hdr), "--out", str(out),
+                 "--report", str(tmp_path / "P.json"), "--draws", "500"])
     assert not out.exists()
 
 
@@ -311,17 +313,20 @@ def test_spaces_with_two_schemas_or_two_request_kinds():
     two = noul_rows(100) + [row(p=0.4, gold=1, schema_hash="c" * 64, line=500)]
     with pytest.raises(fd.FitError, match="answer space 'late' holds 2 different questions"):
         fd.fit_spaces(two, args())
-    mixed = noul_rows(300) + [dict(r, request=dict(COND, facts="auto")) for r in noul_rows(50, seed=8, part="train")]
+    mixed = ([dict(r, request=dict(COND, reading="two-way")) for r in noul_rows(300)]
+             + [dict(r, request=dict(COND, reading="prefix")) for r in noul_rows(50, seed=8, part="train")])
     records, _, refused, _ = fd.fit_spaces(mixed + score_rows(300), args())
-    assert "late" not in records and "differ in facts" in refused["late"] and "urg" in records
+    assert "late" not in records and "differ in reading" in refused["late"] and "urg" in records
 
 
 def test_spaces_without_a_rule_stay_in_final_and_every_row_is_counted(tmp_path, capsys):
-    # "late": half its requests asked with facts "auto", so it gets no rule; its decisions still count, as the baseline's
-    late = [dict(r, request=dict(COND, facts="auto")) if i % 2 else r for i, r in enumerate(noul_rows(400))]
-    rows = late + score_rows(600)
-    report = fd.run(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", rows), "--out", str(tmp_path / "R.json"),
-                     "--report", str(tmp_path / "P.json"), "--draws", "500"])
+    # "late": half its requests asked with reading "prefix", half "two-way", so it gets no rule; its decisions still count
+    dual_hdr = dict(HEADER, inference_signature=dict(SIG, dual_reading="auto"))
+    tw, pf = dict(COND, reading="two-way"), dict(COND, reading="prefix")
+    late = [dict(r, request=pf if i % 2 else tw) for i, r in enumerate(noul_rows(400))]
+    rows = late + [dict(r, request=tw) for r in score_rows(600)]
+    report = fd.run(["fit", "--from-rows", write_rows(tmp_path / "rows.jsonl", rows, dual_hdr), "--out",
+                     str(tmp_path / "R.json"), "--report", str(tmp_path / "P.json"), "--draws", "500"])
     parts = [fd.split_of(r, False) for r in rows]
     assert {p: report["split"][p]["n"] for p in ("fit", "gate", "final")} == \
         {p: parts.count(p) for p in ("fit", "gate", "final")}
@@ -329,7 +334,7 @@ def test_spaces_without_a_rule_stay_in_final_and_every_row_is_counted(tmp_path, 
     assert report["total"]["n"] == parts.count("final")
     sp = report["spaces"]["late"]
     n_late = sum(p == "final" for p, r in zip(parts, rows) if r["answer_space"] == "late")
-    assert sp["status"] == "no_rule" and sp["method"] is None and "differ in facts" in sp["reason"]
+    assert sp["status"] == "no_rule" and sp["method"] is None and "differ in reading" in sp["reason"]
     assert sp["final"]["n"] == n_late > 0 and sp["final"]["gain"] == 0.0 and sp["final"]["wins"] == 0
     assert sp["final"]["baseline"] == sp["final"]["rules"]
     assert report["total"]["n"] == sum(x["final"]["n"] for x in report["spaces"].values())
@@ -396,9 +401,17 @@ def test_evaluate_from_rows_and_its_refusals(tmp_path, capsys):
         fd.main(["evaluate", str(out), "--from-rows", write_rows(tmp_path / "o.jsonl", new, other)])
     with pytest.raises(SystemExit, match="answer space 'nope' has no rule"):
         fd.main(["evaluate", str(out), "--from-rows", write_rows(tmp_path / "u.jsonl", noul_rows(5, space="nope"))])
-    with pytest.raises(SystemExit, match="fitted on requests with facts"):
+    with pytest.raises(SystemExit, match="fitted on requests with early_exit"):
         fd.main(["evaluate", str(out), "--from-rows",
-                 write_rows(tmp_path / "f.jsonl", [dict(r, request=dict(COND, facts="auto")) for r in new])])
+                 write_rows(tmp_path / "f.jsonl", [dict(r, request=dict(COND, early_exit="off")) for r in new])])
+    dual_hdr = dict(HEADER, inference_signature=dict(SIG, dual_reading="auto"))
+    dual_out = tmp_path / "R_dual.json"
+    tw_train = [dict(r, request=dict(COND, reading="two-way")) for r in noul_rows(600)]
+    pf_test = [dict(r, request=dict(COND, reading="prefix")) for r in new]
+    fd.main(["fit", "--from-rows", write_rows(tmp_path / "tw.jsonl", tw_train, dual_hdr), "--out", str(dual_out),
+             "--report", str(tmp_path / "P_dual.json"), "--draws", "1000"])
+    with pytest.raises(SystemExit, match="fitted on requests with reading"):
+        fd.main(["evaluate", str(dual_out), "--from-rows", write_rows(tmp_path / "pf.jsonl", pf_test, dual_hdr)])
     with pytest.raises(SystemExit, match="fitted on another question"):
         fd.main(["evaluate", str(out), "--from-rows",
                  write_rows(tmp_path / "s.jsonl", [dict(r, schema_hash="d" * 64) for r in new])])
@@ -477,7 +490,7 @@ def test_labelled_input_refusals(tmp_path):
            ({"state": "s", "media": [{"type": "image", "data": "x"}], "questions": {"a": q}}, "media"),
            ({"state": "s", "images": ["data:image/png;base64,x"], "questions": {"a": q}}, "media"),
            ({"state": "s", "think": "auto", "questions": {"a": q}}, "think"),
-           ({"state": "s", "facts": "on", "questions": {"a": q}}, "facts must be"),
+           ({"state": "s", "facts": "on", "questions": {"a": q}}, "removed in basal 3.0.5"),
            ({"state": "s", "questions": {}}, "non-empty"),
            ({"state": "s", "questions": {"a": dict(q, type="score", criteria=["x"])}}, "options")]
     for i, (rec, why) in enumerate(bad):
@@ -516,7 +529,7 @@ def test_duplicate_json_keys_are_refused_in_labelled_input_and_rows(tmp_path):
 
 
 def test_labelled_decisions_carry_the_servers_schema_and_send_no_labels(tmp_path):
-    recs = [labelled_line(0, 0.8), labelled_line(1, 0.2, lang="en"), {"state": "Termin minął.", "facts": "auto",
+    recs = [labelled_line(0, 0.8), labelled_line(1, 0.2, lang="en"), {"state": "Termin minął.",
             "questions": {"late": {"type": "noul", "instructions": "Czy płatność jest spóźniona?",
                                    "answer_space": "pl-late", "gold": "tak", "family": "f"}}}]
     bodies, decisions = fd.read_labelled(write_jsonl(tmp_path / "l.jsonl", recs), "train")
@@ -530,7 +543,6 @@ def test_labelled_decisions_carry_the_servers_schema_and_send_no_labels(tmp_path
     assert decisions[1]["gold"] == 2 and decisions[1]["keys"] == ["0", "1", "2"]
     pl = decisions[-1]
     assert pl["group"] == "3" and pl["explicit_group"] is False and pl["gold"] == 0 and pl["id"] is None
-    assert bodies[2]["facts"] == "auto"
 
 
 # -- through a stub server -------------------------------------------------------------------------------------------
@@ -621,7 +633,7 @@ def test_fit_through_a_server_then_again_from_its_rows(tmp_path, stub, capsys):
     assert all(not set(fd.LABELLED) & set(q) for b in s.bodies for q in b["questions"].values())
     rules = dr.load(out)
     assert rules.signature["engine_version"] == "3.0.0" and rules.signature["temperature_per_prim"] == {"noul": 1.2}
-    assert rules.rules["late-pay"].request == {"facts": "off", "early_exit": "off", "media": False}
+    assert rules.rules["late-pay"].request == {"early_exit": "off", "media": False, "reading": None}
     assert set(report["spaces"]) == {"late-pay", "urgency"}
     item = to_items("Any state.", {"x": {"type": "noul", "instructions": "Is the payment late?"}})[0]
     cond = dr.request_conditions({"state": "Any state."}, "off")

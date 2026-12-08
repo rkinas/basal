@@ -135,7 +135,7 @@ def test_a_server_decides_in_process_under_several_event_loops():
     async def once():
         worker = asyncio.get_running_loop().create_task(srv.worker())
         try:
-            return await asyncio.wait_for(srv.serve(dict(BODY, facts="auto")), 10)
+            return await asyncio.wait_for(srv.serve(dict(BODY)), 10)
         finally:
             worker.cancel()
     for _ in range(3):  # (each asyncio.run a new loop; the queue moves to it)

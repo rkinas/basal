@@ -25,7 +25,7 @@ SEEDS = [
         {"type": "function", "function": {"name": "ship", "description": "Ship"}}]}}},
     {"state": STATE, "questions": {"a": {"type": "noul", "instructions": "Damaged?"},
                                    "b": dict(CHOICE, ask_if={"a": ["yes"]}, depends_on=["a"])}},
-    {"state": STATE, "facts": "auto", "lang": "pl", "questions": {"q": {"type": "noul", "instructions": "Po terminie?"}}},
+    {"state": STATE, "lang": "pl", "questions": {"q": {"type": "noul", "instructions": "Po terminie?"}}},
     {"state": {"order": 1240, "items": [1, 2]}, "questions": {"q": CHOICE}},
     {"state": STATE, "questions": {"q": {"type": "rank", "instructions": "Does {candidate} fit?", "top": 2,
                                          "candidates": ["refund", "shipping", "returns"], "prior": {"0": 2.0}}}},

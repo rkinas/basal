@@ -172,32 +172,46 @@ def _audio(raw, n, max_seconds):
     import soundfile as sf
     if not _audio_magic(raw):
         raise ValueError(f"media {n}: not readable audio (WAV, FLAC, OGG or MP3)")
+    chunks, got, bad_sample = [], 0, False
+    limit = window = None
     try:
         with sf.SoundFile(io.BytesIO(raw)) as f:
             sr, channels, frames, fmt = f.samplerate, f.channels, f.frames, f.format
-            limit = MAX_AUDIO_SAMPLES // max(channels, 1)  # the most frames of MAX_AUDIO_SAMPLES samples
-            window = int((max_seconds + 1e-6) * sr) if max_seconds else None  # the most frames in the window
-            keep = limit if window is None else min(limit, window)
-            # one frame more shows the clip is longer; another container behind an ID3 tag: its data is not read
-            x = f.read(keep + 1, dtype="float32", always_2d=True) if fmt in AUDIO_FORMATS else None
+            # Validate container, sample rate and channel count BEFORE allocating or reading any frames, and read in
+            # bounded chunks so a tiny file whose header declares a huge length cannot pre-allocate hundreds of MB.
+            if fmt in AUDIO_FORMATS and MIN_RATE <= sr <= MAX_RATE and channels >= 1:
+                limit = MAX_AUDIO_SAMPLES // channels  # the most frames of MAX_AUDIO_SAMPLES samples
+                window = int((max_seconds + 1e-6) * sr) if max_seconds else None  # the most frames in the window
+                keep = limit if window is None else min(limit, window)
+                # one frame more shows the clip is longer; bounded ~1 MB chunk per libsndfile read
+                step = max(1, min(65536, (1 << 18) // channels))
+                while got <= keep:
+                    part = f.read(min(step, keep + 1 - got), dtype="float32", always_2d=True)
+                    if part.shape[0] == 0:
+                        break
+                    if not (-MAX_AMPLITUDE <= float(part.min()) and float(part.max()) <= MAX_AMPLITUDE):
+                        bad_sample = True
+                    chunks.append(part.mean(axis=1))
+                    got += part.shape[0]
     except (RuntimeError, TypeError, ValueError) as e:  # soundfile's LibsndfileError is a RuntimeError
         raise ValueError(f"media {n}: not readable audio (WAV, FLAC, OGG or MP3; {type(e).__name__})") from None
-    if x is None:
+    if fmt not in AUDIO_FORMATS:
         raise ValueError(f"media {n}: {fmt} audio; send WAV, FLAC, OGG or MP3")
     if not MIN_RATE <= sr <= MAX_RATE:  # (before any division or filter by it)
         raise ValueError(f"media {n}: a sample rate of {sr} Hz; send audio at {MIN_RATE:,} to {MAX_RATE:,} Hz")
-    if x.shape[0] == 0:
+    if channels < 1:
+        raise ValueError(f"media {n}: invalid channel count {channels}")
+    if got == 0:
         raise ValueError(f"media {n}: empty audio")
-    seconds = max(x.shape[0], frames if frames > 0 else 0) / sr  # (the header's length when the read stopped early)
-    if window is not None and x.shape[0] > window:
+    seconds = max(got, frames if frames > 0 else 0) / sr  # (the header's length when the read stopped early)
+    if window is not None and got > window:
         raise ValueError(f"media {n}: {seconds:.1f} s of audio, more than the model's {max_seconds:g} s")
-    if x.shape[0] > limit:
+    if got > limit:
         raise ValueError(f"media {n}: {seconds:.1f} s of audio in {channels} channels, more than "
                          f"{MAX_AUDIO_SAMPLES:,} samples")
-    if not (-MAX_AMPLITUDE <= float(x.min()) and float(x.max()) <= MAX_AMPLITUDE):  # (NaN: both NaN) a NaN spread
-        # through the resampling and into the model's audio features
+    if bad_sample:  # (NaN: both NaN) a NaN spread through the resampling and into the model's audio features
         raise ValueError(f"media {n}: audio with NaN, infinite or larger than 2^32 samples (float audio is -1..1)")
-    x = x.mean(axis=1)
+    x = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
     if sr != SAMPLE_RATE:
         from scipy.signal import resample_poly
         ratio = Fraction(SAMPLE_RATE, int(sr)).limit_denominator(MAX_DOWN)  # (exact for the usual rates: 16000 /

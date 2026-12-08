@@ -99,7 +99,7 @@ def test_load_reports_every_problem_with_its_line(tmp_path):
     for needle in ("line 1: not JSON", 'line 2: a request needs "state"', "line 3 (id a), question 'q': no \"gold\"",
                    "line 4, question 'q': multi needs a \"fallback\" label", "line 5, question 'q': gold must be \"yes\"",
                    "line 6, question 'q': gold 'c' is not an option", "line 7, question 'q': 1 options (supported",
-                   'line 8: facts must be "off" or "auto"', "line 9, question 'q': gold level 2 is out of range"):
+                   'line 8: the "facts" option was removed in basal 3.0.5', "line 9, question 'q': gold level 2 is out of range"):
         assert needle in msg, needle
 
 

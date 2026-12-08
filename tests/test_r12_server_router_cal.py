@@ -1191,12 +1191,11 @@ def test_starting_router_and_viz_with_bracketed_ipv6_and_ephemeral_port(monkeypa
     assert captured_rt["config"].host == ("::1" if ipv6_ok else "127.0.0.1")
 
 
-# -- 10. viz.py header-layout refusal and FACTS_MAX_CHARS enforcement -------------------------------------------------
+# -- 10. viz.py header-layout refusal and removed facts rejection -----------------------------------------------------
 
 
-def test_viz_refuses_header_layout_and_enforces_facts_max_chars(tmp_path, monkeypatch):
-    """viz_refused refuses basal.json layout='header', and Explainer.explain rejects oversized states
-    for facts='auto' before calling inject_facts."""
+def test_viz_refuses_header_layout_and_removed_facts(tmp_path):
+    """viz_refused refuses basal.json layout='header', and Explainer.explain rejects the removed "facts" option."""
     md = tmp_path / "hdr_model"
     md.mkdir()
     (md / "basal.json").write_text(json.dumps({"prompt": 2, "layout": "header"}), encoding="utf-8")
@@ -1209,18 +1208,18 @@ def test_viz_refuses_header_layout_and_enforces_facts_max_chars(tmp_path, monkey
     (bad_md / "basal.json").write_text(json.dumps({"layout": "unknown_layout"}), encoding="utf-8")
     assert viz_mod.viz_refused(bad_md, "bad_model") is not None
 
-    # Oversized state for facts="auto" raises RequestError before inject_facts runs
+    # Removed "facts" option raises RequestError
     ex = object.__new__(viz_mod.Explainer)
     ex.srv = SimpleNamespace(max_options=255)
     ex.lock = __import__("threading").Lock()
     ex.name = "m"
-    monkeypatch.setattr(viz_mod, "inject_facts", lambda *a, **k: pytest.fail("inject_facts must not run"))
-    with pytest.raises(RequestError, match="facts"):
-        ex.explain({
-            "state": "x" * (viz_mod.FACTS_MAX_CHARS + 1),
-            "facts": "auto",
-            "questions": {"q": {"type": "noul", "instructions": "?"}},
-        })
+    for val in ("auto", "off", None):
+        with pytest.raises(RequestError, match="removed in basal 3.0.5"):
+            ex.explain({
+                "state": "x",
+                "facts": val,
+                "questions": {"q": {"type": "noul", "instructions": "?"}},
+            })
 
 
 # -- 11. think, mcp_server, router query-preserving URL normalization & fragment rejection ----------------------------

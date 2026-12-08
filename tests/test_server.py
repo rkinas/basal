@@ -11,7 +11,6 @@ import pytest
 
 import basal.bench as bench_module
 import basal.server as server_module
-from basal.facts import HEADER, facts, inject
 from basal.server import Server, default_mode, models_payload, named_options, parser, to_items
 
 SPEC = json.loads((Path(__file__).parent / "data/systemone_openapi.json").read_text(encoding="utf-8"))
@@ -424,124 +423,12 @@ def test_multi_selection():
     assert abs(ans["set_confidence"] - 0.9 * 0.3 * 0.9) < 1e-6
 
 
-def test_facts_auto_appends_calendar_facts():
-    seen = []
-
-    def probs(prompt, ids):
-        seen.append("".join(map(chr, prompt)))
-        return [0.6, 0.4]
-    srv = FakeServer(probs)
+def test_facts_option_is_refused_as_removed():
     body = {"state": "Doręczono 20 marca 2027 r., termin 7 dni.", "facts": "auto",
             "questions": {"q": {"type": "noul", "instructions": "Czy w terminie?"}}}
-    asyncio.run(srv._run(body))
-    assert any("Fakty pomocnicze" in s and "sobota" in s for s in seen)
-    with pytest.raises(ValueError):
-        asyncio.run(FakeServer([0.5, 0.5])._run(dict(body, facts="yes")))
-
-
-# money facts: one fixture per pattern, and one negative each
-CENNIK = ("Cennik: 174,00 zł za sztukę przy zamówieniu poniżej 20 szt.; 156,60 zł od 20 do 99 szt.; 139,20 zł od 100 szt. "
-          "Dostawa kosztuje 39,00 zł, a przy wartości towaru co najmniej 2 000,00 zł jest bezpłatna. Klient zamawia 98 szt.")
-VERDICT = ("przekracz", "mieści", "w terminie", "po terminie", "zasadn", "limit", "próg", "przysługuje")
-
-
-def test_facts_euro_conversion():
-    ls = facts("Limit: 2 000 000 euro. Kurs ten (1 października 2026 r.) wynosił 4,3770 zł. Przychód: 9 654 410,27 zł.")
-    assert "2 000 000 euro × 4,3770 zł = 8 754 000,00 zł" in ls and "9 654 410,27 zł > 8 754 000,00 zł" in ls
-    assert "139 000 euro × 4,2693 zł = 593 432,70 zł" in facts("Próg: 139 000 EUR; 1 EUR = 4,2693 zł.")
-    assert facts("Kawa kosztowała 3,50 euro, a obiad 12 euro.") == []                                 # no rate
-    assert not any(" euro × " in x for x in facts("Próg 100 000 euro. Kursy: 4,30 zł i 4,50 zł."))   # ambiguous
-
-
-def test_facts_net_gross_and_comparisons():
-    ls = facts("Stawka podatku VAT: 23%. Akceptacja od 1 000,00 zł, 3 000,00 zł i 32 000,00 zł. "
-               "Wniosek: laptop — 1 szt. × 26 016,26 zł netto.")
-    assert "26 016,26 zł netto × 1,23 = 32 000,00 zł brutto" in ls and "32 000,00 zł = 32 000,00 zł" in ls
-    ls = facts("Stawki VAT: 23% i 8%. Próg 3 000,00 zł, 5 000,00 zł, 9 000,00 zł. Zakup 1 szt. × 2 910,00 zł netto.")
-    assert not any(" netto × " in x for x in ls)                                                      # two rates
-    assert facts("Kwota do zwrotu 78 565,34 zł.") == []                                               # nothing to compare
-
-
-def test_facts_budget_products_sum():
-    ls = facts("Budżet działu wynosi 50 000,00 zł, dotychczas wydano 41 250,00 zł. "
-               "Zakup: 3 szt. × 1 250,00 zł netto; 1 usł. × 900,00 zł netto. Stawka VAT 23%.")
-    assert {"budżet 50 000,00 zł − wydano 41 250,00 zł = 8 750,00 zł", "3 × 1 250,00 zł = 3 750,00 zł",
-            "3 750,00 zł + 900,00 zł = 4 650,00 zł", "5 719,50 zł < 8 750,00 zł"} <= set(ls)
-    assert not any(x.startswith("budżet") for x in facts("Wydano decyzję o zwrocie 1 200,00 zł. Opłata 100,00 zł."))
-
-
-def test_facts_price_list_tier():
-    ls = facts(CENNIK)
-    assert {"20 ≤ 98 ≤ 99; 98 × 156,60 zł = 15 346,80 zł", "15 346,80 zł > 2 000,00 zł"} <= set(ls)
-    assert not any("+ 39,00 zł" in x for x in ls)                                                     # free above 2000
-    flat = CENNIK.replace(", a przy wartości towaru co najmniej 2 000,00 zł jest bezpłatna", "")
-    assert "15 346,80 zł + 39,00 zł = 15 385,80 zł" in facts(flat)                                    # unconditional fee
-    assert not any(" ≤ " in x for x in facts(CENNIK.replace("98 szt.", "98 szt., a potem 120 szt.")))  # 2 quantities
-    out = inject(CENNIK)
-    assert not any(w in out[out.index(HEADER):] for w in VERDICT)                                     # numbers only
-
-
-# VAT-line regressions
-RATES = ["Próg 216 000 euro, przeliczany po kursie 4,31 zł za euro. Wartość 200 000,00 zł netto, VAT 23%.",
-         "Kurs ten wynosił 4,31 zł. Próg 216 000 euro. Wartość 200 000,00 zł netto, VAT 23%.",
-         "Próg 216 000 euro (4,2586 zł za 1 euro). Wartość 200 000,00 zł netto, VAT 23%.",
-         "Próg 216 000 euro; 1 EUR = 4,31 zł. Wartość 200 000,00 zł netto, VAT 23%."]
-
-
-def test_vat_line_reads_amounts_without_thousands_separator():   # regression: "2026,00 zł" was read as "0,00 zł"
-    ls = facts("Faktura na kwotę 2026,00 zł; w tym VAT 23%.")
-    assert ls == ["2 026,00 zł × 1,23 = 2 491,98 zł; 2 026,00 zł ÷ 1,23 = 1 647,15 zł"]
-    assert facts("Opłata 1500 zł, VAT 8%.")[0].startswith("1 500,00 zł × 1,08 = 1 620,00 zł")
-
-
-def test_vat_line_skips_exchange_rates():                         # regression: "4,31 zł" got a net/gross line
-    for s in RATES:
-        ls = facts(s)
-        assert not any(x.startswith(("4,31 zł", "4,2586 zł", "4,26 zł")) for x in ls), ls
-        assert any(x.startswith("200 000,00 zł × 1,23 = 246 000,00 zł") for x in ls)
-    assert facts("Cena 4,31 zł netto, VAT 23%.")[0].startswith("4,31 zł × 1,23")    # a price, not a rate: kept
-
-
-def test_amounts_with_dot_thousands_separator():                 # regression: "10.000,00 zł" was read as "0,00 zł"
-    assert facts("Faktura na 10.000,00 zł, VAT 23%.") == [
-        "10 000,00 zł × 1,23 = 12 300,00 zł; 10 000,00 zł ÷ 1,23 = 8 130,08 zł"]
-    assert facts("Próg 1.500 zł, zamówienie 1 200 zł.") == ["1 500,00 zł > 1 200,00 zł"]   # was "500,00 zł < 1 200,00 zł"
-    assert facts("Kwota 1.234.567,89 PLN brutto, VAT 23%.") == ["1 234 567,89 zł brutto ÷ 1,23 = 1 003 713,73 zł netto"]
-    for s in ("Termin 01.05.2026, opłata 1.5 zł, VAT 23%.", "Wersja 2.25 zł, VAT 23%."):   # a date, a decimal: no amount
-        assert not any(" zł × " in x or " zł ÷ " in x for x in facts(s)), s
-    assert facts("Opłata 1500 zł, VAT 8%.")[0].startswith("1 500,00 zł × 1,08")          # unchanged forms
-    assert facts("Faktura na 1 000,00 zł netto, VAT 23%.")[0].startswith("1 000,00 zł × 1,23")
-
-
-def test_year_of_a_date_is_not_a_duration():                     # regression: "2025 roku" added "+ 1 rok"
-    ls = facts("Doręczono 3 marca 2025 roku, termin 7 dni.")
-    assert "3 marca 2025 r. + 7 dni (kalendarzowo) = 10 marca 2025 r. (poniedziałek)" in ls
-    assert not any(" rok (kalendarzowo)" in x for x in ls), ls
-    assert not any(" rok (kalendarzowo)" in x for x in facts("Umowę zawarto 5 maja 2026 r. W 2025 roku nie było zmian."))
-    ls = facts("Gwarancja obowiązuje w terminie roku od 3 marca 2025 roku.")                  # a real "roku": kept
-    assert "3 marca 2025 r. + 1 rok (kalendarzowo) = 3 marca 2026 r. (wtorek)" in ls
-    assert any(" + 1 miesiąc " in x for x in facts("Wpłynęło 3 marca 2025 roku; odpowiedź w terminie miesiąca."))
-    for text in ("Doręczono 3 marca 2025  roku, termin 7 dni.", "Doręczono 3 marca 2025\nroku, termin 7 dni.",
-                 "Doręczono 3 marca 2025\troku, termin 7 dni.", "Doręczono 2025-03-03 roku, termin 7 dni."):
-        assert not any(" rok (kalendarzowo)" in x for x in facts(text)), text
-
-
-# VAT rate needs VAT context
-COURT_FEE = ("Pozew o zapłatę 19 726,00 zł. Opłata: ponad 15 000 do 20 000 zł — 1000 zł; ponad 20 000 zł — 5% wartości "
-             "przedmiotu sporu, nie więcej niż 200 000 zł.")
-
-
-
-def test_very_long_amounts_do_not_crash_facts():                   # 27+ digits exceeded Decimal's default precision
-    for text in ("Faktura na 123.456.789.012.345.678.901.234.567,00 zł, VAT 23%.",
-                 "Faktura na 123 456 789 012 345 678 901 234 567 890,00 zł, VAT 23%."):
-        assert facts(text)
-
-def test_percentage_is_a_vat_rate_only_with_vat_in_its_sentence():   # regression: "5% wartości sporu" got ×1,05 lines
-    assert facts(COURT_FEE) == []
-    assert facts("Faktura na 4 877,00 zł. Odsetki wynoszą 13,5% w skali roku. Stopa referencyjna NBP: 5%.") == []
-    assert facts("Faktura na 1 000,00 zł netto, VAT 23%.") == ["1 000,00 zł × 1,23 = 1 230,00 zł; 1 000,00 zł ÷ 1,23 = 813,01 zł"]
-    assert facts("Faktura: 1 000,00 zł netto. Stawka podatku od towarów i usług: 8%.")[0].startswith("1 000,00 zł × 1,08")
+    for val in ("auto", "off", "yes", None):
+        with pytest.raises(ValueError, match="removed in basal 3.0.5"):
+            asyncio.run(FakeServer([0.5, 0.5])._run(dict(body, facts=val)))
 
 
 @pytest.mark.parametrize("flag,bad,good", [

@@ -4,7 +4,7 @@ A decision request (POST /v1/systemone, /v1/basal, /v1/decisions) whose path and
 model, adapter and calibration, were answered before (HTTP 200) within --response-cache-ttl seconds gets the bytes of
 that response again, byte for byte, without the engine; the response header x-basal-cache says hit or miss. The key
 is the sha256 of the server's identity, the path and the body as sent (so every field of the request counts: the
-state, the questions, lang, facts, media, think, trace, errors, ...; the same request written with other spacing is
+state, the questions, lang, media, think, trace, errors, ...; the same request written with other spacing is
 another key; a multipart/form-data request: its request part as sent and each media part's kind and bytes, not its
 boundary, which a client picks at random for each request) and, with --api-keys, of the key the client presented:
 clients of different keys never share an entry.
@@ -19,6 +19,15 @@ import time
 
 ENTRY_BYTES = 256  # what an entry costs besides its response and log lines (key, tuple, dict slot), counted
 TTL_S = 600.0  # --response-cache-ttl default
+
+
+def _json_line(obj):
+    s = json.dumps(obj, ensure_ascii=False)
+    try:
+        s.encode("utf-8")
+        return s
+    except UnicodeEncodeError:
+        return json.dumps(obj, ensure_ascii=True)
 
 
 class ResponseCache:
@@ -63,7 +72,7 @@ class ResponseCache:
     def put(self, key, body, logged=()):
         """Keep a response (bytes) and the log lines its request wrote (dicts without their time); one larger than
         the whole cache is not kept."""
-        lines = tuple(json.dumps(x, ensure_ascii=False).encode("utf-8") for x in logged)
+        lines = tuple(_json_line(x).encode("utf-8") for x in logged)
         size = len(body) + sum(map(len, lines)) + ENTRY_BYTES
         if size > self.max_bytes:
             return
@@ -102,4 +111,4 @@ def relog(log, lines, request_id=None):
         if "request_id" in rec:
             rec["request_id"] = request_id or rec["request_id"]
             rec["cache"] = "hit"
-        log.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        log.write(_json_line(rec) + "\n")

@@ -421,7 +421,7 @@ def second_round(out, body, plans, max_options=255):
     # (the request's think too: a think server reads the span decisions of a request that thinks, never of one that
     # does not, "think": "off"; and its early_exit: a fast-exit server reads them at the request's policy, as round 1)
     return {k: v for k, v in body.items()
-            if k in ("state", "lang", "facts", "think", "early_exit", "media", "images", "detail")
+            if k in ("state", "lang", "think", "early_exit", "media", "images", "detail")
             and not (k == "images" and body.get("media") is not None)} | {"questions": qs}
 
 
@@ -566,9 +566,15 @@ _HWS = r"[\t \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]"
 _HWS_CHARS = "\t \u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u202f\u205f\u3000"
 _SIGN_AFTER_SKIP = "°%‰.)]}"
 _CURR_SYMBOLS = "€$£¥"
+_PLUS_SIGNS = "+\uff0b"
+_DASH_MINUS_SIGNS = "-\u2010\u2011\u2012\u2013\uff0d"
+_MINUS_SIGNS = _DASH_MINUS_SIGNS + "\u2212"
+_UNARY_SIGNS = _PLUS_SIGNS + _MINUS_SIGNS
+_AMBIG_SIGNS = "\u00b1\u2213"
+_NUM_SIGN_CLASS = r"-+\uff0b\u2010\u2011\u2012\u2013\u2212\uff0d"
 # digits with their separators: a space only before a digit, "." and "," only between digits ("1, 2" is two numbers)
 NUM = re.compile(
-    r"(?:[-+\u2212\u2013]" + _HWS + r"*(?:[$€£¥]" + _HWS + r"*)?)?(?:[.,](?=\d))?\d"
+    r"(?:[" + _NUM_SIGN_CLASS + r"]" + _HWS + r"*(?:[$€£¥]" + _HWS + r"*)?)?(?:[.,](?=\d))?\d"
     r"(?:\d|[.,'’ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000](?=\d))*"
 )
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
@@ -582,8 +588,9 @@ _SUPER_SUB_RUN_SET = frozenset(_SUPER_DIGITS + _SUB_DIGITS + _SUPER_SUB_SIGNS)
 _SCALE_AFTER = re.compile(
     _HWS + r"*(?:"
     r"(?i:tys(?:\.(?!\w))?|tysią\w*|tysię\w*|mln(?:\.(?!\w))?|milion\w*|mld(?:\.(?!\w))?|miliard\w*"
-    r"|bln(?:\.(?!\w))?|bilion\w*|thousand\w*|million\w*|billion\w*|trillion\w*)"
-    r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])"
+    r"|bln(?:\.(?!\w))?|bilion\w*|mn(?:\.(?!\w))?|bn(?:\.(?!\w))?|trn(?:\.(?!\w))?"
+    r"|thousand\w*|million\w*|billion\w*|trillion\w*)"
+    r"(?!\w)"
     r"|[kKMBGT](?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż-]|\.[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])"
     r")"
 )
@@ -624,10 +631,30 @@ def _blocks_sign(text):
                            or text[-1] in _SIGN_AFTER_SKIP or _is_postfix_curr(text))
 
 
+def _compound_sign_start(pre, end):
+    """If `pre[:end]` ends with another sign, ambiguous sign (±/∓), or sign-slash ("+/", "-/"), ignoring horizontal
+    whitespace, Cf format chars, and non-postfix currency symbols, return where that preceding sign starts; else None."""
+    b, _ = _strip_hws_cf(pre[:end])
+    if b and b[-1] in _CURR_SYMBOLS and not _is_postfix_curr(b):
+        b, _ = _strip_hws_cf(b[:-1])
+    if not b:
+        return None
+    if b[-1] in _UNARY_SIGNS or b[-1] in _AMBIG_SIGNS:
+        return len(b) - 1
+    if b[-1] in "/\uff0f":
+        b2, _ = _strip_hws_cf(b[:-1])
+        if b2 and b2[-1] in _CURR_SYMBOLS and not _is_postfix_curr(b2):
+            b2, _ = _strip_hws_cf(b2[:-1])
+        if b2 and (b2[-1] in _UNARY_SIGNS or b2[-1] in _AMBIG_SIGNS):
+            return len(b2) - 1
+    return None
+
+
 def _with_leading_sign(state, s0, txt):
     """If an unsigned numeric span sits right after a unary sign on the same line (e.g. "Temperatura: − 5 °C" when
     the span is "5"), prepend the normalized sign; if the span itself starts with a spaced dash after punctuation
-    (e.g. "- 5 °C" after "Temperatura:"), collapse the space to preserve the unary minus; ignores binary subtraction
+    (e.g. "- 5 °C" after "Temperatura:"), collapse the space to preserve the unary minus; preserves compound/ambiguous
+    sign prefixes ("+/-", "+-", "-/+", "--", "++", "±", "∓") so parse_number refuses them; ignores binary subtraction
     and ranges ("10 - 5", "18° - 22°", "1 000 zł − 200 zł"), hyphenated codes ("FV-500"), and list bullets ("- 5")."""
     if not txt:
         return txt
@@ -640,8 +667,43 @@ def _with_leading_sign(state, s0, txt):
     if not txt_clean:
         return txt
     line_start = state.rfind("\n", 0, s0) + 1
-    if len(txt_clean) >= 2 and txt_clean[0] in ("-", "\u2013", "\u2212") and txt_clean[1] in _HWS_CHARS:
-        before, _ = _strip_hws_cf(state[line_start:s0])
+    pre = state[line_start:s0]
+    if txt_clean[0] in _UNARY_SIGNS:
+        comp = _compound_sign_start(pre, len(pre))
+        if comp is not None:
+            return pre[comp:] + txt
+    if txt_clean[0] in _CURR_SYMBOLS:
+        j = 1
+        while j < len(txt_clean) and (txt_clean[j] in _HWS_CHARS or _is_cf(txt_clean[j])):
+            j += 1
+        if j < len(txt_clean) and txt_clean[j] in _UNARY_SIGNS:
+            comp = _compound_sign_start(pre, len(pre))
+            if comp is not None:
+                return pre[comp:] + txt
+        elif j < len(txt_clean) and txt_clean[j] in "/\uff0f":
+            j += 1
+            while j < len(txt_clean) and (txt_clean[j] in _HWS_CHARS or _is_cf(txt_clean[j])):
+                j += 1
+            if j < len(txt_clean) and txt_clean[j] in _UNARY_SIGNS:
+                b, _ = _strip_hws_cf(pre)
+                if b and (b[-1] in _UNARY_SIGNS or b[-1] in _AMBIG_SIGNS):
+                    return pre[len(b) - 1:] + txt
+    if txt_clean[0] in "/\uff0f":
+        j = 1
+        while j < len(txt_clean) and (txt_clean[j] in _HWS_CHARS or _is_cf(txt_clean[j])):
+            j += 1
+        if j < len(txt_clean) and txt_clean[j] in _CURR_SYMBOLS:
+            j += 1
+            while j < len(txt_clean) and (txt_clean[j] in _HWS_CHARS or _is_cf(txt_clean[j])):
+                j += 1
+        if j < len(txt_clean) and txt_clean[j] in _UNARY_SIGNS:
+            b, _ = _strip_hws_cf(pre)
+            if b and b[-1] in _CURR_SYMBOLS and not _is_postfix_curr(b):
+                b, _ = _strip_hws_cf(b[:-1])
+            if b and (b[-1] in _UNARY_SIGNS or b[-1] in _AMBIG_SIGNS):
+                return pre[len(b) - 1:] + txt
+    if len(txt_clean) >= 2 and txt_clean[0] in _MINUS_SIGNS and txt_clean[1] in _HWS_CHARS:
+        before, _ = _strip_hws_cf(pre)
         if txt_clean[0] == "\u2212":
             if _blocks_sign(before):
                 return txt_clean[1:].lstrip(_HWS_CHARS)
@@ -651,19 +713,23 @@ def _with_leading_sign(state, s0, txt):
         return txt
     if not (txt_clean[0].isdecimal() or txt_clean[0] in ".,$€£¥"):
         return txt
-    pre = state[line_start:s0]
     p1, had_cf = _strip_hws_cf(pre)
     if txt_clean[0] not in _CURR_SYMBOLS and p1 and p1[-1] in _CURR_SYMBOLS:
         p1, cf2 = _strip_hws_cf(p1[:-1])
         had_cf = had_cf or cf2
-    if not p1 or p1[-1] not in "-+\u2212\u2013\u00b1\u2213":
+    if not p1 or p1[-1] not in _UNARY_SIGNS + _AMBIG_SIGNS:
         return txt
     sign_pos = len(p1) - 1
     ch = p1[sign_pos]
+    comp = _compound_sign_start(pre, sign_pos)
+    if comp is not None:
+        return pre[comp:] + txt
+    if ch in _AMBIG_SIGNS:
+        return pre[sign_pos:] + txt
     ws = any(c in _HWS_CHARS for c in pre[sign_pos + 1:])
     before, _ = _strip_hws_cf(pre[:sign_pos])
     if ws:
-        if not before and ch in ("-", "\u2013"):
+        if not before and ch in _DASH_MINUS_SIGNS:
             return txt
         if _blocks_sign(before):
             return txt
@@ -673,9 +739,9 @@ def _with_leading_sign(state, s0, txt):
             j -= 1
         if _blocks_sign(pre[:j]):
             return txt
-    if ch in "\u00b1\u2213" or had_cf or cf_i > 0:
+    if had_cf or cf_i > 0:
         return pre[sign_pos:] + txt
-    return ("+" if ch == "+" else "-") + txt
+    return ("+" if ch in _PLUS_SIGNS else "-") + txt
 
 
 def ambiguous_separator(text, integer=False):
@@ -732,14 +798,21 @@ def parse_number(text, integer=False, lang=None):
         pre_num = pre_cf[:-1].rstrip(_HWS_CHARS)
         pre_cf, cf2 = _strip_hws_cf(pre_num)
         had_cf = had_cf or cf2
-    if ((pre_cf and (pre_cf[-1] in "\u00b1\u2213\u2212" or (had_cf and pre_cf[-1] in "-+\u2013")))
+    has_sign = match.group()[0] in _UNARY_SIGNS
+    slash_pre = None
+    if pre_cf and pre_cf[-1] in "/\uff0f":
+        slash_pre, _ = _strip_hws_cf(pre_cf[:-1])
+        if slash_pre and slash_pre[-1] in _CURR_SYMBOLS and not _is_postfix_curr(slash_pre):
+            slash_pre, _ = _strip_hws_cf(slash_pre[:-1])
+    if ((pre_cf and pre_cf[-1] in _AMBIG_SIGNS + _UNARY_SIGNS)
             or (had_cf and pre_cf and pre_cf[-1] in ".,"
                 and not any(c in _HWS_CHARS for c in text[len(pre_cf):match.start()]))
             or (match.start() > 0 and text[match.start() - 1] in _SUPER_OR_FRAC_SLASH)
             or (pre_cf and pre_cf[-1] in "\u2044\u2215")
             or (pre_cf and pre_cf[-1] in _SUPER_SUB_SIGNS and (len(pre_cf) < 2 or not pre_cf[-2].isalpha()))
-            or (pre_cf and pre_cf[-1] == "/"
-                and bool(s_pre := _strip_hws_cf(pre_cf[:-1])[0]) and s_pre[-1] in _SUPER_DIGITS)):
+            or (slash_pre and (
+                (pre_cf[-1] == "/" and slash_pre[-1] in _SUPER_DIGITS)
+                or (has_sign and slash_pre[-1] in _AMBIG_SIGNS + _UNARY_SIGNS)))):
         return None
     after = text[match.end():]
     after_ws = after.lstrip(_HWS_CHARS)
@@ -751,18 +824,18 @@ def parse_number(text, integer=False, lang=None):
         return None
     raw = _ZS_RE.sub(" ", match.group())
     sign = ""
-    if raw[:1] in "+-\u2212\u2013":
+    if raw[:1] in _UNARY_SIGNS:
         ch, rest = raw[0], raw[1:]
         spaced = rest[:1] in " \t"
         line_start = text.rfind("\n", 0, match.start()) + 1
         before, _ = _strip_hws_cf(text[line_start:match.start()])
-        # a spaced ASCII/en-dash at line start ("- 5 sztuk") or after a word ("Cena – 500 zł") is not a unary sign
-        if spaced and ((not before and ch in ("-", "\u2013")) or (
+        # a spaced ASCII/en-dash/hyphen at line start ("- 5 sztuk") or after a word ("Cena – 500 zł") is not a unary sign
+        if spaced and ((not before and ch in _DASH_MINUS_SIGNS) or (
                 before and (before[-1].isdigit() or before[-1] in _SIGN_AFTER_SKIP or _is_postfix_curr(before)
                             or (ch != "\u2212" and (before[-1].isalnum() or before[-1] == "_"))))):
             raw = rest.lstrip(" \t")
         else:
-            sign = "+" if ch == "+" else "-"
+            sign = "+" if ch in _PLUS_SIGNS else "-"
             raw = rest.lstrip(" \t")
         if raw[:1] in "$€£¥":
             raw = raw[1:].lstrip(" \t")

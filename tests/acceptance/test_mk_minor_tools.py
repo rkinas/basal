@@ -9,7 +9,6 @@ import re
 import sys
 import threading
 import time
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,41 +30,6 @@ def by_text(pref):
         w = [pref(s, o) for o in opts]
         return [x / sum(w) for x in w]
     return f
-
-
-# -- L22: statutory days off ---------------------------------------------------------------------------------------
-
-def test_mk_l22__6_january_is_a_day_off_only_since_2011():
-    from basal.facts import facts, holidays
-    assert date(2010, 1, 6) not in holidays(2010)
-    assert date(2011, 1, 6) in holidays(2011)
-    assert not any("wolny" in line for line in facts("Spotkanie odbyło się 6 stycznia 2010 r."))
-
-
-def test_mk_l22__12_november_2018_was_a_day_off():
-    from basal.facts import facts, holidays
-    assert date(2018, 11, 12) in holidays(2018)
-    assert any("wolny" in line for line in facts("Termin mija 12 listopada 2018 r."))
-
-
-# -- L23: Polish plural forms and a dropped minus sign -------------------------------------------------------------
-
-@pytest.mark.xfail(strict=True, reason="MK-L23: for 3.1 (the plural wording)")
-def test_mk_l23__durations_take_the_right_polish_plural():
-    from basal.facts import facts
-    six = facts("Umowa z dnia 1 marca 2025 r. zawarta na 6 miesięcy.")
-    five = facts("Umowa z dnia 1 marca 2025 r. zawarta na 5 lat.")
-    assert any("+ 6 miesięcy" in line for line in six) and not any("6 miesiące" in line for line in six)
-    assert any("+ 5 lat " in line for line in five) and not any("5 lata" in line for line in five)
-
-
-def test_mk_l23__a_negative_amount_keeps_its_minus_sign():
-    from basal.facts import facts
-    vat = facts("Korekta faktury: -500 zł netto, stawka VAT 23%.")
-    cmp_ = facts("Saldo konta: -500 zł, a wpłata to 200 zł.")
-    for line in vat + cmp_:  # -500 zł is never read as 500 zł
-        assert not re.search(r"(?<![-−\d ])500,00 zł", line), line
-    assert "500,00 zł > 200,00 zł" not in cmp_
 
 
 # -- L24: task requests that should be refused --------------------------------------------------------------------------

@@ -9,7 +9,6 @@ import threading
 import pytest
 from test_server import FakeServer
 
-from basal import server as S
 from basal import think as T
 
 Q = {"type": "choice", "criteria": ["a", "b"]}
@@ -65,24 +64,6 @@ def test_the_sidecar_closes_its_log(tmp_path, monkeypatch):
     assert not f.closed
     car.close()
     assert f.closed and ended == [False, True]
-
-
-def test_facts_are_read_off_the_event_loop(monkeypatch):
-    """facts=auto: the facts of the state are computed once, in a worker thread, by basal-serve's pass; the think pass
-    reads the questions that pass read (facts included), so a long state does not stall the event loop."""
-    s = Probe()
-    seen = []
-
-    def facts(text):
-        seen.append(threading.get_ident())
-        return text
-    monkeypatch.setattr(S, "inject_facts", facts)
-
-    async def go():
-        return threading.get_ident(), await s._run({"state": "Umowa z 1.02.2024 r.", "facts": "auto", "think": "force",
-                                                    "questions": {"q": Q}})
-    loop, out = asyncio.run(go())
-    assert len(seen) == 1 and loop not in seen and out["answers"]["q"]["think"]["tokens"] == 1
 
 
 STATE = "Invoice no: FV/12\nSeller: ACME Ltd\nTotal: 120.50 EUR"

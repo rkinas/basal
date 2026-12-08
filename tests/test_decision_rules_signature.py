@@ -228,7 +228,7 @@ def rules_file(path):
             "basal_version": __version__, "metric": "accuracy", "provenance": {},
             "inference_signature": dict.fromkeys(dr.SIGNATURE_FIELDS),
             "rules": {"q": {"answer_space": "q", "type": "noul", "schema_hash": "0" * 64, "method": "baseline",
-                            "parameters": {}, "request": {"facts": "off", "early_exit": None, "media": False},
+                            "parameters": {}, "request": {"early_exit": None, "media": False, "reading": None},
                             "fit": {}}}}
     path.write_text(json.dumps(data), encoding="utf-8")
     return path

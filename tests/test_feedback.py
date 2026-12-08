@@ -217,20 +217,20 @@ def labelled_by_id(tmp_path, log, ids, gold):
 
 
 def test_a_label_joins_the_schema_and_the_reading_its_own_request_was_served_with(tmp_path):
-    """A score question's levels are read lowest first, and facts, think and early_exit change how a request is read:
+    """A score question's levels are read lowest first, and think and early_exit change how a request is read:
     a request whose levels are reversed, or that is read with other settings, is a request of its own in the log, so
     its label joins its own schema and settings (they were one request: the second line was dropped as a repeat and
     its label joined the first request). A genuine retry, the same body under another request id, is still one."""
     base = {"state": "Ticket 7: the printer is on fire.", "questions": {"u": URGENCY}}
     flipped = {**base, "questions": {"u": {**URGENCY, "criteria": {"high": "Urgent", "low": "Not urgent"}}}}
-    served = [("r1", base), ("r2", flipped), ("r1-retry", base), ("r-facts", {**base, "facts": "auto"}),
+    served = [("r1", base), ("r2", flipped), ("r1-retry", base),
               ("r-think", {**base, "think": "force"}), ("r-exit", {**base, "early_exit": "0.99"})]
     log = served_log(tmp_path, served)
     out, rep = labelled_by_id(tmp_path, log, [rid for rid, _ in served], {"u": "high"})
-    assert sorted(out) == ["r-exit", "r-facts", "r-think", "r1", "r2"]
+    assert sorted(out) == ["r-exit", "r-think", "r1", "r2"]
     assert list(out["r1"]["questions"]["u"]["criteria"]) == ["low", "high"]
     assert list(out["r2"]["questions"]["u"]["criteria"]) == ["high", "low"]
-    assert (out["r-facts"]["facts"], out["r-think"]["think"], out["r-exit"]["early_exit"]) == ("auto", "force", "0.99")
+    assert (out["r-think"]["think"], out["r-exit"]["early_exit"]) == ("force", "0.99")
     assert rep["dropped"] == {"repeat": 1} and rep["unmatched"] == [] and rep["ambiguous"] == []
 
 

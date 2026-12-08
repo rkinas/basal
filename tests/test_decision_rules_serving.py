@@ -42,14 +42,14 @@ def item(state, name, q):
     return next(i for i in to_items(state, {name: q}) if i["name"] == name)
 
 
-# the fitted rules of the tests: noul thresholds and score decoders on the cases' questions, in their states' languages,
-# fitted on requests without facts (refund-facts: with "facts": "auto")
+# the fitted rules of the tests: noul thresholds and score decoders on the cases' questions, in their states' languages
+# (refund-early-exit: fitted with early_exit "off")
 FITTED = {"refund": (STATE, NOUL, "threshold", {"threshold": 0.25}),
           "refund-en": (STATE_EN, NOUL_CRIT, "threshold", {"threshold": 0.3}),
           "urgency": (STATE, SCORE, "round", {}),
           "severity": (STATE_EN, SCORE_KEYS, "argmax", {}),
-          "refund-facts": (STATE, NOUL, "threshold", {"threshold": 0.25}, "auto")}
-PLAIN_REQUEST = {"facts": "off", "early_exit": None, "media": False}  # (request_conditions of the cases' requests)
+          "refund-early-exit": (STATE, NOUL, "threshold", {"threshold": 0.25}, None, "off")}
+PLAIN_REQUEST = {"early_exit": None, "media": False, "reading": None}  # (request_conditions of the cases' requests)
 
 
 def rules_data(signature=None, fitted=FITTED, rules_id="rules-test"):
@@ -59,10 +59,11 @@ def rules_data(signature=None, fitted=FITTED, rules_id="rules-test"):
             "rules": {rid: rule(rid, *spec) for rid, spec in fitted.items()}, "provenance": {}}
 
 
-def rule(rid, state, q, method, parameters, facts="off"):
-    """A rules file's entry for question q over state, fitted on requests with that facts mode."""
+def rule(rid, state, q, method, parameters, reading=None, early_exit=None):
+    """A rules file's entry for question q over state, fitted on requests with that reading and early-exit mode."""
     return {"answer_space": rid, "type": q["type"], "schema_hash": dr.schema_hash(item(state, "q", q)),
-            "method": method, "parameters": parameters, "request": dict(PLAIN_REQUEST, facts=facts), "fit": {}}
+            "method": method, "parameters": parameters,
+            "request": dict(PLAIN_REQUEST, reading=reading, early_exit=early_exit), "fit": {}}
 
 
 @pytest.fixture
@@ -261,8 +262,7 @@ REFUSED = [  # (request, its decision_rules_code)
     (one({"type": "rank", "instructions": "Does {candidate} fit?", "candidates": ["a", "b"], "decision_rule": BUILTIN}),
      "unsupported_type"),
     (one({"type": "classify", "labels": ["refund", "other"], "decision_rule": BUILTIN}), "unsupported_type"),
-    (one(dict(NOUL, decision_rule="refund"), facts="auto"), "request_mismatch"),   # fitted without facts
-    (one(dict(NOUL, decision_rule="refund-facts")), "request_mismatch"),            # fitted with them
+    (one(dict(NOUL, decision_rule="refund-early-exit")), "request_mismatch"),       # fitted with early_exit "off"
     (one(dict(NOUL, decision_rule="")), "invalid_selector"),
     (one(dict(NOUL, decision_rule=["refund"])), "invalid_selector"),
 ]  # (unsupported_media: on a server that takes media, test_a_media_request_refuses_only_the_questions_that_select_a_rule)
@@ -282,11 +282,32 @@ def test_every_refusal_is_a_422_with_its_code_before_the_engine(body, code, rule
     assert r.status_code == 422 and r.json()["error"]["decision_rules_code"] == code
 
 
-def test_a_rule_fitted_with_facts_applies_to_requests_with_facts(rules):
+def test_a_rule_fitted_with_prefix_reading_applies_to_prefix_requests(tmp_path):
+    dual_fitted = {
+        "refund-two-way": (STATE, NOUL, "threshold", {"threshold": 0.25}, "two-way"),
+        "refund-prefix": (STATE, NOUL, "threshold", {"threshold": 0.25}, "prefix"),
+    }
+    dual_sig = dict(dict.fromkeys(dr.SIGNATURE_FIELDS), dual_reading="auto")
+    auto_path = tmp_path / "RULES_AUTO.json"
+    auto_path.write_text(json.dumps(rules_data(dual_sig, fitted=dual_fitted)), encoding="utf-8")
+    auto_rules = dr.load(auto_path)
     srv = server(2)
-    srv.decision_rules = rules
-    a = json.loads(post_all(srv, [one(dict(NOUL, decision_rule="refund-facts"), facts="auto")])[0])["answers"]["q"]
-    assert a["decision"]["rule_id"] == "refund-facts"
+    srv.dual, srv.dual_reading, srv.prefix_layout = True, "auto", "canonical"
+    srv.decision_rules = auto_rules
+    # 1-question request runs two-way: refund-prefix is refused with request_mismatch, refund-two-way succeeds
+    r_bad = post(srv, one(dict(NOUL, decision_rule="refund-prefix")))
+    assert r_bad.status_code == 422 and r_bad.json()["decision_rules_code"] == "request_mismatch"
+    a_tw = json.loads(post_all(srv, [one(dict(NOUL, decision_rule="refund-two-way"))])[0])["answers"]["q"]
+    assert a_tw["decision"]["rule_id"] == "refund-two-way"
+
+    # --dual-reading prefix: 1-question non-empty-state request runs prefix and applies refund-prefix
+    prefix_sig = dict(dict.fromkeys(dr.SIGNATURE_FIELDS), dual_reading="prefix")
+    pref_path = tmp_path / "RULES_PREFIX.json"
+    pref_path.write_text(json.dumps(rules_data(prefix_sig, fitted=dual_fitted)), encoding="utf-8")
+    srv.dual_reading = "prefix"
+    srv.decision_rules = dr.load(pref_path)
+    a = json.loads(post_all(srv, [one(dict(NOUL, decision_rule="refund-prefix"))])[0])["answers"]["q"]
+    assert a["decision"]["rule_id"] == "refund-prefix"
 
 
 def test_the_no_rules_server_names_the_builtin(rules):

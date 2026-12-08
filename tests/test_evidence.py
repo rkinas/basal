@@ -52,17 +52,17 @@ class StubEvidence:
         return [dict(text="trzy miesiące", start=i, end=i + 13, probability=0.9)]
 
 
-def test_request_flag_returns_spans_and_limits_to_the_original_state():
+def test_request_flag_returns_spans_over_the_state():
     srv = FakeServer([0.8, 0.2])
     srv.evidence = StubEvidence()
-    body = {"state": STATE, "facts": "auto", "questions": {
+    body = {"state": STATE, "questions": {
         "notice": {"type": "noul", "instructions": "Czy okres wypowiedzenia jest dłuższy niż miesiąc?", "evidence": True},
         "other": {"type": "noul", "instructions": "Czy czynsz jest płatny z góry?"}}}
     out = asyncio.run(srv._run(body))
     ev = out["answers"]["notice"]["evidence"]
     assert ev[0]["text"] == "trzy miesiące" and STATE[ev[0]["start"]:ev[0]["end"]] == "trzy miesiące"
     assert "evidence" not in out["answers"]["other"]
-    assert srv.evidence.calls[0][1] == len(STATE)          # facts block excluded from the spans
+    assert srv.evidence.calls[0][1] is None
 
 
 def test_evidence_refused_without_a_head():

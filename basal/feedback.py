@@ -22,7 +22,7 @@ What it keeps, and why:
 - one line per request: a "cache": "hit" line repeats a decision computed once, and a request logged twice (the same
   request_key: the request as sent, in its order, with its reading settings, its ids aside) is kept once. A line of an
   earlier release, without a request_key, is keyed from the request it stored (decision_log.request_key), and one
-  that stored none is not joined: its request_sha256 sorted a question's levels and left out facts, think and
+  that stored none is not joined: its request_sha256 sorted a question's levels and left out think and
   early_exit, so it could name a request of another schema;
 - the logged request as it was sent (its "request": the server needs --log-requests), with its "group" when it has
   one, its questions reduced to the labelled ones. A request with images or audio is left out: the log keeps them as

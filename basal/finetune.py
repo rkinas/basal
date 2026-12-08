@@ -39,10 +39,9 @@ from .derive import (
     same_destination as _same_destination,
 )
 from .engine import default_device, mps_host_tables, resolve
-from .facts import inject as inject_facts
 from .jsonl import read_lines
-from .prompt import RequestError, lang_of, letter_ids, max_options, model_format, model_layout, render
-from .server import _text, to_items
+from .prompt import RequestError, letter_ids, max_options, model_format, model_layout, render
+from .server import to_items
 
 WEIGHT_SUFFIXES = (".safetensors", ".bin", ".pt", ".gguf")
 
@@ -105,14 +104,10 @@ def example(tok, body, d, fmt, layout, max_len):
     """(prompt ids per option order, code ids, gold index per order) for one labelled decision, or None with why."""
     if d.get("media") or body.get("media") or body.get("images"):
         return None, "media / images are not supported by basal-finetune"
+    if "facts" in body:
+        raise SystemExit('the "facts" option was removed in basal 3.0.5; precompute derived values in state')
     state = body["state"]
     force_lang = body.get("lang")
-    if body.get("facts") == "auto":
-        raw = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-        if force_lang is None:
-            instr = _text(body["questions"][d["name"]].get("instructions", ""))
-            force_lang = "pl" if lang_of(raw) == "pl" else lang_of(instr)
-        state = inject_facts(raw)
     try:
         item = to_items(state, {d["name"]: body["questions"][d["name"]]}, max_options(fmt),
                         force_lang=force_lang)[0]

@@ -86,8 +86,6 @@ LONG = HEAD + MIDDLE * 3 + HEAD  # (Polish only in the middle, which a truncatio
 CASES = {  # name: (state, request fields, questions), each question its own answer space
     "pl": (STATE, {}, {"n": NOUL, "s": SCORE}),
     "en": (STATE_EN, {}, {"n": NOUL_CRIT, "s": SCORE_KEYS}),
-    "facts": ("Invoice issued 2026-03-03, payment due 2026-03-17, amount 1000 PLN net.", {"facts": "auto"},
-              {"n": NOUL_CRIT, "s": SCORE}),
     "lang": (STATE, {"lang": "en"}, {"n": NOUL, "s": SCORE}),
     "truncated": (LONG, {}, {"n": NOUL_CRIT, "s": SCORE}),
     "json": ({"ticket": "Paczka dotarła uszkodzona", "order": 1240}, {}, {"n": NOUL, "s": SCORE_KEYS}),
@@ -124,7 +122,7 @@ def selecting(body, rule=None):
 
 
 def test_the_fitters_schema_hash_and_request_conditions_are_the_servers(tmp_path, monkeypatch):
-    """For the same labelled requests (Polish and English states, facts, an explicit lang, a state truncated to the
+    """For the same labelled requests (Polish and English states, an explicit lang, a state truncated to the
     context, a JSON state), the schema hash and request conditions basal-fit-decisions records for each question are
     the ones basal-serve resolves its rule with: the server reads the questions over the whole state, before any
     truncation, as the fitter does."""
@@ -150,9 +148,9 @@ def test_the_fitters_schema_hash_and_request_conditions_are_the_servers(tmp_path
         h, cond, _ = seen[(d["req"], d["question"])]
         assert (r["schema_hash"], r["request"]) == (h, cond), (names[d["req"]], d["question"])
     langs = {(names[i], q): lang for (i, q), (_, _, lang) in seen.items()}
-    assert langs[("facts", "n")] == "en" and langs[("lang", "n")] == "en"  # (English state before facts; request lang)
+    assert langs[("en", "n")] == "en" and langs[("lang", "n")] == "en"
     assert langs[("truncated", "s")] == "pl"  # (the whole state's, which the truncated one would not give)
-    assert seen[(names.index("facts"), "n")][1] == {"facts": "auto", "early_exit": None, "media": False}
+    assert seen[(names.index("en"), "n")][1] == {"early_exit": None, "media": False, "reading": None}
 
 
 def test_rules_built_from_the_fitters_rows_apply_on_the_server(tmp_path):

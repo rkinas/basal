@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import httpx
@@ -429,32 +428,6 @@ def test_mk_m3__a_state_far_over_the_context_is_not_tokenized_whole(stub_model, 
     r = asyncio.run(on_app(srv, go))
     assert r.status_code == (422 if overflow == "refuse" else 200), r.text[:300]
     assert RecordingTok.longest < 2**20, f"the tokenizer was given {RecordingTok.longest} characters"
-
-
-# -- MK-M4: facts must not run ahead of engine calls in the same executor -----------------------------------------
-def test_mk_m4__facts_requests_do_not_delay_a_small_requests_engine_call():
-    """Concurrent "facts": "auto" requests with 1 MB states ran in the event loop's default executor, ahead of the
-    engine calls of every other request (the review: a small request from 0.001 s to 17.5 s with 48 of them). Here
-    the default executor has two threads (a small machine) and four such requests run: a small request sent after
-    them must not wait for their facts."""
-    srv = AppServer(Engine())
-    srv.context = None
-    state = ("Termin płatności 15.01.2026, kwota 1 250,00 zł brutto, VAT 23%. " * 20000)[:1_000_000]
-
-    async def go(c):
-        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(2))
-        t0 = time.perf_counter()
-        big = [asyncio.create_task(c.post("/v1/systemone", json=dict(BODY, state=state, facts="auto")))
-               for _ in range(4)]
-        await asyncio.sleep(0.05)
-        t1 = time.perf_counter()
-        small = await c.post("/v1/systemone", json=BODY)
-        waited = time.perf_counter() - t1
-        done = await asyncio.gather(*big)
-        return small, waited, done, time.perf_counter() - t0
-    small, waited, done, total = asyncio.run(on_app(srv, go))
-    assert small.status_code == 200 and all(r.status_code == 200 for r in done)
-    assert waited < 0.25 * total, f"the small request waited {waited:.2f} s of the facts requests' {total:.2f} s"
 
 
 # -- MK-M5: --chat-classify on, a table of zeros ------------------------------------------------------------------

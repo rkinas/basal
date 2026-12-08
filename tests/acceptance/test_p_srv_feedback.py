@@ -100,13 +100,13 @@ class ExitStub(StubBackend):
     policies = {"off": None, "0.99": 0.99}
 
 
-@pytest.mark.parametrize("setting", ["facts", "early_exit", "think"])
+@pytest.mark.parametrize("setting", ["early_exit", "think"])
 def test_p_h09__requests_that_differ_only_in_a_reading_setting_are_two_requests(tmp_path, engine, monkeypatch,  # noqa: F811
                                                                                 setting):
-    """facts, early_exit and think change the reading (and so the answer) of the same state and questions: two such
+    """early_exit and think change the reading (and so the answer) of the same state and questions: two such
     requests are two requests to basal-feedback, each label on its own request."""
     base = {"state": "The invoice of 12.03.2026 is 1230,00 zł gross.", "questions": {"covered": YES}}
-    first, second = {"facts": ("off", "auto"), "early_exit": ("off", "0.99"), "think": ("off", "force")}[setting]
+    first, second = {"early_exit": ("off", "0.99"), "think": ("off", "force")}[setting]
     if setting == "early_exit":
         monkeypatch.setattr(S, "EagerBackend", ExitStub)
     srv = (Thinking if setting == "think" else Server)(args(tmp_path))

@@ -7,7 +7,7 @@ read it.
 
   rules = load("RULES.json")                       # DecisionRulesError(code="invalid_file") on any problem
   rules.check_signature(inference_signature(entry))  # entry: the server's GET /v1/models entry
-  cond = request_conditions(body, entry.get("early_exit_default"))  # the request's facts / early_exit / media
+  cond = request_conditions(body, entry.get("early_exit_default"))  # the request's early_exit / media / reading
   rule = resolve(rules, "refund-late", item, cond)  # item: one server.to_items() item
   decision = apply(rule, item, probs)              # probs: {key: probability} of the item's keys
 
@@ -26,12 +26,13 @@ The rules file (format basal.decision_rules/1, written by basal-fit-decisions):
    "inference_signature": {...}, "metric": "accuracy",
    "rules": {"<rule_id>": {"answer_space": "<rule_id>", "type": "noul" | "score", "schema_hash": "<sha256 hex>",
                            "method": "...", "parameters": {"threshold": t} | {},
-                           "request": {"facts": "off" | "auto", "early_exit": "<policy>" | null, "media": false},
+                           "request": {"early_exit": "<policy>" | null, "media": false,
+                                       "reading": "two-way" | "prefix" | null},
                            "fit": {...}}},
    "provenance": {...}}
 A rule applies only to the exact question it was fitted on (schema_hash: type, language, instructions, keys, options
-and option_keys), only to requests like those it was fitted on (request: their facts mode, effective early-exit policy
-and media; request_conditions) and only on a server whose inference signature (inference_signature) is the file's.
+and option_keys), only to requests like those it was fitted on (request: their effective early-exit policy, media and
+dual reading mode; request_conditions) and only on a server whose inference signature (inference_signature) is the file's.
 """
 import hashlib
 import json
@@ -151,8 +152,9 @@ NOT_IN_SIGNATURE = {
 FILE_KEYS = ("format", "id", "experimental", "created", "basal_version", "inference_signature", "metric", "rules",
              "provenance")
 RULE_KEYS = ("answer_space", "type", "schema_hash", "method", "parameters", "request", "fit")
-REQUEST_FIELDS = ("facts", "early_exit", "media")  # a rule's request conditions (request_conditions)
-FACTS = ("off", "auto")
+REQUEST_FIELDS = ("early_exit", "media", "reading")  # a rule's request conditions (request_conditions)
+READINGS = (None, "two-way", "prefix")
+DUAL_READINGS = ("auto", "two-way", "prefix")
 MAX_ID = 200  # characters of a file id or a rule id
 
 
@@ -216,20 +218,22 @@ def inference_signature(model_entry):
     return {k: json.loads(_canonical(model_entry.get(k))) for k in SIGNATURE_FIELDS}
 
 
-def request_conditions(body, early_exit_default=None):
-    """What a decision request (its body) sets that changes its probabilities beyond the server's signature -> {"facts":
-    "off" | "auto", "early_exit": its effective early-exit policy (its "early_exit" as text, else the server's default
-    early_exit_default, the GET /v1/models entry's) or null, "media": whether it has media ("media" or "images")}. A
-    rule applies only to requests whose conditions are the ones it was fitted on (Rule.request)."""
+def request_conditions(body, early_exit_default=None, reading=None):
+    """What a decision request (its body) sets that changes its probabilities beyond the server's signature ->
+    {"early_exit": its effective early-exit policy (its "early_exit" as text, else the server's default
+    early_exit_default, the GET /v1/models entry's) or null, "media": whether it has media ("media" or "images"),
+    "reading": a dual model's reading mode ("two-way" or "prefix"), else null}. A rule applies only to requests whose
+    conditions are the ones it was fitted on (Rule.request)."""
     ee = body.get("early_exit")
-    return {"facts": "auto" if body.get("facts") == "auto" else "off",
-            "early_exit": early_exit_default if ee is None else str(ee),
-            "media": body.get("media") is not None or body.get("images") is not None}
+    return {"early_exit": early_exit_default if ee is None else str(ee),
+            "media": body.get("media") is not None or body.get("images") is not None,
+            "reading": reading}
 
 
 def _conditions_ok(c):
-    return isinstance(c, dict) and set(c) == set(REQUEST_FIELDS) and c["facts"] in FACTS \
-        and (c["early_exit"] is None or isinstance(c["early_exit"], str)) and isinstance(c["media"], bool)
+    return isinstance(c, dict) and set(c) == set(REQUEST_FIELDS) \
+        and (c["early_exit"] is None or isinstance(c["early_exit"], str)) \
+        and isinstance(c["media"], bool) and c["reading"] in READINGS
 
 
 def _short(v, n=80):
@@ -297,7 +301,7 @@ class Rule:
 
     @property
     def request(self):
-        """The request conditions the rule was fitted under ({facts, early_exit, media}, a copy); None for the
+        """The request conditions the rule was fitted under ({early_exit, media, reading}, a copy); None for the
         builtin, which applies to any request."""
         return None if self._request is None else json.loads(self._request)
 
@@ -390,7 +394,40 @@ def _is_sha256(v):
     return isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
 
 
-def _rule(where, rule_id, entry, rules_id, rules_sha256):
+def _normalize_request(req, dual_reading=None):
+    """Normalize a rule/row request dict (upgrading pre-3.0.5 "facts": "off") and validate its reading mode against
+    inference_signature["dual_reading"] -> (normalized_req, error_message_or_None)."""
+    if dual_reading is not None and dual_reading not in DUAL_READINGS:
+        return None, (f'inference_signature has invalid dual_reading {dual_reading!r} '
+                      '(expected null, "auto", "two-way" or "prefix")')
+    if isinstance(req, dict) and "facts" in req:
+        if req["facts"] == "auto":
+            return None, 'request has "facts": "auto", which was removed in basal 3.0.5; refit this rule'
+        if req["facts"] == "off":
+            req = {k: v for k, v in req.items() if k != "facts"}
+            if "reading" not in req:
+                if dual_reading is None:
+                    req["reading"] = None
+                elif dual_reading == "two-way":
+                    req["reading"] = "two-way"
+                else:
+                    return None, (f'legacy request lacks "reading" for dual_reading {dual_reading!r}: this file '
+                                  'predates per-request reading tracking on dual models and must be refitted')
+    if not _conditions_ok(req) or req["media"] is not False:
+        return None, ('request must be {"early_exit": a policy name or null, "media": false, '
+                      '"reading": "two-way" | "prefix" | null} (rules for requests with media are not supported)')
+    reading = req["reading"]
+    if dual_reading is None and reading is not None:
+        return None, (f'request has reading {reading!r}, which is inconsistent with non-dual inference_signature '
+                      '(dual_reading is null)')
+    if dual_reading in DUAL_READINGS and reading is None:
+        return None, f'request has reading null, which is inconsistent with dual_reading {dual_reading!r}'
+    if dual_reading == "two-way" and reading == "prefix":
+        return None, 'request has reading "prefix", which is inconsistent with dual_reading "two-way"'
+    return req, None
+
+
+def _rule(where, rule_id, entry, rules_id, rules_sha256, dual_reading=None):
     """One entry of a file's "rules" -> Rule; invalid_file naming the problem."""
     at = f"{where}: rule {rule_id!r}"
     if not _id_ok(rule_id):
@@ -426,10 +463,9 @@ def _rule(where, rule_id, entry, rules_id, rules_sha256):
         threshold = float(t_)
     elif params:
         raise _invalid(at, f"parameters must be {{}} for method {method!r}")
-    req = entry["request"]
-    if not _conditions_ok(req) or req["media"] is not False:
-        raise _invalid(at, 'request must be {"facts": "off" | "auto", "early_exit": a policy name or null, "media": '
-                           'false} (rules for requests with media are not supported)')
+    req, req_why = _normalize_request(entry["request"], dual_reading)
+    if req_why:
+        raise _invalid(at, req_why)
     if not isinstance(entry["fit"], dict):
         raise _invalid(at, "fit must be an object")
     return Rule(rule_id, t, method, threshold, entry["schema_hash"], rules_id, rules_sha256, _canonical(req),
@@ -483,11 +519,15 @@ def _validated(data, digest, where):
         check_backend(sig)
     except DecisionRulesError as e:
         raise _invalid(where, f"fitted on {e}") from None
+    dual_reading = sig.get("dual_reading")
+    if dual_reading is not None and dual_reading not in DUAL_READINGS:
+        raise _invalid(where, f'inference_signature has invalid dual_reading {dual_reading!r} '
+                              '(expected null, "auto", "two-way" or "prefix")')
     if not isinstance(data["provenance"], dict):
         raise _invalid(where, "provenance must be an object")
     if not isinstance(data["rules"], dict) or not data["rules"]:
         raise _invalid(where, "rules must be a non-empty object {rule_id: rule}")
-    rules = {k: _rule(where, k, v, data["id"], digest) for k, v in data["rules"].items()}
+    rules = {k: _rule(where, k, v, data["id"], digest, dual_reading=dual_reading) for k, v in data["rules"].items()}
     return DecisionRules(data["id"], digest, MappingProxyType(rules), _canonical(sig), _canonical(data))
 
 
@@ -526,7 +566,7 @@ def resolve(rules, rule_id, item, request):
     (request_conditions of its body) -> Rule. builtin:argmax-v1 needs no file and applies to any request. Refusals
     (DecisionRulesError): unsupported_type (not a noul or score question), no_rules (no file loaded), unknown_rule
     (not in the file), schema_mismatch (the rule was fitted on another question schema), request_mismatch (on requests
-    with another facts mode, early-exit policy or media)."""
+    with another early-exit policy, media or dual reading mode)."""
     at = _where(item)
     if item.get("type") not in TYPES:
         raise DecisionRulesError("unsupported_type", f"{at}decision rules apply to noul and score questions, not "

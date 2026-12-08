@@ -420,8 +420,9 @@ def read(path):
             errors.append(f'line {n}: a request needs "state" and a non-empty "questions" object')
             continue
         where = f"line {n}" + (f" (id {rec['id']})" if "id" in rec else "")
-        if rec.get("facts", "off") not in ("off", "auto"):
-            errors.append(f'{where}: facts must be "off" or "auto"')
+        if "facts" in rec:
+            errors.append(f'{where}: the "facts" option was removed in basal 3.0.5; compute derived values in your '
+                          'application and include them in state')
             continue
         body = {k: v for k, v in rec.items() if k not in ("id", "group", "family")}
         body["questions"], task_body = {}, dict(body, questions={})

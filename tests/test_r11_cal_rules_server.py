@@ -555,12 +555,12 @@ def test_decision_rules_signature_prefix_layout_and_mode_edge_cases(tmp_path, mo
         "part": "train", "line": 1, "id": None, "group": "g1", "explicit_group": True,
         "question": "q", "answer_space": "binary", "type": "noul", "schema_hash": "a" * 64,
         "keys": ["true", "false"], "gold": 0,
-        "request": {"facts": "off", "early_exit": None, "media": False}, "p": [0.9, 0.1],
+        "request": {"early_exit": None, "media": False, "reading": None}, "p": [0.9, 0.1],
     }
     rows_p.write_text(
         json.dumps({
             "format": fd.ROWS_FORMAT, "created": "2026-12-01T00:00:00Z", "basal_version": "3.0.5",
-            "inference_signature": sig, "request": {"facts": "off", "early_exit": None, "media": False},
+            "inference_signature": sig, "request": {"early_exit": None, "media": False, "reading": None},
         }) + "\n" + json.dumps(one_row) + "\n",
         encoding="utf-8",
     )
@@ -590,16 +590,16 @@ def test_decision_rules_signature_prefix_layout_and_mode_edge_cases(tmp_path, mo
 
     s_plain = sig_of("--model", str(md_plain))
     s_auto_hdr = sig_of("--model", str(md_dual))
-    s_auto_qf = sig_of("--model", str(md_dual), "--layout", "qfirst")
+    s_auto_canon = sig_of("--model", str(md_dual), "--layout", "canonical")
     s_pref_hdr = sig_of("--model", str(md_dual), "--dual-reading", "prefix")
     s_tw = sig_of("--model", str(md_dual), "--dual-reading", "two-way")
 
     assert s_plain["prefix_layout"] is None
     assert s_auto_hdr["prefix_layout"] == "header"
-    assert s_auto_qf["prefix_layout"] == "qfirst"
+    assert s_auto_canon["prefix_layout"] == "canonical"
     assert s_pref_hdr["prefix_layout"] == "header"
     assert s_tw["prefix_layout"] is None
-    assert "prefix_layout" in dr.signature_diff(s_auto_hdr, s_auto_qf)
+    assert "prefix_layout" in dr.signature_diff(s_auto_hdr, s_auto_canon)
 
 
 # -- 6. rank.sub() internal sub-question name isolation under errors="per_question" ----------------------------------

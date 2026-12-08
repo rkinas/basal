@@ -7,7 +7,7 @@ A line (one per request, as before) also holds:
   and "group": the request body's own fields, null when it has none;
 - "request_key" (3.0.5): the request's identity for the join (request_key): "v2:" and the sha256 of the request as
   --log-requests stores it, without its "id" and "group", in the order it was sent, so a score question's levels
-  (lowest first) and the options of a choice keep their order, and facts, think, early_exit and every other setting
+  (lowest first) and the options of a choice keep their order, and think, early_exit and every other setting
   the request sends are part of it. "request_sha256" (state, questions with their keys sorted, media, language) stays
   as before: the audit sample draws with it;
 - "serving": what the decisions were served with: model, revision, adapter, mode, layout, orders and the sha256 of

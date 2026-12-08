@@ -8,8 +8,6 @@ import hashlib
 import io
 import json
 import os
-import re
-from decimal import ROUND_HALF_UP, Decimal, localcontext
 from types import SimpleNamespace
 
 import pytest
@@ -20,7 +18,6 @@ from basal import calibrate as C
 from basal import fit_decisions as fd
 from basal import fold
 from basal import think as T
-from basal.facts import inject
 from tests.test_calibrate import WEIGHT, StubBackend, synthetic
 from tests.test_http_status import AppServer, Engine, post
 from tests.test_server import FakeServer, Tok
@@ -181,35 +178,6 @@ def test_mk_m8__a_failed_log_write_does_not_log_every_later_request_twice():
     assert len(lines) == 1, f"one request after a failed write, {len(lines)} log lines"
 
 
-# -- M10: facts on a very long zloty amount --------------------------------------------------------------------------
-@pytest.mark.parametrize("state, digits", [("Cena netto {} zł, VAT 23%.", 58), ("Cena netto {} zł, VAT 23%.", 90),
-                                           ("Budżet projektu {} zł. Wydano 2 000 zł.", 60)])
-def test_mk_m10__facts_auto_on_a_very_long_amount_is_no_server_error(state, digits):
-    body = {"state": state.format("9" * digits), "facts": "auto",
-            "questions": {"q": {"type": "noul", "instructions": "Is the amount right?"}}}
-    r = post(AppServer(Engine()), body)
-    assert r.status_code in (200, 422), f"{digits} digits: HTTP {r.status_code} {r.text[:200]}"
-
-
-def _exact(x, k, op):
-    with localcontext() as c:
-        c.prec = 300
-        v = x * k if op == "×" else x / k
-        return v.quantize(Decimal("0.01"), ROUND_HALF_UP)
-
-
-def test_mk_m10__facts_never_state_a_rounded_vat_amount():
-    """Between 29 and 57 digits the VAT lines were rounded to 28 significant digits (999...9 × 1,23 printed as
-    1 230 000 ... 000,00 zł): a stated amount is exact, or none is stated."""
-    num = r"(\d{1,3}(?: \d{3})*,\d{2})"
-    for n in (29, 30, 40, 57):
-        text = inject(f"Cena netto {'9' * n} zł, VAT 23%.")
-        for a, op, k, b in re.findall(num + r" zł ([×÷]) (\d+,\d+) = " + num + " zł", text):
-            x, kk = Decimal(a.replace(" ", "").replace(",", ".")), Decimal(k.replace(",", "."))
-            got = Decimal(b.replace(" ", "").replace(",", "."))
-            assert got == _exact(x, kk, op), f"{n} digits: {a} {op} {k} = {b}, exactly {_exact(x, kk, op)}"
-
-
 # -- M11: task questions named X and X: ------------------------------------------------------------------------------
 def test_mk_m11__task_questions_named_x_and_x_colon_are_no_server_error():
     cls = {"type": "classify", "labels": {"a": "Alpha", "b": "Beta"}}
@@ -221,23 +189,8 @@ def test_mk_m11__task_questions_named_x_and_x_colon_are_no_server_error():
             assert set(ans) == {"X", "X:"} and all(a["type"] == "classify" and "label" in a for a in ans.values())
 
 
-# -- M12: the budget fact with a sentence-initial "Wykorzystano" / "Wydano" (decided: the right remainder or none) --
-def test_mk_m12__the_budget_fact_reads_capitalised_spending_words():
-    """A sentence-initial "Wykorzystano" / "Wydano" was missed: the subtraction skipped, or a misleading remainder
-    printed (10 000 - 2 000 = 8 000 where the real remainder is 5 000). The plain forms give the right remainder.
-    For spending spread over several sentences the right remainder, or none, is accepted (the decision: where a fact
-    cannot be read right, none is given), never a wrong one."""
-    text = inject("Budżet projektu wynosi 10 000 zł. Wykorzystano 3 000 zł.")
-    assert "= 7 000,00 zł" in text, text
-    text = inject("Budżet projektu wynosi 10 000 zł. Wydano 4 000 zł.")
-    assert "= 6 000,00 zł" in text, text
-    text = inject("Budżet projektu wynosi 10 000 zł. Na sprzęt wydano 2 000 zł. Wydano też 3 000 zł na szkolenia.")
-    remainders = re.findall(r"budżet [\d ]+,\d{2} zł − .* = ([\d ]+,\d{2}) zł", text)
-    assert "8 000,00 zł" not in text and all(x == "5 000,00" for x in remainders), text
-
-
 # -- M27: basal-fit-decisions with few GATE groups -------------------------------------------------------------------
-COND = {"facts": "off", "early_exit": None, "media": False}
+COND = {"early_exit": None, "media": False, "reading": None}
 
 
 def fd_row(space, p, gold, group, line):

@@ -118,8 +118,7 @@ class Evidence:
 
     @torch.no_grad()
     def spans(self, state, question, options, lang, limit=None, top=3, *, layout="canonical", header=None):
-        """Top non-overlapping spans of `state` (character offsets); spans starting at or after `limit` (e.g. in the
-        appended facts block) are dropped."""
+        """Top non-overlapping spans of `state` (character offsets); spans starting at or after `limit` are dropped."""
         if not state:
             return []
         prompt, shown, s0 = state_prompt(self.tok, state, question, options, lang, self.fmt, layout, header)

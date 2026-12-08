@@ -362,7 +362,7 @@ class ThinkServer(Server):
         # (a request with images or audio: readout 2 would read its text only)
         media = body.get("media") is not None or body.get("images") is not None
         if mode != "off" and not out["usage"].get("truncated") and not media:
-            # the plain questions answered, as readout 1 read them (the state it saw, facts appended): not tasks or
+            # the plain questions answered, as readout 1 read them: not tasks or
             # rank, which are answered from several decisions, nor a question ask_if skipped (null)
             plain = {n for n, q in body["questions"].items()
                      if isinstance(q, dict) and not tasks.is_task(q) and not rank.is_rank(q)}

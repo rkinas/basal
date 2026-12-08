@@ -68,7 +68,7 @@ def _fd_row(**overrides):
         "part": "train", "line": 1, "id": "r1", "question": "q", "answer_space": "sp",
         "type": "noul", "schema_hash": "a" * 64, "keys": ["true", "false"], "gold": 0,
         "group": "g1", "explicit_group": True,
-        "request": {"facts": "off", "early_exit": "off", "media": False},
+        "request": {"early_exit": "off", "media": False, "reading": None},
         "p": [0.8, 0.2],
     }
     r.update(overrides)

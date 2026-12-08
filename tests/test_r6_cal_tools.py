@@ -348,7 +348,7 @@ def _fd_valid_row(**overrides):
         "part": "train", "line": 1, "id": "r1", "question": "q", "answer_space": "sp",
         "type": "noul", "schema_hash": "a" * 64, "keys": ["true", "false"], "gold": 0,
         "group": "g1", "explicit_group": True,
-        "request": {"facts": "off", "early_exit": "off", "media": False},
+        "request": {"early_exit": "off", "media": False, "reading": None},
         "p": [0.8, 0.2],
     }
     r.update(overrides)
@@ -405,7 +405,7 @@ def test_fit_decisions_rejects_active_blend_all_three_signals(monkeypatch):
 def test_fit_decisions_row_problem_rejects_media_true():
     """row_problem must reject rows with request.media == True so invalid rows never enter fitting."""
     assert fd.row_problem(_fd_valid_row()) is None
-    bad = _fd_valid_row(request={"facts": "off", "early_exit": "off", "media": True})
+    bad = _fd_valid_row(request={"early_exit": "off", "media": True, "reading": None})
     assert fd.row_problem(bad) is not None
 
 

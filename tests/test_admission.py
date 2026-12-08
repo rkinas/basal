@@ -1,5 +1,5 @@
 """Admission (Server.admit): every check of a request that needs no engine work runs before any of it, so an invalid
-request answers 422 (400 on /v1/decisions) with the engine, the facts and the media decoder untouched, never a 500 or
+request answers 422 (400 on /v1/decisions) with the engine and the media decoder untouched, never a 500 or
 a 422 after the run. Through basal-serve's app with a counting stub engine."""
 import asyncio
 import json
@@ -9,7 +9,6 @@ import httpx
 import pytest
 from test_http_status import BODY, AppServer, Engine
 
-from basal import server as server_module
 from basal.request import MAX_DEPTH, check_json
 from basal.prompt import RequestError
 from basal.server import http_app
@@ -122,9 +121,8 @@ def test_a_rank_request_with_an_invalid_question_runs_nothing():
     assert r.status_code == 422 and "'bad'" in r.json()["error"] and srv.backend.calls == 0
 
 
-def test_a_bad_field_is_refused_before_the_facts_and_the_media(monkeypatch):
+def test_a_bad_field_is_refused_before_the_media(monkeypatch):
     calls = []
-    monkeypatch.setattr(server_module, "inject_facts", lambda text: calls.append("facts") or text)
     import basal.media as media
     monkeypatch.setattr(media, "decode", lambda *a, **k: calls.append("decode") or ([], [], []))
     srv = srv_with()

@@ -14,7 +14,7 @@ score questions with their correct answer in "gold" and the answer space they be
                           "answer_space": "urgency", "gold": 2}}}
   An answer space is one question asked of many states (its rule is fitted on all of them); every question of a space
   must be the same question (type, language, instructions, options and option_keys: decision_rules.schema_hash) asked
-  the same way (facts, early_exit): two schemas in one space are an error, and a space asked in two ways gets no rule.
+  the same way (early_exit, reading): two schemas in one space are an error, and a space asked in two ways gets no rule.
   gold and group read as basal-calibrate reads them (group: on the question or the line, else the line's id, else
   the line). Refused, so that nothing is dropped quietly: another question type, ask_if / depends_on, media, think,
   a question without answer_space or gold, and any request the server does not answer.
@@ -105,21 +105,9 @@ def space_ok(s):
     return dr._id_ok(s) and not s.startswith(dr.BUILTIN_PREFIX)
 
 
-def served_state(rec):
-    """The state basal-serve reads the request's questions over: with "facts": "auto", the facts appended (the
-    language of its questions is detected on the state before facts are appended)."""
-    state = rec["state"]
-    if rec.get("facts") != "auto":
-        return state
-    from .facts import MAX_CHARS, inject
-    text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-    return inject(text) if len(text) <= MAX_CHARS else text  # (longer: the server refuses it)
-
-
 def read_labelled(path, part):
     """Labelled JSONL -> (requests to send, decisions). Raises FitError listing every problem with its line."""
     from .calibrate import gold_index
-    from .prompt import lang_of
     from .server import to_items
     errors, bodies, decisions = [], [], []
     for n, line in enumerate(read_lines(path), 1):
@@ -135,8 +123,9 @@ def read_labelled(path, part):
             errors.append(f'line {n}: a request needs "state" and a non-empty "questions" object')
             continue
         where = f"line {n}" + (f" (id {rec['id']})" if rec.get("id") is not None else "")
-        if rec.get("facts", "off") not in dr.FACTS:
-            errors.append(f'{where}: facts must be "off" or "auto"')
+        if "facts" in rec:
+            errors.append(f'{where}: the "facts" option was removed in basal 3.0.5; compute derived values in your '
+                          'application and include them in state')
             continue
         if rec.get("media") is not None or rec.get("images") is not None:
             errors.append(f"{where}: requests with media are not supported by decision rules")
@@ -146,14 +135,7 @@ def read_labelled(path, part):
             continue
         body = {k: v for k, v in rec.items() if k not in LINE_FIELDS}
         body["questions"] = {}
-        raw_state = rec["state"]
-        raw_text = raw_state if isinstance(raw_state, str) else json.dumps(raw_state, ensure_ascii=False)
-        state_pl = (lang_of(raw_text) == "pl") if not rec.get("lang") else None
-        try:
-            state = served_state(rec)
-        except Exception as e:  # noqa: BLE001 (a state the facts cannot read: the server would refuse it too)
-            errors.append(f"{where}: {e}")
-            continue
+        state = rec["state"]
         for name, q in rec["questions"].items():
             at = f"{where}, question {name!r}"
             if not isinstance(q, dict):
@@ -176,7 +158,7 @@ def read_labelled(path, part):
                 continue
             clean = {k: v for k, v in q.items() if k not in LABELLED}
             try:
-                item = to_items(state, {name: clean}, 255, force_lang=rec.get("lang"), state_pl=state_pl)[0]
+                item = to_items(state, {name: clean}, 255, force_lang=rec.get("lang"))[0]
                 gold = gold_index(q, item)
             except (ValueError, KeyError, TypeError) as e:
                 errors.append(f"{at}: {str(e).removeprefix(f'question {name!r}: ')}")
@@ -337,7 +319,7 @@ def collect(url, parts, concurrency, api_key):
         print(f"{part}: {len(bodies)} requests, {len(decisions)} labelled decisions", file=sys.stderr)
         answers = asyncio.run(post_all(join_url(base, "/v1/systemone"), bodies, concurrency, api_key))
         rows += answer_rows(decisions, bodies, answers, before.get("early_exit_default"), errors,
-                            expected_model=expected_model)
+                            expected_model=expected_model, dual_reading=before.get("dual_reading"))
     after = dr.inference_signature(model_entry(base, api_key))
     diff = dr.signature_diff(sig, after)
     if diff:
@@ -382,7 +364,21 @@ def _routed_response_reason(r, expected_model=None):
     return None
 
 
-def answer_rows(decisions, bodies, answers, early_exit_default, errors, expected_model=None):
+def request_reading(body, dual_reading):
+    """A dual server's reading mode ("two-way" or "prefix") for a request body, else None (non-dual server)."""
+    if dual_reading not in ("auto", "two-way", "prefix"):
+        return None
+    if body.get("media") is not None or body.get("images") is not None:
+        return "two-way"
+    from .request import text_of
+    if not text_of(body.get("state", "")):
+        return "two-way"  # empty state has no state cut: Server.prepare reads it two-way
+    if dual_reading != "auto":
+        return dual_reading
+    return "prefix" if len(body.get("questions") or ()) > 1 else "two-way"
+
+
+def answer_rows(decisions, bodies, answers, early_exit_default, errors, expected_model=None, dual_reading=None):
     """Decisions + the server's answers -> rows (probabilities over the decision's keys, in order); a failed request or
     an answer without finite probabilities for exactly its keys goes to errors."""
     rows, failed = [], set()
@@ -403,7 +399,8 @@ def answer_rows(decisions, bodies, answers, early_exit_default, errors, expected
                 is_probability(p[k]) for k in d["keys"]):
             errors.append(f"{at}: no probabilities over its keys {d['keys']} in the answer")
             continue
-        cond = dr.request_conditions(bodies[d["req"]], early_exit_default)
+        body = bodies[d["req"]]
+        cond = dr.request_conditions(body, early_exit_default, reading=request_reading(body, dual_reading))
         rows.append({**{k: d[k] for k in ROW_KEYS if k in d}, "request": cond,
                      "p": [float(p[k]) for k in d["keys"]]})
     return rows
@@ -431,8 +428,11 @@ def row_problem(r):
         return "p (a probability per key, 0 to 1)"
     if isinstance(g, bool) or not isinstance(g, int) or not 0 <= g < len(keys):
         return "gold (the index of the correct key)"
-    if not dr._conditions_ok(r["request"]) or r["request"]["media"] is not False:
-        return "request (facts, early_exit, media: false)"
+    req = r["request"]
+    if isinstance(req, dict) and req.get("facts") == "auto":
+        return 'request has "facts": "auto", which was removed in basal 3.0.5'
+    if not dr._conditions_ok(req) or req["media"] is not False:
+        return "request (early_exit, media: false, reading)"
     return None
 
 
@@ -456,6 +456,10 @@ def load_rows(path):
             or any(k not in header["inference_signature"] for k in dr.SIGNATURE_FIELDS):
         raise FitError(f"{path}: not a rows file of basal-fit-decisions (its first line: format {ROWS_FORMAT!r} and "
                        "the inference_signature)")
+    dual_reading = header["inference_signature"].get("dual_reading")
+    if dual_reading is not None and dual_reading not in dr.DUAL_READINGS:
+        raise FitError(f"{path}: inference_signature has invalid dual_reading {dual_reading!r} "
+                       '(expected null, "auto", "two-way" or "prefix")')
     rows, errors = [], []
     for n, line in lines[1:]:
         try:
@@ -463,6 +467,12 @@ def load_rows(path):
         except ValueError as e:
             errors.append(f"line {n}: not JSON ({getattr(e, 'msg', e)})")
             continue
+        if isinstance(r, dict) and set(r) == set(ROW_KEYS):
+            req, req_why = dr._normalize_request(r["request"], dual_reading)
+            if req_why:
+                errors.append(f"line {n}: {req_why}")
+                continue
+            r["request"] = req
         why = row_problem(r)
         if why:
             errors.append(f"line {n}: {why}")
@@ -686,7 +696,7 @@ def conditions_of(rs):
 
 
 def check_final(records):
-    """FINAL rows asked otherwise than their space's FIT and GATE rows (another facts mode, early-exit policy or media):
+    """FINAL rows asked otherwise than their space's FIT and GATE rows (another early-exit policy, media or reading):
     its rule could never be served on them, so FINAL cannot report it -> FitError listing them."""
     errors = []
     for space, rec in sorted(records.items()):

@@ -28,7 +28,6 @@ import torch
 
 from . import derive
 from .engine import EagerBackend, default_device, resolve
-from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gemma4 import is_gemma4, text_model
 from .jsonl import read_lines
 from .prompt import FORMATS, PREFILL, RequestError, model_layout
@@ -304,32 +303,18 @@ class Explainer:
             timing_ms=dict(tokenize=t_tok * 1000, separate_with_lens=t_sep * 1000, packed=t_packed * 1000))
 
     def explain(self, body):
-        """The page's steps for every question of a request (one entry per label of a multi question); with
-        "facts": "auto" the state carries the computed facts, as basal-serve reads it. Text only: a request with media
-        is refused."""
-        if body.get("facts", "off") not in ("off", "auto"):
-            raise RequestError('facts must be "off" or "auto"')
+        """The page's steps for every question of a request (one entry per label of a multi question). Text only: a
+        request with media is refused."""
+        if "facts" in body:
+            raise RequestError('the "facts" option was removed in basal 3.0.5; compute derived values in your '
+                               'application and include them in state')
         if body.get("media") or body.get("images"):  # (the client's to change: 422, not a server error)
             raise RequestError("basal-viz reads text only: remove the media to inspect this request")
         if hasattr(self.srv, "admit"):
             self.srv.admit(body)
-        raw_text = None
-        if body.get("facts") == "auto":
-            state = body["state"]
-            raw_text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-            if len(raw_text) > FACTS_MAX_CHARS:
-                raise RequestError(f'facts "auto" reads a state of at most {FACTS_MAX_CHARS} characters, this one has '
-                                   f'{len(raw_text)}: send "facts": "off" or a shorter state')
         with self.lock:
             t0 = time.perf_counter()
-            state = body["state"]
-            state_pl = None
-            if body.get("facts") == "auto":
-                from .prompt import lang_of
-                state_pl = (lang_of(raw_text) == "pl") if not body.get("lang") else None
-                state = inject_facts(raw_text)
-            items = to_items(state, body["questions"], self.srv.max_options, force_lang=body.get("lang"),
-                             state_pl=state_pl)
+            items = to_items(body["state"], body["questions"], self.srv.max_options, force_lang=body.get("lang"))
             qs = [self.explain_branch(q, bi) for q in items for bi in range(len(q["branches"]))]
             return {"model": self.name, "questions": qs, "total_ms": (time.perf_counter() - t0) * 1000}
 

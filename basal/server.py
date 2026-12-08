@@ -3,7 +3,7 @@
   POST /v1/systemone   {"state": "...", "questions": {"q1": {"type": "choice"|"noul"|"score"|"act"|"multi"|"tool",
                         "instructions": "...", "criteria": {...} | [...], "option_keys": "show"|"hide" (optional),
                         "evidence": true (optional; models with evidence_head.pt: supporting spans of the state)}},
-                        "early_exit": "off"|"0.99"|... (optional), "facts": "off"|"auto" (optional)}
+                        "early_exit": "off"|"0.99"|... (optional)}
                        also the shape of vLLM's structured-diffusion example: "ask_if" / "depends_on" on a question (a
                        skipped question is answered null) and "images" for image media
   POST /v1/basal       same as /v1/systemone; also the experimental task types classify, verify, compress, extract
@@ -62,7 +62,6 @@ from .engine import (ATTN, EAGER_FORWARDS, EagerBackend, ExitGraphBackend, GGUFB
 from .evidence import Evidence
 from .metrics import prometheus  # noqa: F401  (GET /metrics; torch-free, so basal-router imports it alone)
 from .textio import read_text
-from .facts import MAX_CHARS as FACTS_MAX_CHARS, inject as inject_facts
 from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warning as gdn_fp8_experimental_warning,
                         fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
                         refused as gdn_refused)
@@ -445,16 +444,16 @@ def multi_threshold(q):
 
 
 @reads_request
-def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None, state_pl=None):
+def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None):
     """Questions of a request -> readout items (options as a list) + keys to assemble the answer. Every item has
     `branches` = [(question text, options)]: one for the decision types, one per label for `multi`. max_opts: the
     model's prompt format limit (10 for format 1, 255 for format 2). force_lang: the request's "lang" ("pl" / "en")
     for every question's template, yes/no words and branch text, instead of the language detected from its text.
     langs: {question name: language} of an earlier pass (the questions rebuilt over a truncated state keep the
-    language of the whole state). state_pl: precomputed lang_of(raw_state) == "pl" (before facts injection)."""
+    language of the whole state)."""
     state = _text(state)
     out = []
-    state_pl = (not force_lang and lang_of(state) == "pl") if state_pl is None else (not force_lang and bool(state_pl))
+    state_pl = not force_lang and lang_of(state) == "pl"
     for name, q in questions.items():
         t = q.get("type", "choice")
         if t not in QUESTION_TYPES:
@@ -1089,11 +1088,11 @@ def check_thresholds(cal, path):
                 pe["p_min"] = _share(path, f"conformal.levels[{level!r}].per_type[{t!r}].p_min", pe["p_min"])
     for sid, e in _entries(path, "multi", cal.get("multi")):
         if e.get("fallback_threshold") is not None:
-            _share(path, f"multi[{sid!r}].fallback_threshold", e["fallback_threshold"])
+            e["fallback_threshold"] = _share(path, f"multi[{sid!r}].fallback_threshold", e["fallback_threshold"])
     for task, e in _entries(path, "task_thresholds", cal.get("task_thresholds")):
         for target, thr in e.items():
             _share(path, f"task_thresholds[{task!r}] key {target!r}", target, key=True)
-            _share(path, f"task_thresholds[{task!r}][{target!r}]", thr)
+            e[target] = _share(path, f"task_thresholds[{task!r}][{target!r}]", thr)
 
 
 def check_calibration(cal, fmt, path):
@@ -1965,7 +1964,7 @@ def capabilities_payload(srv, mode, mcp=False, ui=False):
         "decisions_question_types": ["predicate", "choice", "score"],  # POST /v1/decisions
         "options": {"min": 2, "max": srv.max_options if cap is None else min(srv.max_options, cap)},
         "request": {
-            "facts": ["off", "auto"], "lang": ["pl", "en"],
+            "lang": ["pl", "en"],
             "media": media,  # [] : a request with media or images answers 422
             "detail": ["default", "high"] if media else [],
             "early_exit": sorted(getattr(srv.backend, "policies", None) or {}),
@@ -2074,13 +2073,17 @@ def two_way_refused(kind, a):
     return None
 
 
-def prefix_refused(kind, a, dual=False):
+def prefix_refused(kind, a, dual=False, layout=None):
     """Why a prefix-bidirectional model (basal.json "prefix_bidir"; dual: also "two_way") cannot be served with these
     options, or None. Its state prefix is read both ways as a whole: the state cache keeps it whole, a template prefix
     cannot be cached alone; the engine's own eager Gemma 4 forward and the CUDA graph engine read it."""
     if getattr(a, "prefix_cache", "off") == "on":
         return ("--prefix-cache keeps a template prefix read before its state; a prefix-bidirectional model reads them "
                 "both ways together (--state-cache-gb keeps the whole prefix)")
+    lay = layout if layout is not None else getattr(a, "layout", None)
+    if lay in ("qfirst", "state_twice"):
+        return (f"--layout {lay}: a prefix-bidirectional model reads a shared state prefix once per request "
+                "(canonical or header layout only; qfirst and state_twice are not supported)")
     if kind not in ("eager", "graph"):
         return ("a prefix-bidirectional model (basal.json \"prefix_bidir\") is served with --mode eager, fast or "
                 "fast-nocompile in this version")
@@ -2299,12 +2302,13 @@ def revision_mismatch(fitted, md, model, rev, kind=None, files=None):
         f"{said}, the served revision {rev[:12]} has other model files (weights, tokenizer or configuration)"
 
 
-def calibration_mismatch(cal, name, md, adapter=None, kind=None, content=None):
+def calibration_mismatch(cal, name, md, adapter=None, kind=None, content=None, had_thresholds=False):
     """Why a file written by basal-calibrate for another model, or for a revision of this one with other model files
     (revision_mismatch; kind: the served engine), or with another --adapter (or none), does not belong to the served
     model; None when it does or the file does not say (files that ship with a model)."""
     fitted = cal.get("fitted_on") or {}
-    if (md is not None and kind not in WEIGHTS_ELSEWHERE and any(cal.get(k) for k in UNVALIDATED_OUT)
+    if (md is not None and kind not in WEIGHTS_ELSEWHERE
+            and (had_thresholds or any(cal.get(k) for k in UNVALIDATED_OUT))
             and not (isinstance(fitted, dict) and fitted.get("model") and fitted.get("model_content"))
             and model_files(md) is None and any(f.is_file() for f in Path(md).rglob("*") if f.name.endswith(WEIGHTS))):
         return "the local checkpoint has no verified calibration content binding; refit on these weights"
@@ -2374,13 +2378,13 @@ def matched_by_name(cal):
             "the folder's name alone: refit it with basal-calibrate to tie it to these weights")
 
 
-def foreign_calibration(cal, name, md, kind=None, content=None):
+def foreign_calibration(cal, name, md, kind=None, content=None, had_thresholds=False):
     """Why a calibration file shipped in the model's own folder was fitted on another model, None when it was not or
     the file does not say: one basal-calibrate wrote for another model or for a revision with other model files
     (calibration_mismatch; kind: the served engine), or one basal-interpolate copied from its source checkpoints
     (basal.json "interpolation") that no basal-calibrate run on this model has replaced (its fitted_on names no
     model)."""
-    why = calibration_mismatch(cal, name, md, kind=kind, content=content)
+    why = calibration_mismatch(cal, name, md, kind=kind, content=content, had_thresholds=had_thresholds)
     if why:
         return why
     p = Path(md) / "basal.json"
@@ -3041,7 +3045,7 @@ class Server:
             self.HEADER_K = dual["header_k"]
         if self.dual:
             self.layout = "canonical"
-        why = prefix_refused(kind, a, self.dual) if self.prefix_bidir else (
+        why = prefix_refused(kind, a, self.dual, layout=self.prefix_layout) if self.prefix_bidir else (
             two_way_refused(kind, a) if self.two_way else None)
         if why:
             raise SystemExit(f"{a.model}: {why}")
@@ -3261,6 +3265,16 @@ class Server:
                 return f"it was fitted with adapter {fa or 'none'}, the served adapter is {self.adapter.identity}"
             return None
 
+        def _had_thresholds(data, path, unvalidated_why):
+            if isinstance(data, dict) and any(data.get(k) for k in UNVALIDATED_OUT):
+                return True
+            if unvalidated_why and path is not None and Path(path).exists():
+                return any(read_calibration(path).get(k) for k in UNVALIDATED_OUT)
+            return False
+
+        cal_had_thr = _had_thresholds(self.cal, cal, self.cal_unvalidated)
+        p_had_thr = _had_thresholds(self.cal_prefix, self.cal_prefix_file, self.cal_prefix_unvalidated)
+
         own_prefix = explicit_prefix or (
             bool(self.adapter) and self.cal_prefix_file is not None and self.cal_prefix_file.parent == self.adapter.path
         )
@@ -3268,7 +3282,8 @@ class Server:
         if own_prefix and not a.no_calibration:
             p_content = _cal_ext_content(self.cal_prefix, self.cal_prefix_file, True)
             self.cal_prefix_mismatch = (
-                calibration_mismatch(self.cal_prefix, a.model, md, self.adapter, kind, content=p_content)
+                calibration_mismatch(self.cal_prefix, a.model, md, self.adapter, kind, content=p_content,
+                                     had_thresholds=p_had_thr)
                 or _adapter_unrecorded(self.cal_prefix)
                 or engine_mismatch(self.cal_prefix, kind, quant, getattr(a, "vllm_preset", None),
                                    self.llama_graph, self.mlx_metal)
@@ -3287,6 +3302,8 @@ class Server:
                       "certified on that model and engine, so they are not applied: max_error defers and the answers "
                       "are marked \"calibration\": \"unvalidated\" (refit with basal-calibrate, or "
                       "--strict-calibration to refuse such a file)", flush=True)
+            elif strict_cal and p_unval:
+                raise SystemExit(f"{self.cal_prefix_file}: {p_unval} (--strict-calibration)")
             elif strict_cal and served_vl is not None and self.cal_prefix and (
                     vl_why := varloop_mismatch(self.cal_prefix, served_vl, require_recorded=True)):
                 raise SystemExit(f"{self.cal_prefix_file}: {vl_why} (--strict-calibration)")
@@ -3307,13 +3324,14 @@ class Server:
             and not self.cal_prefix_mismatch
             and not p_unval
             and (own_prefix or (
-                not foreign_calibration(self.cal_prefix, a.model, md, kind, content=prefix_content)
+                not foreign_calibration(self.cal_prefix, a.model, md, kind, content=prefix_content,
+                                        had_thresholds=p_had_thr)
                 and not varloop_mismatch(self.cal_prefix, served_vl,
                                          require_recorded=bool(strict_cal and served_vl is not None))
             ))
             and (not self.adapter or (cal is not None and cal.parent != self.adapter.path))
         )
-        if (explicit_prefix or auto_prefix_ok) and self.cal:
+        if (explicit_prefix or auto_prefix_ok) and (self.cal or self.cal_unvalidated):
             # The shipped canonical file is an optional fallback for empty-state/media requests when the server runs
             # with a validated prefix calibration (explicit --calibration, or --dual-reading prefix with a valid
             # prefix calibration); discard an auto-loaded model-dir canonical file if it does not validate for this
@@ -3322,10 +3340,12 @@ class Server:
             canon_content = _cal_ext_content(self.cal, cal, canon_own)
             canon_bad = (
                 self.cal_unvalidated
-                or (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=canon_content)
+                or (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=canon_content,
+                                         had_thresholds=cal_had_thr)
                     or _adapter_unrecorded(self.cal)
                     if canon_own else
-                    (foreign_calibration(self.cal, a.model, md, kind, content=canon_content)
+                    (foreign_calibration(self.cal, a.model, md, kind, content=canon_content,
+                                         had_thresholds=cal_had_thr)
                      if not self.adapter else None))
                 or engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
                                    self.llama_graph, self.mlx_metal)
@@ -3334,7 +3354,7 @@ class Server:
             )
             if canon_bad:
                 self.cal, cal, self.cal_file = {}, None, None
-                self.cal_unvalidated = None
+                self.cal_unvalidated, cal_had_thr = None, False
         # a file of your own (--calibration) or the adapter's (fitted with an adapter); the files in the model directory
         # belong to it
         own = (bool(a.calibration) and not explicit_prefix) or (
@@ -3350,12 +3370,13 @@ class Server:
                 f"prefix ({self.prefix_layout or 'canonical'} layout)"
             )
         unvalidated = self.cal_unvalidated
-        self.cal_mismatch = (calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=cal_content)
+        self.cal_mismatch = (prefix_layout_mismatch
+                             or calibration_mismatch(self.cal, a.model, md, self.adapter, kind, content=cal_content,
+                                                     had_thresholds=cal_had_thr)
                              or _adapter_unrecorded(self.cal)
                              or engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
                                                 self.llama_graph, self.mlx_metal)
                              or varloop_mismatch(self.cal, served_vl)
-                             or prefix_layout_mismatch
                              or (unvalidated if self.adapter else None)) \
             if own and not a.no_calibration else None
         if self.cal_mismatch:
@@ -3370,6 +3391,8 @@ class Server:
             print(f"basal: warning: {c_head}; its thresholds were certified on that model "
                   "and engine, so they are not applied: max_error defers and the answers are marked \"calibration\": \"unvalidated\" "
                   "(refit with basal-calibrate, or --strict-calibration to refuse such a file)", flush=True)
+        elif own and not a.no_calibration and strict_cal and unvalidated:
+            raise SystemExit(f"{cal}: {unvalidated} (--strict-calibration)")
         elif own and not a.no_calibration and strict_cal and served_vl is not None and self.cal and (
                 vl_why := varloop_mismatch(self.cal, served_vl, require_recorded=True)):
             raise SystemExit(f"{cal}: {vl_why} (--strict-calibration)")
@@ -3400,14 +3423,16 @@ class Server:
                                               "file's orders and layout)"), flush=True)
         # a file in the model's own folder fitted on another model (copied by basal-interpolate, or by hand): warned,
         # served as it is (--strict-calibration refuses it)
-        self.cal_foreign = (foreign_calibration(self.cal, a.model, md, kind, content=cal_content)
+        self.cal_foreign = (foreign_calibration(self.cal, a.model, md, kind, content=cal_content,
+                                                had_thresholds=cal_had_thr)
                             or varloop_mismatch(self.cal, served_vl)) \
-            if not own and not self.adapter and not a.no_calibration and self.cal else None
+            if not own and not self.adapter and not a.no_calibration and (self.cal or cal_had_thr) else None
         # a dual model's file for its prefix reading (CALIBRATION[.<engine>].<layout>.json), in the model's own folder
         # too: the same check
-        self.cal_prefix_foreign = (foreign_calibration(self.cal_prefix, a.model, md, kind, content=prefix_content)
+        self.cal_prefix_foreign = (foreign_calibration(self.cal_prefix, a.model, md, kind, content=prefix_content,
+                                                       had_thresholds=p_had_thr)
                                    or varloop_mismatch(self.cal_prefix, served_vl)) \
-            if not own_prefix and self.cal_prefix and not self.adapter else None
+            if not own_prefix and (self.cal_prefix or p_had_thr) and not self.adapter else None
         for attr, f, why in (("cal", cal, self.cal_foreign),
                              ("cal_prefix", self.cal_prefix_file, self.cal_prefix_foreign)):
             if why:
@@ -3416,9 +3441,11 @@ class Server:
                 setattr(self, attr, {k: v for k, v in getattr(self, attr).items() if k not in UNVALIDATED_OUT})
                 setattr(self, attr + "_unvalidated", why)
                 print(f"basal: warning: {f.name}: {why}; automatic thresholds disabled for this reading", flush=True)
-            elif (strict_cal and served_vl is not None and not self.adapter and getattr(self, attr)
+            elif (strict_cal and served_vl is not None and not self.adapter
+                  and (getattr(self, attr) or getattr(self, attr + "_unvalidated"))
                   and not (attr == "cal" and own) and not (attr == "cal_prefix" and own_prefix)):
-                vl_why = varloop_mismatch(getattr(self, attr), served_vl, require_recorded=True)
+                vl_cal = getattr(self, attr) or (read_calibration(f) if f is not None and Path(f).exists() else {})
+                vl_why = varloop_mismatch(vl_cal, served_vl, require_recorded=True)
                 if vl_why:
                     raise SystemExit(f"{f}: {vl_why} (--strict-calibration)")
         self.temps = self.cal.get("temperature_per_prim", {})
@@ -3723,6 +3750,12 @@ class Server:
                 x = next(x for x in gate_names(questions[name]) if x in when and when[x] < when[name])
                 bad[name] = f"question {name!r}: depends on question {x!r}, which has an error"
 
+        # Question names become keys of answers and usage.errors in the UTF-8 JSON response; reject non-string or
+        # lone-surrogate keys at the request level (HTTP 422) before per-question isolation.
+        for k in questions:
+            if not isinstance(k, str):
+                raise RequestError('"questions" keys must be strings')
+        check_json({"questions": {k: None for k in questions}})
         over = {n: m for n, m in (getattr(first, "questions", None) or {}).items() if n in questions}
         if over:  # every check before the engine passed, and these prompts are over the context (or their decision
             # rules were refused as the questions were read)
@@ -3863,13 +3896,13 @@ class Server:
         return self.max_options if cap is None else min(self.max_options, cap)
 
     def admit(self, body):
-        """Every check of a request that needs no engine work, in one place before any of it (the facts, media
-        decoding, rendering, the queue), so an invalid request answers 422 before the engine runs, never after: the
-        body's shape and JSON (check_json), early_exit, facts, lang, media against this server, task questions
-        expanded within --max-branches, rank questions (rank.admit), every question read as to_items reads it (without
-        the state), ask_if / depends_on, the engine's option cap and evidence. Server.decide admits every request it
-        decides (rank's and tasks' own requests too). -> (the request with its task questions expanded, the task
-        plans or None, its ask_if gates: ask_gates, read here once for decide; None for a rank request)."""
+        """Every check of a request that needs no engine work, in one place before any of it (media decoding,
+        rendering, the queue), so an invalid request answers 422 before the engine runs, never after: the body's shape
+        and JSON (check_json), early_exit, lang, media against this server, task questions expanded within
+        --max-branches, rank questions (rank.admit), every question read as to_items reads it (without the state),
+        ask_if / depends_on, the engine's option cap and evidence. Server.decide admits every request it decides
+        (rank's and tasks' own requests too). -> (the request with its task questions expanded, the task plans or None,
+        its ask_if gates: ask_gates, read here once for decide; None for a rank request)."""
         max_branches = getattr(self, "max_branches", MAX_BRANCHES)
         check_body(body, max_branches)
         check_json(body, known=CHECKED.get())  # (the fields of a long body were checked as it was read)
@@ -3880,8 +3913,9 @@ class Server:
             if str(pol) not in allowed:
                 raise RequestError(f"early_exit={str(pol)!r} not available (server mode must be fast-exit); "
                                    f"allowed: {allowed}")
-        if body.get("facts", "off") not in ("off", "auto"):
-            raise RequestError('facts must be "off" or "auto"')
+        if "facts" in body:
+            raise RequestError('the "facts" option was removed in basal 3.0.5; compute derived values in your '
+                               'application and include them in state')
         lang = body.get("lang")  # the prompt language when the text alone does not show it (a state that is only media)
         if lang is not None and lang not in ("pl", "en"):
             raise RequestError('lang must be "pl" or "en"')
@@ -4665,14 +4699,16 @@ class Server:
     def rules_for(self, qs, body):
         """{question name: decision_rules rule} of the request's questions that select a decision rule (their
         selectors checked by check_selectors), resolved on the questions as the request reads them (to_items over its
-        state, so the schema hash takes the language the prompts do) and on the request's conditions (its facts mode
-        and effective early-exit policy, decision_rules.request_conditions): builtin:argmax-v1 without a file, any
-        other rule from --decision-rules. None when no question selects one: the request takes the path of before.
-        DecisionRuleRefused (422) names every question refused, before any engine work."""
+        state, so the schema hash takes the language the prompts do) and on the request's conditions (its effective
+        early-exit policy, media and dual reading mode, decision_rules.request_conditions): builtin:argmax-v1 without
+        a file, any other rule from --decision-rules. None when no question selects one: the request takes the path of
+        before. DecisionRuleRefused (422) names every question refused, before any engine work."""
         sel = selectors(body["questions"])
         if not sel:
             return None
-        cond = decision_rules.request_conditions(body, getattr(self, "early_exit_default", None))
+        reading = ("prefix" if any(q.get("mode") == "prefix" for q in qs) else "two-way") \
+            if getattr(self, "dual", False) else None
+        cond = decision_rules.request_conditions(body, getattr(self, "early_exit_default", None), reading=reading)
         rules, refused = {}, {}
         for q in qs:
             name = q["name"]
@@ -4784,35 +4820,22 @@ class Server:
         pol = body.get("early_exit")
         pol = None if pol is None else str(pol)
         state = body["state"]
-        state_pl = None
-        if body.get("facts") == "auto":  # append computed calendar / arithmetic facts (PL dates, gaps, VAT)
-            # (a regex pass over the whole state, linear in its length: off the event loop, which answers /health
-            # meanwhile, in the preparation thread: in the default executor, which runs the engine calls, 32 requests
-            # of 0.9 MB delayed a small request's engine call by 10 s)
-            text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-            if len(text) > FACTS_MAX_CHARS:
-                raise RequestError(f'facts "auto" reads a state of at most {FACTS_MAX_CHARS} characters, this one has '
-                                   f'{len(text)}: send "facts": "off" or a shorter state')
-            # Detect language BEFORE injecting facts so Polish weekday diacritics never flip an English prompt to Polish
-            def _facts_and_lang(t):
-                return (lang_of(t) == "pl") if not body.get("lang") else None, inject_facts(t)
-            state_pl, state = await asyncio.get_running_loop().run_in_executor(self.prep_pool(), _facts_and_lang, text)
         if body.get("images") is not None:  # the alias of vLLM's structured-diffusion example
             body = dict(body, media=images_as_media(body["images"]))
         # (a request with media is decoded off the event loop; without, media_of is None at once)
         m = self.media_of(body, pol) if body.get("media") is None else \
             await asyncio.get_running_loop().run_in_executor(self.prep_pool(), self.media_of, body, pol)
-        qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), state_pl=state_pl)
+        qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
         if plans:
             for q in qs:
                 head = q["name"].split(tasks.SEP, 1)[0]
                 if q["name"] not in orig["questions"] and head in plans:
                     q["client_name"] = head
-        rules = self.rules_for(qs, body)  # (decision rules: read with the questions, before the engine)
         if _dual_mode is not None:
             self.prepare(qs, m is not None, forced_mode=_dual_mode)
         else:
             self.prepare(qs, m is not None)  # (a dual model's reading of the request; the header layout's question list)
+        rules = self.rules_for(qs, body)  # (decision rules: read with the questions and dual reading, before the engine)
         for q in qs:  # (the fitted fallback thresholds of that reading's calibration)
             stored_fallback(self.cal_of(q) if m is None else {}, q)
         if log and part is None:  # (not a task's second round or a rank sub-request: the trace reads the client's reading)
@@ -4943,8 +4966,7 @@ class Server:
     async def second_readout(self, body, out, qs, log=True):
         """The answers of a request after its readout, before ask_if decides which are skipped: as they are here; the
         think server (basal/think.py) reads its routed questions again (its log line: log_served, after ask_if).
-        qs: the questions as the readout read them (to_items over the state it saw: facts appended, task questions
-        expanded)."""
+        qs: the questions as the readout read them (to_items over the state it saw, task questions expanded)."""
         return out
 
     @reads_request
@@ -5159,13 +5181,12 @@ class Server:
                 ans["abstain"], ans["max_error"] = True, NO_RULE_CERTIFICATE
             answers[q["name"]] = ans
         ev_q = [q for q in qs if body["questions"][q["name"]].get("evidence")]
-        if ev_q:  # evidence spans: character offsets into the request's state (facts block excluded; admitted: a
-            # head of this model, no multi question, a state not truncated)
-            limit = len(_text(body["state"])) if body.get("facts") == "auto" else None
+        if ev_q:  # evidence spans: character offsets into the request's state (admitted: a head of this model, no multi
+            # question, a state not truncated)
             for q in ev_q:
                 answers[q["name"]]["evidence"] = await loop.run_in_executor(
                     None, functools.partial(self.evidence.spans, q["state"], q["question"], q["options"], q["lang"],
-                                            limit, layout=q.get("layout") or getattr(self, "layout", "canonical"),
+                                            None, layout=q.get("layout") or getattr(self, "layout", "canonical"),
                                             header=q.get("header")))
         for q in qs:
             prefix = q.get("mode") == "prefix" and getattr(self, "cal_prefix", None) is not None
@@ -5211,7 +5232,12 @@ class Server:
                  for m in items]
         if media or body.get("lang"):  # (a request without them keeps the key it always had)
             payload += [media, body.get("lang")]
-        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+        text = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+        try:
+            raw = text.encode("utf-8")
+        except UnicodeEncodeError:
+            raw = text.encode("utf-8", "surrogatepass")
+        return hashlib.sha256(raw).hexdigest()
 
     def log_decision(self, body, out, review=None, request=None, part=None, final=None):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
@@ -5267,7 +5293,12 @@ class Server:
         kept = LOGGED.get()
         if kept is not None:  # (--response-cache-mb: a hit writes the line again)
             kept.append({k: v for k, v in line.items() if k != "ts"})
-        self.log.write(json.dumps(line, ensure_ascii=False) + "\n")
+        log_text = json.dumps(line, ensure_ascii=False)
+        try:
+            log_text.encode("utf-8")
+        except UnicodeEncodeError:
+            log_text = json.dumps(line, ensure_ascii=True)
+        self.log.write(log_text + "\n")
 
 
 def add_engine_args(ap):

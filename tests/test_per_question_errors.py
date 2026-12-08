@@ -113,7 +113,7 @@ def test_a_prompt_over_the_context_is_that_questions_error():
 
 @pytest.mark.parametrize("extra,said", [
     ({"lang": "de"}, "lang must be"),
-    ({"facts": "maybe"}, "facts must be"),
+    ({"facts": "maybe"}, "removed in basal 3.0.5"),
     ({"early_exit": "0.99"}, "early_exit"),
     ({"media": [{"type": "image", "data": "AAAA"}]}, "does not take media"),
     ({"state": "\ud800"}, "lone surrogate"),

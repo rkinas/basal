@@ -11,7 +11,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -663,13 +662,6 @@ def test_r1_cli_14__fit_decisions_seed_minus_1_is_refused_or_used(tmp_path, caps
                 "--draws", "200", "--seed", "-1"])
     except SystemExit as e:
         assert "seed" in (str(e) + capsys.readouterr().err), e
-
-
-def test_r1_cli_14__epiphany_is_a_day_off_only_from_2011():
-    """6 January (Trzech Króli) became a statutory day off again in 2011; before that it was a working day."""
-    from basal.facts import holidays
-    assert date(2011, 1, 6) in holidays(2011) and date(2026, 1, 6) in holidays(2026)
-    assert date(2010, 1, 6) not in holidays(2010)
 
 
 # --- CLI-15: basal-navigate and $BASAL_API_KEY ----------------------------------------------------------------------

@@ -1,97 +1,16 @@
-"""Regression tests for facts, sets, tasks, evidence, media, navigation and PDF defects."""
+"""Regression tests for sets, tasks, evidence, media, navigation and PDF defects."""
 import asyncio
 import json
 import subprocess
 import sys
 import threading
-from datetime import date
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from basal import evidence, facts, media, navcut, navigate, navtree, pdf, sets, tasks
+from basal import evidence, media, navcut, navigate, navtree, pdf, sets, tasks
 from tests.test_server import FakeServer
-
-
-# ---------------------------------------------------------------------------------------------------- R4-REQ-01: kurs
-
-@pytest.mark.parametrize("text", [
-    "Kurs taksówki z lotniska kosztował 8,50 zł. Hotel kosztował 120 euro.",
-    "Kurs autobusu kosztował 5,50 zł. Bilet kosztował 20 euro.",
-    "Kurs językowy kosztuje 9,50 zł za lekcję. Podręcznik kosztował 30 euro.",
-    "Kursant zapłacił 8,50 zł za bilet. Hotel kosztował 120 euro.",
-])
-def test_r4_req_01_non_fx_kurs_does_not_produce_euro_conversion(text):
-    out = facts.facts(text)
-    assert not any(" euro × " in line for line in out), out
-
-
-# -------------------------------------------------------------------------------------------------- R4-REQ-02: budget
-
-@pytest.mark.parametrize("text", [
-    "Budżet wynosi 10 000 zł. Wydano 2 000 zł na sprzęt i 3 000 zł na transport.",
-    "Budżet wynosi 1 000 zł. Nie wydano 200 zł.",
-    "Budżet wynosi 1 000 zł, nie wykorzystano jeszcze 200 zł.",
-    "Budżet zwiększono o 2 000 zł i wynosi teraz 12 000 zł. Wydano 5 000 zł.",
-    "Budżet zwiększono o 2 000 zł. Wydano 5 000 zł.",
-    "Budżet zmniejszono o 2 000 zł. Wydano 5 000 zł.",
-    "Budżet obniżono o 2 000 zł. Wydano 1 000 zł.",
-    "Budżet podniesiono o 2 000 zł. Wydano 1 000 zł.",
-])
-def test_r4_req_02_ambiguous_or_negated_budget_gives_no_remainder(text):
-    out = facts.facts(text)
-    assert not any(line.startswith("budżet ") for line in out), out
-
-
-# ------------------------------------------------------------------------------------- R4-REQ-03: facts misc defects
-
-@pytest.mark.parametrize("dur", [
-    "½ roku", "¼ miesiąca", "¾ roku", "ćwierć roku", "trzy czwarte roku", "Ćwierć miesiąca", "Trzy czwarte tygodnia",
-])
-def test_r4_req_03_unicode_and_word_fractions_not_whole_durations(dur):
-    out = facts.facts(f"Umowa z dnia 1 marca 2025 r. zawarta na {dur}.")
-    assert out == ["1 marca 2025 r. to sobota"], out
-
-
-@pytest.mark.parametrize("text", [
-    "Umowa z 1 marca 2025 r. Zgłoszenie wysłano tydzień temu.",
-    "Umowa z 1 marca 2025 r. Zgłoszenie wysłano miesiąc temu.",
-    "Umowa z 1 marca 2025 r. Zgłoszenie wysłano rok temu.",
-    "Umowa z 1 marca 2025 r. Zgłoszenie wysłano 14 dni  temu.",
-])
-def test_r4_req_03_temu_skipped_for_word_durations_and_multi_space(text):
-    out = facts.facts(text)
-    assert not any("+" in line for line in out), out
-
-
-def test_r4_req_03_historical_polish_public_holidays():
-    assert date(1989, 5, 3) not in facts.holidays(1989)
-    assert date(1980, 5, 3) not in facts.holidays(1980)
-    assert date(1990, 5, 3) in facts.holidays(1990)
-    assert date(1988, 11, 11) not in facts.holidays(1988)
-    assert date(1945, 11, 11) not in facts.holidays(1945)
-    assert date(1989, 11, 11) in facts.holidays(1989)
-    assert date(1960, 8, 15) in facts.holidays(1960)
-    assert date(1961, 8, 15) not in facts.holidays(1961)
-    assert date(1988, 8, 15) not in facts.holidays(1988)
-    assert date(1989, 8, 15) in facts.holidays(1989)
-
-
-def test_r4_req_03_en_dash_before_amount_keeps_minus_sign():
-    assert facts.facts("Saldo konta: \u2013500 zł, a wpłata to 200 zł.") == ["-500,00 zł < 200,00 zł"]
-    assert facts.facts("Saldo konta (\u2013500 zł) i wpłata 200 zł.") == ["-500,00 zł < 200,00 zł"]
-
-
-def test_r4_req_03_dzis_requires_immediate_date():
-    out = facts.facts("Dziś rozpatrujemy umowę z dnia 10.03.2025. Zgłoszenie wpłynęło 5 dni temu.")
-    assert not any("dni przed" in line for line in out), out
-    assert any("5 dni przed 10 marca 2025 r." in line for line in facts.facts(
-        "Dziś: 10.03.2025. Zgłoszenie wpłynęło 5 dni temu."))
-    assert any("5 dni przed 10 marca 2025 r." in line for line in facts.facts(
-        "Dziś (10.03.2025) zgłoszenie wpłynęło 5 dni temu."))
-    assert any("5 dni przed 10 marca 2025 r." in line for line in facts.facts(
-        "Dziś to 10.03.2025. Zgłoszenie wpłynęło 5 dni temu."))
 
 
 # --------------------------------------------------------------------------------------------------- R4-REQ-04: tasks

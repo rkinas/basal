@@ -38,8 +38,8 @@ def entry(**over):
     return e
 
 
-PLAIN = {"facts": "off", "early_exit": None, "media": False}  # the conditions of a request without facts, early exit
-# or media on a server without an early-exit default
+PLAIN = {"early_exit": None, "media": False, "reading": None}  # the conditions of a request without early exit,
+# media or dual reading on a server without an early-exit default
 
 
 def rules_file(**over):
@@ -50,7 +50,7 @@ def rules_file(**over):
                                 "fit": {"n": 100}},
                    "urgency": {"answer_space": "urgency", "type": "score", "schema_hash": schema_hash(item("urg")),
                                "method": "round", "parameters": {},
-                               "request": {"facts": "auto", "early_exit": "off", "media": False}, "fit": {}},
+                               "request": {"early_exit": "off", "media": False, "reading": None}, "fit": {}},
                    "kept-map": {"answer_space": "kept-map", "type": "score", "schema_hash": schema_hash(item("urg")),
                                 "method": "baseline", "parameters": {}, "request": dict(PLAIN),
                                 "fit": {"reason": "refused on GATE"}}},
@@ -137,7 +137,7 @@ def test_load_reads_a_valid_file_frozen(tmp_path):
     r.fit["n"] = 0
     assert rules.signature["mode"] == "eager" and r.fit == {"n": 100}
     assert rules.describe()["rules"]["urgency"] == {"type": "score", "method": "round", "parameters": {},
-                                                    "request": {"facts": "auto", "early_exit": "off", "media": False}}
+                                                    "request": {"early_exit": "off", "media": False, "reading": None}}
     assert r.request == PLAIN and dr.BUILTIN.request is None
     assert load(str(p)).sha256 == rules.sha256  # a str path too
 
@@ -191,10 +191,11 @@ INVALID = [
     (mutate(("rules", "late-pay", "request"), None), "request must be"),
     (mutate(("rules", "late-pay", "request", "media"), True), "request must be"),
     (mutate(("rules", "late-pay", "request", "media"), 0), "request must be"),
-    (mutate(("rules", "late-pay", "request", "facts"), "on"), "request must be"),
+    (mutate(("rules", "late-pay", "request", "reading"), "other"), "request must be"),
     (mutate(("rules", "late-pay", "request", "early_exit"), 3), "request must be"),
     (mutate(("rules", "late-pay", "request", "detail"), "high"), "request must be"),
-    (mutate(("rules", "late-pay", "request", "facts"), KeyError), "request must be"),
+    (mutate(("rules", "late-pay", "request", "reading"), KeyError), "request must be"),
+    (mutate(("rules", "late-pay", "request", "facts"), "auto"), "removed in basal 3.0.5"),
 ]
 
 
@@ -337,7 +338,7 @@ def test_resolve_the_builtin_needs_no_file(tmp_path):
                                                                                     None, "map")
     rules = load(write(tmp_path, rules_file()))
     assert resolve(rules, BUILTIN_ARGMAX, item(), PLAIN).rules_id is None
-    media = {"facts": "auto", "early_exit": "fast", "media": True}  # the builtin applies to any request
+    media = {"early_exit": "fast", "media": True, "reading": "two-way"}  # the builtin applies to any request
     assert resolve(rules, BUILTIN_ARGMAX, item(), media) is dr.BUILTIN
 
 
@@ -358,7 +359,7 @@ def test_resolve_refusals(tmp_path):
                                                           "costs": {"wrong": 1}}})[0], "unsupported_type"),
              (rules, BUILTIN_ARGMAX, to_items("s", {"m": {"type": "multi", "criteria": ["x", "y"]}})[0],
               "unsupported_type")]
-    cases += [(rules, "late-pay", item(), "request_mismatch", dict(PLAIN, facts="auto")),
+    cases += [(rules, "late-pay", item(), "request_mismatch", dict(PLAIN, reading="prefix")),
               (rules, "late-pay", item(), "request_mismatch", dict(PLAIN, media=True)),
               (rules, "late-pay", item(), "request_mismatch", dict(PLAIN, early_exit="off")),
               (rules, "urgency", item("urg"), "request_mismatch", PLAIN)]
@@ -369,12 +370,18 @@ def test_resolve_refusals(tmp_path):
         assert f"question {it['name']!r}" in str(e.value)
     with pytest.raises(DecisionRulesError, match="'kept-map', 'late-pay', 'urgency'"):
         resolve(rules, "missing", item(), PLAIN)
+    dual_doc = rules_file(
+        inference_signature=inference_signature(entry(dual_reading="auto")),
+        rules={"urgency": dict(rules_file()["rules"]["urgency"],
+                               request={"early_exit": "off", "media": False, "reading": "prefix"})},
+    )
+    dual_rules = load(write(tmp_path, dual_doc, "dual.json"))
     with pytest.raises(DecisionRulesError) as e:  # every differing condition is named
-        resolve(rules, "urgency", item("urg"), PLAIN)
-    assert e.value.fields == ("facts", "early_exit")
-    assert "fitted on requests with facts \"auto\", early_exit \"off\"; this request has facts \"off\", early_exit null" \
-        in str(e.value)
-    for bad in (None, {"facts": "off"}, dict(PLAIN, media="no"), dict(PLAIN, facts=None)):  # the server's fault
+        resolve(dual_rules, "urgency", item("urg"), {"early_exit": None, "media": False, "reading": "two-way"})
+    assert e.value.fields == ("early_exit", "reading")
+    assert ('fitted on requests with early_exit "off", reading "prefix"; '
+            'this request has early_exit null, reading "two-way"') in str(e.value)
+    for bad in (None, {"early_exit": None}, dict(PLAIN, media="no"), dict(PLAIN, reading="bad")):  # the server's fault
         with pytest.raises(ValueError, match="request_conditions"):
             resolve(rules, "late-pay", item(), bad)
 
@@ -383,8 +390,16 @@ def test_resolve_keeps_a_rule_on_another_state_and_question_name(tmp_path):
     rules = load(write(tmp_path, rules_file()))
     it = to_items("A different state, same language.", {"q7": QUESTIONS["late"]})[0]
     assert resolve(rules, "late-pay", it, PLAIN) is rules.rules["late-pay"]
-    assert resolve(rules, "urgency", item("urg"), {"facts": "auto", "early_exit": "off", "media": False}) \
+    assert resolve(rules, "urgency", item("urg"), {"early_exit": "off", "media": False, "reading": None}) \
         is rules.rules["urgency"]
+    dual_doc = rules_file(
+        inference_signature=inference_signature(entry(dual_reading="auto")),
+        rules={"urgency": dict(rules_file()["rules"]["urgency"],
+                               request={"early_exit": "off", "media": False, "reading": "prefix"})},
+    )
+    dual_rules = load(write(tmp_path, dual_doc, "dual.json"))
+    assert resolve(dual_rules, "urgency", item("urg"), {"early_exit": "off", "media": False, "reading": "prefix"}) \
+        is dual_rules.rules["urgency"]
 
 
 # -- apply ----------------------------------------------------------------------------------------------------------
@@ -507,16 +522,16 @@ def test_rules_files_round_trip_through_copies(tmp_path):
 def test_request_conditions_of_a_request_body():
     assert request_conditions({"state": "s", "questions": {}}) == PLAIN
     assert request_conditions({"state": "s", "questions": {}}, "off") == dict(PLAIN, early_exit="off")
-    assert request_conditions({"facts": "auto", "early_exit": "fast"}, "off") == \
-        {"facts": "auto", "early_exit": "fast", "media": False}
-    assert request_conditions({"facts": "off", "early_exit": 2}) == dict(PLAIN, early_exit="2")  # (as the server: text)
+    assert request_conditions({"early_exit": "fast"}, "off", reading="prefix") == \
+        {"early_exit": "fast", "media": False, "reading": "prefix"}
+    assert request_conditions({"early_exit": 2}) == dict(PLAIN, early_exit="2")  # (as the server: text)
     assert request_conditions({"media": [{"type": "image", "data": "x"}]})["media"] is True
     assert request_conditions({"images": ["data:image/png;base64,x"]})["media"] is True
     rule = dr.Rule("s", "noul", "threshold", 0.5, "0" * 64, _request=json.dumps(PLAIN))
-    check_request(rule, request_conditions({"facts": "off"}))
+    check_request(rule, request_conditions({}))
     with pytest.raises(DecisionRulesError) as e:
-        check_request(rule, request_conditions({"facts": "auto"}), item())
-    assert e.value.code == "request_mismatch" and e.value.fields == ("facts",) and "question 'late'" in str(e.value)
+        check_request(rule, request_conditions({}, reading="prefix"), item())
+    assert e.value.code == "request_mismatch" and e.value.fields == ("reading",) and "question 'late'" in str(e.value)
     check_request(dr.BUILTIN, None)  # the builtin: any request, nothing read
 
 

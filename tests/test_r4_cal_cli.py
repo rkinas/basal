@@ -532,9 +532,8 @@ def test_finetune_clean_stale_and_attach_forget_previous_remove_stale_artifacts(
     assert sorted(f.name for f in out2.iterdir()) == ["user_note.txt"]
 
 
-def test_finetune_example_detects_lang_before_facts_injection():
-    """English state with an ISO date and facts='auto': inject_facts appends Polish text, but the prompt language
-    must remain English (detected before facts injection)."""
+def test_finetune_example_refuses_removed_facts_option():
+    """finetune.example rejects requests carrying the removed "facts" option with a clear SystemExit."""
     class StubTok:
         def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=True, **_):
             return "\n".join(f"{m['role']}:{m['content']}" for m in msgs)
@@ -544,28 +543,14 @@ def test_finetune_example_detects_lang_before_facts_injection():
                 return SimpleNamespace(input_ids=[[ord(c) for c in t] for t in text])
             return SimpleNamespace(input_ids=[ord(c) for c in text])
 
-    seen = []
-    real_render = finetune.render
-
-    def spy_render(tok, state, q, opts, lang, fmt, layout):
-        seen.append((lang, state))
-        return real_render(tok, state, q, opts, lang, fmt, layout)
-
-    old_render = finetune.render
-    finetune.render = spy_render
-    try:
-        body = {
-            "state": "Invoice dated 2026-05-01 for 100 EUR.",
-            "facts": "auto",
-            "questions": {"q": {"type": "noul", "instructions": "Is the invoice overdue?"}},
-        }
-        d = {"name": "q", "gold": 0}
-        orders, why = finetune.example(StubTok(), body, d, fmt=1, layout="canonical", max_len=10000)
-        assert why is None and orders is not None
-        assert seen and all(lang == "en" for lang, _ in seen)
-        assert "Fakty pomocnicze" in seen[0][1]
-    finally:
-        finetune.render = old_render
+    body = {
+        "state": "Invoice dated 2026-05-01 for 100 EUR.",
+        "facts": "auto",
+        "questions": {"q": {"type": "noul", "instructions": "Is the invoice overdue?"}},
+    }
+    d = {"name": "q", "gold": 0}
+    with pytest.raises(SystemExit, match="removed in basal 3.0.5"):
+        finetune.example(StubTok(), body, d, fmt=1, layout="canonical", max_len=10000)
 
 
 def test_calibrate_gguf_records_model_content_digest(tmp_path, monkeypatch):
