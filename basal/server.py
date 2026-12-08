@@ -5102,16 +5102,18 @@ def add_engine_args(ap):
     ap.add_argument("--varloop-exit-tau", dest="varloop_exit_tau", type=_varloop_exit_tau_arg, default=None,
                     help="VarLoop adaptive early exit threshold tau in [0, 1] or 'off': exit after Pass 1 when "
                          "CoreGateHead or Coda-Lens confidence >= tau, skipping Passes 2..T "
-                         "(default: 0.88 on Gemma 4 V6/V7 checkpoints with CoreGateHead in graph mode; 'off' disables auto exit)")
+                         "(default: varloop.json default_exit_tau when set, else 0.88 on Gemma 4 V6/V7 checkpoints "
+                         "with CoreGateHead in graph mode; 'off' disables auto exit)")
     ap.add_argument("--varloop-contrast-omega", dest="varloop_contrast_omega", type=_finite_nonnegative, default=None,
                     help="VarLoop LoopCD-Hidden pre-Coda extrapolation strength omega >= 0 (3.0.5): "
                          "extrapolates h' = h_T + omega*(h_T - h_1) before Coda at zero extra Coda cost; with "
                          "CoreGateHead early exit, scales adaptively per item by (1 - p_gate) on looped items "
                          "(default: off / 0.0)")
     ap.add_argument("--varloop-auto", dest="varloop_auto", choices=["auto", "off"], default="auto",
-                    help="VarLoop V6/V7 and W4A16 automatic checkpoint defaults (3.0.5): 'auto' (default) enables "
-                         "checkpoint-calibrated defaults (CoreGateHead exit tau=0.88, WorkSet v2, PostCoda Clean CD, "
-                         "Pass-1 confidence guard, and the W4A16 layers named in u1a16_gauge_meta.json); 'off' disables all "
+                    help="VarLoop automatic checkpoint defaults (3.0.5): 'auto' (default) enables "
+                         "checkpoint-calibrated defaults (varloop.json default_exit_tau, or CoreGateHead exit "
+                         "tau=0.88 / WorkSet v2 / PostCoda Clean CD / Pass-1 confidence guard on V6/V7 checkpoints, "
+                         "and the W4A16 layers named in u1a16_gauge_meta.json); 'off' disables all "
                          "automatic VarLoop defaults so only explicit flags / VARLOOP_* overrides apply. The learned "
                          "weights the checkpoint ships (the V6/V7 controller, pass2_lora, pass_embed) still apply with "
                          "'off'")

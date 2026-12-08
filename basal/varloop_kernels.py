@@ -1105,15 +1105,15 @@ def gemma_gelu_mul(gu):
 # ~1.85x faster than BF16 on Blackwell/Hopper with zero external dependencies!
 # ---------------------------------------------------------------------------
 MAX_ROW = 65_536  # the widest row the one-tile row FP8 kernels take (_quant_rowfp8_k: BLOCK_D = next_power_of_2(D)
-#                   holds the whole row); the basal models' widest row FP8 input is 15,360, an MLP intermediate
+#                   holds the whole row); the basal models' widest row FP8 input is 21,504, an MLP intermediate
 
 
 def check_row(width: int, what: str) -> None:
-    """Refuses, at load, a row FP8 input wider than MAX_ROW (VQ-13): the one-tile kernel was neither built nor tested
+    """Refuses, at load, a row FP8 input wider than MAX_ROW: the one-tile kernel was neither built nor tested
     for one, so such a model is served in another mode instead of on an untried kernel."""
     if int(width) > MAX_ROW:
         raise ValueError(f"row FP8: {what} takes rows of {int(width)} values, wider than the row FP8 kernels take "
-                         f"({MAX_ROW}; the basal models' widest is 15360): serve this model without row FP8 "
+                         f"({MAX_ROW}; the basal models' widest is 21504): serve this model without row FP8 "
                          f"(--mode bf16, or --fp8-scaling block where the model takes it)")
 
 

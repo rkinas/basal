@@ -182,14 +182,26 @@ def schema_hash(item):
 
 
 # signature fields added after files were written: a file without one was written by a server where it was this value
-# (state_cache_match: incremental state matching; varloop_contrast_omega: none before 3.0.5)
-ADDED_FIELDS = {"state_cache_match": None, "varloop_contrast_omega": None, "varloop_options": None}
+# (llama_graph: "off" on graph modes before 3.0.1, else null; state_cache_match: incremental state matching;
+# varloop_passes / varloop_exit_tau: null before 3.0.3; varloop_contrast_omega / varloop_options: null before 3.0.5)
+_GRAPH_MODES = frozenset({"fast", "fast-nocompile", "fp8", "nvfp4", "int8"})
+ADDED_FIELDS = {
+    "state_cache_match": None,
+    "llama_graph": None,
+    "varloop_passes": None,
+    "varloop_exit_tau": None,
+    "varloop_contrast_omega": None,
+    "varloop_options": None,
+}
 
 
 def with_added_fields(sig):
     """A signature read from a file, with the fields added since (ADDED_FIELDS) filled where it lacks them, so an older
     file is compared field by field (and refused for the field that differs) instead of being an invalid file."""
-    return {**ADDED_FIELDS, **sig}
+    out = {**ADDED_FIELDS, **sig}
+    if "llama_graph" not in sig and sig.get("mode") in _GRAPH_MODES:
+        out["llama_graph"] = "off"
+    return out
 
 
 def inference_signature(model_entry):

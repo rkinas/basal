@@ -11,7 +11,8 @@
    - Complete last-layer Coda readout slicing + independent per-pass logical KV cache (L_pre + T * L_core + L_coda)
      + adaptive early exit (exit_tau) with batch compaction.
 
-2. VarLoopGemma4Graph (Gemma 4 dense & MoE, e.g. 48L = 12 + (12 + 12) * T + 12 or 30L = 6 + (9 + 9) * T + 6):
+2. VarLoopGemma4Graph (Gemma 4 dense & MoE, e.g. 48L = 12 + (12 + 12) * T + 12, 30L = 6 + (9 + 9) * T + 6,
+   or 60L = 15 + (15 + 15) * T + 15):
    - Zero-sync grouped MoE GEMM (torch._grouped_mm via varloop_kernels.grouped_moe_forward) when MoE is enabled.
    - Fast sliding_attention (window=1024 causal) + full_attention (two_way / causal) + final_logit_softcapping=30.0.
    - Fused cross-loop gates + Pass2LoRA + V6/V7 recurrent controllers + Pre-Coda CoreGateHead early exit.
@@ -48,7 +49,7 @@ from .readout import CodeReadout
 def _new_file_mode(folder):
     """The mode a new file gets in this folder: 0o666 less the umask (0o644 under the usual 022, 0o600 under 077), read
     from a probe file as huggingface_hub does for the model files in its cache (reading os.umask means setting it, which
-    is not thread-safe). The W4A16 cache follows the same rule as the weights it is packed from (VQ-16)."""
+    is not thread-safe). The W4A16 cache follows the same rule as the weights it is packed from."""
     probe = _Path(folder) / f".mode-probe-{_os.getpid()}-{_threading.get_ident()}.tmp"
     try:
         probe.touch(mode=0o666)
@@ -263,8 +264,11 @@ class VarLoopLlamaGraph:
         if not 1 <= self.num_passes <= self.cfg_vl.max_passes:
             raise ValueError(f"varloop_passes {self.num_passes} out of range 1..{self.cfg_vl.max_passes}")
         self.auto_mode = "off" if str(auto_mode).lower() == "off" else "auto"
-        if exit_tau is None or (isinstance(exit_tau, str) and exit_tau.strip().lower() == "off"):
+        exit_tau_off = isinstance(exit_tau, str) and exit_tau.strip().lower() == "off"
+        if exit_tau is None or exit_tau_off:
             self.exit_tau = None
+        elif isinstance(exit_tau, bool):
+            raise ValueError(f"varloop_exit_tau must be in [0, 1] or 'off', got {exit_tau!r}")
         else:
             self.exit_tau = float(exit_tau)
             if not (_math.isfinite(self.exit_tau) and 0.0 <= self.exit_tau <= 1.0):
@@ -308,6 +312,9 @@ class VarLoopLlamaGraph:
         self.core_gate = vl.CoreGateProbe.from_dir(model_dir, dev, hidden_size=cfg.hidden_size,
                                                    has_adapter=has_adapter)  # (not read under --adapter)
         self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt, layers=self.layers, cfg_vl=self.cfg_vl)
+        if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
+                and not has_adapter and self.num_passes > 1 and self.cfg_vl.default_exit_tau is not None):
+            self.exit_tau = self.cfg_vl.default_exit_tau
         self.v6v7 = None
         self.uses_v6v7_operating_point = False
         self.resolved_quant = None
@@ -963,7 +970,7 @@ class VarLoopLlamaGraph:
                 return h_out, p_out, passes_used
             # Mixed flat batch (or shared-prefix SOAM with LoopCD omega > 0): compact hard units/branches for Passes 2..T!
             # When contrast_omega > 0 on shared-prefix units, split each hard branch into its own independent
-            # single-block pack so each prompt gets its own p_gate with zero batch-mate dependence (#973).
+            # single-block pack so each prompt gets its own p_gate with zero batch-mate dependence.
             split_for_cd = self.contrast_omega > 0.0 and not all_disjoint
             keep_tok, sub_packs, deep_p_indices, deep_pack_gates = [], [], [], []
             tok_off = p_off = 0
@@ -1505,8 +1512,8 @@ def _tensor_exact_bit_summary(t: torch.Tensor, weights: torch.Tensor | None = No
 
 
 class VarLoopGemma4Graph:
-    """CUDA graph engine for VarLoop Gemma 4 text models: dense Gemma 4 12B (basal-cortex 1.0, 48 layers = 12 + 24 * T
-    + 12) and the 26B-A4B MoE (30 layers = 6 + (9 + 9) * T + 6, 128 experts).
+    """CUDA graph engine for VarLoop Gemma 4 text models: dense Gemma 4 12B (48 layers = 12 + 24 * T + 12),
+    26B-A4B MoE (30 layers = 6 + (9 + 9) * T + 6, 128 experts), and 31B (60 layers = 15 + 30 * T + 15).
 
     Features:
     - Zero-sync 128-expert grouped GEMM (`torch._grouped_mm` via `varloop_kernels.grouped_moe_forward`)!
@@ -1534,7 +1541,7 @@ class VarLoopGemma4Graph:
         if self.cfg_vl.n_total != n:
             raise ValueError(f"varloop.json sums to {self.cfg_vl.n_total} layers, model has {n}")
         if getattr(cfg, "num_kv_shared_layers", 0) or getattr(cfg, "hidden_size_per_layer_input", 0):
-            raise ValueError("VarLoopGemma4Graph requires num_kv_shared_layers == 0 and no PLE (Gemma 4 12B or 26B-A4B, not E2B or E4B)")
+            raise ValueError("VarLoopGemma4Graph requires num_kv_shared_layers == 0 and no PLE (Gemma 4 12B, 26B-A4B, or 31B, not E2B or E4B)")
 
         dev = self.lm.embed_tokens.weight.device
         dt = self.lm.embed_tokens.weight.dtype
@@ -1558,6 +1565,8 @@ class VarLoopGemma4Graph:
         exit_tau_off = isinstance(exit_tau, str) and exit_tau.strip().lower() == "off"
         if exit_tau is None or exit_tau_off:
             self.exit_tau = None
+        elif isinstance(exit_tau, bool):
+            raise ValueError(f"varloop_exit_tau must be in [0, 1] or 'off', got {exit_tau!r}")
         else:
             self.exit_tau = float(exit_tau)
             if not (_math.isfinite(self.exit_tau) and 0.0 <= self.exit_tau <= 1.0):
@@ -1591,8 +1600,14 @@ class VarLoopGemma4Graph:
                                                    has_adapter=has_adapter)  # (not read under --adapter)
         self.pass2_lora = vl.PackedPass2LoRA.from_dir(model_dir, dev, dt, layers=self.layers, cfg_vl=self.cfg_vl)
         if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
-                and self.core_gate is not None and self.v6v7 is not None and self.num_passes > 1):
-            self.exit_tau = 0.88
+                and not has_adapter and self.num_passes > 1 and self.cfg_vl.default_exit_tau is not None):
+            self.exit_tau = self.cfg_vl.default_exit_tau
+        if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
+                and not has_adapter and self.num_passes > 1):
+            if self.cfg_vl.default_exit_tau is not None:
+                self.exit_tau = self.cfg_vl.default_exit_tau
+            elif self.core_gate is not None and self.v6v7 is not None:
+                self.exit_tau = 0.88
 
         # Merge dense gate/up projections and optionally quantize dense linears + MoE experts (Coda/boundary stay BF16!)
         coda_start = lc.n_prelude + lc.n_core
@@ -1837,9 +1852,9 @@ class VarLoopGemma4Graph:
         r_mat = u1a.get_had16_3_matrix(dev, torch.float32)
 
         # 1. Shipped read-only cache inside model_dir: ONLY valid when no adapter was merged AND its safetensors
-        #    metadata matches live weights_fingerprint + packer_version + spec + pack_emb (#964/#1005).
+        #    metadata matches live weights_fingerprint + packer_version + spec + pack_emb.
         # 2. Otherwise use basal's XDG cache directory keyed by live weights digest + spec + packer version;
-        #    NEVER write into model_dir / HF snapshot (preserves model_content_id & --strict-calibration, #964/#969).
+        #    NEVER write into model_dir / HF snapshot (preserves model_content_id & --strict-calibration).
         shipped_p = mdir / f"u1_a16_cache_{spec}_emb{int(pack_emb)}.safetensors"
         fp = self._u1_a16_weight_fingerprint(u1_set, pack_emb, weights_digest)
         expected_meta = {
@@ -2735,8 +2750,8 @@ class VarLoopGemma4Graph:
         pos = torch.arange(L, device=ids.device)[None].expand(B, L)
         h0 = self.lm.embed_tokens(ids)
         masks = self._plain_masks(B, L, ids.device, twl=twl)
-        # (the non-padding rows: only MoE layers read them; on a dense model, basal-cortex 1.0's 12B, they cost two host
-        # syncs per call for nothing)
+        # (the non-padding rows: only MoE layers read them; on dense models such as basal-cortex 1.0 max/ultra, they
+        # cost two host syncs per call for nothing)
         active_idx = (self._active_indices(B, L, ro, twl=twl)
                       if (self._has_moe and self.rt_cfg.skip_pad and kv is None and not kv_only) else None)
         return self._run_passes(h0, pos, masks, kv=kv, ro=ro, kv_only=kv_only, num_passes=num_passes,

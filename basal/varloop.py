@@ -2,7 +2,8 @@
 
 Supports both target VarLoop architectures using the exact on-disk checkpoint format:
   - Standard HF weights (config.json, model*.safetensors, tokenizer)
-  - varloop.json: {n_prelude, n_block2, n_block3, n_coda, gate_rank, default_passes, max_passes, rms_eps, arch}
+  - varloop.json: {n_prelude, n_block2, n_block3, n_coda, gate_rank, default_passes, max_passes, rms_eps, arch,
+    default_exit_tau}
   - varloop_gates.safetensors: FP32 cross-loop gate weights ({0..n_core-1}.{q,k,v,mlp}.{reader,proj,keep,gain})
   - Optional recurrent adapters: pass2_lora.safetensors, core_gate_head.safetensors, v6_controller.safetensors
 
@@ -269,6 +270,7 @@ class VarLoopConfig:
     rms_eps: float = 1e-6
     arch: str = "llama"
     base: str = ""
+    default_exit_tau: float | None = None
 
     @property
     def n_core(self) -> int:
@@ -312,6 +314,14 @@ class VarLoopConfig:
         if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not (math.isfinite(eps) and eps > 0):
             raise ValueError(f"{VARLOOP_CONFIG_FILE}: rms_eps must be a finite number > 0, got {eps!r}")
         fields["rms_eps"] = float(eps)
+        raw_tau = d.get("default_exit_tau")
+        if raw_tau is None or (isinstance(raw_tau, str) and raw_tau.strip().lower() == "off"):
+            fields["default_exit_tau"] = None
+        elif (isinstance(raw_tau, bool) or not isinstance(raw_tau, (int, float))
+              or not (math.isfinite(raw_tau) and 0.0 <= raw_tau <= 1.0)):
+            raise ValueError(f"{VARLOOP_CONFIG_FILE}: default_exit_tau must be in [0, 1], 'off', or null, got {raw_tau!r}")
+        else:
+            fields["default_exit_tau"] = float(raw_tau)
         return cls(**fields)
 
 
@@ -709,8 +719,11 @@ class VarLoopForward:
         if not 1 <= self.num_passes <= self.cfg.max_passes:
             raise ValueError(f"varloop_passes {self.num_passes} out of range 1..{self.cfg.max_passes}")
         self.auto_mode = "off" if str(auto_mode).lower() == "off" else "auto"
-        if exit_tau is None or (isinstance(exit_tau, str) and exit_tau.strip().lower() == "off"):
+        exit_tau_off = isinstance(exit_tau, str) and exit_tau.strip().lower() == "off"
+        if exit_tau is None or exit_tau_off:
             self.exit_tau = None
+        elif isinstance(exit_tau, bool):
+            raise ValueError(f"varloop_exit_tau must be in [0, 1] or 'off', got {exit_tau!r}")
         else:
             self.exit_tau = float(exit_tau)
             if not (math.isfinite(self.exit_tau) and 0.0 <= self.exit_tau <= 1.0):
@@ -765,6 +778,9 @@ class VarLoopForward:
         self.core_gate = CoreGateProbe.from_dir(model_dir, self.dev, hidden_size=self.tcfg.hidden_size,
                                                 has_adapter=has_adapter)  # (not read under --adapter)
         self.pass2_lora = PackedPass2LoRA.from_dir(model_dir, self.dev, self.dtype, layers=self.layers, cfg_vl=self.cfg)
+        if (self.exit_tau is None and not exit_tau_off and self.auto_mode != "off"
+                and not has_adapter and self.num_passes > 1 and self.cfg.default_exit_tau is not None):
+            self.exit_tau = self.cfg.default_exit_tau
         self.head = model.get_output_embeddings()
         self._wrows = {}
         self._sliding_by_passes = {}  # pass count -> _sliding_lids

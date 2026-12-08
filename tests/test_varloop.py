@@ -1074,9 +1074,9 @@ def test_rowfp8_mm_follows_fp8_accum(monkeypatch):
 
 
 def test_rowfp8_quantises_the_widest_looped_row_exactly_per_row():
-    """The widest row the looped models quantise to row FP8 is the MLP intermediate, 15,360 (basal-cortex-1.0-edge and
-    -max). The kernel loads it as one tile (BLOCK_D 16,384) and computes the same maths as this reference: scale =
-    row amax / 448, codes within half an e4m3 step (tests/test_varloop_row_kernels_cuda.py checks the kernel)."""
+    """A 15,360-wide MLP intermediate (e.g. basal-cortex-1.0-max) fits in one row-FP8 tile (BLOCK_D 16,384) and
+    computes the same maths as this reference: scale = row amax / 448, codes within half an e4m3 step
+    (tests/test_varloop_row_kernels_cuda.py checks the kernel)."""
     torch.manual_seed(0)
     x = torch.randn(3, 15360) * torch.tensor([[0.01], [1.0], [300.0]])
     q, s = vk.quant_rowfp8(x)

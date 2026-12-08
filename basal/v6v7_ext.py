@@ -81,7 +81,7 @@ class PackedV6V7Controller:
 
         # V7 WrapUpExitBridge
         self.wrapup = None
-        if kind == "v7" and "wrapup_bridge.up.weight" in sd:
+        if kind == "v7" and any(k.startswith("wrapup_bridge.") for k in sd):
             for wk in ("wrapup_bridge.norm.weight", "wrapup_bridge.down.weight",
                        "wrapup_bridge.act_gate.weight", "wrapup_bridge.tau_mod", "wrapup_bridge.up.weight"):
                 if wk not in sd:

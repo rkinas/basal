@@ -1111,3 +1111,109 @@ def test_eager_backend_passes_the_adapter_to_the_looped_forward(tmp_path):
     ad = adapter_module.read(write_adapter(tmp_path / "a", "peft", deltas()))
     be = EagerBackend(str(md), dtype="float32", device="cpu", adapter=ad)
     assert be.adapter_modules == 2 and be.varloop.core_gate is None
+
+
+def test_varloop_default_exit_tau_from_varloop_json_without_v6_controller(tmp_path, monkeypatch):
+    """A looped checkpoint with varloop.json default_exit_tau and core_gate_head (without a V6/V7 controller)
+    activates its checkpoint-configured early exit by default, keeps V6/V7 runtime knobs off, and honors
+    --varloop-passes 1, --varloop-exit-tau off, explicit --varloop-exit-tau, --varloop-auto off, and --adapter."""
+    import copy
+    import json
+    from basal import varloop as vl
+    from basal import varloop_graph as vg
+    from tests.test_varloop import _save_varloop_gemma4_files, _save_varloop_llama
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
+    for k in ("VARLOOP_WORKSET", "VARLOOP_POSTCODA_CLEAN_CD", "VARLOOP_P1_CONF_GUARD",
+              "VARLOOP_FP8_EXPERTS", "VARLOOP_FAST_KERNELS", "VARLOOP_SKIP_PAD"):
+        monkeypatch.delenv(k, raising=False)
+
+    # Validation of VarLoopConfig.default_exit_tau
+    base = {"n_prelude": 2, "n_block2": 2, "n_block3": 2, "n_coda": 2, "default_passes": 2, "max_passes": 4}
+    assert vl.VarLoopConfig.from_dict(base).default_exit_tau is None
+    assert vl.VarLoopConfig.from_dict({**base, "default_exit_tau": None}).default_exit_tau is None
+    assert vl.VarLoopConfig.from_dict({**base, "default_exit_tau": "off"}).default_exit_tau is None
+    assert vl.VarLoopConfig.from_dict({**base, "default_exit_tau": " OFF "}).default_exit_tau is None
+    assert vl.VarLoopConfig.from_dict({**base, "default_exit_tau": 0.8}).default_exit_tau == 0.8
+    assert vl.VarLoopConfig.from_dict({**base, "default_exit_tau": 0}).default_exit_tau == 0.0
+    assert vl.VarLoopConfig.from_dict({**base, "default_exit_tau": 1}).default_exit_tau == 1.0
+    for bad_tau in (True, False, -0.01, 1.01, float("nan"), float("inf"), "0.8", []):
+        with pytest.raises(ValueError, match="default_exit_tau"):
+            vl.VarLoopConfig.from_dict({**base, "default_exit_tau": bad_tau})
+
+    # Gemma 4 checkpoint with default_exit_tau=0.80 + core_gate_head, no V6/V7 controller
+    md, model, _, _ = _save_varloop_gemma4_files(tmp_path / "g4_tau", n_layers=8, D=64, awaken=True, seed=101)
+    cfg_d = json.loads((md / "varloop.json").read_text(encoding="utf-8"))
+    cfg_d["default_passes"] = 2
+    cfg_d["default_exit_tau"] = 0.8
+    (md / "varloop.json").write_text(json.dumps(cfg_d), encoding="utf-8")
+    _write_tiny_core_gate(md, D=64, bias_logit=2.0)
+
+    g_def = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, merge=True)
+    assert g_def.v6v7 is None and g_def.core_gate is not None
+    assert g_def.num_passes == 2 and g_def.exit_tau == 0.8
+    assert (g_def.rt_cfg.workset, g_def.rt_cfg.postcoda_clean_cd, g_def.rt_cfg.p1_conf_guard,
+            g_def.rt_cfg.fp8_experts, g_def.rt_cfg.fast_kernels, g_def.rt_cfg.skip_pad) == (
+        False, 0.0, 0.0, False, False, False)
+    assert g_def.signature_options() is None
+
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=1, merge=True).exit_tau is None
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(model), md, exit_tau="off", merge=True).exit_tau is None
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(model), md, exit_tau=0.92, merge=True).exit_tau == 0.92
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(model), md, auto_mode="off", merge=True).exit_tau is None
+    g_ad = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, has_adapter=True, merge=True)
+    assert g_ad.core_gate is None and g_ad.exit_tau is None
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(model), md, exit_tau=0.8, has_adapter=True, merge=True).exit_tau == 0.8
+    with pytest.raises(ValueError, match="varloop_exit_tau"):
+        vg.VarLoopGemma4Graph(copy.deepcopy(model), md, exit_tau=True, merge=True)
+
+    # Eager VarLoopForward and VarLoopLlamaGraph also honor default_exit_tau
+    ml, lmodel, _, _ = _save_varloop_llama(tmp_path / "llama_tau", n_layers=4, awaken=True)
+    lcfg = json.loads((ml / "varloop.json").read_text(encoding="utf-8"))
+    lcfg["default_passes"] = 2
+    lcfg["default_exit_tau"] = 0.85
+    (ml / "varloop.json").write_text(json.dumps(lcfg), encoding="utf-8")
+    _write_tiny_core_gate(ml, D=64, bias_logit=2.0)
+
+    assert vl.VarLoopForward(copy.deepcopy(lmodel), ml).exit_tau == 0.85
+    assert vl.VarLoopForward(copy.deepcopy(lmodel), ml, exit_tau="off").exit_tau is None
+    assert vl.VarLoopForward(copy.deepcopy(lmodel), ml, auto_mode="off").exit_tau is None
+    assert vl.VarLoopForward(copy.deepcopy(lmodel), ml, num_passes=1).exit_tau is None
+    assert vl.VarLoopForward(copy.deepcopy(lmodel), ml, has_adapter=True).exit_tau is None
+    assert vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml).exit_tau == 0.85
+    assert vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml, exit_tau="off").exit_tau is None
+    assert vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml, auto_mode="off").exit_tau is None
+    assert vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml, num_passes=1).exit_tau is None
+    assert vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml, has_adapter=True).exit_tau is None
+    with pytest.raises(ValueError, match="varloop_exit_tau"):
+        vl.VarLoopForward(copy.deepcopy(lmodel), ml, exit_tau=True)
+    with pytest.raises(ValueError, match="varloop_exit_tau"):
+        vg.VarLoopLlamaGraph(copy.deepcopy(lmodel), ml, exit_tau=True)
+
+    # V6 checkpoint with explicit default_exit_tau uses it; without it keeps 0.88 fallback
+    _write_tiny_v6_controller(md, D=64)
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(model), md, merge=True).exit_tau == 0.8
+    del cfg_d["default_exit_tau"]
+    (md / "varloop.json").write_text(json.dumps(cfg_d), encoding="utf-8")
+    assert vg.VarLoopGemma4Graph(copy.deepcopy(model), md, merge=True).exit_tau == 0.88
+
+
+def test_v7_controller_rejects_wrapup_bridge_missing_up_weight():
+    """A partial V7 wrapup_bridge missing wrapup_bridge.up.weight must fail at load instead of silently disabling it."""
+    import torch
+    from basal import v6v7_ext as v67
+
+    sd = {
+        "tau_anchor": torch.zeros(4, 8),
+        "coda_skip_norm.weight": torch.ones(8),
+        "coda_skip_gate.weight": torch.zeros(1, 8),
+        "coda_skip_gate.bias": torch.zeros(1),
+        "coda_hist_query": torch.zeros(8),
+        "coda_hist_bias": torch.zeros(2),
+        "wrapup_bridge.norm.weight": torch.ones(8),
+        "wrapup_bridge.down.weight": torch.zeros(4, 8),
+        "wrapup_bridge.act_gate.weight": torch.zeros(4, 8),
+        "wrapup_bridge.tau_mod": torch.zeros(4, 4),
+    }
+    with pytest.raises(ValueError, match="wrapup_bridge\\.up\\.weight"):
+        v67.PackedV6V7Controller("v7", sd, "cpu", hidden_size=8)

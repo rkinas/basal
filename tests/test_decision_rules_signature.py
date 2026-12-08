@@ -522,3 +522,66 @@ def test_varloop_resolved_signature_tracks_auto_defaults_w4a16_and_env(tmp_path,
     sig_v6_skv = dr.inference_signature(start("--mode", "fast", "--model", str(md_v6)))
     assert sig_pvl_skv == sig_pvl_a and sig_pvl_skv["varloop_options"] is None
     assert sig_v6_skv == sig_zero
+
+
+def test_pre_303_and_300_rules_and_rows_backfill_added_signature_fields(tmp_path):
+    """Rules files and saved-rows files written before llama_graph / varloop_passes / varloop_exit_tau were added
+    backfill their default values in with_added_fields instead of failing as invalid files."""
+    from basal import fit_decisions as fd
+
+    # Pre-3.0.1 (--mode fast): lacks llama_graph, state_cache_match, and all varloop_* fields
+    p300 = rules_file(tmp_path / "rules300.json")
+    data300 = json.loads(p300.read_text(encoding="utf-8"))
+    data300["inference_signature"]["mode"] = "fast"
+    for k in ("llama_graph", "state_cache_match", "varloop_passes", "varloop_exit_tau",
+              "varloop_contrast_omega", "varloop_options"):
+        data300["inference_signature"].pop(k, None)
+    p300.write_text(json.dumps(data300), encoding="utf-8")
+    loaded300 = dr.load(p300)
+    assert loaded300.signature["llama_graph"] == "off"
+    assert loaded300.signature["varloop_passes"] is None
+    assert loaded300.signature["varloop_exit_tau"] is None
+    assert loaded300.signature["state_cache_match"] is None
+
+    # Pre-3.0.1 non-graph (--mode eager): llama_graph backfills to None
+    p300_e = rules_file(tmp_path / "rules300_eager.json")
+    data_e = json.loads(p300_e.read_text(encoding="utf-8"))
+    data_e["inference_signature"]["mode"] = "eager"
+    for k in ("llama_graph", "state_cache_match", "varloop_passes", "varloop_exit_tau",
+              "varloop_contrast_omega", "varloop_options"):
+        data_e["inference_signature"].pop(k, None)
+    p300_e.write_text(json.dumps(data_e), encoding="utf-8")
+    loaded_e = dr.load(p300_e)
+    assert loaded_e.signature["llama_graph"] is None
+    assert loaded_e.signature["varloop_passes"] is None
+
+    # Saved-rows JSONL written before 3.0.3 loads cleanly in fit_decisions.load_rows
+    rows_p = tmp_path / "old_rows.jsonl"
+    header = {
+        "format": fd.ROWS_FORMAT,
+        "created": "2026-10-01T00:00:00Z",
+        "basal_version": "3.0.2",
+        "inference_signature": data300["inference_signature"],
+        "request": {"facts": "off", "early_exit": None, "media": False},
+    }
+    row = {
+        "part": "train",
+        "line": 1,
+        "id": None,
+        "group": "g1",
+        "explicit_group": True,
+        "question": "q",
+        "answer_space": "binary",
+        "type": "noul",
+        "schema_hash": "a" * 64,
+        "keys": ["true", "false"],
+        "gold": 0,
+        "request": {"facts": "off", "early_exit": None, "media": False},
+        "p": [0.9, 0.1],
+    }
+    rows_p.write_text(json.dumps(header) + "\n" + json.dumps(row) + "\n", encoding="utf-8")
+    loaded_hdr, loaded_rows = fd.load_rows(rows_p)
+    assert loaded_hdr["inference_signature"]["llama_graph"] == "off"
+    assert loaded_hdr["inference_signature"]["varloop_passes"] is None
+    assert loaded_hdr["inference_signature"]["varloop_exit_tau"] is None
+    assert len(loaded_rows) == 1

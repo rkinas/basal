@@ -133,8 +133,7 @@ def test_quant_rowfp8(M, D):
 
 
 def test_quant_rowfp8_on_the_widest_looped_row():
-    """15,360: the MLP intermediate of basal-cortex-1.0-edge and -max, the widest row the looped models quantise (one
-    BLOCK_D = 16,384 tile)."""
+    """15,360: the MLP intermediate of basal-cortex-1.0-max (one BLOCK_D = 16,384 tile)."""
     test_quant_rowfp8(2048, 15360)
 
 
