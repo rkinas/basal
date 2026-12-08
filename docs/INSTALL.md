@@ -26,10 +26,12 @@ basal-omni-2.0 (3.0.3):
 
 basal-cortex 1.0 (3.0.5; [release notes](RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10)):
 
-- basal-cortex-1.0-max and basal-cortex-1.0-edge, looped models (`varloop.json`) built on basal-omni-2.0-max:
-  basal-serve sets them up from their own files (an early exit after the first pass, learned controllers for the later
-  passes), with no option to set; edge also ships packed 4.5-bit layers (`u1a16_gauge_meta.json`). They need an NVIDIA
-  GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). No ports.
+- **basal-cortex-1.0-max** (12B Dense, `google/gemma-4-12B-it`), **basal-cortex-1.0-expert** (26B-A4B MoE,
+  `google/gemma-4-26B-A4B-it`, 3.8B active, grouped-MoE kernels), and **basal-cortex-1.0-ultra** (31B Dense,
+  `google/gemma-4-31B-it`), recurrent looped models (`varloop.json`): `basal-serve` (`basal-engine >= 3.0.5`) sets them
+  up automatically from their own files (confidence early exit after the first pass and adaptive middle-layer looping),
+  with no option to set. They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). Released under
+  Apache-2.0 (see [NOTICE](../NOTICE)). No ports.
 
 basal-2.0:
 
@@ -155,7 +157,7 @@ basal-serve --model Remek/basal-3.0-mini --mode fast --llama-graph on --template
   the template cache use it. On other GPUs, `--batches compact` runs them through torch's varlen attention (about
   6 GB more GPU memory for mini and 7 GB for the 4.5B where the card has room, 2.4 GB on a full 16 GB card;
   [SERVING.md](SERVING.md#serving-modes)).
-- When a start packs a looped model's W4A16 layers (basal-cortex-1.0-edge), it keeps them in
+- When a start packs a looped model's W4A16 layers (`u1a16_gauge_meta.json`), it keeps them in
   `~/.cache/basal/u1_a16` (`$XDG_CACHE_HOME/basal/u1_a16`): one file per set of weights and packed layers, with the
   mode your umask gives a new file, as Hugging Face's cache does. Nothing removes the old files. To free their space,
   delete the directory, or the files of models you no longer serve; the next start packs again.

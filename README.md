@@ -133,11 +133,13 @@ All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NE
   for Bielik/Llama models on Apple Silicon (`CALIBRATION.mlx.metal.json`; default `mlx-lm` and `basal` stay untouched).
   Measured on a 48 GB Apple M4 Pro: **14% to 33% higher batched throughput** and state-cache hits up to **1.68×
   faster**.
-- **Looped models (VarLoop)**: checkpoints with a `varloop.json` run their middle layers more than once per read,
-  with learned gates between the passes (3.0.3; `--mode fast`, `fp8`, `int8` and `eager`). 3.0.5 serves the
-  basal-cortex 1.0 models: an early exit after the first pass, learned controllers for the later passes and 4.5-bit
-  layers (basal-cortex-1.0-edge), all set up from the checkpoint's own files, on NVIDIA GPUs (`--mode fast` and
-  `--mode fp8`). Other models are served as before, apart from the fixes the 3.0.5 release notes list.
+- **Looped models (VarLoop / basal-cortex 1.0)**: checkpoints with a `varloop.json` run their middle layers more than
+  once per read, with learned gates between the passes (`--mode fast`, `fp8`, `int8` and `eager`). `basal-cortex` is
+  now basal's main architecture for 12B+ models, launching as a 3-model `v1.0` lineup (**`basal-cortex-1.0-max`** 12B
+  Dense, **`basal-cortex-1.0-expert`** 26B-A4B MoE, and **`basal-cortex-1.0-ultra`** 31B Dense) with confidence early
+  exit after the first pass, adaptive middle-layer looping, and grouped-MoE kernels — all configured automatically from
+  the checkpoint's own files, exclusively on **`basal-engine >= 3.0.5`** (`--mode fast` or `--mode fp8` on NVIDIA
+  GPUs). Other models are served as before, apart from the fixes the 3.0.5 release notes list.
 - **Chat beside the decisions** (3.0.5, `--chat sidecar`, experimental): `POST /v1/chat/completions` on the same port,
   answered by a vLLM server on the chat model you name, which basal-serve starts and stops.
 - **basal-router**: bounded (`--max-requests`), checks API keys itself (`--api-keys`, `--max-requests-per-key`), and
@@ -184,14 +186,17 @@ models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and b
 each model card gives its results, calibration and speed. For requests with images or audio, use basal-omni-1.0
 (below).
 
-**basal-cortex 1.0** (3.0.5; looped, built on basal-omni-2.0-max: the middle layers run up to twice per read, and the
-model decides per question whether the second pass is needed; read two-way; an NVIDIA GPU, the CUDA graph engine,
-`--mode fast` or `--mode fp8`; [release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10)):
+**basal-cortex 1.0** (3.0.5; recurrent latent decision models — our main architecture for 12B+ models: each model
+runs in single-pass base mode `T=1` or default adaptive middle-layer looping `T=2` with confidence early exit, read
+two-way; requires **`basal-engine >= 3.0.5`** on an NVIDIA GPU, `--mode fast` or `--mode fp8`; measured in BF16 on
+1× NVIDIA RTX PRO 6000 Blackwell Max-Q 96 GB;
+[release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10)):
 
-| model | params | use | Hugging Face |
-|---|---|---|---|
-| **basal-cortex-1.0-max** | Gemma 4 12B (basal-omni-2.0-max) | typed decisions; BF16 weights served in FP8, 16.90 GiB of GPU memory at start with `--mode fp8` (the model's card) | [`Remek/basal-cortex-1.0-max`](https://huggingface.co/Remek/basal-cortex-1.0-max) (no ports) |
-| **basal-cortex-1.0-edge** | Gemma 4 12B (basal-omni-2.0-max) | typed decisions; packed 4.5-bit layers, served in FP8 + W4A16, 13.46 GiB of GPU memory at start with `--mode fp8` (the model's card) | [`Remek/basal-cortex-1.0-edge`](https://huggingface.co/Remek/basal-cortex-1.0-edge) (no ports) |
+| model | architecture | default loop (`T=2`) | Enterprise (`n=6,000`) | 21-Set General | speed (`c=16` dec/s, BF16 VRAM) | Hugging Face |
+|---|---|---|---|---|---|---|
+| **basal-cortex-1.0-max** | 12B Dense (`google/gemma-4-12B-it`, `12 + 24×T + 12`) | `passes=2, exit_tau=0.80` | **78.73%** (`76.37%` `T=1`) | **71.63%** (`71.51%` `T=1`) | **14.8 dec/s** (`18.3` `T=1`; 66.9 GiB / 32.4 GiB `T=1`) | [`Remek/basal-cortex-1.0-max`](https://huggingface.co/Remek/basal-cortex-1.0-max) |
+| **basal-cortex-1.0-expert** | 26B-A4B MoE (`google/gemma-4-26B-A4B-it`, 3.8B active, `6 + 18×T + 6`) | `passes=2, exit_tau=0.88` | **81.66%** (`81.28%` `T=1`) | **73.97%** (`73.61%` `T=1`) | **18.8 dec/s** (`25.3` `T=1`; 73.5 GiB) | [`Remek/basal-cortex-1.0-expert`](https://huggingface.co/Remek/basal-cortex-1.0-expert) |
+| **basal-cortex-1.0-ultra** | 31B Dense (`google/gemma-4-31B-it`, `15 + 30×T + 15`) | `passes=2, exit_tau=0.88` | **88.02%** (`87.83%` `T=1`) | **77.13%** (`76.84%` `T=1`) | **5.9 dec/s** (`6.8` `T=1`; 87.0 GiB / 72.8 GiB `T=1`) | [`Remek/basal-cortex-1.0-ultra`](https://huggingface.co/Remek/basal-cortex-1.0-ultra) |
 
 ### Previous models
 

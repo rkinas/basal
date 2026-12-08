@@ -8,11 +8,14 @@ and condition. The [release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an interna
 follows 3.0.3.
 
 - **Looped models with learned controllers: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
-  `--mode fp8`). basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read, and
-  decide per question whether the second pass is needed. 3.0.5 serves the files they ship, and when a checkpoint has
-  them it applies the settings the model was calibrated with, with no option or environment variable to set:
-  - `core_gate_head.safetensors`: a question the first pass already answers with confidence (0.88 or more) skips the
-    second pass;
+  `--mode fp8`). The 3-model `basal-cortex 1.0` lineup — **`basal-cortex-1.0-max`** (12B Dense, default `passes=2,
+  exit_tau=0.80`), **`basal-cortex-1.0-expert`** (26B-A4B MoE, 3.8B active, grouped-MoE kernels, default `passes=2,
+  exit_tau=0.88`), and **`basal-cortex-1.0-ultra`** (31B Dense, default `passes=2, exit_tau=0.88`) — runs its middle
+  layers up to twice per read and decides per question whether the second pass is needed. 3.0.5 serves the files they
+  ship, and when a checkpoint has them it applies the checkpoint's default settings, with no option or environment
+  variable to set:
+  - `core_gate_head.safetensors`: a question the first pass already answers with confidence (at or above the
+    checkpoint's `exit_tau`, e.g. `0.80` on `max` and `0.88` on `expert`/`ultra`) skips the second pass;
   - on a prompt over 512 tokens, the second pass reads only its last 256 tokens and the state's 256 most salient
     tokens again; the first pass's keys and values serve the rest;
   - `v6_controller.safetensors` or `v7_controller.safetensors`, `pass2_lora.safetensors` and a `pass_embed` tensor in
@@ -37,9 +40,8 @@ follows 3.0.3.
   with a model that has no early exit. `--deterministic` makes every answer independent of the other requests and
   repeatable (the questions of one request still share forwards, so they can move each other by rounding), at 39–48%
   lower throughput with 8 concurrent clients on an RTX PRO 6000.
-- **4.5-bit layers for basal-cortex-1.0-edge** (W4A16, when a checkpoint ships `u1a16_gauge_meta.json`): the layers
-  it names are stored at 4.5 bits per weight and run in a Triton kernel on NVIDIA GPUs. basal-cortex-1.0-edge starts
-  in 13.46 GiB of GPU memory with `--mode fp8`, against 16.90 GiB for basal-cortex-1.0-max (the models' cards).
+- **4.5-bit packed layers** (W4A16, when a checkpoint ships `u1a16_gauge_meta.json`): the layers
+  it names are stored at 4.5 bits per weight and run in a Triton kernel on NVIDIA GPUs.
   Without Triton those layers run in PyTorch in fp32: slower, the same maths, not bitwise the same.
   - The packed layers come from the model's own cache file when its fingerprint matches the weights being served.
     Otherwise (with `--adapter`, for example) they are packed at start-up, in about 12 s on an RTX PRO 6000, into

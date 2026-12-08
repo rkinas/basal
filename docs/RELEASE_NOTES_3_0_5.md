@@ -4,12 +4,13 @@ basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). I
 
 ## Looped models: basal-cortex 1.0
 
-basal-cortex-1.0-max and basal-cortex-1.0-edge run their middle layers up to twice per read and decide per question whether the second pass is needed. basal-engine 3.0.5 sets them up from their own files, with no option or environment variable to set:
+`basal-cortex` is now basal's main architecture for 12B+ models, launching as a 3-model `v1.0` family — **`Remek/basal-cortex-1.0-max`** (12B Dense, `12 + 24×T + 12`, default `passes=2, exit_tau=0.80`), **`Remek/basal-cortex-1.0-expert`** (26B-A4B MoE, 3.8B active / 25.2B total, `6 + 18×T + 6`, default `passes=2, exit_tau=0.88`), and **`Remek/basal-cortex-1.0-ultra`** (31B Dense, `15 + 30×T + 15`, default `passes=2, exit_tau=0.88`). Each model runs in single-pass base mode (`T=1`) or adaptive middle-layer looping (`T=2`), deciding per question whether the second pass is needed. These models work exclusively with **`basal-engine >= 3.0.5`**, which configures them automatically from their own files with no extra flags or environment variables:
 
-- **Early exit:** a question the first pass answers with confidence skips the second pass.
-- **Second pass:** reads only the end of the prompt and the most salient tokens of the state again.
-- **Learned controllers:** change the later passes; the first pass is unchanged.
-- **4.5-bit layers (edge):** basal-cortex-1.0-edge starts in 13.46 GiB of GPU memory with `--mode fp8`, against 16.90 GiB for basal-cortex-1.0-max.
+- **Early exit:** a question the first pass answers with confidence (`exit_tau`: `0.80` on `max`, `0.88` on `expert` and `ultra`) skips the second pass.
+- **Second pass:** reads only the end of the prompt and the most salient tokens of the state again, reusing pass-1 KV for the rest.
+- **Learned controllers:** modulate the later passes while leaving the first pass unchanged.
+- **Grouped-MoE kernels (`expert`):** `VarLoopGemma4Graph` with grouped-MoE kernels serves `basal-cortex-1.0-expert` at 18.8 dec/s (`c=16`, default loop) and 25.3 dec/s (`T=1`) on 1× NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GB).
+- **W4A16 packed layers:** checkpoints shipping `u1a16_gauge_meta.json` run their packed 4.5-bit layers in Triton on NVIDIA GPUs.
 
 They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). `--varloop-auto off` turns the automatic settings off (the learned controllers still apply), and the inference signature records the settings in effect.
 
@@ -62,11 +63,17 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). 
 
 ## Launch models
 
-**basal-cortex 1.0**, looped, built on basal-omni-2.0-max:
+**basal-cortex 1.0** (recurrent latent decision models, `basal-engine >= 3.0.5`, `--mode fast` or `--mode fp8` on NVIDIA GPUs; raw engine-served results in BF16 on 1× NVIDIA RTX PRO 6000 Blackwell Max-Q 96 GB across 1,848 requests / 13,423 questions; Enterprise Decision Suite = 6,000 EN+PL business tasks; General Suite = 21 public decision & reasoning benchmarks):
 
-| Model | Base | Weights | Ports |
-|---|---|---|---|
-| [basal-cortex-1.0-max](https://huggingface.co/Remek/basal-cortex-1.0-max) | [Remek/basal-omni-2.0-max](https://huggingface.co/Remek/basal-omni-2.0-max) (Gemma 4 12B) | BF16, served in FP8 | no ports |
-| [basal-cortex-1.0-edge](https://huggingface.co/Remek/basal-cortex-1.0-edge) | [Remek/basal-omni-2.0-max](https://huggingface.co/Remek/basal-omni-2.0-max) (Gemma 4 12B) | BF16 and packed 4.5-bit layers, served in FP8 + W4A16 | no ports |
+| Model | Base | Mode | Enterprise (`n=6,000`) | Core 3-Task | 21-Set General | `c=16` dec/s | `c=1` `p50 / p95` | BF16 VRAM |
+|---|---|---|---|---|---|---|---|---|
+| [basal-cortex-1.0-max](https://huggingface.co/Remek/basal-cortex-1.0-max) | `google/gemma-4-12B-it` (12B Dense) | Base (`T=1`) | 76.37% | 82.75% | 71.51% | 18.3 | 400.6 / 837.6 ms | 32.4 GiB |
+| [basal-cortex-1.0-max](https://huggingface.co/Remek/basal-cortex-1.0-max) | `google/gemma-4-12B-it` (12B Dense) | Default Loop (`T=2, τ=0.80`) | **78.73%** | **84.25%** | **71.63%** | **14.8** | 430.5 / 976.8 ms | 66.9 GiB |
+| [basal-cortex-1.0-expert](https://huggingface.co/Remek/basal-cortex-1.0-expert) | `google/gemma-4-26B-A4B-it` (26B-A4B MoE, 3.8B active) | Base (`T=1`) | 81.28% | 85.10% | 73.61% | 25.3 | 356.7 / 561.6 ms | 73.9 GiB |
+| [basal-cortex-1.0-expert](https://huggingface.co/Remek/basal-cortex-1.0-expert) | `google/gemma-4-26B-A4B-it` (26B-A4B MoE, 3.8B active) | Default Loop (`T=2, τ=0.88`) | **81.66%** | **85.15%** | **73.97%** | **18.8** | 566.0 / 859.8 ms | 73.5 GiB |
+| [basal-cortex-1.0-ultra](https://huggingface.co/Remek/basal-cortex-1.0-ultra) | `google/gemma-4-31B-it` (31B Dense) | Base (`T=1`) | 87.83% | 91.10% | 76.84% | 6.8 | 1046.7 / 2247.5 ms | 72.8 GiB |
+| [basal-cortex-1.0-ultra](https://huggingface.co/Remek/basal-cortex-1.0-ultra) | `google/gemma-4-31B-it` (31B Dense) | Default Loop (`T=2, τ=0.88`) | **88.02%** | **91.42%** | **77.13%** | **5.9** | 1062.3 / 2401.4 ms | 87.0 GiB |
+
+Compared with prior published single-pass models (`basal-omni-2.0-max` 12B: `77.49%` Enterprise / `71.78%` 21-Set; `basal-omni-1.0-ultra` 31B: `84.70%` Enterprise / `76.17%` 21-Set), `ultra` (`87.83%`) and `expert` (`81.28%` vs 12B) already overtake prior models at `T=1`, while on 12B `max` the default adaptive loop (`76.37% -> 78.73%`, `+2.36 pts`) overtakes `basal-omni-2.0-max` on Enterprise while staying level on the 21-benchmark general suite (`71.63% vs 71.78%`, with `+3.06 pts` on GPQA-Diamond, `+1.87 pts` on VitaminC, and `+1.77 pts` on JevBench). On `expert` the adaptive loop lifts GPQA-Diamond `+3.57 pts`, HellaSwag `+1.20 pts`, and RAGTruth `+1.12 pts`; on `ultra` it lifts BRIGHT `+5.17 pts` and HLE `+2.19 pts`.
 
 The basal-3.0 and basal-omni-2.0 models of [3.0.3](RELEASE_NOTES_3_0_3.md#launch-models) are served as before, apart from the fixes above.

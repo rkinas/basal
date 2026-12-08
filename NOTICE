@@ -16,10 +16,12 @@ This product includes models fine-tuned from the following works, licensed under
   basal-omni-2.0-max   <- google/gemma-4-12B-it  (https://huggingface.co/google/gemma-4-12B-it)
   basal-omni-2.0-mini  <- google/gemma-4-E4B-it  (https://huggingface.co/google/gemma-4-E4B-it)
   basal-omni-2.0-nano  <- google/gemma-4-E2B-it  (https://huggingface.co/google/gemma-4-E2B-it)
-  basal-cortex-1.0-max   <- basal-omni-2.0-max <- google/gemma-4-12B-it  (https://huggingface.co/google/gemma-4-12B-it)
-  basal-cortex-1.0-edge  <- basal-omni-2.0-max <- google/gemma-4-12B-it  (https://huggingface.co/google/gemma-4-12B-it)
+  basal-cortex-1.0-max     <- google/gemma-4-12B-it      (https://huggingface.co/google/gemma-4-12B-it)
+  basal-cortex-1.0-expert  <- google/gemma-4-26B-A4B-it  (https://huggingface.co/google/gemma-4-26B-A4B-it)
+  basal-cortex-1.0-ultra   <- google/gemma-4-31B-it      (https://huggingface.co/google/gemma-4-31B-it)
   basal-omni-1.0-max   <- google/gemma-4-12B-it  (https://huggingface.co/google/gemma-4-12B-it)
   basal-omni-1.0-mini  <- google/gemma-4-E4B-it  (https://huggingface.co/google/gemma-4-E4B-it)
+  basal-omni-1.0-ultra <- google/gemma-4-31B-it  (https://huggingface.co/google/gemma-4-31B-it)
 
 The inference engine in this repository is original work licensed under the Apache License, Version 2.0. It
 includes contributions by Paweł Kiszczak, Piotr Durlej, Kuba Sołtys, Michał Kardyś and @lukaspoloki (README.md,
@@ -38,6 +40,7 @@ Training data attribution (basal-1.0 models):
 
 basal-3.0 models: released under the Apache License, Version 2.0.
 basal-omni-2.0 models: released under the Apache License, Version 2.0.
+basal-cortex-1.0 models: released under the Apache License, Version 2.0.
 basal-1.5 models: released under the Apache License, Version 2.0.
 basal-2.0 models: released under the Apache License, Version 2.0.
 basal-omni-1.0 models: released under the Apache License, Version 2.0.
