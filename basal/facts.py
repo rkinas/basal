@@ -221,7 +221,14 @@ RATE_WORDS = frozenset({
     "ten", "tego", "tym", "do", "na", "z", "za", "po", "od", "w",
     "dnia", "dniu", "dzień", "r", "wg", "według", "1", "jednego", "jedno",
 })
-BOUND = re.compile(r"[.;!?](?=\s+[A-ZĄĆĘŁŃÓŚŹŻ„\"(])|\n")
+BOUND = re.compile(
+    r"[;!?](?=\s+[A-ZĄĆĘŁŃÓŚŹŻ„\"(])"
+    r"|\.(?=\s+[A-ZĄĆĘŁŃÓŚŹŻ„\"])(?!(?<=(?i:\bproc)\.)\s+VAT\b)"
+    r"|(?<!(?i:\bszt))(?<!(?i:\bop))(?<!(?i:\bopak))(?<!(?i:\bkpl))(?<!(?i:\begz))"
+    r"(?<!(?i:\bgodz))(?<!(?i:\busł))(?<!(?i:\bos))(?<!(?i:\bmies))(?<!(?i:\btyg))"
+    r"(?<!(?i:\btys))(?<!(?i:\bmln))(?<!(?i:\bmld))(?<!(?i:\bproc))\.(?=\s+\()"
+    r"|\n"
+)
 LABEL = re.compile(ZS + r"?\(?(netto|brutto)\b")
 BUDGET = re.compile(r"\b[Bb]udżet\w*")
 BUDGET_DELTA = re.compile(r"\b[Oo](?:\s+(?:kwotę|sumę|około|ok\.|ponad|blisko|prawie))?\s+\Z")
@@ -390,6 +397,11 @@ _PRICE_UNIT = (
     r"|osob\w*|osób|os\.?|usług\w*|usł\.?|godzin\w*|godz\.?|g|h"
     r"|dzień|dnia|dni|dob\w*|dób|rok(?:u|iem)?)"
 )
+_QTY_UNIT = (
+    r"(?:" + _PRICE_UNIT
+    + r"|ha|ar(?:a|y|ów)?|etat\w*|karton\w*|butel\w*|pusz\w*|work\w*|rolk\w*|arkusz\w*"
+    r"|par(?:a|y|ę)?|porcj\w*|zeszyt\w*|ryz\w*)(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż\d])"
+)
 _SUB_UNIT = (
     r"(?:/" + _HWS + r"*(?:1" + _HWS + r"*)?|\bza" + _HWS + r"+(?:(?:1|jedn\w*)" + _HWS + r"+)?)"
     + _PRICE_UNIT + r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż\d])"
@@ -400,29 +412,24 @@ _SUB_OP = re.compile(
     r"|" + _SUB_UNIT + r"(?:" + _HWS + r"+" + _SUB_TAX + r")?)?"
     + _HWS + r"*(?:\)+" + _HWS + r"*)?"
     r"[-\u2212\u2013]" + _HWS + r"*"
+    r"(?:(?:rabat|upust|zniżk\w+|zwrot):?" + _HWS + r"*)?"
     r"(?:\(+" + _HWS + r"*)?\Z",
     re.I,
 )
+_SUB_DISCOUNT_TAIL = re.compile(
+    r"(?:^|" + _HWS + r")[-\u2212\u2013]" + _HWS + r"*(?:rabat|upust|zniżk\w+|zwrot):?"
+    + _HWS + r"*(?:\(+" + _HWS + r"*)?\Z",
+    re.I,
+)
 _SUB_WORD = re.compile(
-    r"\u2212|\b(?:minus|odjąć|pomniejszon\w*" + _HWS + r"+o|po" + _HWS + r"+odjęciu)\b",
+    r"\u2212|\b(?:minus|odjąć|odjęto|odliczono|pomniejszon\w*" + _HWS + r"+o|po" + _HWS + r"+(?:odjęciu|odliczeniu))\b",
     re.I,
 )
-_MUL_OP = re.compile(r"[×*]|(?<![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])[xX](?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])")
-_MUL_QTY_BEFORE = re.compile(
-    r"(?:\d|[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉⅟]|\b(?:pół(?:tora|torej)?|ćwierć))"
-    r"(?:" + _HWS + r"*[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż²³]{1,16}\.?(?:" + _HWS + r"+[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż²³]{1,16}\.?)?)?"
-    + _HWS + r"*\Z",
-    re.I,
+_MUL_CURR_POST = (
+    r"(?:(?:zł|złot\w*|PLN|gr|grosz\w*|EUR|euro|USD|dolar\w*|CHF|frank\w*|GBP|funt\w*|funci\w*)"
+    r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])|[€$£¥])"
 )
-_MUL_PRICE_AFTER = re.compile(
-    _HWS + r"*(?:[-\u2212\u2013+]" + _HWS + r"*)?"
-    r"(?:[$£€¥]" + _HWS + r"*\d"
-    r"|\d+(?:[.,'’]\d+|" + ZS + r"\d{3})*"
-    r"(?:" + _HWS + r"*[/\u2044\u2215]" + _HWS + r"*\d+)?"
-    r"(?:" + _HWS + r"*(?:tys\.?|mln\.?|mld\.?|tysiąc\w*|tysięc\w*|milion\w*|miliard\w*))?"
-    r"" + ZS + r"*(?:zł\b|PLN\b|EUR\b|euro\b|€|USD\b|CHF\b|GBP\b|\$|£|¥))",
-    re.I,
-)
+_MUL_CURR_PRE = r"(?:[$£€¥]|(?:PLN|EUR|USD|GBP|CHF)\b)"
 _OPT_TAX_LABEL = (
     r"(?:" + _HWS + r"*\(" + _HWS + r"*(?:netto|brutto)" + _HWS + r"*\)|" + _HWS + r"+(?:netto|brutto)\b)"
 )
@@ -431,36 +438,78 @@ _OPT_PER_UNIT = (
     r"|" + _HWS + r"+\bza" + _HWS + r"+(?:(?:1|jedn\w*)" + _HWS + r"+)?)"
     + _PRICE_UNIT + r"(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż\d])"
 )
+_SUB_TAIL_MONEY = (
+    r"(?P<amt>" + _MUL_CURR_PRE + _HWS + r"*\d+(?:[.,'’]\d+|" + ZS + r"\d{3})*"
+    r"|\d+(?:[.,'’]\d+|" + ZS + r"\d{3})*"
+    r"(?:" + _HWS + r"*(?:tys\.?|mln\.?|mld\.?|tysiąc\w*|tysięc\w*|milion\w*|miliard\w*))?"
+    + ZS + r"*" + _MUL_CURR_POST + r")"
+)
+_SUB_TAIL_AMT = re.compile(
+    r"(?:\A(?:" + _SUB_TAX + r"(?:" + _HWS + r"*" + _SUB_UNIT + r")?"
+    r"|" + _SUB_UNIT + r"(?:" + _HWS + r"+" + _SUB_TAX + r")?)?"
+    + _HWS + r"*(?:\)+" + _HWS + r"*)?[-\u2212\u2013]"
+    r"|(?:\u2212|\b(?:minus|odjąć|odjęto|odliczono|pomniejszon\w*" + _HWS + r"+o|po" + _HWS + r"+(?:odjęciu|odliczeniu))\b"
+    r"|(?:^|" + _HWS + r")[-\u2013]" + _HWS + r"*(?:rabat\w*|upust\w*|zniżk\w*|zwrot\w*)(?::|\b)))"
+    + _HWS + r"*(?:(?:rabat\w*|upust\w*|zniżk\w*|zwrot\w*|kwot\w*):?" + _HWS + r"+)?"
+    r"(?:\(+" + _HWS + r"*)?" + _SUB_TAIL_MONEY,
+    re.I,
+)
+_MD_EMPHASIS = re.compile(
+    r"(?<![0-9A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż*])\*[^\s*](?:[^*\n]*[^\s*])?\*(?![0-9A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż*])"
+)
+_MUL_OP = re.compile(r"×|(?<!\*)\*(?!\*)|(?<![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])[xX](?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])")
+_MUL_QTY_BEFORE = re.compile(
+    r"(?:\d|[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉⅟]|\b(?:pół(?:tora|torej)?|ćwierć))"
+    r"(?:" + _HWS + r"*" + _QTY_UNIT + r")?"
+    r"(?:" + _OPT_TAX_LABEL + r")?"
+    r"(?:" + _HWS + r"*\))?"
+    + _HWS + r"*\Z",
+    re.I,
+)
+_MUL_PRICE_AFTER = re.compile(
+    _HWS + r"*(?:\(" + _HWS + r"*)?(?:[-\u2212\u2013+]" + _HWS + r"*)?(?:\(" + _HWS + r"*)?"
+    r"(?:" + _MUL_CURR_PRE + _HWS + r"*(?:[-\u2212\u2013+]" + _HWS + r"*)?\d"
+    r"|\d+(?:[.,'’]\d+|" + ZS + r"\d{3})*"
+    r"(?:" + _HWS + r"*[/\u2044\u2215]" + _HWS + r"*\d+)?"
+    r"(?:" + _HWS + r"*(?:tys\.?|mln\.?|mld\.?|tysiąc\w*|tysięc\w*|milion\w*|miliard\w*))?"
+    + ZS + r"*" + _MUL_CURR_POST + r")",
+    re.I,
+)
 _MUL_PRICE_BEFORE = re.compile(
-    r"(?:\d" + ZS + r"*(?:(?:zł|PLN|EUR|euro|USD|CHF|GBP)(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż])|[€$£¥])"
-    r"|[$£€¥]" + _HWS + r"*\d+(?:[.,'’]\d+|" + ZS + r"\d{3})*)"
+    r"(?:\(" + _HWS + r"*)?"
+    r"(?:\d" + ZS + r"*" + _MUL_CURR_POST
+    + r"|" + _MUL_CURR_PRE + _HWS + r"*(?:[-\u2212\u2013+]" + _HWS + r"*)?\d+(?:[.,'’]\d+|" + ZS + r"\d{3})*)"
+    r"(?:" + _OPT_TAX_LABEL + r"(?:" + _OPT_PER_UNIT + r")?"
+    r"|" + _OPT_PER_UNIT + r"(?:" + _OPT_TAX_LABEL + r")?)?"
+    r"(?:" + _HWS + r"*\))?"
     r"(?:" + _OPT_TAX_LABEL + r"(?:" + _OPT_PER_UNIT + r")?"
     r"|" + _OPT_PER_UNIT + r"(?:" + _OPT_TAX_LABEL + r")?)?"
     + _HWS + r"*\Z",
     re.I,
 )
 _MUL_QTY_AFTER = re.compile(
-    _HWS + r"*(?:[-\u2212\u2013+]" + _HWS + r"*)?(?:\d|[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉⅟]|\b(?:pół(?:tora|torej)?|ćwierć)\b)",
+    _HWS + r"*(?:\(" + _HWS + r"*)?(?:[-\u2212\u2013+]" + _HWS + r"*)?"
+    r"(?:\d|[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉⅟]|\b(?:pół(?:tora|torej)?|ćwierć)\b)",
     re.I,
 )
 _SPEND_PART_WORD = (
-    r"\b(?:połow(?:a|ę|y)|ćwierć|ułam(?:ek|ka|kiem)|część"
-    r"|pół(?!" + _HWS + r"+(?:roku|miesiąca|tygodnia|dnia|godziny|doby)\b)"
+    r"\b(?:połow(?:a|ę|y|ie)|ćwierć|ułam(?:ek|ka|kiem)|część"
+    r"|pół(?!" + _HWS + r"+(?:roku|miesiąca|tygodnia|dnia|godziny|doby|etatu)\b)"
     r"|(?:jed(?:na|ną|nej)|dwie|trzy|cztery|pięć|sześć|siedem|osiem|dziewięć)" + _HWS
-    + r"+(?:trzeci(?:a|ą|e|ch)|czwart(?:a|ą|e|ych)|piąt(?:a|ą|e|ych)|szóst(?:a|ą|e|ych)"
+    + r"+(?:drug(?:a|ą|iej)|trzeci(?:a|ą|e|ch)|czwart(?:a|ą|e|ych)|piąt(?:a|ą|e|ych)|szóst(?:a|ą|e|ych)"
     r"|siódm(?:a|ą|e|ych)|ósm(?:a|ą|e|ych)|dziewiąt(?:a|ą|e|ych)|dziesiąt(?:a|ą|e|ych)))\b"
 )
 _SPEND_PART_FRAC = (
     r"[½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉⅟]"
     r"|(?<![\d.,'’/\u2044\u2215])\d+" + _HWS + r"*[/\u2044\u2215]" + _HWS
     + r"*(?!(?:19|20)\d{2}\b)\d+(?![/\u2044\u2215]\d)"
-    r"|(?<![\d.,'’])\b0[.,]\d+(?=" + _HWS + r"+(?:z|ze|kwoty|sumy|puli|środków|budżetu|limitu)\b)"
+    r"|(?<![\d.,'’])\b0[.,]\d+(?=" + _HWS + r"+(?:z|ze|kwoty|sumy|wartości|puli|środków|budżetu|limitu)\b)"
 )
 _SPEND_PART_PCT = (
     r"(?<![\d.,'’])\b\d+(?:[.,]\d+)?" + _HWS + r"*(?:%|(?:procent\w*|proc\.)(?![A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]))"
 )
 _SPEND_PARTITIVE = re.compile(
-    r"(?:" + _SPEND_PART_WORD + r"|" + _SPEND_PART_FRAC + r"|" + _SPEND_PART_PCT + r")",
+    r"(?P<word>" + _SPEND_PART_WORD + r")|(?P<frac>" + _SPEND_PART_FRAC + r")|(?P<pct>" + _SPEND_PART_PCT + r")",
     re.I,
 )
 _SPEND_APPOS = re.compile(r"\b(?:czyli|to" + _HWS + r"+jest)\b|\b(?:tj|tzn)\.|=", re.I)
@@ -468,7 +517,11 @@ _SPEND_PART_DOC_PRE = re.compile(
     r"\b(?:nr|numer\w*|faktur\w*|umow\w*|uchwał\w*|decyzj\w*|sygn\.?|poz\.?)" + _HWS + r"*\Z",
     re.I,
 )
-_SPEND_PART_PREP_PRE = re.compile(r"\b(?:na|za|dla|do|w|we)" + _HWS + r"+\Z", re.I)
+_SPEND_PART_MOD = r"(?:[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+(?:ą|ę|ej|ego|ym|im)|[IVX]+\.?|\d+\.)"
+_SPEND_PART_PREP_PRE = re.compile(
+    r"\b(?:na|za|dla|do|w|we)" + _HWS + r"+(?:" + _SPEND_PART_MOD + _HWS + r"+){0,2}\Z",
+    re.I,
+)
 _SPEND_FROM_PRE = re.compile(
     r"\b(?:z|ze)" + _HWS + r"+(?:(?:tej|całej|ogólnej|pozostałej|łącznej)" + _HWS + r"+)?"
     r"(?:(?:kwoty|sumy|puli|środków|wartości|limitu)" + _HWS + r"+)?\Z",
@@ -483,15 +536,48 @@ _SPEND_VAT_POST = re.compile(
     r"\A" + _HWS + r"*(?:(?:podat\w*|stawk\w*)" + _HWS + r"+)?"
     r"(?:\bVAT\b|\bpodat\w*" + _HWS + r"+od" + _HWS + r"+towarów(?:" + _HWS + r"+i" + _HWS + r"+usług)?)"
 )
+_SPEND_DISC_PRE = re.compile(
+    r"\b(?:rabat\w*|upust\w*|zniż(?:k\w*|ek)|marż\w*|prowizj\w*)"
+    r"(?:" + _HWS + r"+(?:w" + _HWS + r"+wysokości|rzędu|do|o))?"
+    + _HWS + r"*(?:[:=(–—-]" + _HWS + r"*)?\Z",
+    re.I,
+)
+_SPEND_DISC_POST = re.compile(
+    r"\A" + _HWS + r"*(?:rabat\w*|upust\w*|zniż(?:k\w*|ek)|marż\w*|prowizj\w*)\b",
+    re.I,
+)
 _SPEND_PART_AFTER_PCT = re.compile(
-    r"\A" + _HWS + r"+(?:z|ze|kwoty|sumy|puli|środków|budżetu|limitu)\b",
+    r"\A" + _HWS + r"+(?:z|ze|kwoty|sumy|wartości|puli|środków|budżetu|limitu)\b",
     re.I,
 )
 _COND_MARKER = re.compile(
     r"\b(?:gdyby(?:m|ś|śmy|ście)?|(?:jeśli|jeżeli)" + _HWS + r"*by(?:m|ś|śmy|ście)?)\b",
     re.I,
 )
-_COND_PRE_BY = re.compile(r"\bby(?:m|ś|śmy|ście)?\b", re.I)
+_COND_IRREALIS_CLAUSE = re.compile(
+    r"\b(?:jakby(?:m|ś|śmy|ście)?|choćby(?:m|ś|śmy|ście)?|chociażby(?:m|ś|śmy|ście)?"
+    r"|oby(?:m|ś|śmy|ście)?|jakoby|niechby)\b",
+    re.I,
+)
+_COND_SUBJ_CLAUSE = re.compile(
+    r"\b(?:by(?:m|ś|śmy|ście)?|żeby(?:m|ś|śmy|ście)?|aby(?:m|ś|śmy|ście)?|ażeby(?:m|ś|śmy|ście)?)\b",
+    re.I,
+)
+_PL_INFINITIVE = re.compile(
+    r"\b[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]*(?:"
+    r"[aąeiyu]ć|[aąeijńuóy]ść|[aąeiyuó]źć|móc|[bp]iec|strzec|orzec|rzec|wlec|oblec|ulec|tłuc)\b",
+    re.I,
+)
+_PL_NON_INF_NOUNS = frozenset({
+    "część", "treść", "wieść", "cześć", "maść", "płeć", "sieć", "chęć", "niechęć", "pamięć", "nić",
+})
+_BUDGET_COND_BETWEEN = re.compile(
+    r"\b(?:wynosił(?:[ao]|y)?by(?:m|ś|śmy|ście)?|był(?:[ao]|y)?by(?:m|ś|śmy|ście)?"
+    r"|miał(?:[ao]|y)?by(?:m|ś|śmy|ście)?|mógłby|mogł[aoy]by"
+    r"|by(?:m|ś|śmy|ście)?" + _HWS + r"+(?:wynosi\w*|był\w*|miał\w*)"
+    r"|(?:wynosił\w*|był\w*|miał\w*)" + _HWS + r"+by(?:m|ś|śmy|ście)?)\b",
+    re.I,
+)
 _COND_ENCLITIC_BY = re.compile(r"\S" + _HWS + r"+\bby(?:m|ś|śmy|ście)?\b", re.I)
 _COND_CLAUSE_BREAK = re.compile(r"\A(?:a|ale|lecz|natomiast|zaś|więc|dlatego|stąd)\b", re.I)
 _COND_APODOSIS = re.compile(r"\b(?:[A-Za-zĄĆĘŁŃÓŚŹŻąćęłńóśźż]+by(?:m|ś|śmy|ście)?|by(?:m|ś|śmy|ście)?)\b", re.I)
@@ -529,8 +615,8 @@ NUM_TAIL = re.compile(r"(?:\d[.,'’]|(?<![\d.,'’])\d{1,3}(?:" + ZS + r"\d{3})
 # a minus right before an amount's digits, after a space, a tab, an opening bracket or quote, a colon or "=";
 # a spaced Unicode mathematical minus (\u2212) is unary only after start-of-string/line, unary punctuation, or a
 # value-introducing verb like "wynosi" (not after an operand word/digit/unit in binary subtraction)
-_UNSPACED_MINUS_PREV = _HWS_CHARS | frozenset("([:=„\"")
-_SPACED_MINUS_PREV = frozenset("\n([:=„\";,")
+_UNSPACED_MINUS_PREV = _HWS_CHARS | frozenset(",;([:=„\"{«")
+_SPACED_MINUS_PREV = frozenset("\n,;([:=„\"{«")
 _UNARY_MINUS_WORD = re.compile(r"\b(?:wynosi(?:ł[ao]?)?|wyniósł|wyniosła|równ(?:y|a|e|ą|ym)|równa\s+się)\Z", re.I)
 _BIN_MINUS_AMT_CURR = re.compile(
     r"\d" + ZS + r"?(?:zł|PLN|euro|EUR|€)(?:" + _HWS + r"*\(" + _HWS + r"*(?:netto|brutto)" + _HWS + r"*\)|"
@@ -538,9 +624,9 @@ _BIN_MINUS_AMT_CURR = re.compile(
     re.I,
 )
 MINUS_BEFORE = re.compile(
-    r"(?:[\t(\[:=„\"]|" + ZS + r")[-\u2212\u2013]\Z"
+    r"(?:[\t,;(\[:=„\"{«]|" + ZS + r")[-\u2212\u2013]\Z"
     r"|(?:^|\n)\u2212\Z"
-    r"|(?:(?:^|[\n(\[:=„\";,])" + _HWS + r"*"
+    r"|(?:(?:^|[\n,;(\[:=„\"{«])" + _HWS + r"*"
     r"|\b(?:wynosi(?:ł[ao]?)?|wyniósł|wyniosła|równ(?:y|a|e|ą|ym)|równa\s+się)" + _HWS + r"+)\u2212" + _HWS + r"+\Z",
     re.I,
 )
@@ -608,7 +694,7 @@ def _is_fraction_denom(text, pos):
         return False
     while i >= 0 and text[i].isdecimal():
         i -= 1
-    if i >= 0 and text[i] in ("-", "\u2212", "+"):
+    if i >= 0 and text[i] in ("-", "\u2212", "\u2013", "+"):
         i -= 1
     return i < 0 or text[i].isspace() or text[i] in _FRAC_PRE_OK
 
@@ -630,10 +716,48 @@ def _strip_parens(s):
     return "".join(out)
 
 
+_PURE_PAREN_MONEY = re.compile(r"\(" + _HWS + r"*" + _SUB_TAIL_MONEY + _HWS + r"*\)\Z", re.I)
+
+
+def _blank_parens(s, *, keep_money_parens=False):
+    """Replace balanced parenthesised spans with equal-length spaces in O(N) time so character offsets remain 1-to-1.
+    When keep_money_parens is True, top-level '(50 zł)' spans unwrap only '(' and ')' to spaces."""
+    if "(" not in s:
+        return s
+    n = len(s)
+    diff = [0] * (n + 1)
+    unwrapped = []
+    opens = []
+    matched = False
+    for i, ch in enumerate(s):
+        if ch == "(":
+            opens.append(i)
+        elif ch == ")" and opens:
+            start = opens.pop()
+            if keep_money_parens and not opens and i - start <= 48 and _PURE_PAREN_MONEY.match(s, start, i + 1):
+                unwrapped.append(start)
+                unwrapped.append(i)
+            else:
+                diff[start] += 1
+                diff[i + 1] -= 1
+            matched = True
+    if not matched:
+        return s
+    out = list(s)
+    cur = 0
+    for i in range(n):
+        cur += diff[i]
+        if cur > 0:
+            out[i] = " "
+    for idx in unwrapped:
+        out[idx] = " "
+    return "".join(out)
+
+
 def _has_tier_minus_before(text, pos):
-    """Whether a tier price at text[pos:] is preceded by an unspaced line/string-start minus ('-5 zł', '–5 zł',
+    """Whether a tier price at text[pos:] is preceded by an unspaced unary minus ('-5 zł', '–5 zł', ',-5 zł',
     distinct from a list bullet '- 5 zł') or a Unicode minus ('−5 zł', 'oraz − 5 zł')."""
-    if pos >= 1 and text[pos - 1] in ("-", "\u2013") and (pos == 1 or text[pos - 2] == "\n"):
+    if pos >= 1 and text[pos - 1] in ("-", "\u2013") and (pos == 1 or text[pos - 2] in "\n,;([:=„\"{«"):
         return True
     i = pos - 1
     while i >= 0 and text[i] in _HWS_CHARS:
@@ -648,18 +772,24 @@ def _has_partitive_spend(between):
     used_vat_end = 0
     for pm in _SPEND_PARTITIVE.finditer(between):
         tok = pm.group()
+        kind = pm.lastgroup
         pre = between[:pm.start()]
         post = between[pm.end():]
-        if tok.lower() == "część" and _SPEND_PART_PREP_PRE.search(pre):
+        if (kind == "word"
+                and tok.lower().startswith(("częś", "pół", "połow"))
+                and _SPEND_PART_PREP_PRE.search(pre)
+                and not _SPEND_PART_AFTER_PCT.match(post)):
             continue
-        if any(ch in tok for ch in ("/", "\u2044", "\u2215")) and _SPEND_PART_DOC_PRE.search(pre):
+        if kind == "frac" and any(ch in tok for ch in ("/", "\u2044", "\u2215")) and _SPEND_PART_DOC_PRE.search(pre):
             continue
-        if "%" in tok and not _SPEND_PART_AFTER_PCT.match(post):
+        if kind == "pct" and not _SPEND_PART_AFTER_PCT.match(post):
             vm_post = _SPEND_VAT_POST.match(post)
             if vm_post:
                 used_vat_end = pm.end() + vm_post.end()
                 continue
             if _SPEND_VAT_PRE.search(pre, used_vat_end):
+                continue
+            if _SPEND_DISC_POST.match(post) or _SPEND_DISC_PRE.search(pre):
                 continue
         last_end = pm.end()
     if last_end is None:
@@ -667,25 +797,46 @@ def _has_partitive_spend(between):
     return _SPEND_APPOS.search(between[last_end:]) is None
 
 
-def _has_cond_marker(text, lo, hi, *, pre_verb=False):
-    """Whether a counterfactual conditional marker ('gdyby', 'jeśliby', ..., or pre-verbal 'by') governs the clause
-    immediately before hi, allowing a parenthetical comma clause after the marker."""
+def _has_infinitive_coord_break(s):
+    for inf_m in _PL_INFINITIVE.finditer(s):
+        if inf_m.group().lower() in _PL_NON_INF_NOUNS:
+            continue
+        return _ADD_CONJ.search(s, inf_m.end()) is not None
+    return False
+
+
+def _has_cond_marker(text, lo, hi, *, pre_verb=False, allow_protasis=False):
+    """Whether a counterfactual/irrealis/subjunctive marker governs the clause immediately before hi."""
     seg = _strip_parens(text[lo:hi])
     hard = max(seg.rfind(";"), seg.rfind(":"))
     if hard >= 0:
         seg = seg[hard + 1:]
     last_comma = seg.rfind(",")
     tail = seg[last_comma + 1:] if last_comma >= 0 else seg
-    if _COND_MARKER.search(tail):
+    if _COND_MARKER.search(tail) or _COND_IRREALIS_CLAUSE.search(tail):
         return True
-    if (_COND_PRE_BY if pre_verb else _COND_ENCLITIC_BY).search(tail):
+    if pre_verb:
+        last_sm = None
+        for sm in _COND_SUBJ_CLAUSE.finditer(tail):
+            last_sm = sm
+        if last_sm is not None and not _has_infinitive_coord_break(tail[last_sm.end():]):
+            return True
+    elif _COND_ENCLITIC_BY.search(tail):
         return True
     if last_comma >= 0:
         last_cm = None
         for cm in _COND_MARKER.finditer(seg):
             last_cm = cm
+        if last_cm is None:
+            for cm in _COND_IRREALIS_CLAUSE.finditer(seg):
+                last_cm = cm
+                allow_protasis = False
         if last_cm is not None:
             after_cond = seg[last_cm.end():]
+            if allow_protasis:
+                clauses = after_cond.split(",")[1:]
+                if clauses and not any(_COND_CLAUSE_BREAK.match(c.strip()) for c in clauses):
+                    return True
             c1, c2 = after_cond.find(","), after_cond.rfind(",")
             if 0 <= c1 < c2 and c2 - c1 - 1 <= 80:
                 before_p = after_cond[:c1].strip()
@@ -694,7 +845,8 @@ def _has_cond_marker(text, lo, hi, *, pre_verb=False):
                 if not _COND_CLAUSE_BREAK.match(after_p):
                     if not before_p:
                         return True
-                    if (len(before_p) <= 40 and len(before_p.split()) <= 4
+                    if (_COND_MARKER.match(last_cm.group())
+                            and len(before_p) <= 40 and len(before_p.split()) <= 4
                             and not _COND_PROTASIS_VERB.search(before_p)
                             and not _COND_APODOSIS.search(paren)):
                         return True
@@ -702,6 +854,10 @@ def _has_cond_marker(text, lo, hi, *, pre_verb=False):
             last_by = None
             for bm in _COND_ENCLITIC_BY.finditer(seg):
                 last_by = bm
+            for bm in _COND_SUBJ_CLAUSE.finditer(seg):
+                if bm.group().lower().startswith(("żeby", "aby", "ażeby")):
+                    if last_by is None or bm.start() > last_by.start():
+                        last_by = bm
             if last_by is not None:
                 after_by = seg[last_by.end():]
                 c1, c2 = after_by.find(","), after_by.rfind(",")
@@ -1208,7 +1364,8 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
         # partitive/bounded before or after, is nested via "w tym", holds more than one amount, or fails to bind a
         # distinct unconsumed non-negative amount in its own clause.
         bad = (b["v"] <= 0 or "\u2212" in text[m.end():b["s"]]
-               or _has_cond_marker(text, max(sb_start, m.start() - 120), m.start())
+               or _has_cond_marker(text, max(sb_start, m.start() - 160), m.start(), allow_protasis=True)
+               or _BUDGET_COND_BETWEEN.search(text, m.end(), b["s"]) is not None
                or b_clause_free != 1 or is_delta or is_sub_budget
                or BUDGET_SCALE_AMT.search(text, b["e"], first_u_in_sb) is not None
                or _NON_PLN_AMT.search(text, m.end(), first_u_in_sb) is not None
@@ -1263,8 +1420,8 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
                         or NESTED_SPEND.search(text, u.end(), x["s"])
                         or SPEND_NON_TOTAL_PRE.search(text, u.end(), x["s"])
                         or _has_partitive_spend(text[u.end():x["s"]])
-                        or (_SPEND_FROM_PRE.search(text, u.end(), x["s"]) is not None
-                            and _has_partitive_spend(text[x["e"]:min(u_clause_end, x["e"] + 32)]))
+                        or (_SPEND_FROM_PRE.search(_strip_parens(text[u.end():x["s"]])) is not None
+                            and _has_partitive_spend(_strip_parens(text[x["e"]:u_clause_end])[:32]))
                         or SPEND_RANGE_AFTER.match(text, x["e"], min(u_clause_end, x["e"] + 24))
                         or _SPEND_REL_AFTER.match(text, x["e"], min(u_clause_end, x["e"] + 48))
                         or _SPEND_PER_UNIT_AFTER.match(text, x["e"], min(u_clause_end, x["e"] + 80))):
@@ -1296,58 +1453,86 @@ def _money(text, covered, vat_rates=None, scanned_rates=None):
     for s_idx in bad_lists:
         for _, a, _, _ in lists.pop(s_idx, ()):
             a["use"] = "op"
-    euro_x_spans = [(m.start(), m.end()) for m in EURO_X_RATE.finditer(text)] if lists else []
-    for s_idx, items in list(lists.items())[:2]:
-        s_lo = bounds[s_idx - 1] + 1 if s_idx > 0 else 0
-        s_hi = bounds[s_idx] if s_idx < len(bounds) else len(text)
-        matched_ops = {op_pos for _, _, _, op_pos in items}
-        incomplete = False
-        for op in _MUL_OP.finditer(text, s_lo, s_hi):
-            if op.start() in matched_ops or _in_spans(euro_x_spans, op.start()):
+    all_matched_ops = {op_pos for items in lists.values() for _, _, _, op_pos in items}
+    incomplete_sents = set()
+    if _MUL_OP.search(text) is not None:
+        euro_x_spans = [(m.start(), m.end()) for m in EURO_X_RATE.finditer(text)]
+        md_stars = set()
+        if "*" in text:
+            for em in _MD_EMPHASIS.finditer(text):
+                md_stars.add(em.start())
+                md_stars.add(em.end() - 1)
+        for op in _MUL_OP.finditer(text):
+            op_pos = op.start()
+            if op_pos in all_matched_ops or op_pos in md_stars or _in_spans(euro_x_spans, op_pos):
                 continue
-            pre_lo = max(s_lo, op.start() - 64)
-            if (_MUL_QTY_BEFORE.search(text, pre_lo, op.start()) is not None
-                    and _MUL_PRICE_AFTER.match(text, op.end(), min(s_hi, op.end() + 48)) is not None):
-                incomplete = True
+            s_idx = sent(op_pos)
+            s_lo = bounds[s_idx - 1] + 1 if s_idx > 0 else 0
+            s_hi = bounds[s_idx] if s_idx < len(bounds) else len(text)
+            pre_lo = max(s_lo, op_pos - 64)
+            if (_MUL_PRICE_AFTER.match(text, op.end(), min(s_hi, op.end() + 48)) is not None
+                    and _MUL_QTY_BEFORE.search(text, pre_lo, op_pos) is not None):
+                incomplete_sents.add(s_idx)
                 p = op.end()
-                while p < s_hi and text[p] in _HWS_CHARS:
+                while p < s_hi and (text[p] in _HWS_CHARS or text[p] in "(-+\u2212\u2013"):
                     p += 1
-                if p < s_hi and text[p] in ("-", "\u2212", "\u2013", "+"):
-                    p += 1
-                    while p < s_hi and text[p] in _HWS_CHARS:
-                        p += 1
                 pa = stated_at(p)
                 if pa and pa["use"] is None:
                     pa["use"] = "op"
-            elif ((pm := _MUL_PRICE_BEFORE.search(text, pre_lo, op.start())) is not None
-                    and _MUL_QTY_AFTER.match(text, op.end(), min(s_hi, op.end() + 24)) is not None):
-                incomplete = True
-                idx_p = bisect_right(starts, op.start()) - 1
+            elif (_MUL_QTY_AFTER.match(text, op.end(), min(s_hi, op.end() + 24)) is not None
+                    and (pm := _MUL_PRICE_BEFORE.search(text, pre_lo, op_pos)) is not None):
+                incomplete_sents.add(s_idx)
+                idx_p = bisect_right(starts, op_pos) - 1
                 if idx_p >= 0:
                     pa = st[idx_p]
-                    if pa["s"] <= pm.start() < pa["e"] and pa["use"] is None:
+                    if pa["e"] > pm.start() and pa["s"] < op_pos and pa["use"] is None:
                         pa["use"] = "op"
+    for s_idx, items in list(lists.items())[:2]:
+        s_lo = bounds[s_idx - 1] + 1 if s_idx > 0 else 0
+        s_hi = bounds[s_idx] if s_idx < len(bounds) else len(text)
+        incomplete = s_idx in incomplete_sents
+        last_end = items[-1][1]["e"]
+        raw_tail = text[last_end:s_hi]
+        semi = raw_tail.find(";")
+        if semi >= 0:
+            raw_tail = raw_tail[:semi]
+        sub_tail_m = _SUB_TAIL_AMT.search(_blank_parens(raw_tail, keep_money_parens=True))
+        if sub_tail_m is not None:
+            sa = stated_at(last_end + sub_tail_m.start("amt"))
+            if sa and sa["use"] is None:
+                sa["use"] = "op"
+        has_sub_tail = sub_tail_m is not None
         explicit_labs = {a["lab"] for _, a, _, _ in items if a["lab"]}
         mixed = len(explicit_labs) > 1
         labs = {a["lab"] for _, a, _, _ in items}
         lab = labs.pop() if len(labs) == 1 else None
         if len(items) == 1 and items[0][0] == 1:  # "1 szt. × P": the price is the total
-            if incomplete:
+            if incomplete or has_sub_tail:
                 items[0][1]["use"] = "op"
             else:
                 items[0][1]["use"] = "subj"
                 subjects.append((items[0][1]["v"], lab, items[0][1]))
             continue
-        alt = False
-        if len(items) > 1:
+        alt = has_sub_tail
+        if not alt and len(items) > 1:
             lead = _strip_parens(text[s_lo:items[0][2]])
             has_lead_label = _ALT_LABEL.search(lead) is not None
             alt = _ALT_INTRO.search(text, s_lo, items[0][2]) is not None
             if not alt:
                 for i in range(len(items) - 1):
-                    clean = _strip_parens(text[items[i][1]["e"]:items[i + 1][2]])
+                    gap_start = items[i][1]["e"]
+                    raw_gap = text[gap_start:items[i + 1][2]]
+                    clean = _strip_parens(raw_gap)
                     if (_ALT_CONJ.search(clean) or _ALT_SLASH.fullmatch(clean)
-                            or _SUB_OP.match(clean.strip()) or _SUB_WORD.search(clean)):
+                            or _SUB_OP.match(clean.strip()) or _SUB_DISCOUNT_TAIL.search(clean)
+                            or _SUB_WORD.search(clean)):
+                        alt = True
+                        break
+                    gm = _SUB_TAIL_AMT.search(_blank_parens(raw_gap, keep_money_parens=True))
+                    if gm is not None:
+                        sa = stated_at(gap_start + gm.start("amt"))
+                        if sa and sa["use"] is None:
+                            sa["use"] = "op"
                         alt = True
                         break
                     if has_lead_label:

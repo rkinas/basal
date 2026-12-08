@@ -417,7 +417,26 @@ def text_of(x):
     return x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
 
 
-def named_options(crit, option_keys="show"):
+def _check_option_keys(crit, name=None):
+    """Refuse non-scalar, non-finite, or JSON-colliding dict keys (fast-pathing string-only dicts)."""
+    if all(isinstance(k, str) for k in crit):
+        return
+    at = f"question {name!r}: " if name is not None else ""
+    seen = {}
+    for k in crit:
+        if k is not None and not isinstance(k, (str, int, float, bool)):
+            raise RequestError(f"{at}an option key must be a string, a finite number, a boolean or null")
+        if isinstance(k, float) and not math.isfinite(k):
+            raise RequestError(f"{at}an option key must be a string or a finite number")
+        jk = json_key(k)
+        if jk in seen:
+            first = seen[jk]
+            raise RequestError(f"{at}the option keys {json.dumps(first)} and {json.dumps(k)} are one "
+                               "key of the answer; give each option its own key")
+        seen[jk] = k
+
+
+def named_options(crit, option_keys="show", name=None):
     """{key: description} -> (keys, option texts shown to the model).
 
     option_keys="show" (default): every described option is shown as "key: description", because only the caller knows
@@ -428,10 +447,12 @@ def named_options(crit, option_keys="show"):
     question still get their key, otherwise the options could not be told apart."""
     if option_keys not in ("show", "hide"):
         raise RequestError(f'option_keys must be "show" or "hide", got {option_keys!r}')
+    _check_option_keys(crit, name=name)
     # (a key without a description as its JSON text, as the answer writes it: null, true, not Python's None, True)
     texts = [text_of(k) if v is None else text_of(v) for k, v in crit.items()]
     dup = {t for t, n in Counter(texts).items() if n > 1}  # (once: texts.count per option took 4.5 s for 32,000)
-    shown = [t if v is None or (option_keys == "hide" and t not in dup) else f"{k}: {t}"
+    shown = [t if v is None or (option_keys == "hide" and t not in dup)
+             else f"{k if isinstance(k, str) else json_key(k)}: {t}"
              for (k, v), t in zip(crit.items(), texts)]
     return list(crit), shown
 

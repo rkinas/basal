@@ -1642,3 +1642,250 @@ def test_urlutil_join_url_rejects_fragments_in_suffix():
         "http://127.0.0.1:8080/proxy/v1/models?a=1&b=2"
     )
 
+
+# ---------------------------------------------------------------------------
+# 20. MPSBackend(shared=False) EagerBackend._eager_forward MRO dispatch & parity
+# ---------------------------------------------------------------------------
+
+
+def test_mps_unshared_noncausal_gemma4_and_llama_short_and_long_match_hf(tmp_path):
+    """MPSBackend(..., shared=False) routes EagerBackend's keyword forwards (_batch, _whole) to EagerBackend._forward
+    instead of GraphBackend._forward on non-causal Gemma 4 and non-causal Llama, including > 2048 tokens."""
+    g4_dir = tmp_path / "g4_bidir_mps_unshared"
+    torch.manual_seed(17)
+    g4_cfg = Gemma4TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=16,
+        sliding_window=16,
+        layer_types=["sliding_attention", "full_attention"],
+        hidden_size_per_layer_input=0,
+        num_kv_shared_layers=0,
+        final_logit_softcapping=15.0,
+        use_bidirectional_attention="all",
+        max_position_embeddings=4096,
+        pad_token_id=0,
+        eos_token_id=1,
+    )
+    m_g4 = Gemma4ForCausalLM(g4_cfg).eval()
+    with torch.no_grad():
+        m_g4.model.embed_tokens.weight.div_(30.0)
+    g4_dir.mkdir(parents=True, exist_ok=True)
+    m_g4.save_pretrained(g4_dir)
+    _tiny_tok(g4_dir, vocab_size=64)
+
+    be_g4 = MPSBackend(str(g4_dir), dtype="float32", shared=False, device="cpu")
+    assert type(be_g4) is MPSBackend and be_g4.g4 is None and be_g4._is_noncausal() is True
+
+    short_a = [3, 7, 11, 15]  # len=4
+    short_b = [4, 8, 12, 16, 20, 24, 28]
+    long_g4 = [((i * 7) % 58) + 3 for i in range(2100)]  # > CHUNK (2048), exercises _whole
+    ans = [30, 34, 41]
+
+    ref_short_a = _hf_probs(m_g4, short_a, ans)
+    ref_short_b = _hf_probs(m_g4, short_b, ans)
+    ref_long_g4 = _hf_probs(m_g4, long_g4, ans)
+
+    got_run = be_g4.run([short_a, short_b, long_g4], [ans, ans, ans])
+    assert np.allclose(got_run[0], ref_short_a, atol=1e-5)
+    assert np.allclose(got_run[1], ref_short_b, atol=1e-5)
+    assert np.allclose(got_run[2], ref_long_g4, atol=1e-5)
+
+    got_shared = be_g4.run_shared([([short_a, short_b], [ans, ans]), ([long_g4], [ans])])
+    assert np.allclose(got_shared[0][0], ref_short_a, atol=1e-5)
+    assert np.allclose(got_shared[0][1], ref_short_b, atol=1e-5)
+    assert np.allclose(got_shared[1][0], ref_long_g4, atol=1e-5)
+
+    # Non-causal Llama (is_causal=False) also runs via MPSBackend(shared=False) on both run() and run_shared().
+    ll_nc_dir = tmp_path / "llama_nc_mps_unshared"
+    m_nc = _make_llama(ll_nc_dir, is_causal=False, max_pos=128)
+    be_nc = MPSBackend(str(ll_nc_dir), dtype="float32", shared=False, device="cpu")
+    toks_nc = [3, 9, 14, 22, 5, 18]
+    ref_nc = _hf_probs(m_nc, toks_nc, ans)
+    assert np.allclose(be_nc.run([toks_nc], [ans])[0], ref_nc, atol=1e-5)
+    assert np.allclose(be_nc.run_shared([([toks_nc], [ans])])[0][0], ref_nc, atol=1e-5)
+
+
+def test_mps_unshared_qwen35_and_sliding_window_mistral_qwen2_match_hf(tmp_path, monkeypatch):
+    """MPSBackend(..., shared=False) runs EagerBackend forwards on Qwen3.5 and sliding-window Mistral/Qwen2."""
+    import inspect
+    from transformers.models.qwen3_5 import modeling_qwen3_5 as q35_mod
+
+    for name in ("torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule", "causal_conv1d_fn",
+                 "causal_conv1d_update"):
+        if hasattr(q35_mod, name):
+            monkeypatch.setattr(q35_mod, name, inspect.unwrap(getattr(q35_mod, name)))
+
+    # 1. Tiny Qwen3.5 (hybrid linear_attention + full_attention), both batched short and > CHUNK (_chunked).
+    q35_dir = tmp_path / "tiny_qwen35_mps"
+    torch.manual_seed(0)
+    q35_cfg = Qwen3_5TextConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=3,
+        layer_types=["linear_attention", "full_attention", "linear_attention"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=16,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        max_position_embeddings=256,
+        tie_word_embeddings=False,
+        pad_token_id=0,
+        eos_token_id=1,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "partial_rotary_factor": 0.5,
+                         "mrope_section": [2, 1, 1], "mrope_interleaved": True},
+    )
+    m_q35 = Qwen3_5ForCausalLM(q35_cfg).eval()
+    q35_dir.mkdir(parents=True, exist_ok=True)
+    m_q35.save_pretrained(q35_dir)
+    _tiny_tok(q35_dir, vocab_size=64)
+
+    be_q35 = MPSBackend(str(q35_dir), dtype="float32", shared=False, device="cpu")
+    assert type(be_q35) is MPSBackend
+    p1, p2, p_long = [3, 5, 7, 9], [4, 6, 8, 10, 12, 14], [((i * 5) % 55) + 3 for i in range(25)]
+    ans = [40, 41, 42]
+    ref_q35 = [_hf_probs(m_q35, p, ans) for p in (p1, p2, p_long)]
+    got_q35 = be_q35.run([p1, p2, p_long], [ans, ans, ans])
+    for got, ref in zip(got_q35, ref_q35):
+        assert np.allclose(got, ref, atol=1e-5)
+    got_q35_sh = be_q35.run_shared([([p1, p2], [ans, ans]), ([p_long], [ans])])
+    assert np.allclose(got_q35_sh[0][0], ref_q35[0], atol=1e-5)
+    assert np.allclose(got_q35_sh[0][1], ref_q35[1], atol=1e-5)
+    assert np.allclose(got_q35_sh[1][0], ref_q35[2], atol=1e-5)
+    # Also exercise Qwen3.5 _chunked DynamicCache continuation on MPSBackend(shared=False).
+    monkeypatch.setattr(be_q35, "CHUNK", 8)
+    assert np.allclose(be_q35.run([p_long], [ans])[0], ref_q35[2], atol=1e-5)
+    assert np.allclose(be_q35.run_shared([([p_long], [ans])])[0][0], ref_q35[2], atol=1e-5)
+
+    # 2. Sliding-window Mistral and Qwen2 (sliding_window=3).
+    m_dir = tmp_path / "mistral_sw3_mps"
+    torch.manual_seed(74)
+    mc = MistralConfig(
+        vocab_size=64, hidden_size=32, intermediate_size=64, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8, sliding_window=3,
+        max_position_embeddings=128, tie_word_embeddings=False, pad_token_id=0, eos_token_id=1,
+    )
+    m_mis = MistralForCausalLM(mc).eval()
+    m_dir.mkdir(parents=True, exist_ok=True)
+    m_mis.save_pretrained(m_dir)
+    _tiny_tok(m_dir, vocab_size=64)
+
+    q2_dir = tmp_path / "qwen2_sw3_mps"
+    m_q2 = _make_qwen(Qwen2ForCausalLM, Qwen2Config, q2_dir, use_sliding_window=True, sliding_window=3,
+                      max_window_layers=0)
+
+    sw_short = [3, 8, 13, 18]
+    sw_mid = [3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 33, 36]
+    for d, ref_model in ((m_dir, m_mis), (q2_dir, m_q2)):
+        be_sw = MPSBackend(str(d), dtype="float32", shared=False, device="cpu")
+        r_short = _hf_probs(ref_model, sw_short, ans)
+        r_mid = _hf_probs(ref_model, sw_mid, ans)
+        got = be_sw.run([sw_short, sw_mid], [ans, ans])
+        assert np.allclose(got[0], r_short, atol=1e-5)
+        assert np.allclose(got[1], r_mid, atol=1e-5)
+        got_sh = be_sw.run_shared([([sw_short, sw_mid], [ans, ans])])
+        assert np.allclose(got_sh[0][0], r_short, atol=1e-5)
+        assert np.allclose(got_sh[0][1], r_mid, atol=1e-5)
+
+
+def test_mps_causal_llama_unshared_and_shared_including_over_3072_long_match_hf(tmp_path):
+    """Causal Llama matches HF on both MPSBackend(shared=False) (including > 2048 _chunked) and MPSBackend(shared=True)
+    (including > 3072 tokens exercising GraphBackend._long -> GraphBackend._forward and _tree_cache)."""
+    ll_dir = tmp_path / "llama_causal_mps"
+    m_ll = _make_llama(ll_dir, max_pos=4096)
+
+    short_1 = [3, 7, 11, 19]
+    short_2 = [3, 7, 11, 23, 29]
+    long_root = [((i * 11) % 57) + 3 for i in range(3100)]  # > LENS[-1] (3072) and > CHUNK (2048)
+    long_single = long_root + [17, 21]
+    long_branch_a = long_root + [17, 21, 25]
+    long_branch_b = long_root + [17, 31, 35]
+    ans = [11, 22, 33]
+
+    ref_s1 = _hf_probs(m_ll, short_1, ans)
+    ref_s2 = _hf_probs(m_ll, short_2, ans)
+    ref_ls = _hf_probs(m_ll, long_single, ans)
+    ref_ba = _hf_probs(m_ll, long_branch_a, ans)
+    ref_bb = _hf_probs(m_ll, long_branch_b, ans)
+
+    # 1. MPSBackend(shared=False): exercises EagerBackend._batch and EagerBackend._chunked (> 2048).
+    be_unshared = MPSBackend(str(ll_dir), dtype="float32", shared=False, device="cpu")
+    got_u_run = be_unshared.run([short_1, short_2, long_single], [ans, ans, ans])
+    assert np.allclose(got_u_run[0], ref_s1, atol=1e-5)
+    assert np.allclose(got_u_run[1], ref_s2, atol=1e-5)
+    assert np.allclose(got_u_run[2], ref_ls, atol=1e-5)
+
+    got_u_sh = be_unshared.run_shared([([short_1, short_2], [ans, ans]), ([long_branch_a, long_branch_b], [ans, ans])])
+    assert np.allclose(got_u_sh[0][0], ref_s1, atol=1e-5)
+    assert np.allclose(got_u_sh[0][1], ref_s2, atol=1e-5)
+    assert np.allclose(got_u_sh[1][0], ref_ba, atol=1e-5)
+    assert np.allclose(got_u_sh[1][1], ref_bb, atol=1e-5)
+
+    # 2. MPSBackend(shared=True): exercises _forward_masked (<= 3072) and _long (> 3072 single + branched).
+    be_shared = MPSBackend(str(ll_dir), dtype="float32", shared=True, device="cpu")
+    got_s_run = be_shared.run([short_1, long_single], [ans, ans])
+    assert np.allclose(got_s_run[0], ref_s1, atol=1e-5)
+    assert np.allclose(got_s_run[1], ref_ls, atol=1e-5)
+
+    got_s_sh = be_shared.run_shared([
+        ([short_1, short_2], [ans, ans]),
+        ([long_single], [ans]),
+        ([long_branch_a, long_branch_b], [ans, ans]),
+    ])
+    assert np.allclose(got_s_sh[0][0], ref_s1, atol=1e-5)
+    assert np.allclose(got_s_sh[0][1], ref_s2, atol=1e-5)
+    assert np.allclose(got_s_sh[1][0], ref_ls, atol=1e-5)
+    assert np.allclose(got_s_sh[2][0], ref_ba, atol=1e-5)
+    assert np.allclose(got_s_sh[2][1], ref_bb, atol=1e-5)
+
+
+def test_eager_forward_honors_instance_monkeypatch_and_subclass_override():
+    """_eager_forward honors instance __dict__['_forward'], plain EagerBackend subclass overrides, and routes
+    MPSBackend to EagerBackend._forward (including run_media)."""
+    # 1. Instance monkeypatch on MPSBackend (e.g. run_media / tests assigning be._forward = spy).
+    seen = []
+    mps_be = MPSBackend.__new__(MPSBackend)
+    mps_be.lock, mps_be.media_lock = threading.Lock(), threading.Lock()
+    mps_be.tok = SimpleNamespace(apply_chat_template=lambda msgs, **_: "prompt", pad_token_id=0)
+    mps_be.prefill, mps_be.g4, mps_be.dev = "", None, torch.device("cpu")
+    mps_be.model = SimpleNamespace(dtype=torch.float32, config=SimpleNamespace())
+    mps_be._head_in = torch.zeros(1, 1, 4)
+    mps_be._codes = lambda h, lids: [[0.25, 0.75]]
+    mps_be._mps_release = lambda: None
+
+    # Without instance override, type(mps_be)._forward is GraphBackend._forward, so _eager_forward calls EagerBackend._forward.
+    mps_be.sdpa_kernels = None
+    mps_be._is_gemma4_cuda = False
+    mps_be.model = lambda **kw: seen.append(("model", sorted(kw))) or SimpleNamespace(past_key_values=None)
+    mps_be.model.dtype = torch.float32
+    mps_be.model.config = SimpleNamespace()
+    mps_be.proc = lambda **_: {"input_ids": torch.tensor([[5, 6]])}
+    out = mps_be.run_media([[{"role": "user", "content": "hi"}]], [[1, 2]], None, None, 0)
+    assert out == [([0.25, 0.75], 2, 0)]
+    assert seen == [("model", ["input_ids", "logits_to_keep"])]
+
+    # With instance override be._forward = spy, _eager_forward calls spy.
+    mps_be._forward = lambda **kw: seen.append(("spy", sorted(kw)))
+    mps_be.run_media([[{"role": "user", "content": "hi"}]], [[1, 2]], None, None, 0)
+    assert seen[-1] == ("spy", ["input_ids", "logits_to_keep"])
+
+    # 2. Plain EagerBackend subclass overriding _forward is called by _eager_forward.
+    class CustomEager(EagerBackend):
+        def _forward(self, **kw):
+            seen.append(("sub", sorted(kw)))
+            return "sub_ok"
+
+    sub = CustomEager.__new__(CustomEager)
+    assert sub._eager_forward(input_ids=None) == "sub_ok"
+    assert seen[-1] == ("sub", ["input_ids"])
+
+

@@ -206,11 +206,17 @@ def _type(s):
     return t
 
 
+def _is_null_alt(a):
+    return isinstance(a, dict) and a.get("type") == "null" and "const" not in a and "enum" not in a
+
+
 def _consts(s):
     for key in ("oneOf", "anyOf"):
         alts = s.get(key)
-        if isinstance(alts, list) and alts and all(isinstance(a, dict) and "const" in a for a in alts):
-            return [(a["const"], a.get("description") or a.get("title")) for a in alts if a["const"] is not None]
+        if isinstance(alts, list) and alts and all(
+                isinstance(a, dict) and ("const" in a or _is_null_alt(a)) for a in alts):
+            return [(a["const"], a.get("description") or a.get("title"))
+                    for a in alts if "const" in a and a["const"] is not None]
     if "enum" in s:  # ([] when it has no value: _leaves refuses it)
         return [(v, None) for v in s["enum"] if v is not None] if isinstance(s["enum"], list) else []
     return None
@@ -264,9 +270,10 @@ def _leaves(schema, keys=()):
         yield path, keys, "boolean", schema
     elif t == "array":
         _parse_max_items(schema, path)
-        items = schema.get("items") or {}
-        if not isinstance(items, dict):
+        raw_items = schema.get("items")
+        if raw_items is not None and not isinstance(raw_items, dict):
             raise ValueError(f"extract: field {path!r}: an array's items must be one schema (an object)")
+        items = {} if raw_items is None else raw_items
         if _consts(items):
             enum_keys([v for v, _ in _consts(items)], path)
             yield path, keys, "enum_list", schema
@@ -303,7 +310,10 @@ def item_fields(spec, path=""):
     """The fields of one item of a list field -> [(path in the item, kind, spec)]: an object's fields (enum, boolean,
     string, number, integer; nested objects), or [("", kind, items)] for items that are one value. Arrays inside an
     item are refused."""
-    items = spec.get("items") or {}
+    raw_items = spec.get("items")
+    if raw_items is not None and not isinstance(raw_items, dict):
+        raise ValueError(f"extract: field {path!r}: an array's items must be one schema (an object)")
+    items = {} if raw_items is None else raw_items
     obj = _type(items) == "object" or "properties" in items
     if obj and not items.get("properties"):
         raise ValueError(f"extract: field {path!r}: its items are objects without properties")
@@ -410,7 +420,9 @@ def second_round(out, body, plans, max_options=255):
         return None
     # (the request's think too: a think server reads the span decisions of a request that thinks, never of one that
     # does not, "think": "off"; and its early_exit: a fast-exit server reads them at the request's policy, as round 1)
-    return {k: v for k, v in body.items() if k in ("state", "lang", "facts", "think", "early_exit")} | {"questions": qs}
+    return {k: v for k, v in body.items()
+            if k in ("state", "lang", "facts", "think", "early_exit", "media", "images", "detail")
+            and not (k == "images" and body.get("media") is not None)} | {"questions": qs}
 
 
 def span_question(p, path, spec, state, line, max_options=255):
@@ -560,16 +572,13 @@ NUM = re.compile(
     r"(?:\d|[.,'’ \u00a0\u1680\u2000-\u200a\u202f\u205f\u3000](?=\d))*"
 )
 GROUPED_INTEGER = re.compile(r"\d{1,3}([.,'’ ])\d{3}(?:\1\d{3})*")
-_LEADING_SIGN = re.compile(r"([-+\u2212\u2013])(" + _HWS + r"*)\Z")
-_LEADING_SIGN_CURR = re.compile(r"([-+\u2212\u2013])(" + _HWS + r"*)(?:[$€£¥]" + _HWS + r"*)?\Z")
 _VULGAR_FRAC = frozenset("½⅓⅔¼¾⅕⅖⅗⅘⅙⅚⅛⅜⅝⅞⅐⅑⅒↉⅟")
 _SUPER_DIGITS = "\u00b2\u00b3\u00b9\u2070\u2074\u2075\u2076\u2077\u2078\u2079"
 _SUB_DIGITS = "\u2080\u2081\u2082\u2083\u2084\u2085\u2086\u2087\u2088\u2089"
-_SUPER_OR_FRAC_SLASH = "\u2044\u2215\u207a\u207b" + _SUPER_DIGITS + _SUB_DIGITS
-_INVIS_CF = "\u200b\u200c\u200d\u2060\ufeff"
-_SUPER_SUB_FRAC = re.compile(
-    r"[" + _SUPER_DIGITS + r"]+" + _HWS + r"*[/\u2044\u2215]" + _HWS + r"*[" + _SUB_DIGITS + r"]+"
-)
+_SUPER_SUB_SIGNS = "\u207a\u207b\u208a\u208b"
+_SUPER_OR_FRAC_SLASH = "\u2044\u2215" + _SUPER_SUB_SIGNS + _SUPER_DIGITS + _SUB_DIGITS
+_SUPER_SUB_DIGITS_SET = frozenset(_SUPER_DIGITS + _SUB_DIGITS)
+_SUPER_SUB_RUN_SET = frozenset(_SUPER_DIGITS + _SUB_DIGITS + _SUPER_SUB_SIGNS)
 _SCALE_AFTER = re.compile(
     _HWS + r"*(?:"
     r"(?i:tys(?:\.(?!\w))?|tysią\w*|tysię\w*|mln(?:\.(?!\w))?|milion\w*|mld(?:\.(?!\w))?|miliard\w*"
@@ -580,12 +589,32 @@ _SCALE_AFTER = re.compile(
 )
 
 
+def _is_cf(ch):
+    return not ch.isascii() and unicodedata.category(ch) == "Cf"
+
+
+def _strip_hws_cf(s):
+    """Strip trailing horizontal whitespace and Unicode Cf format characters -> (stripped, had_cf)."""
+    i = len(s)
+    had_cf = False
+    while i > 0:
+        ch = s[i - 1]
+        if ch in _HWS_CHARS:
+            i -= 1
+        elif not ch.isascii() and unicodedata.category(ch) == "Cf":
+            had_cf = True
+            i -= 1
+        else:
+            break
+    return s[:i], had_cf
+
+
 def _is_postfix_curr(text):
     """Whether `text` (rstripped of horizontal whitespace) ends with a postfix currency symbol (preceded, ignoring
     horizontal whitespace, by a digit, e.g. '10$' or '100 €') rather than a prefix currency ('Total: $-500')."""
     if not text or text[-1] not in _CURR_SYMBOLS:
         return False
-    prev = text[:-1].rstrip(_HWS_CHARS)
+    prev, _ = _strip_hws_cf(text[:-1])
     return bool(prev) and prev[-1].isdigit()
 
 
@@ -602,31 +631,50 @@ def _with_leading_sign(state, s0, txt):
     and ranges ("10 - 5", "18° - 22°", "1 000 zł − 200 zł"), hyphenated codes ("FV-500"), and list bullets ("- 5")."""
     if not txt:
         return txt
-    line_start = state.rfind("\n", 0, s0) + 1
-    if len(txt) >= 2 and txt[0] in ("-", "\u2013", "\u2212") and txt[1] in _HWS_CHARS:
-        before = state[line_start:s0].rstrip(_HWS_CHARS)
-        if txt[0] == "\u2212":
-            if _blocks_sign(before):
-                return txt[1:].lstrip(_HWS_CHARS)
-            return txt
-        if before and not _blocks_sign(before):
-            return "-" + txt[1:].lstrip(_HWS_CHARS)
+    cf_i = 0
+    if _is_cf(txt[0]):
+        cf_i = 1
+        while cf_i < len(txt) and (_is_cf(txt[cf_i]) or txt[cf_i] in _HWS_CHARS):
+            cf_i += 1
+    txt_clean = txt[cf_i:]
+    if not txt_clean:
         return txt
-    if not (txt[0].isdecimal() or txt[0] in ".,$€£¥"):
+    line_start = state.rfind("\n", 0, s0) + 1
+    if len(txt_clean) >= 2 and txt_clean[0] in ("-", "\u2013", "\u2212") and txt_clean[1] in _HWS_CHARS:
+        before, _ = _strip_hws_cf(state[line_start:s0])
+        if txt_clean[0] == "\u2212":
+            if _blocks_sign(before):
+                return txt_clean[1:].lstrip(_HWS_CHARS)
+            return txt_clean
+        if before and not _blocks_sign(before):
+            return "-" + txt_clean[1:].lstrip(_HWS_CHARS)
+        return txt
+    if not (txt_clean[0].isdecimal() or txt_clean[0] in ".,$€£¥"):
         return txt
     pre = state[line_start:s0]
-    m = (_LEADING_SIGN if txt[0] in _CURR_SYMBOLS else _LEADING_SIGN_CURR).search(pre)
-    if not m:
+    p1, had_cf = _strip_hws_cf(pre)
+    if txt_clean[0] not in _CURR_SYMBOLS and p1 and p1[-1] in _CURR_SYMBOLS:
+        p1, cf2 = _strip_hws_cf(p1[:-1])
+        had_cf = had_cf or cf2
+    if not p1 or p1[-1] not in "-+\u2212\u2013\u00b1\u2213":
         return txt
-    ch, ws = m.group(1), m.group(2)
-    before = pre[:m.start()].rstrip(_HWS_CHARS)
+    sign_pos = len(p1) - 1
+    ch = p1[sign_pos]
+    ws = any(c in _HWS_CHARS for c in pre[sign_pos + 1:])
+    before, _ = _strip_hws_cf(pre[:sign_pos])
     if ws:
         if not before and ch in ("-", "\u2013"):
             return txt
         if _blocks_sign(before):
             return txt
-    elif m.start() > 0 and _blocks_sign(pre[:m.start()]):
-        return txt
+    elif sign_pos > 0:
+        j = sign_pos
+        while j > 0 and _is_cf(pre[j - 1]):
+            j -= 1
+        if _blocks_sign(pre[:j]):
+            return txt
+    if ch in "\u00b1\u2213" or had_cf or cf_i > 0:
+        return pre[sign_pos:] + txt
     return ("+" if ch == "+" else "-") + txt
 
 
@@ -643,9 +691,28 @@ def _has_vulgar_fraction(text):
         return False
     return any(
         ch in _VULGAR_FRAC
-        or (not ch.isascii() and unicodedata.category(ch) == "No" and 0 < unicodedata.numeric(ch, 0) < 1)
+        or (not ch.isascii() and ch not in _SUPER_SUB_DIGITS_SET
+            and unicodedata.category(ch) == "No" and unicodedata.numeric(ch, 0) % 1 != 0)
         for ch in text
     )
+
+
+def _has_standalone_super_sub(text):
+    """Linear O(N) check for any superscript/subscript digit run not attached to a preceding letter (unit/formula)."""
+    if text.isascii():
+        return False
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] in _SUPER_SUB_RUN_SET:
+            attached = i > 0 and text[i - 1].isalpha()
+            while i < n and text[i] in _SUPER_SUB_RUN_SET:
+                if not attached and text[i] in _SUPER_SUB_DIGITS_SET:
+                    return True
+                i += 1
+        else:
+            i += 1
+    return False
 
 
 def parse_number(text, integer=False, lang=None):
@@ -655,28 +722,24 @@ def parse_number(text, integer=False, lang=None):
     match = next(matches, None)
     if match is None or next(matches, None) is not None:
         return None
-    if _has_vulgar_fraction(text) or (not text.isascii() and _SUPER_SUB_FRAC.search(text)):
+    if _has_standalone_super_sub(text) or _has_vulgar_fraction(text):
         return None
     if match.start() > 0 and (text[match.start() - 1].isalnum() or text[match.start() - 1] == "_"):
         return None
     pre_num = text[:match.start()].rstrip(_HWS_CHARS)
-    had_cf = False
-    pre_cf = pre_num.rstrip(_INVIS_CF)
-    if pre_cf != pre_num:
-        had_cf = True
-        pre_num = pre_cf.rstrip(_HWS_CHARS)
-    if pre_num and pre_num[-1] in _CURR_SYMBOLS:
-        pre_num = pre_num[:-1].rstrip(_HWS_CHARS)
-        pre_cf = pre_num.rstrip(_INVIS_CF)
-        if pre_cf != pre_num:
-            had_cf = True
-            pre_num = pre_cf.rstrip(_HWS_CHARS)
-    else:
-        pre_cf = pre_num
-    if ((pre_cf and (pre_cf[-1] in "\u00b1\u2213\u2212" or (had_cf and pre_cf[-1] in "-\u2013")))
+    pre_cf, had_cf = _strip_hws_cf(pre_num)
+    if pre_cf and pre_cf[-1] in _CURR_SYMBOLS:
+        pre_num = pre_cf[:-1].rstrip(_HWS_CHARS)
+        pre_cf, cf2 = _strip_hws_cf(pre_num)
+        had_cf = had_cf or cf2
+    if ((pre_cf and (pre_cf[-1] in "\u00b1\u2213\u2212" or (had_cf and pre_cf[-1] in "-+\u2013")))
+            or (had_cf and pre_cf and pre_cf[-1] in ".,"
+                and not any(c in _HWS_CHARS for c in text[len(pre_cf):match.start()]))
             or (match.start() > 0 and text[match.start() - 1] in _SUPER_OR_FRAC_SLASH)
-            or (pre_num and pre_num[-1] in "\u2044\u2215")
-            or (pre_num and pre_num[-1] == "/" and pre_num[:-1].rstrip(_HWS_CHARS)[-1:] in _SUPER_DIGITS)):
+            or (pre_cf and pre_cf[-1] in "\u2044\u2215")
+            or (pre_cf and pre_cf[-1] in _SUPER_SUB_SIGNS and (len(pre_cf) < 2 or not pre_cf[-2].isalpha()))
+            or (pre_cf and pre_cf[-1] == "/"
+                and bool(s_pre := _strip_hws_cf(pre_cf[:-1])[0]) and s_pre[-1] in _SUPER_DIGITS)):
         return None
     after = text[match.end():]
     after_ws = after.lstrip(_HWS_CHARS)
@@ -692,7 +755,7 @@ def parse_number(text, integer=False, lang=None):
         ch, rest = raw[0], raw[1:]
         spaced = rest[:1] in " \t"
         line_start = text.rfind("\n", 0, match.start()) + 1
-        before = text[line_start:match.start()].rstrip(_HWS_CHARS)
+        before, _ = _strip_hws_cf(text[line_start:match.start()])
         # a spaced ASCII/en-dash at line start ("- 5 sztuk") or after a word ("Cena – 500 zł") is not a unary sign
         if spaced and ((not before and ch in ("-", "\u2013")) or (
                 before and (before[-1].isdigit() or before[-1] in _SIGN_AFTER_SKIP or _is_postfix_curr(before)
@@ -856,7 +919,11 @@ def expand(body, max_options=255):
             plans[name] = dict(type=t, spans=spans, unit=unit, keep_ratio=keep_ratio, threshold=thr,
                                min_keep=min_keep)
         elif t == "extract":
-            fields, regions, lists = list(leaves(q.get("schema") or {})), None, {}
+            raw_schema = q.get("schema")
+            if raw_schema is not None and not isinstance(raw_schema, dict):
+                raise ValueError("extract: schema at 'root' must be an object")
+            schema = {} if raw_schema is None else raw_schema
+            fields, regions, lists = list(leaves(schema)), None, {}
             pre = (str(q["instructions"]) + "\n") if q.get("instructions") else ""
             for fi, (path, kind, spec) in enumerate(fields):
                 f = _field_text(path, spec)
@@ -914,7 +981,7 @@ def expand(body, max_options=255):
                     sub[f"f{SEP}{path}"] = {"type": "choice", "criteria": crit, "option_keys": "hide",
                                             "instructions": pre + w["line"].format(field=f)}
             plans[name] = dict(type=t, fields=fields, lang=lang, pre=pre, regions=regions, risks=_risks(q, name),
-                               keys=field_keys(q.get("schema") or {}))
+                               keys=field_keys(schema))
             if regions and any(len(" ".join(text[a:b].split())) > 400 for a, b in regions):
                 plans[name]["partial_candidates"] = True
             if lists:  # (the most decisions their items can take in the second round: counted before the run)

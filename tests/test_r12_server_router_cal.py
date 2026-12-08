@@ -1973,3 +1973,544 @@ def test_calibrate_http_context_and_verify_check_status_and_nonfinite_json(monke
     monkeypatch.setattr(httpx, "get", fake_get_ok)
     with pytest.raises(SystemExit, match="could not re-verify the server after collection"):
         calibrate._verify_http_unchanged(c_nan, a)
+
+
+# -- 19. Adapter-owned prefix calibration validation and base-model fallback -------------------------------------------
+
+
+def test_adapter_owned_prefix_calibration_validation_and_base_fallback(tmp_path, monkeypatch):
+    """Under --adapter, an adapter-owned CALIBRATION.<prefix_layout>.json is validated symmetrically to
+    CALIBRATION.json (base model/weights, adapter identity, orders, layout, engine, VarLoop), while
+    falling back to the base model's CALIBRATION.<prefix_layout>.json strips thresholds cleanly."""
+    from basal import adapter as adapter_mod
+    from tests.test_adapter import deltas, write_adapter
+
+    md = _make_dual_dir(tmp_path, "dual_ad_base")
+    cid = server_mod.model_content_id(md, "eager")
+    base_canon = {
+        "prompt": 2,
+        "temperature_per_prim": {"noul": 1.15},
+        "thresholds": {"0.05": {"confidence": 0.7, "per_type": {"noul": {"confidence": 0.7}}}},
+        "conformal": {"levels": {"0.9": {"per_type": {"noul": {"p_min": 0.2}}}}},
+        "fitted_on": {"model": str(md), "model_content": cid, "orders": 1},
+    }
+    base_hdr = {
+        "prompt": 2,
+        "temperature_per_prim": {"noul": 1.25},
+        "thresholds": {"0.05": {"confidence": 0.72, "per_type": {"noul": {"confidence": 0.72}}}},
+        "conformal": {"levels": {"0.9": {"per_type": {"noul": {"p_min": 0.15}}}}},
+        "fitted_on": {"model": str(md), "model_content": cid, "orders": 1, "layout": "header"},
+    }
+    (md / "CALIBRATION.json").write_text(json.dumps(base_canon), encoding="utf-8")
+    (md / "CALIBRATION.header.json").write_text(json.dumps(base_hdr), encoding="utf-8")
+
+    ad = write_adapter(tmp_path / "edu", "mlx", deltas())
+    ident = adapter_mod.identity(ad)
+
+    monkeypatch.setattr(server_mod, "EagerBackend", Kept)
+    monkeypatch.setattr(server_mod, "resolve", lambda m, *_, **__: Path(m))
+
+    # 19a. No adapter-owned CALIBRATION.header.json -> falls back to base model's temperatures only, even under --strict-calibration
+    for dr_mode in ("auto", "prefix"):
+        srv_fb = server_mod.Server(server_mod.parser().parse_args([
+            "--mode", "eager", "--model", str(md), "--adapter", str(ad),
+            "--dual-reading", dr_mode, "--strict-calibration",
+        ]))
+        assert srv_fb.cal_prefix_file == md / "CALIBRATION.header.json"
+        assert srv_fb.cal_prefix_mismatch is None and srv_fb.cal_prefix_foreign is None
+        assert "thresholds" not in srv_fb.cal_prefix and "conformal" not in srv_fb.cal_prefix
+        assert srv_fb.cal_prefix["temperature_per_prim"] == {"noul": 1.25}
+        assert "belongs to the base model" in srv_fb.cal_prefix_unvalidated
+        assert server_mod.calibration_warning_of(srv_fb) is None
+        assert not server_mod.models_entry(srv_fb, "eager").get("certified")
+        caps_fb = server_mod.capabilities_payload(srv_fb, "eager")
+        assert caps_fb["request"]["coverage"] == [] and caps_fb["request"]["max_error"] == []
+
+    # 19b. Valid adapter-owned CALIBRATION.json + CALIBRATION.header.json passes --strict-calibration and advertises certified thresholds
+    valid_ad_canon = {
+        "prompt": 2,
+        "temperature_per_prim": {"noul": 1.3},
+        "thresholds": {"0.05": {"confidence": 0.68, "per_type": {"noul": {"confidence": 0.68}}}},
+        "conformal": {"levels": {"0.9": {"per_type": {"noul": {"p_min": 0.18}}}}},
+        "fitted_on": {"model": str(md), "model_content": cid, "adapter": ident, "orders": 1},
+    }
+    valid_ad_hdr = {
+        "prompt": 2,
+        "temperature_per_prim": {"noul": 1.4},
+        "thresholds": {"0.05": {"confidence": 0.74, "per_type": {"noul": {"confidence": 0.74}}}},
+        "conformal": {"levels": {"0.95": {"per_type": {"noul": {"p_min": 0.12}}}}},
+        "fitted_on": {"model": str(md), "model_content": cid, "adapter": ident, "orders": 1, "layout": "header"},
+    }
+    (ad / "CALIBRATION.json").write_text(json.dumps(valid_ad_canon), encoding="utf-8")
+    (ad / "CALIBRATION.header.json").write_text(json.dumps(valid_ad_hdr), encoding="utf-8")
+
+    srv_ok = server_mod.Server(server_mod.parser().parse_args([
+        "--mode", "eager", "--model", str(md), "--adapter", str(ad),
+        "--dual-reading", "prefix", "--strict-calibration",
+    ]))
+    assert srv_ok.cal_prefix_mismatch is None and srv_ok.cal_prefix_unvalidated is None
+    assert "thresholds" in srv_ok.cal_prefix
+    assert server_mod.calibration_warning_of(srv_ok) is None
+    assert server_mod.models_entry(srv_ok, "eager")["certified"] == {"0.05": {"noul": 0.74}}
+    caps_ok = server_mod.capabilities_payload(srv_ok, "eager")
+    assert caps_ok["request"]["coverage"] == [0.95] and caps_ok["request"]["max_error"] == [0.05]
+
+    # 19c. Mismatched adapter-owned CALIBRATION.header.json: refused under --strict-calibration;
+    # without --strict-calibration, strips thresholds, surfaces calibration_warning, and suppresses certified/capabilities
+    bad_cases = [
+        ("wrong_adapter", {
+            **valid_ad_hdr,
+            "fitted_on": {**valid_ad_hdr["fitted_on"], "adapter": "other@000000000000"},
+        }, "other@000000000000"),
+        ("unrecorded_binding", {
+            "prompt": 2,
+            "layout": "header",
+            "temperature_per_prim": {"noul": 1.4},
+            "thresholds": valid_ad_hdr["thresholds"],
+        }, "no verified calibration content binding"),
+        ("missing_adapter", {
+            **valid_ad_hdr,
+            "fitted_on": {k: v for k, v in valid_ad_hdr["fitted_on"].items() if k != "adapter"},
+        }, "adapter none"),
+        ("wrong_weights", {
+            **valid_ad_hdr,
+            "fitted_on": {**valid_ad_hdr["fitted_on"], "model": "/tmp/secret_dir/other_base", "model_content": "deadbeef" * 2},
+        }, "other_base"),
+        ("wrong_engine", {
+            **valid_ad_hdr,
+            "engine": "fp8",
+        }, "fp8 engine"),
+        ("wrong_orders", {
+            **valid_ad_hdr,
+            "fitted_on": {**valid_ad_hdr["fitted_on"], "orders": 2},
+        }, "2 option order"),
+        ("wrong_layout", {
+            **valid_ad_hdr,
+            "fitted_on": {k: v for k, v in valid_ad_hdr["fitted_on"].items() if k != "layout"},
+        }, "canonical layout"),
+    ]
+    for label, bad_hdr, expected_msg in bad_cases:
+        (ad / "CALIBRATION.header.json").write_text(json.dumps(bad_hdr), encoding="utf-8")
+        for dr_mode in ("auto", "prefix"):
+            with pytest.raises(SystemExit, match=r"--strict-calibration"):
+                server_mod.Server(server_mod.parser().parse_args([
+                    "--mode", "eager", "--model", str(md), "--adapter", str(ad),
+                    "--dual-reading", dr_mode, "--strict-calibration",
+                ]))
+            srv_bad = server_mod.Server(server_mod.parser().parse_args([
+                "--mode", "eager", "--model", str(md), "--adapter", str(ad), "--dual-reading", dr_mode,
+            ]))
+            assert srv_bad.cal_prefix_mismatch and expected_msg in srv_bad.cal_prefix_mismatch, label
+            assert srv_bad.cal_prefix_unvalidated, label
+            assert "thresholds" not in srv_bad.cal_prefix and "conformal" not in srv_bad.cal_prefix, label
+            warn = server_mod.calibration_warning_of(srv_bad)
+            assert warn and expected_msg in warn and "/tmp/secret_dir" not in warn, label
+            me_bad = server_mod.models_entry(srv_bad, "eager")
+            assert me_bad["calibration_warning"] == warn, label
+            assert not me_bad.get("certified"), label
+            caps_bad = server_mod.capabilities_payload(srv_bad, "eager")
+            assert caps_bad["request"]["coverage"] == [] and caps_bad["request"]["max_error"] == [], label
+
+    # 19d. VarLoop mismatch and unrecorded VarLoop under --strict-calibration on adapter-owned CALIBRATION.header.json
+    class StubVarLoop(Kept):
+        def varloop_resolved(self):
+            return {
+                "varloop_passes": 3, "varloop_exit_tau": None,
+                "varloop_contrast_omega": None, "varloop_options": None,
+            }
+
+    monkeypatch.setattr(server_mod, "EagerBackend", StubVarLoop)
+    (ad / "CALIBRATION.json").write_text(json.dumps({
+        **valid_ad_canon,
+        "fitted_on": {**valid_ad_canon["fitted_on"], "varloop_passes": 3, "varloop_exit_tau": None},
+    }), encoding="utf-8")
+
+    # Wrong varloop_passes -> warns & strips thresholds normally, refuses under --strict-calibration
+    (ad / "CALIBRATION.header.json").write_text(json.dumps({
+        **valid_ad_hdr,
+        "fitted_on": {**valid_ad_hdr["fitted_on"], "varloop_passes": 2, "varloop_exit_tau": None},
+    }), encoding="utf-8")
+    srv_vl_bad = server_mod.Server(server_mod.parser().parse_args([
+        "--mode", "eager", "--model", str(md), "--adapter", str(ad), "--dual-reading", "prefix",
+    ]))
+    assert srv_vl_bad.cal_prefix_mismatch and "VarLoop operating point" in srv_vl_bad.cal_prefix_mismatch
+    assert "thresholds" not in srv_vl_bad.cal_prefix
+    assert not server_mod.models_entry(srv_vl_bad, "eager").get("certified")
+    with pytest.raises(SystemExit, match=r"VarLoop operating point.*--strict-calibration"):
+        server_mod.Server(server_mod.parser().parse_args([
+            "--mode", "eager", "--model", str(md), "--adapter", str(ad),
+            "--dual-reading", "prefix", "--strict-calibration",
+        ]))
+
+    # Unrecorded varloop_passes -> refused under --strict-calibration; matching varloop_passes -> passes --strict-calibration
+    (ad / "CALIBRATION.header.json").write_text(json.dumps(valid_ad_hdr), encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"no VarLoop operating point.*--strict-calibration"):
+        server_mod.Server(server_mod.parser().parse_args([
+            "--mode", "eager", "--model", str(md), "--adapter", str(ad), "--strict-calibration",
+        ]))
+    (ad / "CALIBRATION.header.json").write_text(json.dumps({
+        **valid_ad_hdr,
+        "fitted_on": {**valid_ad_hdr["fitted_on"], "varloop_passes": 3, "varloop_exit_tau": None},
+    }), encoding="utf-8")
+    srv_vl_ok = server_mod.Server(server_mod.parser().parse_args([
+        "--mode", "eager", "--model", str(md), "--adapter", str(ad), "--strict-calibration",
+    ]))
+    assert srv_vl_ok.cal_prefix_mismatch is None and "thresholds" in srv_vl_ok.cal_prefix
+
+    # 19e. --dual-reading prefix discards incompatible auto-loaded <model_dir>/CALIBRATION.json when cal_prefix is valid,
+    # without discarding a broken adapter-owned <adapter_dir>/CALIBRATION.json
+    class StubGraph(Kept):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.llama = object()
+            self.resolved_quant = None
+
+    monkeypatch.setattr(server_mod, "EagerBackend", Kept)
+    monkeypatch.setattr(server_mod, "GraphBackend", StubGraph)
+    monkeypatch.setattr(server_mod, "refuse_graph_options", lambda *a, **k: None)
+    monkeypatch.setattr(server_mod, "prefix_refused", lambda *a, **k: None)
+
+    # Valid <ad>/CALIBRATION.header.json + base-model-only <md>/CALIBRATION.json (no <ad>/CALIBRATION.json)
+    (ad / "CALIBRATION.json").unlink()
+    (ad / "CALIBRATION.header.json").write_text(json.dumps(valid_ad_hdr), encoding="utf-8")
+    srv_ad_pref = server_mod.Server(server_mod.parser().parse_args([
+        "--mode", "eager", "--model", str(md), "--adapter", str(ad),
+        "--dual-reading", "prefix", "--strict-calibration",
+    ]))
+    assert srv_ad_pref.cal == {} and srv_ad_pref.cal_file is None and srv_ad_pref.cal_unvalidated is None
+    assert server_mod.calibration_warning_of(srv_ad_pref) is None
+    me_ad_pref = server_mod.models_entry(srv_ad_pref, "eager")
+    assert me_ad_pref["certified"] == {"0.05": {"noul": 0.74}}
+    assert me_ad_pref["temperature_per_prim"] == {"noul": 1.4}
+
+    # Valid <ad>/CALIBRATION.llamagraph.header.json on --llama-graph on + base-model bf16 <md>/CALIBRATION.json
+    cid_graph = server_mod.model_content_id(md, "graph")
+    (ad / "CALIBRATION.llamagraph.header.json").write_text(json.dumps({
+        **valid_ad_hdr,
+        "engine": "llamagraph",
+        "fitted_on": {**valid_ad_hdr["fitted_on"], "model_content": cid_graph},
+    }), encoding="utf-8")
+    srv_ad_lg = server_mod.Server(server_mod.parser().parse_args([
+        "--mode", "fast", "--llama-graph", "on", "--model", str(md), "--adapter", str(ad),
+        "--dual-reading", "prefix", "--strict-calibration",
+    ]))
+    assert srv_ad_lg.cal == {} and srv_ad_lg.cal_unvalidated is None
+    assert server_mod.calibration_warning_of(srv_ad_lg) is None
+
+    # Shipped <md>/CALIBRATION.llamagraph.header.json + bf16 <md>/CALIBRATION.json (no --adapter, no --calibration)
+    (md / "CALIBRATION.llamagraph.header.json").write_text(json.dumps({
+        **base_hdr,
+        "engine": "llamagraph",
+        "fitted_on": {**base_hdr["fitted_on"], "model_content": cid_graph},
+    }), encoding="utf-8")
+    srv_shipped_lg = server_mod.Server(server_mod.parser().parse_args([
+        "--mode", "fast", "--llama-graph", "on", "--model", str(md),
+        "--dual-reading", "prefix", "--strict-calibration",
+    ]))
+    assert srv_shipped_lg.cal == {} and srv_shipped_lg.cal_unvalidated is None
+    assert server_mod.calibration_warning_of(srv_shipped_lg) is None
+    assert server_mod.models_entry(srv_shipped_lg, "llamagraph")["certified"] == {"0.05": {"noul": 0.72}}
+
+    # Broken adapter-owned <ad>/CALIBRATION.json is NOT silently discarded alongside valid <ad>/CALIBRATION.header.json
+    (ad / "CALIBRATION.json").write_text(json.dumps({
+        **valid_ad_canon,
+        "fitted_on": {**valid_ad_canon["fitted_on"], "adapter": "other@000000000000"},
+    }), encoding="utf-8")
+    with pytest.raises(SystemExit, match=r"other@000000000000.*--strict-calibration"):
+        server_mod.Server(server_mod.parser().parse_args([
+            "--mode", "eager", "--model", str(md), "--adapter", str(ad),
+            "--dual-reading", "prefix", "--strict-calibration",
+        ]))
+    srv_broken_canon = server_mod.Server(server_mod.parser().parse_args([
+        "--mode", "eager", "--model", str(md), "--adapter", str(ad), "--dual-reading", "prefix",
+    ]))
+    assert srv_broken_canon.cal_mismatch and "other@000000000000" in srv_broken_canon.cal_mismatch
+    assert "other@000000000000" in (server_mod.calibration_warning_of(srv_broken_canon) or "")
+    assert not server_mod.models_entry(srv_broken_canon, "eager").get("certified")
+
+
+# -- 20. Multi-round extract Round 2 second_order_branches, reread_branches, and media_tokens --------------------------
+
+
+def test_extract_second_round_accumulates_second_order_reread_and_media_tokens():
+    """Round 2 of multi-round extract accumulates second_order_branches, reread_branches (keeping both
+    keys omitted when unconfigured), and usage.media.media_tokens without doubling image/audio counts."""
+    from tests.test_media import MediaServer, png
+
+    extract_body = {
+        "state": "Customer: Alice Smith\nOrder: 42",
+        "lang": "en",
+        "questions": {
+            "inv": {
+                "type": "extract",
+                "schema": {"type": "object", "properties": {"customer": {"type": "string"}}},
+            }
+        },
+    }
+
+    # 20a. Plain server (orders=1, reread=None): keys remain absent across multi-round extract
+    plain_srv = FakeServer([0.9, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0])
+    plain_srv.fmt, plain_srv.max_options, plain_srv.orders = 2, 255, 1
+    out_plain = asyncio.run(plain_srv._run(extract_body))
+    assert out_plain["usage"]["branches"] == 2
+    assert "second_order_branches" not in out_plain["usage"]
+    assert "reread_branches" not in out_plain["usage"]
+
+    # 20b. Server with orders="auto" and reread=0.99: Round 1 + Round 2 both accumulate
+    auto_srv = FakeServer(lambda _prompt, ids: [1 / len(ids)] * len(ids), soam=True)
+    auto_srv.fmt, auto_srv.max_options, auto_srv.layout = 2, 255, "canonical"
+    auto_srv.orders = "auto"
+    auto_srv.tau, auto_srv.band = 0.99, (0.05, 0.95)
+    auto_srv.reread, auto_srv.reread_combine, auto_srv.reread_max = 0.99, "mean", 2048
+    out_auto = asyncio.run(auto_srv._run(extract_body))
+    assert out_auto["usage"]["branches"] == 2
+    assert out_auto["usage"]["second_order_branches"] == 2
+    assert out_auto["usage"]["reread_branches"] == 2
+
+    # 20c. Media multi-round extract: media_tokens summed across Round 1 and Round 2, images/audio counts unchanged
+    media_srv = MediaServer([0.85, 0.15])
+
+    def _uniformish_media(msgs, ids, images, audio, soft, max_tokens=None):
+        res = []
+        for code_list in ids:
+            n = len(code_list)
+            probs = [0.6] + [0.4 / max(1, n - 1)] * (n - 1) if n > 1 else [1.0]
+            res.append((probs, 120, 280))
+        return res
+
+    media_srv.backend.run_media = _uniformish_media
+    out_media = asyncio.run(media_srv._run({
+        **extract_body,
+        "media": [{"type": "image", "data": png()}],
+        "detail": "high",
+    }))
+    assert out_media["usage"]["branches"] == 2
+    assert out_media["usage"]["input_tokens"] == 240
+    assert out_media["usage"]["media"] == {
+        "images": 1,
+        "audio": 0,
+        "media_tokens": 560,
+        "detail": "high",
+    }
+
+
+# -- 21. Upfront --think-url #fragment rejection with credential redaction --------------------------------------------
+
+
+def test_think_url_rejects_fragment_upfront_with_redacted_credentials(monkeypatch, capsys):
+    """--think-url rejects #fragment upfront at CLI parse and ThinkServer/serve_options startup before
+    resolving any model, redacting embedded credentials and query tokens."""
+    resolved = []
+    monkeypatch.setattr(think_mod, "resolve", lambda *a, **k: resolved.append(a))
+    monkeypatch.setattr(server_mod, "resolve", lambda *a, **k: resolved.append(a))
+
+    secret_url = "http://admin:s3cr3tPass@127.0.0.1:8001/v1?token=tok999#frag"
+
+    # 21a. CLI parser rejects --think-url #fragment immediately and redacts credentials
+    with pytest.raises(SystemExit):
+        server_mod.parser().parse_args(["--model", "org/m", "--think", "auto", "--think-url", secret_url])
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err
+    assert "fragment" in combined
+    assert "s3cr3tPass" not in combined and "tok999" not in combined and "admin" not in combined
+    assert resolved == []
+
+    # 21b. Programmatic namespace bypasses argparse -> ThinkServer.__init__ & serve_options reject before resolve()
+    a = server_mod.parser().parse_args(["--model", "org/m", "--mode", "eager", "--think", "auto"])
+    a.think_url = secret_url
+    with pytest.raises(SystemExit) as exc_think:
+        think_mod.ThinkServer(a)
+    msg_think = str(exc_think.value)
+    assert "--think-url" in msg_think and "fragment" in msg_think
+    assert "s3cr3tPass" not in msg_think and "tok999" not in msg_think and "admin" not in msg_think
+    assert resolved == []
+
+    a_off = server_mod.parser().parse_args(["--model", "org/m", "--mode", "eager"])
+    a_off.think_url = secret_url
+    with pytest.raises(SystemExit) as exc_opts:
+        server_mod.serve_options(a_off)
+    msg_opts = str(exc_opts.value)
+    assert "--think-url" in msg_opts and "fragment" in msg_opts
+    assert "s3cr3tPass" not in msg_opts and "tok999" not in msg_opts and "admin" not in msg_opts
+    assert resolved == []
+
+    # 21c. Scheme-less invalid --think-url values with userinfo/query/fragment also redact credentials
+    for bad_schemeless in (
+        "not_a_url_alice:s3cr3tPass@host",
+        "alice:s3cr3tPass@127.0.0.1:8001/v1?token=tok999#frag",
+        "bad alice:s3cr3tPass@host?token=tok999#frag",
+    ):
+        with pytest.raises(SystemExit):
+            server_mod.parser().parse_args(["--model", "org/m", "--think", "auto", "--think-url", bad_schemeless])
+        cap_sl = capsys.readouterr()
+        out_sl = cap_sl.out + cap_sl.err
+        assert "not a server URL" in out_sl
+        assert "alice" not in out_sl and "s3cr3tPass" not in out_sl and "tok999" not in out_sl
+        assert resolved == []
+
+
+# -- 22. Calibrate HTTP handling of null / non-object models[0] --------------------------------------------------------
+
+
+@pytest.mark.parametrize("bad_payload", [
+    {"models": [None]},
+    {"models": ["not-an-object"]},
+    {"models": None},
+    None,
+])
+def test_calibrate_http_context_and_verify_reject_null_and_nondict_models_entry(monkeypatch, bad_payload):
+    """http_context and _verify_http_unchanged raise a clean SystemExit (never AttributeError) when
+    GET /v1/models returns {"models": [null]} or another non-object entry, redacting URL credentials."""
+    url_secret = "http://user:secret@127.0.0.1:9999/api?token=abc"
+    a = calibrate.parser().parse_args(["in.jsonl", "--url", url_secret, "--no-calibration"])
+
+    def fake_get(url, **kw):
+        if "/v1/capabilities" in url:
+            return SimpleNamespace(status_code=200, json=lambda: {"router": None})
+        return SimpleNamespace(status_code=200, json=lambda: bad_payload)
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+
+    with pytest.raises(SystemExit) as exc_hc:
+        calibrate.http_context(a)
+    msg_hc = str(exc_hc.value)
+    assert "no basal server answers" in msg_hc
+    assert "secret" not in msg_hc and "token=abc" not in msg_hc
+
+    base_entry = {"name": "m", "mode": "eager", "prompt_format": 2, "orders": 1, "temperature_per_prim": {}}
+    c = SimpleNamespace(base="http://127.0.0.1:9999/api?token=abc", models_entry=base_entry)
+    with pytest.raises(SystemExit) as exc_ver:
+        calibrate._verify_http_unchanged(c, a)
+    msg_ver = str(exc_ver.value)
+    assert "could not re-verify the server after collection" in msg_ver
+    assert "secret" not in msg_ver and "token=abc" not in msg_ver
+
+
+# -- 23. In-process Python dict option keys in named_options and decision_rules.apply ----------------------------------
+
+
+def test_named_options_key_collisions_and_in_process_typed_keys_with_decision_rules():
+    """named_options rejects distinct Python keys that collide under json_key (and non-finite float keys),
+    while decision_rules.apply and Server.decide support in-process typed Python option keys cleanly."""
+    from basal import decision_rules as dr
+
+    # 23a. Colliding or non-finite dict keys raise RequestError across named_options and to_items
+    for bad_crit in (
+        {None: "a", "null": "b"},
+        {0: "low", "0": "high"},
+        {True: "a", "true": "b"},
+        {1.5: "a", "1.5": "b"},
+        {float("nan"): "a", "b": "c"},
+        {float("inf"): "a", "b": "c"},
+    ):
+        with pytest.raises(RequestError):
+            req_mod.named_options(bad_crit)
+        for q_type, extra in (
+            ("choice", {}),
+            ("score", {}),
+            ("multi", {}),
+            ("act", {"costs": {"wrong": 5, "defer": 1}}),
+        ):
+            with pytest.raises(RequestError, match=r"question 'q'"):
+                server_mod.to_items("Doc", {"q": {"type": q_type, "criteria": bad_crit, **extra}})
+
+    # Distinct keys under json_key (None -> "null" vs "None", True -> "true" vs "True") do not collide
+    keys_nn, shown_nn = req_mod.named_options({None: "none", "None": "literal"})
+    assert keys_nn == [None, "None"]
+    assert shown_nn == ["null: none", "None: literal"]
+
+    # 23b. In-process Server.serve with criteria={0: "low", 1: "high"} + decision_rule + ask_if + trace
+    app_srv = _make_app_server(probs=[0.2, 0.8])
+
+    async def _serve(s, b):
+        w = asyncio.get_running_loop().create_task(s.worker())
+        try:
+            return await s.serve(b)
+        finally:
+            w.cancel()
+
+    out_int = asyncio.run(_serve(app_srv, {
+        "state": "Doc",
+        "trace": True,
+        "questions": {
+            "sc": {
+                "type": "score",
+                "instructions": "Severity?",
+                "criteria": {0: "low", 1: "high"},
+                "decision_rule": dr.BUILTIN_ARGMAX,
+            },
+            "follow": {
+                "type": "noul",
+                "instructions": "Escalate?",
+                "ask_if": {"sc": [1]},
+            },
+        },
+    }))
+    ans_int = out_int["answers"]["sc"]
+    assert ans_int["probabilities"] == {"0": pytest.approx(0.2), "1": pytest.approx(0.8)}
+    assert ans_int["legend"] == {"0": "0: low", "1": "1: high"}
+    assert ans_int["decision"]["key"] == "1" and isinstance(ans_int["decision"]["key"], str)
+    assert ans_int["decision"]["index"] == 1
+    assert ans_int["decision"]["probability"] == pytest.approx(0.8)
+    assert out_int["answers"]["follow"] is not None
+    assert out_int["trace"]["sc"]["chosen"] == "1"
+
+    # 23c. In-process criteria={None: "none", "None": "literal"} distinguishes None ("null") from "None"
+    srv_first = FakeServer([0.85, 0.15])
+    srv_first.fmt, srv_first.max_options, srv_first.orders = 2, 255, 1
+    q_none = {
+        "type": "score",
+        "instructions": "Level?",
+        "criteria": {None: "none", "None": "literal"},
+        "decision_rule": dr.BUILTIN_ARGMAX,
+    }
+    ans_none_wins = asyncio.run(srv_first._run({"state": "Doc", "questions": {"q": q_none}}))["answers"]["q"]
+    assert ans_none_wins["decision"]["key"] == "null" and ans_none_wins["decision"]["index"] == 0
+
+    srv = FakeServer([0.2, 0.8])
+    srv.fmt, srv.max_options, srv.orders = 2, 255, 1
+    ans_str_wins = asyncio.run(srv._run({"state": "Doc", "questions": {"q": q_none}}))["answers"]["q"]
+    assert ans_str_wins["decision"]["key"] == "None" and ans_str_wins["decision"]["index"] == 1
+
+    # 23d. Direct decision_rules.apply accepts both typed and json_key probability mappings and returns canonical str key
+    item_typed = server_mod.to_items("Doc", {"q": {"type": "score", "criteria": {0: "low", 1: "high"}}})[0]
+    d_typed = dr.apply(dr.BUILTIN, item_typed, {0: 0.25, 1: 0.75})
+    d_json = dr.apply(dr.BUILTIN, item_typed, {"0": 0.25, "1": 0.75})
+    assert d_typed == d_json
+    assert d_typed["key"] == "1" and d_typed["index"] == 1 and d_typed["probability"] == 0.75
+
+    # 23e. round rule on integer score keys [10, 20, 30] returns canonical str "20" honored by router & server ask_if
+    questions_round = {
+        "sc": {"type": "score", "instructions": "Tier?", "criteria": {10: "low", 20: "mid", 30: "high"}},
+        "on_20": {"type": "noul", "instructions": "Mid?", "ask_if": {"sc": [20]}},
+        "on_10": {"type": "noul", "instructions": "Low?", "ask_if": {"sc": [10]}},
+    }
+    items_round = server_mod.to_items("Doc", {k: server_mod.ungated(v) for k, v in questions_round.items()})
+    sc_item = items_round[0]
+    round_rule = dr.Rule("tier-round", "score", "round", None, dr.schema_hash(sc_item))
+    # p = [0.45, 0.10, 0.45] -> argmax is "10" (0.45), whereas round has mu = 1.0 -> index 1 -> key "20"
+    dec_round = dr.apply(round_rule, sc_item, {10: 0.45, 20: 0.10, 30: 0.45})
+    assert dec_round["key"] == "20" and isinstance(dec_round["key"], str) and dec_round["index"] == 1
+    ans_round = {
+        "type": "score",
+        "score": 1.0,
+        "legend": {"10": "10: low", "20": "20: mid", "30": "30: high"},
+        "probabilities": {"10": 0.45, "20": 0.10, "30": 0.45},
+        "confidence": 0.45,
+        "decision": dec_round,
+    }
+    assert router_mod.answer_key(ans_round) == "20"
+    assert router_mod.gates_pass({"sc": ans_round}, {"sc": [20]}) is True
+    assert router_mod.gates_pass({"sc": ans_round}, {"sc": ["20"]}) is True
+    assert router_mod.gates_pass({"sc": ans_round}, {"sc": [10]}) is False
+    assert server_mod.answer_id(sc_item, ans_round) == 20
+    gates_round = server_mod.ask_gates(questions_round, items_round)
+    answers_map = {
+        "sc": ans_round,
+        "on_20": {"type": "noul", "noul": 0.9, "probabilities": {"true": 0.9, "false": 0.1}},
+        "on_10": {"type": "noul", "noul": 0.9, "probabilities": {"true": 0.9, "false": 0.1}},
+    }
+    skipped = server_mod.skip_answers(answers_map, gates_round, items_round)
+    assert skipped == ["on_10"]
+    assert answers_map["on_20"] is not None and answers_map["on_10"] is None
+

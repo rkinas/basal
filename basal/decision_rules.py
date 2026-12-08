@@ -42,6 +42,8 @@ from fractions import Fraction
 from pathlib import Path
 from types import MappingProxyType
 
+from .request import json_key
+
 FORMAT = "basal.decision_rules/1"
 BUILTIN_ARGMAX = "builtin:argmax-v1"
 BUILTIN_PREFIX = "builtin:"  # rule ids a file may not define
@@ -588,14 +590,23 @@ def apply(rule, item, probs):
     """A resolved rule on a plain answer's probabilities -> the answer's "decision" block {key, index, method, rule_id,
     rules_id, rules_sha256, probability (probs[key]), certification, experimental: true}. probs must give a finite
     probability for every key of the item (a ValueError otherwise: the engine's fault, not the request's)."""
-    keys = [str(k) for k in item["keys"]]
-    bad = [k for k in keys if isinstance(probs.get(k), bool) or not isinstance(probs.get(k), (int, float))
-           or not math.isfinite(probs[k])]
+    raw_keys = list(item["keys"])
+    jkeys = [json_key(k) for k in raw_keys]
+    if len(set(jkeys)) != len(jkeys):
+        raise ValueError(f"{_where(item)}duplicate option keys under JSON serialization: {raw_keys!r}")
+    norm_probs, bad = {}, []
+    for rk, jk in zip(raw_keys, jkeys):
+        v = probs[jk] if jk in probs else (probs[rk] if rk in probs else None)
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            bad.append(rk)
+        else:
+            norm_probs[jk] = v
     if bad:
         raise ValueError(f"{_where(item)}no finite probability for {', '.join(map(repr, bad[:5]))}")
     if rule.type is not None and rule.type != item["type"]:
         raise ValueError(f"{_where(item)}a {rule.type} rule on a {item['type']} question (resolve checks this)")
-    key, method = decide(rule, keys, probs)
-    return {"key": key, "index": keys.index(key), "method": method, "rule_id": rule.rule_id,
-            "rules_id": rule.rules_id, "rules_sha256": rule.rules_sha256, "probability": probs[key],
+    jkey, method = decide(rule, jkeys, norm_probs)
+    idx = jkeys.index(jkey)
+    return {"key": jkey, "index": idx, "method": method, "rule_id": rule.rule_id,
+            "rules_id": rule.rules_id, "rules_sha256": rule.rules_sha256, "probability": norm_probs[jkey],
             "certification": rule.certification, "experimental": True}

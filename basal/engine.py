@@ -422,13 +422,14 @@ class EagerBackend(Capable):
         self.rope_limit = longrope_limit(model_dir)
 
     def varloop_resolved(self):
-        if self.varloop is None:
+        vl = getattr(self, "varloop", None)
+        if vl is None:
             return None
         return {
-            "varloop_passes": self.varloop.num_passes,
-            "varloop_exit_tau": self.varloop.exit_tau,
-            "varloop_contrast_omega": self.varloop.contrast_omega or None,
-            "varloop_options": self.varloop.signature_options(),
+            "varloop_passes": vl.num_passes,
+            "varloop_exit_tau": vl.exit_tau,
+            "varloop_contrast_omega": vl.contrast_omega or None,
+            "varloop_options": vl.signature_options(),
         }
 
     def _grab(self, module, inputs, output):
@@ -447,6 +448,15 @@ class EagerBackend(Capable):
         from torch.nn.attention import sdpa_kernel
         with sdpa_kernel(self.sdpa_kernels):
             return self.model(**kw)
+
+    def _eager_forward(self, **kw):
+        """Keyword transformers forward for EagerBackend paths, avoiding GraphBackend._forward's positional MRO shadow
+        on MPSBackend(shared=False) while honoring instance monkeypatches and plain EagerBackend subclass overrides."""
+        if "_forward" in self.__dict__:
+            return self.__dict__["_forward"](**kw)
+        if type(self)._forward is not GraphBackend._forward:
+            return self._forward(**kw)
+        return EagerBackend._forward(self, **kw)
 
     def encode(self, prompts):
         """Strings -> token id lists (one batched tokenizer call); id lists pass through."""
@@ -536,7 +546,7 @@ class EagerBackend(Capable):
                 kw = {"use_cache": False} if self._is_noncausal() else {}
                 with self.lock:
                     try:
-                        self._forward(**x, logits_to_keep=1, **kw)
+                        self._eager_forward(**x, logits_to_keep=1, **kw)
                         p = self._codes(self._head_in[:, -1, :].float(), [lid])[0]
                     finally:
                         self._mps_release()
@@ -570,7 +580,7 @@ class EagerBackend(Capable):
         """One whole prompt without causal KV-cache chunking (for non-causal models where earlier tokens attend to later tokens)."""
         ids = torch.tensor([list(e)], device=self.dev)
         with self._rope_pinned(ids.shape[1]):
-            self._forward(input_ids=ids, use_cache=False, logits_to_keep=1)
+            self._eager_forward(input_ids=ids, use_cache=False, logits_to_keep=1)
         return self._codes(self._head_in[:, -1, :].float(), [lid])[0]
 
     def _chunked(self, e, lid):
@@ -589,8 +599,8 @@ class EagerBackend(Capable):
             for s0 in range(0, ids.shape[1], self.CHUNK):
                 part = ids[:, s0:s0 + self.CHUNK]
                 pos = torch.arange(s0, s0 + part.shape[1], device=self.dev)[None]
-                cache = self._forward(input_ids=part, position_ids=pos, past_key_values=cache, use_cache=True,
-                                      logits_to_keep=1).past_key_values
+                cache = self._eager_forward(input_ids=part, position_ids=pos, past_key_values=cache, use_cache=True,
+                                            logits_to_keep=1).past_key_values
         return self._codes(self._head_in[:, -1, :].float(), [lid])[0]
 
     @contextmanager
@@ -628,7 +638,7 @@ class EagerBackend(Capable):
         # default arange moved a 44-option distribution by 0.12 with 1,458 pads (RoPE is relative only up to rounding)
         pos = (att.cumsum(-1) - 1).clamp_min(0)
         kw = {"use_cache": False} if self._is_noncausal() else {}
-        self._forward(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=1, **kw)
+        self._eager_forward(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=1, **kw)
         return self._codes(self._head_in[:, -1, :].float(), ids_list)
 
     def _code_readout(self):
@@ -2935,7 +2945,7 @@ class GraphBackend(EagerBackend):
 
     def varloop_resolved(self):
         if self.varloop_graph is None:
-            return None
+            return EagerBackend.varloop_resolved(self)
         return {
             "varloop_passes": self.varloop_graph.num_passes,
             "varloop_exit_tau": self.varloop_graph.exit_tau,
@@ -3414,7 +3424,8 @@ class GraphBackend(EagerBackend):
         """Host array / tensor -> device through pinned memory, asynchronously (a copy from pageable memory would wait
         for every forward already queued)."""
         x = torch.from_numpy(x) if isinstance(x, np.ndarray) else x
-        return x.pin_memory().to(self.dev, non_blocking=True) if self.dev.type == "cuda" else x.to(self.dev)
+        cuda = self.dev.type == "cuda" if isinstance(self.dev, torch.device) else torch.device(self.dev).type == "cuda"
+        return x.pin_memory().to(self.dev, non_blocking=True) if cuda else x.to(self.dev)
 
     @torch.no_grad()
     def _forward(self, ids, kv=None, ro=None, twl=None, kv_only=False):
@@ -4112,7 +4123,10 @@ class GraphBackend(EagerBackend):
         return ids, pos, seg, last, parent
 
     def _code_readout(self):
-        return CodeReadout(self.model.lm_head, self.softcap, self._wrows, self._to_dev)
+        head = getattr(self, "head", None)
+        if head is None or not hasattr(head, "weight"):
+            head = getattr(self.model, "lm_head", None) or self.model.get_output_embeddings()
+        return CodeReadout(head, self.softcap, self.__dict__.setdefault("_wrows", {}), self._to_dev)
 
     def _rows(self, lids):
         """The fp32 code rows (and bias) of the LM head for the codes in lids, each readout's columns into them and their

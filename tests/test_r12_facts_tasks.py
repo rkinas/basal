@@ -543,6 +543,9 @@ def test_extract_leaves_rejects_non_dict_properties_with_value_error(bad_props):
     ("product_mul_ops", "Zamówiono 2 × 10 zł " + "× " * 100_000 + "koniec."),
     ("cond_spend_long", "Budżet 1000 zł. " + "Gdyby " + "a " * 100_000 + "wydano 200 zł."),
     ("partitive_spend_many", "Budżet 1 000 000 zł. " + "Wydano 10 zł, " * 15_000 + "koniec."),
+    ("subj_inf_long", "Budżet 1000 zł. Prosili, żeby " + "kupić " * 35_000 + "wydano 200 zł."),
+    ("md_stars_long", "Zamówiono 2 × 50 zł " + "*a " * 70_000 + "koniec."),
+    ("sub_tail_minus_long", "Zamówiono 2 × 50 zł " + "minus " * 35_000 + "koniec."),
 ], ids=lambda x: x if isinstance(x, str) and len(x) < 40 else "")
 def test_new_facts_guards_linear_time_on_200k_inputs(name, text):
     assert len(text) >= 200_000
@@ -550,3 +553,479 @@ def test_new_facts_guards_linear_time_on_200k_inputs(name, text):
     facts.facts(text)
     elapsed = time.perf_counter() - t0
     assert elapsed < 1.5, f"{name} took {elapsed:.2f}s"
+
+
+# ----------------------------------------- 11. basal/tasks: second_round media/images/detail preservation
+
+def test_second_round_preserves_media_images_and_detail():
+    media_payload = [{"type": "audio", "data": "AA=="}]
+    images_payload = ["data:image/png;base64,iVBORw0KGgo="]
+    body = {
+        "state": "Total: 120 EUR\nItem A | 50 EUR",
+        "lang": "en",
+        "facts": "off",
+        "think": "off",
+        "early_exit": False,
+        "media": media_payload,
+        "images": images_payload,
+        "detail": "high",
+        "questions": {
+            "ext": {
+                "type": "extract",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "total": {"type": "string"},
+                        "rows": {
+                            "type": "array",
+                            "items": {"type": "object", "properties": {"name": {"type": "string"}}},
+                        },
+                    },
+                },
+            },
+        },
+    }
+    _, plans = tasks.expand(body)
+    round1_out = {
+        "answers": {
+            "ext::f::total": {"choice": "L0", "confidence": 0.9, "probabilities": {"L0": 0.9, "__missing__": 0.1}},
+            "ext::l::1::0": {"noul": 0.1},
+            "ext::l::1::1": {"noul": 0.9},
+        }
+    }
+    r2 = tasks.second_round(round1_out, body, plans)
+    assert r2 is not None
+    assert r2["media"] == media_payload
+    assert "images" not in r2
+    assert r2["detail"] == "high"
+    assert r2["state"] == body["state"]
+    assert r2["lang"] == "en"
+    assert r2["facts"] == "off"
+    assert r2["think"] == "off"
+    assert r2["early_exit"] is False
+    assert "ext::s::total" in r2["questions"]
+    assert "ext::i::1::0::0" in r2["questions"]
+
+    body_images_only = {k: v for k, v in body.items() if k != "media"}
+    _, plans_img = tasks.expand(body_images_only)
+    r2_img = tasks.second_round(round1_out, body_images_only, plans_img)
+    assert r2_img is not None
+    assert r2_img["images"] == images_payload
+    assert r2_img["detail"] == "high"
+
+
+# ----------------------------------------- 12. basal/tasks: linear-time super/subscripts, subscript signs, half-digits
+
+def test_parse_number_super_subscript_linear_time():
+    for n in (30_000, 50_000):
+        payload = "²" * n + " 5"
+        t0 = time.perf_counter()
+        got = tasks.parse_number(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert got is None
+        assert elapsed_ms < 50.0, f"n={n} took {elapsed_ms:.2f}ms"
+
+
+@pytest.mark.parametrize("raw", [
+    "10\u208b\u2082",
+    "10\u208a\u2082",
+    "\u208b10",
+    "\u208a10",
+    "\u208b 10",
+    "10\u208b",
+    "\u0f2b + 10",
+    "\u0f2c + 5",
+    "\u0f33 + 10",
+    "10²",
+    "² × 100 zł",
+    "100 + ²",
+    "100 + ₂",
+    "10 + ¹/²",
+    "10 + ₁/₂",
+    "1/₂",
+    "10 m²/₂",
+])
+def test_parse_number_rejects_subscript_signs_standalone_super_sub_and_half_digits(raw):
+    assert tasks.parse_number(raw, integer=False, lang="en") is None
+    assert tasks.parse_number(raw, integer=True, lang="en") is None
+    assert tasks.parse_number(raw, integer=False, lang="pl") is None
+
+
+@pytest.mark.parametrize("raw, want", [
+    ("10 m²", 10),
+    ("10 m\u207b²", 10),
+    ("10 m²/s", 10),
+    ("10 m²/s²", 10),
+    ("5 kg\u22c5m\u207b²", 5),
+    ("10 cm³", 10),
+    ("CO₂: 400 ppm", 400),
+    ("H₂O: 10 ml", 10),
+    ("U₂₃₅: 10 g", 10),
+])
+def test_parse_number_allows_letter_attached_units_and_chemical_formulas(raw, want):
+    assert tasks.parse_number(raw, integer=True, lang="en") == want
+    assert tasks.parse_number(raw, integer=False, lang="en") == want
+
+
+# ----------------------------------------- 13. basal/tasks: Unicode Cf format/bidi marks & leading sign guard
+
+@pytest.mark.parametrize("bad", [
+    "-\u200e500",
+    "\u2212\u200e500",
+    "-\u200f500",
+    "\u2212\xad500",
+    "\u2212\u2066500\u2069",
+    "-\u200b \u200b5",
+    "\u2212\u200b \u200b5",
+    "+\u200e500",
+    "\u2013\u200f500",
+    "\u00b1\u200e500",
+    "\u2213\u200e500",
+    "Total: - \u200b $ \u200e 5",
+    "Total: $- \u200b5",
+])
+def test_parse_number_rejects_cf_between_sign_and_digits(bad):
+    assert tasks.parse_number(bad) is None, repr(bad)
+
+
+def test_parse_number_keeps_leading_bom_before_sign():
+    assert tasks.parse_number("\ufeff-5") == -5
+    assert tasks.parse_number("\ufeff- 5 sztuk") == 5
+
+
+@pytest.mark.parametrize("state, span", [
+    ("Total: \u2212 \u200b500", "\u200b500"),
+    ("Total: - \u200b500", "\u200b500"),
+    ("Total: - \u200b 500", "500"),
+    ("Total: \u2212 \u200e500", "\u200e500"),
+])
+def test_with_leading_sign_and_extract_pipeline_reject_intervening_cf(state, span):
+    s0 = state.rindex(span)
+    combined = tasks._with_leading_sign(state, s0, span)
+    assert tasks.parse_number(combined) is None, (state, repr(combined))
+
+    def pref(s, o):
+        q = s.split("<user>")[-1]
+        if "Which line" in q:
+            return 9 if "Total:" in o else 1
+        return 9 if o == span else 1
+
+    srv = FakeServer(by_text(pref))
+    srv.cal = {"task_thresholds": {"extract": {"0.05": 0.1}}}
+    ans = asyncio.run(srv._run({
+        "state": state, "lang": "en",
+        "questions": {"x": {"type": "extract", "schema": {"type": "number"}, "max_error": [0.05]}},
+    }))["answers"]["x"]
+    field = ans["fields"][""]
+    assert field["value"] is None
+    assert field["error"] == "not a number"
+    assert field["automated"]["0.05"] is False
+
+
+# ----------------------------------------- 14. basal/tasks: falsy non-dict items/schema & nullable const unions
+
+@pytest.mark.parametrize("bad_items", [[], False, "", 0, ["a"], 123])
+def test_extract_rejects_falsy_and_truthy_non_dict_items(bad_items):
+    with pytest.raises(ValueError, match="items must be one schema"):
+        tasks.leaves({"type": "array", "items": bad_items})
+    with pytest.raises(ValueError, match="items must be one schema"):
+        tasks.item_fields({"type": "array", "items": bad_items}, "rows")
+
+
+@pytest.mark.parametrize("bad_schema", [[], False, "", 0, ["a"], "string", 123])
+def test_expand_rejects_falsy_and_truthy_non_dict_schema_while_keeping_omitted_and_none(bad_schema):
+    with pytest.raises(ValueError, match="schema at 'root' must be an object"):
+        tasks.expand({"state": "Hello", "lang": "en", "questions": {"x": {"type": "extract", "schema": bad_schema}}})
+
+    for q in ({"type": "extract"}, {"type": "extract", "schema": None}):
+        expanded, plans = tasks.expand({"state": "Hello", "lang": "en", "questions": {"x": q}})
+        assert "x::f::" in expanded["questions"]
+        assert plans["x"]["keys"] == {"": ("",)}
+
+
+def test_extract_consts_supports_nullable_type_null_unions():
+    for kw in ("anyOf", "oneOf"):
+        spec = {kw: [{"const": "a", "description": "alpha"}, {"type": "null"}]}
+        assert tasks._consts(spec) == [("a", "alpha")]
+        assert [(p, k) for p, k, _ in tasks.leaves(spec)] == [("", "enum")]
+        assert [(p, k) for p, k, _ in tasks.leaves({"type": "array", "items": spec})] == [("", "enum_list")]
+
+        expanded, _ = tasks.expand({
+            "state": "Status: a", "lang": "en",
+            "questions": {"x": {"type": "extract", "schema": {"type": "object", "properties": {"k": spec}}}},
+        })
+        assert list(expanded["questions"]["x::f::k"]["criteria"]) == ["a", "__missing__"]
+
+        for empty_union in ([{kw: [{"type": "null"}]}], [{kw: [{"const": None}, {"type": "null"}]}]):
+            with pytest.raises(ValueError, match="non-empty list"):
+                tasks.leaves({"type": "object", "properties": {"k": empty_union[0]}})
+
+
+# ----------------------------------------- 15. basal/facts: en-dash fraction denominators & unspaced minus after , / ;
+
+@pytest.mark.parametrize("text", [
+    "Kwota \u20131/2 zł. VAT 23%.",
+    "Data 15 stycznia 2026 r. Termin \u20131/2 dni.",
+    "Zamówiono \u20131/2 × 100 zł.",
+    "Kwota \u20131/2 euro, kurs 4,30 zł.",
+    "Cennik: 100 zł poniżej 10 szt.; 80 zł od 10 szt. Zamówiono \u20131/2 szt.",
+])
+def test_en_dash_fraction_denominators_are_excluded(text):
+    out = facts.facts(text)
+    assert not any("2,00" in x or "200,00" in x or "8,60" in x or " + 2 dni" in x or " × " in x for x in out), out
+
+
+@pytest.mark.parametrize("text", [
+    "Cena 10 zł za sztukę do 9 sztuk,-5 zł za sztukę od 10 sztuk. Zamówiono 20 sztuk.",
+    "Cena 10 zł za sztukę do 9 sztuk;-5 zł za sztukę od 10 sztuk. Zamówiono 20 sztuk.",
+    "Cena 10 zł za sztukę do 9 sztuk,\u20135 zł za sztukę od 10 sztuk. Zamówiono 20 sztuk.",
+    "Budżet,-5000 zł. Wydano 200 zł.",
+    "Budżet;-5000 zł. Wydano 200 zł.",
+    "Budżet 5000 zł,wydano,-200 zł.",
+    "Budżet 5000 zł;wydano;-200 zł.",
+    "Budżet 5000 zł. Wydano {-200 zł}.",
+    "Budżet 5000 zł. Wydano «-200 zł».",
+    "Zamówiono 2 × 100 zł,dostawa,-20 zł.",
+    "Zamówiono 2 × 100 zł;dostawa;-200 zł.",
+])
+def test_unspaced_minus_after_comma_semicolon_brace_or_guillemet_rejected(text):
+    out = facts.facts(text)
+    assert not any(
+        "20 × 5,00" in line or line.startswith("budżet ") or " + " in line
+        for line in out
+    ), (text, out)
+
+
+# ----------------------------------------- 16. basal/facts: product discount subtraction & trailing subtracted amount
+
+@pytest.mark.parametrize("text", [
+    "2 × 100 zł - rabat 3 × 10 zł.",
+    "2 × 100 zł \u2013 rabat 3 × 10 zł.",
+    "2 × 100 zł - upust 3 × 10 zł.",
+    "2 × 100 zł - zniżka 3 × 10 zł.",
+    "2 × 100 zł - zwrot 3 × 10 zł.",
+    "2 × 100 zł, odjęto 3 × 10 zł.",
+    "2 × 100 zł, odliczono 3 × 10 zł.",
+    "2 × 100 zł po odliczeniu 3 × 10 zł.",
+])
+def test_product_discount_noun_or_odjeto_suppresses_additive_sum(text):
+    out = facts.facts(text)
+    assert "2 × 100,00 zł = 200,00 zł" in out, out
+    assert "3 × 10,00 zł = 30,00 zł" in out, out
+    assert not any(" + " in line or "230,00 zł" in line for line in out), out
+
+
+@pytest.mark.parametrize("text", [
+    "Koszt to 2 × 100 zł \u2212 50 zł. Dostawa 15 zł.",
+    "Koszt to 2 × 100 zł - 50 zł. Dostawa 15 zł.",
+    "Koszt to 2 × 100 zł \u2013 50 zł. Dostawa 15 zł.",
+    "2 × 100 zł + 3 × 10 zł - 50 zł. Dostawa 15 zł.",
+    "2 × 100 zł minus 50 zł. Dostawa 15 zł.",
+    "2 × 100 zł odjąć 50 zł. Dostawa 15 zł.",
+    "2 × 100 zł, odjęto 50 zł. Dostawa 15 zł.",
+    "2 × 100 zł pomniejszone o 50 zł. Dostawa 15 zł.",
+    "2 × 100 zł po odjęciu 50 zł. Dostawa 15 zł.",
+    "2 × 100 zł - rabat 50 zł. Dostawa 15 zł.",
+    "1 × 100 zł \u2212 50 zł. Dostawa 15 zł.",
+])
+def test_trailing_subtracted_money_after_products_omits_subtotal_and_delivery(text):
+    out = facts.facts(text)
+    assert not any(" + " in line for line in out), (text, out)
+
+
+@pytest.mark.parametrize("text, want", [
+    ("2 × 100 zł netto - rabat nie dotyczy, oraz 3 × 10 zł netto.", "200,00 zł + 30,00 zł = 230,00 zł"),
+    ("2 × 100 zł - zestaw A, 3 × 10 zł - zestaw B.", "200,00 zł + 30,00 zł = 230,00 zł"),
+    ("Zamówiono 2 × 100 zł, dostawa \u2013 15 zł.", "200,00 zł + 15,00 zł = 215,00 zł"),
+])
+def test_non_subtraction_product_descriptions_and_delivery_dash_still_sum(text, want):
+    out = facts.facts(text)
+    assert want in out, (text, out)
+
+
+# ----------------------------------------- 17. basal/facts: unaccounted multiplications & Markdown emphasis
+
+@pytest.mark.parametrize("text", [
+    "Sprzedaż 2 × 10 zł i 3 × 50 gr. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 3 × 50 groszy. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 50 gr × 3. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 0,5 × 40 dolarów. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 0,5 × 40 funtów. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 0,5 × 40 franków. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 0,5 × PLN 40. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i PLN 40 × 0,5. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i EUR 40 × 0,5. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i USD 40 × 0,5. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 0,5 × (40 zł). Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i (40 zł) × 0,5. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 40 zł/szt. (netto) × 0,5. Dostawa 10 zł.",
+    "Sprzedaż 2 × 10 zł i 0,5 szt. (netto) × 40 zł. Dostawa 10 zł.",
+])
+def test_extended_unaccounted_multiplications_omit_partial_subtotal_and_delivery(text):
+    out = facts.facts(text)
+    assert "2 × 10,00 zł = 20,00 zł" in out, out
+    assert not any(" + " in line for line in out), (text, out)
+
+
+@pytest.mark.parametrize("text", [
+    "Sprzedaż 0,5 × 40 zł. Limit 30 zł.",
+    "Sprzedaż 40 zł × 0,5. Limit 30 zł.",
+    "Sprzedaż 0,5 × (40 zł). Limit 30 zł.",
+    "Sprzedaż (40 zł) × 0,5. Limit 30 zł.",
+    "Sprzedaż 40 zł/szt. (netto) × 0,5. Limit 30 zł.",
+    "Kwoty: 1 zł, 2 zł, 3 zł. Sprzedaż 0,5 × 40 zł netto. Limit 30 zł. VAT 23%.",
+])
+def test_standalone_unaccounted_multiplication_consumes_unit_price_in_any_sentence(text):
+    out = facts.facts(text)
+    assert not any("40,00 zł" in line or "49,20 zł" in line for line in out), (text, out)
+
+
+@pytest.mark.parametrize("text, wants", [
+    ("Zamówiono 2 × 50 zł daje *100 zł*. Dostawa 10 zł.",
+     ["2 × 50,00 zł = 100,00 zł", "100,00 zł + 10,00 zł = 110,00 zł"]),
+    ("Zamówiono 2 × 50 zł daje **100 zł**. Dostawa 10 zł.",
+     ["2 × 50,00 zł = 100,00 zł", "100,00 zł + 10,00 zł = 110,00 zł"]),
+])
+def test_markdown_emphasis_around_price_does_not_trigger_unaccounted_multiplication(text, wants):
+    out = facts.facts(text)
+    for w in wants:
+        assert w in out, (w, out)
+
+
+# ----------------------------------------- 18. basal/facts: partitive spending additions & false-positive exemptions
+
+@pytest.mark.parametrize("text", [
+    "Budżet 1000 zł. Wydano jedną drugą z 200 zł.",
+    "Budżet 1000 zł. Wydano jedną drugą kwoty 200 zł.",
+    "Budżet 1000 zł. Wydano 0,5 wartości 200 zł.",
+    "Budżet 1000 zł. Wydano 50% wartości 200 zł.",
+    "Budżet 1000 zł. Wydano z 200 zł netto (według faktury VAT) połowę.",
+])
+def test_partitive_spending_jedna_druga_wartosci_and_post_parens_omit_remainder(text):
+    out = facts.facts(text)
+    assert not any(line.startswith("budżet ") for line in out), (text, out)
+
+
+@pytest.mark.parametrize("text", [
+    "Budżet 1000 zł. Wydano (23 proc. VAT) 200 zł.",
+    "Budżet 1000 zł. Wydano z VAT 23 proc. kwotę 200 zł.",
+    "Budżet 1000 zł. Wydano z rabatem 10% kwotę 200 zł.",
+    "Budżet 1000 zł. Wydano z upustem 5% kwotę 200 zł.",
+    "Budżet 1000 zł. Wydano ze zniżką 15% kwotę 200 zł.",
+    "Budżet 1000 zł. Wydano z marżą 10% kwotę 200 zł.",
+    "Budżet 1000 zł. Wydano z prowizją 2% kwotę 200 zł.",
+    "Budżet 1000 zł. Wydano na drugą część 200 zł.",
+    "Budżet 1000 zł. Wydano na pierwszą część 200 zł.",
+    "Budżet 1000 zł. Wydano na pół etatu 200 zł.",
+    "Budżet 1000 zł. Wydano na pół roku 200 zł.",
+])
+def test_non_partitive_vat_proc_discount_pct_and_na_phrases_emit_remainder(text):
+    out = facts.facts(text)
+    assert "budżet 1 000,00 zł \u2212 wydano 200,00 zł = 800,00 zł" in out, (text, out)
+
+
+# ----------------------------------------- 19. basal/facts: conditional budgets & irrealis/subjunctive spending
+
+@pytest.mark.parametrize("text", [
+    "Gdyby zatwierdzono projekt, budżet wynosiłby 1000 zł. Wydano 200 zł.",
+    "Gdyby zwiększono limit, budżet to 1000 zł. Wydano 200 zł.",
+    "Jeśliby podpisano aneks, budżet wynosi 1000 zł. Wydano 200 zł.",
+    "Budżet wynosiłby 1000 zł. Wydano 200 zł.",
+    "Budżet byłby równy 1000 zł. Wydano 200 zł.",
+    "Budżet miałby wynosić 1000 zł. Wydano 200 zł.",
+    "Wtedy budżet by wynosił 1000 zł. Wydano 200 zł.",
+    "Budżet 1000 zł. Prosili, żeby wydano 200 zł.",
+    "Budżet 1000 zł. Żeby wydano 200 zł, potrzebna jest zgoda.",
+    "Budżet 1000 zł. Chciano, aby wydano 200 zł.",
+    "Budżet 1000 zł. Ażeby wydano 200 zł, wymagany jest podpis.",
+    "Budżet 1000 zł. Jakby wydano 200 zł, brakłoby środków.",
+    "Budżet 1000 zł. Choćby wydano 200 zł, limit wystarczy.",
+    "Budżet 1000 zł. Chociażby wydano 200 zł, limit wystarczy.",
+    "Budżet 1000 zł. Oby wydano 200 zł.",
+    "Budżet 1000 zł. Jakoby wydano 200 zł.",
+    "Budżet 1000 zł. Niechby wydano 200 zł.",
+])
+def test_conditional_budget_and_irrealis_or_subjunctive_spending_omit_remainder(text):
+    out = facts.facts(text)
+    assert not any(line.startswith("budżet ") for line in out), (text, out)
+
+
+@pytest.mark.parametrize("text", [
+    "Budżet 1000 zł. Złożono wniosek, by kupić sprzęt, i wydano 200 zł.",
+    "Budżet 1000 zł. Złożono wniosek, żeby kupić sprzęt, i wydano 200 zł.",
+    "Budżet 1000 zł. Złożono wniosek, by kupić sprzęt i wydano 200 zł.",
+    "Budżet 1000 zł. Złożono wniosek, by pomóc działowi i wydano 200 zł.",
+    "Budżet 1000 zł. Wydano 200 zł, aby zdążyć na czas.",
+    "Budżet 1000 zł. Aby przyspieszyć prace, wydano 200 zł.",
+])
+def test_factual_spending_alongside_infinitive_purpose_clauses_emits_remainder(text):
+    out = facts.facts(text)
+    assert "budżet 1 000,00 zł \u2212 wydano 200,00 zł = 800,00 zł" in out, (text, out)
+
+
+# ----------------------------------------- 20. Additional linear-time & depth-0 paren / Cf / noun regressions
+
+def test_deeply_nested_parens_after_product_linear_time():
+    payload = "Zamówiono 2 × 100 zł " + "(" * 20_000 + ")" * 20_000 + "."
+    t0 = time.perf_counter()
+    out = facts.facts(payload)
+    elapsed_ms = (time.perf_counter() - t0) * 1000
+    assert "2 × 100,00 zł = 200,00 zł" in out
+    assert elapsed_ms < 50.0, f"nested parens took {elapsed_ms:.2f}ms"
+
+
+@pytest.mark.parametrize("state", [
+    "Total: - \u200b 500",
+    "Total: \u2212 \u200b 500",
+    "Total: - \u200e 500",
+    "Total: \u2212 \u200b \u200e 500",
+])
+def test_all_span_candidates_with_interleaved_cf_and_hws_never_parse_positive(state):
+    cands = tasks.span_candidates(state, 0, len(state))
+    assert any(state[s:e].endswith("500") and "\u200b" in state[s:e] or "\u200e" in state[s:e] for s, e in cands)
+    for s, e in cands:
+        span = state[s:e]
+        signed = tasks._with_leading_sign(state, s, span)
+        assert tasks.parse_number(signed) is None, (state, repr(span), repr(signed))
+
+
+def test_parenthetical_subtraction_remark_does_not_suppress_product_sum_or_delivery():
+    for text in (
+        "Zamówiono 2 × 100 zł oraz 3 × 50 zł (korekta \u2212 10 zł nie dotyczy). Dostawa 15 zł.",
+        "Zamówiono 2 × 100 zł (korekta \u2212 10 zł nie dotyczy) oraz 3 × 50 zł. Dostawa 15 zł.",
+    ):
+        out = facts.facts(text)
+        assert "200,00 zł + 150,00 zł = 350,00 zł" in out, (text, out)
+        assert "350,00 zł + 15,00 zł = 365,00 zł" in out, (text, out)
+
+    out_paren_amt = facts.facts("Koszt to 2 × 100 zł \u2212 (50 zł). Dostawa 15 zł.")
+    assert "2 × 100,00 zł = 200,00 zł" in out_paren_amt, out_paren_amt
+    assert not any(" + " in line for line in out_paren_amt), out_paren_amt
+
+
+@pytest.mark.parametrize("text", [
+    "Koszt to 2 × 100 zł - 50 zł + 3 × 10 zł. Dostawa 15 zł.",
+    "Koszt to 2 × 100 zł \u2212 50 zł + 3 × 10 zł. Dostawa 15 zł.",
+    "Koszt to 2 × 100 zł minus 50 zł + 3 × 10 zł. Dostawa 15 zł.",
+    "Koszt to 2 × 100 zł - (50 zł) + 3 × 10 zł. Dostawa 15 zł.",
+])
+def test_inter_product_subtracted_money_suppresses_partial_sum_and_delivery(text):
+    out = facts.facts(text)
+    assert "2 × 100,00 zł = 200,00 zł" in out, out
+    assert "3 × 10,00 zł = 30,00 zł" in out, out
+    assert not any(" + " in line or "230,00 zł" in line or "245,00 zł" in line for line in out), (text, out)
+
+
+@pytest.mark.parametrize("text", [
+    "Budżet 1000 zł. Prosili, żeby całość zatwierdzono i wydano 200 zł.",
+    "Budżet 1000 zł. Chciano, aby w miesiąc rozliczono etap i wydano 200 zł.",
+    "Budżet 1000 zł. Prosili, żeby wartość sprawdzono i wydano 200 zł.",
+    "Budżet 1000 zł. Prosili, żeby część środków zabezpieczono i wydano 200 zł.",
+    "Budżet 1000 zł. Chciano, aby pod koniec roku rozliczono projekt i wydano 200 zł.",
+    "Budżet 1000 zł. Chciano, aby pomoc przyznano i wydano 200 zł.",
+    "Budżet 1000 zł. Chciano, aby przez noc sprawdzono wniosek i wydano 200 zł.",
+    "Budżet 1000 zł. Chciano, aby co tysiąc sztuk liczono i wydano 200 zł.",
+])
+def test_polish_nouns_ending_in_c_or_c_acute_do_not_break_subjunctive_clause_guard(text):
+    out = facts.facts(text)
+    assert not any(line.startswith("budżet ") for line in out), (text, out)

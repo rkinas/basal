@@ -25,6 +25,7 @@ import asyncio
 import atexit
 import json
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -284,6 +285,11 @@ def think_signature(a, md, weights, adapter):
 class ThinkServer(Server):
     def __init__(self, a):
         self.think = a.think
+        if getattr(a, "think_url", None):
+            try:
+                normalize_base_url(a.think_url)
+            except ValueError as e:
+                raise SystemExit(f"--think-url {e}") from None
         if a.think == "off":
             super().__init__(a)
             return
@@ -440,6 +446,32 @@ def _fraction(text):
     return v
 
 
+def _think_url(text):
+    """argparse type of --think-url: server_url plus upfront fragment rejection (redacting credentials)."""
+    from .ui import redact
+    try:
+        url = server_url(text)
+    except argparse.ArgumentTypeError:
+        raw = str(text)
+        if "://" in raw:
+            safe = redact("url", raw)
+        else:
+            red = redact("url", f"http://{raw}") if raw else ""
+            safe = red[len("http://"):] if red.startswith("http://") else red
+        if "@" in safe or "?" in safe or "#" in safe:
+            safe = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)?[^/?#\s]*@", lambda m: m.group(1) or "", safe)
+            safe = re.sub(r"[?#].*", "", safe)
+        example = f"http://{safe}" if "://" not in safe and safe and safe != "(set)" else "http://127.0.0.1:8001"
+        raise argparse.ArgumentTypeError(
+            f"{safe!r} is not a server URL: give http:// or https:// and the host, e.g. {example}"
+        ) from None
+    try:
+        normalize_base_url(url)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return url
+
+
 def add_think_args(ap):
     g = ap.add_argument_group("think mode (experimental, opt-in)")
     g.add_argument("--think", choices=["off", "auto"], default="off",
@@ -453,7 +485,7 @@ def add_think_args(ap):
                    help="a LoRA adapter on the think weights (default: <model>/think/adapter when shipped)")
     g.add_argument("--think-python", dest="think_python", default=None,
                    help="Python with vLLM for the reasoning server (default: this one)")
-    g.add_argument("--think-url", dest="think_url", default=None, type=server_url,
+    g.add_argument("--think-url", dest="think_url", default=None, type=_think_url,
                    help="a running vLLM OpenAI server instead of starting one (served as 'base', the adapter as 'think')")
     g.add_argument("--think-memory", dest="think_memory", type=_fraction, default=0.3,
                    help="vLLM GPU memory fraction, above 0 and below 1")

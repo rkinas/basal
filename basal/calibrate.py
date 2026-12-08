@@ -600,6 +600,8 @@ async def over_http(endpoint, bodies, concurrency, api_key=None):
 
 def uncalibrated(entry, base, warn=True):
     """The GET /v1/models entry of a running server -> the entry; refuses a server that applies temperatures."""
+    if not isinstance(entry, dict):
+        raise ValueError(f"GET /v1/models entry must be an object, got {type(entry).__name__}")
     temps = entry.get("temperature_per_prim")
     buckets = entry.get("temperature_per_bucket") or {}  # {type: {bucket: T}}, a server with a file-2 calibration
     if buckets:
@@ -2520,10 +2522,12 @@ def http_context(a):
             raise SystemExit(f"--url {redact('url', a.url)}: GET /v1/models returned HTTP {r.status_code}")
         data = r.json()
         check_no_blend(base, a.api_key, data)
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            raise ValueError('GET /v1/models must return {"models": [...]}')
         entry = uncalibrated(data["models"][0], base)
     except SystemExit:
         raise
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
         raise SystemExit(f"--url {redact('url', a.url)}: no basal server answers ({e})") from None
     served_mode = entry.get("mode")
     c = argparse.Namespace(base=base, mode=served_mode or a.mode)
@@ -2642,6 +2646,8 @@ def _verify_http_unchanged(c, a):
             raise SystemExit(f"--url {safe_url}: GET /v1/models returned HTTP {r.status_code}")
         data = r.json()
         check_no_blend(c.base, a.api_key, data)
+        if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+            raise ValueError('GET /v1/models must return {"models": [...]}')
         after = uncalibrated(data["models"][0], c.base, warn=False)
         before = getattr(c, "models_entry", None)
         if not isinstance(before, dict):
@@ -2652,7 +2658,7 @@ def _verify_http_unchanged(c, a):
                  != json.dumps(after.get(k), sort_keys=True, allow_nan=False)]
     except SystemExit:
         raise
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as e:
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as e:
         raise SystemExit(f"--url {safe_url}: could not re-verify the server after collection ({e})") from None
     changed = sorted(set(diff) | set(extra))
     if changed:
