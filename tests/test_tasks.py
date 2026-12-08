@@ -596,3 +596,60 @@ def test_a_number_whose_separator_the_language_decided_is_marked_and_not_automat
     f = x["fields"]["total"]
     assert x["data"] == {"total": value} and f.get("ambiguous_separator", False) is ambiguous
     assert f["automated"] == {"0.05": not ambiguous}, f
+
+
+def test_extract_list_item_enum_option_limit_fails_at_admission_and_isolates_per_question():
+    """A list-item enum exceeding max_options - 1 fails admission before Round 1 runs (never leaking internal expanded
+    keys) and isolates cleanly under errors='per_question'."""
+    calls = 0
+
+    def spy(prompt, ids):
+        nonlocal calls
+        calls += 1
+        return [1.0 / len(ids)] * len(ids)
+
+    srv = FakeServer(spy)
+    srv.max_options = 10
+    bad_extract = {
+        "type": "extract",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {"cat": {"type": "string", "enum": [f"c{i}" for i in range(10)]}},
+                    },
+                }
+            },
+        },
+    }
+    body = {"state": "Line one\nLine two", "questions": {"ok": {"type": "noul", "instructions": "Valid?"}, "ex": bad_extract}}
+    from basal.prompt import RequestError
+    with pytest.raises(RequestError, match=r"question 'ex':.*11 options \(supported: 2\.\.10\)"):
+        run(srv, body)
+    assert calls == 0
+
+    async def run_serve(req):
+        srv.queue = asyncio.Queue()
+
+        async def worker():
+            while True:
+                prompts, ids, fut, *_ = await srv.queue.get()
+                srv.entries += 1
+                fut.set_result([srv.probs_for(p, i) for p, i in zip(prompts, ids)])
+
+        w = asyncio.get_running_loop().create_task(worker())
+        await asyncio.sleep(0)
+        try:
+            return await srv.serve(req)
+        finally:
+            w.cancel()
+
+    out = asyncio.run(run_serve({**body, "errors": "per_question"}))
+    assert "ok" in out["answers"] and "noul" in out["answers"]["ok"]
+    assert out["answers"]["ex"]["code"] == "INVALID_REQUEST"
+    assert "items.cat" in out["answers"]["ex"]["error"]
+    assert "::i::" not in out["answers"]["ex"]["error"]
+    assert out["usage"]["errors"] == ["ex"]

@@ -230,3 +230,20 @@ def test_text_certificate_never_authorizes_media_automation(kind, modality):
         assert a["deferred"]
     else:
         assert a["fields"]["approved"]["automated"] == {"0.01": None}
+
+
+def test_raw_base64_accepts_exact_max_bytes_and_rejects_one_byte_over():
+    """_raw() accounts for base64 '=' padding so exact MAX_BYTES and MAX_BYTES - 1 payloads are accepted."""
+    import base64
+    from basal import media
+
+    for size in (media.MAX_BYTES - 1, media.MAX_BYTES):
+        payload = b"\x00" * size
+        padded = base64.b64encode(payload).decode("ascii")
+        assert len(media._raw(padded, 0)) == size
+        unpadded = base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+        assert len(media._raw(unpadded, 0)) == size
+
+    too_big = base64.b64encode(b"\x00" * (media.MAX_BYTES + 1)).decode("ascii")
+    with pytest.raises(ValueError, match="more than 20 MB"):
+        media._raw(too_big, 0)

@@ -6,13 +6,12 @@ basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). I
 
 `basal-cortex` is now basal's main architecture for 12B+ models, launching as a 3-model `v1.0` family — **`Remek/basal-cortex-1.0-max`** (12B Dense, `12 + 24×T + 12`, default `passes=2, exit_tau=0.80`), **`Remek/basal-cortex-1.0-expert`** (26B-A4B MoE, 3.8B active / 25.2B total, `6 + 18×T + 6`, default `passes=2, exit_tau=0.88`), and **`Remek/basal-cortex-1.0-ultra`** (31B Dense, `15 + 30×T + 15`, default `passes=2, exit_tau=0.88`). Each model runs in single-pass base mode (`T=1`) or adaptive middle-layer looping (`T=2`), deciding per question whether the second pass is needed. These models work exclusively with **`basal-engine >= 3.0.5`**, which configures them automatically from their own files with no extra flags or environment variables:
 
-- **Early exit:** a question the first pass answers with confidence (`exit_tau`: `0.80` on `max`, `0.88` on `expert` and `ultra`) skips the second pass.
-- **Second pass:** reads only the end of the prompt and the most salient tokens of the state again, reusing pass-1 KV for the rest.
-- **Learned controllers:** modulate the later passes while leaving the first pass unchanged.
+- **Early exit:** `varloop.json` `default_exit_tau` + `core_gate_head.safetensors` let a question the first pass answers with confidence (`0.80` on `max`, `0.88` on `expert` and `ultra`) skip the second pass.
+- **Pass-2 refinement:** `pass2_lora.safetensors` and `pass_embed` refine the later passes while leaving the first pass (`T=1`) bit-for-bit unchanged.
 - **Grouped-MoE kernels (`expert`):** `VarLoopGemma4Graph` with grouped-MoE kernels serves `basal-cortex-1.0-expert` at 18.8 dec/s (`c=16`, default loop) and 25.3 dec/s (`T=1`) on 1× NVIDIA RTX PRO 6000 Blackwell Max-Q (96 GB).
-- **W4A16 packed layers:** checkpoints shipping `u1a16_gauge_meta.json` run their packed 4.5-bit layers in Triton on NVIDIA GPUs.
+- **Optional V6/V7 controllers & W4A16 packed layers:** checkpoints shipping `v6_controller.safetensors`/`v7_controller.safetensors` additionally enable dense pass-2 working sets and contrast/guard defaults, and checkpoints shipping `u1a16_gauge_meta.json` run their packed 4.5-bit layers in Triton on NVIDIA GPUs.
 
-They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). `--varloop-auto off` turns the automatic settings off (the learned controllers still apply), and the inference signature records the settings in effect.
+They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). `--varloop-auto off` turns the automatic settings off (the learned weights the checkpoint ships — `pass2_lora`, `pass_embed`, and any V6/V7 controller — still apply), and the inference signature records the settings in effect.
 
 ## Chat beside the decisions (experimental)
 

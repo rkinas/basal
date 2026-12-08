@@ -13,6 +13,7 @@ benchmarking a GPU.
 | `fast-nocompile` | same without compilation (start-up in seconds instead of minutes) | any CUDA GPU |
 | `fp8` | the `-FP8` ModelOpt checkpoints natively; bf16 weights quantised to FP8 at load time (torchao) | GPUs with FP8 (sm89+): Hopper, Blackwell |
 | `nvfp4` | `fast` with bf16 weights quantised to NVFP4 at load time (torchao, experimental; costs accuracy; not the basal-1.5 / 1.0 `-NVFP4` checkpoints) | Blackwell |
+| `int8` | `fast` with block-scaled 8-bit weights at load time (basal-omni ultra / looped Gemma 4; [QUANTIZATION.md](QUANTIZATION.md#block-int8-for-basal-omni-ultra---mode-int8-30)) | CUDA GPUs (Ampere sm80+ and newer) |
 | `vllm` | vLLM backend, readout from the option codes' log-probabilities; bf16 weights (the `-FP8` checkpoints are checked in `--mode fp8` only), and the basal-1.5 / 1.0 `-NVFP4` checkpoints; Qwen3.5 models' block-FP8 ports (experimental, [QUANTIZATION.md](QUANTIZATION.md#qwen35-in-block-fp8-with-vllm-experimental-30)); `--vllm-preset deterministic` for repeatable answers, basal-omni media with `--media on` ([OMNI.md](OMNI.md#vllm---mode-vllm)) | CUDA GPUs supported by vLLM |
 | `sglang` | SGLang backend, same readout | CUDA GPUs supported by SGLang |
 | `eager` | plain PyTorch reference; `--device cuda\|mps\|cpu` (default: `BASAL_DEVICE`, else CUDA, else Apple Silicon, else CPU) | any GPU, Apple Silicon (MPS) or CPU |
@@ -73,8 +74,10 @@ benchmarking a GPU.
   transformers forward of 2.2. [OMNI.md](OMNI.md#what-the-engine-does-differently-for-gemma-4)
 - **basal-omni (Gemma 4) in `fast` / `fast-nocompile`** (2.3, text): the engine's own Gemma 4 layer code with SOAM
   over its sliding-window layers and the answer-rows-only last layers; `--gemma-attn auto` = FlashAttention 3 + flex,
-  compiled, on Hopper, flex on Blackwell workstation GPUs (sm_120), else eager's math kernel uncompiled; `fp8` /
-  `nvfp4` quantisation at load time is refused for it (serve an `-FP8` checkpoint). Without `--mode` it runs `fast` on
+  compiled, on Hopper, flex on Blackwell workstation GPUs (sm_120), else eager's math kernel uncompiled; on basal-omni
+  1.0/2.0 E2B, E4B and 12B non-looped checkpoints, load-time `fp8` / `nvfp4` quantisation is refused (serve an `-FP8`
+  checkpoint; `basal-omni-1.0-ultra` supports block-FP8, `--mode int8` and `--mode nvfp4`, and `basal-cortex-1.0` looped
+  models support `--mode fp8` and `--mode int8`, see [QUANTIZATION.md](QUANTIZATION.md)). Without `--mode` it runs `fast` on
   Hopper with FlashAttention 3 and on sm_120 Blackwell, `eager` on other GPUs. [OMNI.md](OMNI.md#what-the-engine-does-differently-for-gemma-4)
 - `--calibration file.json` overrides the calibration file (default: `CALIBRATION.<mode>.json` when the model ships
   one for that engine, else `CALIBRATION.json`; `--mode gguf` loads `CALIBRATION.gguf.json` when the model ships one,

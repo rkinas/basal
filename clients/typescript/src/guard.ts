@@ -63,13 +63,15 @@ export function guard(
   const checks: Record<string, GuardCheck> = {};
   let worst: GuardAction = "pass";
   const put = (name: string, action: GuardAction, p: number | null, why?: string) => {
+    const rank = PRECEDENCE.indexOf(action);
+    if (rank === -1) throw new Error(`unknown action ${JSON.stringify(action)} (expected one of ${PRECEDENCE.join(", ")})`);
     Object.defineProperty(checks, name, {
       value: why ? { action, p, why } : { action, p },
       enumerable: true,
       writable: true,
       configurable: true,
     });
-    if (PRECEDENCE.indexOf(action) < PRECEDENCE.indexOf(worst)) worst = action;
+    if (rank < PRECEDENCE.indexOf(worst)) worst = action;
   };
   const all: [string, Loose][] = [...Object.entries(answers), ...names.filter((n) => !hasOwn(answers, n)).map((n) => [n, null] as [string, Loose])];
   for (const [name, ans] of all) {

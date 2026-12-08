@@ -243,7 +243,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   `Basal(url).capabilities()`; in TypeScript: `basal.capabilities()`.
 
   ```jsonc
-  {"version": "3.0.0", "model": "basal-2.0-mini", "mode": "fast",
+  {"version": "3.0.5", "model": "basal-2.0-mini", "mode": "fast",
    "endpoints": ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health", "/metrics"],
    "question_types": ["choice", "noul", "score", "act", "multi", "tool", "rank", "classify", "verify", "compress",
                       "extract"],

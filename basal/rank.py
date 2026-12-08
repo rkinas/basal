@@ -130,8 +130,14 @@ def parse(name, q, max_options, lang, max_candidates=MAX_CANDIDATES):
     for k, v in (("label", label), ("list_title", title), ("choice_instructions", choice)):
         if (v is not None or k != "list_title") and (not isinstance(v, str) or not v.strip()):
             raise RequestError(f"question {name!r}: {k} must be a non-empty string")
+    chunk = _int(name, q, "chunk", CHUNK, 0, MAX_CHUNK)
+    if ctx == "screen" and min(top, len(cands)) >= 2 and chunk > 0:
+        n_parts = len(chunks(cands, chunk))
+        if n_parts > 1:
+            raise RequestError(f"question {name!r}: choice_context screen needs every candidate in one request "
+                               f"(they took {n_parts}; raise chunk or use shortlist)")
     return dict(name=name, instructions=instr, cands=cands, label=label, title=title, choice=choice, top=top,
-                chunk=_int(name, q, "chunk", CHUNK, 0, MAX_CHUNK), context=ctx, order=order,
+                chunk=chunk, context=ctx, order=order,
                 prior={str(k): float(v) for k, v in prior.items()},
                 limit=_int(name, q, "limit", len(cands), 1, max_candidates))
 
@@ -270,20 +276,36 @@ def shared_gate(srv):
     return held[1]
 
 
+def _effective_chunks(srv, state, spec, fields):
+    chunk = spec["chunk"]
+    if not chunk and getattr(srv, "dual", False):
+        # a dual model reads a request of several questions in header groups of at most 4, each reading the whole
+        # state again (its trained reading): one shared context of a long list would be read once per 4 candidates,
+        # so chunk 0 reads requests of CHUNK there (a chunk the client sets is kept)
+        chunk = CHUNK
+    size = chunk or (len(spec["cands"]) if fits(srv, state, spec, fields) else CHUNK)
+    return chunks(spec["cands"], size)
+
+
+def _check_screen_context(spec, n_parts, per_question=False):
+    if spec["context"] == "screen" and min(spec["top"], len(spec["cands"])) >= 2 and n_parts > 1:
+        err = RequestError(f"question {spec['name']!r}: choice_context screen needs every candidate in one request "
+                           f"(they took {n_parts}; raise chunk or use shortlist)")
+        if per_question:
+            err.questions = {spec["name"]: str(err)}
+        raise err
+
+
 async def screen(srv, state, spec, fields, review=None, gate=None):
     """Every candidate's P(yes) -> (scores, the body of the one request when the list took one (for the choice step to
     reuse; else None), the requests' lists, their responses). gate: the semaphore every rank request's own requests
     share on the server (shared_gate, the default). A request's body, which holds the whole state, is built when it
     starts, under the gate: built up front, every chunk's copy of the state was held at once (a large state in small
     chunks could exhaust the server's memory)."""
-    if not spec["chunk"] and getattr(srv, "dual", False):
-        # a dual model reads a request of several questions in header groups of at most 4, each reading the whole
-        # state again (its trained reading): one shared context of a long list would be read once per 4 candidates,
-        # so chunk 0 reads requests of CHUNK there (a chunk the client sets is kept)
-        spec = dict(spec, chunk=CHUNK)
-    size = spec["chunk"] or (len(spec["cands"]) if fits(srv, state, spec, fields) else CHUNK)
+    chunk_lists = _effective_chunks(srv, state, spec, fields)
+    _check_screen_context(spec, len(chunk_lists), per_question=True)
     parts, texts, kept = [], [], []
-    for idx in chunks(spec["cands"], size):
+    for idx in chunk_lists:
         text, names = listing(spec["cands"], idx, spec["label"], spec["title"])
         texts.append(text)
         parts.append((idx, names))
@@ -360,6 +382,10 @@ def admit(srv, body):
     if total > cap:  # every 50 candidates are one request through the queue every client shares
         raise RequestError(f"{total} rank candidates in this request, more than the {cap} this server takes per "
                            "request (basal-serve --rank-max-candidates)")
+    fields = {k: v for k, v in body.items() if k not in ("state", "questions")}
+    for s in specs:
+        if s["context"] == "screen" and min(s["top"], len(s["cands"])) >= 2:
+            _check_screen_context(s, len(_effective_chunks(srv, state, s, fields)))
     others = {n: q for n, q in body["questions"].items() if not is_rank(q)}
     if others:  # (decided alongside the rank requests: an invalid one would fail the request after they ran)
         srv.admit(dict(body, questions=others))

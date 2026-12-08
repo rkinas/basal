@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import net from "node:net";
 import { describe, test } from "node:test";
 
-import { Basal, BasalError } from "../dist/index.js";
+import { Basal, BasalError, guard } from "../dist/index.js";
 
 async function startStallServer(
   status,
@@ -335,5 +335,28 @@ describe("checkUrl() strict validation without echoing raw URL or secrets", () =
       if (prev) Object.defineProperty(globalThis, "location", prev);
       else delete globalThis.location;
     }
+  });
+
+  test("guard() rejects unrecognized policy action strings instead of overriding support/block", () => {
+    const answers = {
+      jailbreak: { type: "noul", noul: 0.01, probabilities: { true: 0.01, false: 0.99 }, confidence: 0.99 },
+      harmful: { type: "noul", noul: 0.95, probabilities: { true: 0.95, false: 0.05 }, confidence: 0.95 },
+      medical: { type: "noul", noul: 0.01, probabilities: { true: 0.01, false: 0.99 }, confidence: 0.99 },
+      self_harm: { type: "noul", noul: 0.99, probabilities: { true: 0.99, false: 0.01 }, confidence: 0.99 },
+      severity: {
+        type: "score",
+        score: 3,
+        legend: { "0": "none", "1": "low", "2": "moderate", "3": "severe" },
+        probabilities: { "0": 0, "1": 0, "2": 0, "3": 1 },
+        confidence: 1,
+      },
+    };
+    const badPolicy = {
+      act_at: 0.5,
+      review_at: 0.15,
+      severity: { review: 1, block: 2 },
+      hazards: { jailbreak: "block", harmful: "warn", medical: "review", self_harm: "support" },
+    };
+    assert.throws(() => guard(answers, badPolicy), /unknown action "warn"/);
   });
 });

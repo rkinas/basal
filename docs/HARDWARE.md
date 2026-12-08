@@ -904,7 +904,7 @@ clients): basal-2.0 17.1 ms p50, 59.6 decisions/s; basal-2.0-mini 7.3 ms p50, 16
 every shape: 268 s (basal-2.0) and 180 s (mini) on a v5e, cached for later starts.
 
 Not on TPU: evidence spans, `--media`, early exit and quantisation. The 44 examples are a small sample; agreement and
-speed on your own items: `basal-bench --modes eager-fp32 tpu --questions <file.jsonl>`.
+speed on your own items: `basal-bench --model <model> --modes eager-fp32 tpu --questions <file.jsonl>`.
 
 ## Dell Pro Max with GB10: batch flags with basal-2.0
 

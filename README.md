@@ -6,11 +6,12 @@
 [![basal-1.0 technical report](https://img.shields.io/badge/basal--1.0%20technical%20report-PDF-b31b1b.svg)](https://github.com/rkinas/basal/blob/main/docs/basal-1.pdf)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23022986.svg)](https://doi.org/10.5281/zenodo.23022986)
 
-Inference engine and models for **basal-3.0** and **basal-omni-2.0**: small, fast, calibrated *typed-decision* models
-for Polish and English. The basal-omni-1.0 models also take **images and audio** in a request (experimental).
-The basal-omni-2.0 models are nano (Gemma 4 E2B), mini (Gemma 4 E4B) and max (Gemma 4 12B). The basal-3.0 text models,
-built on Bielik v3.0, are basal-3.0-mini (4.5B) and basal-3.0-max (11B). The launch models and their ports:
-[release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md#launch-models).
+Inference engine and models for **basal-cortex-1.0**, **basal-3.0**, and **basal-omni-2.0**: fast, calibrated
+*typed-decision* models for Polish and English. The basal-cortex-1.0 family (`max` 12B, `expert` 26B-A4B MoE, `ultra`
+31B) is our main architecture for 12B+ models ([3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#launch-models)).
+The basal-omni-2.0 models are nano (Gemma 4 E2B), mini (Gemma 4 E4B) and max (Gemma 4 12B); the basal-omni-1.0 models
+also take **images and audio** in a request (experimental). The basal-3.0 text models, built on Bielik v3.0, are
+basal-3.0-mini (4.5B) and basal-3.0-max (11B) ([3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md#launch-models)).
 
 **What it is.** basal is inspired by *System 1* (fast, intuitive) decision models such as Jev: instead of a chatbot
 that writes an answer, the model reads a **state** (a message, a document, a case file, retrieved passages, an agent
@@ -195,7 +196,7 @@ two-way; requires **`basal-engine >= 3.0.5`** on an NVIDIA GPU, `--mode fast` or
 | model | architecture | default loop (`T=2`) | Enterprise (`n=6,000`) | 21-Set General | speed (`c=16` dec/s, BF16 VRAM) | Hugging Face |
 |---|---|---|---|---|---|---|
 | **basal-cortex-1.0-max** | 12B Dense (`google/gemma-4-12B-it`, `12 + 24×T + 12`) | `passes=2, exit_tau=0.80` | **78.73%** (`76.37%` `T=1`) | **71.63%** (`71.51%` `T=1`) | **14.8 dec/s** (`18.3` `T=1`; 66.9 GiB / 32.4 GiB `T=1`) | [`Remek/basal-cortex-1.0-max`](https://huggingface.co/Remek/basal-cortex-1.0-max) |
-| **basal-cortex-1.0-expert** | 26B-A4B MoE (`google/gemma-4-26B-A4B-it`, 3.8B active, `6 + 18×T + 6`) | `passes=2, exit_tau=0.88` | **81.66%** (`81.28%` `T=1`) | **73.97%** (`73.61%` `T=1`) | **18.8 dec/s** (`25.3` `T=1`; 73.5 GiB) | [`Remek/basal-cortex-1.0-expert`](https://huggingface.co/Remek/basal-cortex-1.0-expert) |
+| **basal-cortex-1.0-expert** | 26B-A4B MoE (`google/gemma-4-26B-A4B-it`, 3.8B active, `6 + 18×T + 6`) | `passes=2, exit_tau=0.88` | **81.66%** (`81.28%` `T=1`) | **73.97%** (`73.61%` `T=1`) | **18.8 dec/s** (`25.3` `T=1`; 73.5 GiB / 73.9 GiB `T=1`) | [`Remek/basal-cortex-1.0-expert`](https://huggingface.co/Remek/basal-cortex-1.0-expert) |
 | **basal-cortex-1.0-ultra** | 31B Dense (`google/gemma-4-31B-it`, `15 + 30×T + 15`) | `passes=2, exit_tau=0.88` | **88.02%** (`87.83%` `T=1`) | **77.13%** (`76.84%` `T=1`) | **5.9 dec/s** (`6.8` `T=1`; 87.0 GiB / 72.8 GiB `T=1`) | [`Remek/basal-cortex-1.0-ultra`](https://huggingface.co/Remek/basal-cortex-1.0-ultra) |
 
 ### Previous models

@@ -7,35 +7,38 @@ some of them change answers that were wrong, and [answers that change](#answers-
 and condition. The [release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an internal build and was not published: 3.0.5
 follows 3.0.3.
 
-- **Looped models with learned controllers: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
+- **Looped models: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
   `--mode fp8`). The 3-model `basal-cortex 1.0` lineup — **`basal-cortex-1.0-max`** (12B Dense, default `passes=2,
   exit_tau=0.80`), **`basal-cortex-1.0-expert`** (26B-A4B MoE, 3.8B active, grouped-MoE kernels, default `passes=2,
   exit_tau=0.88`), and **`basal-cortex-1.0-ultra`** (31B Dense, default `passes=2, exit_tau=0.88`) — runs its middle
   layers up to twice per read and decides per question whether the second pass is needed. 3.0.5 serves the files they
   ship, and when a checkpoint has them it applies the checkpoint's default settings, with no option or environment
   variable to set:
-  - `core_gate_head.safetensors`: a question the first pass already answers with confidence (at or above the
-    checkpoint's `exit_tau`, e.g. `0.80` on `max` and `0.88` on `expert`/`ultra`) skips the second pass;
-  - on a prompt over 512 tokens, the second pass reads only its last 256 tokens and the state's 256 most salient
-    tokens again; the first pass's keys and values serve the rest;
-  - `v6_controller.safetensors` or `v7_controller.safetensors`, `pass2_lora.safetensors` and a `pass_embed` tensor in
-    `varloop_gates.safetensors`: learned changes to the later passes (the first pass is unchanged);
-  - a contrast step after the last pass (strength 0.10), and a 0.95 pass-1 confidence guard that keeps the first
-    pass's answer (`passes=1`) when the first pass already has probability 0.95 or more.
+  - `varloop.json` `default_exit_tau` + `core_gate_head.safetensors`: a question the first pass already answers with
+    confidence at or above the checkpoint's `default_exit_tau` (`0.80` on `max`, `0.88` on `expert` and `ultra`) skips
+    the second pass;
+  - `pass2_lora.safetensors` and a `pass_embed` tensor in `varloop_gates.safetensors`: learned changes to the later
+    passes (the first pass is unchanged);
+  - optional V6/V7 controller checkpoints (`v6_controller.safetensors` or `v7_controller.safetensors`) additionally
+    activate learned pass controllers, a 0.88 fallback exit threshold when `default_exit_tau` is not set, a dense
+    pass-2 working set (on prompts over 512 tokens, re-reading the last 256 tokens and the 256 most salient state
+    tokens while reusing pass-1 KV for the rest), a contrast step after the last pass (strength 0.10), and a 0.95
+    pass-1 confidence guard.
 
-  `--varloop-auto off` turns off the automatic settings (the 0.88 early exit, the shorter second pass, the contrast step
-  and the 0.95 pass-1 guard, the faster paths and the 4.5-bit layers); the learned weights the checkpoint ships (the V6/V7
-  controller, `pass2_lora`, `pass_embed`) still apply. `--varloop-exit-tau off` turns off only the early exit; explicit
-  flags and `VARLOOP_*` variables still take precedence. A checkpoint with a V6/V7 controller needs an NVIDIA GPU: the
-  eager engine, Apple Silicon and the Llama engine refuse it at start-up. A V6/V7 checkpoint reads a question through
-  the same path alone, beside other questions on its state and after a state-cache hit. For one that does not read
-  two-way, that means one full read per question, with `--prefix-cache` and the state cache off; the server says so at
-  start-up.
+  `--varloop-auto off` turns off the automatic settings (the checkpoint's default early exit, plus on V6/V7 checkpoints
+  the shorter second pass, the contrast step, the 0.95 pass-1 guard, the faster paths and the 4.5-bit layers); the
+  learned weights the checkpoint ships (the V6/V7 controller, `pass2_lora`, `pass_embed`) still apply.
+  `--varloop-exit-tau off` turns off only the early exit; explicit flags and `VARLOOP_*` variables still take
+  precedence. A checkpoint with a V6/V7 controller needs an NVIDIA GPU: the eager engine, Apple Silicon and the Llama
+  engine refuse it at start-up. A V6/V7 checkpoint reads a question through the same path alone, beside other questions
+  on its state and after a state-cache hit. For one that does not read two-way, that means one full read per question,
+  with `--prefix-cache` and the state cache off; the server says so at start-up.
   The basal-cortex 1.0 models read two-way and batch the questions on a state as before.
   In the CUDA graph engine basal-cortex 1.0 runs its looped layers without CUDA graphs: the early exit picks the
   questions of the second pass from the first pass's answers, on the CPU.
-  The tokens the second pass reads again do not depend on the batch: a question selects the ones it selects alone.
-  The first pass's rounding still depends on the batch's shape, so under concurrent load a question near the 0.88
+  On dense V6/V7 checkpoints, the tokens the second pass reads again do not depend on the batch: a question selects the
+  ones it selects alone.
+  The first pass's rounding still depends on the batch's shape, so under concurrent load a question near the early-exit
   threshold can take one pass in one batch and two in another, and its answer can move further with the batch than
   with a model that has no early exit. `--deterministic` makes every answer independent of the other requests and
   repeatable (the questions of one request still share forwards, so they can move each other by rounding), at 39–48%
@@ -125,8 +128,8 @@ follows 3.0.3.
   0.0009 in probability on a two-layer bf16 test model, 0.029 on basal-2.0-mini-MLX-8bit), not bit for bit as with
   `--mlx-forward basal`.
   basal-serve now says so at start-up, and the test of this path runs the Metal forward.
-- **Looped models without MoE layers skip two host synchronisations per call** (basal-cortex 1.0): the row indices
-  they computed are read by MoE layers only.
+- **Looped models without MoE layers skip two host synchronisations per call** (`basal-cortex-1.0-max` and
+  `basal-cortex-1.0-ultra`): the row indices they computed are read by MoE layers only.
 - **`--llama-graph on` with `--state-cache-gb` no longer fails on cached or long states** (Llama models read one way,
   the CUDA graph engine). A cached state continued, and a shared prompt whose state is longer than one forward can take
   (the server prints the limit at start-up: "states beyond N tokens are prefilled in chunks"), are prefilled in parts.
@@ -218,7 +221,7 @@ Each line names the engine and the condition: most of these answers were wrong, 
   quantised too, so the answers agree with `--merge auto` up to rounding.
 - Looped models with row FP8 layers and `--fp8-accum full` or `--deterministic` (CUDA graph engine): their FP8 GEMMs
   accumulate fully, so the answers move by rounding. The default `--fp8-accum fast` is unchanged.
-- Looped models with W4A16 layers (basal-cortex-1.0-edge; CUDA graph engine): a packed layer gives a row the same
+- Looped models with W4A16 layers (CUDA graph engine): a packed layer gives a row the same
   numbers in a forward of 8 rows or fewer as in a larger one, so answers from short pass-2 forwards can move slightly.
 - `--adapter` on a looped model (basal-cortex 1.0): the model's core gate head, fitted on the base model, is not read,
   so the early exit after the first pass is off and the answers are those of `--varloop-exit-tau off`. A start-up line

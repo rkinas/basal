@@ -11,7 +11,7 @@ type, `decision()`, a client-wide `lang` and the agent-framework adapters) are n
 - Its types (`dist/*.d.ts`) need TypeScript 5.0 or newer: they use `const` type parameters.
 - Types for questions, answers (`choice`, `noul`, `score`, `multi`, `act`, `tool`), answer sets, abstain, `ask_if`,
   images, usage and errors. `decide()` returns answers typed by the question's `type`.
-- On npm from basal 3.0.0, at the version of the basal release it belongs to:
+- On npm from basal 3.0.3, at the version of the basal release it belongs to:
 
 ```bash
 npm install basal-client

@@ -431,3 +431,90 @@ def test_rank_requests_never_fill_the_cap_other_clients_are_admitted_under():
     a, b = asyncio.run(go())
     assert not refused and max(seen) == 4 and srv.in_flight == 0
     assert a["answers"]["r"]["requests"] == b["answers"]["r"]["requests"] == 40
+
+
+def test_rank_choice_context_screen_multichunk_fails_before_engine_and_isolates_per_question(monkeypatch):
+    """Multi-chunk rank with choice_context='screen' fails at admission with zero engine calls (both explicit chunk > 0
+    and chunk == 0 when fits() is False), and isolates cleanly under errors='per_question' alongside sibling errors."""
+    calls = 0
+
+    def spy(prompt, ids):
+        nonlocal calls
+        calls += 1
+        return [1.0 / len(ids)] * len(ids)
+
+    srv = FakeServer(spy)
+    bad_rank = {
+        "type": "rank",
+        "instructions": "Is {candidate} relevant?",
+        "candidates": ["a", "b", "c", "d", "e"],
+        "chunk": 2,
+        "top": 2,
+        "choice_context": "screen",
+    }
+    body = {
+        "state": "Pick the best candidate.",
+        "questions": {
+            "ok": {"type": "noul", "instructions": "Valid?"},
+            "r": bad_rank,
+        },
+    }
+    with pytest.raises(RequestError, match="choice_context screen needs every candidate in one request"):
+        asyncio.run(srv._run(body))
+    assert calls == 0
+
+    async def run_serve(req):
+        srv.queue = asyncio.Queue()
+
+        async def worker():
+            while True:
+                prompts, ids, fut, *_ = await srv.queue.get()
+                srv.entries += 1
+                fut.set_result([srv.probs_for(p, i) for p, i in zip(prompts, ids)])
+
+        w = asyncio.get_running_loop().create_task(worker())
+        await asyncio.sleep(0)
+        try:
+            return await srv.serve(req)
+        finally:
+            w.cancel()
+
+    # errors='per_question' isolates both the invalid rank question and another invalid sibling while answering 'ok'
+    out = asyncio.run(run_serve({
+        "state": "Pick the best candidate.",
+        "errors": "per_question",
+        "questions": {
+            "ok": {"type": "noul", "instructions": "Valid?"},
+            "r": bad_rank,
+            "bad_choice": {"type": "choice", "instructions": "Only one?", "criteria": {"only": "one"}},
+        },
+    }))
+    assert "noul" in out["answers"]["ok"]
+    assert out["answers"]["r"]["code"] == "INVALID_REQUEST"
+    assert out["answers"]["bad_choice"]["code"] == "INVALID_REQUEST"
+    assert sorted(out["usage"]["errors"]) == ["bad_choice", "r"]
+
+    # chunk == 0 when fits() is False also fails before any screening engine call
+    calls = 0
+    monkeypatch.setattr(rank, "fits", lambda *a, **kw: False)
+    body_c0 = {
+        "state": "Pick the best candidate.",
+        "questions": {
+            "ok": {"type": "noul", "instructions": "Valid?"},
+            "r0": {
+                "type": "rank",
+                "instructions": "Is {candidate} relevant?",
+                "candidates": [f"c{i}" for i in range(rank.CHUNK + 1)],
+                "chunk": 0,
+                "top": 2,
+                "choice_context": "screen",
+            },
+        },
+    }
+    with pytest.raises(RequestError, match="choice_context screen needs every candidate in one request"):
+        asyncio.run(srv._run(body_c0))
+    assert calls == 0
+    out0 = asyncio.run(run_serve({**body_c0, "errors": "per_question"}))
+    assert "noul" in out0["answers"]["ok"]
+    assert out0["answers"]["r0"]["code"] == "INVALID_REQUEST"
+    assert out0["usage"]["errors"] == ["r0"]

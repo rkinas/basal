@@ -146,8 +146,10 @@ basal-serve --model Remek/basal-omni-1.0-max --mode eager --media on --port 8000
     | basal-omni-1.0-ultra | 0.73 -> 0.75 (1.03x) | 99.0% | 2 | 1.10x, 99.0%, 0 |
 
     Not measured on shorter states, other GPUs or with `--deterministic`.
-  - `--mode fp8` / `nvfp4` (quantisation at load time) are refused for basal-omni: torchao FP8 on 1.1-max missed the
-    port gate (0.9892 at margin >= 0.2 on 2-10 options, bar 0.9893). Serve an `-FP8` checkpoint instead.
+  - `--mode fp8` / `nvfp4` (quantisation at load time) are refused for basal-omni E2B, E4B and 12B non-looped
+    checkpoints: torchao FP8 on 1.1-max missed the port gate (0.9892 at margin >= 0.2 on 2-10 options, bar 0.9893).
+    Serve an `-FP8` checkpoint instead (`basal-omni-1.0-ultra` supports block-FP8, `--mode int8` and `--mode nvfp4`, and
+    `basal-cortex-1.0` supports `--mode fp8` and `--mode int8`; see [QUANTIZATION.md](QUANTIZATION.md)).
 
   Measured 2026-10-20 on one H100 against `--mode eager` of the same engine (the gate of the FP8 ports, as above;
   dev v2, 10,606 decisions, one order; automated share at 1% on the calibration test split with the calibration file
@@ -177,7 +179,7 @@ basal-serve --model Remek/basal-omni-1.0-max --mode eager --media on --port 8000
   With the math kernel (fp32 scores, without tensor cores) 1.1-max's single questions are slower than eager's larger
   batches. In fp32 every path of `fast` (fa3's compiled code with flex in place of FA3) gives the answers of separate
   prompts (identity gate: max |dp| 1.6e-5). Start-up: about 5 minutes (compile and graph capture).
-- **Not yet for Gemma 4:** the engine's `nvfp4` mode and SGLang.
+- **Not yet for Gemma 4:** SGLang (and load-time `nvfp4` on non-ultra checkpoints).
 
 ## vLLM (`--mode vllm`)
 

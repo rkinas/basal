@@ -828,6 +828,15 @@ def expand(body, max_options=255):
                         raise ValueError(f"question {name!r}: list field {path!r} reads the state line by line, and it "
                                          f"has {len(lines)} lines (at most {MAX_UNITS}); split the document")
                     props = item_fields(spec, path)
+                    for ip, ikind, ispec in props:
+                        if ikind not in TEXT_KINDS:
+                            full = ".".join(s for s in (path, ip) if s)
+                            crit = _value_criteria(ikind, ispec, full, w)
+                            if len(crit) > max_options:
+                                raise ValueError(
+                                    f"question {name!r}: field {full!r} has {len(crit)} options "
+                                    f"(supported: 2..{max_options})"
+                                )
                     f = list_text(path, spec, props)
                     for r, (a, b) in enumerate(lines):
                         sub[f"l{SEP}{fi}{SEP}{r}"] = {"type": "noul", "instructions": pre + w["item"].format(

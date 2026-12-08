@@ -67,7 +67,7 @@ def _raw(data, n):
     data = "".join(data.split())  # MIME-wrapped base64 (every 76 characters), as base64 tools write it
     if "=" not in data and len(data) % 4 in (2, 3):  # URL-safe base64 is often sent without its padding
         data += "=" * (4 - len(data) % 4)
-    if len(data) * 3 // 4 > MAX_BYTES:
+    if len(data) * 3 // 4 - data[-2:].count("=") > MAX_BYTES:
         raise ValueError(f"media {n}: more than {MAX_BYTES // (1024 * 1024)} MB")
     try:  # (the URL-safe alphabet too: standard base64 has no "-" or "_")
         return base64.b64decode(data.replace("-", "+").replace("_", "/"), validate=True)
