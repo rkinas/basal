@@ -103,13 +103,34 @@ describe("yesNo()", () => {
   });
 });
 
-describe("models()", () => {
+describe("models() and health()", () => {
   test("a response without a list of models is a BasalError, as a decision response without answers", async () => {
     for (const reply of [{}, null, [], { models: { name: "m" } }, "text"]) {
       await assert.rejects(recording({}, reply).client.models(),
         (e) => e instanceof BasalError && e.kind === "server" && e.status === 200 && /no models/.test(e.message));
     }
     assert.deepEqual(await recording({}, { models: [{ name: "m" }] }).client.models(), [{ name: "m" }]);
+  });
+
+  test("models() preserves numeric, auto, and 2le<N> orders values", async () => {
+    for (const orders of [1, 2, "auto", "2le4"]) {
+      const [m] = await recording({}, { models: [{ name: "m", orders }] }).client.models();
+      assert.equal(m.orders, orders);
+    }
+  });
+
+  test("health() returns both direct server and router health shapes", async () => {
+    const serverBody = { status: "ok", running: 2, queued: 1, reading: 0 };
+    const routerBody = { status: "ok", ready: 1, replicas: 2, in_flight: 0, pools: { main: 1 } };
+    const serverHealth = await recording({}, serverBody).client.health();
+    assert.deepEqual(serverHealth, serverBody);
+    assert.equal(serverHealth.running, 2);
+    assert.equal(serverHealth.ready, undefined);
+    const routerHealth = await recording({}, routerBody).client.health();
+    assert.deepEqual(routerHealth, routerBody);
+    assert.equal(routerHealth.running, undefined);
+    assert.equal(routerHealth.queued, undefined);
+    assert.equal(routerHealth.pools.main, 1);
   });
 });
 

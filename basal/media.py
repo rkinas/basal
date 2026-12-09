@@ -80,6 +80,9 @@ TURNS = {2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSP
          8: "ROTATE_90"}  # EXIF Orientation -> PIL.Image.Transpose, as ImageOps.exif_transpose turns an image
 
 
+_PNG_META_KEYS = ("exif", "xmp", "XML:com.adobe.xmp", "Raw profile type exif")
+
+
 def _high_byte(im):
     """A 16-bit grey image (mode I;16*, from PNG or TIFF) -> 8-bit grey: the high byte of each pixel, as Pillow reads
     16-bit colour (convert clips at 255: a 16-bit scan came out white). Its transparent grey value, if any, -> alpha."""
@@ -90,7 +93,56 @@ def _high_byte(im):
     t = im.info.get("transparency")
     if isinstance(t, int):
         out = Image.merge("LA", (out, Image.fromarray(np.where(a == t, 0, 255).astype(np.uint8), "L")))
-    for key in ("exif", "xmp", "XML:com.adobe.xmp", "Raw profile type exif"):
+    for key in _PNG_META_KEYS:
+        if key in im.info:
+            out.info[key] = im.info[key]
+    return out
+
+
+def _swap_16l(args):
+    if args == "RGB;16B":
+        return "RGB;16L"
+    if isinstance(args, tuple) and args and args[0] == "RGB;16B":
+        return ("RGB;16L", *args[1:])
+    return args
+
+
+def _png_trns(im, raw, rawmode):
+    """Match PNG tRNS transparency keys in source sample precision before 8-bit conversion for 2-bit/4-bit grey
+    (L;2, L;4) and 16-bit RGB (RGB;16B), where Pillow scales or drops low bits before applying tRNS."""
+    import numpy as np
+    from PIL import Image
+    t = im.info.get("transparency")
+    if rawmode in ("L;2", "L;4") and isinstance(t, int):
+        a = np.asarray(im)
+        scale, max_val = (85, 3) if rawmode == "L;2" else (17, 15)
+        if 0 <= t <= max_val:
+            alpha = np.where(a == t * scale, 0, 255).astype(np.uint8)
+        else:
+            alpha = np.full(a.shape, 255, dtype=np.uint8)
+        out = Image.merge("LA", (im, Image.fromarray(alpha, "L")))
+    elif rawmode == "RGB;16B" and isinstance(t, tuple) and len(t) == 3 and all(isinstance(v, int) for v in t):
+        hi = np.asarray(im)
+        tr, tg, tb = t
+        if 0 <= tr <= 65535 and 0 <= tg <= 65535 and 0 <= tb <= 65535:
+            im_lo = Image.open(io.BytesIO(raw), formats=["PNG"])
+            im_lo.tile = [
+                tile._replace(args=_swap_16l(tile.args)) if hasattr(tile, "_replace")
+                else (tile[0], tile[1], tile[2], _swap_16l(tile[3]))
+                for tile in im_lo.tile
+            ]
+            lo = np.asarray(im_lo)
+            match = (
+                (hi[..., 0] == (tr >> 8)) & (hi[..., 1] == (tg >> 8)) & (hi[..., 2] == (tb >> 8))
+                & (lo[..., 0] == (tr & 0xFF)) & (lo[..., 1] == (tg & 0xFF)) & (lo[..., 2] == (tb & 0xFF))
+            )
+            alpha = np.where(match, 0, 255).astype(np.uint8)
+        else:
+            alpha = np.full(hi.shape[:2], 255, dtype=np.uint8)
+        out = Image.merge("RGBA", (*im.split(), Image.fromarray(alpha, "L")))
+    else:
+        return im
+    for key in _PNG_META_KEYS:
         if key in im.info:
             out.info[key] = im.info[key]
     return out
@@ -132,8 +184,11 @@ def _image(raw, n):
         if im.format in ANIMATED and getattr(im, "is_animated", False):  # not MPO: a phone photo (Ultra HDR, depth)
             # (is_animated looks for a second frame; n_frames would walk every frame of a GIF)
             raise ValueError(f"media {n}: an animated or multi-page {im.format} image; send a single frame")
+        png_rawmode = im.png.im_rawmode if im.format == "PNG" and getattr(im, "png", None) is not None else None
         if im.mode.startswith("I;16"):  # (before thumbnail, which does not take I;16)
             im = _high_byte(im)
+        elif png_rawmode in ("L;2", "L;4", "RGB;16B") and "transparency" in im.info:
+            im = _png_trns(im, raw, png_rawmode)
         alpha = im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info
         if alpha or im.mode == "P":  # a palette image is resized by nearest neighbour; do it in colour
             if im.mode == "La":  # Pillow converts premultiplied grey via LA, not directly to RGBA

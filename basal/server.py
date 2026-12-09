@@ -2187,6 +2187,51 @@ NOT_MODEL_FILES = ("*.md", "SHA256SUMS*", ".gitattributes", "LICENSE*", "*.png",
                    "*.webp", "CALIBRATION*.json", "prepared/*")
 WEIGHTS = (".safetensors", ".bin", ".gguf", ".pt", ".pth", ".npz")  # a snapshot without one holds the metadata only
 INDEX_FILES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+CHAT_TEMPLATE_DIRS = ("chat_templates", "additional_chat_templates")
+
+
+def _template_dir_entries(p):
+    """Yield (logical_rel_posix, Path) for non-directory entries inside recognized chat template directories,
+    following directory symlinks safely without infinite loops."""
+    try:
+        root_st = p.stat()
+        root_ancestors = {(root_st.st_dev, root_st.st_ino)}
+    except OSError:
+        root_ancestors = set()
+    for dirname in CHAT_TEMPLATE_DIRS:
+        d = p / dirname
+        if not d.is_dir():
+            continue
+        try:
+            st = d.stat()
+        except OSError:
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in root_ancestors:
+            continue
+        stack = [(d, dirname, root_ancestors | {key})]
+        while stack:
+            cur, rel_dir, ancestors = stack.pop()
+            try:
+                children = sorted(cur.iterdir(), key=lambda x: x.name)
+            except OSError:
+                continue
+            dirs = []
+            for child in children:
+                rel = f"{rel_dir}/{child.name}"
+                if _is_hidden_path(rel) or _is_ignored_model_file(rel):
+                    continue
+                if child.is_dir():
+                    try:
+                        cst = child.stat()
+                    except OSError:
+                        continue
+                    ckey = (cst.st_dev, cst.st_ino)
+                    if ckey not in ancestors:
+                        dirs.append((child, rel, ancestors | {ckey}))
+                else:
+                    yield rel, child
+            stack.extend(reversed(dirs))
 
 
 def _is_ignored_model_file(rel):
@@ -2297,6 +2342,13 @@ def model_files(md):
         if blob is None or blob.parent.resolve() != blobs or not f.is_file():
             return None
         out[rel] = (f.stat().st_size, blob.name)
+    for rel, f in _template_dir_entries(p):
+        if rel in out:
+            continue
+        blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
+        if blob is None or blob.parent.resolve() != blobs or not f.is_file():
+            return None
+        out[rel] = (f.stat().st_size, blob.name)
     try:
         indexed = _indexed_shards(p)
     except (ValueError, OSError):
@@ -2339,6 +2391,9 @@ def model_content(md):
         if not f.is_file() or _is_hidden_path(rel) or _is_ignored_model_file(rel):
             continue
         out[rel] = verified_file(f)
+    for rel, f in _template_dir_entries(p):
+        if rel not in out and f.is_file():
+            out[rel] = verified_file(f)
     has_rglob_weights = any(r.endswith(WEIGHTS) for r in out)
     indexed = _indexed_shards(p)
     has_indexed_shards = False
@@ -3993,6 +4048,14 @@ class Server:
         else:
             raise first
         if out is None:  # (every question failed)
+            if rest.get("media") is not None or rest.get("images") is not None:
+                pol = rest.get("early_exit")
+                pol = None if pol is None else str(pol)
+                media_req = dict(rest, questions={"q": {"type": "noul"}})
+                if media_req.get("images") is not None:
+                    media_req = dict(media_req, media=images_as_media(media_req["images"]))
+                await asyncio.get_running_loop().run_in_executor(
+                    self.prep_pool(), self.media_of, media_req, pol)
             out = {"model": self.name, "answers": {},
                    "usage": {"input_tokens": 0, "output_tokens": 0, "questions": 0, "branches": 0}}
         answers = out["answers"]
@@ -4557,6 +4620,9 @@ class Server:
             old, self.queue = self.queue, asyncio.Queue()
             while not old.empty():
                 self.queue.put_nowait(old.get_nowait())
+        gate = getattr(self, "gate", None)
+        if gate is not None and not (getattr(self, "stalled", None) or {}).get("main"):
+            gate.main_stall(False)
         # engine calls in flight: 2 for the CUDA graph engine (one call's host work overlaps the other's forwards)
         slots = asyncio.Semaphore(len(self.lanes) if getattr(self, "lanes", None)
                                   else max(1, getattr(self.backend, "inflight", 1)))
@@ -4566,6 +4632,8 @@ class Server:
         finally:
             if watch is not None:
                 watch.cancel()
+            if gate is not None:
+                gate.main_stall(True)
 
     async def _work(self, loop, slots):
         last = 1  # queue entries in the previous call
@@ -4671,62 +4739,65 @@ class Server:
         self.long_ready = asyncio.Event()  # bound to this loop
         if self.long_entries:
             self.long_ready.set()
-        while True:
-            await self.long_ready.wait()
-            self.long_entries[:] = [e for e in self.long_entries if not e[2].done()]  # (cancelled: dropped)
-            if self.long_failed:  # (--long-lane auto after its engine call failed: the main lane answers them)
-                self.long_to_main(self.long_entries)
-                self.long_entries.clear()
-            if not self.long_entries:
-                self.long_ready.clear()
-                continue
-            now, rate = time.perf_counter(), self.long_rate
-            order = sorted(self.long_entries, key=lambda e: ((now - e[5]) / (e[6] * rate) + 1, -e[6]), reverse=True)
-            batch, total = [], 0  # the highest response ratios first, up to LONG_BATCH requests / LONG_BATCH_TOKENS
-            for e in order:
-                if batch and (len(batch) >= self.LONG_BATCH or total + e[6] > self.LONG_BATCH_TOKENS
-                              or e[3] != batch[0][3]):
+        try:
+            while True:
+                await self.long_ready.wait()
+                self.long_entries[:] = [e for e in self.long_entries if not e[2].done()]  # (cancelled: dropped)
+                if self.long_failed:  # (--long-lane auto after its engine call failed: the main lane answers them)
+                    self.long_to_main(self.long_entries)
+                    self.long_entries.clear()
+                if not self.long_entries:
+                    self.long_ready.clear()
                     continue
-                batch.append(e)
-                total += e[6]
-            for e in batch:
-                self.long_entries.remove(e)
-            self.started(batch)
-            if not self.long_entries:
-                self.long_ready.clear()
-            groups = [(e[0], e[1]) + ((e[4],) if e[4] else ()) for e in batch]
-            t0 = time.perf_counter()
-            self.gate.start()
-            call = object()
-            self.watch(call, "long", total, [e[2] for e in batch])  # (--stall-s)
-            # a bounded wait: once a long request (of this call, or one still waiting for the lane) has waited
-            # MAX_WAIT_S, this call holds the GPU until it ends (LaneGate)
-            age = t0 - min(e[5] for e in batch + self.long_entries)
-            timer = None
-            if age >= self.gate.MAX_WAIT_S:
-                self.gate.hold(True)
-            else:
-                timer = loop.call_later(self.gate.MAX_WAIT_S - age, self.gate.hold, True)
-            try:
-                out = await loop.run_in_executor(pool, functools.partial(self.backend.run_long, groups, batch[0][3],
-                                                                         between=self.gate.between))
-                if len(out) != len(batch):
-                    raise RuntimeError(f"long backend returned {len(out)} groups for {len(batch)} entries")
-                for e, o in zip(batch, out):
-                    _answer(e[2], o)
-                self.long_rate = 0.8 * self.long_rate + 0.2 * (time.perf_counter() - t0) / max(total, 1)
-            except Exception as ex:  # noqa: BLE001
-                if out_of_memory(ex):  # the main lane retries a state that does not fit in chunks (_tree_hidden)
-                    self.long_oom(batch, ex)
-                elif self.long_auto:  # the default's long lane must not fail requests that the main lane answers:
-                    self.long_to_main(batch, ex)  # they, and later ones, go there
+                now, rate = time.perf_counter(), self.long_rate
+                order = sorted(self.long_entries, key=lambda e: ((now - e[5]) / (e[6] * rate) + 1, -e[6]), reverse=True)
+                batch, total = [], 0  # the highest response ratios first, up to LONG_BATCH requests / LONG_BATCH_TOKENS
+                for e in order:
+                    if batch and (len(batch) >= self.LONG_BATCH or total + e[6] > self.LONG_BATCH_TOKENS
+                                  or e[3] != batch[0][3]):
+                        continue
+                    batch.append(e)
+                    total += e[6]
+                for e in batch:
+                    self.long_entries.remove(e)
+                self.started(batch)
+                if not self.long_entries:
+                    self.long_ready.clear()
+                groups = [(e[0], e[1]) + ((e[4],) if e[4] else ()) for e in batch]
+                t0 = time.perf_counter()
+                self.gate.start()
+                call = object()
+                self.watch(call, "long", total, [e[2] for e in batch])  # (--stall-s)
+                # a bounded wait: once a long request (of this call, or one still waiting for the lane) has waited
+                # MAX_WAIT_S, this call holds the GPU until it ends (LaneGate)
+                age = t0 - min(e[5] for e in batch + self.long_entries)
+                timer = None
+                if age >= self.gate.MAX_WAIT_S:
+                    self.gate.hold(True)
                 else:
-                    _fail([e[2] for e in batch], ex)
-            finally:
-                if timer is not None:
-                    timer.cancel()
-                self.gate.hold(False)
-                self.unwatch(call)
+                    timer = loop.call_later(self.gate.MAX_WAIT_S - age, self.gate.hold, True)
+                try:
+                    out = await loop.run_in_executor(pool, functools.partial(self.backend.run_long, groups, batch[0][3],
+                                                                             between=self.gate.between))
+                    if len(out) != len(batch):
+                        raise RuntimeError(f"long backend returned {len(out)} groups for {len(batch)} entries")
+                    for e, o in zip(batch, out):
+                        _answer(e[2], o)
+                    self.long_rate = 0.8 * self.long_rate + 0.2 * (time.perf_counter() - t0) / max(total, 1)
+                except Exception as ex:  # noqa: BLE001
+                    if out_of_memory(ex):  # the main lane retries a state that does not fit in chunks (_tree_hidden)
+                        self.long_oom(batch, ex)
+                    elif self.long_auto:  # the default's long lane must not fail requests that the main lane answers:
+                        self.long_to_main(batch, ex)  # they, and later ones, go there
+                    else:
+                        _fail([e[2] for e in batch], ex)
+                finally:
+                    if timer is not None:
+                        timer.cancel()
+                    self.gate.hold(False)
+                    self.unwatch(call)
+        finally:
+            pool.shutdown(wait=False)
 
     long_ooms = 0  # --long-lane: engine calls of the long lane that ran out of GPU memory (their requests: main lane)
 
@@ -6528,7 +6599,7 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
              ("vllm:num_requests_waiting", "as basal_requests_waiting (vLLM's name)", "gauge", [({}, load["queued"])]),
              ("vllm:num_requests_running", "as basal_requests_running (vLLM's name)", "gauge", [({}, load["running"])]),
              *lanes(load, getattr(srv, "lane_load", lambda: None)()),
-             ("basal_requests_total", "requests served (POST /v1/systemone, /v1/basal, /v1/decisions, MCP tool calls)",
+             ("basal_requests_total", "requests served (POST /v1/systemone, /v1/basal, /v1/decisions, /v1/chat/completions, MCP tool calls)",
               "counter",
               [({}, counts["requests"])]),
              ("basal_requests_failed_total", "requests answered with an error", "counter", [({}, counts["failed"])]),
@@ -6594,13 +6665,19 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
     @asynccontextmanager
     async def lifespan(_app):
+        gate = getattr(srv, "gate", None)
+        if gate is not None and not (getattr(srv, "stalled", None) or {}).get("main"):
+            gate.main_stall(False)
         tasks = [start_worker(srv, srv.worker, "main")]
         if srv.long_tokens is not None:
             tasks.append(start_worker(srv, srv.long_worker, "long"))
         async with mcp_run() if mcp_run else nullcontext():
             yield
+        if gate is not None:
+            gate.main_stall(True)
         for task in tasks:
             task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         for car in (getattr(srv, "chat_sidecar", None), getattr(srv, "sidecar", None)):  # (--chat sidecar, --think)
             if car is not None and hasattr(car, "aclose"):
                 await car.aclose()  # (their clients' connections: never closed)

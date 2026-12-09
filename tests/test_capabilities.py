@@ -148,10 +148,11 @@ def test_the_router_adds_its_own_limits_and_options(tmp_path):
         caps = c.get("/v1/capabilities", headers={"X-API-Key": "ka"}).json()
         models = c.get("/v1/models", headers={"X-API-Key": "ka"})
     assert caps["model"] == "m" and caps["limits"] == {"max_requests": 1024}  # (the replica's, kept)
-    assert caps["router"] == {"replicas": 2, "ready": 2, "max_requests": 7, "max_requests_per_key": 2,
-                              "max_body_bytes": 1000, "api_keys": True, "replica_timeout_s": 30.0, "load_factor": 1.25,
-                              "prefix_affinity": True, "state_holders": False, "cascade_levels": 2,
-                              "blend_models": None, "fallback": False, "routes": []}
+    assert caps["router"] == {"replicas": 2, "ready": 2, "homogeneous": True, "max_requests": 7,
+                              "max_requests_per_key": 2, "max_body_bytes": 1000, "api_keys": True,
+                              "replica_timeout_s": 30.0, "load_factor": 1.25, "prefix_affinity": True,
+                              "state_holders": False, "cascade_levels": 2, "blend_models": None,
+                              "fallback": False, "routes": []}
     assert "http" not in json.dumps(caps["router"]) and models.content == b'{"models": [{"name": "m"}]}'
     plain = R.Router(["http://a"], transport=httpx.MockTransport(handler))
     with TestClient(R.app(plain, poll_s=60)) as c:

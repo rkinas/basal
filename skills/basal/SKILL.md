@@ -55,8 +55,8 @@ Python: `Basal("http://127.0.0.1:8000").decide(state, questions)` (`from basal_s
 | `tool` | the next tool of an agent from tool definitions | `tool`, `call` |
 | `rank` | order up to 10,000 candidates by a yes / no question | `ranking`, `top` |
 
-See docs/QUESTION_TYPES.md for schemas and options (docs/NAVIGATE.md for `rank`). `ask_if` / `depends_on` skip a
-question unless an earlier answer matches (the skipped answer is `null`).
+See docs/QUESTION_TYPES.md for schemas and options (docs/NAVIGATE.md for `rank`). `ask_if` skips a question unless an
+earlier answer matches (the skipped answer is `null`); `depends_on` is only checked (known names, no cycle).
 
 ## Presets
 

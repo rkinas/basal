@@ -532,7 +532,7 @@ def test_capabilities_router_models_for_cascade_fallback_and_routes():
     assert models == {"models": [{"name": "m-small", "weights": "w-small"}]}
     # caps["router"] has NO extra keys
     assert set(caps["router"]) == {
-        "replicas", "ready", "max_requests", "max_requests_per_key", "max_body_bytes",
+        "replicas", "ready", "homogeneous", "max_requests", "max_requests_per_key", "max_body_bytes",
         "api_keys", "replica_timeout_s", "load_factor", "prefix_affinity", "state_holders",
         "cascade_levels", "blend_models", "fallback", "routes",
     }

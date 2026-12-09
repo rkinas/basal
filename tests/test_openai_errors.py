@@ -105,7 +105,8 @@ def test_the_routers_own_errors(path, tmp_path):
         assert r.status_code == status, (path, status, r.text)
         assert isinstance(r.json()["error"], dict) is openai and ("code" not in r.json() or not openai)
         if not openai:
-            assert set(r.json()) == {"error"}  # (as before: basal's replica errors carry no code)
+            expected_code = {503: "SERVICE_UNAVAILABLE", 502: "BAD_GATEWAY", 504: "TIMEOUT"}[status]
+            assert set(r.json()) == {"error", "code"} and r.json()["code"] == expected_code
 
 
 def test_error_object():

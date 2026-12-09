@@ -194,8 +194,14 @@ class BlockFormat:
             N = w.shape[0]
             c = torch.empty((M, N), dtype=dtype, device=q.device)
             if M:
-                wrap_triton(kernel)[grid(M, N)](q, s, w, ws, c, M, N, K, BK=BLOCK, INT=integer,
-                                                ALIGNED=aligned(K, N), num_stages=stages[q.device.index], **TILES)
+                if torch.compiler.is_compiling():
+                    wrap_triton(kernel)[grid(M, N)](q, s, w, ws, c, M, N, K, BK=BLOCK, INT=integer,
+                                                    ALIGNED=aligned(K, N), num_stages=stages[q.device.index], **TILES)
+                else:
+                    with torch.cuda.device(q.device):
+                        wrap_triton(kernel)[grid(M, N)](q, s, w, ws, c, M, N, K, BK=BLOCK, INT=integer,
+                                                        ALIGNED=aligned(K, N), num_stages=stages[q.device.index],
+                                                        **TILES)
             return c
 
         return op

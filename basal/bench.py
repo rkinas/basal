@@ -31,6 +31,7 @@ from .engine import (EagerBackend, ExitGraphBackend, GGUFBackend, GraphBackend, 
                      MPSBackend, OllamaBackend, SGLangBackend, VLLMBackend, resolve)
 from .jsonl import records, write_json
 from .prompt import letter_ids, max_options, model_format, model_layout, render
+from .request import text_of
 from .server import MODES, adapter_refused, adapter_refused_kind, default_mode
 
 GGUF_KINDS = ("gguf", "ollama", "llamacpp")  # the engine serves GGUF weights: --model gives tokenizer and calibration
@@ -268,8 +269,11 @@ def groups_for(tok, qs, fmt=1, layout="canonical"):
         k = len(q["options"])
         if not 2 <= k <= max_options(fmt):
             continue
+        state_text = text_of(q["state"])
+        q_text = text_of(q["question"])
+        opt_texts = [text_of(o) for o in q["options"]]
         perms = [list(range(k)), list(range(k))[::-1]]
-        prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt, layout=layout)
+        prompts = [render(tok, state_text, q_text, [opt_texts[c] for c in p], fmt=fmt, layout=layout)
                    for p in perms]
         ids = letter_ids(tok, prompts[0], k, fmt)
         if ids:

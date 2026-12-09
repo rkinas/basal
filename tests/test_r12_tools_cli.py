@@ -177,6 +177,7 @@ def test_fit_decisions_preserves_query_and_rejects_fragments(monkeypatch):
         "http://127.0.0.1:8000/api/v1/models?deployment=blue/",
         "http://127.0.0.1:8000/api/v1/capabilities?deployment=blue/",
         "http://127.0.0.1:8000/api/v1/models?deployment=blue/",
+        "http://127.0.0.1:8000/api/v1/capabilities?deployment=blue/",
     ]
     assert seen_post == ["http://127.0.0.1:8000/api/v1/systemone?deployment=blue/"]
 

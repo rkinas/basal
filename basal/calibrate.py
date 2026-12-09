@@ -1029,6 +1029,36 @@ def _subtract_intervals(lo, hi, occupied):
     return rem
 
 
+def _baseline_prior_segments(lo, hi, shipped_choice_b, fallback_T):
+    """Partition [lo, hi] into maximal contiguous sub-intervals [(s_lo, s_hi, prior_T, from_bucket), ...] where the
+    effective baseline prior temperature is constant: the first covering bucket in `shipped_choice_b` (matching
+    server.temperature's lookup order), else `fallback_T` (from_bucket=False)."""
+    parsed = [(_parse_bucket(b_name), float(b_val)) for b_name, b_val in shipped_choice_b.items()]
+    segs = []
+    for k in range(lo, hi + 1):
+        prior_T, from_bucket = fallback_T, False
+        for (b_lo, b_hi), b_val in parsed:
+            if b_lo <= k <= b_hi:
+                prior_T, from_bucket = b_val, True
+                break
+        if segs and segs[-1][2] == prior_T and segs[-1][3] == from_bucket:
+            s_lo = segs[-1][0]
+            segs[-1] = (s_lo, k, prior_T, from_bucket)
+        else:
+            segs.append((k, k, prior_T, from_bucket))
+    return segs
+
+
+def _fill_uncovered_bsource(bsource, occupied, reason_for):
+    """Populate `bsource` with the exact disjoint sub-intervals of standard BUCKETS not covered by `occupied` (those
+    falling back to the choice type temperature), sorted by option-count range."""
+    for name, lo, hi in BUCKETS:
+        for u_lo, u_hi in _subtract_intervals(lo, hi, occupied):
+            u_name = name if (u_lo, u_hi) == (lo, hi) else f"{u_lo}-{u_hi}"
+            bsource[u_name] = reason_for(u_lo, u_hi)
+    return dict(sorted(bsource.items(), key=lambda kv: _parse_bucket(kv[0])))
+
+
 def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND, keep=(), memo=None):
     """Temperatures per type (and per choice bucket for format 2) fitted on FIT rows where there are enough decisions,
     blended with the shipped ones from min_blend decisions (0: never), else the shipped ones; types in `keep`
@@ -1038,6 +1068,7 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
     temps, source = {}, {}
     min_per_type = max(1, min_per_type)  # 0 would fit a type that has no decision at all (max() of nothing)
     shipped_B = shipped_B or {}
+    std_names = {name for name, _, _ in BUCKETS}
     for t in PRIMS:
         rs = [r for r in fit_rows if r["prim"] == t]
         if len(rs) >= min_per_type:
@@ -1061,12 +1092,22 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
         if not rs_t or ((t != "choice" or fmt != 2) and not_refitted):
             buckets[t] = dict(bs)
             if fmt == 2 and t == "choice":
-                for name, _, _ in BUCKETS:
-                    bsource[name] = (f"shipped (0 FIT decisions < {min_per_type})" if name in bs
-                                     else f"type temperature (0 FIT decisions < {min_per_type})")
-                for name in bs:
-                    if name not in bsource:
-                        bsource[name] = "shipped (no decisions)"
+                occupied = []
+                for b_name in bs:
+                    b_lo, b_hi = _parse_bucket(b_name)
+                    for s_lo, s_hi in _subtract_intervals(b_lo, b_hi, occupied):
+                        sub_name = f"{s_lo}-{s_hi}"
+                        occupied.append((s_lo, s_hi))
+                        bsource[sub_name] = (
+                            f"shipped (0 FIT decisions < {min_per_type})"
+                            if sub_name in std_names and sub_name == b_name
+                            else "shipped (no decisions)" if sub_name == b_name
+                            else f"shipped (from {b_name})"
+                        )
+                bsource = _fill_uncovered_bsource(
+                    bsource, occupied,
+                    lambda u_lo, u_hi: f"type temperature (0 FIT decisions < {min_per_type})",
+                )
     if fmt == 2 and choice_fit_rows:
         shipped_choice_b = shipped_B.get("choice") or {}
         any_bucket_updated = any(
@@ -1076,34 +1117,43 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
         )
         if not any_bucket_updated and shipped_choice_b:
             buckets["choice"] = dict(shipped_choice_b)
-            for name, lo, hi in BUCKETS:
-                rs = [r for r in choice_fit_rows if lo <= len(r["p"]) <= hi]
-                bsource[name] = (f"shipped ({len(rs)} FIT decisions < {min_per_type})" if name in shipped_choice_b
-                                 else f"type temperature ({len(rs)} FIT decisions < {min_per_type})")
-            for name in shipped_choice_b:
-                if name not in bsource:
-                    bsource[name] = "shipped (custom bucket)"
+            occupied = []
+            for b_name in shipped_choice_b:
+                b_lo, b_hi = _parse_bucket(b_name)
+                for s_lo, s_hi in _subtract_intervals(b_lo, b_hi, occupied):
+                    sub_name = f"{s_lo}-{s_hi}"
+                    occupied.append((s_lo, s_hi))
+                    if sub_name in std_names and sub_name == b_name:
+                        n_rs = sum(s_lo <= len(r["p"]) <= s_hi for r in choice_fit_rows)
+                        bsource[sub_name] = f"shipped ({n_rs} FIT decisions < {min_per_type})"
+                    else:
+                        bsource[sub_name] = "shipped (custom bucket)" if sub_name == b_name else f"shipped (from {b_name})"
+            bsource = _fill_uncovered_bsource(
+                bsource, occupied,
+                lambda u_lo, u_hi: (
+                    f"type temperature ({sum(u_lo <= len(r['p']) <= u_hi for r in choice_fit_rows)} "
+                    f"FIT decisions < {min_per_type})"
+                ),
+            )
         else:
             occupied = []
             for name, lo, hi in BUCKETS:
                 rs = [r for r in choice_fit_rows if lo <= len(r["p"]) <= hi]
-                old = shipped_choice_b.get(name)
                 if len(rs) >= min_per_type:
                     buckets.setdefault("choice", {})[name] = fit_temperature(rs, memo)
                     occupied.append((lo, hi))
                     bsource[name] = f"fitted on {len(rs)} FIT decisions"
                 elif min_blend and len(rs) >= min_blend:
-                    buckets.setdefault("choice", {})[name], w = blend(
-                        fit_temperature(rs, memo), old if old is not None else temps.get("choice", 1.0), len(rs), min_per_type)
-                    occupied.append((lo, hi))
-                    bsource[name] = (f"blended: {w:.0%} fitted on {len(rs)} FIT decisions, {1 - w:.0%} "
-                                     + ("shipped bucket" if old is not None else "type temperature"))
-                elif old is not None:
-                    buckets.setdefault("choice", {})[name] = old
-                    occupied.append((lo, hi))
-                    bsource[name] = f"shipped ({len(rs)} FIT decisions < {min_per_type})"
-                else:
-                    bsource[name] = f"type temperature ({len(rs)} FIT decisions < {min_per_type})"
+                    T_fit = fit_temperature(rs, memo)
+                    segs = _baseline_prior_segments(lo, hi, shipped_choice_b, temps.get("choice", 1.0))
+                    for s_lo, s_hi, prior_T, from_bucket in segs:
+                        sub_name = name if (s_lo, s_hi) == (lo, hi) else f"{s_lo}-{s_hi}"
+                        buckets.setdefault("choice", {})[sub_name], w = blend(T_fit, prior_T, len(rs), min_per_type)
+                        occupied.append((s_lo, s_hi))
+                        bsource[sub_name] = (
+                            f"blended: {w:.0%} fitted on {len(rs)} FIT decisions, {1 - w:.0%} "
+                            + ("shipped bucket" if from_bucket else "type temperature")
+                        )
             # Preserve untouched baseline option-count ranges (and non-overlapping sub-intervals when a custom
             # baseline range partially overlaps a fitted/blended bucket) without creating overlapping ranges.
             for b_name, b_val in shipped_choice_b.items():
@@ -1112,15 +1162,24 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
                     sub_name = f"{s_lo}-{s_hi}"
                     buckets.setdefault("choice", {})[sub_name] = b_val
                     occupied.append((s_lo, s_hi))
-                    bsource[sub_name] = "shipped (custom bucket)" if sub_name == b_name else f"shipped (from {b_name})"
-            for name, lo, hi in BUCKETS:
-                if name not in buckets.get("choice", {}) and not _subtract_intervals(lo, hi, occupied):
-                    bsource.pop(name, None)
+                    if sub_name in std_names and sub_name == b_name:
+                        n_rs = sum(s_lo <= len(r["p"]) <= s_hi for r in choice_fit_rows)
+                        bsource[sub_name] = f"shipped ({n_rs} FIT decisions < {min_per_type})"
+                    else:
+                        bsource[sub_name] = "shipped (custom bucket)" if sub_name == b_name else f"shipped (from {b_name})"
+            bsource = _fill_uncovered_bsource(
+                bsource, occupied,
+                lambda u_lo, u_hi: (
+                    f"type temperature ({sum(u_lo <= len(r['p']) <= u_hi for r in choice_fit_rows)} "
+                    f"FIT decisions < {min_per_type})"
+                ),
+            )
             if "choice" in buckets:
                 buckets["choice"] = dict(sorted(buckets["choice"].items(), key=lambda kv: _parse_bucket(kv[0])))
     elif fmt == 2 and "choice" not in buckets:
-        for name, _, _ in BUCKETS:
-            bsource[name] = f"type temperature (0 FIT decisions < {min_per_type})"
+        bsource = _fill_uncovered_bsource(
+            {}, [], lambda u_lo, u_hi: f"type temperature (0 FIT decisions < {min_per_type})"
+        )
     for t in keep:  # with its thresholds: a shipped threshold is certified with the shipped temperature table only
         if t in shipped_T:
             temps[t], source[t] = shipped_T[t], KEPT_SOURCE
@@ -1132,15 +1191,15 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
             buckets[t] = dict(shipped_B[t])
         if fmt == 2 and t == "choice":
             shipped_choice_b = shipped_B.get("choice") or {}
-            bsource.clear()
-            occupied = [_parse_bucket(n) for n in shipped_choice_b]
-            for name, lo, hi in BUCKETS:
-                if name in shipped_choice_b:
-                    bsource[name] = KEPT_SOURCE
-                elif _subtract_intervals(lo, hi, occupied):
-                    bsource[name] = "type temperature (kept)"
-            for name in shipped_choice_b:
-                bsource[name] = KEPT_SOURCE
+            bsource = {}
+            occupied = []
+            for b_name in shipped_choice_b:
+                b_lo, b_hi = _parse_bucket(b_name)
+                for s_lo, s_hi in _subtract_intervals(b_lo, b_hi, occupied):
+                    sub_name = f"{s_lo}-{s_hi}"
+                    occupied.append((s_lo, s_hi))
+                    bsource[sub_name] = KEPT_SOURCE
+            bsource = _fill_uncovered_bsource(bsource, occupied, lambda u_lo, u_hi: "type temperature (kept)")
     return temps, source, buckets, bsource
 
 
@@ -1653,18 +1712,20 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
             rs = [r for r in rows if r["prim"] == "choice" and lo <= len(r["p"]) <= hi]
             if rs:
                 cert = [r for r in rs if is_cert(r["group"])]
-                old = shipped_choice_b.get(name)
-                if old is None:
-                    for s_name, s_val in shipped_choice_b.items():
-                        s_lo, s_hi = _parse_bucket(s_name)
-                        if s_lo <= lo and hi <= s_hi:
-                            old = s_val
-                            break
-                new = fitted_choice_b.get(name)
+                prior_segs = _baseline_prior_segments(lo, hi, shipped_choice_b, None)
+                if len(prior_segs) == 1 and prior_segs[0][3]:
+                    t_shipped, t_shipped_type = prior_segs[0][2], False
+                elif len(prior_segs) == 1 and not prior_segs[0][3]:
+                    t_shipped, t_shipped_type = shipped_T.get("choice"), True
+                else:
+                    # Baseline served multiple distinct temperatures inside [lo, hi] (split/overlapping custom buckets).
+                    t_shipped, t_shipped_type = None, False
+                fitted_segs = _baseline_prior_segments(lo, hi, fitted_choice_b, None)
+                new = fitted_segs[0][2] if len(fitted_segs) == 1 and fitted_segs[0][3] else None
                 # as served: the bucket's temperature, else the type's (T_*_type: the type's stands in)
                 report["buckets"][name] = dict(n=len(rs), n_cert=len(cert),
-                                               T_shipped=old if old is not None else shipped_T.get("choice"),
-                                               T_shipped_type=old is None,
+                                               T_shipped=t_shipped,
+                                               T_shipped_type=t_shipped_type,
                                                T=new if new is not None else temps.get("choice"), T_type=new is None,
                                                source=src,
                                                ece_shipped=ece(shipped.cs(cert)), ece=ece(fitted.cs(cert)))
@@ -2341,6 +2402,12 @@ def _active_routing(caps):
         if routes:
             desc = ", ".join(map(str, routes)) if isinstance(routes, (list, tuple)) else str(routes)
             reasons.append(f"script routes ({desc})")
+        replicas = rinfo.get("replicas")
+        if (isinstance(replicas, int) and not isinstance(replicas, bool) and replicas > 1
+                and rinfo.get("homogeneous") is not True):
+            reasons.append(
+                f"multi-replica main pool ({replicas} replicas without identical verified inference signatures)"
+            )
     if not reasons:
         rm = caps.get("router_models")
         if isinstance(rm, dict) and any(rm.values()):

@@ -203,9 +203,10 @@ def test_fit_decisions_refuses_routing_features_via_capabilities(monkeypatch, ro
 
 
 def test_plain_router_without_routing_features_remains_allowed(tmp_path, monkeypatch):
-    """A plain load-balancing router (no blend, cascade, fallback, or routes) stays allowed in both fitters."""
-    plain_caps = {"router": {"replicas": 2, "ready": 2, "blend_models": None, "cascade_levels": None,
-                             "fallback": False, "routes": []}}
+    """A plain load-balancing router with verified homogeneous replicas stays allowed in both fitters, while an
+    unverified multi-replica pool (homogeneous omitted or False) is refused."""
+    plain_caps = {"router": {"replicas": 2, "ready": 2, "homogeneous": True, "blend_models": None,
+                             "cascade_levels": None, "fallback": False, "routes": []}}
     entry = _fd_entry()
     bodies = [{"state": "s", "questions": {"q": {"type": "noul", "instructions": "?"}}}]
     decisions = [dict(_fd_row(), req=0)]
@@ -240,6 +241,29 @@ def test_plain_router_without_routing_features_remains_allowed(tmp_path, monkeyp
     monkeypatch.setattr(calibrate, "over_http", ok_cal_http)
     calibrate.main([str(labels), "--url", "http://127.0.0.1:8000", "--no-calibration", "--out", str(out)])
     assert out.exists()
+
+    # Without verified homogeneity, a multi-replica main pool is refused by both fitters
+    unverified_caps = {"router": {"replicas": 2, "ready": 2, "blend_models": None, "cascade_levels": None,
+                                  "fallback": False, "routes": []}}
+    monkeypatch.setattr(
+        httpx, "get",
+        lambda url, **kw: SimpleNamespace(
+            status_code=200, raise_for_status=lambda: None,
+            json=lambda: unverified_caps if url.endswith("/v1/capabilities") else {"models": [entry]},
+        ),
+    )
+    with pytest.raises(fd.FitError, match="multi-replica main pool"):
+        fd.collect("http://127.0.0.1:8000", {"train": (bodies, decisions)}, 1, None)
+    monkeypatch.setattr(
+        httpx, "get",
+        lambda url, **kw: SimpleNamespace(
+            status_code=200,
+            json=lambda: unverified_caps if url.endswith("/v1/capabilities") else {"models": [cal_entry]},
+        ),
+    )
+    with pytest.raises(SystemExit, match="multi-replica main pool"):
+        calibrate.main([str(labels), "--url", "http://127.0.0.1:8000", "--no-calibration",
+                        "--out", str(tmp_path / "refused.json")])
 
 
 @pytest.mark.parametrize("bad_resp", [

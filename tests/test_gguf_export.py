@@ -400,7 +400,10 @@ def test_cli_systemone_reads_the_model_files_and_writes_the_keys(tmp_path, monke
                         lambda d, cal=None: (dict(SYSTEMONE), Path(d) / "CALIBRATION.llamacpp.json"))
     main(["Remek/basal-tiny-GGUF", str(tmp_path / "s1.gguf"), "--gguf", str(raw), "--systemone"])
     assert calls[0]["allow_patterns"] == ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
-                                          "chat_template.jinja", "basal.json", "CALIBRATION*.json", "varloop.json"]
+                                          "chat_template.jinja", "chat_template.json",
+                                          "additional_chat_templates/*.jinja", "additional_chat_templates/*.json",
+                                          "chat_templates/*.jinja", "chat_templates/*.json",
+                                          "basal.json", "CALIBRATION*.json", "varloop.json"]
     assert gguf.GGUFReader(tmp_path / "s1.gguf").fields["llama.decision.type"].contents() == "openjev"
     assert "temperatures from CALIBRATION.llamacpp.json" in capsys.readouterr().out
     with pytest.raises(SystemExit) as e:

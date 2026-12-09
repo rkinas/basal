@@ -19,7 +19,7 @@ Off by default (the replicas' answers then pass through untouched):
                                           only while its top probability at level k is under the k-th
                                           --escalate-below; every answer then also gives its "level" and "model" (as
                                           that replica reports it). A level that is down or does not answer 200 leaves
-                                          the previous answers. Multi and task answers never escalate.
+                                          the previous answers. Multi answers never escalate.
   --blend URL ... --blend-weights W0 W1 ...
                                           a blend: every question is also asked of each --blend pool (one model
                                           each; repeat the flag), and a plain choice / noul / score answer gets the
@@ -32,7 +32,7 @@ Off by default (the replicas' answers then pass through untouched):
                                           of the rest are used); when --replicas is down, only a weight-0 primary
                                           (W0 = 0) fails over to the --blend pools (a positive-weight down primary
                                           returns 503). Every question costs a call per model.
-                                          Multi, act, tool, task answers, questions with coverage / max_error /
+                                          Multi, act, tool answers, questions with coverage / max_error /
                                           evidence keep the first replica's answer. Not with --escalate.
   --fallback URL --fallback-model NAME --fallback-below T
                                           an LLM after the last level (or the single model): a plain choice question
@@ -45,8 +45,7 @@ Off by default (the replicas' answers then pass through untouched):
                                           the basal answer it replaced. Greedy (temperature 0, seed 0), up to
                                           --fallback-max-tokens (8192) tokens. Down, --fallback-timeout (60 s), an
                                           answer that does not parse or is not an option: the basal answer stays.
-                                          Multi, task,
-                                          coverage / max_error / evidence questions and requests with media never go.
+                                          Multi, coverage / max_error / evidence questions and requests with media never go.
                                           --fallback-extra JSON is merged into the chat request (e.g. a thinking
                                           switch); BASAL_FALLBACK_API_KEY, if set, is sent as a bearer token.
   --route SCRIPT=URL[,URL]                requests whose state is mostly in that script (latin, cyrillic, greek,
@@ -1467,11 +1466,37 @@ class Router:
                     f"basal's top probability {top_probability(a):.4f} is below --fallback-below "
                     f"{self.fallback['below']:g}: the fallback LLM ({model}) answered {chosen!r}, not calibrated"), keys,
                     question=qs.get(q))
-            answers[q] = {"type": "choice", "choice": chosen, "probabilities": p,
-                          "confidence": None if probs is None else probs[i], "answered_by": "fallback",
-                          "model": model, "calibrated": False,
-                          "basal": {"choice": a.get("choice"), "confidence": top_probability(a),
-                                    "model": origin.get(q) if level is not None else a.get("model", resp.get("model"))}}
+            blend = a.get("blend") if isinstance(a.get("blend"), dict) else None
+            if level is not None:
+                basal_info = {"choice": a.get("choice"), "confidence": top_probability(a), "model": origin.get(q)}
+            elif blend is not None and isinstance(blend.get("models"), list):
+                b_models = blend["models"]
+                b_weights = blend.get("weights")
+                if isinstance(b_weights, list) and len(b_weights) == len(b_models):
+                    contrib = [(m, w) for m, w in zip(b_models, b_weights)
+                               if isinstance(w, (int, float)) and not isinstance(w, bool) and w > 0]
+                else:
+                    contrib = [(m, None) for m in b_models]
+                if len(contrib) == 1:
+                    basal_info = {"choice": a.get("choice"), "confidence": top_probability(a), "model": contrib[0][0]}
+                elif len(contrib) > 1:
+                    basal_blend = {"models": [m for m, _ in contrib]}
+                    if all(w is not None for _, w in contrib):
+                        basal_blend["weights"] = [w for _, w in contrib]
+                    basal_info = {"choice": a.get("choice"), "confidence": top_probability(a),
+                                  "model": None, "blend": basal_blend}
+                else:
+                    basal_info = {"choice": a.get("choice"), "confidence": top_probability(a),
+                                  "model": a.get("model")}
+            else:
+                basal_info = {"choice": a.get("choice"), "confidence": top_probability(a),
+                              "model": a.get("model", resp.get("model"))}
+            ans = {"type": "choice", "choice": chosen, "probabilities": p,
+                   "confidence": None if probs is None else probs[i], "answered_by": "fallback",
+                   "model": model, "calibrated": False, "basal": basal_info}
+            if a.get("review") is True:
+                ans["review"] = True
+            answers[q] = ans
             answered.append(q)
         resp["fallback"] = {"below": self.fallback["below"], "asked": [q for q, _, _ in go], "answered": answered}
         return json.dumps(resp, ensure_ascii=False).encode()
@@ -1812,7 +1837,8 @@ class Router:
         hs = key_blocks(key) if self.prefix and key is not None else None
         r, how = self.choose(key, pool, hs, only)
         if r is None:
-            return 503, json.dumps(error_object(path, 503, "no basal replica is ready")).encode(), "application/json"
+            return 503, json.dumps(error_object(path, 503, "no basal replica is ready", "SERVICE_UNAVAILABLE")).encode(), \
+                "application/json"
         self.load[r] += 1
         self.routed[(r, how)] += 1
         handed = False  # (a relayed response ends the call's load count when it ends)
@@ -1862,7 +1888,7 @@ class Router:
                 self.set_unready(r)  # deadline was slow (a large rank request): the replica stays in rotation
             what = "connecting" if isinstance(e, httpx.ConnectTimeout) else \
                 f"after {self.timeout:g} s" if self.timeout is not None else f"({type(e).__name__})"
-            body = error_object(path, 504, f"replica {shown(r)}: timed out {what}")
+            body = error_object(path, 504, f"replica {shown(r)}: timed out {what}", "TIMEOUT")
             return 504, json.dumps(body).encode(), "application/json"
         except httpx.ConnectError as e:  # (refused, no route: nothing was sent)
             self.failed[r] += 1
@@ -1870,7 +1896,7 @@ class Router:
             others = self.ready & set(self.pools[pool]) & (self.ready if only is None else set(only))
             if again and others:
                 return await self._send(pool, path, body, headers, key, only, relayed, stream, again=False)
-            return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}")).encode(), \
+            return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}", "BAD_GATEWAY")).encode(), \
                 "application/json"
         except (UnicodeError, httpx.LocalProtocolError) as e:  # (the request's own, before anything was sent)
             err = error_object(path, 400, f"the request cannot be sent on to a replica: {e}", "INVALID_REQUEST")
@@ -1882,7 +1908,7 @@ class Router:
                                    "bytes (its --max-body-mb)", "PAYLOAD_TOO_LARGE")
                 return 413, json.dumps(err).encode(), "application/json"
             self.failed[r] += 1
-            return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}")).encode(), \
+            return 502, json.dumps(error_object(path, 502, f"replica {shown(r)}: {type(e).__name__}", "BAD_GATEWAY")).encode(), \
                 "application/json"
         finally:
             if not handed:
@@ -2134,6 +2160,35 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                 out[k] = v
             return out
 
+        async def _main_homogeneous():
+            configured = router.pools["main"]
+            if len(configured) <= 1:
+                return True
+            ready = main_ready()
+            if len(ready) < len(configured):
+                return False
+
+            async def _fetch_models(u):
+                try:
+                    pr = await router.client.get(_join_url(u, "/v1/models"), timeout=10, headers=req_headers)
+                except Exception:  # noqa: BLE001
+                    return None
+                if pr.status_code != 200:
+                    return None
+                try:
+                    peer = pr.json()
+                except ValueError:
+                    return None
+                if not isinstance(peer, dict) or not isinstance(peer.get("models"), list) or not peer["models"]:
+                    return None
+                return peer["models"]
+
+            got = await asyncio.gather(*(_fetch_models(u) for u in ready))
+            if any(m is None for m in got):
+                return False
+            first = got[0]
+            return all(m == first for m in got[1:])
+
         for r in main_ready():
             try:
                 resp = await router.client.get(_join_url(r, request.url.path), timeout=10, headers=req_headers)
@@ -2149,8 +2204,10 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
                     data = None
                 if isinstance(data, dict):
                     if caps:
+                        info = router_info()
+                        info["homogeneous"] = await _main_homogeneous()
                         extra = await _router_models()
-                        return JSONResponse(dict(data, router=router_info(),
+                        return JSONResponse(dict(data, router=info,
                                                  **({"router_models": extra} if extra else {})))
                     return JSONResponse(dict(data, blend=await _blend_members(data.get("models"))))
             return Response(resp.content, status_code=resp.status_code, media_type="application/json",
@@ -2180,7 +2237,7 @@ def app(router, poll_s=None, procs=(), on_dead=lambda: signal.raise_signal(signa
         if last is not None:
             return Response(last.content, status_code=last.status_code, media_type="application/json",
                             headers=_relayed_headers(last))
-        return JSONResponse({"error": "no basal replica is ready"}, status_code=503)
+        return JSONResponse({"error": "no basal replica is ready", "code": "SERVICE_UNAVAILABLE"}, status_code=503)
 
     async def metrics(_):
         return PlainTextResponse(router.metrics(), media_type="text/plain; version=0.0.4")

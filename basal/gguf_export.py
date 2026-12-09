@@ -59,7 +59,9 @@ LLAMA_BUCKETS = (("2", 2, 2), ("3_5", 3, 5), ("6_10", 6, 10), ("11", 11, SYSTEMO
 SYSTEMONE_COUNTS = {"choice": (2, SYSTEMONE_MAX_OPTIONS), "noul": (2, 2), "score": (2, 10)}
 SYSTEMONE_CALIBRATIONS = ("CALIBRATION.llamacpp.json", "CALIBRATION.gguf.json", "CALIBRATION.json")
 MODEL_FILES = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json", "chat_template.jinja",
-               "basal.json", "CALIBRATION*.json"]  # --gguf --systemone: what the model folder supplies
+               "chat_template.json", "additional_chat_templates/*.jinja", "additional_chat_templates/*.json",
+               "chat_templates/*.jinja", "chat_templates/*.json", "basal.json",
+               "CALIBRATION*.json"]  # --gguf --systemone: what the model folder supplies
 
 
 def merge_rank_scores(tokenizer_json, tokens):

@@ -506,6 +506,58 @@ def _reject_constant(token):
     raise ValueError(f"invalid JSON constant: {token}")
 
 
+_OOM_503 = ("out of gpu memory", "out of memory", "outofmemory")
+_STALLED_503 = ("--stall-s", "worker stopped; restart this server")
+_NOT_READY_503 = (
+    "no basal replica is ready",
+    "no replica is ready",
+    "no replica ready",
+    "requests in flight",
+    "max-requests",
+    "max_requests",
+    "too many requests",
+    "overloaded",
+    "busy",
+    "starting",
+    "warming",
+)
+
+
+def _classify_503(data, err, code):
+    if code in ("OVERLOADED", "STARTING", "SERVICE_UNAVAILABLE"):
+        return NotReady
+    if code == "ENGINE_STALLED":
+        return EngineStalled
+    if code == "OUT_OF_MEMORY":
+        return OutOfMemory
+    if code is not None:
+        return ServerError
+    status = data.get("status") if isinstance(data, dict) else None
+    if status == "starting":
+        return NotReady
+    if status == "stalled":
+        return EngineStalled
+    if isinstance(err, dict):
+        nested_code = err.get("code")
+        if nested_code in ("OVERLOADED", "STARTING", "SERVICE_UNAVAILABLE"):
+            return NotReady
+        if nested_code == "ENGINE_STALLED":
+            return EngineStalled
+        if nested_code == "OUT_OF_MEMORY":
+            return OutOfMemory
+        raw = err.get("message")
+    else:
+        raw = err
+    text = raw.lower() if isinstance(raw, str) else ""
+    if any(k in text for k in _OOM_503):
+        return OutOfMemory
+    if any(k in text for k in _STALLED_503) or ("engine call" in text and "stalled" in text):
+        return EngineStalled
+    if any(k in text for k in _NOT_READY_503):
+        return NotReady
+    return ServerError
+
+
 def _error(r):
     try:
         data = r.json(parse_constant=_reject_constant)
@@ -517,22 +569,18 @@ def _error(r):
         message = f"{err['type']}: {message}" if err.get("type") else message
     else:
         message = r.text if err is None else err
-    starting = isinstance(data, dict) and (data.get("status") == "starting" or data.get("code") == "OVERLOADED") or (
-        isinstance(err, str) and "no basal replica is ready" in err)
+    raw_code = data.get("code") if isinstance(data, dict) else None  # (--error-format openai: the status, not a code)
+    code = raw_code if isinstance(raw_code, str) else None
     if r.status_code in (401, 403):
         cls = AuthError
     elif r.status_code == 503:
-        stalled = isinstance(data, dict) and (data.get("code") == "ENGINE_STALLED" or data.get("status") == "stalled")
-        oom = isinstance(data, dict) and data.get("code") == "OUT_OF_MEMORY"
-        cls = NotReady if starting else EngineStalled if stalled else OutOfMemory if oom else ServerError
+        cls = _classify_503(data, err, code)
     else:
         cls = {422: InvalidRequest}.get(r.status_code, ServerError)
     why = data.get("decision_rules_code") if isinstance(data, dict) else None
     if why is None and isinstance(err, dict):
         why = err.get("decision_rules_code")
-    code = data.get("code") if isinstance(data, dict) else None  # (--error-format openai: the status, not a code)
-    return cls(r.status_code, message, _retry_after(r), why if isinstance(why, str) else None,
-               code if isinstance(code, str) else None)
+    return cls(r.status_code, message, _retry_after(r), why if isinstance(why, str) else None, code)
 
 
 def _json(r):

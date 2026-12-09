@@ -50,13 +50,18 @@ def load_safetensors(path):
 
 
 def model_config(model_dir):
+    from transformers import LlamaConfig
+
     cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
     if cfg.get("model_type") != "llama":
         raise ValueError(f"TPU backend supports Llama-architecture checkpoints, got {cfg.get('model_type')!r}")
     if cfg.get("is_causal") is False:
         raise ValueError("TPU backend supports causal attention only, got is_causal=False: "
                          "serve this checkpoint with --mode eager")
-    act = cfg.get("hidden_act", "silu")  # (transformers' LlamaConfig default)
+    defaults = LlamaConfig().to_dict()
+    act = cfg.get("hidden_act")
+    if act is None:
+        act = defaults["hidden_act"]
     if act != "silu":  # the forward's MLP is SwiGLU (tpu_kernels.swiglu): another activation would be read as SiLU
         raise ValueError(f"TPU backend implements the SiLU-gated MLP (hidden_act 'silu'), got hidden_act {act!r}: "
                          "serve this checkpoint with --mode eager")
@@ -70,23 +75,27 @@ def model_config(model_dir):
         rope = raw_rope
     else:
         rope = {}
-    nh = int(cfg["num_attention_heads"])
+    layers = int(defaults["num_hidden_layers"] if cfg.get("num_hidden_layers") is None else cfg["num_hidden_layers"])
+    hidden = int(defaults["hidden_size"] if cfg.get("hidden_size") is None else cfg["hidden_size"])
+    ffn = int(defaults["intermediate_size"] if cfg.get("intermediate_size") is None else cfg["intermediate_size"])
+    nh = int(defaults["num_attention_heads"] if cfg.get("num_attention_heads") is None else cfg["num_attention_heads"])
     n_kv = cfg.get("num_key_value_heads")
     n_kv = nh if n_kv is None else int(n_kv)
-    hd = int(cfg.get("head_dim") or (cfg["hidden_size"] // nh))
+    hd = int(cfg.get("head_dim") or (hidden // nh))
     eps = cfg.get("rms_norm_eps")
-    eps = 1e-6 if eps is None else eps
+    eps = defaults["rms_norm_eps"] if eps is None else eps
     theta = rope.get("rope_theta")
     if theta is None:
         theta = cfg.get("rope_theta")
     if theta is None:
-        theta = 10000.0
-    return dict(layers=cfg["num_hidden_layers"], hidden=cfg["hidden_size"], ffn=cfg["intermediate_size"], heads=nh,
+        theta = (defaults.get("rope_parameters") or {}).get("rope_theta", 10000.0)
+    max_pos = cfg["max_position_embeddings"] if "max_position_embeddings" in cfg else defaults["max_position_embeddings"]
+    return dict(layers=layers, hidden=hidden, ffn=ffn, heads=nh,
                 kv_heads=n_kv, head_dim=hd, eps=eps, theta=float(theta),
-                max_pos=cfg.get("max_position_embeddings"),
-                attention_bias=bool(cfg.get("attention_bias", False)),
-                mlp_bias=bool(cfg.get("mlp_bias", False)),
-                tie_word_embeddings=bool(cfg.get("tie_word_embeddings", False)))
+                max_pos=max_pos,
+                attention_bias=bool(cfg.get("attention_bias", defaults["attention_bias"])),
+                mlp_bias=bool(cfg.get("mlp_bias", defaults["mlp_bias"])),
+                tie_word_embeddings=bool(cfg.get("tie_word_embeddings", defaults["tie_word_embeddings"])))
 
 
 def stack_params(w, c, dtype="bfloat16"):
@@ -147,12 +156,12 @@ def stack_params(w, c, dtype="bfloat16"):
 
 
 def checkpoint_tensors(model_dir):
-    """{name: array} of a checkpoint's weights (memory-mapped). Matches Transformers' local precedence when both
-    canonical `model.safetensors` and `model.safetensors.index.json` exist (`model.safetensors` wins, failing closed
-    on a broken symlink); otherwise reads the shards `model.safetensors.index.json` names at their paths (also in
-    subfolders; a path outside the folder or a broken index symlink is refused), each tensor from the shard the index
-    gives it; without an index every top-level *.safetensors but the side files of derive.stale (a W4A16 cache), and a
-    tensor that two of them hold is refused (which one a loader reads would be a guess)."""
+    """{name: array} of a checkpoint's weights (memory-mapped). Matches Transformers' local precedence: canonical
+    `model.safetensors` wins whenever present (failing closed on a broken symlink); otherwise reads the shards
+    `model.safetensors.index.json` names at their paths (also in subfolders; a path outside the folder or a broken
+    index symlink is refused), each tensor from the shard the index gives it; without either, every top-level
+    *.safetensors except the side files of derive.stale (a W4A16 cache), refusing a tensor that two of them hold
+    (which one a loader reads would be a guess)."""
     from pathlib import PureWindowsPath
 
     from . import derive
@@ -162,7 +171,7 @@ def checkpoint_tensors(model_dir):
     index = d / "model.safetensors.index.json"
     if single.is_symlink() and not single.is_file():
         raise FileNotFoundError(f"{single}: broken safetensors symlink")
-    if single.is_file() and (index.exists() or index.is_symlink()):
+    if single.is_file():
         return load_safetensors(single)
     if index.exists() or index.is_symlink():
         if not index.exists():

@@ -124,8 +124,9 @@ def test_load_params_reads_the_shards_the_index_names(tmp_path, monkeypatch, sub
     _, got = load_params(src, "float32")
     assert np.array_equal(got["norm"], want["norm"]) and np.array_equal(got["embed"], want["embed"])
     assert all(np.array_equal(got["layers"][k], want["layers"][k]) for k in want["layers"])
-    dup = tmp_path / "dup"  # no index: a tensor two files hold is refused, naming both
+    dup = tmp_path / "dup"  # no index and no canonical model.safetensors: a tensor two files hold is refused, naming both
     m.save_pretrained(dup)
+    (dup / "model.safetensors").rename(dup / "part-a.safetensors")
     save_file({"model.norm.weight": torch.full((64,), 7.0)}, str(dup / "zz-draft.safetensors"))
-    with pytest.raises(ValueError, match=r"model\.norm\.weight is in model\.safetensors and zz-draft\.safetensors"):
+    with pytest.raises(ValueError, match=r"model\.norm\.weight is in part-a\.safetensors and zz-draft\.safetensors"):
         load_params(dup, "float32")

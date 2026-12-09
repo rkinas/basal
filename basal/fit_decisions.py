@@ -234,6 +234,12 @@ def _active_routing(caps):
         if routes:
             desc = ", ".join(map(str, routes)) if isinstance(routes, (list, tuple)) else str(routes)
             reasons.append(f"script routes ({desc})")
+        replicas = rinfo.get("replicas")
+        if (isinstance(replicas, int) and not isinstance(replicas, bool) and replicas > 1
+                and rinfo.get("homogeneous") is not True):
+            reasons.append(
+                f"multi-replica main pool ({replicas} replicas without identical verified inference signatures)"
+            )
     if not reasons:
         rm = caps.get("router_models")
         if isinstance(rm, dict) and any(rm.values()):
@@ -321,6 +327,7 @@ def collect(url, parts, concurrency, api_key):
         rows += answer_rows(decisions, bodies, answers, before.get("early_exit_default"), errors,
                             expected_model=expected_model, dual_reading=before.get("dual_reading"))
     after = dr.inference_signature(model_entry(base, api_key))
+    check_no_blend(base, api_key)
     diff = dr.signature_diff(sig, after)
     if diff:
         raise FitError(f"{_safe_url(base)}: the server's inference signature changed during the collection "

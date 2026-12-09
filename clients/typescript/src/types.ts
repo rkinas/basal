@@ -196,7 +196,12 @@ export interface FallbackChoiceAnswer extends AnswerExtras {
   model: string;
   calibrated: false;
   /** basal's own answer. */
-  basal: { choice?: string; confidence: number | null; model?: string };
+  basal: {
+    choice?: string;
+    confidence: number | null;
+    model?: string | null;
+    blend?: { models: string[]; weights?: number[] };
+  };
 }
 
 /** An answer's `decision` (experimental): what its question's decision_rule decided on the answer's probabilities. */
@@ -471,7 +476,8 @@ export interface ModelInfo {
   early_exit?: string[];
   temperature_per_prim?: Record<string, number>;
   prompt_format?: number;
-  orders?: number;
+  /** Option orders served: a count (1, 2, or --order-average K), "auto", or "2le<N>". */
+  orders?: number | "auto" | `2le${number}`;
   /** basal 3.0 servers: the --decision-rules file loaded (experimental), null without one. */
   decision_rules?: DecisionRulesInfo | null;
   /** basal 3.0 servers: the GPU, --graph-memory-gb and the graph shapes the engine resolved (provenance of a decision
@@ -510,9 +516,8 @@ export interface DecisionRulesInfo {
   }>;
 }
 
-/** GET /health of a server that answers 200 ("ok"): health() throws a BasalError "unavailable" for its 503, while the
- *  server starts or while an engine call is stalled ({"status": "stalled", "engine_call_s"}, basal 3.0). */
-export interface Health {
+/** GET /health of a basal-serve server that answers 200 ("ok"). */
+export interface ServerHealth {
   status: string;
   running: number;
   queued: number;
@@ -520,9 +525,33 @@ export interface Health {
   long?: { running: number; queued: number };
   /** basal 3.0.5: requests whose body is still arriving (each holds a --max-requests place, at most 60 s). */
   reading?: number;
+  ready?: never;
+  replicas?: never;
+  in_flight?: never;
+  pools?: never;
   /** Fields a newer server adds. */
   [field: string]: unknown;
 }
+
+/** GET /health of a basal-router that answers 200 ("ok"). */
+export interface RouterHealth {
+  status: string;
+  ready: number;
+  replicas: number;
+  in_flight: number;
+  pools: Record<string, number>;
+  running?: never;
+  queued?: never;
+  long?: never;
+  reading?: never;
+  /** Fields a newer router adds. */
+  [field: string]: unknown;
+}
+
+/** GET /health of a server or router that answers 200 ("ok"): health() throws a BasalError "unavailable" for its 503,
+ *  while the server starts, while an engine call is stalled ({"status": "stalled", "engine_call_s"}, basal 3.0), or
+ *  while a router has no ready replica. */
+export type Health = ServerHealth | RouterHealth;
 
 /** GET /v1/capabilities (basal 3.0): what the server takes; an empty list means it does not take that field. */
 export interface Capabilities {
@@ -572,6 +601,7 @@ export interface Capabilities {
 export interface RouterCapabilities {
   replicas: number;
   ready: number;
+  homogeneous?: boolean;
   max_requests: number;
   max_requests_per_key: number | null;
   max_body_bytes: number;

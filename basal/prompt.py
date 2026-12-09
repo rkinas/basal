@@ -400,9 +400,14 @@ def defang(tok, text):
     return "".join(parts)
 
 
+def _as_text(x):
+    """Strings as they are; structured JSON values as compact JSON (matching request.text_of)."""
+    return x if isinstance(x, str) else json.dumps(x, ensure_ascii=False)
+
+
 def option_text(o, tok=None):
     """An option as shown after its code."""
-    return defang(tok, o)
+    return defang(tok, _as_text(o))
 
 
 # the Polish letters, and the marks (acute, dot above, ogonek) that spell them in NFD, as macOS writes file names and text
@@ -426,13 +431,15 @@ def render(tok, state, question, options, lang=None, fmt=1, layout="canonical", 
     f = FORMATS[fmt]
     if fmt != 1 and not 2 <= len(options) <= len(f["codes"]) or len(options) > len(f["codes"]):
         raise ValueError(f"{len(options)} options (supported: 2..{len(f['codes'])})")
+    state, question = _as_text(state), _as_text(question)
     lang = lang or lang_of(state + question)
     t = f["templates"][lang]
     opts = "\n".join(f"{f['codes'][k]}. {option_text(o, tok)}" for k, o in enumerate(options))
     user = user_template(fmt, lang, layout)
     msgs = [{"role": "system", "content": t["system"]},
             {"role": "user", "content": user.format(state=defang(tok, state), q=defang(tok, question), opts=opts,
-                                                    qs=header_block([defang(tok, x) for x in header or [question]]))}]
+                                                    qs=header_block([defang(tok, _as_text(x))
+                                                                     for x in header or [question]]))}]
     text = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True, enable_thinking=False)
     return text + PREFILL
 
@@ -445,6 +452,7 @@ def media_messages(state, question, options, kinds, lang=None, fmt=2, tok=None):
     f = FORMATS[fmt]
     if fmt != 1 and not 2 <= len(options) <= len(f["codes"]) or len(options) > len(f["codes"]):
         raise ValueError(f"{len(options)} options (supported: 2..{len(f['codes'])})")
+    state, question = _as_text(state), _as_text(question)
     t = f["templates"][lang or lang_of(state + question)]
     state, question = defang(tok, state), defang(tok, question)
     opts = "\n".join(f"{f['codes'][k]}. {option_text(o, tok)}" for k, o in enumerate(options))

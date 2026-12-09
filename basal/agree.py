@@ -45,6 +45,7 @@ from . import synth
 from .cli import non_negative, positive
 from .jsonl import JSONLError, finite, records, write_json
 from .prompt import letter_ids, model_format, model_layout, render
+from .request import text_of
 
 GATE = 0.99
 OLLAMA_URL, LLAMACPP_URL = "http://127.0.0.1:11434", "http://127.0.0.1:8080"
@@ -68,8 +69,11 @@ QUESTIONS = {
 
 def orders(tok, fmt, state, question, options, layout="canonical"):
     """Both option orders of one question -> (token lists, code ids)."""
-    k = len(options)
-    prompts = [render(tok, state, question, [options[c] for c in perm], fmt=fmt, layout=layout)
+    state_text = text_of(state)
+    q_text = text_of(question)
+    opt_texts = [text_of(o) for o in options]
+    k = len(opt_texts)
+    prompts = [render(tok, state_text, q_text, [opt_texts[c] for c in perm], fmt=fmt, layout=layout)
                for perm in (list(range(k)), list(range(k))[::-1])]
     ids = [letter_ids(tok, p, k, fmt) for p in prompts]
     if any(x is None for x in ids):

@@ -781,7 +781,8 @@ basal-serve exports:
   `basal_lane_requests_running{lane=...}`, the same requests by lane (`/health`'s `long`; main + long = the totals
   above). They are families of their own, so a sum over `basal_requests_waiting` stays the total;
 - `basal_requests_total`, `basal_requests_failed_total` and `basal_request_seconds_total` (requests to
-  `/v1/systemone` and `/v1/basal`), and `basal_request_errors_total{code=...}`, the failed ones by error code
+  `/v1/systemone`, `/v1/basal`, `/v1/decisions`, `/v1/chat/completions`, and MCP tool calls), and
+  `basal_request_errors_total{code=...}`, the failed ones by error code
   (`INVALID_REQUEST`: the client's request; `OVERLOADED`, `TIMEOUT`: the load; `OUT_OF_MEMORY`, `ENGINE_STALLED`,
   `INTERNAL_ERROR`: the server);
 - where that time goes: `basal_queue_wait_seconds_total` (requests waiting for their first engine call),

@@ -353,11 +353,15 @@ def test_calibrate_splits_partially_overlapping_custom_buckets_without_overlap()
     assert cb_span["2-10"] == 2.5 and cb_span["27-30"] == 2.5 and "11-26" in cb_span
     _assert_disjoint_buckets(cb_span)
 
-    # Blended partial overlap: 15 FIT rows of 12 options (blended 11-26) + baseline 2-15 -> 2-10 + blended 11-26
+    # Blended partial overlap: 15 FIT rows of 12 options (blended 11-26) + baseline 2-15 -> 2-10 preserved,
+    # 11-15 blended with shipped bucket 2.5, 16-26 blended with type temperature, zero overlap
     rows_blend = _choice_rows(12, n_fit=15, n_cert=5)
     cal_blend, _ = calibrate.fit(rows_blend, base_left, [0.05], min_per_type=50, fmt=2, min_blend=10)
     cb_blend = cal_blend["temperature_per_bucket"]["choice"]
-    assert cb_blend["2-10"] == 2.5 and "11-26" in cb_blend and "2-15" not in cb_blend
+    assert cb_blend["2-10"] == 2.5 and "11-15" in cb_blend and "16-26" in cb_blend
+    assert "2-15" not in cb_blend and "11-26" not in cb_blend
+    assert "shipped bucket" in cal_blend["temperature_source"]["choice 11-15"]
+    assert "type temperature" in cal_blend["temperature_source"]["choice 16-26"]
     _assert_disjoint_buckets(cb_blend)
 
     # Fully covered custom baseline: 2-2 and 3-10 replaced cleanly when 2-10 is fitted

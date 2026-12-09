@@ -29,6 +29,7 @@ from .cli import non_negative, positive
 from .engine import resolve
 from .jsonl import finite, write_json
 from .prompt import letter_ids, max_options, model_format, model_layout, render
+from .request import text_of
 
 
 def top(p):
@@ -59,8 +60,11 @@ def groups_for(tok, qs, m, fmt=1, layout="canonical"):
         k = len(q["options"])
         if not 2 <= k <= max_options(fmt):
             continue
+        state_text = text_of(q["state"])
+        q_text = text_of(q["question"])
+        opt_texts = [text_of(o) for o in q["options"]]
         perms = option_orders(k, m)
-        prompts = [render(tok, q["state"], q["question"], [q["options"][c] for c in p], fmt=fmt, layout=layout)
+        prompts = [render(tok, state_text, q_text, [opt_texts[c] for c in p], fmt=fmt, layout=layout)
                    for p in perms]
         ids = letter_ids(tok, prompts[0], k, fmt)
         if ids and k >= 2:

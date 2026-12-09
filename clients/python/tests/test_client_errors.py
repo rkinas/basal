@@ -53,6 +53,68 @@ def test_out_of_memory_stays_out_of_memory():
     assert not isinstance(e.value, C.NotReady) and str(e.value) == "CUDA out of memory"
 
 
+@pytest.mark.parametrize("body, expected", [
+    ({"error": {"message": "out of GPU memory: retry later, or send a shorter request or fewer questions; "
+                           "the server's log has the details", "type": "server_error", "code": 503}}, C.OutOfMemory),
+    ({"error": {"message": "CUDA out of memory", "type": "server_error", "code": 503}}, C.OutOfMemory),
+    ({"error": {"message": "this server has 8 requests in flight, the most it takes at once (--max-requests 8); "
+                           "retry later", "type": "server_error", "code": 503}}, C.NotReady),
+    ({"error": {"message": "this router has 8 requests in flight, the most it takes at once (--max-requests 8); "
+                           "retry later", "type": "server_error", "code": 503}}, C.NotReady),
+    ({"error": {"message": "no basal replica is ready", "type": "server_error", "param": None, "code": None}},
+     C.NotReady),
+    ({"error": {"message": "server is warming up", "type": "server_error", "code": 503}}, C.NotReady),
+    ({"error": {"message": "server is busy", "type": "server_error", "code": 503}}, C.NotReady),
+    ({"error": {"message": "the engine call serving this request has run 310 s, past its limit of 300 s (--stall-s); "
+                           "retry on another server", "type": "server_error", "code": 503}}, C.EngineStalled),
+    ({"error": {"message": "upstream unavailable", "type": "server_error", "code": 503}}, C.ServerError),
+])
+def test_openai_503_errors_classify_by_message(body, expected):
+    err = C._error(httpx.Response(503, json=body))
+    assert type(err) is expected
+    assert err.status == 503 and err.code is None and err.retryable
+
+
+@pytest.mark.parametrize("body, expected", [
+    ({"error": "server is busy", "code": "OUT_OF_MEMORY"}, C.OutOfMemory),
+    ({"error": "out of GPU memory", "code": "OVERLOADED"}, C.NotReady),
+    ({"error": "out of GPU memory", "code": "STARTING"}, C.NotReady),
+    ({"error": "out of GPU memory", "code": "SERVICE_UNAVAILABLE"}, C.NotReady),
+    ({"error": "out of GPU memory", "code": "ENGINE_STALLED"}, C.EngineStalled),
+])
+def test_basal_503_code_takes_precedence_over_message(body, expected):
+    err = C._error(httpx.Response(503, json=body))
+    assert type(err) is expected
+    assert err.code == body["code"]
+
+
+def test_real_server_openai_error_body_503_mapping():
+    server = pytest.importorskip("basal.server")
+    torch = pytest.importorskip("torch")
+
+    oom_body, oom_status = server.error_body(torch.OutOfMemoryError("CUDA out of memory"), "openai")
+    assert oom_status == 503
+    oom_err = C._error(httpx.Response(oom_status, json=oom_body))
+    assert type(oom_err) is C.OutOfMemory and oom_err.code is None and oom_err.retryable
+
+    overloaded = server.Overloaded(
+        "this server has 4 requests in flight, the most it takes at once (--max-requests 4); retry later"
+    )
+    ov_body, ov_status = server.error_body(overloaded, "openai")
+    assert ov_status == 503
+    ov_err = C._error(httpx.Response(ov_status, json=ov_body))
+    assert type(ov_err) is C.NotReady and ov_err.code is None and ov_err.retryable
+
+    stalled = server.EngineStalled(
+        "the engine call serving this request has run 310 s, past its limit of 300 s (--stall-s); "
+        "retry on another server"
+    )
+    st_body, st_status = server.error_body(stalled, "openai")
+    assert st_status == 503
+    st_err = C._error(httpx.Response(st_status, json=st_body))
+    assert type(st_err) is C.EngineStalled and st_err.code is None and st_err.retryable
+
+
 @pytest.mark.parametrize("noul", [None, "0.9", True, 1.5, -0.1])
 def test_a_noul_answer_without_a_probability_is_a_server_error_that_fails_open(noul):
     """Another server's noul answer whose "noul" is no probability raised a TypeError (null) or gave probabilities

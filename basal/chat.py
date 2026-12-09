@@ -87,17 +87,18 @@ _DIRECT_NEG_WORDS = frozenset({"not", "nie", "no", "never", "nigdy"})
 _DIRECT_NEG_PREFIXES = ("avoid", "forbid", "prohibit", "disallow", "zabroni", "unikaj")
 _POST_NO_PRED = (
     r"(?:allowed|valid|permitted|used|accepted|acceptable|"
+    r"returned|chosen|selected|answered|supported|available|"
     r"(?:a[ \t]+(?:valid|permitted|allowed|legal|possible)|an[ \t]+(?:acceptable|allowed))[ \t]+"
     r"(?:answer|choice|reply|response|option|label|category|value)|"
-    r"(?:an[ \t]+(?:option|answer)|the[ \t]+(?:answer|choice|reply|response|option))|"
+    r"(?:an[ \t]+(?:option|answer)|a[ \t]+choice|the[ \t]+(?:answer|choice|reply|response|option))|"
     r"for[ \t]+none)"
 )
 ZERO_POST_NEG = re.compile(
     r"[\"'»”’)\]`]*[ \t]*(?:"
     # EN: explicit prohibition/disallowance after 0 (on the same line)
     r"(?:is|are|(?:should|must)[ \t]+be)[ \t]+"
-    r"(?:never|no[ \t]+longer|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid|unacceptable)|"
-    r"not[ \t]+" + _POST_NO_PRED + r")\b"
+    r"(?:(?:never|no[ \t]+longer|not)[ \t]+" + _POST_NO_PRED
+    + r"|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid|unacceptable))\b"
     r"|(?:isn|aren)['’]?t[ \t]+" + _POST_NO_PRED + r"\b"
     r"|(?:(?:should|must|can|will|may)[ \t]+(?:never|not)|(?:shouldn|mustn|can|won)['’]?t|cannot)[ \t]+"
     r"(?:be[ \t]+(?:used|returned|chosen|selected|answered|accepted|allowed|valid|permitted|acceptable|"
@@ -175,8 +176,12 @@ def to_systemone(body, max_options=255, max_prompt=None, max_chars=None, max_ins
     for k, why in REFUSED.items():
         if body.get(k) not in (None, False, [], {}):
             raise DecisionsError(why, k)
-    if body.get("n") not in (None, 1):  # (null: the default, as OpenAI reads it)
+    n = body.get("n")
+    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n != 1):  # (null: the default, as OpenAI reads it)
         raise DecisionsError("n must be 1: the answer is the decision's argmax", "n")
+    lp = body.get("logprobs")
+    if lp is not None and not isinstance(lp, bool):
+        raise DecisionsError("logprobs must be true or false", "logprobs")
     k = body.get("top_logprobs")
     if k is not None and (isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= 20):
         raise DecisionsError("top_logprobs must be a whole number from 0 to 20", "top_logprobs")
@@ -338,7 +343,7 @@ def to_completion(out, crit, body, model):
     probs, choice = a["probabilities"], a["choice"]
     msg = {"index": 0, "message": {"role": "assistant", "content": str(choice)}, "finish_reason": "stop",
            "logprobs": None}
-    if body.get("logprobs"):
+    if body.get("logprobs") is True:
         k = body.get("top_logprobs") or 0
         top = sorted(keys, key=lambda x: -probs[x])[:k]
         tok = lambda x: {"token": x, "logprob": _lp(probs[x]), "bytes": list(x.encode())}  # noqa: E731

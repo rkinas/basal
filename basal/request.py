@@ -677,6 +677,11 @@ def _parse_head_framing(head, ws_enabled, is_httptools):
     return _S_HEAD, 0
 
 
+_ERR_431 = (b"HTTP/1.1 431 Request Header Fields Too Large\r\n", "Request header fields too large.")
+_ERR_400 = (b"HTTP/1.1 400 Bad Request\r\n", "Invalid HTTP request.")
+_ERR_408 = (b"HTTP/1.1 408 Request Timeout\r\n", "Request header timeout.")
+
+
 def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
     """A uvicorn HTTP protocol class that bounds total request-line + header + chunk-framing/trailer bytes (431) via
     a deterministic wire-level HTTP/1.1 framing validator before uvicorn parses bytes, and caps the time a client may
@@ -703,6 +708,9 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
             self._crlf_seen_cr = False
             self._head_rejected = False
             self._head_timer = None
+            self._valid_msgs = 0
+            self._done_responses = 0
+            self._deferred_error = None
             super().connection_made(transport)
             self._arm_head_timer()
 
@@ -715,9 +723,7 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                 self._head_timer.cancel()
                 self._head_timer = None
 
-        def _send_head_error(self, status_line, msg):
-            self._head_rejected = True
-            self._cancel_head_timer()
+        def _write_head_error(self, status_line, msg):
             if self.transport is not None and not self.transport.is_closing():
                 content = [status_line]
                 for name, value in self.server_state.default_headers:
@@ -732,30 +738,66 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                 self.transport.write(b"".join(content))
                 self.transport.close()
 
+        def _send_head_error(self, status_line, msg):
+            self._head_rejected = True
+            self._cancel_head_timer()
+            if self.transport is None or self.transport.is_closing():
+                return
+            if self._valid_msgs > self._done_responses:
+                self._deferred_error = (status_line, msg)
+                flow = getattr(self, "flow", None)
+                if flow is not None:
+                    flow.pause_reading()
+                return
+            self._write_head_error(status_line, msg)
+
         def _send_431(self):
-            self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
-                                  "Request header fields too large.")
+            self._send_head_error(*_ERR_431)
 
         def _send_400(self):
-            self._send_head_error(b"HTTP/1.1 400 Bad Request\r\n", "Invalid HTTP request.")
+            self._send_head_error(*_ERR_400)
 
         def _on_head_timeout(self):
             self._head_timer = None
             if self._state == _S_HEAD and not self._head_rejected:
                 if not self._head_started:
                     cycle = getattr(self, "cycle", None)
-                    if cycle is not None and not getattr(cycle, "response_complete", True):
+                    if self._valid_msgs > self._done_responses or (
+                        cycle is not None and not getattr(cycle, "response_complete", True)
+                    ):
                         self._arm_head_timer()
                         return
-                self._send_head_error(b"HTTP/1.1 408 Request Timeout\r\n", "Request header timeout.")
+                self._send_head_error(*_ERR_408)
+
+        def on_response_complete(self):
+            self._done_responses += 1
+            if self._deferred_error is not None and self._done_responses >= self._valid_msgs:
+                self.server_state.total_requests += 1
+                self._unset_keepalive_if_required()
+                pipeline = getattr(self, "pipeline", None)
+                if pipeline is not None:
+                    pipeline.clear()
+                err, self._deferred_error = self._deferred_error, None
+                self._write_head_error(*err)
+                return
+            super().on_response_complete()
+            if self._deferred_error is not None:
+                flow = getattr(self, "flow", None)
+                if flow is not None:
+                    flow.pause_reading()
 
         def send_400_response(self, msg):
             if self._head_rejected:
-                return
+                if self._deferred_error is None:
+                    return
+                # An earlier pipelined request ahead of our deferred error failed protocol parsing (e.g. H11
+                # lazy cycle parsing): discard the later deferred error and let uvicorn send this 400 and close.
+                self._deferred_error = None
             super().send_400_response(msg)
 
         def connection_lost(self, exc):
             self._cancel_head_timer()
+            self._deferred_error = None
             super().connection_lost(exc)
 
         def shutdown(self):
@@ -763,11 +805,11 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
             super().shutdown()
 
         def _validate_wire(self, data):
-            pos, n = 0, len(data)
+            pos, n, completed_end, completed_msgs = 0, len(data), 0, 0
             while pos < n:
                 st = self._state
                 if st == _S_PASSTHROUGH:
-                    return True
+                    return None, completed_end, completed_msgs
                 if st == _S_HEAD:
                     self._arm_head_timer()
                     if not self._head_started:
@@ -777,8 +819,7 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                         lead = p - pos
                         if lead:
                             if self._head_bytes + lead > self.max_head_bytes:
-                                self._send_431()
-                                return False
+                                return _ERR_431, completed_end, completed_msgs
                             self._head_bytes += lead
                             pos = p
                         if pos < n:
@@ -787,8 +828,7 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                             break
                     rem = self.max_head_bytes - self._head_bytes
                     if rem <= 0:
-                        self._send_431()
-                        return False
+                        return _ERR_431, completed_end, completed_msgs
                     take = data[pos:pos + rem]
                     prev_len = len(self._head_buf)
                     tail_start = max(0, prev_len - 3)
@@ -796,8 +836,7 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                     end = _find_head_end(window)
                     if end < 0:
                         if n - pos > rem:
-                            self._send_431()
-                            return False
+                            return _ERR_431, completed_end, completed_msgs
                         self._head_buf.extend(take)
                         self._head_bytes += len(take)
                         pos = n
@@ -813,15 +852,16 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                         ws_enabled = getattr(self, "ws_protocol_class", None) is not None
                         nxt, body_rem = _parse_head_framing(head, ws_enabled, is_httptools)
                         if nxt == _S_REJECT_400:
-                            self._send_400()
-                            return False
+                            return _ERR_400, completed_end, completed_msgs
                         if nxt == _S_UPGRADE_DROP:
                             self._state = _S_HEAD
                             self._head_bytes = 0
-                            return True
+                            return None, pos, completed_msgs + 1
                         self._state = nxt
                         if nxt == _S_HEAD:
                             self._head_bytes = 0
+                            completed_end = pos
+                            completed_msgs += 1
                         elif nxt == _S_BODY_CL:
                             self._body_rem = body_rem
                         elif nxt == _S_CHUNK_LINE:
@@ -836,44 +876,39 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                         self._head_buf.clear()
                         self._head_started = False
                         self._state = _S_HEAD
+                        completed_end = pos
+                        completed_msgs += 1
                 elif st == _S_CHUNK_LINE:
                     nl = data.find(b"\n", pos)
                     if nl < 0:
                         piece = data[pos:]
                         if self._framing_bytes + len(self._line_buf) + len(piece) > self.max_head_bytes + 18:
-                            self._send_431()
-                            return False
+                            return _ERR_431, completed_end, completed_msgs
                         self._line_buf.extend(piece)
                         if self._framing_bytes + _chunk_line_cost(self._line_buf) > self.max_head_bytes:
-                            self._send_431()
-                            return False
+                            return _ERR_431, completed_end, completed_msgs
                         pos = n
                     else:
                         piece = data[pos:nl + 1]
                         if self._framing_bytes + len(self._line_buf) + len(piece) > self.max_head_bytes + 18:
-                            self._send_431()
-                            return False
+                            return _ERR_431, completed_end, completed_msgs
                         self._line_buf.extend(piece)
                         line = bytes(self._line_buf)
                         self._line_buf.clear()
                         pos = nl + 1
                         self._framing_bytes += _chunk_line_cost(line)
                         if self._framing_bytes > self.max_head_bytes:
-                            self._send_431()
-                            return False
+                            return _ERR_431, completed_end, completed_msgs
                         if not line.endswith(b"\r\n") or b"\r" in line[:-2]:
-                            self._send_400()
-                            return False
+                            return _ERR_400, completed_end, completed_msgs
                         semi = line.find(b";")
                         size_part = line[:semi] if semi >= 0 else line
                         size_hex = size_part.rstrip(b"\r\n").rstrip(b" \t")
                         if not size_hex or not all(c in _HEX_BYTES for c in size_hex):
-                            self._send_400()
-                            return False
+                            return _ERR_400, completed_end, completed_msgs
                         norm_hex = size_hex.lstrip(b"0") or b"0"
                         if len(norm_hex) > 16:
-                            self._send_400()
-                            return False
+                            return _ERR_400, completed_end, completed_msgs
                         size = int(norm_hex, 16)
                         if size == 0:
                             self._state = _S_TRAILERS
@@ -896,29 +931,25 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                             self._crlf_seen_cr = False
                             self._state = _S_CHUNK_LINE
                         else:
-                            self._send_400()
-                            return False
+                            return _ERR_400, completed_end, completed_msgs
                     elif b == 13:
                         pos += 1
                         self._crlf_seen_cr = True
                     else:
-                        self._send_400()
-                        return False
+                        return _ERR_400, completed_end, completed_msgs
                 elif st == _S_TRAILERS:
                     nl = data.find(b"\n", pos)
                     if nl < 0:
                         piece = data[pos:]
                         if self._framing_bytes + len(piece) > self.max_head_bytes:
-                            self._send_431()
-                            return False
+                            return _ERR_431, completed_end, completed_msgs
                         self._framing_bytes += len(piece)
                         self._line_buf.extend(piece)
                         pos = n
                     else:
                         piece = data[pos:nl + 1]
                         if self._framing_bytes + len(piece) > self.max_head_bytes:
-                            self._send_431()
-                            return False
+                            return _ERR_431, completed_end, completed_msgs
                         self._framing_bytes += len(piece)
                         is_empty = (not self._line_buf and piece in (b"\r\n", b"\n")) or (
                             self._line_buf == b"\r" and piece == b"\n"
@@ -931,13 +962,22 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                             self._head_buf.clear()
                             self._head_started = False
                             self._state = _S_HEAD
-            return True
+                            completed_end = pos
+                            completed_msgs += 1
+            return None, completed_end, completed_msgs
 
         def data_received(self, data):
             if self._head_rejected:
                 return
-            if data and not self._validate_wire(data):
-                return
+            if data:
+                err, completed_end, completed_msgs = self._validate_wire(data)
+                if completed_msgs:
+                    self._valid_msgs += completed_msgs
+                if err is not None:
+                    if completed_end:
+                        super().data_received(data[:completed_end])
+                    self._send_head_error(*err)
+                    return
             super().data_received(data)
 
     return BoundedHttpProtocol

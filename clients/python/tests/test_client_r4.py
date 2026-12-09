@@ -76,9 +76,12 @@ def test_503_error_mapping_for_health_and_unknown_or_openai_503():
     with pytest.raises(C.ServerError) as unk:
         call({"error": "upstream unavailable"})
     assert type(unk.value) is C.ServerError and C.retryable(unk.value)
-    with pytest.raises(C.ServerError) as oai:
+    with pytest.raises(C.ServerError) as oai_unk:
+        call({"error": {"message": "upstream unavailable", "type": "server_error", "code": 503}})
+    assert type(oai_unk.value) is C.ServerError and C.retryable(oai_unk.value)
+    with pytest.raises(C.OutOfMemory) as oai_oom:
         call({"error": {"message": "CUDA out of memory", "type": "server_error", "code": 503}})
-    assert type(oai.value) is C.ServerError and C.retryable(oai.value)
+    assert type(oai_oom.value) is C.OutOfMemory and C.retryable(oai_oom.value)
     with pytest.raises(C.OutOfMemory) as oom:
         call({"error": "CUDA out of memory", "code": "OUT_OF_MEMORY"})
     assert type(oom.value) is C.OutOfMemory

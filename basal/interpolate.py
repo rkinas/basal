@@ -42,6 +42,7 @@ from . import derive
 # card, manifest and checksums describe the source checkpoint; its NVFP4 activation scales, evidence head, early-exit
 # heads and thinking adapter were measured or trained on its weights). Its calibrations are copied (derive.CALIBRATIONS)
 SKIP = {".gitattributes", "hf_quant_config.json"}
+CHAT_TEMPLATE_DIRS = ("chat_templates", "additional_chat_templates")
 # weight files of any format, and their indexes: the merged weights are the only ones in the output
 WEIGHT_SUFFIXES = {".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf", ".h5", ".msgpack", ".onnx"}
 WEIGHT_PREFIXES = ("model.safetensors.index", "pytorch_model", "tf_model", "flax_model", "model.onnx")
@@ -60,8 +61,12 @@ def torch_dtypes():
 
 # tokenizer.json sections that do not change the token ids of a text
 TOKENIZER_IGNORE = {"version", "truncation", "padding"}
-# safetensors dtypes of encoded (quantized) weights
-QUANTIZED_DTYPES = {"F8_E4M3", "F8_E5M2", "F8_E8M0", "F4", "U8", "I8", "U4", "I4"}
+# safetensors dtypes of encoded / packed (quantized) weights (any non-float weight dtype)
+QUANTIZED_DTYPES = {
+    "F8_E4M3", "F8_E5M2", "F8_E8M0", "F4",
+    "U8", "I8", "U4", "I4", "U16", "I16", "U32", "I32", "U64", "I64", "BOOL",
+}
+_QUANT_SIDECAR_SUFFIXES = (".weight_scale", ".weight_scale_2", ".weight_scale_inv", ".qweight", ".qzeros")
 PROBES = ["Zażółć gęślą jaźń. Ala ma kota, 123 zł!", " leading space\n\nnew lines\ttab", "x  y   ", "",
           "<s>[INST] Pytanie? [/INST]", "<|im_start|>user\nHello world<|im_end|>\n<|im_start|>assistant\n",
           "emoji 🙂 and ünïcödé", "A) tak\nB) nie\nOdpowiedź:"]
@@ -164,7 +169,8 @@ def tokenization_difference(po, pn):
 
 
 def _quantized_file(model_dir):
-    """'quantization_config' or 'hf_quant_config.json' when `model_dir` declares quantized weights, else None."""
+    """'quantization_config', 'quantization', or 'hf_quant_config.json' when `model_dir` declares quantized weights,
+    else None."""
     d = Path(model_dir)
     cfg = d / "config.json"
     if cfg.is_file():
@@ -172,11 +178,30 @@ def _quantized_file(model_dir):
             data = json.loads(cfg.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             data = None
-        if isinstance(data, dict) and "quantization_config" in data:
-            return "quantization_config"
+        if isinstance(data, dict):
+            for section in (data, data.get("text_config")):
+                if not isinstance(section, dict):
+                    continue
+                for key in ("quantization_config", "quantization"):
+                    if key in section and section[key] is not None:
+                        return key
     if (d / "hf_quant_config.json").exists():
         return "hf_quant_config.json"
     return None
+
+
+def _shard_formats(model_dir, shard_map):
+    """Distinct safetensors metadata 'format' strings across the active shards of `model_dir`."""
+    from safetensors import safe_open
+    formats = set()
+    for f in sorted(set(shard_map.values())):
+        with safe_open(f, "pt") as st:
+            meta = st.metadata() or {}
+            if "format" in meta:
+                formats.add(meta["format"])
+    if len(formats) > 1:
+        raise SystemExit(f"{model_dir}: mixed safetensors format metadata ({', '.join(sorted(formats))})")
+    return formats
 
 
 def check_pair(old, new, allow_tokenizer_difference=False):
@@ -216,8 +241,26 @@ def check_pair(old, new, allow_tokenizer_difference=False):
     if a.keys() != b.keys():
         raise SystemExit(f"different tensors: only old {sorted(a.keys() - b.keys())[:5]}, "
                          f"only new {sorted(b.keys() - a.keys())[:5]}")
+    old_formats = _shard_formats(old, a)
+    new_formats = _shard_formats(new, b)
+    if ("mlx" in old_formats) != ("mlx" in new_formats):
+        raise SystemExit(
+            f"incompatible checkpoint formats ({', '.join(sorted(old_formats)) or 'unspecified'} vs "
+            f"{', '.join(sorted(new_formats)) or 'unspecified'}): cannot interpolate a native MLX checkpoint "
+            "with a non-MLX checkpoint"
+        )
+    if old_formats and new_formats and old_formats != new_formats:
+        raise SystemExit(
+            f"safetensors format metadata differs ({', '.join(sorted(old_formats))} vs "
+            f"{', '.join(sorted(new_formats))})"
+        )
     specs = {}
     for k in b:  # shapes and dtypes from the headers, before anything is written
+        if k.endswith(_QUANT_SIDECAR_SUFFIXES) or (
+            (k.endswith(".scales") and k[:-len(".scales")] + ".weight" in b)
+            or (k.endswith(".biases") and k[:-len(".biases")] + ".weight" in b)
+        ):
+            raise SystemExit(f"{k}: quantized checkpoint tensor does not interpolate")
         with safe_open(a[k], "pt") as fo, safe_open(b[k], "pt") as fn:
             so, sn = fo.get_slice(k), fn.get_slice(k)
             if so.get_shape() != sn.get_shape():
@@ -251,7 +294,7 @@ def check_meta(new, meta):
                              f"merged model would be served with it")
 
 
-def save_streamed(path, specs, produce, metadata):
+def save_streamed(path, specs, produce, metadata=None):
     """Writes a safetensors file tensor by tensor: specs is name -> (safetensors dtype, shape), produce(name) returns
     the tensor. The layout is that of safetensors.torch.save_file (tensors ordered by dtype, then name; header padded to
     8 bytes): the order is read from a file of 1-element tensors, so only one tensor is in memory at a time."""
@@ -263,7 +306,7 @@ def save_streamed(path, specs, produce, metadata):
     DTYPES = torch_dtypes()
     proxy = save({k: torch.zeros(1, dtype=DTYPES[d]) for k, (d, _) in specs.items()})
     order = [k for k in json.loads(proxy[8:8 + struct.unpack("<Q", proxy[:8])[0]]) if k != "__metadata__"]
-    header, offset = {"__metadata__": metadata}, 0
+    header, offset = ({"__metadata__": metadata} if metadata is not None else {}), 0
     for k in order:
         d, shape = specs[k]
         size = torch.Size(shape).numel() * torch.empty(0, dtype=DTYPES[d]).element_size()
@@ -328,7 +371,9 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
 
         for rel, keys in by_file.items():
             (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
-            save_streamed(tmp / rel, {k: specs[k] for k in keys}, mixed, {"format": "pt"})
+            with safe_open(new / rel, "pt") as fn:
+                smeta = fn.metadata()
+            save_streamed(tmp / rel, {k: specs[k] for k in keys}, mixed, smeta)
         new_single = new / "model.safetensors"
         if not (new_single.is_symlink() or new_single.exists()) and (new / "model.safetensors.index.json").exists():
             shutil.copyfile(new / "model.safetensors.index.json", tmp / "model.safetensors.index.json")
@@ -336,12 +381,18 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
         for f in meta_from.rglob("*"):
             rel = f.relative_to(meta_from)
             if not f.is_file() or rel.name in SKIP or derive.stale(rel, calibrations=False) \
+                    or rel.parts[0] in CHAT_TEMPLATE_DIRS \
                     or any(p.startswith(".") for p in rel.parts):
                 continue
             if f.suffix in WEIGHT_SUFFIXES or rel.name.startswith(WEIGHT_PREFIXES):
                 continue
             (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(f, tmp / rel)  # (contents only: a read-only basal.json, as a store keeps it, is rewritten below)
+        for dirname in CHAT_TEMPLATE_DIRS:
+            src_ct = meta_from / dirname
+            if not src_ct.is_dir():
+                continue
+            shutil.copytree(src_ct, tmp / dirname, symlinks=False, copy_function=shutil.copyfile)
         info = json.loads((tmp / "basal.json").read_text(encoding="utf-8")) if (tmp / "basal.json").exists() else {}
         info.update({"name": f"{info.get('name', new.name)}-interp-a{alpha:g}",
                      "interpolation": {"old": str(old), "new": str(new), "alpha": alpha,

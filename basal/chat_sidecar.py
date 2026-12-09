@@ -217,7 +217,8 @@ def _bad_media_url(value):
 
 
 def _is_non_data_uri(value):
-    """True when value is a non-data: URI string (including schemed URIs without '://', e.g. 'file:/etc/passwd')."""
+    """True when value is a non-data: URI string (including schemed URIs without '://', e.g. 'file:/etc/passwd').
+    Raw base64 payloads (which may start with '//' for 0xFFF* bytes such as MP3/AAC frames) are allowed."""
     if not isinstance(value, str):
         return False
     s = value.strip()
@@ -236,7 +237,7 @@ def _bad_media_val(value, key=None):
     while stack:
         val, cur_key = stack.pop()
         if isinstance(val, str):
-            if cur_key in ("input_audio", "data", "file_data"):
+            if cur_key in ("input_audio", "data", "file_data") or (cur_key and cur_key.endswith("_embeds")):
                 if _is_non_data_uri(val):
                     return True
             elif _bad_media_url(val):
@@ -246,8 +247,11 @@ def _bad_media_val(value, key=None):
                 stack.append((item, cur_key))
         elif isinstance(val, dict):
             if cur_key and cur_key.endswith("_embeds"):
-                for v in val.values():
-                    stack.append((v, cur_key))
+                for k, v in val.items():
+                    if isinstance(k, str) and (k.lower() == "url" or k.lower().endswith("_url")):
+                        stack.append((v, None))
+                    else:
+                        stack.append((v, cur_key))
                 continue
             for k, v in val.items():
                 if not isinstance(k, str):

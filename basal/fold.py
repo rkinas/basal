@@ -54,15 +54,43 @@ def text_config(cfg):
     return cfg["text_config"] if isinstance(cfg.get("text_config"), dict) else cfg
 
 
-def norm_kind(cfg):
+def _qwen35_native_mlx(cfg, where):
+    """True when a Qwen3.5 checkpoint already stores multiplicative (1 + w) RMSNorm weights in native MLX format
+    (matching engine.qwen35_norms), False for raw Hugging Face checkpoints whose RMSNorm scales by 1 + w."""
+    from safetensors import safe_open
+    by_file = {}
+    for k, f in where.items():
+        by_file.setdefault(f, set()).add(k)
+    conv1d_shapes, formats = set(), set()
+    for f, allowed in by_file.items():
+        with safe_open(f, "pt") as st:
+            meta = st.metadata() or {}
+            if "format" in meta:
+                formats.add(meta["format"])
+            for k in st.keys():
+                if k in allowed and "conv1d.weight" in k:
+                    conv1d_shapes.add(tuple(st.get_slice(k).get_shape()))
+    if any(s and s[-1] != 1 for s in conv1d_shapes):
+        return False
+    if conv1d_shapes and any(len(s) == 3 and s[1] != 1 and s[2] == 1 for s in conv1d_shapes):
+        return True
+    if "mlx" in formats:
+        return True
+    return "pt" not in formats and bool(cfg.get("quantization") or text_config(cfg).get("quantization"))
+
+
+def norm_kind(cfg, where=None):
     """How the decoder's final norm applies its weight (NORMS: "scale" or "offset"); SystemExit for a decoder whose
-    norm folding does not know."""
+    norm folding does not know. When `where` (tensor -> shard map) is given for a Qwen3.5 checkpoint already in native
+    MLX format, returns "scale" because its norm weight already holds multiplicative 1 + w."""
     types = [text_config(cfg).get("model_type"), cfg.get("model_type")]
     kind = next((NORMS[t] for t in types if t in NORMS), None)
     if kind is None:
         raise SystemExit(f"basal-fold-temperature: config.json model_type {types[0] or types[1]!r}: folding is "
                          f"implemented for Llama, Gemma 4 and Qwen3.5 checkpoints ({', '.join(sorted(NORMS))}), whose "
                          "final norms it knows; another decoder's norm may apply its weight otherwise")
+    if kind == "offset" and where is not None and _qwen35_native_mlx(cfg, where):
+        return "scale"
     return kind
 
 
@@ -249,6 +277,7 @@ def fold_checkpoint(md, out, T):
                 "and no model.safetensors.index.json says which one is loaded: remove the leftover files"
             )
     where = shards(md)  # canonical model.safetensors first, else index weight_map, else unindexed *.safetensors
+    kind = norm_kind(cfg, where)
     name = norm_name(list(where))
     files = [single] if canonical_single else sorted(set(where.values()) | set(md.glob("*.safetensors")))
     # Pre-validate the scaled final norm tensor, soft cap, and metadata BEFORE creating or writing into out, so an

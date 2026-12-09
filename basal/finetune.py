@@ -150,7 +150,13 @@ def lora_targets(model):
 
 
 CHAT_TEMPLATE_DIRS = ("chat_templates", "additional_chat_templates")
-STALE_EXACT = ("chat_template.jinja", *CHAT_TEMPLATE_DIRS, "varloop.json", "adapter_config.json", "hf_quant_config.json")
+TOKENIZER_FILES = (
+    "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+    "tokenizer.model", "spiece.model", "sentencepiece.bpe.model", "vocab.txt",
+    "special_tokens_map.json", "added_tokens.json", "chat_template.jinja",
+    "chat_template.json", "tekken.json", "tiktoken.model",
+)
+STALE_EXACT = (*TOKENIZER_FILES, *CHAT_TEMPLATE_DIRS, "varloop.json", "adapter_config.json", "hf_quant_config.json")
 
 
 def _is_stale_name(name):
@@ -166,9 +172,10 @@ def _unlink_symlink(path):
 
 
 def clean_stale(out):
-    """Remove files and symlinks in `out` that must not survive from an earlier model under --force: any symlink
-    directly inside `out`, stale calibrations and derived files (derive.stale), varloop.json, chat_template.jinja,
-    adapter_config.json, hf_quant_config.json, *.index.json and *.safetensors."""
+    """Remove files, directories and symlinks in `out` that must not survive from an earlier model under --force:
+    any symlink directly inside `out`, stale calibrations and derived files (derive.stale), recognized tokenizer and
+    chat-template files/directories, varloop.json, adapter_config.json, hf_quant_config.json, *.index.json and
+    *.safetensors."""
     for f in list(Path(out).iterdir()):
         if f.is_symlink():
             f.unlink()

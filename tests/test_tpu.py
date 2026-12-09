@@ -294,8 +294,8 @@ def test_weights_are_read_through_the_index(ckpt, tmp_path, subdir):
 
 
 def test_a_tensor_in_two_files_without_an_index_is_refused(ckpt, tmp_path):
-    """Without an index, two top-level files holding one tensor: which one the loader reads is a guess (here the last
-    in name order won). Refused, naming the tensor and both files."""
+    """Without an index or canonical model.safetensors, two top-level files holding one tensor: which one the loader
+    reads is a guess (here the last in name order won). Refused, naming the tensor and both files."""
     import shutil
 
     from safetensors.torch import save_file
@@ -304,6 +304,7 @@ def test_a_tensor_in_two_files_without_an_index_is_refused(ckpt, tmp_path):
     d, _ = ckpt
     src = tmp_path / "two"
     shutil.copytree(d, src)
+    (src / "model.safetensors").rename(src / "part-a.safetensors")
     save_file({"model.norm.weight": torch.full((64,), 7.0)}, str(src / "zz-draft.safetensors"))
-    with pytest.raises(ValueError, match=r"model\.norm\.weight is in model\.safetensors and zz-draft\.safetensors"):
+    with pytest.raises(ValueError, match=r"model\.norm\.weight is in part-a\.safetensors and zz-draft\.safetensors"):
         load_params(src, "float32")

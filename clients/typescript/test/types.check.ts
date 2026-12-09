@@ -10,12 +10,16 @@ import {
   type DecisionResponse,
   type FailOpen,
   type FallbackChoiceAnswer,
+  type Health,
+  type ModelInfo,
   type MultiAnswer,
   type MultiToolAnswer,
   type NoulAnswer,
   type QuestionError,
   type QuestionTrace,
   type RankAnswer,
+  type RouterHealth,
+  type ServerHealth,
   type SingleToolAnswer,
   type ToolAnswer,
   isQuestionError,
@@ -64,12 +68,54 @@ async function check(b: Basal) {
   const omega: number | null | undefined = listed?.varloop_contrast_omega;
   const loopOpts: Record<string, string | number | boolean> | null | undefined = listed?.varloop_options;
   void [weights, passes, omega, loopOpts];
+  // ModelInfo.orders accepts numeric counts, "auto", and "2le<N>"; callers must narrow before numeric methods
+  ok<Equal<ModelInfo["orders"], number | "auto" | `2le${number}` | undefined>>();
+  const modelExamples: ModelInfo[] = [
+    { name: "m", orders: 1 },
+    { name: "m", orders: 2 },
+    { name: "m", orders: "auto" },
+    { name: "m", orders: "2le4" },
+  ];
+  // @ts-expect-error orders may be "auto" or "2le<N>", not always a number
+  void listed?.orders?.toFixed();
+  // @ts-expect-error only numeric, "auto", or "2le<N>" orders are valid
+  const badOrders: ModelInfo = { name: "m", orders: "3le4" };
+  if (typeof listed?.orders === "number") {
+    const fixedOrders: string = listed.orders.toFixed();
+    void fixedOrders;
+  }
+  void [modelExamples, badOrders];
   // the state cache of GET /v1/capabilities and the bodies still arriving of GET /health are typed (3.0.5)
   const served = await b.capabilities();
   const budget: number | undefined = served.state_cache?.budget_bytes;
   const disk: number | null | undefined = served.state_cache?.disk && served.state_cache.disk.budget_bytes;
   const reading: number | undefined = (await b.health()).reading;
   void [budget, disk, reading];
+  // Health is a union of basal-serve's and basal-router's 200 /health shapes
+  ok<Equal<Health, ServerHealth | RouterHealth>>();
+  const healthExamples: Health[] = [
+    { status: "ok", running: 1, queued: 0, reading: 0 },
+    { status: "ok", ready: 1, replicas: 1, in_flight: 0, pools: { main: 1 } },
+  ];
+  const anyHealth = await b.health();
+  // @ts-expect-error running is absent on a router health response
+  void anyHealth.running.toFixed();
+  // @ts-expect-error queued is absent on a router health response
+  void anyHealth.queued.toFixed();
+  // @ts-expect-error ready is absent on a server health response
+  void anyHealth.ready.toFixed();
+  if (anyHealth.running !== undefined) {
+    const running: number = anyHealth.running;
+    const queued: number = anyHealth.queued;
+    void [running.toFixed(), queued.toFixed()];
+  } else {
+    const ready: number = anyHealth.ready;
+    const replicas: number = anyHealth.replicas;
+    const inFlight: number = anyHealth.in_flight;
+    const mainPool: number | undefined = anyHealth.pools["main"];
+    void [ready.toFixed(), replicas.toFixed(), inFlight.toFixed(), mainPool];
+  }
+  void healthExamples;
   // a multi answer has a threshold only with objective "threshold" (else objective and expected_score)
   // @ts-expect-error threshold may be absent
   const th: number = r.m!.threshold;

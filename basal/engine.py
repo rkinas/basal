@@ -2213,13 +2213,13 @@ class StateCache:
                 continue
             with disk.lock:
                 disk.prefix_loads += 1
-            kv, own = got
-            with self.lock:
-                e = self.entries.get(d[0])
-            if e is not None:  # (stored: used as a memory entry, at 8 / 4 bits as quantised there)
-                kv = e[0]
-            if usable is None or usable(kv if e is None else self._shapes(kv), d[1], len(own)):
-                best, read = (d[0], kv, d[1], len(own), e[4] if e is not None else None), e is None
+            raw_kv, own, promoted = got
+            if promoted is not None:  # (stored: used as a memory entry, at 8 / 4 bits as quantised there)
+                kv, ev = promoted
+            else:
+                kv, ev = raw_kv, None
+            if usable is None or usable(kv if promoted is None else self._shapes(kv), d[1], len(own)):
+                best, read = (d[0], kv, d[1], len(own), ev), promoted is None
                 break
         if best is None:
             return None
@@ -2307,7 +2307,9 @@ class StateCache:
             return key in self.entries
 
     def _promote(self, key, disk=None):
-        """A state read from disk, stored in memory (not written back) -> (KV, token ids), or None."""
+        """A state read from disk, stored in memory (not written back) -> (raw KV, token ids, promoted), or None.
+        `promoted` is (stored KV, ev) captured under the insertion lock when admitted (or already in memory), or None
+        when the encoded entry exceeded self.budget."""
         if disk is None:
             with self.lock:
                 disk = None if self.closed else self.disk
@@ -2316,8 +2318,8 @@ class StateCache:
         found = disk.load(key)
         if found is None:
             return None
-        self.put(key, found[0], tokens=found[1], persist=False)
-        return found
+        promoted = self._store(key, found[0], tokens=found[1], persist=False)
+        return found[0], found[1], promoted
 
     def get(self, key):
         with self.lock:
@@ -2338,16 +2340,20 @@ class StateCache:
             self._sync_and_record_stream(stored, ev)
             return self._unpack(stored)
         found = self._promote(key, disk)  # (the file is read outside the lock)
-        with self.lock:
-            if not found:
+        if found is None:
+            with self.lock:
                 self.misses += 1
-                return None
+            return None
+        raw_kv, _, promoted = found
+        with self.lock:
             self.hits += 1
-            e = self.entries.get(key)
-        if e is None:
-            return found[0]  # (None: larger than the memory budget)
-        self._sync_and_record_stream(e[0], e[4])
-        return self._unpack(e[0])
+            if key in self.entries:
+                self.entries.move_to_end(key)
+        if promoted is None:
+            return raw_kv  # (None: larger than the memory budget)
+        stored, ev = promoted
+        self._sync_and_record_stream(stored, ev)
+        return self._unpack(stored)
 
     def has(self, key):
         """Whether a state is cached, in memory or on disk (no recency update, not counted as a hit or a miss)."""
@@ -2359,10 +2365,9 @@ class StateCache:
             disk = self.disk
         return disk is not None and disk.has(key)
 
-    def put(self, key, kv, tokens=None, replaces=None, persist=True):
-        """Stores a state's keys / values; with its token ids (tokens) it is also found by states that begin with it.
-        replaces: the key of an entry this one extends to its end (an agent loop keeps one entry, not one per step).
-        persist: also to the disk tier, as computed (a state read from there is not written back)."""
+    def _store(self, key, kv, tokens=None, replaces=None, persist=True):
+        """Internal implementation of put(): returns (stored KV, ev) captured under the insertion lock when admitted
+        (or already in memory), or None when the encoded entry exceeds self.budget."""
         own = None
         if tokens is not None:
             own = np.array(tokens, dtype=np.int64, copy=True)
@@ -2383,13 +2388,14 @@ class StateCache:
         if size > self.budget:  # (counted as evicted for the budget: otherwise nothing showed the state was not kept)
             with self.lock:
                 self.evictions += 1
-            return
+            return None
         ev = self._record_event(kv)
         with self.lock:
             if replaces in self.entries:
                 self._drop(replaces)
-            if key in self.entries:
-                return
+            existing = self.entries.get(key)
+            if existing is not None:
+                return existing[0], existing[4]
             blocks = () if own is None else self._blocks(own)
             self.entries[key] = (kv, size, own, blocks, ev)
             self.used += size
@@ -2404,6 +2410,13 @@ class StateCache:
             while self.used > self.budget:
                 self._drop(next(iter(self.entries)))
                 self.evictions += 1
+            return kv, ev
+
+    def put(self, key, kv, tokens=None, replaces=None, persist=True):
+        """Stores a state's keys / values; with its token ids (tokens) it is also found by states that begin with it.
+        replaces: the key of an entry this one extends to its end (an agent loop keeps one entry, not one per step).
+        persist: also to the disk tier, as computed (a state read from there is not written back)."""
+        self._store(key, kv, tokens=tokens, replaces=replaces, persist=persist)
 
     def _unpack(self, kv):
         """A stored entry's keys / values in their dtype (dequantised for 8 / 4 bits)."""
@@ -5970,7 +5983,7 @@ def mlx_config_overrides(cfg, _parent_type=None):
     if isinstance(cfg.get("text_config"), dict):
         t = mlx_config_overrides(cfg["text_config"], _parent_type=cfg.get("model_type") or _parent_type)
         out = {"text_config": {**cfg["text_config"], **t}} if t else {}
-        if cfg.get("model_type") in ("gemma3", "gemma4") and "vocab_size" not in cfg and "vocab_size" in cfg["text_config"]:
+        if cfg.get("model_type") in ("gemma3", "gemma4", "gemma4_unified") and "vocab_size" not in cfg and "vocab_size" in cfg["text_config"]:
             out["vocab_size"] = cfg["text_config"]["vocab_size"]
         return out
     raw_rp = cfg.get("rope_parameters")
@@ -6000,6 +6013,8 @@ def mlx_config_overrides(cfg, _parent_type=None):
         raise Refused(swp_err)
     if swp is not None:
         out["sliding_window_pattern"] = swp
+    if eff_mt in ("gemma3", "gemma3_text") and "sliding_window" not in cfg:
+        out["sliding_window"] = 4096
     if cohere_err := _cohere_rope_refused(cfg, _parent_type=eff_mt):
         raise Refused(cohere_err)
     if eff_mt in ("gemma3", "gemma3_text") and isinstance(raw_rp, dict):
@@ -6064,10 +6079,26 @@ def mlx_config_overrides(cfg, _parent_type=None):
     rp_type = (rp.get("rope_type") or rp.get("type") or "default") if isinstance(rp, dict) else "default"
     if not cfg.get("rope_scaling") and rp_type != "default":
         out["rope_scaling"] = {k: v for k, v in rp.items() if k != "rope_theta"}
-    types = cfg.get("layer_types") or []
+    types = cfg.get("layer_types")
+    if str(eff_mt or "").startswith("gemma4"):
+        if types is None:
+            n_layers = cfg.get("num_hidden_layers")
+            if isinstance(n_layers, int) and not isinstance(n_layers, bool) and n_layers > 0:
+                # Transformers Gemma4TextConfig / Gemma4UnifiedTextConfig default: 5:1 (pattern=6), forcing
+                # the last layer to full_attention (mlx-lm defaults to pattern=5 without forcing last).
+                types = [
+                    "sliding_attention" if (i + 1) % 6 else "full_attention"
+                    for i in range(n_layers)
+                ]
+                types[-1] = "full_attention"
+                out["layer_types"] = types
+        elif isinstance(types, list) and types and types[-1] != "full_attention":
+            types = [*types[:-1], "full_attention"]
+            out["layer_types"] = types
+    types = types or []
     plc = cfg.get("per_layer_config")
     full = [c for i, c in (plc or {}).items()
-            if int(i) < len(types) and types[int(i)] == "full_attention"]
+            if isinstance(c, dict) and int(i) < len(types) and types[int(i)] == "full_attention"]
     for key, name in (("global_head_dim", "head_dim"), ("num_global_key_value_heads", "num_key_value_heads")):
         vals = {c[name] for c in full if name in c}
         if cfg.get(key) is None and len(vals) == 1:
@@ -6112,7 +6143,7 @@ def _safetensors_shards(model_dir):
     for tensor_name, rel in wm.items():
         if not isinstance(tensor_name, str) or not tensor_name:
             raise ValueError(f"{index}: invalid tensor name {tensor_name!r} in weight_map")
-        if not isinstance(rel, str) or not rel or rel.strip() != rel:
+        if not isinstance(rel, str) or not rel or "\x00" in rel or rel.strip() != rel:
             raise ValueError(f"{index}: invalid shard path {rel!r} for tensor {tensor_name!r}")
         norm = rel.replace("\\", "/")
         parts = Path(norm).parts
@@ -6355,18 +6386,23 @@ def mlx_sliding_window_refused(model_dir):
     mt = str(text.get("model_type") or cfg.get("model_type") or "")
     if mt == "gemma2":
         sw = text["sliding_window"] if "sliding_window" in text else 4096
-        if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
-            return None
-        lt = text.get("layer_types")
-        if isinstance(lt, list):
-            has_sw = "sliding_attention" in lt
-        else:
-            n_layers = text.get("num_hidden_layers", 26)
-            has_sw = isinstance(n_layers, int) and not isinstance(n_layers, bool) and n_layers > 0
-        if not has_sw:
-            return None
-        return (f"its config.json enables sliding-window attention (sliding_window={sw}) on a gemma2 model, which "
-                "mlx-lm runs with full attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
+        has_sw = False
+        if isinstance(sw, int) and not isinstance(sw, bool) and sw > 0:
+            lt = text.get("layer_types")
+            if isinstance(lt, list):
+                has_sw = "sliding_attention" in lt
+            else:
+                n_layers = text.get("num_hidden_layers", 26)
+                has_sw = isinstance(n_layers, int) and not isinstance(n_layers, bool) and n_layers > 0
+        if has_sw:
+            return (f"its config.json enables sliding-window attention (sliding_window={sw}) on a gemma2 model, which "
+                    "mlx-lm runs with full attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
+        if "attn_logit_softcapping" in text:
+            cap = text["attn_logit_softcapping"]
+            if not _is_number(cap) or not math.isfinite(float(cap)) or float(cap) <= 0:
+                return (f"its config.json sets attn_logit_softcapping={cap!r} on a gemma2 model, which "
+                        "mlx-lm unconditionally divides by in attention; serve this model with --mode eager (or --mode mps on a Mac)")
+        return None
     if mt not in ("qwen2", "qwen3"):
         return None
     if not text.get("use_sliding_window"):
@@ -6399,6 +6435,13 @@ MLX_ACTIVATIONS = {"llama": ("hidden_act", ("silu", "swish"), "silu"),
                    "qwen2": ("hidden_act", ("silu", "swish"), "silu"),
                    "qwen3": ("hidden_act", ("silu", "swish"), "silu"),
                    "qwen3_5": ("hidden_act", ("silu", "swish"), "silu"),
+                   "granite": ("hidden_act", ("silu", "swish"), "silu"),
+                   "granitemoe": ("hidden_act", ("silu", "swish"), "silu"),
+                   "granitemoehybrid": ("hidden_act", ("silu", "swish"), "silu"),
+                   "cohere": ("hidden_act", ("silu", "swish"), "silu"),
+                   "cohere2": ("hidden_act", ("silu", "swish"), "silu"),
+                   "gemma": ("hidden_act", ("gelu", "gelu_python", "gelu_pytorch_tanh"), "gelu_pytorch_tanh"),
+                   "gemma2": ("hidden_activation", ("gelu_pytorch_tanh",), "gelu_pytorch_tanh"),
                    "gemma3": ("hidden_activation", ("gelu_pytorch_tanh",), "gelu_pytorch_tanh"),
                    "gemma4": ("hidden_activation", ("gelu_pytorch_tanh",), "gelu_pytorch_tanh")}
 _MLX_ACTIVATION_PREFIXES = ("qwen3_5", "gemma3", "gemma4")
@@ -6424,7 +6467,8 @@ def mlx_activation_refused(model_dir):
     if family is None:
         return None
     key, same, default = MLX_ACTIVATIONS[family]
-    act = text.get(key) or default
+    raw = text.get(key)
+    act = default if raw is None else raw
     if act in same:
         return None
     return (f"its config.json sets {key} {act!r}, but --mode mlx computes the MLP of a {family} model with {same[0]} "
@@ -6801,24 +6845,33 @@ class MLXBackend(Capable):
         return m.model.embed_tokens.as_linear(h) if self._tied_head() else m.lm_head(h)
 
     def _code_rows(self, key):
-        """fp32 rows of the output head for the code ids in key (cached), as GraphBackend._rows: the code logits are
-        computed in fp32 from the hidden state (bf16 logits of magnitude 16-32 step by 0.125, which clumps the
-        probabilities). None for a quantised head (its logits come from the head itself)."""
+        """fp32 rows (and optional bias) of the output head for the code ids in key (cached), as GraphBackend._rows:
+        the code logits are computed in fp32 from the hidden state (bf16 logits of magnitude 16-32 step by 0.125, which
+        clumps the probabilities). None for a quantised head (its logits come from the head itself)."""
         def make():
             m = self.lm
             head = m.model.embed_tokens if self._tied_head() else m.lm_head
-            return None if hasattr(head, "scales") else head.weight[self.mx.array(key)].astype(self.mx.float32)
+            if hasattr(head, "scales"):
+                return None
+            idx = self.mx.array(key)
+            w = head.weight[idx].astype(self.mx.float32)
+            bias = getattr(head, "bias", None)
+            b = None if bias is None else bias[idx].astype(self.mx.float32)
+            return w, b
         return code_rows(self.__dict__.setdefault("_wrows", {}), key, make)
 
     def _letters(self, h, lids):
         """Hidden states [n, d] at the readout positions -> softmax over each readout's codes (float32)."""
         mx = self.mx
         key = tuple(sorted({i for ids in lids for i in ids}))
-        W = self._code_rows(key)
-        if W is None:
+        rows = self._code_rows(key)
+        if rows is None:
             z, col = self._head(h).astype(mx.float32), None
         else:
+            W, b = rows if isinstance(rows, tuple) else (rows, None)
             z, col = h.astype(mx.float32) @ W.T, {t: j for j, t in enumerate(key)}
+            if b is not None:
+                z = z + b
         ls = getattr(self, "logit_scale", None)
         if ls is not None:
             z = z * ls
@@ -8053,13 +8106,34 @@ def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
     with torch.device(device), init_empty_weights(include_buffers=False), no_init_weights():
         model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
     sd = {}
-    # The files of the index when there is one (as transformers loads them): another .safetensors file beside the
-    # shards (a consolidated copy, a draft model's) was loaded into the model as well.
-    index = Path(model_dir) / "model.safetensors.index.json"
-    files = (sorted({Path(model_dir) / f for f in json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()})
-             if index.exists() else sorted(Path(model_dir).glob("*.safetensors")))
-    for f in files:
-        sd.update(load_file(str(f), device=str(device)))
+    # Follow Transformers' local loader precedence: canonical model.safetensors wins first (failing closed on a broken
+    # symlink); otherwise read strictly each mapped tensor from its designated shard in model.safetensors.index.json;
+    # without either, load unindexed shards while rejecting duplicate tensor keys across files.
+    root = Path(model_dir)
+    shards, shard_keys = _safetensors_shards(root)
+    if not shards and shard_keys is None:
+        shards = sorted(root.glob("*.safetensors"))
+    index_path = root / "model.safetensors.index.json"
+    for f in shards:
+        loaded = load_file(str(f), device=str(device))
+        if shard_keys is not None:
+            wanted = shard_keys[f]
+            missing_shard = [k for k in sorted(wanted) if k not in loaded]
+            if missing_shard:
+                raise ValueError(
+                    f"{index_path}: shard {f.relative_to(root).as_posix()!r} is missing indexed tensor(s) "
+                    f"{missing_shard[:5]}"
+                )
+            for k in wanted:
+                sd[k] = loaded[k]
+        else:
+            dups = [k for k in sorted(loaded) if k in sd]
+            if dups:
+                raise ValueError(
+                    f"{root}: duplicate tensor key(s) {dups[:5]} across unindexed safetensors shards "
+                    f"(including {f.name!r})"
+                )
+            sd.update(loaded)
     sd = _as_transformers_names(model, sd)
     fp8 = set()
     for name, mod in list(model.named_modules()):
