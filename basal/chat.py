@@ -72,22 +72,32 @@ ZERO_PRE_NEG = re.compile(
     r"never|not|no\s+longer|nie(?:\s+(?:wolno|należy))?|nigdy(?:\s+nie)?)"
     r"(?:\s+(?:ever|just|simply|directly|only|also|even|be))?"
     r"\s+(?:" + _ACTION_VERBS + r")(?:\s+[\"'«„(\[`]*" + _ZERO_FILLER + r"){0,4}"
-    # Explicit prohibitive word + up to 4 non-condition tokens directly before 0
+    # Explicit prohibitive word + up to 4 non-condition/non-conjunction tokens directly before 0
     r"|(?:never|forbid\w*|prohibit\w*|avoid\w*|disallow\w*|nigdy|zabroni\w*|unikaj\w*|nie\s+wolno|nie\s+należy)"
-    r"(?:\s+[\"'«„(\[`]*(?!(?:if|when|unless|jeśli|jeżeli|gdy|gdyby)\b)"
+    r"(?:\s+[\"'«„(\[`]*(?!(?:if|when|unless|and|or|but|then|so|yet|jeśli|jeżeli|gdy|gdyby|i(?!\.)|oraz|ale|lecz)\b)"
     r"(?:(?:[a-z]\.[a-z]|np|tzn|tj|etc|ex)\.,?|\w+(?:['’-]\w+)*)){0,4}"
     # Direct "not 0" / "not option 0" / "nie 0"
     r"|(?:not|nie)(?:\s+[\"'«„(\[`]*" + _ZERO_FILLER + r"){0,3}"
-    r")\s+[\"'«„(\[`]*$",
+    # Direct "no 0"
+    r"|no"
+    r")\s+[\"'«„“‘(\[`]*$",
     re.I,
 )
 ZERO_POST_NEG = re.compile(
-    r"^[\"'»”)\]`]*[ \t]*(?:"
-    r"(?:is|are|should|must|can|will|may)[ \t]+"
-    r"(?:not|never|no[ \t]+longer|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid))\b"
-    r"|(?:isn|aren|shouldn|mustn|can|won)['’]t\b|cannot\b"
-    r"|nie[ \t]+(?:jest|może|wolno|należy)\b"
-    r"|jest[ \t]+(?:zabroni\w*|niedozwol\w*|nieprawid\w*|nieważn\w*)(?!\w)"
+    r"^[\"'»”’)\]`]*[ \t]*(?:"
+    # EN: explicit prohibition/disallowance after 0 (on the same line)
+    r"(?:is|are|(?:should|must)[ \t]+be)[ \t]+"
+    r"(?:never|no[ \t]+longer|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid)|"
+    r"not[ \t]+(?:allowed|valid|permitted|used|accepted|an[ \t]+option|a[ \t]+valid[ \t]+option|for[ \t]+none))\b"
+    r"|(?:isn|aren)['’]?t[ \t]+(?:allowed|valid|permitted|used|accepted|an[ \t]+option|a[ \t]+valid[ \t]+option|for[ \t]+none)\b"
+    r"|(?:(?:should|must|can|will|may)[ \t]+(?:never|not)|(?:shouldn|mustn|can|won)['’]?t|cannot)[ \t]+"
+    r"(?:be[ \t]+(?:used|returned|chosen|selected|answered|accepted)|appear)\b"
+    r"|(?:(?:does|do|must|should)[ \t]+not|(?:doesn|don|can|mustn|shouldn)['’]?t|cannot)[ \t]+"
+    r"(?:mean|represent|stand[ \t]+for|indicate|signify|denote|be[ \t]+used)\b"
+    # PL: explicit prohibition/disallowance after 0 (on the same line)
+    r"|jest[ \t]+(?:zabroni\w*|niedozwol\w*|nieprawid\w*|nieważn\w*|niedopuszczaln\w*)(?!\w)"
+    r"|nie[ \t]+(?:jest[ \t]+(?:dozwol\w*|prawid\w*|ważn\w*|dopuszczaln\w*|używan\w*|poprawn\w*)|"
+    r"oznacza\w*|wolno|może[ \t]+być)(?!\w)"
     r")",
     re.I,
 )
@@ -216,6 +226,18 @@ def to_systemone(body, max_options=255):
     return {"state": state, "questions": {"pick": q}}, crit
 
 
+def _is_negated_zero(text, z):
+    """Whether the 0 at index z has a negation scoped tightly around it in the same clause (pre-0 or post-0)."""
+    seg = text[max(0, z - 96):z]
+    cstart = 0
+    for m in CLAUSE_BREAK.finditer(seg):
+        if m.group(1) is not None:
+            cstart = m.end(1)
+    if ZERO_PRE_NEG.search(seg[cstart:]):
+        return True
+    return ZERO_POST_NEG.match(text[z + 1:z + 96]) is not None
+
+
 def said_zero(text):
     """Whether ZERO matches somewhere in text without a negation scoped tightly around the 0 (immediately before or
     immediately after 0 in the same clause): a 0 on its own, then up to 48 characters of its line, then a "none" word,
@@ -227,28 +249,21 @@ def said_zero(text):
     words = sorted({m.span(1) for r in NONE_AT for m in r.finditer(text)})
     if not words:
         return False
+    zeros = [z for z in zeros if not _is_negated_zero(text, z)]
+    if not zeros:
+        return False
     breaks = [m.start() for m in re.finditer("\n", text)]
 
     def one_line(a, b):  # (no line break in text[a:b]: "." does not match one)
         i = bisect.bisect_left(breaks, a)
         return i == len(breaks) or breaks[i] >= b
 
-    def negated(z):  # negation tightly scoped around z in the same clause (pre-0 or post-0)
-        seg = text[max(0, z - 96):z]
-        cstart = 0
-        for m in CLAUSE_BREAK.finditer(seg):
-            if m.group(1) is not None:
-                cstart = m.end(1)
-        if ZERO_PRE_NEG.search(seg[cstart:]):
-            return True
-        return ZERO_POST_NEG.match(text[z + 1:z + 65]) is not None
-
     for s, e in words:
-        j = bisect.bisect_right(zeros, s - 1) - 1  # (the last 0 before the word: the shortest gap)
-        if j >= 0 and zeros[j] >= s - 49 and one_line(zeros[j] + 1, s) and not negated(zeros[j]):
+        j = bisect.bisect_right(zeros, s - 1) - 1  # (the last non-negated 0 before the word: the shortest gap)
+        if j >= 0 and zeros[j] >= s - 49 and one_line(zeros[j] + 1, s):
             return True
-        j = bisect.bisect_left(zeros, e)  # (the first 0 after it)
-        if j < len(zeros) and zeros[j] <= e + 48 and one_line(e, zeros[j]) and not negated(zeros[j]):
+        j = bisect.bisect_left(zeros, e)  # (the first non-negated 0 after it)
+        if j < len(zeros) and zeros[j] <= e + 48 and one_line(e, zeros[j]):
             return True
     return False
 

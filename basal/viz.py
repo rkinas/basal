@@ -72,12 +72,17 @@ MLX_MODES = ("mlx", "mlx-q8")
 
 
 def lens_parts(model):
-    """(decoder, output head, final logit softcap) the PyTorch lens reads: the Llama model, or the text decoder of a
-    Gemma 4 basal-omni model with its head (bias) and softcap."""
-    if not is_gemma4(model):
-        return model.model, model.lm_head, None
-    tm = text_model(model)
-    return tm, model.get_output_embeddings(), getattr(tm.config, "final_logit_softcapping", None)
+    """(decoder, output head, final logit softcap) the PyTorch lens reads: the model's decoder, output head, and final
+    logit softcap (when configured on the model or its text_config), including Gemma 4 basal-omni models."""
+    if is_gemma4(model):
+        tm = text_model(model)
+        return tm, model.get_output_embeddings(), getattr(tm.config, "final_logit_softcapping", None)
+    cfg = getattr(model, "config", None)
+    tc = getattr(cfg, "text_config", None)
+    softcap = tc.get("final_logit_softcapping") if isinstance(tc, dict) else getattr(tc, "final_logit_softcapping", None)
+    if softcap is None:
+        softcap = cfg.get("final_logit_softcapping") if isinstance(cfg, dict) else getattr(cfg, "final_logit_softcapping", None)
+    return model.model, model.lm_head, softcap
 
 
 @torch.no_grad()

@@ -272,35 +272,105 @@ def _check_checkpoint_overlap(out, src):
     p = Path(src)
     if not p.is_dir():
         return
-    for f in p.iterdir():
-        if not f.is_symlink():
-            continue
-        cur, seen = f, set()
-        for _ in range(40):
-            if not cur.is_symlink():
-                break
-            try:
-                raw = os.readlink(cur)
-            except OSError:
-                break
-            nxt = Path(raw) if os.path.isabs(raw) else (cur.parent / raw)
-            key = os.path.normpath(str(nxt))
-            if key in seen:
-                break
-            seen.add(key)
-            if _paths_overlap(out, nxt) or (nxt.parent != nxt and _paths_overlap(out, nxt.parent)):
-                raise SystemExit(
-                    f"--out and the input checkpoint's symlinked base ({f.name} -> {nxt}) must not overlap"
-                )
-            cur = nxt
+    try:
+        src_resolved = p.resolve()
+    except (OSError, RuntimeError):
+        src_resolved = Path(os.path.abspath(p))
+
+    def _within_src(path):
         try:
-            target = f.resolve()
+            rp = path.resolve()
         except (OSError, RuntimeError):
-            continue
-        if _paths_overlap(out, target) or (target.parent != target and _paths_overlap(out, target.parent)):
-            raise SystemExit(
-                f"--out and the input checkpoint's symlinked base ({f.name} -> {target}) must not overlap"
-            )
+            rp = Path(os.path.abspath(path))
+        if rp == src_resolved or src_resolved in rp.parents:
+            return True
+        try:
+            lp = path.parent.resolve() / path.name if path.parent != path else path
+        except (OSError, RuntimeError):
+            lp = Path(os.path.abspath(path))
+        return lp == src_resolved or src_resolved in lp.parents
+
+    def _base_roots(parent, rel_parts):
+        d = len(rel_parts)
+        if not d:
+            return
+        seen_parents = set()
+        candidates = [Path(os.path.abspath(parent))]
+        try:
+            candidates.append(parent.resolve())
+        except (OSError, RuntimeError):
+            pass
+        for cand in candidates:
+            key = str(cand)
+            if key in seen_parents:
+                continue
+            seen_parents.add(key)
+            if len(cand.parts) <= d + 1:
+                continue
+            base_root = cand.parents[d - 1]
+            if base_root == base_root.parent:
+                continue
+            if derive._tails_match(
+                base_root,
+                list(zip(cand.parts[-d:], rel_parts)),
+                ci_fn=_dir_case_insensitive,
+                ni_fn=_dir_norm_insensitive,
+            ):
+                yield base_root
+
+    def _target_overlaps(target, rel_parts):
+        if _paths_overlap(out, target):
+            return True
+        if _within_src(target):
+            return False
+        if target.parent != target and _paths_overlap(out, target.parent):
+            return True
+        for base_root in _base_roots(target.parent, rel_parts):
+            if _paths_overlap(out, base_root):
+                return True
+        return False
+
+    for root, dirnames, filenames in os.walk(p, followlinks=False):
+        root_p = Path(root)
+        rel_parts = root_p.relative_to(p).parts
+        for name in (*dirnames, *filenames):
+            entry = root_p / name
+            if not entry.is_symlink():
+                continue
+            rel_entry = entry.relative_to(p)
+            cur, seen = entry, set()
+            for _ in range(40):
+                if not cur.is_symlink():
+                    break
+                try:
+                    raw = os.readlink(cur)
+                except OSError:
+                    break
+                if os.path.isabs(raw):
+                    nxt = Path(os.path.normpath(raw))
+                else:
+                    try:
+                        cur_dir = cur.parent.resolve()
+                    except (OSError, RuntimeError):
+                        cur_dir = Path(os.path.abspath(cur.parent))
+                    nxt = Path(os.path.normpath(str(cur_dir / raw)))
+                key = str(nxt)
+                if key in seen:
+                    break
+                seen.add(key)
+                if _target_overlaps(nxt, rel_parts):
+                    raise SystemExit(
+                        f"--out and the input checkpoint's symlinked base ({rel_entry} -> {nxt}) must not overlap"
+                    )
+                cur = nxt
+            try:
+                target = entry.resolve()
+            except (OSError, RuntimeError):
+                continue
+            if _target_overlaps(target, rel_parts):
+                raise SystemExit(
+                    f"--out and the input checkpoint's symlinked base ({rel_entry} -> {target}) must not overlap"
+                )
     bj = p / "basal.json"
     if bj.is_file():
         try:

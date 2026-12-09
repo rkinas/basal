@@ -201,6 +201,40 @@ def _active_routing(caps):
     return reasons
 
 
+def _think_response_reason(res):
+    """Why a /v1/systemone response contains post-think reasoned probabilities instead of raw base-model readouts, or None."""
+    if not isinstance(res, dict):
+        return None
+    answers = res.get("answers")
+    if isinstance(answers, dict):
+        for qn, ans in answers.items():
+            if not isinstance(ans, dict):
+                continue
+            meta = ans.get("meta")
+            meta_think = meta.get("think") if isinstance(meta, dict) else None
+            if isinstance(meta_think, dict) and meta_think.get("used"):
+                return (f"question {qn!r}: the server replaced raw base-model probabilities with reasoned "
+                        "probabilities (meta.think.used is true)")
+            if meta_think is True:
+                return (f"question {qn!r}: the server replaced raw base-model probabilities with reasoned "
+                        "probabilities (meta.think is true)")
+            th = ans.get("think")
+            if isinstance(th, dict):
+                if th.get("used") or th.get("no_think") or th.get("tokens") or th.get("text"):
+                    return (f"question {qn!r}: the server replaced raw base-model probabilities with reasoned "
+                            'probabilities ("think" replaced base readout)')
+            elif th:
+                return (f"question {qn!r}: the server replaced raw base-model probabilities with reasoned "
+                        'probabilities ("think" in answer)')
+    usage = res.get("usage")
+    if isinstance(usage, dict):
+        tq = usage.get("think_questions")
+        if isinstance(tq, (int, float)) and not isinstance(tq, bool) and tq > 0:
+            return (f"the server replaced raw base-model probabilities with reasoned probabilities "
+                    f"(usage.think_questions={tq})")
+    return None
+
+
 def _routed_response_reason(res, expected_model=None):
     """Why a /v1/systemone response cannot be recorded as a single-model reference, or None."""
     if not isinstance(res, dict):
@@ -282,7 +316,19 @@ def make_reference(url, out, note="", key=None):
         )
     items = []
     for req in build_requests():
-        res = call(base, "/v1/systemone", {"state": req["state"], "questions": req["questions"]}, key=key)
+        res = call(
+            base,
+            "/v1/systemone",
+            {"state": req["state"], "questions": req["questions"], "think": "off"},
+            key=key,
+        )
+        why_think = _think_response_reason(res)
+        if why_think:
+            raise SystemExit(
+                f"basal-selfcheck: --make-reference: {req['id']}: {why_think}; "
+                "a reference file must record raw base-model readouts, not post-think reasoned probabilities "
+                "(start the server with --think off)"
+            )
         why = _routed_response_reason(res, info.get("name"))
         if why:
             raise SystemExit(

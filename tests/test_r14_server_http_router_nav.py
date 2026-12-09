@@ -833,6 +833,211 @@ def test_hf_snapshot_model_files_includes_symlinked_shard_directory(tmp_path):
     assert mf["shards/part1.safetensors"][1] == "1" * 64
 
 
+def test_dual_index_checkpoint_reads_only_safetensors_index(tmp_path):
+    # Local checkpoint with both index files, only safetensors shard present (and broken/missing bin shard)
+    d = tmp_path / "dual_local"
+    d.mkdir()
+    (d / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    (d / "model-00001-of-00001.safetensors").write_bytes(b"st-weights")
+    (d / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00001.safetensors"}}), encoding="utf-8",
+    )
+    (d / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": {"w": "pytorch_model-00001-of-00001.bin"}}), encoding="utf-8",
+    )
+    content = srv_mod.model_content(d)
+    assert content is not None
+    assert "model-00001-of-00001.safetensors" in content
+    assert "pytorch_model-00001-of-00001.bin" not in content
+    assert srv_mod._has_weight_files(d) is True
+
+    # HF snapshot with both index files and only safetensors downloaded
+    repo = tmp_path / "models--org--dual"
+    blobs = repo / "blobs"
+    blobs.mkdir(parents=True)
+    snap = repo / "snapshots" / ("b" * 40)
+    snap.mkdir(parents=True)
+    for name, data, bname in (
+        ("config.json", b'{"model_type": "qwen3"}', "a" * 64),
+        ("model-00001.safetensors", b"st-blob", "b" * 64),
+        ("model.safetensors.index.json", json.dumps({"weight_map": {"w": "model-00001.safetensors"}}).encode(), "c" * 64),
+        ("pytorch_model.bin.index.json", json.dumps({"weight_map": {"w": "pytorch_model.bin"}}).encode(), "d" * 64),
+    ):
+        bp = blobs / bname
+        bp.write_bytes(data)
+        os.symlink(os.path.relpath(bp, snap), snap / name)
+    mf = srv_mod.model_files(snap)
+    assert mf is not None
+    assert "model-00001.safetensors" in mf
+    assert "pytorch_model.bin" not in mf
+
+    # Fallback to pytorch_model.bin.index.json when model.safetensors.index.json is absent
+    bin_only = tmp_path / "bin_only"
+    bin_only.mkdir()
+    bin_shards = tmp_path / "bin_shards"
+    bin_shards.mkdir()
+    (bin_shards / "pytorch_model-00001.bin").write_bytes(b"bin-weights")
+    os.symlink(bin_shards, bin_only / "shards")
+    (bin_only / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": {"w": "shards/pytorch_model-00001.bin"}}), encoding="utf-8",
+    )
+    bin_content = srv_mod.model_content(bin_only)
+    assert bin_content is not None and "shards/pytorch_model-00001.bin" in bin_content
+
+    # Broken safetensors index symlink raises OSError instead of falling through to pytorch_model.bin.index.json
+    broken = tmp_path / "broken_idx"
+    broken.mkdir()
+    os.symlink(tmp_path / "no_such_index.json", broken / "model.safetensors.index.json")
+    (broken / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": {"w": "pytorch_model.bin"}}), encoding="utf-8",
+    )
+    with pytest.raises(OSError, match="broken weight index symlink"):
+        srv_mod.model_content(broken)
+
+
+def test_indexed_shards_filters_non_weight_hidden_and_ignored_paths(tmp_path):
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    (ext / "model-00001.safetensors").write_bytes(b"real-weights")
+    (ext / "notes.txt").write_text("not weights", encoding="utf-8")
+    (ext / ".hidden.safetensors").write_bytes(b"hidden-weights")
+    (ext / "README.md").write_text("# card", encoding="utf-8")
+
+    d = tmp_path / "filtered"
+    d.mkdir()
+    (d / "prepared").mkdir()
+    (d / "prepared" / "kernel.safetensors").write_bytes(b"prepared-kernel")
+    os.symlink(ext, d / "shards")
+    (d / "model.safetensors.index.json").write_text(
+        json.dumps({
+            "weight_map": {
+                "a": "shards/model-00001.safetensors",
+                "b": "shards/notes.txt",
+                "c": "shards/.hidden.safetensors",
+                "d": "shards/README.md",
+                "e": "prepared/kernel.safetensors",
+            },
+        }),
+        encoding="utf-8",
+    )
+    content = srv_mod.model_content(d)
+    assert content is not None
+    assert "shards/model-00001.safetensors" in content
+    for excluded in ("shards/notes.txt", "shards/.hidden.safetensors", "shards/README.md", "prepared/kernel.safetensors"):
+        assert excluded not in content
+
+    # HF snapshot model_files ignores non-weight, hidden, and ignored entries in weight_map
+    repo = tmp_path / "models--org--filtered"
+    blobs = repo / "blobs"
+    blobs.mkdir(parents=True)
+    snap = repo / "snapshots" / ("c" * 40)
+    snap.mkdir(parents=True)
+    blob_w = blobs / ("3" * 64)
+    blob_w.write_bytes(b"real-weights")
+    blob_idx = blobs / ("4" * 64)
+    blob_idx.write_text(
+        json.dumps({
+            "weight_map": {
+                "a": "model-00001.safetensors",
+                "b": "missing.txt",
+                "c": ".hidden/x.safetensors",
+                "d": "prepared/k.safetensors",
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.symlink(os.path.relpath(blob_w, snap), snap / "model-00001.safetensors")
+    os.symlink(os.path.relpath(blob_idx, snap), snap / "model.safetensors.index.json")
+    mf = srv_mod.model_files(snap)
+    assert mf is not None
+    assert set(mf) == {"model-00001.safetensors", "model.safetensors.index.json"}
+
+
+def test_metadata_only_snapshot_and_corrupt_index_in_model_files(tmp_path):
+    # Metadata-only HF snapshot (index present, zero weight files, no shard symlinks) returns None cleanly
+    repo = tmp_path / "models--org--metaonly"
+    blobs = repo / "blobs"
+    blobs.mkdir(parents=True)
+    snap = repo / "snapshots" / ("d" * 40)
+    snap.mkdir(parents=True)
+    blob_cfg = blobs / ("5" * 64)
+    blob_cfg.write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    blob_idx = blobs / ("6" * 64)
+    blob_idx.write_text(
+        json.dumps({
+            "weight_map": {
+                "l0": "model-00001-of-00002.safetensors",
+                "l1": "model-00002-of-00002.safetensors",
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.symlink(os.path.relpath(blob_cfg, snap), snap / "config.json")
+    os.symlink(os.path.relpath(blob_idx, snap), snap / "model.safetensors.index.json")
+    assert srv_mod.model_content(snap) is None
+    assert srv_mod.model_content_id(snap) is None
+    assert srv_mod.model_files(snap) is None
+    assert srv_mod._has_weight_files(snap) is False
+
+    # Partial checkpoint (one shard present, second missing) still raises FileNotFoundError
+    partial = tmp_path / "partial"
+    partial.mkdir()
+    (partial / "model-00001-of-00002.safetensors").write_bytes(b"part1")
+    (partial / "model.safetensors.index.json").write_text(
+        json.dumps({
+            "weight_map": {
+                "l0": "model-00001-of-00002.safetensors",
+                "l1": "model-00002-of-00002.safetensors",
+            },
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="missing or not a file"):
+        srv_mod.model_content(partial)
+
+    # Attached checkpoint with dangling flat shard symlink still raises FileNotFoundError
+    dangling_flat = tmp_path / "dangling_flat"
+    dangling_flat.mkdir()
+    os.symlink(tmp_path / "deleted_shard.safetensors", dangling_flat / "model-00001.safetensors")
+    (dangling_flat / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"l0": "model-00001.safetensors"}}), encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="missing or not a file"):
+        srv_mod.model_content(dangling_flat)
+
+    # Attached checkpoint with valid dir symlink whose base shards were deleted still raises FileNotFoundError
+    empty_base = tmp_path / "empty_base_shards"
+    empty_base.mkdir()
+    dangling_dir_child = tmp_path / "dangling_dir_child"
+    dangling_dir_child.mkdir()
+    os.symlink(empty_base, dangling_dir_child / "shards")
+    (dangling_dir_child / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"l0": "shards/model-00001.safetensors"}}), encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="missing or not a file"):
+        srv_mod.model_content(dangling_dir_child)
+
+    # Corrupt index JSON, bad weight_map, path traversal, and broken index symlink in model_files return None
+    for idx_name, payload in (
+        ("corrupt_json", b"{not valid json"),
+        ("bad_wm", json.dumps({"weight_map": ["not", "a", "dict"]}).encode()),
+        ("escape_wm", json.dumps({"weight_map": {"w": "../escape.safetensors"}}).encode()),
+    ):
+        r = tmp_path / f"models--org--{idx_name}"
+        b = r / "blobs"
+        b.mkdir(parents=True)
+        s = r / "snapshots" / ("e" * 40)
+        s.mkdir(parents=True)
+        bw = b / ("7" * 64)
+        bw.write_bytes(b"weights")
+        bi = b / ("8" * 64)
+        bi.write_bytes(payload)
+        os.symlink(os.path.relpath(bw, s), s / "model.safetensors")
+        os.symlink(os.path.relpath(bi, s), s / "model.safetensors.index.json")
+        assert srv_mod.model_files(s) is None
+        assert srv_mod.model_files_id(s) is None
+
+
 # -- 5. VarLoop u1_a16_layers canonicalization ------------------------------------------------------------------------
 
 
@@ -842,28 +1047,44 @@ def test_varloop_u1_a16_layers_canonicalization_and_mismatch():
 
     assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": "2,1"}) == {"u1_a16_layers": "1,2"}
     assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": "1, 2, 1"}) == {"u1_a16_layers": "1,2"}
+    assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": "0"}) == {"u1_a16_layers": "0"}
+    assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": "0, 1"}) == {"u1_a16_layers": "0,1"}
     assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": outer17_shuffled}) == {"u1_a16_layers": "outer17"}
     assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": "OUTER17"}) == {"u1_a16_layers": "outer17"}
     assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": sliding37_shuffled}) == {"u1_a16_layers": "sliding37"}
-    assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": ""}) == {"u1_a16_layers": "none"}
-    assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": " , "}) == {"u1_a16_layers": "none"}
 
-    def cal_with(layers):
+    # Empty / off / false / none normalize to None when u1_a16_embed is falsy and "none" when truthy
+    for empty_spec in ("", " , ", "off", "OFF", "false", "none", None):
+        assert srv_mod._vl_norm("varloop_options", {"u1_a16_layers": empty_spec}) == {"u1_a16_layers": None}
+        assert srv_mod._vl_norm(
+            "varloop_options", {"u1_a16_layers": empty_spec, "u1_a16_embed": False},
+        ) == {"u1_a16_layers": None, "u1_a16_embed": False}
+        assert srv_mod._vl_norm(
+            "varloop_options", {"u1_a16_layers": empty_spec, "u1_a16_embed": True},
+        ) == {"u1_a16_layers": "none", "u1_a16_embed": True}
+
+    def cal_with(layers, embed=None):
+        opts = {"u1_a16_layers": layers}
+        if embed is not None:
+            opts["u1_a16_embed"] = embed
         return {
             "fitted_on": {
                 "varloop_passes": 2,
                 "varloop_exit_tau": None,
                 "varloop_contrast_omega": None,
-                "varloop_options": {"u1_a16_layers": layers},
+                "varloop_options": opts,
             },
         }
 
-    def point_with(layers):
+    def point_with(layers, embed=None):
+        opts = {"u1_a16_layers": layers}
+        if embed is not None:
+            opts["u1_a16_embed"] = embed
         return {
             "varloop_passes": 2,
             "varloop_exit_tau": None,
             "varloop_contrast_omega": None,
-            "varloop_options": {"u1_a16_layers": layers},
+            "varloop_options": opts,
         }
 
     assert srv_mod.varloop_mismatch(cal_with("2,1"), point_with("1, 2, 1")) is None
@@ -871,10 +1092,16 @@ def test_varloop_u1_a16_layers_canonicalization_and_mismatch():
     assert srv_mod.varloop_mismatch(cal_with("outer17"), point_with(outer17_shuffled)) is None
     assert srv_mod.varloop_mismatch(cal_with(sliding37_shuffled), point_with("sliding37")) is None
     assert srv_mod.varloop_mismatch(cal_with(""), point_with("none")) is None
+    assert srv_mod.varloop_mismatch(cal_with("off", False), point_with(None, False)) is None
+    assert srv_mod.varloop_mismatch(cal_with("false", False), point_with("none", False)) is None
+    assert srv_mod.varloop_mismatch(cal_with("off", True), point_with("none", True)) is None
+    assert srv_mod.varloop_mismatch(cal_with("", True), point_with("none", True)) is None
 
-    # Distinct layer lists still mismatch
+    # Distinct layer lists (including layer 0 vs disabled) still mismatch
     assert srv_mod.varloop_mismatch(cal_with("1,2"), point_with("1,3")) is not None
     assert srv_mod.varloop_mismatch(cal_with("outer17"), point_with("sliding37")) is not None
+    assert srv_mod.varloop_mismatch(cal_with("0", False), point_with(None, False)) is not None
+    assert srv_mod.varloop_mismatch(cal_with("0", True), point_with("none", True)) is not None
 
 
 # -- 6. Router: _is_plain_question with choice+multi and request-ordered usage.errors ---------------------------------
@@ -1052,7 +1279,27 @@ def _tiny_tree(tmp_path):
     {"wording": {"passage": "Does this passage answer?"}},
     {"wording": {"topic": "Missing placeholder"}},
     {"order": "backwards"},
+    {"levels": "bad"},
+    {"levels": {"keep": 5}},
+    {"levels": 123},
+    {"levels": [{"keep": 2}, "bad"]},
+    {"levels": [{"keep": 2}, [1, 2]]},
+    {"final": "bad"},
+    {"final": [1, 2]},
+    {"final": 123},
     {"final": {"choice_context": "invalid"}},
+    {"final": {"per_page": "bad"}},
+    {"final": {"per_page": [["a", "b"]]}},
+    {"final": {"per_page": [[3]]}},
+    {"final": {"per_page": 123}},
+    {"final": {"per_page": [[-1, 5]]}},
+    {"final": {"per_page": [[3, -1]]}},
+    {"final": {"per_page": [[True, 1]]}},
+    {"final": {"per_page": [[1, False]]}},
+    {"final": {"per_page": [[1, 2, 3]]}},
+    {"final": {"multiply": "yes"}},
+    {"final": {"multiply": 1}},
+    {"final": {"multiply": None}},
 ])
 def test_navigator_and_mcp_reject_invalid_settings_at_startup(tmp_path, bad_kwargs):
     tree, path = _tiny_tree(tmp_path)
@@ -1065,14 +1312,17 @@ def test_navigator_and_mcp_reject_invalid_settings_at_startup(tmp_path, bad_kwar
 def test_navigator_and_mcp_accept_valid_settings(tmp_path):
     tree, path = _tiny_tree(tmp_path)
     good = {
+        "levels": [{"keep": 2}, {"keep": 5, "min_p": 0.2}],
         "lang": "pl",
         "style": "dialog",
         "wording": {"passage": "Czy {candidate} pasuje?", "choice": "Wybierz fragment"},
         "order": "candidates_first",
-        "final": {"choice_context": "shortlist"},
+        "final": {"choice_context": "shortlist", "multiply": True, "per_page": [[3, 0], [10, 5]]},
     }
     nav = nav_mod.Navigator(None, tree, **good)
     assert nav.lang == "pl" and nav.style == "dialog"
+    assert nav.final["multiply"] is True
+    assert nav.final["per_page"] == [[3, 0], [10, 5]]
     t2, kw = mcp_mod.navigation(path, json.dumps(good))
     assert len(t2.nodes) == 2 and kw == good
 
@@ -1140,11 +1390,34 @@ def test_jsonl_huge_integer_raises_jsonl_error(tmp_path):
     "0 is not allowed when nothing fits",
     "0 is never valid for other",
     "0 is no longer used for none",
+    "0 is not valid for none",
+    "0 is not permitted for other",
+    "0 is not used for none",
+    "0 is not accepted for none",
+    "0 is not an option (none)",
+    "0 is not a valid option for none",
+    "0 is not for none",
+    "0 should never be used for none",
+    "0 must not be returned if none fits",
+    "0 cannot be chosen for other",
+    "0 does not mean none",
+    "0 doesn't represent none",
+    "0 cannot stand for other",
     "never reply e.g. 0 if none fits",
+    "never reply i.e. 0 if none fits",
     "nigdy nie wpisuj np. 0 gdy żadna nie pasuje",
     "0 nie jest dozwolone dla brak",
     "0 jest zabronione dla żadna",
+    "0 jest niedopuszczalne dla brak",
+    "0 nie oznacza brak",
+    "0 nie wolno używać dla żadnej",
+    "0 nie może być użyte dla brak",
     "answer 1 or 2, not 0 (none)",
+    "Pick 1-3 only; no 0 even if none apply",
+    "Return 1-3 only (no '0') even if nothing fits",
+    'Return 1-3 only (no "0") even if nothing fits',
+    "Return 1-3 only (no `0`) even if nothing fits",
+    "Never guess and never reply 0 if none apply",
 ])
 def test_chat_said_zero_ignores_negated_zero(text):
     assert chat_mod.said_zero(text) is False
@@ -1172,6 +1445,29 @@ def test_chat_said_zero_ignores_negated_zero(text):
     "if you do not find any matching option reply 0",
     "answer 0 if none apply",
     "if not applicable, reply 0 (none)",
+    # Closer negated 0 must not shadow a valid non-negated 0
+    "If none apply (0 is not a category), reply 0",
+    "Reply 0 (0 is not a category) if none apply",
+    "If none fit (not 0 as score) reply 0",
+    "If none apply (0 is forbidden), reply 0",
+    "Reply 0 (0 is not allowed here) if none apply",
+    "If none apply (no 0 as score), reply 0",
+    # Post-0 positive descriptions (EN & PL)
+    "0 is not listed",
+    "0 is not any of the above",
+    "0 is not applicable (none)",
+    "0 is not a category (none)",
+    "0 nie jest żadną z kategorii",
+    "0 nie jest na liście (brak)",
+    "0 nie należy do żadnej kategorii",
+    "0 does not match any option",
+    # Prohibitive pre-0 words must not bleed across coordinating conjunctions
+    "Never guess and reply 0 if none apply",
+    "Avoid guessing and return 0 if none apply",
+    "Nigdy nie zgaduj i zwróć 0 jeśli żadna nie pasuje",
+    "Never guess but reply 0 if none apply",
+    # "no" as determiner before noun must not trigger direct "no 0" negation
+    "if no option fits reply 0",
 ])
 def test_chat_said_zero_keeps_positive_zero(text):
     assert chat_mod.said_zero(text) is True

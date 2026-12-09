@@ -268,7 +268,7 @@ class NVFP4Linear(torch.nn.Module):
     def part(self, o, n):
         if o % 128 != 0 or n % 128 != 0:
             raise ValueError(f"NVFP4Linear.part requires multiples of 128, got rows {o} .. {o + n}")
-        if o < 0 or n < 0 or o + n > self.out_features:
+        if o < 0 or n <= 0 or o + n > self.out_features:
             raise ValueError(f"NVFP4Linear.part rows {o} .. {o + n} out of range for out_features={self.out_features}")
         cols = self.in_features // BLOCK
         C = -(-cols // 4) * 4

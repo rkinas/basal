@@ -2189,16 +2189,44 @@ WEIGHTS = (".safetensors", ".bin", ".gguf", ".pt", ".pth", ".npz")  # a snapshot
 INDEX_FILES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
 
 
+def _is_ignored_model_file(rel):
+    return any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES)
+
+
+def _is_eligible_indexed_shard(rel):
+    return (
+        rel.endswith(WEIGHTS)
+        and not any(part.startswith(".") for part in Path(rel).parts)
+        and not _is_ignored_model_file(rel)
+    )
+
+
+def _has_symlink_on_path(p, rel):
+    cur = p
+    for part in Path(rel).parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+        if not cur.exists():
+            return False
+    return False
+
+
 def _indexed_shards(p):
-    """Unique (normalized_posix_rel, Path) entries named in weight_map of any weight index in p."""
+    """Unique (normalized_posix_rel, Path) entries named in weight_map of the active weight index in p.
+
+    Checks model.safetensors.index.json first and only inspects pytorch_model.bin.index.json when
+    model.safetensors.index.json does not exist (and is not a symlink)."""
     from pathlib import PurePosixPath, PureWindowsPath
     out = {}
     for idx_name in INDEX_FILES:
         idx_path = p / idx_name
         if idx_path.is_symlink() and not idx_path.exists():
             raise OSError(f"{idx_path}: broken weight index symlink")
-        if not idx_path.is_file():
+        if not idx_path.exists():
             continue
+        if not idx_path.is_file():
+            break
         try:
             data = json.loads(idx_path.read_text(encoding="utf-8"))
         except ValueError as e:
@@ -2220,14 +2248,20 @@ def _indexed_shards(p):
             rel = "/".join(norm_parts)
             if rel not in out:
                 out[rel] = p.joinpath(*norm_parts)
+        break
     return sorted(out.items())
 
 
 def _has_weight_files(md):
     p = Path(md)
-    if any(f.is_file() for f in p.rglob("*") if f.name.endswith(WEIGHTS)):
-        return True
-    return any(rel.endswith(WEIGHTS) and shard.is_file() for rel, shard in _indexed_shards(p))
+    for f in p.rglob("*"):
+        if f.is_file() and _is_eligible_indexed_shard(f.relative_to(p).as_posix()):
+            return True
+    try:
+        indexed = _indexed_shards(p)
+    except (ValueError, OSError):
+        return False
+    return any(_is_eligible_indexed_shard(rel) and shard.is_file() for rel, shard in indexed)
 
 
 def model_files(md):
@@ -2242,15 +2276,19 @@ def model_files(md):
     blobs, out = (p.parent.parent / "blobs").resolve(), {}
     for f in p.rglob("*"):
         rel = f.relative_to(p).as_posix()
-        if f.is_dir() or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
+        if f.is_dir() or _is_ignored_model_file(rel):
             continue
         # the link itself names the blob (a blob may link on, to a store elsewhere)
         blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
         if blob is None or blob.parent.resolve() != blobs or not f.is_file():
             return None
         out[rel] = (f.stat().st_size, blob.name)
-    for rel, f in _indexed_shards(p):
-        if rel in out:
+    try:
+        indexed = _indexed_shards(p)
+    except (ValueError, OSError):
+        return None
+    for rel, f in indexed:
+        if rel in out or not _is_eligible_indexed_shard(rel):
             continue
         blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
         if blob is None or blob.parent.resolve() != blobs or not f.is_file():
@@ -2273,16 +2311,25 @@ def model_content(md):
     out = {}
     for f in sorted(p.rglob("*")):
         rel = f.relative_to(p).as_posix()
-        hidden = any(part.startswith(".") for part in rel.split("/"))
-        if not f.is_file() or hidden or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
+        hidden = any(part.startswith(".") for part in Path(rel).parts)
+        if not f.is_file() or hidden or _is_ignored_model_file(rel):
             continue
         out[rel] = verified_file(f)
-    for rel, shard in _indexed_shards(p):
-        if rel in out:
-            continue
-        if not shard.is_file():
-            raise FileNotFoundError(f"{p}: indexed shard {rel!r} is missing or not a file")
-        out[rel] = verified_file(shard)
+    has_rglob_weights = any(r.endswith(WEIGHTS) for r in out)
+    indexed = [(rel, shard) for rel, shard in _indexed_shards(p) if _is_eligible_indexed_shard(rel)]
+    if indexed:
+        has_any_shard = (
+            has_rglob_weights
+            or any(shard.exists() or _has_symlink_on_path(p, rel) for rel, shard in indexed)
+        )
+        if not has_any_shard:
+            return None
+        for rel, shard in indexed:
+            if rel in out:
+                continue
+            if not shard.is_file():
+                raise FileNotFoundError(f"{p}: indexed shard {rel!r} is missing or not a file")
+            out[rel] = verified_file(shard)
     return out if any(r.endswith(WEIGHTS) for r in out) else None
 
 
@@ -2548,24 +2595,27 @@ _VL_SLIDING37 = frozenset({
 })
 
 
-def _vl_norm_u1_layers(val):
+def _vl_norm_u1_layers(val, embed=False):
+    empty = "none" if embed else None
+    if val is None:
+        return empty
     if not isinstance(val, str):
         return val
     s = val.strip()
     low = s.lower()
-    if low in ("outer17", "sliding37", "none"):
+    if low in ("outer17", "sliding37"):
         return low
-    if not s:
-        return "none"
+    if not s or low in ("off", "false", "none"):
+        return empty
     parts = [p.strip() for p in s.split(",")]
     if all(p == "" for p in parts):
-        return "none"
+        return empty
     try:
         ints = {int(p) for p in parts if p}
     except ValueError:
         return s
     if not ints:
-        return "none"
+        return empty
     if ints == _VL_OUTER17:
         return "outer17"
     if ints == _VL_SLIDING37:
@@ -2592,8 +2642,8 @@ def _vl_norm(key, val):
         if isinstance(val, dict) and not val:
             return None
         norm = _vl_norm_val(val)
-        if isinstance(norm, dict) and isinstance(norm.get("u1_a16_layers"), str):
-            norm["u1_a16_layers"] = _vl_norm_u1_layers(norm["u1_a16_layers"])
+        if isinstance(norm, dict) and "u1_a16_layers" in norm:
+            norm["u1_a16_layers"] = _vl_norm_u1_layers(norm["u1_a16_layers"], bool(norm.get("u1_a16_embed")))
         return norm
     return val
 

@@ -80,7 +80,14 @@ def _decoder_config(model_dir, strict=False):
         return None
     tc = cfg.get("text_config")
     if tc is not None:
-        return tc or cfg if isinstance(tc, dict) else None
+        if not isinstance(tc, dict):
+            return None
+        if not tc:
+            return cfg
+        out = dict(tc)
+        if not out.get("model_type") and cfg.get("model_type") is not None:
+            out["model_type"] = cfg["model_type"]
+        return out
     return cfg
 
 

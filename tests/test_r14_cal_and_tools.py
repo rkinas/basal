@@ -1,12 +1,15 @@
 """Regression tests for calibration hardening, task removal cleanup, and offline tool safety checks."""
 import json
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
 import pytest
 import torch
+from safetensors.torch import save_file
 from transformers import AutoModelForCausalLM
 
 from basal import adapter, agree, calibrate, finetune, fold, selfcheck
@@ -903,3 +906,258 @@ def test_fold_checkpoint_refuses_non_empty_out_and_rolls_back_only_created(tmp_p
     with pytest.raises(RuntimeError, match="simulated copy failure"):
         fold.fold_checkpoint(src, empty_out, 1.5)
     assert empty_out.is_dir() and list(empty_out.iterdir()) == []
+
+
+# -- 14. Nested symlinks in basal-finetune overlap guard, norm underflow in basal-fold-temperature, think in selfcheck
+
+def test_finetune_nested_symlinks_in_real_subdirs_refuse_base_and_handle_cycles(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "peft", SimpleNamespace(LoraConfig=object, get_peft_model=object))
+    base = tmp_path / "base_model"
+    (base / "shards").mkdir(parents=True)
+    (base / "shards" / "model-00001.safetensors").write_bytes(b"shard-01")
+    (base / "a" / "b").mkdir(parents=True)
+    (base / "a" / "b" / "deep.safetensors").write_bytes(b"deep-01")
+    (base / "nested" / "weights").mkdir(parents=True)
+    (base / "nested" / "weights" / "part.safetensors").write_bytes(b"nested-01")
+
+    # Checkpoint whose `shards/` is a REAL directory containing a nested symlink into `base/shards/`
+    # (no top-level symlinks into `base`).
+    ckpt = tmp_path / "ckpt_nested"
+    (ckpt / "shards").mkdir(parents=True)
+    (ckpt / "basal.json").write_text(json.dumps({"prompt": 1}), encoding="utf-8")
+    (ckpt / "config.json").write_text(json.dumps({"model_type": "llama"}), encoding="utf-8")
+    (ckpt / "shards" / "model-00001.safetensors").symlink_to(base / "shards" / "model-00001.safetensors")
+
+    data = Path(finetune.__file__).parent / "examples" / "labelled_tickets.jsonl"
+    for bad_out in (base, base / "shards", base / "shards" / "sub", base / "sub", tmp_path):
+        with pytest.raises(SystemExit, match="overlap"):
+            finetune.main([str(data), "--model", str(ckpt), "--out", str(bad_out), "--force"])
+    # Unrelated sibling output directory is allowed
+    finetune._check_checkpoint_overlap(tmp_path / "out", ckpt)
+
+    # Deeper nesting (depth 2) and nested symlinked directory also catch base root and subdirs
+    ckpt_deep = tmp_path / "ckpt_deep"
+    (ckpt_deep / "a" / "b").mkdir(parents=True)
+    (ckpt_deep / "a" / "b" / "deep.safetensors").symlink_to(base / "a" / "b" / "deep.safetensors")
+    (ckpt_deep / "nested").mkdir(parents=True)
+    (ckpt_deep / "nested" / "weights").symlink_to(base / "nested" / "weights", target_is_directory=True)
+    for bad_out in (base, base / "a", base / "a" / "b", base / "nested", base / "nested" / "weights", base / "other"):
+        with pytest.raises(SystemExit, match="overlap"):
+            finetune._check_checkpoint_overlap(bad_out, ckpt_deep)
+    finetune._check_checkpoint_overlap(tmp_path / "out", ckpt_deep)
+
+    # Chained relative nested symlink catches both intermediate checkpoint and final base
+    ckpt_hop2 = tmp_path / "ckpt_hop2"
+    (ckpt_hop2 / "shards").mkdir(parents=True)
+    (ckpt_hop2 / "shards" / "model-00001.safetensors").symlink_to(
+        Path("..") / ".." / "ckpt_nested" / "shards" / "model-00001.safetensors"
+    )
+    for bad_out in (ckpt, ckpt / "sub", ckpt / "shards", base, base / "sub", base / "shards", base / "shards" / "sub"):
+        with pytest.raises(SystemExit, match="overlap"):
+            finetune._check_checkpoint_overlap(bad_out, ckpt_hop2)
+    finetune._check_checkpoint_overlap(tmp_path / "out", ckpt_hop2)
+
+    # Plain non-attached model directory (real subdirs, no symlinks) allows sibling --out
+    plain = tmp_path / "run" / "model"
+    (plain / "shards").mkdir(parents=True)
+    (plain / "shards" / "model-00001.safetensors").write_bytes(b"plain")
+    finetune._check_checkpoint_overlap(tmp_path / "run" / "out", plain)
+
+    # Cyclic directory and mutual symlinks never loop and do not false-positive on sibling --out
+    cyclic = tmp_path / "cyclic_model"
+    (cyclic / "sub").mkdir(parents=True)
+    (cyclic / "loop_self").symlink_to(".")
+    (cyclic / "sub" / "loop_up").symlink_to("..")
+    (cyclic / "sub" / "loop_here").symlink_to(".")
+    (cyclic / "sub" / "cyc_a").symlink_to("cyc_b")
+    (cyclic / "sub" / "cyc_b").symlink_to("cyc_a")
+    finetune._check_checkpoint_overlap(tmp_path / "out", cyclic)
+    with pytest.raises(SystemExit, match="overlap"):
+        finetune._check_checkpoint_overlap(cyclic / "sub", cyclic)
+
+    # Base weights remain untouched
+    assert (base / "shards" / "model-00001.safetensors").read_bytes() == b"shard-01"
+
+
+def test_fold_norm_rejects_underflow_to_effective_zero_and_allows_normal_temperatures(tmp_path):
+    # Normal realistic temperatures pass across fp16, bf16, and fp32 for both scale and offset norms
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        w_scale = torch.tensor([0.8, 1.0, 1.25], dtype=dtype)
+        w_offset = torch.tensor([-0.1, 0.0, 0.2], dtype=dtype)
+        for T in (0.5, 1.5, 2.0, 10.0):
+            out_s = fold.folded_norm(w_scale, T, "scale")
+            assert out_s.dtype == dtype and torch.isfinite(out_s).all() and (out_s != 0).all()
+            out_o = fold.folded_norm(w_offset, T, "offset")
+            assert out_o.dtype == dtype and torch.isfinite(out_o).all() and ((1.0 + out_o.float()) != 0).all()
+
+    # Already-zero channel alongside healthy channels and empty tensor do not false-positive
+    w_with_zero = torch.tensor([0.0, 1.0], dtype=torch.float16)
+    assert fold.folded_norm(w_with_zero, 1.5, "scale")[0].item() == 0.0
+    assert fold.folded_norm(torch.empty(0, dtype=torch.bfloat16), 1000.0, "offset").numel() == 0
+
+    # Qwen3.5 bf16 offset norm at T=1000 underflows to effective zero (-1.0 -> 1 + (-1.0) == 0)
+    with pytest.raises(ValueError, match=r"T=1000.*underflows.*bfloat16.*effective zero"):
+        fold.folded_norm(torch.zeros(8, dtype=torch.bfloat16), 1000.0, "offset")
+    # Partial channel collapse (one non-tiny channel collapses while another survives) is also rejected
+    with pytest.raises(ValueError, match=r"T=1000.*underflows.*bfloat16.*effective zero"):
+        fold.folded_norm(torch.tensor([0.0, 2.0], dtype=torch.bfloat16), 1000.0, "offset")
+    # Llama fp16 scale norm at T=1e8 underflows to zero
+    with pytest.raises(ValueError, match=r"T=1e\+08.*underflows.*float16.*effective zero"):
+        fold.folded_norm(torch.ones(8, dtype=torch.float16), 1e8, "scale")
+    # All-channel collapse of small non-zero channels is also rejected
+    with pytest.raises(ValueError, match=r"underflows.*float16.*effective zero"):
+        fold.folded_norm(torch.tensor([1e-6, 1e-6], dtype=torch.float16), 1e3, "scale")
+
+    # End-to-end Qwen3.5 bf16 offset checkpoint fails BEFORE creating or writing into out
+    qwen_src = tmp_path / "qwen35_bf16"
+    qwen_src.mkdir()
+    (qwen_src / "config.json").write_text(json.dumps({"model_type": "qwen3_5_text"}), encoding="utf-8")
+    (qwen_src / "basal.json").write_text(json.dumps({"prompt": 2}), encoding="utf-8")
+    (qwen_src / "CALIBRATION.json").write_text(
+        json.dumps({"prompt": 2, "temperature_per_prim": {"choice": 1.5}}), encoding="utf-8"
+    )
+    save_file({"model.norm.weight": torch.zeros(8, dtype=torch.bfloat16)}, str(qwen_src / "model.safetensors"))
+
+    qwen_out = tmp_path / "qwen_out_new"
+    with pytest.raises(ValueError, match="underflows"):
+        fold.fold_checkpoint(qwen_src, qwen_out, 1000.0)
+    assert not qwen_out.exists()
+
+    qwen_empty = tmp_path / "qwen_out_empty"
+    qwen_empty.mkdir()
+    with pytest.raises(ValueError, match="underflows"):
+        fold.main(["--model", str(qwen_src), "--out", str(qwen_empty), "--temperature", "1000"])
+    assert list(qwen_empty.iterdir()) == []
+
+    # End-to-end Llama fp16 checkpoint at T=1e8 fails BEFORE creating or writing into out
+    llama_src = tmp_path / "llama_fp16"
+    m = tiny_llama().to(torch.float16)
+    with torch.no_grad():
+        m.model.norm.weight.fill_(1.0)
+    m.save_pretrained(llama_src)
+    (llama_src / "basal.json").write_text(json.dumps({"prompt": 2}), encoding="utf-8")
+
+    llama_out = tmp_path / "llama_out_new"
+    with pytest.raises(ValueError, match="underflows"):
+        fold.fold_checkpoint(llama_src, llama_out, 1e8)
+    assert not llama_out.exists()
+
+    llama_empty = tmp_path / "llama_out_empty"
+    llama_empty.mkdir()
+    with pytest.raises(ValueError, match="underflows"):
+        fold.main(["--model", str(llama_src), "--out", str(llama_empty), "--temperature", "1e8"])
+    assert list(llama_empty.iterdir()) == []
+
+
+def _uniform_selfcheck_answers(body):
+    ans = {}
+    for k, q in body["questions"].items():
+        t = q["type"]
+        if t == "noul":
+            keys = ["true", "false"]
+        elif t == "score" and isinstance(q["criteria"], list):
+            keys = [str(i) for i in range(len(q["criteria"]))]
+        else:
+            keys = list(q["criteria"])
+        ans[k] = {"type": t, "probabilities": {opt: 1.0 / len(keys) for opt in keys}}
+    return ans
+
+
+def test_selfcheck_make_reference_live_think_stub_sends_think_off_and_rejects_reasoned(tmp_path):
+    state = {"ignore_think_off": False, "seen_bodies": []}
+
+    class ThinkStubHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/v1/models":
+                self._send({"models": [{"name": "stub-think", "mode": "eager", "temperature_per_prim": {}}]})
+            elif self.path == "/v1/capabilities":
+                self._send({"router": None, "think": ["off", "auto", "force"]})
+            else:
+                self.send_error(404)
+
+        def do_POST(self):
+            if self.path != "/v1/systemone":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length))
+            state["seen_bodies"].append(body)
+            ans = _uniform_selfcheck_answers(body)
+            think_active = state["ignore_think_off"] or body.get("think") != "off"
+            if think_active:
+                for a in ans.values():
+                    a["meta"] = {"think": {"used": True, "tokens": 24}}
+                    a["think"] = {"tokens": 24, "ms": 42.0, "no_think": {"probabilities": a["probabilities"]}}
+                self._send({"model": "stub-think", "usage": {"think_questions": len(ans)}, "answers": ans})
+            else:
+                for idx, a in enumerate(ans.values()):
+                    a["meta"] = {"think": {"used": False, "tokens": 0}}
+                    if idx == 0:
+                        a["think"] = {"skipped": "off"}
+                self._send({"model": "stub-think", "usage": {"think_questions": 0}, "answers": ans})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), ThinkStubHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    url = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        # 1. Server honoring think="off" (mimicking `basal-serve --no-calibration --think auto`): succeeds
+        out_ok = tmp_path / "ref_ok.json"
+        selfcheck.make_reference(url, str(out_ok))
+        assert out_ok.is_file()
+        assert len(state["seen_bodies"]) == len(selfcheck.build_requests())
+        assert all(b.get("think") == "off" for b in state["seen_bodies"])
+        saved = json.loads(out_ok.read_text(encoding="utf-8"))
+        assert all("think" not in it for it in saved["items"])
+
+        # 2. Server ignoring think="off" and returning reasoned probabilities: refused, file not written
+        state["ignore_think_off"] = True
+        state["seen_bodies"].clear()
+        out_bad = tmp_path / "ref_bad.json"
+        with pytest.raises(SystemExit, match="reasoned probabilities"):
+            selfcheck.make_reference(url, str(out_bad))
+        assert not out_bad.exists()
+        assert len(state["seen_bodies"]) == 1 and state["seen_bodies"][0].get("think") == "off"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda res: res.setdefault("usage", {}).update({"think_questions": 1}),
+    lambda res: res["answers"]["unit"].update({"meta": {"think": {"used": True, "tokens": 0}}}),
+    lambda res: res["answers"]["unit"].update({"meta": {"think": True}}),
+    lambda res: res["answers"]["unit"].update({"think": {"used": True}}),
+    lambda res: res["answers"]["unit"].update({"think": {"no_think": {"probabilities": {"o0": 0.5}}}}),
+    lambda res: res["answers"]["unit"].update({"think": {"tokens": 12}}),
+    lambda res: res["answers"]["unit"].update({"think": {"text": "reasoning..."}}),
+    lambda res: res["answers"]["unit"].update({"think": True}),
+    lambda res: res["answers"]["unit"].update({"think": "step by step"}),
+])
+def test_selfcheck_make_reference_rejects_all_think_markers(tmp_path, monkeypatch, mutate):
+    def fake_call(url, path, body=None, timeout=300, key=None):
+        if path == "/v1/models":
+            return {"models": [{"name": "m", "mode": "eager", "temperature_per_prim": {}}]}
+        if path == "/v1/capabilities":
+            return {"router": None}
+        assert body.get("think") == "off"
+        res = {"model": "m", "usage": {"think_questions": 0}, "answers": _uniform_selfcheck_answers(body)}
+        mutate(res)
+        return res
+
+    monkeypatch.setattr(selfcheck, "call", fake_call)
+    out = tmp_path / "ref.json"
+    with pytest.raises(SystemExit, match="reasoned probabilities"):
+        selfcheck.make_reference("http://127.0.0.1:8000", str(out))
+    assert not out.exists()

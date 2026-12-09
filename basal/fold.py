@@ -67,7 +67,7 @@ def norm_kind(cfg):
 def folded_norm(w, T, kind):
     """The final norm's weight w with T folded in, in w's dtype (computed in float64): the norm's scale divided by T,
     so w / T for a "scale" norm and (1 + w) / T - 1 for an "offset" one (whose scale is 1 + w). Raises ValueError if
-    any scaled weight overflows to inf or nan when cast back to w's dtype."""
+    any scaled weight overflows to inf or nan, or underflows to an effective zero scale, when cast back to w's dtype."""
     import torch
     if isinstance(T, bool) or not isinstance(T, (int, float)) or not (T > 0 and math.isfinite(T)):
         raise ValueError(f"temperature {T!r}: give a finite positive number")
@@ -80,6 +80,17 @@ def folded_norm(w, T, kind):
             f"folding temperature T={T:g} overflows {w.dtype} final norm weights to inf/nan "
             f"(max |scaled|={peak:.4g})"
         )
+    if out.numel():
+        orig_eff = w64 if kind == "scale" else (1.0 + w64)
+        folded_eff = out.to(torch.float64) if kind == "scale" else (1.0 + out.to(torch.float64))
+        all_collapsed = bool((orig_eff.abs().max() > 0).item() and (folded_eff == 0).all().item())
+        collapsed_mask = (orig_eff.abs() >= 1e-3) & (folded_eff == 0)
+        if all_collapsed or bool(collapsed_mask.any().item()):
+            n_zero = int((folded_eff == 0).sum().item()) if all_collapsed else int(collapsed_mask.sum().item())
+            raise ValueError(
+                f"folding temperature T={T:g} underflows {w.dtype} final norm weights to effective zero "
+                f"({n_zero}/{out.numel()} channel(s) collapsed for {kind} norm)"
+            )
     return out
 
 
@@ -223,7 +234,7 @@ def fold_checkpoint(md, out, T):
                              "and no model.safetensors.index.json says which one is loaded: remove the leftover files")
     files = sorted(set(where.values()) | set(md.glob("*.safetensors")))  # (unindexed top-level files: copied as they are)
     # Pre-validate the scaled final norm tensor, soft cap, and metadata BEFORE creating or writing into out, so an
-    # overflow to inf/nan never publishes a half-written checkpoint directory.
+    # overflow to inf/nan or underflow to effective zero never publishes a half-written checkpoint directory.
     with safe_open(where[name], "pt") as st:
         new_norm = folded_norm(st.get_tensor(name), T, kind)
     tc = text_config(cfg)

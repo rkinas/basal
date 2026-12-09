@@ -236,14 +236,32 @@ class Navigator:
     def __init__(self, client, tree, levels=None, final=None, style=None, lang=None, wording=None, chunk=50,
                  order="state_first", turns=6, split_at=0):
         self.client, self.tree, self.split_at = client, tree, split_at
+        if levels is not None:
+            if not isinstance(levels, (list, tuple)) or not all(isinstance(b, dict) for b in levels):
+                raise ValueError(f"levels must be a list of budget objects, not {levels!r}")
         self.levels = [dict(b) for b in (levels or [LEVEL])]
         for n, b in enumerate(self.levels):
             check_level(n, b)
+        if final is not None and not isinstance(final, dict):
+            raise ValueError(f"final must be an object, not {type(final).__name__}")
         self.final = {**FINAL, **(final or {})}
         for k, v in (("chunk", chunk), ("split_at", split_at), ("turns", turns),
                      ("final.top", self.final["top"]), ("final.chunk", self.final["chunk"])):
             if isinstance(v, bool) or not isinstance(v, int) or v < 0:
                 raise ValueError(f"{k} must be a whole number of at least 0, not {v!r}")
+        if not isinstance(self.final["multiply"], bool):
+            raise ValueError(f"final.multiply must be a boolean (true or false), not {self.final['multiply']!r}")
+        per_page = self.final.get("per_page")
+        if per_page is not None:
+            if not isinstance(per_page, (list, tuple)) or not all(
+                isinstance(pair, (list, tuple)) and len(pair) == 2
+                and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in pair)
+                for pair in per_page
+            ):
+                raise ValueError(
+                    "final.per_page must be a list of [up_to_rank, at_most_n] pairs of whole numbers >= 0, "
+                    f"not {per_page!r}"
+                )
         if lang is not None and (not isinstance(lang, str) or lang not in QUERY):
             raise ValueError(f"lang must be one of {', '.join(QUERY)} (or null), not {lang!r}")
         valid_styles = WORDS[lang or "en"]

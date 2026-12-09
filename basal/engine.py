@@ -558,6 +558,7 @@ class EagerBackend(Capable):
     _NO_KV_CACHE_MODEL_TYPES = (
         "mamba", "mamba2", "falcon_mamba", "rwkv",
         "jamba", "zamba", "zamba2", "bamba",
+        "falcon_h1", "lfm2", "lfm2_moe",
     )
 
     def _is_noncausal(self):
@@ -565,9 +566,10 @@ class EagerBackend(Capable):
         return bool(m is not None and noncausal_reason_cfg(getattr(m, "config", None)) is not None)
 
     def _supports_chunked_kv(self):
-        """Whether self.model.forward supports causal KV-cache chunking via `past_key_values` (False for recurrent
-        and hybrid Mamba-attention models such as Mamba / Mamba2 / FalconMamba / RWKV / Jamba / Zamba / Zamba2 / Bamba
-        whose forward uses `cache_params` or a Mamba-specific hybrid cache instead of plain `DynamicCache`)."""
+        """Whether self.model.forward supports causal KV-cache chunking via `past_key_values` (False for recurrent,
+        conv, and hybrid Mamba-attention models such as Mamba / Mamba2 / FalconMamba / FalconH1 / Lfm2 / RWKV / Jamba /
+        Zamba / Zamba2 / Bamba or all-non-attention hybrids whose forward uses `cache_params` or a recurrent cache
+        instead of plain `DynamicCache`)."""
         m = getattr(self, "model", None)
         if m is None:
             return True
@@ -576,10 +578,15 @@ class EagerBackend(Capable):
         mt = str(getattr(tc, "model_type", None) or getattr(cfg, "model_type", None) or "")
         if mt in self._NO_KV_CACHE_MODEL_TYPES:
             return False
+        attn_kinds = ("full_attention", "sliding_attention", "chunked_attention", "attention")
         for attr in ("layer_types", "layers_block_type"):
             lts = getattr(tc, attr, None) or getattr(cfg, attr, None) or ()
-            if any("mamba" in str(lt).lower() for lt in lts):
-                return False
+            if lts:
+                lower = [str(lt).lower() for lt in lts]
+                if any(tok in lt for lt in lower for tok in ("mamba", "hybrid", "conv")):
+                    return False
+                if not any(lt in attn_kinds for lt in lower):
+                    return False
         try:
             params = inspect.signature(m.forward).parameters
         except (TypeError, ValueError):
@@ -673,7 +680,7 @@ class EagerBackend(Capable):
         # positions that skip the left pads, so a padded prompt reads as it does alone: on Gemma 4 (basal-omni) the
         # default arange moved a 44-option distribution by 0.12 with 1,458 pads (RoPE is relative only up to rounding)
         pos = (att.cumsum(-1) - 1).clamp_min(0)
-        kw = {"use_cache": False} if self._is_noncausal() else {}
+        kw = {"use_cache": False} if (self._is_noncausal() or not self._supports_chunked_kv()) else {}
         self._eager_forward(input_ids=ids, attention_mask=att, position_ids=pos, logits_to_keep=1, **kw)
         return self._codes(self._head_in[:, -1, :].float(), ids_list)
 
@@ -5754,6 +5761,65 @@ def _qwen35_interval(cfg, _parent_type=None):
     return k, None
 
 
+def _sliding_window_pattern(cfg, _parent_type=None):
+    """For Gemma 3 / Cohere 2 configs, validate and derive `sliding_window_pattern` for mlx-lm.
+    Returns (pattern_override_or_None, error_or_None)."""
+    mt = str(cfg.get("model_type") or _parent_type or "")
+    if mt not in ("gemma3", "gemma3_text", "cohere2"):
+        return None, None
+    default_p = 6 if mt in ("gemma3", "gemma3_text") else 4
+    n_layers = cfg.get("num_hidden_layers")
+    has_n = isinstance(n_layers, int) and not isinstance(n_layers, bool)
+    types = cfg.get("layer_types")
+    explicit = cfg.get("sliding_window_pattern")
+    if types is not None:
+        if not isinstance(types, list) or not types or not all(
+            t in ("sliding_attention", "full_attention") for t in types
+        ):
+            return None, f"unsupported {mt} layer_types {types!r} for --mode mlx; serve this model with --mode eager"
+        if has_n and n_layers != len(types):
+            return None, (f"{mt} config has num_hidden_layers={n_layers} conflicting with len(layer_types)="
+                          f"{len(types)}; serve this model with --mode eager")
+        if "full_attention" not in types:
+            return None, (f"{mt} config has no full_attention layers ({types!r}), which mlx-lm cannot run "
+                          "without indexing past its cache; serve this model with --mode eager")
+        p = types.index("full_attention") + 1
+        expected = ["full_attention" if (i + 1) % p == 0 else "sliding_attention" for i in range(len(types))]
+        if types != expected:
+            return None, (f"{mt} config has nonperiodic layer_types ({types}), which mlx-lm's fixed "
+                          "sliding_window_pattern cannot represent; serve this model with --mode eager")
+        if explicit is not None and (not isinstance(explicit, int) or isinstance(explicit, bool) or explicit != p):
+            return None, (f"{mt} config has sliding_window_pattern={explicit} conflicting with layer_types "
+                          f"(periodic pattern {p}); serve this model with --mode eager")
+        if has_n and n_layers < p:
+            return None, (f"{mt} config has num_hidden_layers={n_layers} < sliding_window_pattern={p}, which "
+                          "mlx-lm cannot run; serve this model with --mode eager")
+        return (p if explicit is None else None), None
+    eff_p = default_p if explicit is None else explicit
+    if not isinstance(eff_p, int) or isinstance(eff_p, bool) or eff_p < 1:
+        return None, f"{mt} config has invalid sliding_window_pattern={eff_p!r}; serve this model with --mode eager"
+    if has_n and n_layers < eff_p:
+        return None, (f"{mt} config has num_hidden_layers={n_layers} < sliding_window_pattern={eff_p}, which "
+                      "mlx-lm cannot run; serve this model with --mode eager")
+    return None, None
+
+
+def _cohere_rope_refused(cfg, _parent_type=None):
+    """Why --mode mlx cannot serve a Cohere / Cohere2 checkpoint with non-default RoPE scaling: mlx-lm uses plain
+    `nn.RoPE` and ignores `rope_scaling` / `rope_parameters` scaling."""
+    mt = str(cfg.get("model_type") or _parent_type or "")
+    if mt not in ("cohere", "cohere2"):
+        return None
+    for key in ("rope_scaling", "rope_parameters"):
+        val = cfg.get(key)
+        if isinstance(val, dict):
+            rt = val.get("rope_type") or val.get("type")
+            if rt not in (None, "", "default"):
+                return (f"{mt} config sets non-default {key} ({rt!r}), which mlx-lm ignores "
+                        "(plain nn.RoPE only); serve this model with --mode eager")
+    return None
+
+
 def _is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -5888,7 +5954,10 @@ def mlx_config_overrides(cfg, _parent_type=None):
     multimodal config gets its `text_config` back whole."""
     if isinstance(cfg.get("text_config"), dict):
         t = mlx_config_overrides(cfg["text_config"], _parent_type=cfg.get("model_type") or _parent_type)
-        return {"text_config": {**cfg["text_config"], **t}} if t else {}
+        out = {"text_config": {**cfg["text_config"], **t}} if t else {}
+        if cfg.get("model_type") == "gemma3" and "vocab_size" not in cfg and "vocab_size" in cfg["text_config"]:
+            out["vocab_size"] = cfg["text_config"]["vocab_size"]
+        return out
     raw_rp = cfg.get("rope_parameters")
     rp = raw_rp if isinstance(raw_rp, dict) else {}
     mt = cfg.get("model_type")
@@ -5911,6 +5980,24 @@ def mlx_config_overrides(cfg, _parent_type=None):
         raise Refused(err)
     if k is not None and cfg.get("full_attention_interval") is None:
         out["full_attention_interval"] = k
+    swp, swp_err = _sliding_window_pattern(cfg, _parent_type=eff_mt)
+    if swp_err is not None:
+        raise Refused(swp_err)
+    if swp is not None:
+        out["sliding_window_pattern"] = swp
+    if cohere_err := _cohere_rope_refused(cfg, _parent_type=eff_mt):
+        raise Refused(cohere_err)
+    if eff_mt in ("gemma3", "gemma3_text") and isinstance(raw_rp, dict):
+        full_rp = raw_rp.get("full_attention")
+        local_rp = raw_rp.get("sliding_attention")
+        if isinstance(full_rp, dict):
+            if _is_number(full_rp.get("rope_theta")):
+                out["rope_theta"] = float(full_rp["rope_theta"])
+            full_type = full_rp.get("rope_type") or full_rp.get("type") or "default"
+            if not cfg.get("rope_scaling") and (full_type != "default" or "factor" in full_rp):
+                out["rope_scaling"] = dict(full_rp)
+        if isinstance(local_rp, dict) and _is_number(local_rp.get("rope_theta")):
+            out["rope_local_base_freq"] = float(local_rp["rope_theta"])
     eff_theta = _hf_effective_rope_theta(cfg, _parent_type=eff_mt)
     if eff_theta is not None:
         if "rope_theta" in cfg:
@@ -5924,14 +6011,22 @@ def mlx_config_overrides(cfg, _parent_type=None):
             if has_field and (mlx_default is None or float(mlx_default) != float(eff_theta)):
                 out["rope_theta"] = float(eff_theta)
         if eff_mt in ("qwen3_5", "qwen3_5_text"):
+            raw_rs = cfg.get("rope_scaling")
+            rs_type = (raw_rs.get("rope_type") or raw_rs.get("type") or "default") if isinstance(raw_rs, dict) else "default"
+            has_rs = isinstance(raw_rs, dict) and bool(raw_rs)
             needs_rp_theta = (not isinstance(raw_rp, dict)
                               or not _is_number(raw_rp.get("rope_theta"))
                               or float(raw_rp["rope_theta"]) != float(eff_theta))
             needs_rp_prf = "partial_rotary_factor" in cfg and (
                 not isinstance(raw_rp, dict) or "partial_rotary_factor" not in raw_rp
             )
-            if needs_rp_theta or needs_rp_prf:
-                new_rp = dict(raw_rp) if isinstance(raw_rp, dict) else {"rope_type": "default"}
+            if needs_rp_theta or needs_rp_prf or has_rs:
+                if has_rs:
+                    new_rp = dict(raw_rs)
+                    new_rp["rope_type"] = rs_type
+                    new_rp.pop("type", None)
+                else:
+                    new_rp = dict(raw_rp) if isinstance(raw_rp, dict) else {"rope_type": "default"}
                 if "partial_rotary_factor" in cfg and "partial_rotary_factor" not in new_rp:
                     new_rp["partial_rotary_factor"] = cfg["partial_rotary_factor"]
                 new_rp["rope_theta"] = float(eff_theta)
@@ -5947,19 +6042,30 @@ def mlx_config_overrides(cfg, _parent_type=None):
         vals = {c[name] for c in full if name in c}
         if cfg.get(key) is None and len(vals) == 1:
             out[key] = vals.pop()
+    if (eff_mt in ("gemma4", "gemma4_text") and cfg.get("global_head_dim") is None
+            and "global_head_dim" not in out and cfg.get("head_dim") is not None):
+        out["global_head_dim"] = cfg["head_dim"]
     return out
 
 
 def _safetensors_shards(model_dir):
     """Resolve checkpoint safetensors files -> (ordered shard Paths, {shard Path: set(tensor_keys)} | None).
-    When `model.safetensors.index.json` exists, strictly parse and validate its `weight_map` (relative paths within
-    `model_dir`, every shard present as a file) and never fall back to globbing unrelated top-level files. Without an
-    index, return sorted top-level `model*.safetensors` and None."""
+    When `model.safetensors.index.json` exists (or is a broken symlink), strictly parse and validate its `weight_map`
+    (relative paths within `model_dir`, every shard present as a file) and never fall back to globbing unrelated
+    top-level files. Without an index, return `[model.safetensors]` alone when present (matching HF), else sorted
+    top-level `model*.safetensors` and None."""
     from .interpolate import outside
     root = Path(model_dir)
     index = root / "model.safetensors.index.json"
-    if not index.exists():
+    if not (index.exists() or index.is_symlink()):
+        single = root / "model.safetensors"
+        if single.is_file() or single.is_symlink():
+            if not single.is_file():
+                raise FileNotFoundError(f"{single}: broken safetensors symlink")
+            return [single], None
         return sorted(root.glob("model*.safetensors")), None
+    if not index.exists():
+        raise FileNotFoundError(f"{index}: broken safetensors index symlink")
     try:
         data = json.loads(index.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -5992,9 +6098,9 @@ def _safetensors_shards(model_dir):
 
 
 def _load_mlx_model(model_path, lazy=False, strict=True, model_config=None):
-    """Load an MLX model from `model_path`, strictly honoring `model.safetensors.index.json` when present (including
-    shards in subdirectories and ignoring unindexed top-level `.safetensors` files). Falls back to
-    `mlx_lm.utils.load_model` directly when no index file exists."""
+    """Load an MLX model from `model_path`, loading strictly the exact safetensors shards resolved by
+    `_safetensors_shards` (honoring `model.safetensors.index.json`, keeping single `model.safetensors` isolated from
+    extra backup files, and refusing duplicate tensor keys across unindexed shards)."""
     import mlx.core as mx
     import mlx.nn as nn
     from mlx.utils import tree_map
@@ -6002,7 +6108,9 @@ def _load_mlx_model(model_path, lazy=False, strict=True, model_config=None):
 
     md = Path(model_path)
     shards, shard_keys = _safetensors_shards(md)
-    if shard_keys is None:
+    if not shards and strict:
+        raise FileNotFoundError(f"No safetensors found in {md}")
+    if shard_keys is None and len(shards) <= 1 and len(list(md.glob("model*.safetensors"))) == len(shards):
         return mlx_utils.load_model(md, lazy=lazy, strict=strict, model_config=model_config)
 
     config = mlx_utils.load_config(md)
@@ -6013,14 +6121,23 @@ def _load_mlx_model(model_path, lazy=False, strict=True, model_config=None):
     index_path = md / "model.safetensors.index.json"
     for wf in shards:
         loaded = mx.load(str(wf))
-        wanted = shard_keys[wf]
-        missing = [k for k in sorted(wanted) if k not in loaded]
-        if missing:
-            raise ValueError(
-                f"{index_path}: shard {wf.relative_to(md).as_posix()!r} is missing indexed tensor(s) {missing[:5]}"
-            )
-        for k in wanted:
-            weights[k] = loaded[k]
+        if shard_keys is not None:
+            wanted = shard_keys[wf]
+            missing = [k for k in sorted(wanted) if k not in loaded]
+            if missing:
+                raise ValueError(
+                    f"{index_path}: shard {wf.relative_to(md).as_posix()!r} is missing indexed tensor(s) {missing[:5]}"
+                )
+            for k in wanted:
+                weights[k] = loaded[k]
+        else:
+            dups = [k for k in sorted(loaded) if k in weights]
+            if dups:
+                raise ValueError(
+                    f"{md}: duplicate tensor key(s) {dups[:5]} across unindexed safetensors shards "
+                    f"(including {wf.name!r})"
+                )
+            weights.update(loaded)
 
     if (model_file := config.get("model_file")) is not None:
         raise ValueError(
@@ -6192,7 +6309,7 @@ def mlx_sliding_mistral_refused(model_dir):
 
 def mlx_sliding_window_refused(model_dir):
     """Why --mode mlx cannot serve a checkpoint whose HF sliding-window schedule mlx-lm cannot reproduce (Mistral,
-    Qwen2, Qwen3)."""
+    Qwen2, Qwen3, Gemma2)."""
     if why := mlx_sliding_mistral_refused(model_dir):
         return why
     try:
@@ -6204,6 +6321,20 @@ def mlx_sliding_window_refused(model_dir):
     tc = cfg.get("text_config")
     text = tc if isinstance(tc, dict) else cfg
     mt = str(text.get("model_type") or cfg.get("model_type") or "")
+    if mt == "gemma2":
+        sw = text["sliding_window"] if "sliding_window" in text else 4096
+        if not isinstance(sw, int) or isinstance(sw, bool) or sw <= 0:
+            return None
+        lt = text.get("layer_types")
+        if isinstance(lt, list):
+            has_sw = "sliding_attention" in lt
+        else:
+            n_layers = text.get("num_hidden_layers", 26)
+            has_sw = isinstance(n_layers, int) and not isinstance(n_layers, bool) and n_layers > 0
+        if not has_sw:
+            return None
+        return (f"its config.json enables sliding-window attention (sliding_window={sw}) on a gemma2 model, which "
+                "mlx-lm runs with full attention (wrong answers); serve this model with --mode eager (or --mode mps on a Mac)")
     if mt not in ("qwen2", "qwen3"):
         return None
     if not text.get("use_sliding_window"):
@@ -6439,6 +6570,12 @@ class MLXBackend(Capable):
         self.adapter_modules = adapter_module.merge_mlx(self.model, adapter) if adapter else 0
         # the final logit softcap (Gemma) and output logit scaling (Cohere / Granite) are applied to fp32 code logits
         self.softcap = getattr(self.lm.args, "final_logit_softcapping", None)
+        if self.softcap is None:
+            tc = cfg.get("text_config")
+            text_cfg = tc if isinstance(tc, dict) else cfg
+            self.softcap = text_cfg.get("final_logit_softcapping")
+            if self.softcap is None and text_cfg is not cfg:
+                self.softcap = cfg.get("final_logit_softcapping")
         self.logit_scale, self.logits_scaling = logit_scales_of(self.lm.args)
         self.quantization = self.config.get("quantization")
         if what:

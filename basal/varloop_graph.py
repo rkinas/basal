@@ -1837,10 +1837,12 @@ class VarLoopGemma4Graph:
         _SLIDING37 = {1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 37, 38, 39, 40, 42, 43, 44, 45}
         mdir = _Path(model_dir)
         env_spec = self.rt_cfg.u1_a16_layers
+        if env_spec is not None:
+            env_spec = env_spec.strip()
         pack_emb = self.rt_cfg.u1_a16_embed
         spec = None
         if env_spec is not None:
-            if env_spec and env_spec.lower() not in ("off", "0", "none", "false"):
+            if env_spec and env_spec.lower() not in ("off", "none", "false"):
                 spec = env_spec
         else:
             if self.rt_cfg.auto_mode != "off":
