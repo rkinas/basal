@@ -8,11 +8,12 @@ and condition. The [release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an interna
 follows 3.0.3.
 
 - **Looped models: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and `--mode fp8`). The 6-model
-  pure text-only `basal-cortex 1.0` lineup — 16-bit (**`basal-cortex-1.0-max`** 12B, **`basal-cortex-1.0-expert`**
-  26B-A4B MoE, **`basal-cortex-1.0-ultra`** 31B) and compact Edge editions (**`basal-cortex-1.0-edge`** `13.3 GiB`,
-  **`basal-cortex-1.0-expert-edge`** `24.4 dec/s` / `35.1 GiB`, **`basal-cortex-1.0-ultra-edge`** `88.13%` /
-  `31.2 GiB`; unused vision/audio encoders removed for 3.0.5) — runs its middle layers up to twice per read and decides
-  per question whether the second pass is needed. 3.0.5 configures them automatically with zero environment variables:
+  text-only `basal-cortex 1.0` lineup — 16-bit (**`basal-cortex-1.0-max`** 12B, **`basal-cortex-1.0-expert`** 26B-A4B
+  MoE, **`basal-cortex-1.0-ultra`** 31B) and mixed-precision Edge editions (**`basal-cortex-1.0-edge`** `13.27 GiB`
+  ready / `46.96 GiB` `c=16`, **`basal-cortex-1.0-expert-edge`** `24.4 dec/s`, `35.13 / 72.33 GiB`, `73.76%` 21-Set,
+  **`basal-cortex-1.0-ultra-edge`** `88.13%` vs. `88.02%`, `31.17 / 80.50 GiB`; unused multimodal parts of the base
+  model are omitted from the checkpoint files, with zero change to answer probabilities) — runs its middle layers up to
+  twice per read and decides per question whether the second pass is needed, automatically with zero env vars:
   - `varloop.json` `default_exit_tau` + `core_gate_head.safetensors`: a question the first pass already answers with
     confidence at or above `default_exit_tau` (`0.80` on 12B `max`/`edge`, `0.88` on 26B `expert`/`expert-edge` and
     31B `ultra`/`ultra-edge`) skips the second pass;
@@ -27,11 +28,13 @@ follows 3.0.3.
     Edge layers and, when `"fp8_experts": true` is present (`basal-cortex-1.0-expert-edge`), automatically enables FP8
     routed experts under `--mode fp8` (`VARLOOP_FP8_EXPERTS=0` forces BF16 experts).
 
-  Four runtime operating options work across both `--mode fast` (16-bit) and `--mode fp8` (Edge): **Adaptive Loop**
+  Four runtime operating options work across `--mode fast` (16-bit) and `--mode fp8` (Edge): **Adaptive Loop**
   (default, zero extra flags), **Base Mode (`T=1`)** (`--varloop-passes 1`), **Full 2-Pass Loop**
-  (`--varloop-passes 2 --varloop-exit-tau off`), and **Contrastive Loop Decoding (`LoopCD`)**
-  (`--varloop-contrast-omega 0.10`, contrasting Pass-2 vs. Pass-1 representations with zero extra passes — lifting
-  `12B max` to `78.82%` Enterprise / `71.70%` 21-Set and `12B edge` to `78.61%` Enterprise).
+  (`--varloop-passes 2 --varloop-exit-tau off`), and optional **Contrastive Loop Decoding (`LoopCD`)**
+  (`VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1` with `--varloop-contrast-omega 0.10`, a small `< 0.1–0.2 pt`
+  switch: `78.78%` Enterprise / `84.25%` Core / `71.70%` 21-Set on `12B max`, `81.65% / 85.17% / 73.80%` on
+  `26B expert`, `87.96% / 91.37%` on `31B ultra`). Smaller GPUs can bound KV/state pools via `--max-len` and
+  `--state-cache-gb`.
 
   `--varloop-auto off` turns off the automatic settings (the checkpoint's default early exit, Edge packed layers and
   metadata-driven FP8 experts, plus on V6/V7 checkpoints the shorter second pass, the contrast step, the 0.95 pass-1

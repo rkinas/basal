@@ -8,8 +8,8 @@
 
 Inference engine and models for **basal-cortex-1.0**, **basal-3.0**, and **basal-omni-2.0**: fast, calibrated
 *typed-decision* models for Polish and English. The 6-model basal-cortex-1.0 family — 16-bit (`max` 12B, `expert`
-26B-A4B MoE, `ultra` 31B) and compact Edge editions (`edge` 12B, `expert-edge` 26B-A4B MoE, `ultra-edge` 31B) — is our
-main architecture for 12B+ models ([3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#launch-models)).
+26B-A4B MoE, `ultra` 31B) and mixed-precision Edge editions (`edge` 12B, `expert-edge` 26B-A4B MoE, `ultra-edge`
+31B) — is our main architecture for 12B+ models ([3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#launch-models)).
 The basal-omni-2.0 models are nano (Gemma 4 E2B), mini (Gemma 4 E4B) and max (Gemma 4 12B); the basal-omni-1.0 models
 also take **images and audio** in a request (experimental). The basal-3.0 text models, built on Bielik v3.0, are
 basal-3.0-mini (4.5B) and basal-3.0-max (11B) ([3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md#launch-models)).
@@ -137,11 +137,11 @@ All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NE
   faster**.
 - **Looped models (VarLoop / basal-cortex 1.0)**: checkpoints with a `varloop.json` run their middle layers more than
   once per read, with learned gates between the passes (`--mode fast`, `fp8`, `int8` and `eager`). `basal-cortex` is
-  now basal's main architecture for 12B+ models, launching as a 6-model pure text-only `v1.0` lineup — 16-bit
+  now basal's main architecture for 12B+ models, launching as a 6-model text-only `v1.0` lineup — 16-bit
   (**`basal-cortex-1.0-max`** 12B Dense, **`basal-cortex-1.0-expert`** 26B-A4B MoE, **`basal-cortex-1.0-ultra`** 31B
-  Dense) and compact Edge editions (**`basal-cortex-1.0-edge`** at `13.3 GiB` idle VRAM,
-  **`basal-cortex-1.0-expert-edge`** at `24.4 dec/s` / `35.1 GiB`, and **`basal-cortex-1.0-ultra-edge`** at `88.13%`
-  Enterprise / `31.2 GiB`) — with confidence early exit after the first pass, adaptive middle-layer looping,
+  Dense) and mixed-precision Edge editions (**`basal-cortex-1.0-edge`** at `13.27 GiB` ready VRAM,
+  **`basal-cortex-1.0-expert-edge`** at `24.4 dec/s` / `35.13 GiB`, and **`basal-cortex-1.0-ultra-edge`** at `88.13%`
+  Enterprise / `31.17 GiB`) — with confidence early exit after the first pass, adaptive middle-layer looping, optional
   Contrastive Loop Decoding (`--varloop-contrast-omega`), grouped-MoE kernels, and pre-packed mixed-precision Edge
   quantization (`--mode fp8`). All six models configure automatically from their own files with zero environment
   variables, exclusively on **`basal-engine >= 3.0.5`** on NVIDIA GPUs. Other models are served as before, apart from
@@ -192,40 +192,41 @@ models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and b
 each model card gives its results, calibration and speed. For requests with images or audio, use basal-omni-1.0
 (below).
 
-**basal-cortex 1.0** (3.0.5; pure text-only recurrent typed-decision models — unused vision/audio encoders removed for
-3.0.5, with recurrent multimodal support planned for 3.1; our main architecture for 12B+ models; requires
+**basal-cortex 1.0** (3.0.5; recurrent typed-decision models — unused multimodal parts of the base model are omitted
+from the checkpoint files, with zero change to answer probabilities; our main architecture for 12B+ models; requires
 **`basal-engine >= 3.0.5`** on an NVIDIA GPU, zero environment variables; measured on 1× NVIDIA RTX PRO 6000 Blackwell
 Max-Q 96 GB across 1,848 requests / 13,423 decisions;
 [release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10)):
 
-| model | architecture & mode | Enterprise (`n=6,000`) | 21-Set General | speed (`c=16` dec/s) | idle VRAM (load / GPU fit) | Hugging Face |
+| model | architecture & mode | Enterprise (`n=6,000`) | 21-Set General | speed (`c=16` dec/s) | ready / `c=16` post-load VRAM | Hugging Face |
 |---|---|---|---|---|---|---|
-| **basal-cortex-1.0-max** | 12B Dense (`google/gemma-4-12B-it`, `--mode fast`) | **78.73%** / **78.82%** `+LoopCD` (`76.37%` `T=1`) | **71.63%** / **71.70%** `+LoopCD` | **14.8 dec/s** (`18.3` `T=1`) | `34.4 GiB` (`66.9 GiB` load; `32.4 GiB` `T=1`) | [`Remek/basal-cortex-1.0-max`](https://huggingface.co/Remek/basal-cortex-1.0-max) |
-| **basal-cortex-1.0-edge** | 12B Dense Edge (`--mode fp8`) | **78.59%** / **78.61%** `+LoopCD` | **71.32%** | **11.0 dec/s** | **`13.3 GiB`** (`-61%`; `16 GB–24 GB` GPUs) | [`Remek/basal-cortex-1.0-edge`](https://huggingface.co/Remek/basal-cortex-1.0-edge) |
-| **basal-cortex-1.0-expert** | 26B-A4B MoE (`3.8B` active, `--mode fast`) | **81.66%** (`81.28%` `T=1`) | **73.97%** (`73.61%` `T=1`) | **18.8 dec/s** (`25.3` `T=1`) | `48.8 GiB` (`73.5 GiB` load) | [`Remek/basal-cortex-1.0-expert`](https://huggingface.co/Remek/basal-cortex-1.0-expert) |
-| **basal-cortex-1.0-expert-edge** | 26B-A4B MoE Edge (`--mode fp8`) | **81.27%** (`84.85%` Core) | *see model card* | **`24.4 dec/s`** (`+29.8%`, `p50` `347.5 ms`) | **`35.1 GiB`** (`32.8 GiB` H100; `48 GB` GPUs) | [`Remek/basal-cortex-1.0-expert-edge`](https://huggingface.co/Remek/basal-cortex-1.0-expert-edge) |
-| **basal-cortex-1.0-ultra** | 31B Dense (`google/gemma-4-31B-it`, `--mode fast`) | **88.02%** (`91.42%` Core; `87.83%` `T=1`) | **77.13%** (`76.84%` `T=1`) | **5.9 dec/s** (`6.8` `T=1`) | `84.9 GiB` (`87.0 GiB` load; `72.8 GiB` `T=1`) | [`Remek/basal-cortex-1.0-ultra`](https://huggingface.co/Remek/basal-cortex-1.0-ultra) |
-| **basal-cortex-1.0-ultra-edge** | 31B Dense Edge (`--mode fp8`) | **`88.13%`** (#1; `91.24%` Core) | *see model card* | **4.4 dec/s** | **`31.2 GiB`** (`-63%`, `46.2 GiB` Enterprise; `48 GB–80 GB` GPUs) | [`Remek/basal-cortex-1.0-ultra-edge`](https://huggingface.co/Remek/basal-cortex-1.0-ultra-edge) |
+| **basal-cortex-1.0-max** | 12B Dense (`google/gemma-4-12B-it`, `--mode fast`) | **78.73%** (`76.37%` `T=1`) | **71.63%** (`71.51%` `T=1`) | **14.8 dec/s** (`18.3` `T=1`) | `34.40 / 66.88 GiB` (`32.40` `T=1`) | [`Remek/basal-cortex-1.0-max`](https://huggingface.co/Remek/basal-cortex-1.0-max) |
+| **basal-cortex-1.0-edge** | 12B Dense Edge (`--mode fp8`) | **78.59%** (`84.07%` Core) | **71.32%** | **11.0 dec/s** | **`13.27 / 46.96 GiB`** (`-61%` ready) | [`Remek/basal-cortex-1.0-edge`](https://huggingface.co/Remek/basal-cortex-1.0-edge) |
+| **basal-cortex-1.0-expert** | 26B-A4B MoE (`3.8B` active, `--mode fast`) | **81.66%** (`81.28%` `T=1`) | **73.97%** (`73.61%` `T=1`) | **18.8 dec/s** (`25.3` `T=1`) | `48.80 / 73.50 GiB` (`73.90` `T=1`) | [`Remek/basal-cortex-1.0-expert`](https://huggingface.co/Remek/basal-cortex-1.0-expert) |
+| **basal-cortex-1.0-expert-edge** | 26B-A4B MoE Edge (`--mode fp8`) | **81.27%** (`84.85%` Core) | **73.76%** | **`24.4 dec/s`** (`+29.8%`, `p50` `347.5 ms`) | **`35.13 / 72.33 GiB`** (`-28%` ready) | [`Remek/basal-cortex-1.0-expert-edge`](https://huggingface.co/Remek/basal-cortex-1.0-expert-edge) |
+| **basal-cortex-1.0-ultra** | 31B Dense (`google/gemma-4-31B-it`, `--mode fast`) | **88.02%** (`91.42%` Core; `87.83%` `T=1`) | **77.13%** (`76.84%` `T=1`) | **5.9 dec/s** (`6.8` `T=1`) | `84.87 / 86.98 GiB` (`72.80` `T=1`) | [`Remek/basal-cortex-1.0-ultra`](https://huggingface.co/Remek/basal-cortex-1.0-ultra) |
+| **basal-cortex-1.0-ultra-edge** | 31B Dense Edge (`--mode fp8`) | **88.13%** (`91.24%` Core) | *measuring* | **4.4 dec/s** | **`31.17 / 80.50 GiB`** (`-63%` ready) | [`Remek/basal-cortex-1.0-ultra-edge`](https://huggingface.co/Remek/basal-cortex-1.0-ultra-edge) |
 
-All six `basal-cortex-1.0` models support four runtime operating options in both `--mode fast` (16-bit) and `--mode fp8` (Edge):
+VRAM above is measured on a 96 GB GPU under 16-client replay; smaller cards can bound KV/state pools via `--max-len` and `--state-cache-gb`. All six `basal-cortex-1.0` models support four runtime operating options in both `--mode fast` (16-bit) and `--mode fp8` (Edge):
 
 - **Adaptive Loop (default):** zero extra flags (`default_passes=2`, `default_exit_tau=0.80` on 12B and `0.88` on 26B/31B loaded from `varloop.json`; confident questions exit after Pass 1, harder questions loop to Pass 2).
 - **Base Mode (`T=1`, single pass):** `--varloop-passes 1` (maximum throughput, zero loop overhead).
 - **Full 2-Pass Loop:** `--varloop-passes 2 --varloop-exit-tau off` (always runs 2 passes).
-- **Contrastive Loop Decoding (`LoopCD`):** `--varloop-contrast-omega 0.10` (contrasts Pass-2 vs. Pass-1 representations with zero extra passes; lifts `12B max` to `78.82%` Enterprise / `71.70%` 21-Set and `12B edge` to `78.61%` Enterprise).
+- **Optional Contrastive Loop Decoding (`LoopCD`):** `VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1` with `--varloop-contrast-omega 0.10` (contrasts Pass-2 vs. Pass-1 states with zero extra passes; small `< 0.1–0.2 pt` shift: `78.78%` Enterprise / `84.25%` Core / `71.70%` 21-Set on `12B max`, `81.65% / 85.17% / 73.80%` on `26B expert`, `87.96% / 91.37%` on `31B ultra`).
 
 ```bash
-# Compact 12B Edge (13.3 GiB idle VRAM — 16 GB–24 GB GPUs)
+# Mixed-precision 12B Edge (13.27 GiB ready / 46.96 GiB c=16 post-load VRAM)
 basal-serve --model Remek/basal-cortex-1.0-edge --mode fp8 --port 8000
 
-# High-throughput 26B-A4B MoE Edge (24.4 dec/s, 35.1 GiB idle VRAM — zero env vars)
+# High-throughput 26B-A4B MoE Edge (24.4 dec/s, 35.13 GiB ready VRAM — zero env vars)
 basal-serve --model Remek/basal-cortex-1.0-expert-edge --mode fp8 --port 8000
 
-# Flagship 31B Edge (88.13% Enterprise accuracy, 31.2 GiB idle VRAM — 48 GB–80 GB GPUs)
+# Flagship 31B Edge (88.13% Enterprise, 31.17 GiB ready / 80.50 GiB c=16 post-load VRAM)
 basal-serve --model Remek/basal-cortex-1.0-ultra-edge --mode fp8 --port 8000
 
-# 16-bit Adaptive Loop + Contrastive Loop Decoding (LoopCD)
-basal-serve --model Remek/basal-cortex-1.0-max --mode fast --varloop-contrast-omega 0.10 --port 8000
+# Optional Contrastive Loop Decoding (LoopCD)
+VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1 \
+  basal-serve --model Remek/basal-cortex-1.0-max --mode fast --varloop-contrast-omega 0.10 --port 8000
 ```
 
 ### Previous models
