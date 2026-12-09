@@ -642,12 +642,40 @@ def test_fold_main_with_fitted_on_and_stale_index_succeeds_atomically(tmp_path):
 
 
 def test_calibrate_temperature_source_omits_standard_bucket_fully_covered_by_custom_buckets():
-    """When custom baseline buckets completely cover an unfitted standard bucket (e.g. 2-2 and 3-10 cover 2-10),
-    temperature_source must not falsely emit 'choice 2-10: type temperature'."""
-    rows = [{"prim": "choice", "p": [0.7] + [0.3 / 11] * 11, "gold": 0, "group": f"g-{i}"} for i in range(60)]
+    """When custom or split baseline buckets completely cover an unfitted standard bucket (e.g. 2-2 and 3-10 cover
+    2-10, or 2-255 splits to 11-255), both fit_temps() and full fit() succeed without KeyError and report the active
+    bucket temperatures accurately."""
+    rows = [{"prim": "choice", "p": [0.7] + [0.3 / 11] * 11, "gold": 0, "group": f"g-{i}", "family": "f"}
+            for i in range(100)]
+    rows.append({"prim": "choice", "p": [0.8, 0.2], "gold": 0, "group": "g-extra", "family": "f"})
     _, _, buckets, bsource = calibrate.fit_temps(
         rows, {"choice": 1.0}, {"choice": {"2-2": 3.0, "3-10": 1.5}}, min_per_type=50, fmt=2
     )
     assert buckets["choice"]["2-2"] == 3.0 and buckets["choice"]["3-10"] == 1.5
     assert "2-10" not in bsource
     assert bsource["2-2"] == "shipped (custom bucket)" and bsource["3-10"] == "shipped (custom bucket)"
+
+    base = {"prompt": 2, "temperature_per_prim": {"choice": 1.0},
+            "temperature_per_bucket": {"choice": {"2-2": 3.0, "3-10": 1.5}}}
+    cal_out, rep = calibrate.fit(rows, base, [0.05], min_per_type=50, fmt=2)
+    assert "2-10" not in rep["buckets"]
+    assert rep["buckets"]["2-2"]["T"] == 3.0 and not rep["buckets"]["2-2"]["T_type"]
+    assert rep["buckets"]["2-2"]["T_shipped"] == 3.0 and not rep["buckets"]["2-2"]["T_shipped_type"]
+    assert "choice 2-10" not in cal_out["temperature_source"]
+    assert "2-2" in calibrate.table(rep)
+
+    # Wide custom baseline bucket (2-255) split when 2-10 is fitted -> 11-255 reported with shipped T=1.5
+    rows2 = [{"prim": "choice", "p": [0.8, 0.2], "gold": 0, "group": f"a-{i}", "family": "f"} for i in range(60)]
+    rows2 += [{"prim": "choice", "p": [0.7] + [0.3 / 14] * 14, "gold": 0, "group": f"b-{i}", "family": "f"}
+              for i in range(10)]
+    base2 = {"prompt": 2, "temperature_per_prim": {"choice": 1.0},
+             "temperature_per_bucket": {"choice": {"2-255": 1.5}}}
+    _, rep2 = calibrate.fit(rows2, base2, [0.05], min_per_type=50, fmt=2)
+    assert "11-255" in rep2["buckets"] and "11-26" not in rep2["buckets"]
+    assert rep2["buckets"]["11-255"]["T"] == 1.5 and not rep2["buckets"]["11-255"]["T_type"]
+    assert rep2["buckets"]["11-255"]["T_shipped"] == 1.5 and not rep2["buckets"]["11-255"]["T_shipped_type"]
+
+    # keep=("choice",) with custom baseline buckets also omits covered standard bucket names
+    base_keep = {**base, "thresholds": {"0.05": {"per_type": {"choice": {"confidence": 0.8}}}}}
+    _, rep_keep = calibrate.fit(rows, base_keep, [0.05], min_per_type=50, fmt=2, keep=("choice",))
+    assert "2-10" not in rep_keep["buckets"] and "2-2" in rep_keep["buckets"]

@@ -2220,11 +2220,18 @@ def _indexed_shards(p):
     pytorch_model.bin.index.json."""
     from pathlib import PurePosixPath, PureWindowsPath
     out = {}
-    if (p / "model.safetensors").is_file():
+    canon_st = p / "model.safetensors"
+    if canon_st.is_symlink() and not canon_st.exists():
+        raise OSError(f"{canon_st}: broken weight symlink")
+    if canon_st.is_file():
         return []
     for idx_name in INDEX_FILES:
-        if idx_name == "pytorch_model.bin.index.json" and (p / "pytorch_model.bin").is_file():
-            return []
+        if idx_name == "pytorch_model.bin.index.json":
+            canon_bin = p / "pytorch_model.bin"
+            if canon_bin.is_symlink() and not canon_bin.exists():
+                raise OSError(f"{canon_bin}: broken weight symlink")
+            if canon_bin.is_file():
+                return []
         idx_path = p / idx_name
         if idx_path.is_symlink() and not idx_path.exists():
             raise OSError(f"{idx_path}: broken weight index symlink")
@@ -6456,8 +6463,12 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
         def convert():  # (the body's walk and the lists' search: in a read thread, off the event loop)
             check_json(body, finite=())
+            lim, most = getattr(srv, "context", None), getattr(srv, "token_chars", None)
+            ctx_cap = lim[0] * most if lim and most else None
+            max_chars = ctx_cap if getattr(srv, "overflow", "refuse") == "refuse" else None
             return chat.to_systemone(body, srv.max_options if cap is None else min(srv.max_options, cap),
-                                     max_prompt=getattr(srv, "max_prompt", None))
+                                     max_prompt=getattr(srv, "max_prompt", None),
+                                     max_chars=max_chars, max_instr_chars=ctx_cap)
         if hasattr(srv, "read_pool"):
             s1, crit = await asyncio.get_running_loop().run_in_executor(srv.read_pool(), convert)
         else:

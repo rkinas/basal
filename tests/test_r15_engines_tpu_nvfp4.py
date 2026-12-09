@@ -733,7 +733,7 @@ def test_nvfp4_linear_direct_init_validates_scales_and_accepts_valid_amax():
 
 def test_gemma4_per_layer_config_head_dim_not_clobbered_when_layer_types_omitted():
     """When layer_types is omitted and per_layer_config sets head_dim on a layer, mlx_config_overrides must not
-    clobber it by falling back to local head_dim."""
+    clobber it by falling back to local head_dim; multimodal gemma4 also propagates resized text_config.vocab_size."""
     cfg = {
         "model_type": "gemma4_text",
         "head_dim": 16,
@@ -741,3 +741,10 @@ def test_gemma4_per_layer_config_head_dim_not_clobbered_when_layer_types_omitted
     }
     ov = mlx_config_overrides(cfg)
     assert "global_head_dim" not in ov
+
+    mm_cfg = {
+        "model_type": "gemma4",
+        "text_config": {"model_type": "gemma4_text", "vocab_size": 256, "head_dim": 64},
+    }
+    mm_ov = mlx_config_overrides(mm_cfg)
+    assert mm_ov.get("vocab_size") == 256

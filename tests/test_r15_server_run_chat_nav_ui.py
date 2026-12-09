@@ -874,16 +874,46 @@ def test_chat_said_zero_lazy_negation_is_fast_and_max_prompt_is_bounded(monkeypa
     assert calls == 0
     assert dt < 2.0
 
-    # Newline before 0 must not be matched by _DIRECT_PRE_NEG as pre-0 negation
-    assert chat_mod.said_zero("if not\n0 = none") is True
+    # Newline before 0 (including trailing spaces, tabs, or open quotes on the previous line) must stay a clause break
+    for prompt in (
+        "if not\n0 = none",
+        "if not \n0 = none",
+        "if not\t\n0 = none",
+        'if not "\n0 = none',
+        "Answer yes or no \n0 = none",
+        "Answer yes or no  \n  0 = none",
+        "Does it apply or not \n0 if none fits",
+        "Czy pasuje czy nie \n0 = brak",
+        "never use \n0 = none",
+    ):
+        assert chat_mod.said_zero(prompt) is True, prompt
 
-    # Mid-word lookback boundary (e.g. 'piano' ending in 'no' 14 spaces before 0) must not trigger false negation
+    # Mid-word lookback boundary (at 14 or 94 spaces before 0) must not trigger false negation
     assert chat_mod.said_zero("piano" + (" " * 14) + "0 = none") is True
+    assert chat_mod.said_zero("piano" + (" " * 94) + "0 = none") is True
 
     # Multiple zeros on the same side of a 'none' word: a closer negated 0 still falls back to an earlier valid 0
     assert chat_mod.said_zero("Reply 0 (0 is not a valid answer) if none fit.") is True
 
-    # to_systemone enforces max_prompt before scanning huge messages
+    # Explicit basal.none or a '0.' option skips said_zero entirely
+    calls_before = calls
+    _, crit_explicit = chat_mod.to_systemone({
+        "messages": [
+            {"role": "system", "content": "1. A\n2. B\nnever 0 nic"},
+            {"role": "user", "content": "hello"},
+        ],
+        "basal": {"none": False},
+    })
+    assert "0" not in crit_explicit and calls == calls_before
+    _, crit_listed = chat_mod.to_systemone({
+        "messages": [
+            {"role": "system", "content": "1. A\n2. B\n0. None\nnever 0 nic"},
+            {"role": "user", "content": "hello"},
+        ],
+    })
+    assert "0" in crit_listed and calls == calls_before
+
+    # to_systemone enforces max_prompt, max_chars, and max_instr_chars before scanning huge messages
     huge_body = {
         "messages": [
             {"role": "system", "content": "1. A\n2. B\n" + ("0 " * 5000)},
@@ -892,3 +922,33 @@ def test_chat_said_zero_lazy_negation_is_fast_and_max_prompt_is_bounded(monkeypa
     }
     with pytest.raises(chat_mod.DecisionsError, match="max-prompt-mb"):
         chat_mod.to_systemone(huge_body, max_prompt=1024)
+    with pytest.raises(chat_mod.DecisionsError, match="context"):
+        chat_mod.to_systemone(huge_body, max_chars=1024)
+    with pytest.raises(chat_mod.DecisionsError, match="system prompt"):
+        chat_mod.to_systemone(huge_body, max_instr_chars=1024)
+
+
+def test_server_indexed_shards_fails_closed_on_broken_canonical_symlinks(tmp_path):
+    """Broken canonical model.safetensors or pytorch_model.bin symlinks raise OSError rather than silently falling
+    through to indexed shards."""
+    d_st = tmp_path / "broken_st"
+    d_st.mkdir()
+    (d_st / "model.safetensors").symlink_to("missing.safetensors")
+    (d_st / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"w": "model-00001-of-00002.safetensors"}}), encoding="utf-8"
+    )
+    (d_st / "model-00001-of-00002.safetensors").write_bytes(b"weights")
+    with pytest.raises(OSError, match="broken weight symlink"):
+        srv_mod._indexed_shards(d_st)
+    with pytest.raises(OSError, match="broken weight symlink"):
+        srv_mod.model_weights_id(d_st)
+
+    d_bin = tmp_path / "broken_bin"
+    d_bin.mkdir()
+    (d_bin / "pytorch_model.bin").symlink_to("missing.bin")
+    (d_bin / "pytorch_model.bin.index.json").write_text(
+        json.dumps({"weight_map": {"w": "pytorch_model-00001-of-00002.bin"}}), encoding="utf-8"
+    )
+    (d_bin / "pytorch_model-00001-of-00002.bin").write_bytes(b"weights")
+    with pytest.raises(OSError, match="broken weight symlink"):
+        srv_mod._indexed_shards(d_bin)

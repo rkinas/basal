@@ -80,9 +80,11 @@ ZERO_PRE_NEG = re.compile(
     r"|(?:not|nie)(?:\s+[\"'«„(\[`]*" + _ZERO_FILLER + r"){0,3}"
     # Direct "no 0"
     r"|no"
-    r")\s+[\"'«„“‘(\[`]*$",
+    r")\s+[\"'«„“‘(\[`]*(?!\n)$",
     re.I,
 )
+_DIRECT_NEG_WORDS = frozenset({"not", "nie", "no", "never", "nigdy"})
+_DIRECT_NEG_PREFIXES = ("avoid", "forbid", "prohibit", "disallow", "zabroni", "unikaj")
 _POST_NO_PRED = (
     r"(?:allowed|valid|permitted|used|accepted|acceptable|"
     r"(?:a[ \t]+(?:valid|permitted|allowed|legal|possible)|an[ \t]+(?:acceptable|allowed))[ \t]+"
@@ -90,7 +92,6 @@ _POST_NO_PRED = (
     r"(?:an[ \t]+(?:option|answer)|the[ \t]+(?:answer|choice|reply|response|option))|"
     r"for[ \t]+none)"
 )
-_DIRECT_PRE_NEG = re.compile(r"(?<!\w)(?:not|nie|no)[ \t]+[\"'«„“‘(\[`]*$", re.I)
 ZERO_POST_NEG = re.compile(
     r"[\"'»”’)\]`]*[ \t]*(?:"
     # EN: explicit prohibition/disallowance after 0 (on the same line)
@@ -167,7 +168,7 @@ def options(text):
             "\n".join(x for i, x in enumerate(lines) if i not in taken))
 
 
-def to_systemone(body, max_options=255, max_prompt=None):
+def to_systemone(body, max_options=255, max_prompt=None, max_chars=None, max_instr_chars=None):
     """A chat completion request -> (the System One body of its choice question, its options {number: text})."""
     if not isinstance(body, dict):
         raise DecisionsError("the request body must be a JSON object")
@@ -202,10 +203,16 @@ def to_systemone(body, max_options=255, max_prompt=None):
     if not user:
         raise DecisionsError("a user message with the text to classify is required", "messages")
     instr, state = "\n".join(system), user[-1]
-    if max_prompt is not None and len(state) + len(instr) > max_prompt:
-        n = len(state) + len(instr)
-        raise DecisionsError(f"the prompt holds {n / 2**20:.1f} MiB of text, more than this server's "
+    n_prompt = len(state) + len(instr)
+    if max_prompt is not None and n_prompt > max_prompt:
+        raise DecisionsError(f"the prompt holds {n_prompt / 2**20:.1f} MiB of text, more than this server's "
                              f"--max-prompt-mb {max_prompt / 2**20:g}: shorten the messages", "messages")
+    if max_chars is not None and n_prompt > max_chars:
+        raise DecisionsError(f"the prompt is {n_prompt} characters, more than this model's context can hold "
+                             f"({max_chars} characters at most): shorten the messages", "messages")
+    if max_instr_chars is not None and len(instr) > max_instr_chars:
+        raise DecisionsError(f"the system prompt is {len(instr)} characters, more than this model's context can hold "
+                             f"({max_instr_chars} characters at most): shorten the system messages", "messages")
     opts, zero, rest = options(instr)
     where_opts = "system"
     if opts is None:  # (the user message's list: the only one it holds, which the text to classify might be)
@@ -228,8 +235,12 @@ def to_systemone(body, max_options=255, max_prompt=None):
         raise DecisionsError("basal.none must be true or false", "basal.none")
     from .prompt import lang_of
     lang = "pl" if lang_of(state) == "pl" or lang_of(instr) == "pl" else "en"
-    zero_said = said_zero(rest if where_opts == "system" else instr + "\n" + rest)
-    none = ask.get("none", zero is not None or zero_said)
+    if "none" in ask:
+        none = ask["none"]
+    elif zero is not None:
+        none = True
+    else:
+        none = said_zero(rest if where_opts == "system" else instr + "\n" + rest)
     crit = dict(opts)
     if none:
         crit["0"] = zero or NONE[lang]
@@ -244,17 +255,32 @@ def _is_negated_zero(text, z):
     if ZERO_POST_NEG.match(text, z + 1, z + 96) is not None:
         return True
     lo = max(0, z - 96)
-    if _DIRECT_PRE_NEG.search(text, max(lo, z - 16), z) is not None:
-        return True
-    m = ZERO_PRE_NEG.search(text, lo, z)
-    if m is None:
+    nl = text.rfind("\n", lo, z)
+    if nl >= 0:
+        lo = nl + 1
+    if lo >= z:
         return False
+    # Fast O(1) check for a direct single-word negator immediately before 0 on the same line (no clause break possible).
+    k = z
+    while k > lo and text[k - 1] in "\"'«„“‘([`":
+        k -= 1
+    ws = k
+    while ws > lo and text[ws - 1] in " \t":
+        ws -= 1
+    if ws < k:
+        w = ws
+        while w > lo and (text[w - 1].isalnum() or text[w - 1] == "_"):
+            w -= 1
+        if w < ws and (w == 0 or not (text[w - 1].isalnum() or text[w - 1] == "_")):
+            word = text[w:ws].lower()
+            if word in _DIRECT_NEG_WORDS or word.startswith(_DIRECT_NEG_PREFIXES):
+                return True
     cstart = lo
     for cb in CLAUSE_BREAK.finditer(text, lo, z):
         if cb.group(1) is not None:
             cstart = cb.end(1)
-    if cstart <= m.start():
-        return True
+    if cstart >= z:
+        return False
     return ZERO_PRE_NEG.search(text, cstart, z) is not None
 
 

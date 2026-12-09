@@ -1133,8 +1133,12 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
         if fmt == 2 and t == "choice":
             shipped_choice_b = shipped_B.get("choice") or {}
             bsource.clear()
-            for name, _, _ in BUCKETS:
-                bsource[name] = KEPT_SOURCE if name in shipped_choice_b else "type temperature (kept)"
+            occupied = [_parse_bucket(n) for n in shipped_choice_b]
+            for name, lo, hi in BUCKETS:
+                if name in shipped_choice_b:
+                    bsource[name] = KEPT_SOURCE
+                elif _subtract_intervals(lo, hi, occupied):
+                    bsource[name] = "type temperature (kept)"
             for name in shipped_choice_b:
                 bsource[name] = KEPT_SOURCE
     return temps, source, buckets, bsource
@@ -1641,18 +1645,28 @@ def fit(rows, baseline, targets, min_per_type=50, fmt=1, min_family=30, referenc
         extra["temperature_defaulted"] = list(baseline["temperature_defaulted"])
     if fmt == 2:
         report["buckets"] = {}
-        for name, lo, hi in BUCKETS:
+        shipped_choice_b = shipped_B.get("choice") or {}
+        fitted_choice_b = buckets.get("choice") or {}
+        report_ranges = sorted(bsource.items(), key=lambda kv: _parse_bucket(kv[0]))
+        for name, src in report_ranges:
+            lo, hi = _parse_bucket(name)
             rs = [r for r in rows if r["prim"] == "choice" and lo <= len(r["p"]) <= hi]
             if rs:
                 cert = [r for r in rs if is_cert(r["group"])]
-                old = (shipped_B.get("choice") or {}).get(name)
-                new = (buckets.get("choice") or {}).get(name)
+                old = shipped_choice_b.get(name)
+                if old is None:
+                    for s_name, s_val in shipped_choice_b.items():
+                        s_lo, s_hi = _parse_bucket(s_name)
+                        if s_lo <= lo and hi <= s_hi:
+                            old = s_val
+                            break
+                new = fitted_choice_b.get(name)
                 # as served: the bucket's temperature, else the type's (T_*_type: the type's stands in)
                 report["buckets"][name] = dict(n=len(rs), n_cert=len(cert),
                                                T_shipped=old if old is not None else shipped_T.get("choice"),
                                                T_shipped_type=old is None,
                                                T=new if new is not None else temps.get("choice"), T_type=new is None,
-                                               source=bsource[name],
+                                               source=src,
                                                ece_shipped=ece(shipped.cs(cert)), ece=ece(fitted.cs(cert)))
         cal = {"prompt": 2, "temperature_per_prim": temps, "temperature_per_bucket": buckets,
                "temperature_source": dict(source, **{f"choice {k}": v for k, v in bsource.items()}),

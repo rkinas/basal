@@ -5970,7 +5970,7 @@ def mlx_config_overrides(cfg, _parent_type=None):
     if isinstance(cfg.get("text_config"), dict):
         t = mlx_config_overrides(cfg["text_config"], _parent_type=cfg.get("model_type") or _parent_type)
         out = {"text_config": {**cfg["text_config"], **t}} if t else {}
-        if cfg.get("model_type") == "gemma3" and "vocab_size" not in cfg and "vocab_size" in cfg["text_config"]:
+        if cfg.get("model_type") in ("gemma3", "gemma4") and "vocab_size" not in cfg and "vocab_size" in cfg["text_config"]:
             out["vocab_size"] = cfg["text_config"]["vocab_size"]
         return out
     raw_rp = cfg.get("rope_parameters")
@@ -7371,7 +7371,10 @@ class MLXBackend(Capable):
                 for (gi, pi, _, _), p in zip(tw_items, probs):
                     out[gi][pi] = p
             if causal_items:
-                probs = self._singles([x[2] for x in causal_items], [x[3] for x in causal_items])
+                if self._metal:
+                    probs = [self._letters(self._forward([x[2]]), [x[3]])[0] for x in causal_items]
+                else:
+                    probs = self._singles([x[2] for x in causal_items], [x[3] for x in causal_items])
                 for (gi, pi, _, _), p in zip(causal_items, probs):
                     out[gi][pi] = p
             return out

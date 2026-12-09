@@ -1327,3 +1327,12 @@ def test_two_way_packing_follows_the_metal_forward_limit(tmp_path):
     batched = be._two_way_singles([toks[0]] * 5 + [toks[6]], [lids[0]] * 6)
     for g in batched[:5]:
         assert g == alone
+
+    # Over-cap causal fallback on a two-way Metal model also runs 1 prompt per forward (bit-identical under load).
+    be.two_way = {"max_prompt": 4096, "max_record": 150}
+    be.encode = lambda xs: xs
+    req_a = ([toks[0], toks[1]], [[10, 11], [10, 11]])
+    req_b = ([toks[6], toks[2]], [[12, 13, 14], [12, 13, 14]])
+    alone_fb = be._run_shared([req_a])[0]
+    batched_fb = be._run_shared([req_a, req_b])[0]
+    assert batched_fb == alone_fb
