@@ -1229,9 +1229,11 @@ def test_unindexed_model_safetensors_ignores_backups_and_broken_index_symlink_fa
     for r, g in zip(ref_q35, be_q35.run(toks, lids)):
         assert max(abs(a - b) for a, b in zip(r, g)) < 1e-4
 
-    # 3. Broken model.safetensors.index.json symlink fails closed with FileNotFoundError (never falls back)
+    # 3. Canonical model.safetensors wins over a broken index symlink; once absent, broken index fails closed
     broken_idx = llama_dir / "model.safetensors.index.json"
     broken_idx.symlink_to(llama_dir / "does_not_exist.json")
+    assert _safetensors_shards(llama_dir) == ([llama_dir / "model.safetensors"], None)
+    (llama_dir / "model.safetensors").unlink()
     with pytest.raises(FileNotFoundError):
         _safetensors_shards(llama_dir)
     with pytest.raises(FileNotFoundError):
@@ -1239,7 +1241,6 @@ def test_unindexed_model_safetensors_ignores_backups_and_broken_index_symlink_fa
     broken_idx.unlink()
 
     # 4. Broken model.safetensors symlink beside backup also fails closed
-    (llama_dir / "model.safetensors").unlink()
     (llama_dir / "model.safetensors").symlink_to(llama_dir / "missing_weights.safetensors")
     with pytest.raises(FileNotFoundError):
         _safetensors_shards(llama_dir)

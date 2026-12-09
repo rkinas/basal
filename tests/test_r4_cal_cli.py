@@ -338,7 +338,7 @@ def test_run_restart_clears_part_before_replacing_record_at_both_transitions(tmp
 
     def die_on_post(request):
         if request.method == "GET":
-            return httpx.Response(404)
+            return httpx.Response(200, json={"models": [{"id": "m", "mode": "eager"}]})
         sent.append(json.loads(request.content))
         raise RuntimeError("simulated kill after replace")
 
@@ -352,7 +352,7 @@ def test_run_restart_clears_part_before_replacing_record_at_both_transitions(tmp
 
     def ok_post(request):
         if request.method == "GET":
-            return httpx.Response(404)
+            return httpx.Response(200, json={"models": [{"id": "m", "mode": "eager"}]})
         sent.append(json.loads(request.content))
         return httpx.Response(200, json={"answers": {"q": {"type": "choice", "choice": "0",
                                                            "probabilities": {"0": 0.9, "1": 0.1}, "confidence": 0.9}}})

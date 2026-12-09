@@ -60,23 +60,27 @@ def model_config(model_dir):
     if act != "silu":  # the forward's MLP is SwiGLU (tpu_kernels.swiglu): another activation would be read as SiLU
         raise ValueError(f"TPU backend implements the SiLU-gated MLP (hidden_act 'silu'), got hidden_act {act!r}: "
                          "serve this checkpoint with --mode eager")
-    rope = cfg.get("rope_parameters") or {}
-    scaling = cfg.get("rope_scaling") or {}
-    for r in (rope, scaling):
-        if r:
-            if not isinstance(r, dict):
-                raise ValueError(f"TPU backend supports default RoPE only, got {r!r}")
-            rt = r.get("rope_type") or r.get("type") or "default"
-            if rt != "default":
-                raise ValueError(f"TPU backend supports default RoPE only, got {r}")
+    raw_rope = cfg.get("rope_scaling") or cfg.get("rope_parameters")
+    if raw_rope:
+        if not isinstance(raw_rope, dict):
+            raise ValueError(f"TPU backend supports default RoPE only, got {raw_rope!r}")
+        rt = raw_rope.get("rope_type") or raw_rope.get("type") or "default"
+        if rt != "default":
+            raise ValueError(f"TPU backend supports default RoPE only, got {raw_rope}")
+        rope = raw_rope
+    else:
+        rope = {}
     nh = int(cfg["num_attention_heads"])
     n_kv = cfg.get("num_key_value_heads")
     n_kv = nh if n_kv is None else int(n_kv)
     hd = int(cfg.get("head_dim") or (cfg["hidden_size"] // nh))
     eps = cfg.get("rms_norm_eps")
     eps = 1e-6 if eps is None else eps
-    theta = next((v for v in (rope.get("rope_theta"), scaling.get("rope_theta"), cfg.get("rope_theta"))
-                  if v is not None), 10000.0)
+    theta = rope.get("rope_theta")
+    if theta is None:
+        theta = cfg.get("rope_theta")
+    if theta is None:
+        theta = 10000.0
     return dict(layers=cfg["num_hidden_layers"], hidden=cfg["hidden_size"], ffn=cfg["intermediate_size"], heads=nh,
                 kv_heads=n_kv, head_dim=hd, eps=eps, theta=float(theta),
                 max_pos=cfg.get("max_position_embeddings"),
@@ -143,23 +147,44 @@ def stack_params(w, c, dtype="bfloat16"):
 
 
 def checkpoint_tensors(model_dir):
-    """{name: array} of a checkpoint's weights (memory-mapped): the shards model.safetensors.index.json names, at their
-    paths (also in subfolders; a path outside the folder is refused), each tensor from the shard the index gives it;
-    without an index every top-level *.safetensors but the side files of derive.stale (a W4A16 cache), and a tensor
-    that two of them hold is refused (which one a loader reads would be a guess). Before, every top-level file was read
-    and the last in name order won: a leftover file replaced an indexed tensor, and subfolder shards were not read."""
+    """{name: array} of a checkpoint's weights (memory-mapped). Matches Transformers' local precedence when both
+    canonical `model.safetensors` and `model.safetensors.index.json` exist (`model.safetensors` wins, failing closed
+    on a broken symlink); otherwise reads the shards `model.safetensors.index.json` names at their paths (also in
+    subfolders; a path outside the folder or a broken index symlink is refused), each tensor from the shard the index
+    gives it; without an index every top-level *.safetensors but the side files of derive.stale (a W4A16 cache), and a
+    tensor that two of them hold is refused (which one a loader reads would be a guess)."""
+    from pathlib import PureWindowsPath
+
     from . import derive
     from .interpolate import outside
     d = Path(model_dir)
+    single = d / "model.safetensors"
     index = d / "model.safetensors.index.json"
-    if index.exists():
-        wm = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
-        bad = sorted({v for v in wm.values() if outside(v)})
-        if bad:
-            raise ValueError(f"{index}: shard path {bad[0]!r} is outside the model folder")
+    if single.is_symlink() and not single.is_file():
+        raise FileNotFoundError(f"{single}: broken safetensors symlink")
+    if single.is_file() and (index.exists() or index.is_symlink()):
+        return load_safetensors(single)
+    if index.exists() or index.is_symlink():
+        if not index.exists():
+            raise FileNotFoundError(f"{index}: broken safetensors index symlink")
+        try:
+            data = json.loads(index.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"{index}: invalid safetensors index JSON: {exc}") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("weight_map"), dict) or not data["weight_map"]:
+            raise ValueError(f"{index}: weight_map must be a non-empty JSON object")
+        wm = data["weight_map"]
+        for rel in wm.values():
+            if (not isinstance(rel, str) or not rel or rel.strip() != rel
+                    or outside(rel) or outside(rel.replace("\\", "/"))
+                    or outside(rel, PureWindowsPath) or rel.replace("\\", "/").startswith("/")):
+                raise ValueError(f"{index}: shard path {rel!r} is outside the model folder")
         w = {}
         for rel in sorted(set(wm.values())):
-            w.update({k: v for k, v in load_safetensors(d / rel).items() if wm.get(k) == rel})
+            shard_path = d / rel
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"{index}: indexed shard {rel!r} not found at {shard_path}")
+            w.update({k: v for k, v in load_safetensors(shard_path).items() if wm.get(k) == rel})
         missing = sorted(set(wm) - set(w))
         if missing:
             raise ValueError(f"{index}: {len(missing)} tensors it names are not in their shards ({', '.join(missing[:3])})")

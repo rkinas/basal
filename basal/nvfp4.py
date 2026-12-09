@@ -13,6 +13,8 @@ to even).
   linear(x, p)              x [..., K] -> [..., N] through (codes, scales, alpha, inv_g, bias)
   NVFP4Linear               a linear layer holding them; lean.linear runs its parameters in compiled layers
 """
+import math
+import numbers
 from typing import Optional
 
 import torch
@@ -25,8 +27,42 @@ CUTS = tuple(((a + b) / 2, k % 2 == 1) for k, (a, b) in enumerate(zip(E2M1, E2M1
 FP4_MAX, E4M3_MAX = E2M1[-1], 448.0
 E4M3 = torch.float8_e4m3fn
 MARGIN = 2.0   # activations: the global scale covers 2 x the calibrated amax (values past it are clipped)
+MAX_AMAX = float(torch.finfo(torch.bfloat16).max)  # largest finite bf16 activation magnitude
 CANDIDATES = tuple(1.0 - 0.04 * j for j in range(8))
 _KERNEL = []
+
+
+def validate_amax(val, name=None):
+    """Validate a calibrated NVFP4 activation amax -> finite float in [0, MAX_AMAX] whose fp32 global scale
+    xg = max(amax, 1e-6) * MARGIN / (FP4_MAX * E4M3_MAX) and inv_g = 1 / xg stay finite and strictly positive."""
+    who = f"NVFP4 amax for {name!r}" if name is not None else "NVFP4 amax"
+    if isinstance(val, bool):
+        raise ValueError(f"{who} must be a real number, got bool {val!r}")
+    if isinstance(val, torch.Tensor):
+        if val.is_meta or val.dtype == torch.bool or val.is_complex() or val.numel() != 1:
+            raise ValueError(f"{who} must be a scalar real number, got tensor({tuple(val.shape)}, {val.dtype})")
+        v = float(val.item())
+    elif isinstance(val, numbers.Real):
+        try:
+            v = float(val)
+        except OverflowError:
+            raise ValueError(f"{who} exceeds maximum representable activation magnitude ({MAX_AMAX:.6g}), got {val!r}") from None
+    else:
+        raise ValueError(f"{who} must be a real number, got {type(val).__name__} ({val!r})")
+    if not math.isfinite(v):
+        raise ValueError(f"{who} must be finite, got {v!r}")
+    if v < 0.0:
+        raise ValueError(f"{who} must be non-negative, got {v!r}")
+    if v > MAX_AMAX:
+        raise ValueError(f"{who} exceeds maximum representable activation magnitude ({MAX_AMAX:.6g}), got {v!r}")
+    xg = max(v, 1e-6) * MARGIN / (FP4_MAX * E4M3_MAX)
+    xg_f32 = float(torch.tensor(xg, dtype=torch.float32).item())
+    if not math.isfinite(xg_f32) or xg_f32 <= 0.0:
+        raise ValueError(f"{who} produces invalid FP32 global scale {xg_f32!r} from {v!r}")
+    inv_g_f32 = float(torch.tensor(1.0 / xg_f32, dtype=torch.float32).item())
+    if not math.isfinite(inv_g_f32) or inv_g_f32 <= 0.0:
+        raise ValueError(f"{who} produces invalid FP32 inverse global scale {inv_g_f32!r} from {v!r}")
+    return v
 
 
 def fits(lin):
@@ -240,21 +276,44 @@ class NVFP4Linear(torch.nn.Module):
 
     def __init__(self, weight, scale, wg, xg, bias=None, out_features=None):
         super().__init__()
+        if (isinstance(wg, bool) or isinstance(xg, bool)
+                or (hasattr(wg, "dtype") and str(wg.dtype) in ("bool", "torch.bool"))
+                or (hasattr(xg, "dtype") and str(xg.dtype) in ("bool", "torch.bool"))):
+            raise ValueError("NVFP4Linear: wg and xg must be finite positive numbers, not bool")
+        wg_t = wg.detach().float() if isinstance(wg, torch.Tensor) else torch.tensor(wg, device=weight.device, dtype=torch.float32)
+        xg_t = xg.detach().float() if isinstance(xg, torch.Tensor) else torch.tensor(xg, device=weight.device, dtype=torch.float32)
+        alpha_t = (wg_t * xg_t).float().reshape(1)
+        inv_g_t = (1.0 / xg_t).float().reshape(1)
+        if not (wg_t.is_meta or xg_t.is_meta):
+            if not (torch.isfinite(xg_t).all() and (xg_t > 0).all()):
+                raise ValueError(f"NVFP4Linear: xg must be finite and positive, got {xg_t.tolist()}")
+            if not (torch.isfinite(wg_t).all() and (wg_t > 0).all()):
+                raise ValueError(f"NVFP4Linear: wg must be finite and positive, got {wg_t.tolist()}")
+            if not (torch.isfinite(alpha_t).all() and (alpha_t > 0).all()):
+                raise ValueError(f"NVFP4Linear: alpha = wg * xg must be finite and positive, got {alpha_t.tolist()}")
+            if not (torch.isfinite(inv_g_t).all() and (inv_g_t > 0).all()):
+                raise ValueError(f"NVFP4Linear: inv_g = 1 / xg must be finite and positive, got {inv_g_t.tolist()}")
         self.weight = torch.nn.Parameter(weight, requires_grad=False)
         self.weight_scale = torch.nn.Parameter(scale, requires_grad=False)
-        self.alpha = torch.nn.Parameter((wg * xg).float().reshape(1), requires_grad=False)
-        self.inv_g = torch.nn.Parameter((1.0 / xg).float().reshape(1), requires_grad=False)
-        self.register_buffer("wg", wg.detach() if isinstance(wg, torch.Tensor) else torch.tensor(wg, device=weight.device, dtype=torch.float32), persistent=False)
-        self.register_buffer("xg", xg.detach() if isinstance(xg, torch.Tensor) else torch.tensor(xg, device=weight.device, dtype=torch.float32), persistent=False)
+        self.alpha = torch.nn.Parameter(alpha_t, requires_grad=False)
+        self.inv_g = torch.nn.Parameter(inv_g_t, requires_grad=False)
+        self.register_buffer("wg", wg_t, persistent=False)
+        self.register_buffer("xg", xg_t, persistent=False)
         self.register_buffer("bias", None if bias is None else bias.detach())
         self.out_features, self.in_features = weight.shape[0], weight.shape[1] * 2
 
     @classmethod
-    def of(cls, lin, amax):
+    def of(cls, lin, amax, name=None):
         """The NVFP4 version of a torch.nn.Linear whose inputs reached |x| <= amax in calibration (bf16 not kept)."""
+        v = validate_amax(amax, name=name)
         q, s, wg = quantize(lin.weight.detach())
-        xg = torch.tensor([max(float(amax), 1e-6) * MARGIN / (FP4_MAX * E4M3_MAX)], device=q.device)
-        return cls(q, s, wg, xg, None if lin.bias is None else lin.bias.detach())
+        xg = torch.tensor([max(v, 1e-6) * MARGIN / (FP4_MAX * E4M3_MAX)], device=q.device, dtype=torch.float32)
+        try:
+            return cls(q, s, wg, xg, None if lin.bias is None else lin.bias.detach())
+        except ValueError as exc:
+            if name is not None:
+                raise ValueError(f"NVFP4 amax for {name!r} ({v!r}): {exc}") from exc
+            raise
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
                               missing_keys, unexpected_keys, error_msgs):

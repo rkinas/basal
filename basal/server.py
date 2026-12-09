@@ -2193,12 +2193,12 @@ def _is_ignored_model_file(rel):
     return any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES)
 
 
-def _is_eligible_indexed_shard(rel):
-    return (
-        rel.endswith(WEIGHTS)
-        and not any(part.startswith(".") for part in Path(rel).parts)
-        and not _is_ignored_model_file(rel)
-    )
+def _is_hidden_path(rel):
+    return any(part.startswith(".") for part in Path(rel).parts)
+
+
+def _is_unreferenced_weight_file(rel):
+    return rel.endswith(WEIGHTS) and not _is_hidden_path(rel) and not _is_ignored_model_file(rel)
 
 
 def _has_symlink_on_path(p, rel):
@@ -2215,11 +2215,16 @@ def _has_symlink_on_path(p, rel):
 def _indexed_shards(p):
     """Unique (normalized_posix_rel, Path) entries named in weight_map of the active weight index in p.
 
-    Checks model.safetensors.index.json first and only inspects pytorch_model.bin.index.json when
-    model.safetensors.index.json does not exist (and is not a symlink)."""
+    Follows Transformers' local loader precedence: canonical single-file model.safetensors wins over both index
+    files, then model.safetensors.index.json, then canonical single-file pytorch_model.bin, then
+    pytorch_model.bin.index.json."""
     from pathlib import PurePosixPath, PureWindowsPath
     out = {}
+    if (p / "model.safetensors").is_file():
+        return []
     for idx_name in INDEX_FILES:
+        if idx_name == "pytorch_model.bin.index.json" and (p / "pytorch_model.bin").is_file():
+            return []
         idx_path = p / idx_name
         if idx_path.is_symlink() and not idx_path.exists():
             raise OSError(f"{idx_path}: broken weight index symlink")
@@ -2235,7 +2240,8 @@ def _indexed_shards(p):
         if not isinstance(wm, dict):
             raise ValueError(f"{idx_path}: weight_map must be an object")
         for raw_rel in wm.values():
-            if not isinstance(raw_rel, str) or not raw_rel or "\\" in raw_rel or raw_rel.startswith("/"):
+            if not isinstance(raw_rel, str) or not raw_rel or "\x00" in raw_rel or "\\" in raw_rel \
+                    or raw_rel.startswith("/"):
                 raise ValueError(f"{idx_path}: indexed shard path {raw_rel!r} must be a relative checkpoint path")
             rel_p = PurePosixPath(raw_rel)
             win_p = PureWindowsPath(raw_rel)
@@ -2255,28 +2261,29 @@ def _indexed_shards(p):
 def _has_weight_files(md):
     p = Path(md)
     for f in p.rglob("*"):
-        if f.is_file() and _is_eligible_indexed_shard(f.relative_to(p).as_posix()):
+        if f.is_file() and _is_unreferenced_weight_file(f.relative_to(p).as_posix()):
             return True
     try:
         indexed = _indexed_shards(p)
     except (ValueError, OSError):
         return False
-    return any(_is_eligible_indexed_shard(rel) and shard.is_file() for rel, shard in indexed)
+    return any(shard.is_file() for _, shard in indexed)
 
 
 def model_files(md):
-    """{path: (size, blob)} of the files of a Hugging Face cache snapshot that make its answers (all but
-    NOT_MODEL_FILES), from the snapshot's links into the cache's blobs/ without reading a file: a blob is named by its
-    content (the LFS sha256, else the git blob id), so two snapshots that link the same blobs hold the same files. None
-    when md is not a snapshot, holds no weights (a download of the metadata only) or holds a file that is not such a
-    link (a cache without symlinks, an edited snapshot), which would have to be read."""
+    """{path: (size, blob)} of the files of a Hugging Face cache snapshot that make its answers (all unreferenced
+    non-hidden files outside NOT_MODEL_FILES, plus every shard named in the active weight index), from the snapshot's
+    links into the cache's blobs/ without reading a file: a blob is named by its content (the LFS sha256, else the git
+    blob id), so two snapshots that link the same blobs hold the same files. None when md is not a snapshot, holds no
+    weights (a download of the metadata only) or holds a file that is not such a link (a cache without symlinks, an
+    edited snapshot), which would have to be read."""
     p = Path(md) if md is not None else None
     if p is None or p.parent.name != "snapshots" or not p.parent.parent.name.startswith("models--") or not p.is_dir():
         return None
     blobs, out = (p.parent.parent / "blobs").resolve(), {}
     for f in p.rglob("*"):
         rel = f.relative_to(p).as_posix()
-        if f.is_dir() or _is_ignored_model_file(rel):
+        if f.is_dir() or _is_hidden_path(rel) or _is_ignored_model_file(rel):
             continue
         # the link itself names the blob (a blob may link on, to a store elsewhere)
         blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
@@ -2287,14 +2294,25 @@ def model_files(md):
         indexed = _indexed_shards(p)
     except (ValueError, OSError):
         return None
-    for rel, f in indexed:
-        if rel in out or not _is_eligible_indexed_shard(rel):
-            continue
-        blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
-        if blob is None or blob.parent.resolve() != blobs or not f.is_file():
+    has_rglob_weights = any(r.endswith(WEIGHTS) for r in out)
+    has_indexed_shards = False
+    if indexed:
+        has_any_shard = (
+            has_rglob_weights
+            or any(f.exists() or _has_symlink_on_path(p, rel) for rel, f in indexed)
+        )
+        if not has_any_shard:
             return None
-        out[rel] = (f.stat().st_size, blob.name)
-    return out if any(r.endswith(WEIGHTS) for r in out) else None
+        for rel, f in indexed:
+            if rel in out:
+                has_indexed_shards = True
+                continue
+            blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
+            if blob is None or blob.parent.resolve() != blobs or not f.is_file():
+                return None
+            out[rel] = (f.stat().st_size, blob.name)
+            has_indexed_shards = True
+    return out if (has_rglob_weights or has_indexed_shards) else None
 
 
 def files_digest(files):
@@ -2311,12 +2329,12 @@ def model_content(md):
     out = {}
     for f in sorted(p.rglob("*")):
         rel = f.relative_to(p).as_posix()
-        hidden = any(part.startswith(".") for part in Path(rel).parts)
-        if not f.is_file() or hidden or _is_ignored_model_file(rel):
+        if not f.is_file() or _is_hidden_path(rel) or _is_ignored_model_file(rel):
             continue
         out[rel] = verified_file(f)
     has_rglob_weights = any(r.endswith(WEIGHTS) for r in out)
-    indexed = [(rel, shard) for rel, shard in _indexed_shards(p) if _is_eligible_indexed_shard(rel)]
+    indexed = _indexed_shards(p)
+    has_indexed_shards = False
     if indexed:
         has_any_shard = (
             has_rglob_weights
@@ -2325,12 +2343,12 @@ def model_content(md):
         if not has_any_shard:
             return None
         for rel, shard in indexed:
-            if rel in out:
-                continue
             if not shard.is_file():
                 raise FileNotFoundError(f"{p}: indexed shard {rel!r} is missing or not a file")
-            out[rel] = verified_file(shard)
-    return out if any(r.endswith(WEIGHTS) for r in out) else None
+            if rel not in out:
+                out[rel] = verified_file(shard)
+            has_indexed_shards = True
+    return out if (has_rglob_weights or has_indexed_shards) else None
 
 
 def path_digest(path):
@@ -3816,7 +3834,13 @@ class Server:
         rest = {k: v for k, v in body.items() if k != "trace"}
         tok = READING_CAL.set([None])
         try:
-            out = await (self.decide_each(rest) if "errors" in rest else self.decide(rest))
+            if "errors" in rest:
+                fn = getattr(self.decide_each, "__func__", self.decide_each)
+                out = await (self.decide_each(rest, request=body) if fn is Server.decide_each
+                             else self.decide_each(rest))
+            else:
+                fn = getattr(self.decide, "__func__", self.decide)
+                out = await (self.decide(rest, request=body) if fn is Server.decide else self.decide(rest))
             if want and isinstance(rest.get("questions"), dict):
                 from .trace import trace
                 cur = READING_CAL.get()  # (a media request's reading has no calibration: {}, not this server's text one)
@@ -3827,7 +3851,7 @@ class Server:
         finally:
             READING_CAL.reset(tok)
 
-    async def decide_each(self, body):
+    async def decide_each(self, body, request=None):
         """A request with "errors" (3.0): "request" (the default) decides it as without the field, so one invalid
         question fails the whole request (422); "per_question" answers a question that would fail it with {"error",
         "code": "INVALID_REQUEST"} (the message of that 422) and the others as the same request without it does
@@ -3839,12 +3863,13 @@ class Server:
         mode = body.get("errors")
         if mode not in ("request", "per_question"):
             raise RequestError('errors must be "request" or "per_question"')
+        logged_req = body if request is None else request
         rest, t0 = {k: v for k, v in body.items() if k != "errors"}, time.perf_counter()
 
         async def _decide(sub):
             fn = getattr(self.decide, "__func__", self.decide)
             if fn is Server.decide:
-                return await self.decide(sub, request=body)
+                return await self.decide(sub, request=logged_req)
             return await self.decide(sub)
 
         try:
@@ -3970,7 +3995,7 @@ class Server:
         out["usage"]["errors"] = [n for n in questions if n in bad]
         out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)  # (every pass of the request)
         if not left and (self.log or getattr(self, "think_log", None)):
-            self.log_served(body, body, out["answers"], out, None, None)
+            self.log_served(body, logged_req, out["answers"], out, None, None)
         return out
 
     reading = 0  # requests whose body the HTTP routes are reading (not yet in flight)
@@ -4973,6 +4998,8 @@ class Server:
             else:
                 READING_CAL.set(cal)
         big = self.check_prompts(qs) > PREP_INLINE  # (counted before any prompt is rendered)
+        orig_state = qs[0]["state"] if qs else ""
+        orig_langs = {q["name"]: q["lang"] for q in qs}
         truncation, cut, lane, n_media = None, None, "main", 0
         if m is not None:  # media: one forward per prompt (eager) or one vLLM call per request; no queue or truncation
             branches = await self.in_prep(big, self.branches_of, qs)
@@ -4990,8 +5017,44 @@ class Server:
                     o2, n2, long2, nm2 = await self.ask_media(qs, second, m)
                     n_tok, n_media = n_tok + n2, n_media + nm2
                 else:
-                    n_tok += n2
-                    o2 = await self.ask(second, pol, cut, lane)
+                    limit = getattr(self, "context", None)
+                    if limit and max(long2, default=0) > limit[0]:
+                        if getattr(self, "overflow", "refuse") == "truncate":
+                            prev_excess = (truncation["dropped_tokens"] - self.TRUNC_MARGIN) if truncation else 0
+                            initial_excess = max(0, prev_excess) + (max(long2) - limit[0])
+                            rebuilt = await self.in_prep(
+                                big, self.prepare_second_truncation, body, orig_state, orig_langs, initial_excess,
+                                _dual_mode,
+                            )
+                            if rebuilt is None:
+                                self.check_context(qs, second, long2)
+                            qs, branches, second_all, n1_t, longest, long2_all, truncation, cut = rebuilt
+                            lane = self.lane_of(branches, longest, cut[0] if isinstance(cut, dict) else cut)
+                            answered = [lane]
+                            tok_lane = ANSWERED_LANE.set(answered)
+                            try:
+                                outs = await self.ask(branches, pol, cut, lane)
+                            finally:
+                                ANSWERED_LANE.reset(tok_lane)
+                            lane = answered[0]
+                            if lane == "long" and getattr(self, "long_failed", False):
+                                lane = "main"
+                            n_tok += n1_t
+                            all_longest = list(longest)
+                            redo = [j for j, (b, o) in enumerate(zip(branches, outs))
+                                    if self.uncertain(qs[b[0]], b[2], o)]
+                            if redo:
+                                second = [second_all[j] for j in redo]
+                                long2 = [long2_all[j] for j in redo]
+                                n_tok += sum(long2)
+                                o2 = await self.ask(second, pol, cut, lane)
+                            else:
+                                second, long2, o2 = [], [], []
+                        else:
+                            self.check_context(qs, second, long2)
+                    else:
+                        n_tok += n2
+                        o2 = await self.ask(second, pol, cut, lane)
                 all_longest.extend(long2)
                 for j, b2, o in zip(redo, second, o2):
                     for k in (2, 3, 4):  # its permutation with its prompt and code ids: --reread-image reads each order
@@ -5140,9 +5203,50 @@ class Server:
         second = [self.branch(branches[j][0], branches[j][1], qs[branches[j][0]], [branches[j][2][0][::-1]])
                   for j in redo]
         if text:
+            self.check_chars(qs, second)
             n_tok, longest = self.encode(second)
             return second, n_tok, longest
         return second, 0, []
+
+    def prepare_second_truncation(self, body, orig_state, langs, initial_excess, forced_mode=None):
+        """--orders auto with --context-overflow truncate: when a reversed second-order prompt exceeds the context
+        cap, truncate the original state so both order 1 and its reversed order fit the context for every branch."""
+        limit, excess, ids, truncation = getattr(self, "context", None), initial_excess, None, None
+        qs = branches = second_all = None
+        n1, long1, long2 = 0, [], []
+        for _ in range(3):
+            state, t, ids = self.truncate_state(orig_state, excess, ids)
+            if t is None:
+                break
+            truncation = t
+            qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), langs=langs)
+            for q in qs:
+                q["lang"] = langs[q["name"]]
+            if forced_mode is not None:
+                self.prepare(qs, forced_mode=forced_mode)
+            else:
+                self.prepare(qs)
+            for q in qs:
+                stored_fallback(self.cal_of(q), q)
+            branches = self.branches_of(qs)
+            n1, long1 = self.encode(branches)
+            second_all = [self.branch(b[0], b[1], qs[b[0]], [b[2][0][::-1]]) for b in branches]
+            _, long2 = self.encode(second_all)
+            over = max(max(long1, default=0), max(long2, default=0)) - limit[0]
+            if over <= 0:
+                break
+            excess += over
+        if truncation is None:
+            return None
+        if any(body["questions"][q["name"]].get("evidence") for q in qs):
+            e = RequestError("evidence is not available for a state truncated to the context (shorten the state)")
+            e.questions = {q["name"]: f"question {q['name']!r}: {e}" for q in qs
+                           if body["questions"][q["name"]].get("evidence")}
+            raise e
+        self.check_context(qs, branches, long1)
+        self.check_context(qs, second_all, long2)
+        cut = self.header_cuts(qs, branches)
+        return qs, branches, second_all, n1, long1, long2, truncation, cut
 
     async def ask_text(self, body, qs, branches, pol, big=False, forced_mode=None):
         """The text path (as before media): prompts rendered and tokenized, the context checked (or the state

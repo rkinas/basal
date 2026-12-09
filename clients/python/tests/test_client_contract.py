@@ -279,3 +279,44 @@ def test_removed_experimental_task_helpers_are_absent_from_sdk():
         assert not hasattr(C, name)
         assert not hasattr(Basal, name)
         assert not hasattr(AsyncBasal, name)
+
+
+def test_decision_per_question_error_preserves_code_and_decision_rules_code():
+    """Promoting a QuestionError in decision(..., errors='per_question') keeps both code and decision_rules_code."""
+    body = {
+        "model": "m",
+        "usage": {},
+        "answers": {
+            "q": {
+                "error": "unknown decision rule 'missing'",
+                "code": "INVALID_REQUEST",
+                "decision_rules_code": "unknown_rule",
+            }
+        },
+    }
+    sent = []
+    with pytest.raises(C.InvalidRequest) as sync_err:
+        sync(sent, body=body).decision("s", C.yes_no("Ok?"), rule="missing", errors="per_question")
+    assert sync_err.value.status == 422
+    assert sync_err.value.code == "INVALID_REQUEST"
+    assert sync_err.value.decision_rules_code == "unknown_rule"
+    assert "missing" in str(sync_err.value)
+    assert json.loads(sent[0].content)["errors"] == "per_question"
+
+    async def run():
+        async_sent = []
+        async with AsyncBasal(
+            "http://basal",
+            http=httpx.AsyncClient(transport=httpx.MockTransport(answering(async_sent, body=body))),
+        ) as a:
+            try:
+                await a.decision("s", C.yes_no("Ok?"), rule="missing", errors="per_question")
+            finally:
+                assert json.loads(async_sent[0].content)["errors"] == "per_question"
+
+    with pytest.raises(C.InvalidRequest) as async_err:
+        asyncio.run(run())
+    assert async_err.value.status == 422
+    assert async_err.value.code == "INVALID_REQUEST"
+    assert async_err.value.decision_rules_code == "unknown_rule"
+    assert "missing" in str(async_err.value)

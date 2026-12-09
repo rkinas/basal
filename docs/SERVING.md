@@ -629,19 +629,21 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
   not answer 200 (for example 503 while it loads) leaves the previous answers in place; the request does not fail.
   [docs/RESULTS.md](RESULTS.md#cascade-pico-mini-ultra) shows accuracy and the share each level answers at
   thresholds 0.6 to 0.9.
-- `--blend URL ... --blend-weights W0 W1 ...` (opt-in, not with `--escalate`): every question is also asked of each
-  `--blend` pool (one model per flag, repeat it), at the same time, and a plain choice, noul or score answer gets the
-  weighted mean of the models' probabilities, `W0` for `--replicas` and then one weight per `--blend` in order:
-  p = sum(w x p_model) / sum(w). The choice, noul, score and confidence follow from it, and the answer says
+- `--blend URL ... --blend-weights W0 W1 ...` (opt-in, not with `--escalate`): the primary `--replicas` pool receives
+  the full request, and each eligible (blendable) question — a plain `choice`, `noul` or `score` question — is also
+  asked of each positive-weight `--blend` secondary pool (one model per flag, repeat it) concurrently. Each blended
+  answer gets the weighted mean of the models' probabilities, `W0` for `--replicas` and then one weight per `--blend`
+  in order: p = sum(w x p_model) / sum(w). The choice, noul, score and confidence follow from it, and the answer says
   `"blend": {"models": [...], "weights": [...]}` (the names the replicas report) and `"calibrated": false`. A `--blend`
   model that is down or does not answer 200 is left out and the remaining positive-weight models' weights are used;
   the primary `--replicas` model fails over to positive-weight `--blend` pools only when its own weight `W0` is 0 (a
   positive-weight primary that is down returns 503).
-  Multi, act, tool and rank answers, and questions with `coverage`, `max_error` or `evidence`, keep the first
-  replica's answer (its certificates hold for that one model). `/metrics` counts blended answers by the number of
-  models in them (`basal_router_blend_answers_total`).
-  - **A quality option, not a speed option:** every question is asked of every model, so a blend is slower than its
-    largest model alone.
+  Non-blendable questions — `multi`, `act`, `rank`, `tool` (including `tool` with `multi`), and questions with
+  `coverage`, `max_error` or `evidence` — stay on the primary pool and keep its answer (its certificates hold for that
+  one model). `/metrics` counts blended answers by the number of models in them (`basal_router_blend_answers_total`).
+  - **A quality option, not a speed option:** the primary pool receives the full request and each eligible (blendable)
+    question is then asked of every positive-weight secondary `--blend` pool, so a blend is slower than its largest
+    model alone.
   - **Put your strongest model first** (`--replicas`): questions that are not blended get its answer, and its own
     certificates still hold for them.
   - **Not calibrated:** no single model's certified thresholds hold for the blend, so a blended answer carries no

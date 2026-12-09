@@ -786,14 +786,16 @@ def test_indexed_shards_security_and_missing_shard_checks(tmp_path):
     with pytest.raises(FileNotFoundError, match="missing or not a file"):
         srv_mod.model_content_id(d3)
 
-    # Indexed non-weight file does not count as weight files
+    # Unreferenced non-weight file does not count as weight files, whereas an active indexed shard does
     d4 = tmp_path / "nonweight"
     d4.mkdir()
     (d4 / "notes.txt").write_text("not weights", encoding="utf-8")
-    (d4 / "model.safetensors.index.json").write_text(
-        json.dumps({"weight_map": {"w": "notes.txt"}}), encoding="utf-8",
-    )
     assert srv_mod._has_weight_files(d4) is False
+    (d4 / ".head.safetensors").write_bytes(b"head-weights")
+    (d4 / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"lm_head.weight": ".head.safetensors"}}), encoding="utf-8",
+    )
+    assert srv_mod._has_weight_files(d4) is True
 
     # Existing symlinked indexed safetensors shard counts as weight files
     d5_src = tmp_path / "ext_w"
@@ -895,27 +897,25 @@ def test_dual_index_checkpoint_reads_only_safetensors_index(tmp_path):
         srv_mod.model_content(broken)
 
 
-def test_indexed_shards_filters_non_weight_hidden_and_ignored_paths(tmp_path):
+def test_indexed_shards_includes_every_active_shard_and_excludes_unreferenced_hidden_or_ignored(tmp_path):
     ext = tmp_path / "ext"
     ext.mkdir()
     (ext / "model-00001.safetensors").write_bytes(b"real-weights")
-    (ext / "notes.txt").write_text("not weights", encoding="utf-8")
-    (ext / ".hidden.safetensors").write_bytes(b"hidden-weights")
-    (ext / "README.md").write_text("# card", encoding="utf-8")
+    (ext / ".head.safetensors").write_bytes(b"hidden-head-weights")
 
     d = tmp_path / "filtered"
     d.mkdir()
     (d / "prepared").mkdir()
     (d / "prepared" / "kernel.safetensors").write_bytes(b"prepared-kernel")
+    (d / ".unreferenced.safetensors").write_bytes(b"unreferenced-hidden")
+    (d / "CALIBRATION.json").write_text('{"prompt": 2}', encoding="utf-8")
+    (d / "README.md").write_text("# card", encoding="utf-8")
     os.symlink(ext, d / "shards")
     (d / "model.safetensors.index.json").write_text(
         json.dumps({
             "weight_map": {
                 "a": "shards/model-00001.safetensors",
-                "b": "shards/notes.txt",
-                "c": "shards/.hidden.safetensors",
-                "d": "shards/README.md",
-                "e": "prepared/kernel.safetensors",
+                "b": "shards/.head.safetensors",
             },
         }),
         encoding="utf-8",
@@ -923,10 +923,18 @@ def test_indexed_shards_filters_non_weight_hidden_and_ignored_paths(tmp_path):
     content = srv_mod.model_content(d)
     assert content is not None
     assert "shards/model-00001.safetensors" in content
-    for excluded in ("shards/notes.txt", "shards/.hidden.safetensors", "shards/README.md", "prepared/kernel.safetensors"):
+    assert "shards/.head.safetensors" in content
+    cid_before = srv_mod.model_content_id(d)
+    wid_before = srv_mod.model_weights_id(d)
+    for excluded in (".unreferenced.safetensors", "CALIBRATION.json", "README.md", "prepared/kernel.safetensors"):
         assert excluded not in content
 
-    # HF snapshot model_files ignores non-weight, hidden, and ignored entries in weight_map
+    # Mutating the active hidden shard changes BOTH model_content_id and model_weights_id
+    (ext / ".head.safetensors").write_bytes(b"hidden-head-MUTATED")
+    assert srv_mod.model_content_id(d) != cid_before
+    assert srv_mod.model_weights_id(d) != wid_before
+
+    # HF snapshot model_files includes active hidden shards in weight_map while excluding unreferenced hidden/ignored files
     repo = tmp_path / "models--org--filtered"
     blobs = repo / "blobs"
     blobs.mkdir(parents=True)
@@ -934,23 +942,27 @@ def test_indexed_shards_filters_non_weight_hidden_and_ignored_paths(tmp_path):
     snap.mkdir(parents=True)
     blob_w = blobs / ("3" * 64)
     blob_w.write_bytes(b"real-weights")
+    blob_h = blobs / ("5" * 64)
+    blob_h.write_bytes(b"hidden-head")
     blob_idx = blobs / ("4" * 64)
     blob_idx.write_text(
         json.dumps({
             "weight_map": {
                 "a": "model-00001.safetensors",
-                "b": "missing.txt",
-                "c": ".hidden/x.safetensors",
-                "d": "prepared/k.safetensors",
+                "b": ".hidden/x.safetensors",
             },
         }),
         encoding="utf-8",
     )
+    (snap / ".hidden").mkdir()
     os.symlink(os.path.relpath(blob_w, snap), snap / "model-00001.safetensors")
+    os.symlink(os.path.relpath(blob_h, snap / ".hidden"), snap / ".hidden" / "x.safetensors")
     os.symlink(os.path.relpath(blob_idx, snap), snap / "model.safetensors.index.json")
+    (snap / ".secret").write_bytes(b"unreferenced-secret")
+    (snap / "CALIBRATION.json").write_text('{"prompt": 2}', encoding="utf-8")
     mf = srv_mod.model_files(snap)
     assert mf is not None
-    assert set(mf) == {"model-00001.safetensors", "model.safetensors.index.json"}
+    assert set(mf) == {"model-00001.safetensors", ".hidden/x.safetensors", "model.safetensors.index.json"}
 
 
 def test_metadata_only_snapshot_and_corrupt_index_in_model_files(tmp_path):
@@ -1032,7 +1044,7 @@ def test_metadata_only_snapshot_and_corrupt_index_in_model_files(tmp_path):
         bw.write_bytes(b"weights")
         bi = b / ("8" * 64)
         bi.write_bytes(payload)
-        os.symlink(os.path.relpath(bw, s), s / "model.safetensors")
+        os.symlink(os.path.relpath(bw, s), s / "model-00001.safetensors")
         os.symlink(os.path.relpath(bi, s), s / "model.safetensors.index.json")
         assert srv_mod.model_files(s) is None
         assert srv_mod.model_files_id(s) is None

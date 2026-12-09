@@ -276,6 +276,17 @@ def file_id(path):
     return [str(p.resolve()), st.st_size, st.st_mtime_ns]
 
 
+HTTP_REFERENCES = ("llamacpp", "ollama")
+
+
+def reference_cacheable(reference):
+    """Whether a reference backend identifies immutable local weights safe for persistent caching.
+    HTTP reference endpoints (llamacpp, ollama) do not supply a verified immutable weights identity, so swapping
+    the model served behind a URL would silently hit a stale cache entry; always query them live."""
+    mode = reference.partition("=")[0].split("@", 1)[0]
+    return mode not in HTTP_REFERENCES and not mode.startswith(("http://", "https://"))
+
+
 def reference_weights(a):
     """The options that choose the weights of the reference engine (gguf, ollama, llamacpp), if not at the default;
     a GGUF file by file_id."""
@@ -301,6 +312,7 @@ def cached_reference(path, make, sets):
     if path is not None and path.exists():
         return json.loads(path.read_text(encoding="utf-8")), True
     be = make()
+    persist = path is not None and getattr(be, "http", None) is None
     try:
         ref = {k: regroup(flat(run_groups(be, alone(v), 1)), v) for k, v in sets.items()}
     finally:
@@ -308,7 +320,7 @@ def cached_reference(path, make, sets):
             del be.llm
         be = None
         free(be)
-    if path is not None:
+    if persist:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + f".{os.getpid()}.tmp")  # a kill mid-write must not leave a truncated cache
         tmp.write_text(json.dumps(ref), encoding="utf-8")
@@ -455,9 +467,12 @@ def main(argv=None):
     sets = {"single": single, "multi": multi, "long": long}
     gold = gold_items(qs, a.n_single)
     model, revision = model_identity(a.model, md)
-    key = cache_key(model, revision, __version__, a.reference, sets, reference_weights(a),
-                    local_content(md, revision, a.reference))
-    path = Path(a.cache) / f"{key}.json" if a.cache else None
+    if a.cache and reference_cacheable(a.reference):
+        key = cache_key(model, revision, __version__, a.reference, sets, reference_weights(a),
+                        local_content(md, revision, a.reference))
+        path = Path(a.cache) / f"{key}.json"
+    else:
+        path = None
     t0 = time.time()
     ref, hit = cached_reference(path, backend_factory(a.reference, md, a, fmt), sets)
     print(json.dumps(dict(model=model, revision=revision, reference=a.reference, cache=str(path) if path else None,

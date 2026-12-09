@@ -149,7 +149,8 @@ def lora_targets(model):
     return sorted(n for n, mod in model.named_modules() if isinstance(mod, torch.nn.Linear) and _LAYER.match(n))
 
 
-STALE_EXACT = ("chat_template.jinja", "varloop.json", "adapter_config.json", "hf_quant_config.json")
+CHAT_TEMPLATE_DIRS = ("chat_templates", "additional_chat_templates")
+STALE_EXACT = ("chat_template.jinja", *CHAT_TEMPLATE_DIRS, "varloop.json", "adapter_config.json", "hf_quant_config.json")
 
 
 def _is_stale_name(name):
@@ -176,10 +177,10 @@ def clean_stale(out):
 
 
 def copy_side_files(src, out):
-    """The base model's files the merged model keeps (tokenizer, chat template, processor ...): not the weights, the
-    index, basal.json (written anew), heldout.jsonl (written anew), .gitattributes, nor what does not hold for other
-    weights (derive.stale: its calibrations, NVFP4 activation scales, evidence head, card, manifest and checksums; no
-    subdirectory)."""
+    """The base model's files the merged model keeps (tokenizer, chat template, named chat_templates/, processor ...):
+    not the weights, the index, basal.json (written anew), heldout.jsonl (written anew), .gitattributes, nor what does
+    not hold for other weights (derive.stale: its calibrations, NVFP4 activation scales, evidence head, card, manifest
+    and checksums; no other subdirectory)."""
     for f in sorted(Path(src).iterdir()):
         if f.is_file() and not f.name.endswith(WEIGHT_SUFFIXES) and not f.name.endswith(".index.json") \
                 and f.name not in ("basal.json", ".gitattributes", "heldout.jsonl", "adapter_config.json") \
@@ -195,6 +196,21 @@ def copy_side_files(src, out):
             elif dst.exists():
                 shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
             shutil.copy2(f, dst)
+    for dirname in CHAT_TEMPLATE_DIRS:
+        src_ct = Path(src) / dirname
+        if not src_ct.is_dir():
+            continue
+        dst_ct = Path(out) / dirname
+        try:
+            if dst_ct.exists() and not dst_ct.is_symlink() and os.path.samefile(src_ct, dst_ct):
+                continue
+        except OSError:
+            pass
+        if dst_ct.is_symlink():
+            dst_ct.unlink()
+        elif dst_ct.exists():
+            shutil.rmtree(dst_ct) if dst_ct.is_dir() else dst_ct.unlink()
+        shutil.copytree(src_ct, dst_ct, symlinks=False)
 
 
 def code_logits(model, ids, codes, softcap, device, logit_scale=None, logits_scaling=None):
@@ -409,6 +425,10 @@ def _check_labelled_collision(labelled, out, src=None):
                 if same_destination(labelled, out / f.name):
                     raise SystemExit(f"labelled input {labelled} collides with {out / f.name}: copy the input "
                                      "elsewhere or give another --out")
+        for dirname in CHAT_TEMPLATE_DIRS:
+            if (Path(src) / dirname).is_dir() and _paths_overlap(out / dirname, labelled):
+                raise SystemExit(f"labelled input {labelled} collides with {out / dirname}: copy the input "
+                                 "elsewhere or give another --out")
 
 
 def main(argv=None):

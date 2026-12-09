@@ -270,7 +270,7 @@ def test_redact():
 def test_size_counts_questions_and_options():
     assert size(BODY) == (1, 2)
     assert size({"questions": {"a": {"type": "noul"}, "b": {"criteria": ["x", "y", "z"]},
-                               "c": {"type": "tool", "tools": [{}, {}, {}, {}]}}}) == (3, 9)
+                               "c": {"type": "tool", "tools": [{}, {}, {}, {}]}}}) == (3, 12)
     assert size({"questions": [{"type": "score", "levels": ["lo", "mid", "hi"]}, {"type": "predicate"}]}) == (2, 5)
     for body in (None, [], "text", {"questions": 3}, {"questions": [1]}):
         assert size(body) == (None, None)

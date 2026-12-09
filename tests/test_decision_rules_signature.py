@@ -113,8 +113,8 @@ def cases(tmp_path):
     heads_a = model(tmp_path, "heads_a", **{"exit_heads/h.pt": b"1"}) / "exit_heads"
     heads_b = model(tmp_path, "heads_b", **{"exit_heads/h.pt": b"2"}) / "exit_heads"
     amax_a, amax_b = tmp_path / "amax_a.json", tmp_path / "amax_b.json"
-    amax_a.write_text(json.dumps({"layers": {}}), encoding="utf-8")
-    amax_b.write_text(json.dumps({"layers": {"0": 1.0}}), encoding="utf-8")
+    amax_a.write_text(json.dumps({"amax": {}}), encoding="utf-8")
+    amax_b.write_text(json.dumps({"amax": {"0.q_proj": 1.0}}), encoding="utf-8")
     cal_b = tmp_path / "CAL_B.json"
     cal_b.write_text(json.dumps(dict(SHIPPED, temperature_per_prim={"choice": 1.1, "noul": 1.2, "score": 1.3})),
                      encoding="utf-8")

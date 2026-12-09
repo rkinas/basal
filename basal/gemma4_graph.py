@@ -148,12 +148,18 @@ LayerC = namedtuple("LayerC", "heads kv_heads d eps sizes")  # constants of a la
 
 def load_nvfp4_amax(amax):
     """--nvfp4-amax as the NVFP4 path reads it: {"<layer>.<projection>": largest |input|} from a dict or a JSON file,
-    either that mapping or {"amax": mapping} (the shipped NVFP4_AMAX.json)."""
+    either that mapping or {"amax": mapping} (the shipped NVFP4_AMAX.json). Every entry is validated via
+    nvfp4.validate_amax so negative, non-finite, non-numeric, or overflowing values fail immediately naming the
+    offending projection."""
+    from .nvfp4 import validate_amax
     if not isinstance(amax, dict):
         import json
         with open(amax, encoding="utf-8") as f:
             amax = json.load(f)
-    return amax.get("amax", amax) if isinstance(amax.get("amax"), dict) else amax
+    if not isinstance(amax, dict):
+        raise ValueError(f"--nvfp4-amax must be a JSON object, got {type(amax).__name__}")
+    raw = amax["amax"] if isinstance(amax.get("amax"), dict) else amax
+    return {k: validate_amax(v, name=str(k)) for k, v in raw.items()}
 
 
 def _rms(x, w, eps):
@@ -440,7 +446,7 @@ class Gemma4Graph:
         {"<layer>.<projection>": the calibrated largest |input|}). The first and the last `keep` layers stay bf16, as
         do the embeddings and the head. Layer by layer, the bf16 weights freed as it goes; layers: their indices
         (default every layer). -> the number of GEMMs."""
-        from .nvfp4 import NVFP4Linear, build, fits
+        from .nvfp4 import NVFP4Linear, build, fits, validate_amax
         if scope not in ("all", "mlp"):
             raise ValueError(f"--nvfp4-scope {scope!r}: all or mlp")
         amax = load_nvfp4_amax(amax)
@@ -450,7 +456,8 @@ class Gemma4Graph:
         def one(i, mod, name):
             lin = getattr(mod, name)
             if fits(lin):
-                setattr(mod, name, NVFP4Linear.of(lin, amax[f"{i}.{name}"]))
+                key = f"{i}.{name}"
+                setattr(mod, name, NVFP4Linear.of(lin, validate_amax(amax[key], name=key), name=key))
                 return 1
             return 0
 
@@ -458,7 +465,8 @@ class Gemma4Graph:
             lin, sizes = pair
             if not (fits(lin) and all(k % 128 == 0 for k in sizes)):
                 return pair, 0
-            f, o = NVFP4Linear.of(lin, max(amax[f"{i}.{x}"] for x in names)), 0
+            vals = [validate_amax(amax[f"{i}.{x}"], name=f"{i}.{x}") for x in names]
+            f, o = NVFP4Linear.of(lin, max(vals), name="/".join(f"{i}.{x}" for x in names)), 0
             for name, k in zip(names, sizes):
                 setattr(mod, name, f.part(o, k))
                 o += k

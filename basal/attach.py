@@ -160,6 +160,21 @@ def _link_entries(entries, dst, skip_weights=False):
                     shutil.copy2(target, link)
 
 
+def _default_chat_template(tok):
+    """The tokenizer's resolved default chat template string (works for both single-string and dict multi-template
+    tokenizers)."""
+    get = getattr(tok, "get_chat_template", None)
+    if callable(get):
+        try:
+            return get()
+        except (ValueError, TypeError):
+            pass
+    ct = getattr(tok, "chat_template", None)
+    if isinstance(ct, dict):
+        return ct.get("default")
+    return ct
+
+
 def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
     """Write the basal model directory `out` for the base model `base` (a directory or a Hugging Face repo id) ->
     the basal.json written."""
@@ -202,12 +217,12 @@ def attach(base, out, fmt=1, chat_template=None, revision=None, force=False):
                 and tok.chat_template != getattr(AutoTokenizer.from_pretrained(src), "chat_template", None):
             raise SystemExit(f"--out {out}: its chat_template.jinja is not the base's (a file of your own, or of a base "
                              "attached there before); remove it, or give --chat-template")
-        if chat_template_text is not None or not getattr(tok, "chat_template", None):
+        if chat_template_text is not None or not _default_chat_template(tok):
             template = chat_template_text if chat_template_text is not None else PLAIN_TEMPLATE
             (stage / "chat_template.jinja").unlink(missing_ok=True)
             (stage / "chat_template.jinja").write_text(template, encoding="utf-8")
             tok = AutoTokenizer.from_pretrained(stage)
-            if tok.chat_template != template:
+            if _default_chat_template(tok) != template:
                 raise SystemExit(f"{out}: the tokenizer does not use chat_template.jinja (its tokenizer_config.json has a "
                                  "chat template of its own)")
         ids = readout(tok, fmt)

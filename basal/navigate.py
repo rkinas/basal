@@ -308,9 +308,11 @@ class Navigator:
                 q["choice_instructions"] = self.words(lang, style, "choice")
             if prior:
                 q["prior"] = {i: prior[i] for i in ids if i in prior}
-            name = kind or "item"
-            if name in qs:  # kind None and kind "item" (hand-made trees): the second overwrote the first group's question
-                name = f"{name}-{len(qs) + 1}"
+            base = kind or "item"
+            name, suffix = base, len(qs) + 1
+            while name in qs:  # avoid collisions across kind None, "item", and explicit "<kind>-N" kinds
+                name = f"{base}-{suffix}"
+                suffix += 1
             qs[name] = q
         parts = self.parts(qs, chunk, top) if self.split_at else [qs]
         if len(parts) == 1:  # one request per level (the default)
@@ -521,7 +523,8 @@ def parser():
                    help="experimental: send a level with more than N candidates as several requests of at most N (set N "
                    "to basal-serve's --rank-max-candidates, 10000 by default); scores can differ slightly from one "
                    "request. Default: off (one request per level)")
-    s.add_argument("--multiply", action="store_true", help="a passage's score times its page's")
+    s.add_argument("--multiply", action="store_true",
+                   help="a passage's score times its nearest scored ancestor's score (page or section)")
     s.add_argument("--per-page", default=None, help="passages per page by the page's rank as JSON, e.g. "
                    "'[[3, 0], [10, 10], [30, 3]]' (every passage of the top 3 pages, 10 of pages 4-10, 3 of 11-30)")
     s.add_argument("--choice-context", choices=["auto", "screen", "shortlist"], default="auto")

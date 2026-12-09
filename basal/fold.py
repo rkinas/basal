@@ -21,6 +21,7 @@ rescaled: serve the folded model with that copy (the original's temperatures wou
 import argparse
 import json
 import math
+import os
 import shutil
 from fnmatch import fnmatchcase
 from pathlib import Path
@@ -28,6 +29,7 @@ from pathlib import Path
 from . import derive
 
 CALIBRATIONS = "CALIBRATION*.json"
+CHAT_TEMPLATE_DIRS = ("chat_templates", "additional_chat_templates")
 # the final norm's scale per decoder (config.json model_type, a multimodal config's text_config): "scale" multiplies by
 # the weight (transformers' LlamaRMSNorm, Gemma4RMSNorm), "offset" by 1 + weight (Qwen3_5RMSNorm). A decoder not here
 # is refused rather than folded by a guess: dividing an offset norm's weight by T gives other probabilities
@@ -219,20 +221,36 @@ def fold_checkpoint(md, out, T):
     cfg = json.loads((md / "config.json").read_text(encoding="utf-8"))
     kind = norm_kind(cfg)
     from .interpolate import shards
-    where = shards(md)  # (the index's weight map when there is one: the shards the loader reads, at their paths)
-    name = norm_name(list(where))
-    if not (md / "model.safetensors.index.json").exists():  # no index: one top-level file must hold the norm
-        held = []
+    single = md / "model.safetensors"
+    canonical_single = single.is_symlink() or single.exists()
+    if canonical_single and not single.is_file():
+        raise ValueError(f"{single}: not a readable file (broken symlink or non-file)")
+    index = md / "model.safetensors.index.json"
+    has_index = not canonical_single and (index.is_symlink() or index.exists())
+    if has_index and not index.is_file():
+        raise ValueError(f"{index}: not a readable file (broken symlink or non-file)")
+    if not canonical_single and not has_index:  # unindexed *.safetensors: one top-level file must hold the final norm
+        by_tensor = {}
         for f in sorted(md.glob("*.safetensors")):
             if derive.stale(f.name):
                 continue
+            if f.is_symlink() and not f.is_file():
+                raise ValueError(f"{f}: broken symlink")
+            if not f.is_file():
+                continue
             with safe_open(f, "pt") as st:
-                if name in st.keys():
-                    held.append(f.name)
-        if len(held) > 1:
-            raise SystemExit(f"basal-fold-temperature: the final norm {name} is in {len(held)} files ({', '.join(held)}) "
-                             "and no model.safetensors.index.json says which one is loaded: remove the leftover files")
-    files = sorted(set(where.values()) | set(md.glob("*.safetensors")))  # (unindexed top-level files: copied as they are)
+                for k in st.keys():
+                    by_tensor.setdefault(k, []).append(f)
+        cand_name = norm_name(list(by_tensor))
+        if len(by_tensor[cand_name]) > 1:
+            held = [f.name for f in by_tensor[cand_name]]
+            raise SystemExit(
+                f"basal-fold-temperature: the final norm {cand_name} is in {len(held)} files ({', '.join(held)}) "
+                "and no model.safetensors.index.json says which one is loaded: remove the leftover files"
+            )
+    where = shards(md)  # canonical model.safetensors first, else index weight_map, else unindexed *.safetensors
+    name = norm_name(list(where))
+    files = [single] if canonical_single else sorted(set(where.values()) | set(md.glob("*.safetensors")))
     # Pre-validate the scaled final norm tensor, soft cap, and metadata BEFORE creating or writing into out, so an
     # overflow to inf/nan or underflow to effective zero never publishes a half-written checkpoint directory.
     with safe_open(where[name], "pt") as st:
@@ -272,13 +290,30 @@ def fold_checkpoint(md, out, T):
             tensors[name] = new_norm
             save_file(tensors, str(out / rel), metadata=smeta)
             del tensors
+        skip_names = {"config.json", "basal.json", "MANIFEST.md", "SHA256SUMS"}
+        if canonical_single:
+            skip_names.add("model.safetensors.index.json")
         for f in sorted(md.iterdir()):
-            if f.is_file() and f.suffix != ".safetensors" and not f.match(CALIBRATIONS) and f.name not in (
-                    "config.json", "basal.json", "MANIFEST.md", "SHA256SUMS"):  # (their checksums are the source's)
+            if f.is_file() and f.suffix != ".safetensors" and not f.match(CALIBRATIONS) and f.name not in skip_names:
                 dst = out / f.name
                 if not dst.exists():
                     created_top.add(dst)
                 shutil.copy2(f, dst)
+        for dirname in CHAT_TEMPLATE_DIRS:
+            src_ct = md / dirname
+            if not src_ct.is_dir():
+                continue
+            dst_ct = out / dirname
+            same = False
+            try:
+                same = dst_ct.exists() and not dst_ct.is_symlink() and os.path.samefile(src_ct, dst_ct)
+            except OSError:
+                pass
+            if same:
+                continue
+            if not dst_ct.exists() and not dst_ct.is_symlink():
+                created_top.add(dst_ct)
+            shutil.copytree(src_ct, dst_ct, symlinks=False)
         for fname, payload in (
             ("config.json", json.dumps(cfg, indent=2) + "\n"),
             ("basal.json", json.dumps(meta, indent=1, ensure_ascii=False) + "\n"),
@@ -378,18 +413,26 @@ def main(argv=None):
         raise SystemExit(f"temperature {T}: give a positive number")
     todo = [(f, f.name, read_calibration(f), foreign_calibration) for f in sorted(md.glob(CALIBRATIONS))]
     todo += [(calp, given_name, cal, calibration_mismatch)] if given else []
-    for _, _, c, _ in todo:
+    checked_todo = []
+    for f, dest_name, c, check in todo:
         rescaled(c, T)  # pre-check calibration temperature rescaling finiteness before writing anything to out
-    check_space(md, out, f"--out {out}: the folded checkpoint has the size of the model's weights")
+        # check against the source before writing out so identity/index errors never leave a half-written output dir
+        checked_todo.append((f, dest_name, c, check(c, a.model, md)))
+    single = md / "model.safetensors"
+    if single.is_symlink() or single.exists():
+        if not single.is_file():
+            raise ValueError(f"{single}: not a readable file (broken symlink or non-file)")
+        check_space(md, out, f"--out {out}: the folded checkpoint has the size of the model's weights",
+                    shard_rels=[Path("model.safetensors")])
+    else:
+        check_space(md, out, f"--out {out}: the folded checkpoint has the size of the model's weights")
     name, cap, kind = fold_checkpoint(md, out, T)
     from .server import model_content_id, model_weights_id
     content = model_content_id(out)  # (the folded folder's files; its CALIBRATION files are none of them)
     weights = model_weights_id(out)
-    # each file is checked against the source as basal-serve checks it (the model's own files: foreign_calibration; the
-    # given one: calibration_mismatch) before rescaled() binds it to the folded folder: rebound, a file of other weights
-    # passed the server's identity check with its thresholds
-    for f, dest_name, c, check in todo:
-        foreign = check(c, a.model, md)
+    # each file was checked against the source as basal-serve checks it before rescaled() binds it to the folded
+    # folder: rebound, a file of other weights passed the server's identity check with its thresholds
+    for f, dest_name, c, foreign in checked_todo:
         if foreign and any(c.get(k) for k in UNVALIDATED_OUT):
             print(f"basal-fold-temperature: warning: {f.name}: {foreign}; its certified parts are left out of the "
                   "folded file (refit it on the folded checkpoint with basal-calibrate)")

@@ -75,12 +75,22 @@ def outside(v, flavour=Path):
 
 
 def shards(model_dir):
-    """tensor name -> safetensors file holding it."""
+    """tensor name -> safetensors file holding it. Follows Transformers 5.17 weight selection: canonical
+    model.safetensors first (failing closed on broken symlink or non-file), else model.safetensors.index.json,
+    else unindexed top-level *.safetensors (rejecting duplicate tensor names across files)."""
     from safetensors import safe_open
 
     d = Path(model_dir)
+    single = d / "model.safetensors"
+    if single.is_symlink() or single.exists():
+        if not single.is_file():
+            raise ValueError(f"{single}: not a readable file (broken symlink or non-file)")
+        with safe_open(single, "pt") as s:
+            return dict.fromkeys(s.keys(), single)
     index = d / "model.safetensors.index.json"
-    if index.exists():
+    if index.is_symlink() or index.exists():
+        if not index.is_file():
+            raise ValueError(f"{index}: not a readable file (broken symlink or non-file)")
         out = {}
         for k, v in json.loads(index.read_text(encoding="utf-8"))["weight_map"].items():
             # the shard paths are reused under the output folder: nothing absolute, nothing that leaves the model.
@@ -94,8 +104,18 @@ def shards(model_dir):
     for f in sorted(d.glob("*.safetensors")):
         if derive.stale(f.name):
             continue
+        if f.is_symlink() and not f.is_file():
+            raise ValueError(f"{f}: broken symlink")
+        if not f.is_file():
+            continue
         with safe_open(f, "pt") as s:
-            out.update(dict.fromkeys(s.keys(), f))
+            for k in s.keys():
+                if k in out:
+                    raise ValueError(
+                        f"{d}: duplicate tensor {k!r} in unindexed safetensors files "
+                        f"({out[k].name} and {f.name}) without model.safetensors.index.json"
+                    )
+                out[k] = f
     return out
 
 
@@ -309,7 +329,8 @@ def interpolate(old, new, alpha, out, meta_from=None, allow_tokenizer_difference
         for rel, keys in by_file.items():
             (tmp / rel).parent.mkdir(parents=True, exist_ok=True)
             save_streamed(tmp / rel, {k: specs[k] for k in keys}, mixed, {"format": "pt"})
-        if (new / "model.safetensors.index.json").exists():
+        new_single = new / "model.safetensors"
+        if not (new_single.is_symlink() or new_single.exists()) and (new / "model.safetensors.index.json").exists():
             shutil.copyfile(new / "model.safetensors.index.json", tmp / "model.safetensors.index.json")
 
         for f in meta_from.rglob("*"):

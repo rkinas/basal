@@ -49,12 +49,15 @@ def test_a_reference_that_reads_none_of_them_keeps_its_cache_when_they_change(mo
     assert run(monkeypatch, capsys, tmp_path, "--ollama-url", "http://h:2", reference="eager-fp32") is True
 
 
-def test_an_ollama_reference_depends_on_its_model_and_url_only(monkeypatch, capsys, tmp_path):
-    ollama = dict(reference="ollama")
-    assert run(monkeypatch, capsys, tmp_path, "--ollama-model", "x", **ollama) is False
-    assert run(monkeypatch, capsys, tmp_path, "--ollama-model", "y", **ollama) is False
-    assert run(monkeypatch, capsys, tmp_path, "--ollama-model", "y", "--gguf", "A.gguf", **ollama) is True
-    assert run(monkeypatch, capsys, tmp_path, "--ollama-model", "y", "--ollama-url", "http://h:2", **ollama) is False
+def test_http_references_bypass_persistent_cache(monkeypatch, capsys, tmp_path):
+    """HTTP references (ollama, llamacpp) have no immutable weights identity, so they bypass the persistent cache."""
+    for ref, extra in (
+        ("ollama", ("--ollama-model", "y")),
+        ("llamacpp", ("--llamacpp-url", "http://h:1")),
+    ):
+        assert run(monkeypatch, capsys, tmp_path, *extra, reference=ref) is False
+        assert run(monkeypatch, capsys, tmp_path, *extra, reference=ref) is False
+    assert list(tmp_path.glob("*.json")) == []
 
 
 def test_the_key_of_the_default_reference_is_the_one_of_basal_2_5_3():

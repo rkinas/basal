@@ -152,16 +152,48 @@ def page_headers(html):
     return {**HEADERS, "Content-Security-Policy": csp}
 
 
+def _question_options(q):
+    """Effective option count of one question object, matching server normalization."""
+    if not isinstance(q, dict):
+        raise TypeError("question must be a dict")
+    t = q.get("type", "choice")
+    if t in ("noul", "predicate"):
+        return 2
+    if t == "tool":
+        tools = q.get("tools")
+        if not isinstance(tools, list):
+            raise TypeError("tool question needs a list of tools")
+        from .tools import EXTRA
+        extra = q.get("extra", [] if q.get("multi") else list(EXTRA))
+        if not isinstance(extra, list):
+            raise TypeError("tool extra must be a list")
+        return len(tools) + len(extra)
+    if t == "act":
+        crit = q.get("criteria") or {}
+        if q.get("base") == "noul" or (isinstance(crit, dict) and set(crit) <= {"true", "false"}):
+            return 2
+        return len(crit) if isinstance(crit, (dict, list)) and crit else 2
+    if t == "rank":
+        cands = q.get("candidates")
+        return len(cands) if isinstance(cands, (dict, list)) and cands else 2
+    if t == "score":
+        crit = q.get("criteria") or q.get("levels")
+        return len(crit) if isinstance(crit, (dict, list)) and crit else 2
+    crit = q.get("criteria") or q.get("choices") or q.get("levels") or q.get("tools")
+    return len(crit) if isinstance(crit, (dict, list)) and crit else 2
+
+
 def size(body):
-    """(questions, options) of a decision request body for the recent-requests table: the options of a question are its
-    criteria, choices, levels or tools (2 for a yes / no question without them). Never raises: (None, None) for a body
-    it cannot read (not parsed, not JSON)."""
+    """(questions, options) of a decision request body for the recent-requests table: each question's effective option
+    count (matching server normalization for noul, tool, act, score, choice, multi, rank and /v1/decisions types).
+    Never raises: (None, None) for a body it cannot read (not parsed, not JSON)."""
     try:
         qs = body["questions"]
+        if not isinstance(qs, (dict, list)):
+            return None, None
         n = k = 0
         for q in qs.values() if isinstance(qs, dict) else qs:  # /v1/systemone, /v1/basal: a dict; /v1/decisions: a list
-            c = q.get("criteria") or q.get("choices") or q.get("levels") or q.get("tools")
-            n, k = n + 1, k + (len(c) if c else 2)
+            n, k = n + 1, k + _question_options(q)
         return n, k
     except Exception:  # noqa: BLE001
         return None, None

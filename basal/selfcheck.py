@@ -454,7 +454,12 @@ def check(url, reference, gate, note, key=None):
     for it in ref["items"]:
         t = time.perf_counter()
         try:
-            res = call(base, "/v1/systemone", {"state": it["state"], "questions": it["questions"]}, key=key)
+            res = call(
+                base,
+                "/v1/systemone",
+                {"state": it["state"], "questions": it["questions"], "think": "off"},
+                key=key,
+            )
         except SystemExit as e:
             errors += 1
             print(f"{it['id']}: {e}", file=sys.stderr)

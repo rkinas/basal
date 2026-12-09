@@ -42,7 +42,7 @@ NONE_ALTS = (
 NONE_WORDS = r"(?<!\w)(?:" + "|".join(NONE_ALTS) + r")(?!\w)"
 # (whole words: "other" is no part of "mother", "inn" of "beginning"; the Polish words by their forms, so "brake" and
 # "Innovation" are not read as "brak" or "inne")
-ZERO_NUM = r"(?<![\w.,])0(?![\w,]|\.\d)"  # a 0 on its own (not 0.5, 0,5, 10 or 01)
+ZERO_NUM = r"(?<![\w.,])0(?![\w]|[.,]\d)"  # a 0 on its own (not 0.5, 0,5, 10 or 01)
 ZERO = re.compile(ZERO_NUM + r".{0,48}" + NONE_WORDS + "|" + NONE_WORDS + r".{0,48}" + ZERO_NUM, re.I)
 # said_zero finds what ZERO finds from these: each 0, and each place a "none" word can match with its end (every
 # alternative of NONE_WORDS on its own: its end at a word boundary is the only one it can have)
@@ -83,21 +83,29 @@ ZERO_PRE_NEG = re.compile(
     r")\s+[\"'«„“‘(\[`]*$",
     re.I,
 )
+_POST_NO_PRED = (
+    r"(?:allowed|valid|permitted|used|accepted|acceptable|"
+    r"(?:a[ \t]+(?:valid|permitted|allowed|legal|possible)|an[ \t]+(?:acceptable|allowed))[ \t]+"
+    r"(?:answer|choice|reply|response|option|label|category|value)|"
+    r"(?:an[ \t]+(?:option|answer)|the[ \t]+(?:answer|choice|reply|response|option))|"
+    r"for[ \t]+none)"
+)
 ZERO_POST_NEG = re.compile(
     r"^[\"'»”’)\]`]*[ \t]*(?:"
     # EN: explicit prohibition/disallowance after 0 (on the same line)
     r"(?:is|are|(?:should|must)[ \t]+be)[ \t]+"
-    r"(?:never|no[ \t]+longer|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid)|"
-    r"not[ \t]+(?:allowed|valid|permitted|used|accepted|an[ \t]+option|a[ \t]+valid[ \t]+option|for[ \t]+none))\b"
-    r"|(?:isn|aren)['’]?t[ \t]+(?:allowed|valid|permitted|used|accepted|an[ \t]+option|a[ \t]+valid[ \t]+option|for[ \t]+none)\b"
+    r"(?:never|no[ \t]+longer|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid|unacceptable)|"
+    r"not[ \t]+" + _POST_NO_PRED + r")\b"
+    r"|(?:isn|aren)['’]?t[ \t]+" + _POST_NO_PRED + r"\b"
     r"|(?:(?:should|must|can|will|may)[ \t]+(?:never|not)|(?:shouldn|mustn|can|won)['’]?t|cannot)[ \t]+"
-    r"(?:be[ \t]+(?:used|returned|chosen|selected|answered|accepted)|appear)\b"
+    r"(?:be[ \t]+(?:used|returned|chosen|selected|answered|accepted|allowed|valid|permitted|acceptable|"
+    r"(?:the|an?)[ \t]+(?:(?:valid|acceptable)[ \t]+)?(?:answer|choice|reply|response|option))|appear)\b"
     r"|(?:(?:does|do|must|should)[ \t]+not|(?:doesn|don|can|mustn|shouldn)['’]?t|cannot)[ \t]+"
     r"(?:mean|represent|stand[ \t]+for|indicate|signify|denote|be[ \t]+used)\b"
     # PL: explicit prohibition/disallowance after 0 (on the same line)
     r"|jest[ \t]+(?:zabroni\w*|niedozwol\w*|nieprawid\w*|nieważn\w*|niedopuszczaln\w*)(?!\w)"
-    r"|nie[ \t]+(?:jest[ \t]+(?:dozwol\w*|prawid\w*|ważn\w*|dopuszczaln\w*|używan\w*|poprawn\w*)|"
-    r"oznacza\w*|wolno|może[ \t]+być)(?!\w)"
+    r"|nie[ \t]+(?:jest[ \t]+(?:dozwol\w*|prawid\w*|ważn\w*|dopuszczaln\w*|używan\w*|poprawn\w*|odpowiedzi\w*|opcj\w*)|"
+    r"oznacza\w*|wolno|(?:może|powinn\w*)[ \t]+być)(?!\w)"
     r")",
     re.I,
 )

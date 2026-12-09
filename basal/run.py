@@ -521,6 +521,14 @@ def _incomplete_routing(models):
     return False
 
 
+def _has_model_identity(models):
+    """True when GET /v1/models carries at least one non-empty non-volatile model entry."""
+    if not isinstance(models, dict) or not isinstance(models.get("models"), list) or not models["models"]:
+        return False
+    stripped = _strip_volatile(models["models"])
+    return all(isinstance(e, dict) and bool(e) for e in stripped)
+
+
 def resume_refused(record, want, part):
     """Why <output>.part cannot be continued by this run (its record against this run's), or None."""
     if record is None:
@@ -537,11 +545,21 @@ def resume_refused(record, want, part):
     other = [k for k in want["options"] if opts.get(k) != want["options"][k]]
     if other:
         return "other options: " + ", ".join(f"--{k.replace('_', '-')}" for k in other)
-    if record.get("models") is not None and want["models"] is not None:
-        if _incomplete_routing(record["models"]) or _incomplete_routing(want["models"]):
-            return "an active router blend, cascade, fallback, or route without complete member model identities (use --restart)"
-        if served_identity(record["models"]) != served_identity(want["models"]):
-            return "another server (its GET /v1/models differs: another model, mode or calibration)"
+    rec_models, want_models = record.get("models"), want.get("models")
+    rec_ok, want_ok = _has_model_identity(rec_models), _has_model_identity(want_models)
+    if not rec_ok and not want_ok:
+        return (f"neither the saved record ({part}.json) nor the current server has a comparable model identity "
+                "(GET /v1/models unavailable; pass --restart to start from row 0)")
+    if not rec_ok:
+        return (f"the saved record ({part}.json) is missing a comparable model identity (GET /v1/models was "
+                "unavailable during the earlier run; pass --restart to start from row 0)")
+    if not want_ok:
+        return ("the current server is missing a comparable model identity (GET /v1/models is unavailable; "
+                "pass --restart to start from row 0)")
+    if _incomplete_routing(rec_models) or _incomplete_routing(want_models):
+        return "an active router blend, cascade, fallback, or route without complete member model identities (use --restart)"
+    if served_identity(rec_models) != served_identity(want_models):
+        return "another server (its GET /v1/models differs: another model, mode or calibration)"
     return None
 
 
@@ -718,8 +736,7 @@ async def locked_run(a, transport, files):
             for r in old:
                 count(r)
             skip = len(old)
-            unchecked = " (the server not compared: no GET /v1/models)" if want["models"] is None else ""
-            print(f"basal-run: resuming {part}: {skip} answers kept, going on from line {skip + 1}{unchecked}",
+            print(f"basal-run: resuming {part}: {skip} answers kept, going on from line {skip + 1}",
                   file=sys.stderr)
         else:
             tmp = files["the temporary file of the record"]

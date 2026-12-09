@@ -32,7 +32,8 @@ def body(q, early_exit=None, questions=1):
     if questions > 1:
         from .identity import QUESTIONS
         from .prompt import lang_of
-        bank = QUESTIONS[lang_of(q["state"])]
+        from .request import text_of
+        bank = QUESTIONS[lang_of(text_of(q["state"]))]
         qs = [(t if i < len(bank) else f"{t} ({i // len(bank) + 1})", o)
               for i, (t, o) in ((i, bank[i % len(bank)]) for i in range(questions))]
     else:

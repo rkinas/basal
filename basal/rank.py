@@ -378,8 +378,11 @@ async def rank_one(srv, state, spec, fields, review=None, gate=None):
         if prior:
             e["yes"] = yes[i]
         ranking.append(e)
-    return {"type": "rank", "ranking": ranking, "top": cands[order[0]][0], "candidates": len(cands),
-            "requests": len(outs), "experimental": True}, outs
+    ans = {"type": "rank", "ranking": ranking, "top": cands[order[0]][0], "candidates": len(cands),
+           "requests": len(outs), "experimental": True}
+    if getattr(srv, "think", "off") != "off":
+        ans["meta"] = {"think": {"used": False, "tokens": 0}}
+    return ans, outs
 
 
 def admit(srv, body):

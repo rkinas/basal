@@ -53,9 +53,10 @@ Python: `Basal("http://127.0.0.1:8000").decide(state, questions)` (`from basal_s
 | `multi` | any number of labels apply | `selected`, a probability per label |
 | `act` | pick the action with the lowest expected cost, or defer | `action`, `deferred` |
 | `tool` | the next tool of an agent from tool definitions | `tool`, `call` |
-| `classify`, `verify`, `compress`, `extract` | rubric labels, claim checking, context compression, JSON fill | docs/QUESTION_TYPES.md |
+| `rank` | order up to 10,000 candidates by a yes / no question | `ranking`, `top` |
 
-`ask_if` / `depends_on` skip a question unless an earlier answer matches (the skipped answer is `null`).
+See docs/QUESTION_TYPES.md for schemas and options (docs/NAVIGATE.md for `rank`). `ask_if` / `depends_on` skip a
+question unless an earlier answer matches (the skipped answer is `null`).
 
 ## Presets
 

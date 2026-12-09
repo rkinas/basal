@@ -525,12 +525,14 @@ def test_r1_vq_13__row_fp8_at_the_widest_shipped_row_still_loads():
 @needs_cuda_triton
 def test_r1_vq_13__row_fp8_quantisation_of_a_very_wide_row():
     """On a GPU: a 131,072-wide row through quant_rowfp8 equals the torch reference (the kernel, or the reference the
-    wrapper falls back to past the kernel's width)."""
+    wrapper falls back to past the kernel's width). E4M3 has 3 mantissa bits, so a 1-ULP rounding boundary flip on a
+    float32 scale tie is up to 1/8 = 12.5% relative."""
+    torch.manual_seed(0)
     x = torch.randn(16, 131_072, dtype=torch.bfloat16)
     q, s = vk.quant_rowfp8(x.cuda())
     q_ref, s_ref = vk.quant_rowfp8(x)
     torch.testing.assert_close(s[:16].cpu(), s_ref[:16], rtol=1e-3, atol=0)
-    torch.testing.assert_close(q[:16].float().cpu(), q_ref[:16].float(), rtol=0.07, atol=0.02)
+    torch.testing.assert_close(q[:16].float().cpu(), q_ref[:16].float(), rtol=0.13, atol=0.02)
 
 
 # ---------------------------------------------------------------------------------------------------------------------

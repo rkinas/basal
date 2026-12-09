@@ -601,12 +601,15 @@ class EagerBackend(Capable):
     def _run(self, prompts, ids_list):
         enc = self.encode(prompts)
         out, cur = [None] * len(enc), []
-        whole = self._is_noncausal() or not self._supports_chunked_kv()
+        no_kv = not self._supports_chunked_kv()
+        whole = self._is_noncausal() or no_kv
         for k in sorted(range(len(enc)), key=lambda k: len(enc[k])):
             if len(enc[k]) > self.CHUNK:
                 out[k] = self._whole(enc[k], ids_list[k]) if whole else self._chunked(enc[k], ids_list[k])
                 continue
-            if cur and ((len(cur) + 1) * len(enc[k]) > self.MAX_BATCH_TOKENS or self.rope_limit is not None):
+            if cur and ((len(cur) + 1) * len(enc[k]) > self.MAX_BATCH_TOKENS
+                        or self.rope_limit is not None
+                        or (no_kv and len(enc[k]) != len(enc[cur[0]]))):
                 for j, p in zip(cur, self._batch([enc[j] for j in cur], [ids_list[j] for j in cur])):
                     out[j] = p
                 cur = []
@@ -673,6 +676,18 @@ class EagerBackend(Capable):
                 m.rope_type = "longrope"
 
     def _batch(self, enc, ids_list):
+        # Recurrent / conv / hybrid models (RWKV, Mamba, Mamba2, FalconMamba, ...) can advance recurrent or conv state
+        # over left-padding tokens (RWKV ignores attention_mask completely; Mamba with bias leaks in_proj bias through
+        # conv1d), so only equal-length prompts share a forward (zero left padding).
+        if len(enc) > 1 and not self._supports_chunked_kv() and len({len(e) for e in enc}) > 1:
+            groups = {}
+            for idx, e in enumerate(enc):
+                groups.setdefault(len(e), []).append(idx)
+            out = [None] * len(enc)
+            for idxs in groups.values():
+                for idx, p in zip(idxs, self._batch([enc[i] for i in idxs], [ids_list[i] for i in idxs])):
+                    out[idx] = p
+            return out
         L = max(map(len, enc))
         pad = self.tok.pad_token_id
         ids = torch.tensor([[pad] * (L - len(e)) + list(e) for e in enc], device=self.dev)
@@ -5996,8 +6011,22 @@ def mlx_config_overrides(cfg, _parent_type=None):
             full_type = full_rp.get("rope_type") or full_rp.get("type") or "default"
             if not cfg.get("rope_scaling") and (full_type != "default" or "factor" in full_rp):
                 out["rope_scaling"] = dict(full_rp)
-        if isinstance(local_rp, dict) and _is_number(local_rp.get("rope_theta")):
-            out["rope_local_base_freq"] = float(local_rp["rope_theta"])
+        if isinstance(local_rp, dict):
+            local_type = local_rp.get("rope_type") if local_rp.get("rope_type") not in (None, "") else local_rp.get("type")
+            if local_type not in (None, "", "default"):
+                raise Refused(
+                    f"{eff_mt} config sets non-default sliding_attention RoPE scaling ({local_type!r}), "
+                    "which mlx-lm ignores on sliding-window layers; serve this model with --mode eager"
+                )
+            local_factor = local_rp.get("factor")
+            if local_factor is not None:
+                if not _is_number(local_factor) or not math.isfinite(float(local_factor)) or float(local_factor) != 1.0:
+                    raise Refused(
+                        f"{eff_mt} config sets sliding_attention RoPE factor={local_factor!r}, "
+                        "which mlx-lm ignores on sliding-window layers; serve this model with --mode eager"
+                    )
+            if _is_number(local_rp.get("rope_theta")):
+                out["rope_local_base_freq"] = float(local_rp["rope_theta"])
     eff_theta = _hf_effective_rope_theta(cfg, _parent_type=eff_mt)
     if eff_theta is not None:
         if "rope_theta" in cfg:
@@ -6036,33 +6065,36 @@ def mlx_config_overrides(cfg, _parent_type=None):
     if not cfg.get("rope_scaling") and rp_type != "default":
         out["rope_scaling"] = {k: v for k, v in rp.items() if k != "rope_theta"}
     types = cfg.get("layer_types") or []
-    full = [c for i, c in (cfg.get("per_layer_config") or {}).items()
+    plc = cfg.get("per_layer_config")
+    full = [c for i, c in (plc or {}).items()
             if int(i) < len(types) and types[int(i)] == "full_attention"]
     for key, name in (("global_head_dim", "head_dim"), ("num_global_key_value_heads", "num_key_value_heads")):
         vals = {c[name] for c in full if name in c}
         if cfg.get(key) is None and len(vals) == 1:
             out[key] = vals.pop()
-    if (eff_mt in ("gemma4", "gemma4_text") and cfg.get("global_head_dim") is None
-            and "global_head_dim" not in out and cfg.get("head_dim") is not None):
-        out["global_head_dim"] = cfg["head_dim"]
+    if (str(eff_mt or "").startswith("gemma4") and isinstance(plc, dict)
+            and cfg.get("global_head_dim") is None and "global_head_dim" not in out
+            and not any(isinstance(c, dict) and "head_dim" in c for c in plc.values())):
+        out["global_head_dim"] = cfg["head_dim"] if cfg.get("head_dim") is not None else 256
     return out
 
 
 def _safetensors_shards(model_dir):
     """Resolve checkpoint safetensors files -> (ordered shard Paths, {shard Path: set(tensor_keys)} | None).
-    When `model.safetensors.index.json` exists (or is a broken symlink), strictly parse and validate its `weight_map`
-    (relative paths within `model_dir`, every shard present as a file) and never fall back to globbing unrelated
-    top-level files. Without an index, return `[model.safetensors]` alone when present (matching HF), else sorted
-    top-level `model*.safetensors` and None."""
+    Matches Transformers' local loader precedence: canonical `model.safetensors` wins first when present (failing
+    closed on a broken symlink). Otherwise, when `model.safetensors.index.json` exists (or is a broken symlink),
+    strictly parse and validate its `weight_map` (relative paths within `model_dir`, every shard present as a file) and
+    never fall back to globbing unrelated top-level files. Without either, return sorted top-level
+    `model*.safetensors` and None."""
     from .interpolate import outside
     root = Path(model_dir)
+    single = root / "model.safetensors"
+    if single.is_file() or single.is_symlink():
+        if not single.is_file():
+            raise FileNotFoundError(f"{single}: broken safetensors symlink")
+        return [single], None
     index = root / "model.safetensors.index.json"
     if not (index.exists() or index.is_symlink()):
-        single = root / "model.safetensors"
-        if single.is_file() or single.is_symlink():
-            if not single.is_file():
-                raise FileNotFoundError(f"{single}: broken safetensors symlink")
-            return [single], None
         return sorted(root.glob("model*.safetensors")), None
     if not index.exists():
         raise FileNotFoundError(f"{index}: broken safetensors index symlink")
@@ -6360,14 +6392,16 @@ def mlx_sliding_window_refused(model_dir):
 # The MLP activation that mlx-lm's forward computes for each architecture the MLX backend serves, whatever the checkpoint's
 # config says (mlx-lm reads no activation from it; basal's MLX forwards run the same modules): the config key, the values
 # for which transformers computes the same function, and the key's default. Exact model types match first; families in
-# _MLX_ACTIVATION_PREFIXES also match subtypes with a "_" suffix (qwen3_5_text, gemma4_text, gemma4_unified_text).
+# _MLX_ACTIVATION_PREFIXES also match subtypes with a "_" suffix (qwen3_5_text, gemma3_text, gemma4_text,
+# gemma4_unified_text).
 MLX_ACTIVATIONS = {"llama": ("hidden_act", ("silu", "swish"), "silu"),
                    "mistral": ("hidden_act", ("silu", "swish"), "silu"),
                    "qwen2": ("hidden_act", ("silu", "swish"), "silu"),
                    "qwen3": ("hidden_act", ("silu", "swish"), "silu"),
                    "qwen3_5": ("hidden_act", ("silu", "swish"), "silu"),
+                   "gemma3": ("hidden_activation", ("gelu_pytorch_tanh",), "gelu_pytorch_tanh"),
                    "gemma4": ("hidden_activation", ("gelu_pytorch_tanh",), "gelu_pytorch_tanh")}
-_MLX_ACTIVATION_PREFIXES = ("qwen3_5", "gemma4")
+_MLX_ACTIVATION_PREFIXES = ("qwen3_5", "gemma3", "gemma4")
 
 
 def mlx_activation_refused(model_dir):

@@ -1006,6 +1006,29 @@ def blend(T_fit, T_old, n, min_per_type):
     return float(math.exp(w * math.log(T_fit) + (1 - w) * math.log(T_old))), w
 
 
+def _parse_bucket(name):
+    """Parse an option-count bucket range 'lo-hi' -> (lo, hi)."""
+    lo, hi = (int(x) for x in name.split("-"))
+    return lo, hi
+
+
+def _subtract_intervals(lo, hi, occupied):
+    """Sorted disjoint sub-intervals of [lo, hi] not covered by any [f_lo, f_hi] in `occupied`."""
+    rem = [(lo, hi)]
+    for f_lo, f_hi in sorted(occupied):
+        nxt = []
+        for a, b in rem:
+            if f_hi < a or f_lo > b:
+                nxt.append((a, b))
+            else:
+                if a < f_lo:
+                    nxt.append((a, f_lo - 1))
+                if b > f_hi:
+                    nxt.append((f_hi + 1, b))
+        rem = nxt
+    return rem
+
+
 def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_BLEND, keep=(), memo=None):
     """Temperatures per type (and per choice bucket for format 2) fitted on FIT rows where there are enough decisions,
     blended with the shipped ones from min_blend decisions (0: never), else the shipped ones; types in `keep`
@@ -1061,22 +1084,40 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
                 if name not in bsource:
                     bsource[name] = "shipped (custom bucket)"
         else:
+            occupied = []
             for name, lo, hi in BUCKETS:
                 rs = [r for r in choice_fit_rows if lo <= len(r["p"]) <= hi]
                 old = shipped_choice_b.get(name)
                 if len(rs) >= min_per_type:
                     buckets.setdefault("choice", {})[name] = fit_temperature(rs, memo)
+                    occupied.append((lo, hi))
                     bsource[name] = f"fitted on {len(rs)} FIT decisions"
                 elif min_blend and len(rs) >= min_blend:
                     buckets.setdefault("choice", {})[name], w = blend(
                         fit_temperature(rs, memo), old if old is not None else temps.get("choice", 1.0), len(rs), min_per_type)
+                    occupied.append((lo, hi))
                     bsource[name] = (f"blended: {w:.0%} fitted on {len(rs)} FIT decisions, {1 - w:.0%} "
                                      + ("shipped bucket" if old is not None else "type temperature"))
                 elif old is not None:
                     buckets.setdefault("choice", {})[name] = old
+                    occupied.append((lo, hi))
                     bsource[name] = f"shipped ({len(rs)} FIT decisions < {min_per_type})"
                 else:
                     bsource[name] = f"type temperature ({len(rs)} FIT decisions < {min_per_type})"
+            # Preserve untouched baseline option-count ranges (and non-overlapping sub-intervals when a custom
+            # baseline range partially overlaps a fitted/blended bucket) without creating overlapping ranges.
+            for b_name, b_val in shipped_choice_b.items():
+                b_lo, b_hi = _parse_bucket(b_name)
+                for s_lo, s_hi in _subtract_intervals(b_lo, b_hi, occupied):
+                    sub_name = f"{s_lo}-{s_hi}"
+                    buckets.setdefault("choice", {})[sub_name] = b_val
+                    occupied.append((s_lo, s_hi))
+                    bsource[sub_name] = "shipped (custom bucket)" if sub_name == b_name else f"shipped (from {b_name})"
+            for name, lo, hi in BUCKETS:
+                if name not in buckets.get("choice", {}) and not _subtract_intervals(lo, hi, occupied):
+                    bsource.pop(name, None)
+            if "choice" in buckets:
+                buckets["choice"] = dict(sorted(buckets["choice"].items(), key=lambda kv: _parse_bucket(kv[0])))
     elif fmt == 2 and "choice" not in buckets:
         for name, _, _ in BUCKETS:
             bsource[name] = f"type temperature (0 FIT decisions < {min_per_type})"
@@ -1091,6 +1132,7 @@ def fit_temps(fit_rows, shipped_T, shipped_B, min_per_type, fmt, min_blend=MIN_B
             buckets[t] = dict(shipped_B[t])
         if fmt == 2 and t == "choice":
             shipped_choice_b = shipped_B.get("choice") or {}
+            bsource.clear()
             for name, _, _ in BUCKETS:
                 bsource[name] = KEPT_SOURCE if name in shipped_choice_b else "type temperature (kept)"
             for name in shipped_choice_b:

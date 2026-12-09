@@ -39,6 +39,7 @@ except ImportError:  # (Windows: no merged copies to mark, vLLM and SGLang do no
     fcntl = None
 
 MLX_WEIGHTS, PEFT_WEIGHTS, CONFIG = "adapters.safetensors", "adapter_model.safetensors", "adapter_config.json"
+CHAT_TEMPLATE_DIRS = ("chat_templates", "additional_chat_templates")
 # a text decoder's layer under the prefixes of mlx-lm, PEFT and transformers (model., base_model.model.model.,
 # language_model.model., base_model.model.model.language_model. ...); anything else (vision_tower.encoder.layers.N,
 # audio_tower...) is another tower whose layer N is not the decoder's
@@ -86,6 +87,10 @@ def validate(path):
             _fail(path, "fan_in_fan_out (Conv1D layers): not a layout the engines use")
         if cfg.get("rank_pattern") or cfg.get("alpha_pattern"):
             _fail(path, "rank_pattern / alpha_pattern: per-module scales are not supported")
+        if cfg.get("alora_invocation_tokens") is not None:
+            _fail(path, "an aLoRA adapter (alora_invocation_tokens): activated LoRA cannot be merged")
+        if cfg.get("layer_replication"):
+            _fail(path, "layer_replication: replicated-layer adapters are not supported")
         r, alpha = cfg.get("r"), cfg.get("lora_alpha")
         if r is None or alpha is None:
             _fail(path, f"{CONFIG} lacks r / lora_alpha")
@@ -322,13 +327,22 @@ def _remove_orphans(tmp=None):
 
 
 def _shard_files(md):
-    """Safetensors weight files of checkpoint `md` as sorted relative Paths: when `model.safetensors.index.json`
-    exists, the unique shard paths from its `weight_map` (validated to stay inside `md`, rejecting absolute paths,
-    drives/roots, or `..` components); otherwise non-stale top-level `*.safetensors` files."""
+    """Safetensors weight files of checkpoint `md` as sorted relative Paths, matching Transformers' local loader
+    precedence: canonical `model.safetensors` wins first when present (failing closed on a broken symlink); else
+    when `model.safetensors.index.json` exists (or is a broken symlink), the unique shard paths from its
+    `weight_map` (validated to stay inside `md`, rejecting absolute paths, drives/roots, or `..` components);
+    otherwise non-stale top-level `*.safetensors` files."""
     from .interpolate import outside
     md = Path(md)
+    single = md / "model.safetensors"
+    if single.is_symlink() or single.exists():
+        if not single.is_file():
+            raise SystemExit(f"{single}: not a readable file (broken symlink or non-file)")
+        return [Path("model.safetensors")]
     index = md / "model.safetensors.index.json"
-    if index.exists():
+    if index.is_symlink() or index.exists():
+        if not index.is_file():
+            raise SystemExit(f"{index}: not a readable file (broken symlink or non-file)")
         try:
             data = json.loads(index.read_text(encoding="utf-8"))
             wmap = data["weight_map"]
@@ -440,20 +454,41 @@ def fuse_checkpoint(md, ad, out):
                 tensors[name] = t
         save_file(tensors, str(dst), metadata=meta)
         del tensors
+    single_only = shard_rels == [Path("model.safetensors")]
     for f in sorted(md.iterdir()):
+        if single_only and f.name == "model.safetensors.index.json":
+            continue
         if f.is_file() and f.suffix != ".safetensors" and not derive.stale(f.name):
             shutil.copy2(f, out / f.name)
+    for dirname in CHAT_TEMPLATE_DIRS:
+        src_ct = md / dirname
+        if not src_ct.is_dir():
+            continue
+        dst_ct = out / dirname
+        same = False
+        try:
+            same = dst_ct.exists() and not dst_ct.is_symlink() and os.path.samefile(src_ct, dst_ct)
+        except OSError:
+            pass
+        if same:
+            continue
+        if dst_ct.is_symlink():
+            dst_ct.unlink()
+        elif dst_ct.exists():
+            shutil.rmtree(dst_ct) if dst_ct.is_dir() else dst_ct.unlink()
+        shutil.copytree(src_ct, dst_ct, symlinks=False)
     return len(names)
 
 
-def check_space(md, where, why):
+def check_space(md, where, why, shard_rels=None):
     """Refuse (SystemExit, before anything is written) when the file system of `where` (or its nearest existing
     parent) has less free space than checkpoint md's weights plus 1 GB."""
     where = Path(where).resolve()
     while not where.exists():
         where = where.parent
     md = Path(md)
-    need = sum((md / rel).stat().st_size for rel in _shard_files(md)) + (1 << 30)
+    rels = _shard_files(md) if shard_rels is None else shard_rels
+    need = sum((md / rel).stat().st_size for rel in rels) + (1 << 30)
     free = shutil.disk_usage(where).free
     if free < need:
         raise SystemExit(f"{why}: {need / 2 ** 30:.1f} GB needed in {where}, {free / 2 ** 30:.1f} GB free")
