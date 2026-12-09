@@ -6456,7 +6456,8 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
 
         def convert():  # (the body's walk and the lists' search: in a read thread, off the event loop)
             check_json(body, finite=())
-            return chat.to_systemone(body, srv.max_options if cap is None else min(srv.max_options, cap))
+            return chat.to_systemone(body, srv.max_options if cap is None else min(srv.max_options, cap),
+                                     max_prompt=getattr(srv, "max_prompt", None))
         if hasattr(srv, "read_pool"):
             s1, crit = await asyncio.get_running_loop().run_in_executor(srv.read_pool(), convert)
         else:

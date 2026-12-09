@@ -849,3 +849,46 @@ def test_canonical_single_file_precedence_in_server_indexed_shards(tmp_path):
     )
     assert srv_mod._indexed_shards(d_bin) == []
     assert srv_mod.model_weights_id(d_bin) is not None
+
+
+def test_chat_said_zero_lazy_negation_is_fast_and_max_prompt_is_bounded(monkeypatch):
+    """said_zero checks negation lazily only for zeros inside a 'none' word's same-line 48-char window (not every
+    0 in a huge table), preserves newline clause boundaries, and to_systemone rejects prompts over max_prompt before
+    running option/zero scans."""
+    import time
+
+    calls = 0
+    real_neg = chat_mod._is_negated_zero
+
+    def counted(text, z):
+        nonlocal calls
+        calls += 1
+        return real_neg(text, z)
+
+    monkeypatch.setattr(chat_mod, "_is_negated_zero", counted)
+    # 512k zeros followed by a newline and a far 'none': _is_negated_zero must not run at all!
+    big_table = "0 " * (256 * 1024) + "\n" + ("x " * 100) + "none"
+    t0 = time.perf_counter()
+    assert chat_mod.said_zero(big_table) is False
+    dt = time.perf_counter() - t0
+    assert calls == 0
+    assert dt < 2.0
+
+    # Newline before 0 must not be matched by _DIRECT_PRE_NEG as pre-0 negation
+    assert chat_mod.said_zero("if not\n0 = none") is True
+
+    # Mid-word lookback boundary (e.g. 'piano' ending in 'no' 14 spaces before 0) must not trigger false negation
+    assert chat_mod.said_zero("piano" + (" " * 14) + "0 = none") is True
+
+    # Multiple zeros on the same side of a 'none' word: a closer negated 0 still falls back to an earlier valid 0
+    assert chat_mod.said_zero("Reply 0 (0 is not a valid answer) if none fit.") is True
+
+    # to_systemone enforces max_prompt before scanning huge messages
+    huge_body = {
+        "messages": [
+            {"role": "system", "content": "1. A\n2. B\n" + ("0 " * 5000)},
+            {"role": "user", "content": "hello"},
+        ]
+    }
+    with pytest.raises(chat_mod.DecisionsError, match="max-prompt-mb"):
+        chat_mod.to_systemone(huge_body, max_prompt=1024)

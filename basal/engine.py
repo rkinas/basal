@@ -7308,29 +7308,22 @@ class MLXBackend(Capable):
     def _two_way_singles(self, toks, lids):
         """Read each prompt whole with full bidirectional attention (`allow(i,j) = True` across all layers).
 
-        Prompts of at most half the Metal forward's STEEL_FLAT_TOKENS (512 of 1,024) are packed 1D flat into chunks up
-        to STEEL_FLAT_TOKENS (zero padding waste, Steel FlashAttention with block-diagonal mask); longer prompts (up to
-        max_prompt=4096) run via
-        `hidden_two_way_single` with 100% unmasked Steel FlashAttention + Split-KV FP32 readout.
+        Each prompt runs in its own forward (no cross-request flat packing) so answers are bit-identical regardless
+        of concurrent traffic and match the single-request forward calibration was fitted on: short prompts up to
+        half of STEEL_FLAT_TOKENS run through single-prompt `hidden_flat`, and longer prompts (up to
+        max_prompt=4096) run via `hidden_two_way_single` with unmasked Steel FlashAttention + Split-KV FP32 readout.
         """
         mx = self.mx
         from . import mlx_attn_kernels as ma
 
         res = [None] * len(toks)
-        limit = self.fwd.STEEL_FLAT_TOKENS  # (the forward's own limit: a chunk up to it runs MLX's masked attention)
+        limit = self.fwd.STEEL_FLAT_TOKENS
         short_idx = [i for i, t in enumerate(toks) if len(t) <= limit // 2]
         long_idx = [i for i, t in enumerate(toks) if len(t) > limit // 2]
 
-        # Pack short two-way prompts into 1D flat chunks <= limit tokens (zero right-padding waste).
-        chunks, cur, cur_tok = [], [], 0
-        for i in sorted(short_idx, key=lambda k: len(toks[k])):
-            if cur and cur_tok + len(toks[i]) > limit:
-                chunks.append(cur)
-                cur, cur_tok = [], 0
-            cur.append(i)
-            cur_tok += len(toks[i])
-        if cur:
-            chunks.append(cur)
+        # Run each short two-way prompt in its own single-prompt forward so its tile offsets (and therefore
+        # probabilities on deep bf16 models) never depend on neighbouring requests in the same engine call.
+        chunks = [[i] for i in sorted(short_idx, key=lambda k: len(toks[k]))]
 
         for chunk in chunks:
             ids_l, pos_l, grp_l, seg_l, ro_l = [], [], [], [], []

@@ -1300,9 +1300,9 @@ def test_metal_attention_kernels_give_a_key_scored_minus_infinity_zero_weight():
 
 
 def test_two_way_packing_follows_the_metal_forward_limit(tmp_path):
-    """_two_way_singles packed short two-way prompts by a hard-coded 512 / 1,024 tokens beside the Metal forward's own
-    STEEL_FLAT_TOKENS (1,024 as well). It reads the forward's limit now: lowered to 256, prompts of up to 128 tokens are
-    packed into chunks of at most 256 and longer ones run alone; at the default the chunks are as before."""
+    """_two_way_singles runs each two-way prompt in its own forward (no cross-request packing, so answers never shift
+    with concurrent traffic) and respects the Metal forward's STEEL_FLAT_TOKENS threshold between single-prompt
+    hidden_flat (<= limit // 2) and hidden_two_way_single (> limit // 2)."""
     pytest.importorskip("mlx.core")
     import json
 
@@ -1316,9 +1316,14 @@ def test_two_way_packing_follows_the_metal_forward_limit(tmp_path):
     toks = [[(i * 7 + k) % 60 + 3 for i in range(n)] for k, n in enumerate([100] * 6 + [200])]
     lids = [[10, 11]] * len(toks)
     want = be._two_way_singles(toks, lids)
-    assert (sizes, singles) == ([800], [])  # (the default: one chunk of all seven prompts)
+    assert (sizes, singles) == ([100, 100, 100, 100, 100, 100, 200], [])  # one prompt per forward, <= 512 each
     sizes.clear()
     be.fwd.STEEL_FLAT_TOKENS = 256
     got = be._two_way_singles(toks, lids)
-    assert (sizes, singles) == ([200, 200, 200], [200])
+    assert (sizes, singles) == ([100, 100, 100, 100, 100, 100], [200])
     assert max(abs(x - y) for a, b in zip(got, want) for x, y in zip(a, b)) < 1e-4
+    # Identical copies batched together produce bit-identical probabilities to running one prompt alone.
+    alone = be._two_way_singles([toks[0]], [lids[0]])[0]
+    batched = be._two_way_singles([toks[0]] * 5 + [toks[6]], [lids[0]] * 6)
+    for g in batched[:5]:
+        assert g == alone

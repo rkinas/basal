@@ -90,8 +90,9 @@ _POST_NO_PRED = (
     r"(?:an[ \t]+(?:option|answer)|the[ \t]+(?:answer|choice|reply|response|option))|"
     r"for[ \t]+none)"
 )
+_DIRECT_PRE_NEG = re.compile(r"(?<!\w)(?:not|nie|no)[ \t]+[\"'«„“‘(\[`]*$", re.I)
 ZERO_POST_NEG = re.compile(
-    r"^[\"'»”’)\]`]*[ \t]*(?:"
+    r"[\"'»”’)\]`]*[ \t]*(?:"
     # EN: explicit prohibition/disallowance after 0 (on the same line)
     r"(?:is|are|(?:should|must)[ \t]+be)[ \t]+"
     r"(?:never|no[ \t]+longer|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid|unacceptable)|"
@@ -166,7 +167,7 @@ def options(text):
             "\n".join(x for i, x in enumerate(lines) if i not in taken))
 
 
-def to_systemone(body, max_options=255):
+def to_systemone(body, max_options=255, max_prompt=None):
     """A chat completion request -> (the System One body of its choice question, its options {number: text})."""
     if not isinstance(body, dict):
         raise DecisionsError("the request body must be a JSON object")
@@ -201,6 +202,10 @@ def to_systemone(body, max_options=255):
     if not user:
         raise DecisionsError("a user message with the text to classify is required", "messages")
     instr, state = "\n".join(system), user[-1]
+    if max_prompt is not None and len(state) + len(instr) > max_prompt:
+        n = len(state) + len(instr)
+        raise DecisionsError(f"the prompt holds {n / 2**20:.1f} MiB of text, more than this server's "
+                             f"--max-prompt-mb {max_prompt / 2**20:g}: shorten the messages", "messages")
     opts, zero, rest = options(instr)
     where_opts = "system"
     if opts is None:  # (the user message's list: the only one it holds, which the text to classify might be)
@@ -236,31 +241,44 @@ def to_systemone(body, max_options=255):
 
 def _is_negated_zero(text, z):
     """Whether the 0 at index z has a negation scoped tightly around it in the same clause (pre-0 or post-0)."""
-    seg = text[max(0, z - 96):z]
-    cstart = 0
-    for m in CLAUSE_BREAK.finditer(seg):
-        if m.group(1) is not None:
-            cstart = m.end(1)
-    if ZERO_PRE_NEG.search(seg[cstart:]):
+    if ZERO_POST_NEG.match(text, z + 1, z + 96) is not None:
         return True
-    return ZERO_POST_NEG.match(text[z + 1:z + 96]) is not None
+    lo = max(0, z - 96)
+    if _DIRECT_PRE_NEG.search(text, max(lo, z - 16), z) is not None:
+        return True
+    m = ZERO_PRE_NEG.search(text, lo, z)
+    if m is None:
+        return False
+    cstart = lo
+    for cb in CLAUSE_BREAK.finditer(text, lo, z):
+        if cb.group(1) is not None:
+            cstart = cb.end(1)
+    if cstart <= m.start():
+        return True
+    return ZERO_PRE_NEG.search(text, cstart, z) is not None
 
 
 def said_zero(text):
     """Whether ZERO matches somewhere in text without a negation scoped tightly around the 0 (immediately before or
     immediately after 0 in the same clause): a 0 on its own, then up to 48 characters of its line, then a "none" word,
-    or the word first and the 0 after it. Found from every 0 and every place a word can match (with bisection), which
-    keeps the search linear even on a huge table of zeros."""
+    or the word first and the 0 after it. Found from every 0 and every place a word can match (with bisection), and
+    negation is checked lazily and memoised only for zeros inside a "none" word's 48-character same-line window so a
+    huge table of zeros stays linear and fast."""
     zeros = [m.start() for m in ZEROS.finditer(text)]
     if not zeros:
         return False
     words = sorted({m.span(1) for r in NONE_AT for m in r.finditer(text)})
     if not words:
         return False
-    zeros = [z for z in zeros if not _is_negated_zero(text, z)]
-    if not zeros:
-        return False
     breaks = [m.start() for m in re.finditer("\n", text)]
+    neg = {}
+
+    def ok(z):
+        v = neg.get(z)
+        if v is None:
+            v = not _is_negated_zero(text, z)
+            neg[z] = v
+        return v
 
     def one_line(a, b):  # (no line break in text[a:b]: "." does not match one)
         i = bisect.bisect_left(breaks, a)
@@ -268,11 +286,19 @@ def said_zero(text):
 
     for s, e in words:
         j = bisect.bisect_right(zeros, s - 1) - 1  # (the last non-negated 0 before the word: the shortest gap)
-        if j >= 0 and zeros[j] >= s - 49 and one_line(zeros[j] + 1, s):
-            return True
+        while j >= 0 and zeros[j] >= s - 49:
+            if not one_line(zeros[j] + 1, s):
+                break
+            if ok(zeros[j]):
+                return True
+            j -= 1
         j = bisect.bisect_left(zeros, e)  # (the first non-negated 0 after it)
-        if j < len(zeros) and zeros[j] <= e + 48 and one_line(e, zeros[j]):
-            return True
+        while j < len(zeros) and zeros[j] <= e + 48:
+            if not one_line(e, zeros[j]):
+                break
+            if ok(zeros[j]):
+                return True
+            j += 1
     return False
 
 
