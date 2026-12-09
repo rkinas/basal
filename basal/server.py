@@ -2518,7 +2518,9 @@ def _vl_norm(key, val):
 def varloop_mismatch(cal, served_vl, require_recorded=False):
     """Why a calibration file's recorded VarLoop operating point does not match the served VarLoop operating point
     `served_vl`, or None when compatible. When `require_recorded` is True (--strict-calibration on a VarLoop model), a
-    non-empty calibration file that records no VarLoop operating point is also refused."""
+    non-empty calibration file that records no VarLoop operating point is also refused. When `fitted_on` records
+    VarLoop fields but intentionally omits `varloop_options`, `varloop_options` is left unconstrained (an explicit
+    `varloop_options`, including null or {}, is still compared strictly)."""
     if not isinstance(cal, dict) or not cal:
         return None
     fitted = cal.get("fitted_on")
@@ -2533,6 +2535,8 @@ def varloop_mismatch(cal, served_vl, require_recorded=False):
         return None
     diffs = []
     for k in VARLOOP_CAL_FIELDS:
+        if k == "varloop_options" and k not in fitted:
+            continue
         fv, sv = _vl_norm(k, fitted.get(k)), _vl_norm(k, served_vl.get(k))
         if json.dumps(fv, sort_keys=True) != json.dumps(sv, sort_keys=True):
             diffs.append(f"{k} (fitted {fv!r}, served {sv!r})")
@@ -5499,7 +5503,7 @@ def add_engine_args(ap):
                     help="VarLoop automatic checkpoint defaults (3.0.5): 'auto' (default) enables "
                          "checkpoint-calibrated defaults (varloop.json default_exit_tau, or CoreGateHead exit "
                          "tau=0.88 / WorkSet v2 / PostCoda Clean CD / Pass-1 confidence guard on V6/V7 checkpoints, "
-                         "and the W4A16 layers named in u1a16_gauge_meta.json); 'off' disables all "
+                         "and the W4A16 layers / FP8 experts named in u1a16_gauge_meta.json); 'off' disables all "
                          "automatic VarLoop defaults so only explicit flags / VARLOOP_* overrides apply. The learned "
                          "weights the checkpoint ships (the V6/V7 controller, pass2_lora, pass_embed) still apply with "
                          "'off'")

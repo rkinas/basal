@@ -27,7 +27,7 @@ import os as _os
 import sys as _sys
 import threading as _threading
 from collections import namedtuple
-from dataclasses import dataclass as _dataclass
+from dataclasses import dataclass as _dataclass, replace as _dc_replace
 from pathlib import Path as _Path
 
 from safetensors import safe_open as _st_open
@@ -1516,6 +1516,16 @@ def _tensor_exact_bit_summary(t: torch.Tensor, weights: torch.Tensor | None = No
     return chunk_sums, samp
 
 
+def _read_u1a16_meta(model_dir) -> dict | None:
+    meta_p = _Path(model_dir) / "u1a16_gauge_meta.json"
+    if not meta_p.exists():
+        return None
+    meta = _json.loads(meta_p.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict):
+        raise ValueError(f"{meta_p}: expected a JSON object")
+    return meta
+
+
 class VarLoopGemma4Graph:
     """CUDA graph engine for VarLoop Gemma 4 text models: dense Gemma 4 12B (48 layers = 12 + 24 * T + 12),
     26B-A4B MoE (30 layers = 6 + (9 + 9) * T + 6, 128 experts), and 31B (60 layers = 15 + 30 * T + 15).
@@ -1628,6 +1638,11 @@ class VarLoopGemma4Graph:
         self.merged = self._merge() if merge else 0
         self.u1_a16_stats = self._quant_u1_a16(model_dir, weights_digest=weights_digest, has_adapter=has_adapter,
                                                model=model)
+        if (not self.rt_cfg.fp8_experts and self.rt_cfg.auto_mode != "off"
+                and fp8 in ("row", "block") and "VARLOOP_FP8_EXPERTS" not in _os.environ):
+            meta = _read_u1a16_meta(model_dir)
+            if meta is not None and meta.get("fp8_experts") is True:
+                self.rt_cfg = _dc_replace(self.rt_cfg, fp8_experts=True)
         if fp8 == "row":
             self.fp8 = self._quant_rowfp8(fp8_bf16_layers, row_end)
         elif fp8 in ("block", "int8"):
@@ -1829,9 +1844,8 @@ class VarLoopGemma4Graph:
                 spec = env_spec
         else:
             if self.rt_cfg.auto_mode != "off":
-                meta_p = mdir / "u1a16_gauge_meta.json"
-                if meta_p.exists():
-                    meta = _json.loads(meta_p.read_text(encoding="utf-8"))
+                meta = _read_u1a16_meta(mdir)
+                if meta is not None:
                     u1_from_meta = {int(x) for x in meta.get("u1_layers", ())}
                     if u1_from_meta:
                         if u1_from_meta == _OUTER17:

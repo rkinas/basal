@@ -1217,3 +1217,153 @@ def test_v7_controller_rejects_wrapup_bridge_missing_up_weight():
     }
     with pytest.raises(ValueError, match="wrapup_bridge\\.up\\.weight"):
         v67.PackedV6V7Controller("v7", sd, "cpu", hidden_size=8)
+
+
+def test_expert_edge_meta_auto_enables_fp8_experts_and_respects_overrides(tmp_path, monkeypatch):
+    """u1a16_gauge_meta.json with fp8_experts=true auto-enables FP8 experts under --mode fp8 unless overridden."""
+    import copy
+    import json
+    from tests import test_varloop as tv
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
+    for k in ("VARLOOP_FP8_EXPERTS", "VARLOOP_FAST_KERNELS", "VARLOOP_SKIP_PAD",
+              "VARLOOP_U1_A16_LAYERS", "VARLOOP_U1_A16_EMBED"):
+        monkeypatch.delenv(k, raising=False)
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "expert_edge", n_layers=8, D=64, awaken=True, seed=91)
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({
+        "name": "basal-cortex-1.0-expert-edge",
+        "gauge_folded_groups": 0,
+        "u1_layers": [1],
+        "spec": "1",
+        "fp8_experts": True,
+    }), encoding="utf-8")
+
+    # 1. Zero-env fp8="row" and fp8="block" both auto-enable fp8_experts and quantize MoE experts
+    g_row = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+    assert g_row.rt_cfg.fp8_experts is True
+    assert len(g_row.fp8_experts) > 0
+    assert g_row.signature_options()["fp8_experts"] is True
+    assert g_row.signature_options()["u1_a16_layers"] == "1"
+    assert g_row.resolved_quant == "fp8+u1a16:1"
+
+    g_blk = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="block", fp8_bf16_layers=1)
+    assert g_blk.rt_cfg.fp8_experts is True
+    assert len(g_blk.fp8_experts) > 0
+    assert g_blk.signature_options()["fp8_experts"] is True
+    assert g_blk.resolved_quant == "fp8+u1a16:1"
+
+    # Matches explicit VARLOOP_FP8_EXPERTS=1 signature identically
+    monkeypatch.setenv("VARLOOP_FP8_EXPERTS", "1")
+    g_expl1 = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+    assert g_expl1.signature_options() == g_row.signature_options()
+
+    # 2. Explicit VARLOOP_FP8_EXPERTS=0 overrides checkpoint metadata
+    monkeypatch.setenv("VARLOOP_FP8_EXPERTS", "0")
+    g_expl0 = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+    assert g_expl0.rt_cfg.fp8_experts is False
+    assert g_expl0.fp8_experts == {}
+    assert g_expl0.signature_options()["fp8_experts"] is False
+    monkeypatch.delenv("VARLOOP_FP8_EXPERTS")
+
+    # 3. auto_mode="off" disables automatic u1_layers and fp8_experts
+    g_off = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1,
+                                  auto_mode="off")
+    assert g_off.rt_cfg.fp8_experts is False
+    assert g_off.fp8_experts == {}
+    assert g_off.u1_a16_stats is None
+    assert g_off.signature_options() is None
+
+    # 4. Non-FP8 modes (fast / bf16 and int8) do NOT enable fp8_experts
+    g_fast = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8=None, fp8_bf16_layers=1)
+    assert g_fast.rt_cfg.fp8_experts is False and g_fast.fp8_experts == {}
+    assert g_fast.signature_options()["fp8_experts"] is False
+
+    g_int8 = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="int8", fp8_bf16_layers=1)
+    assert g_int8.rt_cfg.fp8_experts is False and g_int8.fp8_experts == {}
+    assert g_int8.signature_options()["fp8_experts"] is False
+
+    # 5. False / non-boolean fp8_experts metadata stays False; non-object JSON is rejected cleanly
+    for bad_val in (False, "true", 1):
+        (md / "u1a16_gauge_meta.json").write_text(json.dumps({"u1_layers": [1], "fp8_experts": bad_val}),
+                                                  encoding="utf-8")
+        g_no = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+        assert g_no.rt_cfg.fp8_experts is False and g_no.fp8_experts == {}
+
+    (md / "u1a16_gauge_meta.json").write_text("[]", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected a JSON object"):
+        vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True, fp8="row", fp8_bf16_layers=1)
+
+
+def test_expert_edge_calibration_fp8_omitting_varloop_options_validates(tmp_path, monkeypatch):
+    """Shipped CALIBRATION.fp8.json omitting fitted_on.varloop_options validates cleanly on expert-edge, while
+    operating-point changes or explicit mismatched varloop_options still fail."""
+    import copy
+    import json
+    from basal import server as server_mod
+    from tests import test_varloop as tv
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
+    for k in ("VARLOOP_FP8_EXPERTS", "VARLOOP_U1_A16_LAYERS", "VARLOOP_U1_A16_EMBED"):
+        monkeypatch.delenv(k, raising=False)
+
+    md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path / "expert_edge_cal", n_layers=8, D=64, awaken=True, seed=92)
+    cfg_d = json.loads((md / "varloop.json").read_text(encoding="utf-8"))
+    cfg_d["default_passes"] = 2
+    cfg_d["default_exit_tau"] = 0.88
+    (md / "varloop.json").write_text(json.dumps(cfg_d), encoding="utf-8")
+    _write_tiny_core_gate(md, D=64, bias_logit=0.0)
+    (md / "u1a16_gauge_meta.json").write_text(json.dumps({
+        "name": "basal-cortex-1.0-expert-edge",
+        "gauge_folded_groups": 0,
+        "u1_layers": [1],
+        "spec": "1",
+        "fp8_experts": True,
+    }), encoding="utf-8")
+
+    cal_doc = {
+        "prompt": 2,
+        "orders": 1,
+        "engine": "fp8",
+        "temperature_per_prim": {"noul": 1.1, "choice": 1.05},
+        "thresholds": {"0.05": {"confidence": 0.85, "per_type": {"noul": {"confidence": 0.85}}}},
+        "fitted_on": {
+            "model": "Remek/basal-cortex-1.0-expert-edge",
+            "orders": 1,
+            "varloop_passes": 2,
+            "varloop_exit_tau": 0.88,
+            "varloop_contrast_omega": None,
+        },
+    }
+    (md / "CALIBRATION.fp8.json").write_text(json.dumps(cal_doc), encoding="utf-8")
+
+    g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, merge=True, fp8="block", fp8_bf16_layers=1)
+    assert g.rt_cfg.fp8_experts is True and len(g.fp8_experts) > 0
+    served_vl = {
+        "varloop_passes": g.num_passes,
+        "varloop_exit_tau": g.exit_tau,
+        "varloop_contrast_omega": g.contrast_omega or None,
+        "varloop_options": g.signature_options(),
+    }
+    assert served_vl["varloop_options"]["fp8_experts"] is True
+
+    cal, cal_path, why = server_mod.load_calibration(md, "graph", None, "fp8", 1)
+    assert cal_path == md / "CALIBRATION.fp8.json"
+    assert why is None and "thresholds" in cal
+    assert server_mod.engine_mismatch(cal, "graph", "fp8") is None
+    assert server_mod.varloop_mismatch(cal, served_vl) is None
+    assert server_mod.varloop_mismatch(cal, served_vl, require_recorded=True) is None
+
+    # Operating-point mismatches (passes, exit_tau, contrast_omega) are still caught
+    assert server_mod.varloop_mismatch(cal, dict(served_vl, varloop_passes=1)) is not None
+    assert server_mod.varloop_mismatch(cal, dict(served_vl, varloop_exit_tau=None)) is not None
+    assert server_mod.varloop_mismatch(cal, dict(served_vl, varloop_contrast_omega=0.1)) is not None
+
+    # Explicit varloop_options (including null or differing dict) still enforces strict comparison
+    cal_explicit_null = copy.deepcopy(cal_doc)
+    cal_explicit_null["fitted_on"]["varloop_options"] = None
+    assert server_mod.varloop_mismatch(cal_explicit_null, served_vl) is not None
+
+    cal_explicit_false = copy.deepcopy(cal_doc)
+    cal_explicit_false["fitted_on"]["varloop_options"] = dict(served_vl["varloop_options"], fp8_experts=False)
+    assert server_mod.varloop_mismatch(cal_explicit_false, served_vl) is not None

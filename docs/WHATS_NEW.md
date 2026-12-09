@@ -7,27 +7,36 @@ some of them change answers that were wrong, and [answers that change](#answers-
 and condition. The [release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an internal build and was not published: 3.0.5
 follows 3.0.3.
 
-- **Looped models: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and
-  `--mode fp8`). The 3-model `basal-cortex 1.0` lineup — **`basal-cortex-1.0-max`** (12B Dense, default `passes=2,
-  exit_tau=0.80`), **`basal-cortex-1.0-expert`** (26B-A4B MoE, 3.8B active, grouped-MoE kernels, default `passes=2,
-  exit_tau=0.88`), and **`basal-cortex-1.0-ultra`** (31B Dense, default `passes=2, exit_tau=0.88`) — runs its middle
-  layers up to twice per read and decides per question whether the second pass is needed. 3.0.5 serves the files they
-  ship, and when a checkpoint has them it applies the checkpoint's default settings, with no option or environment
-  variable to set:
+- **Looped models: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and `--mode fp8`). The 6-model
+  pure text-only `basal-cortex 1.0` lineup — 16-bit (**`basal-cortex-1.0-max`** 12B, **`basal-cortex-1.0-expert`**
+  26B-A4B MoE, **`basal-cortex-1.0-ultra`** 31B) and compact Edge editions (**`basal-cortex-1.0-edge`** `13.3 GiB`,
+  **`basal-cortex-1.0-expert-edge`** `24.4 dec/s` / `35.1 GiB`, **`basal-cortex-1.0-ultra-edge`** `88.13%` /
+  `31.2 GiB`; unused vision/audio encoders removed for 3.0.5) — runs its middle layers up to twice per read and decides
+  per question whether the second pass is needed. 3.0.5 configures them automatically with zero environment variables:
   - `varloop.json` `default_exit_tau` + `core_gate_head.safetensors`: a question the first pass already answers with
-    confidence at or above the checkpoint's `default_exit_tau` (`0.80` on `max`, `0.88` on `expert` and `ultra`) skips
-    the second pass;
+    confidence at or above `default_exit_tau` (`0.80` on 12B `max`/`edge`, `0.88` on 26B `expert`/`expert-edge` and
+    31B `ultra`/`ultra-edge`) skips the second pass;
   - `pass2_lora.safetensors` and a `pass_embed` tensor in `varloop_gates.safetensors`: learned changes to the later
     passes (the first pass is unchanged);
   - optional V6/V7 controller checkpoints (`v6_controller.safetensors` or `v7_controller.safetensors`) additionally
     activate learned pass controllers, a 0.88 fallback exit threshold when `default_exit_tau` is not set, a dense
     pass-2 working set (on prompts over 512 tokens, re-reading the last 256 tokens and the 256 most salient state
     tokens while reusing pass-1 KV for the rest), a contrast step after the last pass (strength 0.10), and a 0.95
-    pass-1 confidence guard.
+    pass-1 confidence guard;
+  - pre-packed Edge metadata (`u1a16_gauge_meta.json`): automatically loads the checkpoint's pre-packed mixed-precision
+    Edge layers and, when `"fp8_experts": true` is present (`basal-cortex-1.0-expert-edge`), automatically enables FP8
+    routed experts under `--mode fp8` (`VARLOOP_FP8_EXPERTS=0` forces BF16 experts).
 
-  `--varloop-auto off` turns off the automatic settings (the checkpoint's default early exit, plus on V6/V7 checkpoints
-  the shorter second pass, the contrast step, the 0.95 pass-1 guard, the faster paths and the 4.5-bit layers); the
-  learned weights the checkpoint ships (the V6/V7 controller, `pass2_lora`, `pass_embed`) still apply.
+  Four runtime operating options work across both `--mode fast` (16-bit) and `--mode fp8` (Edge): **Adaptive Loop**
+  (default, zero extra flags), **Base Mode (`T=1`)** (`--varloop-passes 1`), **Full 2-Pass Loop**
+  (`--varloop-passes 2 --varloop-exit-tau off`), and **Contrastive Loop Decoding (`LoopCD`)**
+  (`--varloop-contrast-omega 0.10`, contrasting Pass-2 vs. Pass-1 representations with zero extra passes — lifting
+  `12B max` to `78.82%` Enterprise / `71.70%` 21-Set and `12B edge` to `78.61%` Enterprise).
+
+  `--varloop-auto off` turns off the automatic settings (the checkpoint's default early exit, Edge packed layers and
+  metadata-driven FP8 experts, plus on V6/V7 checkpoints the shorter second pass, the contrast step, the 0.95 pass-1
+  guard and the faster paths); the learned weights the checkpoint ships (the V6/V7 controller, `pass2_lora`,
+  `pass_embed`) still apply.
   `--varloop-exit-tau off` turns off only the early exit; explicit flags and `VARLOOP_*` variables still take
   precedence. A checkpoint with a V6/V7 controller needs an NVIDIA GPU: the eager engine, Apple Silicon and the Llama
   engine refuse it at start-up. A V6/V7 checkpoint reads a question through the same path alone, beside other questions
@@ -57,10 +66,12 @@ follows 3.0.3.
     served all the same. `VARLOOP_U1_A16_LAYERS=off` serves those layers unpacked.
 - **Looped checkpoints from 3.0.3 answer as in 3.0.3, apart from fixes.** A checkpoint without `pass2_lora.safetensors`,
   a `pass_embed` tensor, a V6/V7 controller or `u1a16_gauge_meta.json` gives the same answers as in 3.0.3, bit for bit,
-  on the CPU and on NVIDIA GPUs, in `--mode fast` and `--mode fp8`. The faster paths written for basal-cortex (FP8 MoE
-  experts, the Triton RMSNorm and attention kernels, skipping padding rows) are on only for checkpoints with a V6/V7
-  controller. `VARLOOP_FP8_EXPERTS=1`, `VARLOOP_FAST_KERNELS=1` and `VARLOOP_SKIP_PAD=1` turn them on for another
-  checkpoint, where they change its answers slightly.
+  on the CPU and on NVIDIA GPUs, in `--mode fast` and `--mode fp8`. The faster paths written for basal-cortex (the
+  Triton RMSNorm and attention kernels, skipping padding rows) are on only for checkpoints with a V6/V7 controller, and
+  FP8 MoE experts are on automatically for V6/V7 checkpoints or Edge MoE checkpoints declaring `"fp8_experts": true` in
+  `u1a16_gauge_meta.json` under `--mode fp8`. `VARLOOP_FP8_EXPERTS=1`, `VARLOOP_FAST_KERNELS=1` and `VARLOOP_SKIP_PAD=1`
+  turn them on for another checkpoint, where they change its answers slightly (`VARLOOP_FP8_EXPERTS=0` forces BF16
+  experts).
   - **The fix with the default settings:** a looped Gemma 4 model without a V6/V7 controller, with prefix sharing or
     the state cache, read a root prefilled in chunks, a root longer than the largest CUDA graph, or a continued cached
     state with its base model, without the loop, or the request failed. 3.0.3 did the same. Those requests now run the

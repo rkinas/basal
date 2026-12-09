@@ -26,12 +26,19 @@ basal-omni-2.0 (3.0.3):
 
 basal-cortex 1.0 (3.0.5; [release notes](RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10)):
 
-- **basal-cortex-1.0-max** (12B Dense, `google/gemma-4-12B-it`), **basal-cortex-1.0-expert** (26B-A4B MoE,
-  `google/gemma-4-26B-A4B-it`, 3.8B active, grouped-MoE kernels), and **basal-cortex-1.0-ultra** (31B Dense,
-  `google/gemma-4-31B-it`), recurrent looped models (`varloop.json`): `basal-serve` (`basal-engine >= 3.0.5`) sets them
-  up automatically from their own files (confidence early exit after the first pass and adaptive middle-layer looping),
-  with no option to set. They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` or `--mode fp8`). Released under
-  Apache-2.0 (see [NOTICE](../NOTICE)). No ports.
+- 6 pure text-only recurrent looped models (`varloop.json`, unused vision/audio encoders removed for 3.0.5) in both
+  **16-bit (`--mode fast`)** — **basal-cortex-1.0-max** (12B Dense, `google/gemma-4-12B-it`),
+  **basal-cortex-1.0-expert** (26B-A4B MoE, `google/gemma-4-26B-A4B-it`, 3.8B active, grouped-MoE kernels), and
+  **basal-cortex-1.0-ultra** (31B Dense, `google/gemma-4-31B-it`) — and **compact Edge editions (`--mode fp8`)** —
+  **basal-cortex-1.0-edge** (12B Edge, `13.3 GiB` idle VRAM, fits `16 GB–24 GB` GPUs),
+  **basal-cortex-1.0-expert-edge** (26B-A4B MoE Edge, `24.4 dec/s` / `35.1 GiB` idle VRAM, automatic FP8 routed
+  experts), and **basal-cortex-1.0-ultra-edge** (31B Edge, `31.2 GiB` idle VRAM / `46.2 GiB` Enterprise load, fits
+  `48 GB–80 GB` GPUs). `basal-serve` (`basal-engine >= 3.0.5`) configures all six automatically from their own files
+  with zero environment variables (confidence early exit, adaptive middle-layer looping, pre-packed Edge weights, and
+  certified calibration files). Optional flags switch runtime modes: `--varloop-passes 1` (Base Mode `T=1`),
+  `--varloop-passes 2 --varloop-exit-tau off` (Full 2-Pass Loop), and `--varloop-contrast-omega 0.10` (`LoopCD`). They
+  need an NVIDIA GPU (`--mode fast` or `--mode fp8`). Released under Apache-2.0 (see [NOTICE](../NOTICE)). No GGUF or
+  MLX ports.
 
 basal-2.0:
 
