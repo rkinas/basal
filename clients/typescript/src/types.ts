@@ -129,12 +129,6 @@ export interface RankQuestion {
   evidence?: never;
 }
 
-/** Task types (2.1, experimental; docs/TASKS.md): their fields are open, the answers are returned as documented there. */
-export interface TaskQuestion extends QuestionBase {
-  type: "classify" | "verify" | "compress" | "extract";
-  [field: string]: unknown;
-}
-
 export type Question =
   | ChoiceQuestion
   | NoulQuestion
@@ -142,8 +136,7 @@ export type Question =
   | MultiQuestion
   | ActQuestion
   | ToolQuestion
-  | RankQuestion
-  | TaskQuestion;
+  | RankQuestion;
 
 export type Questions = Record<string, Question>;
 
@@ -316,12 +309,6 @@ export interface RankAnswer extends AnswerExtras {
   experimental: true;
 }
 
-/** Answers of the task types (docs/TASKS.md), which are not typed further here. */
-export interface TaskAnswer extends AnswerExtras {
-  type: string;
-  [field: string]: unknown;
-}
-
 export type Answer =
   | ChoiceAnswer
   | FallbackChoiceAnswer
@@ -330,8 +317,7 @@ export type Answer =
   | MultiAnswer
   | ActAnswer
   | ToolAnswer
-  | RankAnswer
-  | TaskAnswer;
+  | RankAnswer;
 
 /** The answer type of a question type. */
 export interface AnswerOf {
@@ -352,13 +338,13 @@ export type AnswerFor<Q> = Q extends { type: "tool"; multi: true }
     : Q extends { type: infer T }
       ? T extends keyof AnswerOf
         ? AnswerOf[T]
-        : TaskAnswer
+        : Answer
       : Answer;
 
 /** A question skipped by ask_if has the answer null. */
 export type AnswersFor<Q extends Questions> = { [K in keyof Q]: AnswerFor<Q[K]> | null };
 
-/** `trace: true` (basal 3.0 servers): why a question got its answer. Task and rank answers have an action and a reason
+/** `trace: true` (basal 3.0 servers): why a question got its answer. Rank answers have an action and a reason
  *  only (the rest null). */
 export interface QuestionTrace {
   /** The options in their order. */

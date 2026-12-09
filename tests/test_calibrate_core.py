@@ -11,7 +11,7 @@ import pytest
 
 import basal.server as server_module
 from basal import calibrate
-from basal.calibrate import compared, fit, fit_tasks, is_cert, main, per_type_thresholds, served
+from basal.calibrate import compared, fit, is_cert, main, per_type_thresholds, served
 
 FIT_G = [g for g in (f"g{i}" for i in range(4000)) if not is_cert(g)]
 CERT_G = [g for g in (f"g{i}" for i in range(4000)) if is_cert(g)]
@@ -27,7 +27,7 @@ def noul_rows(n_fit=600, n_cert=300, seed=0):
     return out
 
 
-def test_pooled_per_type_and_task_entries_come_from_one_builder():
+def test_pooled_and_per_type_entries_come_from_one_builder():
     rows = noul_rows()
     fit_rows = [r for r in rows if not is_cert(r["group"])]
     cert_rows = [r for r in rows if is_cert(r["group"])]
@@ -37,8 +37,6 @@ def test_pooled_per_type_and_task_entries_come_from_one_builder():
     pooled, _ = calibrate.certify(cf, cc, 0.05, veto=False, method=True)
     cal = fit(rows, {}, [0.05], min_per_type=10 ** 9, min_blend=0)[0]
     assert {k: v for k, v in cal["thresholds"]["0.05"].items() if k not in ("per_type", "pooled")} == pooled
-    tasks = [dict(task="classify", group=r["group"], c=c, ok=ok) for r, (c, ok) in zip(rows, served(rows, {}))]
-    assert fit_tasks(tasks, [0.05])[1]["classify"]["targets"]["0.05"] == entry
 
 
 def test_one_floor_for_types_pooled_and_tasks():

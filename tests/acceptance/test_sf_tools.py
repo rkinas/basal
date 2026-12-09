@@ -41,60 +41,6 @@ def test_sf_m_06_1__threshold_objective_checks_min_max_and_bools(kw):
         validate("q", "threshold", ["a", "b", "c"], **kw)
 
 
-# ------------------------------------------------------------------------------------------------ SF-M-06.2 tasks
-
-def test_sf_m_06_2__empty_enum_is_not_free_text():
-    """An extract field with "enum": [] is not read as an unconstrained free-text field."""
-    from basal.tasks import TEXT_KINDS, leaves
-    schema = {"type": "object", "properties": {"status": {"enum": []}}}
-    try:
-        kinds = [kind for _, kind, _ in leaves(schema)]
-    except ValueError:
-        return  # refused: fine
-    assert not any(k in TEXT_KINDS for k in kinds), kinds
-
-
-def test_sf_m_06_2__enum_keys_of_one_and_quoted_one_do_not_collide():
-    """enum_keys([1, "1", '"1"']) gives three distinct keys instead of a false "values repeat" error."""
-    from basal.tasks import enum_keys
-    keys = enum_keys([1, "1", '"1"'])
-    assert len(set(keys)) == 3
-
-
-def test_sf_m_06_2__item_property_named_empty_is_not_a_scalar_item():
-    """A list item object with a property named "" is not mistaken for a list of plain values."""
-    from basal.tasks import item_fields, leaves
-    spec = {"type": "array", "items": {"type": "object", "properties": {"": {"type": "string"}}}}
-    try:
-        fields = item_fields(spec, "rows")
-        leaves({"type": "object", "properties": {"rows": spec}})
-    except ValueError:
-        return  # refused: fine
-    assert fields[0][0] != "", fields  # an object's field, not the scalar item ("", kind, spec)
-
-
-def test_sf_m_06_2__automated_with_no_confidence_does_not_raise():
-    """_automated for an answer without a confidence (None) gives no automation instead of a TypeError."""
-    from basal.tasks import _automated
-    out = _automated({"task_thresholds": {"classify": {"0.05": 0.9}}}, "classify", None, [0.05])
-    assert out.get("0.05") is not True
-
-
-@pytest.mark.parametrize("q", [
-    pytest.param({"type": "classify", "labels": ["a", "b"], "max_error": True}, id="max_error true"),
-    pytest.param({"type": "classify", "labels": ["a", "b"], "max_error": "NaN"}, id="max_error NaN"),
-    pytest.param({"type": "compress", "threshold": True}, id="compress threshold true"),
-    pytest.param({"type": "compress", "threshold": "NaN"}, id="compress threshold NaN"),
-    pytest.param({"type": "compress", "keep_ratio": True}, id="keep_ratio true"),
-])
-def test_sf_m_06_2__task_numbers_refuse_bool_and_nan(q):
-    """A task question's max_error, compress threshold and keep_ratio refuse true and "NaN"."""
-    from basal.tasks import expand
-    body = {"state": "Pierwsze zdanie umowy. Drugie zdanie umowy.", "questions": {"t": q}}
-    with pytest.raises(ValueError):
-        expand(body)
-
-
 # ------------------------------------------------------------------------------------------------- SF-M-06.3 rank
 
 RANK = {"type": "rank", "instructions": "Does {candidate} answer the question?", "candidates": ["one", "two", "three"]}

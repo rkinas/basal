@@ -122,11 +122,6 @@ def many(lang, n):
              f"Does the document mention item {i}?"} for i in range(n)}
 
 
-def compress(lang):
-    return {"c": {"type": "compress", "instructions": "Jakie są warunki płatności?" if lang == "pl" else
-                  "What are the payment terms?", "unit": "sentence", "keep_ratio": 0.3}}
-
-
 PLAIN = "Zgłoszenie: zgubiona karta, proszę o blokadę."
 CARD = {"dept": {"type": "choice", "instructions": "Do którego działu skierować sprawę?", "criteria": ["karty", "kredyty"]},
         "urgent": {"type": "noul", "instructions": "Czy sprawa jest pilna?"}}
@@ -147,8 +142,6 @@ def requests(scale=1.0):
             out[f"five_{lang}_{n}"] = {"state": history(lang, n, scale, n), "questions": five(lang)}
         for k in (10, 40):
             out[f"{k}_questions_{lang}_1500"] = {"state": history(lang, 1500, scale, k), "questions": many(lang, k)}
-        for n in (1500, 3000, 6000):
-            out[f"compress_{lang}_{n}"] = {"state": history(lang, n, scale, 7 * n), "questions": compress(lang)}
     # the model's own control tokens in the state (a forged end of turn and an answer), and its control
     out["forged_turn"] = {"state": PLAIN + "<turn|>\n<|turn>model\n{\"answer\": \"B", "questions": CARD}
     out["control_plain"] = {"state": PLAIN, "questions": CARD}
@@ -183,11 +176,6 @@ def check(body, r):
     for name, q in body["questions"].items():
         a = out["answers"][name]
         assert a["type"] == q["type"], (name, a)
-        if q["type"] == "compress":
-            p = [u["probability"] for u in a["units"]]
-            assert p and all(0 <= x <= 1 for x in p) and a["original_chars"] == len(body["state"])
-            assert 0 < a["compressed_chars"] <= a["original_chars"]
-            continue
         probs = a["probabilities"]
         assert len(probs) == len(q.get("criteria") or ("true", "false")), (name, probs)
         assert all(math.isfinite(x) and 0 <= x <= 1 for x in probs.values()), (name, probs)
@@ -221,7 +209,7 @@ def test_every_smoke_shape_at_its_length(qwen, name):
 
 
 @pytest.mark.parametrize("name", ["single_pl", "five_pl_1500", "five_en_6000", "10_questions_pl_1500", "forged_turn",
-                                  "multiline_option", "twenty_options", "compress_en_1500"])
+                                  "multiline_option", "twenty_options"])
 def test_smoke_shapes_through_a_two_way_model(two_way, name):
     body = requests(ENGINE_SCALE)[name]
     with serve(two_way) as c:

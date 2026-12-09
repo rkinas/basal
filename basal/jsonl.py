@@ -46,6 +46,8 @@ def loads(line, where, objects=False):
     except json.JSONDecodeError as e:  # its messages that end in "at" ("Unterminated string starting at") take the column
         at = f"{e.msg} column {e.colno}" if e.msg.endswith(" at") else f"{e.msg} at column {e.colno}"
         raise JSONLError(f"{where}: not JSON ({at})") from None
+    except ValueError as e:  # e.g. Python's integer string digit limit (4,300 digits)
+        raise JSONLError(f"{where}: not JSON ({e})") from None
     except RecursionError:
         raise JSONLError(f"{where}: not JSON (nested too deep)") from None
     if objects and not isinstance(rec, dict):

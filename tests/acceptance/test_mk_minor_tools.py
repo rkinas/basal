@@ -32,51 +32,6 @@ def by_text(pref):
     return f
 
 
-# -- L24: task requests that should be refused --------------------------------------------------------------------------
-
-def test_mk_l24__an_extract_without_a_schema_answers_its_root_field():
-    """Not a bug (decided): an extract without a schema is one field at the root, the documented behaviour since
-    3.0.3 (tests/test_tasks.py pins it too). Pinned so a change is seen: it is answered, under the key ""."""
-    srv = FakeServer(by_text(lambda s, o: 1))
-    x = run(srv, {"state": "Invoice FV/12\nTotal: 5", "questions": {"x": {"type": "extract"}}})
-    assert list(x["answers"]["x"]["fields"]) == [""]
-
-
-@pytest.mark.parametrize("max_error", [[5, -1], [0.05, 1.5], -0.1])
-def test_mk_l24__a_max_error_outside_0_1_is_refused_on_classify(max_error):
-    srv = FakeServer(by_text(lambda s, o: 1))
-    q = {"type": "classify", "labels": ["spam", "ham"], "max_error": max_error}
-    with pytest.raises(ValueError, match="max_error"):
-        run(srv, {"state": "Buy now!", "questions": {"x": q}})
-
-
-# -- L25: an ambiguous thousands separator is marked and never automated ------------------------------------------------
-
-def _extract_number(state, lang):
-    want = {"total": ("Total" if lang == "en" else "Kwota", state.split(": ", 1)[1])}
-
-    def pref(s, o):
-        q = s.split("<user>")[-1]
-        line_kw, value = want["total"]
-        if "Which line" in q or "W której linii" in q:
-            return 9 if line_kw in o else 1
-        return 9 if o == value else 1
-    cal = {"task_thresholds": {"extract": {"0.01": 0.0, "0.05": 0.0}}}  # certified: any confidence is automated
-    schema = {"type": "object", "properties": {"total": {"type": "number"}}}
-    body = {"state": state, "lang": lang, "questions": {"x": {"type": "extract", "schema": schema}}}
-    return run(FakeServer(by_text(pref), cal=cal), body)["answers"]["x"]["fields"]["total"]
-
-
-@pytest.mark.parametrize("state,lang", [("Total: 2.500", "en"), ("Kwota: 2.500", "pl")])
-def test_mk_l25__an_ambiguous_d_ddd_number_is_marked_and_not_automated(state, lang):
-    f = _extract_number(state, lang)
-    assert f["text"] == state.split(": ", 1)[1]
-    assert f.get("ambiguous_separator"), f             # a marker the caller can see
-    assert not any(f["automated"].values()), f          # never used without review
-    plain = _extract_number("Total: 2.50", "en")       # an unambiguous number is not marked, and stays automated
-    assert plain["value"] == 2.5 and not plain.get("ambiguous_separator") and all(plain["automated"].values())
-
-
 # -- L26: a Markdown heading that ends in "#" ---------------------------------------------------------------------------
 
 def test_mk_l26__a_heading_ending_in_a_hash_keeps_it():

@@ -17,7 +17,7 @@ type, for calibration readouts); "think_text": true returns the reasoning. A que
 2's probabilities and confidence plus "think": {"tokens", "ms", "calibration", "no_think": {"probabilities",
 "confidence"}}; every answer of a think server carries "meta": {"think": {"used", "tokens"}} (what benchmark harnesses
 read). A thought answer keeps the question's max_error / coverage (abstain, answer_set) under readout 2's
-calibration, and ask_if reads the answers after thinking. Multi questions, tool sets, tasks, rank questions, requests
+calibration, and ask_if reads the answers after thinking. Multi questions, tool sets, rank questions, requests
 with media (readout 2 reads text only) and requests whose state was truncated never think.
 """
 import argparse
@@ -36,7 +36,7 @@ from pathlib import Path
 import httpx
 import torch
 
-from . import decision_log, rank, server, tasks
+from . import decision_log, rank, server
 from .auth import env_certs, proxied, server_url
 from .cli import add_api_key, positive
 from .engine import resolve
@@ -362,10 +362,10 @@ class ThinkServer(Server):
         # (a request with images or audio: readout 2 would read its text only)
         media = body.get("media") is not None or body.get("images") is not None
         if mode != "off" and not out["usage"].get("truncated") and not media:
-            # the plain questions answered, as readout 1 read them: not tasks or
-            # rank, which are answered from several decisions, nor a question ask_if skipped (null)
+            # the plain questions answered, as readout 1 read them: not rank,
+            # which is answered from several decisions, nor a question ask_if skipped (null)
             plain = {n for n, q in body["questions"].items()
-                     if isinstance(q, dict) and not tasks.is_task(q) and not rank.is_rank(q)}
+                     if isinstance(q, dict) and not rank.is_rank(q)}
             todo = [q for q in qs if q["name"] in plain and out["answers"].get(q["name"]) is not None
                     and self.routed(q, out["answers"][q["name"]], mode)]
         n_think, gate, failed = 0, asyncio.Semaphore(PARALLEL), []
@@ -411,12 +411,12 @@ class ThinkServer(Server):
         out["usage"]["latency_ms"] = round(out["usage"]["latency_ms"] + (time.perf_counter() - t0) * 1000, 2)
         return out
 
-    def log_served(self, body, request, decisions, out, review, part, tasks_in=False):
+    def log_served(self, body, request, decisions, out, review, part):
         """The propensity log of a think server: the served answers of the request as it came (after readout 2 and
         ask_if: a skipped question null), with the client request's draw and ids and, for a request of a rank
-        question, its part (Server.decide calls it once per request: not for a task's second round)."""
+        question, its part."""
         if self.think == "off":
-            return super().log_served(body, request, decisions, out, review, part, tasks_in)
+            return super().log_served(body, request, decisions, out, review, part)
         if self.think_log:
             self.log = self.think_log
             try:

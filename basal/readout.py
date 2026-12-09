@@ -46,21 +46,61 @@ def code_rows(cache, key, make):
         return cache[key]
 
 
+def logit_scales_of(cfg):
+    """(logit_scale multiplier, logits_scaling divisor) from a model config or mlx-lm ModelArgs, or (None, None).
+    Cohere / Cohere2 multiply logits by `logit_scale` (default 0.0625 when omitted in a raw JSON config dict);
+    Granite / GraniteMoE divide logits by `logits_scaling`."""
+    if cfg is None:
+        return None, None
+    parent_mt = cfg.get("model_type") if isinstance(cfg, dict) else getattr(cfg, "model_type", None)
+    if hasattr(cfg, "get_text_config"):
+        cfg = cfg.get_text_config()
+    elif isinstance(cfg, dict) and isinstance(cfg.get("text_config"), dict):
+        cfg = cfg["text_config"]
+    get = cfg.get if isinstance(cfg, dict) else (lambda k, d=None: getattr(cfg, k, d))
+    if isinstance(cfg, dict) and "logit_scale" not in cfg:
+        mt = cfg.get("model_type") or parent_mt
+        ls = 0.0625 if mt in ("cohere", "cohere2") else None
+    else:
+        ls = get("logit_scale", None)
+    if isinstance(ls, bool) or not isinstance(ls, (int, float)) or float(ls) == 1.0:
+        ls = None
+    else:
+        ls = float(ls)
+    div = get("logits_scaling", None)
+    if isinstance(div, bool) or not isinstance(div, (int, float)) or float(div) in (0.0, 1.0):
+        div = None
+    else:
+        div = float(div)
+    return ls, div
+
+
+def scaled(z, logit_scale=None, logits_scaling=None):
+    """Apply checkpoint output logit scaling (Cohere multiply by logit_scale, Granite divide by logits_scaling)."""
+    if logit_scale is not None:
+        z = z * logit_scale
+    if logits_scaling is not None:
+        z = z / logits_scaling
+    return z
+
+
 def capped(z, softcap):
     """The model's final logit soft cap (Gemma: softcap x tanh(z / softcap)), applied once; none: z as it is."""
     return torch.tanh(z / softcap) * softcap if softcap else z
 
 
 class CodeReadout:
-    """The code readout of one output head (an nn.Linear-like module: weight [vocab, D], optional bias) and soft cap.
+    """The code readout of one output head (an nn.Linear-like module: weight [vocab, D], optional bias), optional
+    output logit scaling (`logit_scale` / `logits_scaling`), and optional soft cap.
 
     rows(lids) -> (rows, idx, pad): the fp32 head rows (and bias) of the union of the prompts' code ids, each prompt's
     columns into them and the padding of the shorter ones; logits(h, rows) -> fp32 code logits [n, k] of hidden states
-    h [n, D], capped once; probs(h, lids) -> each prompt's probabilities over its codes (one masked softmax, one copy to
-    the host)."""
+    h [n, D], scaled and capped once; probs(h, lids) -> each prompt's probabilities over its codes (one masked softmax,
+    one copy to the host)."""
 
-    def __init__(self, head, softcap=None, cache=None, to_dev=None):
+    def __init__(self, head, softcap=None, cache=None, to_dev=None, logit_scale=None, logits_scaling=None):
         self.head, self.softcap = head, softcap
+        self.logit_scale, self.logits_scaling = logit_scale, logits_scaling
         self.cache = {} if cache is None else cache
         self.to_dev = to_dev or (lambda x: x.to(head.weight.device))
 
@@ -88,7 +128,10 @@ class CodeReadout:
     def logits(self, h, rows):
         W, b = rows
         z = h.float() @ W.T
-        return capped(z if b is None else z + b, self.softcap)
+        if b is not None:
+            z = z + b
+        z = scaled(z, self.logit_scale, self.logits_scaling)
+        return capped(z, self.softcap)
 
     @staticmethod
     def probs_of(z, idx, pad):

@@ -110,9 +110,8 @@ def not_automated(flags):
 
 def deferred(answer, question=None):
     """Whether basal-serve sent this answer to a person: abstain (max_error); an act whose action is the defer action
-    (deferred with max_error, or the cheapest without: question gives the defer action); a task answer, or one of a
-    verify answer's claims or an extract answer's fields, not automated at a target and at none automated
-    (not_automated; null, without a certificate, is not deferred)."""
+    (deferred with max_error, or the cheapest without: question gives the defer action); or an answer with
+    `automated` false (not_automated; null, without a certificate, is not deferred)."""
     if not isinstance(answer, dict):
         return False
     if answer.get("abstain") is True or answer.get("deferred") is True:
@@ -120,11 +119,7 @@ def deferred(answer, question=None):
     d = defer_action(question)
     if d is not None and answer.get("type") == "act" and answer.get("action") == d:
         return True
-    if "automated" in answer and not_automated(answer["automated"]):
-        return True
-    parts = {"verify": answer.get("claims"), "extract": answer.get("fields")}.get(answer.get("type"))
-    return isinstance(parts, dict) and any(isinstance(x, dict) and "automated" in x and not_automated(x["automated"])
-                                           for x in parts.values())
+    return "automated" in answer and not_automated(answer["automated"])
 
 
 def body_field(body, name):

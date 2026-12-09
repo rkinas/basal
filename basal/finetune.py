@@ -11,8 +11,7 @@ LoRA sees the first only, basal-calibrate must fit on the second (a calibration 
 is over-confident). Training uses the prompt basal-serve builds, in the model's format, and the loss of the served
 readout: the softmax over the option codes at the answer position. Each example is shown in the given option order or
 the reversed one, the two orders basal-serve averages. choice, noul, score and act questions are trained; multi
-questions and task questions are not (counted under "skipped"), nor a question with more options than the model's
-prompt format shows. A line with task questions only is in neither part (heldout.jsonl holds lines with decisions).
+questions are not (counted under "skipped"), nor a question with more options than the model's prompt format shows.
 
 The base is a basal model (a directory with basal.json) or a chat model attached with basal-attach. It is not
 changed: --out gets a full merged model (and the adapter in --out/lora)."""
@@ -20,6 +19,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import shutil
 import sys
@@ -30,7 +30,7 @@ import torch
 import torch.nn.functional as F
 
 from . import __version__, derive
-from .calibrate import InputError, load, read
+from .calibrate import InputError, load
 from .cli import non_negative, positive
 from .derive import (
     _dir_case_insensitive,
@@ -53,12 +53,11 @@ def in_holdout(group, holdout, seed):
 
 
 def split(path, holdout=0.25, seed=0):
-    """Labelled JSONL -> (train decisions with their bodies, held-out line texts, skipped counts: multi questions on the
-    training side, task questions on either). Lines that share a group on any of their decisions or co-located task
-    questions (a per-question "group") form one unit, so no group is on both sides; a unit goes with the group of the
-    first decision of its first line (a line that shares no group: its first decision's group). Task-only lines stay
-    in neither part."""
-    bodies, decisions, task_bodies, units = read(path)
+    """Labelled JSONL -> (train decisions with their bodies, held-out line texts, skipped counts: multi and media
+    questions on the training side). Lines that share a group on any of their decisions (a per-question "group") form
+    one unit, so no group is on both sides; a unit goes with the group of the first decision of its first line (a line
+    that shares no group: its first decision's group)."""
+    bodies, decisions = load(path)
     lines = read_lines(path)
     root, first, owner = {}, {}, {}  # line -> parent line (union-find), line -> its first group, group -> a line
 
@@ -78,15 +77,8 @@ def split(path, holdout=0.25, seed=0):
         root.setdefault(n, n)
         first.setdefault(n, d["group"])
         link(n, d["group"])
-    for u in units:
-        n = u["line"]
-        if n in root:  # eligible lines only; task-only lines stay excluded from training and holdout
-            link(n, u["group"])
     side = {n: in_holdout(first[find(n)], holdout, seed) for n in root}
     train, skipped = [], {}
-    tasks = sum(len(b["questions"]) for b in task_bodies)
-    if tasks:
-        skipped["task"] = tasks
     for d in decisions:
         if side[d["line"]]:
             continue
@@ -193,6 +185,11 @@ def copy_side_files(src, out):
                 and f.name not in ("basal.json", ".gitattributes", "heldout.jsonl", "adapter_config.json") \
                 and not derive.stale(f.name):
             dst = Path(out) / f.name
+            try:
+                if dst.exists() and not dst.is_symlink() and os.path.samefile(f, dst):
+                    continue
+            except OSError:
+                pass
             if dst.is_symlink():
                 dst.unlink()
             elif dst.exists():
@@ -200,13 +197,13 @@ def copy_side_files(src, out):
             shutil.copy2(f, dst)
 
 
-def code_logits(model, ids, codes, softcap, device):
+def code_logits(model, ids, codes, softcap, device, logit_scale=None, logits_scaling=None):
     """The logits of the option codes at the answer position as basal-serve reads them (basal/readout.py, the one code
     readout of every engine): the output head's input (the final norm's output at the last position) times the code
-    rows in fp32, the head's bias and the model's final logit soft cap once. (The model's own logits are capped already:
-    a Gemma forward applies final_logit_softcapping itself.) In fp32 also under the training steps' autocast, which
-    would take the product in bf16 / fp16."""
-    from .readout import CodeReadout
+    rows in fp32, the head's bias, output logit scaling (Cohere / Granite) and the model's final logit soft cap once.
+    (The model's own logits are capped already: a Gemma forward applies final_logit_softcapping itself.) In fp32 also
+    under the training steps' autocast, which would take the product in bf16 / fp16."""
+    from .readout import CodeReadout, logit_scales_of
     head = model.get_output_embeddings()
     got = {}
     hook = head.register_forward_pre_hook(lambda mod, args: got.__setitem__("h", args[0]))
@@ -214,19 +211,24 @@ def code_logits(model, ids, codes, softcap, device):
         model(input_ids=torch.tensor([ids], device=device), logits_to_keep=1)
     finally:
         hook.remove()
-    rd = CodeReadout(head, softcap)
+    if logit_scale is None and logits_scaling is None:
+        cfg = getattr(model, "config", None)
+        if cfg is None and hasattr(model, "get_base_model"):
+            cfg = getattr(model.get_base_model(), "config", None)
+        logit_scale, logits_scaling = logit_scales_of(cfg)
+    rd = CodeReadout(head, softcap, logit_scale=logit_scale, logits_scaling=logits_scaling)
     rows, idx, _ = rd.rows([codes])
     with torch.autocast(torch.device(device).type, enabled=False):  # fp32 under the training steps' autocast too
         return rd.logits(got["h"][:, -1], rows)[0].index_select(0, idx[0])
 
 
-def accuracy(model, examples, softcap, device):
+def accuracy(model, examples, softcap, device, logit_scale=None, logits_scaling=None):
     """Top-1 accuracy of the given option order over examples."""
     hits = 0
     with torch.no_grad():
         for orders in examples:
             ids, codes, gold = orders[0]
-            hits += int(code_logits(model, ids, codes, softcap, device).argmax().item() == gold)
+            hits += int(code_logits(model, ids, codes, softcap, device, logit_scale, logits_scaling).argmax().item() == gold)
     return hits / max(len(examples), 1)
 
 
@@ -260,6 +262,54 @@ def _paths_overlap(a, b):
     case-/normalization-insensitive filesystem aliases (even when directories or intermediate subdirectories do not
     exist yet)."""
     return _derive_paths_overlap(a, b, ci_fn=_dir_case_insensitive, ni_fn=_dir_norm_insensitive)
+
+
+def _check_checkpoint_overlap(out, src):
+    """Refuse when `out` overlaps `src`, any symlink target (or its parent base directory) inside `src` (such as a
+    basal-attach folder whose files or shard subdirectories symlink into the base model), or a local attached base."""
+    if _paths_overlap(out, src):
+        raise SystemExit("--out and the input checkpoint must not overlap")
+    p = Path(src)
+    if not p.is_dir():
+        return
+    for f in p.iterdir():
+        if not f.is_symlink():
+            continue
+        cur, seen = f, set()
+        for _ in range(40):
+            if not cur.is_symlink():
+                break
+            try:
+                raw = os.readlink(cur)
+            except OSError:
+                break
+            nxt = Path(raw) if os.path.isabs(raw) else (cur.parent / raw)
+            key = os.path.normpath(str(nxt))
+            if key in seen:
+                break
+            seen.add(key)
+            if _paths_overlap(out, nxt) or (nxt.parent != nxt and _paths_overlap(out, nxt.parent)):
+                raise SystemExit(
+                    f"--out and the input checkpoint's symlinked base ({f.name} -> {nxt}) must not overlap"
+                )
+            cur = nxt
+        try:
+            target = f.resolve()
+        except (OSError, RuntimeError):
+            continue
+        if _paths_overlap(out, target) or (target.parent != target and _paths_overlap(out, target.parent)):
+            raise SystemExit(
+                f"--out and the input checkpoint's symlinked base ({f.name} -> {target}) must not overlap"
+            )
+    bj = p / "basal.json"
+    if bj.is_file():
+        try:
+            attached_base = (json.loads(bj.read_text(encoding="utf-8")).get("attached") or {}).get("base")
+        except (OSError, UnicodeError, ValueError, AttributeError):
+            attached_base = None
+        if isinstance(attached_base, str) and attached_base and Path(attached_base).exists():
+            if _paths_overlap(out, Path(attached_base)):
+                raise SystemExit("--out and the input checkpoint's attached base must not overlap")
 
 
 def _check_labelled_collision(labelled, out, src=None):
@@ -330,11 +380,9 @@ def main(argv=None):
     why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on") or refused(meta, a.model)
     if why:  # (from its metadata, before the weights download)
         raise SystemExit(why)
-    if _paths_overlap(out, meta):
-        raise SystemExit("--out and the input checkpoint must not overlap")
+    _check_checkpoint_overlap(out, meta)
     src = Path(resolve(a.model)).resolve()
-    if _paths_overlap(out, src):
-        raise SystemExit("--out and the input checkpoint must not overlap")
+    _check_checkpoint_overlap(out, src)
     _check_labelled_collision(labelled, out, src)
     if out.exists() and any(out.iterdir()) and not a.force:
         raise SystemExit(f"--out {out}: not empty (--force writes into it)")
@@ -402,10 +450,12 @@ def main(argv=None):
 
     model = AutoModelForCausalLM.from_pretrained(src, dtype=dtype)
     model = model.to(device)
+    from .readout import logit_scales_of
     cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
     softcap = getattr(cfg, "final_logit_softcapping", None)
+    logit_scale, logits_scaling = logit_scales_of(cfg)
     model.eval()
-    before = accuracy(model, dev, softcap, device) if dev else None
+    before = accuracy(model, dev, softcap, device, logit_scale, logits_scaling) if dev else None
     if a.grad_ckpt:
         model.gradient_checkpointing_enable()
         model.enable_input_require_grads()
@@ -430,7 +480,7 @@ def main(argv=None):
             ids, codes, gold = random.choice(examples[order[pos]])  # the given option order or the reversed one
             pos += 1
             with torch.autocast(device, dtype=dtype, enabled=dtype != torch.float32 and device != "mps"):
-                lg = code_logits(model, ids, codes, softcap, device)
+                lg = code_logits(model, ids, codes, softcap, device, logit_scale, logits_scaling)
             loss = F.cross_entropy(lg[None], torch.tensor([gold], device=device)) / a.batch
             (scaler.scale(loss) if scaler else loss).backward()
             run.append(loss.item() * a.batch)
@@ -449,7 +499,7 @@ def main(argv=None):
                   f"({time.time() - t0:.0f}s)", file=sys.stderr)
             run = []
     model.eval()
-    after = accuracy(model, dev, softcap, device) if dev else None
+    after = accuracy(model, dev, softcap, device, logit_scale, logits_scaling) if dev else None
 
     lora_dir = out / "lora"
     _unlink_symlink(lora_dir)

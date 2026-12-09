@@ -22,10 +22,6 @@ POST /v1/basal
 | [`multi`](#multi) | which labels apply (any number) | `selected`, an independent probability per label | stable |
 | [`act`](#act) | which action has the lowest expected cost | `action`, `expected_costs`, defer to a person | experimental |
 | [`tool`](#tool) | the next tool of an agent | `tool`, `call`, a probability per tool | experimental |
-| [`classify`](#classify) | labels with a rubric each | `label` / `labels`, `scores` | experimental (2.1) |
-| [`verify`](#verify) | are these claims supported by the state? | per claim: supported / contradicted / not stated | experimental (2.1) |
-| [`compress`](#compress) | which parts of the state are needed for a question? | `compressed` text, a probability per unit | experimental (2.1) |
-| [`extract`](#extract) | fill a JSON schema from the state | `data`, per field: value, offsets, confidence | experimental (2.1) |
 | [`rank`](#rank) | order thousands of candidates by a yes / no question | `ranking` (best first), `top` | experimental (2.5) |
 
 *Stable* types keep their request and answer shape within a major version. *Experimental* types may change in a minor
@@ -33,7 +29,7 @@ release and their measured quality is below what we call production-ready: check
 
 ## Common to every type
 
-- **Structured input:** the state, `instructions`, option descriptions, labels and claims may be JSON objects or arrays;
+- **Structured input:** the state, `instructions`, option descriptions and labels may be JSON objects or arrays;
   they are written into the prompt as compact JSON.
 - **Language:** Polish and English prompts, chosen from the text (or `"lang": "pl" | "en"`).
 - **Calibration:** probabilities are calibrated per question type and number of options (`CALIBRATION.json`). With
@@ -101,56 +97,6 @@ below the certified threshold go to the defer action. Details: [FEATURES.md](FEA
 Each tool becomes an option (name, parameters, description); `multi: true` returns the set of tools; `rank: k` the top
 k. Details: [FEATURES.md](FEATURES.md#tool-which-tool-next).
 
-## classify
-```json
-{"type": "classify", "labels": [{"name": "refund", "rubric": "asks for money back"},
-                                {"name": "track", "rubric": "asks where the parcel is"}], "none": true}
-→ {"type": "classify", "label": "refund", "top_label": "refund", "scores": {"refund": 0.93, "track": 0.02, "none": 0.05},
-   "confidence": 0.93, "automated": {"0.01": null, "0.05": null}}
-```
-`choice` (one label) or, with `multi_label: true`, `multi` (any number), with a classification wording, an optional "none
-of these" label and `top_label` / `scores` fields. Details: [TASKS.md](TASKS.md#classify).
-
-## verify
-```json
-{"type": "verify", "claims": {"total": "The total is 1,230 PLN.", "terms": "Payment is due in 30 days."}}
-→ {"type": "verify", "all_supported": false, "not_supported": ["terms"],
-   "claims": {"total": {"verdict": "supported", "probabilities": {...}, "confidence": 0.98},
-              "terms": {"verdict": "contradicted", "probabilities": {...}, "confidence": 0.95}}}
-```
-Each claim is checked against the state: supported, contradicted or not stated (`binary: true`: supported or not).
-Use it to check extracted fields, an LLM's answer or summary, or a document against stated facts.
-Details: [TASKS.md](TASKS.md#verify).
-
-## compress
-```json
-{"type": "compress", "instructions": "What are the payment terms?", "unit": "sentence", "keep_ratio": 0.3}
-→ {"type": "compress", "compressed": "...", "kept": [3, 4, 17], "units": [{"start": 0, "end": 84, "probability": 0.03}, ...],
-   "ratio": 0.29}
-```
-One yes/no per sentence, line or paragraph; `compressed` keeps the needed parts in document order, as a shorter input
-for another model. Details: [TASKS.md](TASKS.md#compress).
-
-## extract
-```json
-{"type": "extract", "schema": {"type": "object", "properties": {
-   "invoice_number": {"type": "string"}, "gross_total": {"type": "number"},
-   "payment_method": {"enum": ["transfer", "card", "cash"]}, "paid": {"type": "boolean"},
-   "seller": {"type": "object", "properties": {"name": {"type": "string"}, "tax_id": {"type": "string"}}}}}}
-→ {"type": "extract", "data": {"invoice_number": "FV/309/02/2026", "gross_total": 1230.0, "payment_method": "transfer",
-                               "paid": null, "seller": {"name": "Med Energia sp. k.", "tax_id": "5251234567"}},
-   "fields": {"invoice_number": {"value": "FV/309/02/2026", "start": 15, "end": 29, "confidence": 0.96, ...}, ...}}
-```
-JSON schema: nested objects, `string`, `number`, `integer`, `boolean`, `enum` / `oneOf` with `const`, arrays of enum
-values, and (3.0, **experimental**) list fields: arrays of strings, numbers or objects, such as invoice lines. Text
-fields are two decisions (the line, then the exact span), so values are always exact text of the document with
-character offsets; any field can be `null` (not stated). A list field is a yes / no per line (is it an item?), then
-each item's fields over its line. List fields often get the items wrong, and how well they read depends on the model:
-on the project's line-items set (`tests/data/extract_line_items.jsonl`), basal-omni-1.0-mini (8 November 2026) got 11
-of 54 items fully right and the item count right for 7 of 18 lists. Check them on your own documents, and when the
-exact items matter, extract one item at a time or ask explicit questions. Details: [TASKS.md](TASKS.md#extract),
-[list fields](TASKS.md#list-fields-line-items-30).
-
 ## rank
 ```json
 {"type": "rank", "instructions": "Does {candidate} answer the question?", "label": "Passage", "top": 20,
@@ -164,5 +110,6 @@ a choice question, up to 10,000 candidates per request. `basal-navigate` uses it
 
 ## What basal does not do
 
-basal does not generate text. For a summary, put `compress` in front of a generative model and `verify` behind it
-([TASKS.md](TASKS.md#summaries-with-another-model)).
+basal does not generate text: it returns calibrated probabilities over the options you supply. The experimental
+server-side task types (`classify`, `verify`, `compress`, `extract`) were removed in 3.0.5 (returning HTTP 422);
+compose the core primitives above directly in your application instead.

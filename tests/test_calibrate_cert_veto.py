@@ -4,7 +4,7 @@ alpha of the time, and one CERT cannot confirm for lack of decisions keeps only 
 import math
 
 from basal import calibrate
-from basal.calibrate import fit, fit_tasks, is_cert
+from basal.calibrate import fit, is_cert
 
 FIT_G = [g for g in (f"g{i}" for i in range(2000)) if not is_cert(g)]
 CERT_G = [g for g in (f"g{i}" for i in range(2000)) if is_cert(g)]
@@ -20,10 +20,6 @@ def test_a_threshold_cert_refutes_is_withdrawn():
     assert "CERT refutes it: 100 errors in 100 accepted" in x["reason"]
     assert calibrate.type_threshold(cal["thresholds"]["0.05"], "noul") is None      # basal-serve defers
     assert cal["gates"]["automated_at"]["0.05"] == 0.0
-    tasks = [dict(task="classify", group=g, c=0.995, ok=True) for g in FIT_G[:100]] + \
-            [dict(task="classify", group=g, c=0.995, ok=False) for g in CERT_G[:100]]
-    thr, trep = fit_tasks(tasks, [0.05])
-    assert thr == {} and trep["classify"]["targets"]["0.05"]["refuted"] > 0.99
 
 
 def test_a_few_cert_errors_or_too_few_cert_decisions_do_not_withdraw():

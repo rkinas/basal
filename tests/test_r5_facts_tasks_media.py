@@ -1,61 +1,10 @@
-"""Regression tests for Round-5 Group 3 defects in tasks, sets, media, navigate, and navcut."""
-import asyncio
+"""Regression tests for Round-5 Group 3 defects in sets, media, navigate, and navcut."""
 import io
 import json
-import re
 
 import pytest
 
-from basal import media, navcut, navigate, sets, tasks
-from tests.test_server import FakeServer
-
-
-# --------------------------------------------------------------------------------------------- R5-TSK-01: basal/tasks
-
-@pytest.mark.parametrize("text, lang, want", [
-    ("\u2013500,00 zł", "pl", -500.0),
-    ("Saldo: \u2013500,00 zł", "pl", -500.0),
-    ("Temperatura: \u2212 5 °C", "pl", -5),
-    ("Temperatura: \u2013 5 °C", "pl", -5),
-    ("Temperatura: - 5 °C", "pl", -5),
-    ("\u2212\u00a05 °C", "pl", -5),
-    ("10 - 5", "en", None),
-    ("10 \u2013 5", "en", None),
-    ("10 \u2212 5", "en", None),
-])
-def test_r5_tsk_parse_number_en_dash_and_spaced_unary_sign(text, lang, want):
-    assert tasks.parse_number(text, lang=lang) == want
-
-
-def test_r5_tsk_extract_spaced_unary_minus_and_binary_subtraction():
-    def by_text(pref):
-        def probs(prompt, ids):
-            s = "".join(map(chr, prompt))
-            opts = re.findall(r"^[A-Z]\. (.*)$", s, re.M)[-len(ids):]
-            w = [pref(s, o) for o in opts]
-            return [x / sum(w) for x in w]
-        return probs
-
-    state = "Temperatura: \u2212 5 °C\nKorekta: \u2013500,00 zł\nWynik: 10 - 5"
-    want = {"temp": ("Temperatura", "5"), "corr": ("Korekta", "\u2013500,00 zł"), "sub": ("Wynik", "5")}
-
-    def pref(s, o):
-        q = s.split("<user>")[-1]
-        m = re.search(r"pola: (\w+)", q) or re.search(r"field: (\w+)", q)
-        line_kw, value = want[m.group(1)]
-        if "W której linii" in q or "Which line" in q:
-            return 9 if line_kw in o else 1
-        return 9 if o == value else 1
-
-    schema = {"type": "object", "properties": {
-        "temp": {"type": "integer"}, "corr": {"type": "number"}, "sub": {"type": "integer"},
-    }}
-    out = asyncio.run(FakeServer(by_text(pref))._run({
-        "state": state, "lang": "pl", "questions": {"x": {"type": "extract", "schema": schema}},
-    }))["answers"]["x"]
-    assert out["data"]["temp"] == -5
-    assert out["data"]["corr"] == -500.0
-    assert out["data"]["sub"] == 5
+from basal import media, navcut, navigate, sets
 
 
 # ---------------------------------------------------------------------------------------------- R5-TSK-01: basal/sets
@@ -148,12 +97,6 @@ def test_r5_tsk_navigate_parts_refuses_chunk_greater_than_split_at():
                    "candidates": [{"key": f"k{i}", "text": f"t{i}"} for i in range(25)]}}
     with pytest.raises(navigate.SplitError, match="chunk"):
         nav.parts(qs, chunk=50, top=0)
-
-
-def test_r5_tsk_parse_number_ignores_line_start_bullet_marker():
-    assert tasks.parse_number("- 5 sztuk", lang="pl") == 5
-    assert tasks.parse_number("\u2212 5 \u00b0C", lang="pl") == -5
-    assert tasks.parse_number("-5", lang="pl") == -5
 
 
 @pytest.mark.parametrize("bad_rec", [

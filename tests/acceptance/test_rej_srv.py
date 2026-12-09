@@ -359,21 +359,6 @@ def test_rej_m06__the_same_min_is_refused_with_an_exclusive_label_or_another_obj
         _selected(min=4, objective="f1")
 
 
-# -- MK-L24: an extract without a schema --------------------------------------------------------------------------------
-
-def test_rej_mk_l24__tasks_md_documents_an_extract_without_a_schema_as_one_field_at_the_root():
-    """Rejected as documented behaviour: an extract without a schema answers its root field. The behaviour is pinned
-    by tests/test_tasks.py::test_extract_with_a_scalar_or_no_schema_answers_its_root_field; this pins that the user's
-    docs say it (docs/TASKS.md, extract): no schema (or {}) is one text field, a non-object schema is one field of
-    its kind, and data / fields hold the one key ""."""
-    doc = " ".join((Path(__file__).resolve().parents[2] / "docs" / "TASKS.md").read_text(encoding="utf-8").split())
-    i = doc.find("An extract without a `schema` (or with `{}`) asks for one text field")
-    assert i >= 0, "docs/TASKS.md does not say what an extract without a schema asks for"
-    entry = doc[i:i + 400]
-    assert "a schema that is not an object" in entry, entry
-    assert "`data` and `fields` hold the one key `\"\"`" in entry, entry
-
-
 # -- MK-M29: the cost of grouped certificates ---------------------------------------------------------------------------
 
 def test_rej_mk_m29__mixed_group_sizes_one_more_error_never_certifies_more_and_the_discount_ignores_errors():

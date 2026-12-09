@@ -129,9 +129,9 @@ one shared state (SOAM); asking them in one request is faster than separate requ
 - Errors return `{"error": "..."}` with a status code (2.3.1; before, every error was 422):
   - **422**: the request is invalid and must be changed (a body that is not a JSON object, a missing `state` or
     `questions`, a wrong field value, too many options, a prompt longer than the context, a field not available in
-    the server's mode or model, more branches than `--max-branches`, 4,096 by default, task questions counted as
-    the questions they expand to, prompts holding more than `--max-prompt-mb` of text, 512 MiB by default, counted
-    before they are rendered; a body over 1 MiB whose JSON values (its commas, arrays and objects outside strings)
+    the server's mode or model, more branches than `--max-branches`, 4,096 by default, prompts holding more than
+    `--max-prompt-mb` of text, 512 MiB by default, counted before they are rendered; a body over 1 MiB whose JSON
+    values (its commas, arrays and objects outside strings)
     would take more than 8 times its size in memory and more than 64 MiB, refused before it is parsed, as 32 MiB of
     empty arrays; objects and arrays nested more than 256 levels, a string with a lone surrogate
     such as `"\udead"`, a NaN or an infinity among the questions' numbers). Every check that needs no engine work
@@ -178,7 +178,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   question's type at that target; null without `max_error` or without a certificate) or a `multi` question's label
   threshold; `action` one of `answer`, `abstain`, `defer`, `act`, `select`, `skip` (`ask_if`), `error`
   (`"errors": "per_question"`); `reason` says it in a sentence, for example `"confidence 0.8000 is below the
-  threshold 0.9500 certified for noul at max_error 0.05: abstain"`. Task and rank answers have an `action` and a
+  threshold 0.9500 certified for noul at max_error 0.05: abstain"`. Rank answers have an `action` and a
   `reason` only. `trace` must be `true` or `false` (else 422). On `/v1/systemone` and `/v1/basal`, and through
   basal-router, where each trace is that of the answer returned: an answer a `--escalate` level replaced has that
   level's trace, its `reason` followed by why it was escalated (`"...; escalated to level 2 (<model>): level 1's top
@@ -200,7 +200,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   "INVALID_REQUEST"}`, the other questions are answered as the same request without it, and the response is 200 with
   `usage.errors` naming the questions answered with an error (in request order; `usage` counts the questions
   answered). A valid request is answered as without the field. Per question are a question's own fields (its type,
-  options, task or rank fields, evidence, numbers, text), its `ask_if` / `depends_on` (unknown names, values, a
+  options, rank fields, evidence, numbers, text), its `ask_if` / `depends_on` (unknown names, values, a
   question it names that has an error), and a prompt over the context. The request's own checks still fail it as
   before: the body, `state`, `media`, `lang`, `early_exit`, an `ask_if` cycle, `--max-branches` and
   `--max-prompt-mb`. `"errors": "request"` is the default; any other value answers 422. On `/v1/systemone` and
@@ -247,8 +247,7 @@ one shared state (SOAM); asking them in one request is faster than separate requ
   ```jsonc
   {"version": "3.0.5", "model": "basal-2.0-mini", "mode": "fast",
    "endpoints": ["/v1/systemone", "/v1/basal", "/v1/decisions", "/v1/models", "/v1/capabilities", "/health", "/metrics"],
-   "question_types": ["choice", "noul", "score", "act", "multi", "tool", "rank", "classify", "verify", "compress",
-                      "extract"],
+   "question_types": ["choice", "noul", "score", "act", "multi", "tool", "rank"],
    "decisions_question_types": ["predicate", "choice", "score"],
    "options": {"min": 2, "max": 255},
    "request": {"lang": ["pl", "en"], "media": [], "detail": [], "early_exit": [],
@@ -442,13 +441,9 @@ answer, with character offsets and a probability. It needs a model that ships `e
 basal-2.0 models do not ship one, and the server refuses evidence requests for them. See
 [FEATURES.md](FEATURES.md#evidence-spans).
 
-**Task types** (*experimental*, 2.1): `classify`, `verify`, `compress` and `extract` (a JSON schema) are accepted as
-question types next to the others in the same request. They are expanded into `choice` / `noul` / `multi` decisions over
-the shared state and answered in the shapes described in [TASKS.md](TASKS.md). `extract`'s list fields (3.0: arrays of
-strings, numbers or objects, such as invoice lines) are **experimental** and often get the items wrong: on the
-project's line-items set, basal-omni-1.0-mini (8 November 2026) got 11 of 54 items fully right. Accuracy depends on
-the model; check them on your own documents, and when the exact items matter, extract one item at a time or ask
-explicit questions ([TASKS.md](TASKS.md#list-fields-line-items-30) has the numbers).
+**Removed in 3.0.5:** the experimental server-side task types (`classify`, `verify`, `compress`, `extract`) were
+removed in 3.0.5; requests with those types return HTTP 422. Compose core question types (`choice`, `noul`, `score`,
+`multi`, `act`, `tool`, `rank`) directly in your application instead.
 
 **Rank** (*experimental*, 2.5): `{"type": "rank", "instructions": "Does {candidate} answer the question?",
 "candidates": {...} | [...]}` ranks thousands of candidates, more than the 255 options of a choice question: yes / no

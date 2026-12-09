@@ -52,8 +52,7 @@ is read from its calibrated probability, which the readouts would pick with othe
   2.3.1 says so on stderr ("0 families tested") and in the report.
 - `--min-family 30`: the CERT decisions of a type that a family needs for its own ECE.
 - `--min-per-set 30`: the FIT questions that a label set needs before its `fallback_threshold` is fitted.
-- `--save-rows FILE`: also write the uncalibrated probabilities of every decision (decision questions only: task
-  answers depend on the served temperatures, so their thresholds are fitted with the engine). A probability the
+- `--save-rows FILE`: also write the uncalibrated probabilities of every decision. A probability the
   server did not return is written as `null` (3.0; before, the token `NaN`, which is not JSON), and `--from-rows`
   leaves that row out as before. This file and the `--out` file are written whole or not at all: an interrupted or
   failed run leaves the file that was there. A calibration with a NaN or an infinity is not written: the run stops and
@@ -87,15 +86,6 @@ One `/v1/systemone` request per line; every question carries its correct answer 
 A question's `ask_if` / `depends_on` is dropped: every labelled question is asked, whatever the answers of the others.
 Rows whose probabilities are not finite numbers in [0, 1], or whose gold is not an option, are left out of the fit
 and reported (also from `--from-rows` files).
-
-Task questions (`classify`, `verify`, `extract`, see [TASKS.md](TASKS.md)) carry `"gold"` too, and certify the
-`automated` flag of their answers ([below](#tasks-classify-verify-extract)):
-
-| task | `gold` |
-|---|---|
-| `classify` (one label) | a label key; `"none"` when the question has `"none": true` |
-| `verify` | `{claim key: verdict}`, or a list in the order of the claims; `supported` / `contradicted` / `not_stated` (`binary: true`: `supported` / `not_supported`, or `true` / `false`); `null` = not labelled |
-| `extract` | the field values, nested as in the schema; `null` = not stated in the document; a field left out is not labelled |
 
 Send the requests exactly as in production: the same `option_keys` and language of the state. The simple
 items of `basal-run` and `basal-bench` (`{"state", "question", "options", "type", "gold": <index>}`) are accepted
@@ -142,11 +132,11 @@ The shipped files were fitted with the same steps:
    decisions that share groups but whose errors do not go together: 1,000 documents × 10 fields with independent
    errors at 0.3% certified a 1% target in 69% of 200 runs with the estimated *ρ*, and in none now. Certifying such a
    task takes more labelled documents, not more claims per document. The report gives `design_effect` and, for
-   information, the estimated `icc` per type and task (`icc_use`: reported only, not used by the bound).
+   information, the estimated `icc` per type (`icc_use`: reported only, not used by the bound).
    **Certificates on grouped data therefore assume that the errors within a group are fully correlated.** If the
    errors of your decisions are independent within a group, give them groups of their own: leave out a `group` that
    joins several lines, and give each question of a line its own `group` (by default the questions of a line share
-   its group, its `id` or its line number). The fields of one extract question always share their question's group.
+   its group, its `id` or its line number).
    A decision with a group of its own can also fall on the other side of the FIT / CERT split from the rest of its
    document.
    Each certificate is one test of one question type at one target error: its 95% holds for that type and target,
@@ -174,7 +164,7 @@ The shipped files were fitted with the same steps:
      should use a format-2 model.
 4. CERT, not used for fitting, reports coverage, error and the same bound at that threshold, next to the shipped
    threshold on the same decisions. When CERT refutes a threshold (its errors at that threshold put the one-sided 95%
-   *lower* bound of the error above the target) the threshold is withdrawn: the type (or task) has none at that target,
+   *lower* bound of the error above the target) the threshold is withdrawn: the type has none at that target,
    `"refuted"` keeps the FIT threshold and the reason names CERT's errors. A threshold that holds is refuted at most
    5% of the time, since CERT took no part in the fit.
 5. The gates. They are measured, not fitted.
@@ -217,8 +207,7 @@ the shipped temperature. The warning names such a type, and `--keep-shipped TYPE
   kept in a GGUF or MLX file. A file that says neither is kept, with a warning.
 
 The kept threshold is certified on the data the shipped file was fitted on, not on yours: read its CERT line before
-relying on it. Label more decisions of the type to fit it on your own data instead. With task questions only (no
-decision questions), the compared file's decision calibration is kept whole anyway, so the option changes nothing.
+relying on it. Label more decisions of the type to fit it on your own data instead.
 
 The thresholds hold for the mix of question types and prompts you calibrated on. The leave-one-family-out ECE shows
 how well one temperature carries over to a kind of decision it was not fitted on, such as a new question in
@@ -302,53 +291,22 @@ the temperatures: to calibrate the labels themselves, ask each one as a `noul` q
 basal-omni-1.0-mini (`--mode eager`, bf16, one option order) on
 [LocalLLaMA/typed-decisions](https://huggingface.co/datasets/LocalLLaMA/typed-decisions) (Apache-2.0: synthetic
 decisions over JSON records in four workflows, gold labels from a teacher model), a domain the model was not trained or
-calibrated on. Calibrated on the train split (3,958 labelled decisions in 800 requests, plus 596 `classify` and 1,600
-`verify` task decisions), measured on the CERT part of the test split (172 choice, 184 yes/no and 237 score decisions),
-engine 2.2, 16 Oct 2026:
+calibrated on. Calibrated on the train split (3,958 labelled decisions in 800 requests), measured on the CERT part of
+the test split (172 choice, 184 yes/no and 237 score decisions), engine 2.2, 16 Oct 2026:
 
 | on the test split | shipped `CALIBRATION.json` | fitted on the train split |
 |---|---|---|
 | ECE, choice / yes-no / score | 0.268 / 0.106 / 0.104 | **0.083 / 0.073 / 0.052** |
 | `max_error: 0.01`: automated, and its error | 12.6%, **8.0% wrong** | 0% (nothing certifiable) |
 | `max_error: 0.05`: automated, and its error | 54.3%, **21.4% wrong** | 3.7%, 0.0% wrong |
-| `verify` claims at `max_error: 0.01` | no task threshold | 54.8% automated, 0 wrong (bound 1.1%) |
 
 The shipped file's certificate holds on our calibration data, not on this domain: here its 1% setting would automate one
 decision in eight at 8% error. Fitted on the user's labels, the temperatures rise (choice 1.14 → 2.52, yes / no 1.21 →
 2.03, score 1.41 → 1.78: the model is overconfident on these records), the calibration error falls by type (choice 0.268
 → 0.083, about 3.2 times; score 0.104 → 0.052, half; yes / no 0.106 → 0.073, about 30% lower), and the thresholds
 certify only what the model gets right here (accuracy 0.57 / 0.80 / 0.67, against noisy teacher labels): almost nothing
-is automated, which is the right answer for a model this inaccurate on this data. On `verify`, where it is 95% accurate,
-the 1% threshold fitted on the train split automates over half of the test claims (54.8%) with none wrong; the one-sided
-95% bound on its error is 1.1%. A hosted decision API offers no such step: its confidence is what it is on your data.
-
-## Tasks: classify, verify, extract
-
-A task answer reports `automated[max_error]` only with a threshold certified for that task (`task_thresholds` in the
-calibration file): the thresholds of the decision types do not hold on new label sets. `basal-calibrate` fits them
-from labelled task questions, one threshold per task and target, by the same bound as the decision types (step 3
-above): every `classify` answer, every `verify` claim and every `extract` field is one decision, split into FIT and
-CERT by group. The table:
-
-```
-task          n   FIT  CERT  accuracy   max_error  threshold  automated   error   bound   (automated share, error and bound on CERT)
-classify    ...
-```
-
-- The thresholds are certified on the task answers **as served with the new file's temperatures**, so task questions
-  need the engine in process (`--model`, `--mode`, ...; not `--url`). The task requests run after the decision fit,
-  with its temperatures.
-- A file with **task questions only** keeps the decision calibration of the file it compares with (temperatures,
-  thresholds, `multi`) and adds the task thresholds. It also keeps that file's thresholds of other tasks, which hold
-  because the temperatures are unchanged; the report then measures that file's task thresholds on your CERT decisions,
-  next to the fitted ones.
-- A file with **multi questions only** (no `choice`, `noul` or `score` question) fits the label sets and keeps the
-  compared file's temperatures and its thresholds whole, task thresholds included, as with task questions only: no
-  temperature is refitted, so they still hold.
-- A file that refits the temperatures (decision questions in the input) leaves out the compared file's thresholds of
-  tasks without labelled questions, and warns: they were certified with other temperatures.
-- Not certified: `compress` (no `automated` flag), multi-label `classify` (it reports `set_confidence`), arrays of enum
-  values in `extract`. An `extract` number that does not parse reports `automated: false`.
+is automated, which is the right answer for a model this inaccurate on this data. A hosted decision API offers no such
+step: its confidence is what it is on your data.
 
 ## Which model a file belongs to
 
@@ -365,8 +323,8 @@ does not hold, nor from a cache without symlinks (Windows without developer mode
 
 `basal-serve --calibration FILE` compares them with the served model: on another model, or on another revision with
 other model files, it warns at start-up, reports `"calibration_warning"` in `GET /v1/models` and keeps the file for
-its temperatures only, as a file of other option orders: its thresholds, task thresholds, conformal levels and fitted
-fallback thresholds are not applied (`max_error` defers, tasks report `automated: null`, answer sets hold every
+its temperatures only, as a file of other option orders: its thresholds, conformal levels and fitted
+fallback thresholds are not applied (`max_error` defers, answer sets hold every
 option) and every answer is marked `"calibration": "unvalidated"`; with `--strict-calibration` it refuses to start.
 When both are Hugging Face snapshots (a revision on each side) the whole repository ID is compared, so `OrgA/basal-x`
 is not `OrgB/basal-x`. When a side has no revision (a local folder), the files decide: `basal-calibrate` records
@@ -384,8 +342,7 @@ on a local folder, basal-serve warns at start-up that it is matched by the folde
 The files that ship in a model's directory are not checked. `basal-calibrate` applies the same rule to the file it
 compares with (`--calibration`, or the one a `--save-rows` run compared with, for `--from-rows`): fitted on another
 model, on a revision with other model files or with another adapter, it keeps its temperatures for the types with too
-few decisions, and its thresholds and task thresholds are neither compared nor kept (a run with task questions only
-no longer copies them into the new file). With `--url` and no `--model`, the compared file is still checked against
+few decisions, and its thresholds are neither compared nor kept. With `--url` and no `--model`, the compared file is still checked against
 the server's reported `model_content` / `model_weights` (or `revision` / `model_files`) and `adapter`.
 
 With `--url` and `--model` (a repository ID), `fitted_on.revision` and `fitted_on.model_files` are the ones the server
@@ -429,10 +386,10 @@ with that `max_error` then defer every decision (the defer action, the `refused`
 `"max_error": "no certified threshold for this type at this max_error"`), and `basal-calibrate` warns about it. With fewer than 200
 decisions it warns that the bounds are loose.
 
-`basal-calibrate` checks this before it runs the model (2.3.1). For each question type and task and each target, it
+`basal-calibrate` checks this before it runs the model (2.3.1). For each question type and each target, it
 counts the FIT decisions in your file. If they could not meet the bound even if all of them were accepted and correct,
-it says so on stderr and again at the end of the run, for example "verify: max_error 0.01 needs >= 299 accepted FIT
-decisions without an error (...); this file gives 192 FIT decisions of 275; label about 153 more verify claims".
+it says so on stderr and again at the end of the run, for example "noul: max_error 0.01 needs >= 299 accepted FIT
+decisions without an error (...); this file gives 192 FIT decisions of 275; label about 153 more noul decisions".
 
 A threshold certified on FIT is written even when its CERT decisions are too few to confirm it. 2.3.1 then says so,
 in the report and on stderr: "noul at max_error 0.01: certified on FIT; CERT has 150 accepted, 1 error, upper bound
@@ -486,11 +443,10 @@ informational pooled `thresholds[<target>].confidence`) plus
 `fp8`, `vllm`, ...; serve it with that engine, or ship it as `CALIBRATION.<engine>.json`: basal-serve applies only the
 temperatures of a `--calibration` file whose `engine` is another one, marks its answers unvalidated, and
 `--strict-calibration` refuses it) and `fitted_on` (file,
-number of decisions and requests, FIT / CERT sizes, date, model, its revision and model files, engine; with task
-questions the task decisions per task). It also has `gates` (`ece_lofo`, `automated_at`, `ece_reference`), from
-labelled `multi` questions `multi`, and from task questions `task_thresholds` (what basal-serve applies) and
-`task_gates` (their FIT and CERT figures). A file fitted on task questions only says where its decision calibration
-comes from in `decision_calibration`. For a prompt-format-2 model it is
+number of decisions and requests, FIT / CERT sizes, date, model, its revision and model files, engine). It also has
+`gates` (`ece_lofo`, `automated_at`, `ece_reference`) and, from labelled `multi` questions, `multi`. Legacy
+`task_thresholds` and `task_gates` keys in older shipped calibration files are safely ignored on load. For a
+prompt-format-2 model it is
 calibration file 2: `"prompt": 2` and `temperature_per_bucket` (the table then has one row per bucket under `choice`);
 for a format-1 model it says `"prompt": 1`. basal-serve refuses a file fitted for another prompt format than the
 model's (a file 1 written before 2.8 does not say its format, and is read as one of the model's), and basal-calibrate
@@ -511,9 +467,6 @@ choice    ...
 automated on CERT   per-type thresholds   error   pooled (not applied)   compared file, as served
 max_error 0.01      ...
 max_error 0.05      ...
-
-task          n   FIT  CERT  accuracy   max_error  threshold  automated   error   bound
-classify  ...
 ```
 
 "compared file, as served" is the share of your CERT decisions the compared file (the shipped one by default, or

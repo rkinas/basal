@@ -18,64 +18,26 @@ CERT_G = [f"g{i}" for i in range(600) if calibrate.is_cert(f"g{i}")]
 
 # -- R5-CAL-01: calibrate.py & docs/CALIBRATION.md -------------------------------------------------------------------
 
-def test_media_excluded_from_task_thresholds_and_multi_fallback(tmp_path):
-    """Media task and multi requests must carry media=True and never certify text-only task or multi thresholds."""
-    p = tmp_path / "media_tasks_multi.jsonl"
+def test_media_excluded_from_multi_fallback(tmp_path):
+    """Media multi requests must carry media=True and never certify text-only multi fallback thresholds."""
+    p = tmp_path / "media_multi.jsonl"
     lines = [
         {"state": "text only", "questions": {
-            "cls": {"type": "classify", "labels": {"a": "A", "b": "B"}, "gold": "a"},
             "m": {"type": "multi", "instructions": "Tags?", "fallback": "other",
                   "criteria": {"x": "X", "other": "Other"}, "gold": ["x"]},
         }},
         {"state": "", "media": [{"type": "image", "data": "AA"}], "questions": {
-            "cls": {"type": "classify", "labels": {"a": "A", "b": "B"}, "gold": "a"},
             "m": {"type": "multi", "instructions": "Tags?", "fallback": "other",
                   "criteria": {"x": "X", "other": "Other"}, "gold": ["x"]},
         }},
         {"state": "", "images": ["AA"], "questions": {
-            "cls": {"type": "classify", "labels": {"a": "A", "b": "B"}, "gold": "a"},
+            "m": {"type": "multi", "instructions": "Tags?", "fallback": "other",
+                  "criteria": {"x": "X", "other": "Other"}, "gold": ["x"]},
         }},
     ]
     p.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
-    _, decisions, _, units = calibrate.read(p)
-    assert [bool(u.get("media")) for u in units] == [False, True, True]
-    assert [bool(d.get("media")) for d in decisions] == [False, True]
-
-    # task_rows preserves media flag from task units
-    responses = [{"answers": {"cls": {"label": "a", "confidence": 0.99}}} for _ in range(3)]
-    trows, failed = calibrate.task_rows(units, responses)
-    assert not failed
-    assert [bool(r.get("media")) for r in trows] == [False, True, True]
-
-    # Media-only task rows must not certify task_thresholds or produce task_gates
-    media_trows = (
-        [dict(task="classify", group=FIT_G[i], c=0.99, ok=True, media=True) for i in range(100)]
-        + [dict(task="classify", group=CERT_G[i], c=0.99, ok=True, media=True) for i in range(30)]
-    )
-    t_thr, t_rep = calibrate.fit_tasks(media_trows, [0.05])
-    assert t_thr == {} and t_rep == {}
-
-    # finish() with media-only task units must not certify task thresholds and must count media_decisions
-    fake_units = [
-        dict(line=i + 1, req=i, name="cls", task="classify", part=None, gold="a", group=g, media=True)
-        for i, g in enumerate(FIT_G[:80] + CERT_G[:25])
-    ]
-    fake_resps = [{"answers": {"cls": {"label": "a", "confidence": 0.99}}} for _ in fake_units]
-    out_path = tmp_path / "CAL_task_media.json"
-    args = argparse.Namespace(
-        input=str(p), out=str(out_path), save_rows=None, report_only=False, strict=False,
-        min_family=30, calibration=None, model="stub", adapter=None, layout="canonical",
-    )
-    ctx = argparse.Namespace(
-        baseline={}, base_file=None, base_why=None, fmt=1, kind="eager", quant=None, preset=None,
-        llama_graph=False, mlx_metal=False, model="stub", engine="eager", revision=None, files=None,
-        content=None, weights=None, adapter=None, orders=1, mode="eager",
-    )
-    fitted = dict(rows=[], cal={"prompt": 1, "temperature_per_prim": {}, "thresholds": {}}, report=None, requests=0)
-    calibrate.finish(args, ctx, fitted, [0.05], [], 0, fake_units, len(fake_units), fake_resps)
-    cal_written = json.loads(out_path.read_text(encoding="utf-8"))
-    assert "task_thresholds" not in cal_written and "task_gates" not in cal_written
-    assert cal_written["fitted_on"]["media_decisions"] == len(fake_units)
+    _, decisions = calibrate.read(p)
+    assert [bool(d.get("media")) for d in decisions] == [False, True, True]
 
     # Media-only multi rows must not fit multi fallback_threshold and must be counted in media_decisions
     sid = label_set_id(["x", "other"], ["X", "Other"], "other")
@@ -139,7 +101,7 @@ def test_typed_multi_fallback_and_exclusive_canonicalized(tmp_path):
         "tags": {"type": "multi", "instructions": "Pick", "criteria": [1, 2, 3], "fallback": 3, "gold": [3]}
     }}
     p.write_text(json.dumps(rec) + "\n", encoding="utf-8")
-    _, decisions, _, _ = calibrate.read(p)
+    _, decisions = calibrate.read(p)
     d = decisions[0]
     assert d["keys"] == ["1", "2", "3"]
     assert d["set"]["fallback"] == "3"
@@ -190,7 +152,7 @@ def test_implicit_group_collision_avoids_explicit_line_n(tmp_path):
         {"state": "S3", "group": "line 1", "questions": {"a": q}},    # explicit "line 1"
     ]
     p.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
-    _, decisions, _, _ = calibrate.read(p)
+    _, decisions = calibrate.read(p)
     g_line1_a, g_line1_b, g_line2, g_line3 = [d["group"] for d in decisions]
     assert g_line1_a == g_line1_b
     assert g_line1_a not in {g_line2, g_line3}

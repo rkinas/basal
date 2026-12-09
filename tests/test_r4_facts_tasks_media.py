@@ -1,5 +1,4 @@
-"""Regression tests for sets, tasks, evidence, media, navigation and PDF defects."""
-import asyncio
+"""Regression tests for sets, evidence, media, navigation and PDF defects."""
 import json
 import subprocess
 import sys
@@ -9,63 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from basal import evidence, media, navcut, navigate, navtree, pdf, sets, tasks
-from tests.test_server import FakeServer
-
-
-# --------------------------------------------------------------------------------------------------- R4-REQ-04: tasks
-
-@pytest.mark.parametrize("spec", [
-    [{"name": "a", "rubric": "first"}, {"name": "a", "rubric": "second"}],
-    ["a", "b", "a"],
-])
-def test_r4_req_04_duplicate_labels_in_list_refused(spec):
-    with pytest.raises(ValueError, match="duplicate label"):
-        tasks._labels(spec, "q")
-
-
-@pytest.mark.parametrize("text, lang, want", [
-    ("1 234.500", "pl", 1234.5),
-    ("1 234,500", "en", 1234.5),
-    ("1'234.500", "pl", 1234.5),
-    ("1\u2019234,500", "en", 1234.5),
-    ("1\u00a0234.500", "pl", 1234.5),
-])
-def test_r4_req_04_parse_number_space_and_apostrophe_thousands(text, lang, want):
-    assert tasks.parse_number(text, lang=lang) == want
-
-
-def test_r4_req_04_classify_multi_label_wires_constraints_and_none():
-    body, _ = tasks.expand({"state": "Ticket.", "questions": {
-        "c": {"type": "classify", "labels": ["a", "b", "g"], "multi_label": True,
-              "exclusive": ["g"], "fallback": "b", "fallback_threshold": 0.3}}})
-    spec = body["questions"]["c::labels"]
-    assert spec["exclusive"] == ["g"] and spec["fallback"] == "b" and spec["fallback_threshold"] == 0.3
-
-    body2, _ = tasks.expand({"state": "Ticket.", "questions": {
-        "c": {"type": "classify", "labels": ["a", "b"], "multi_label": True, "none": True}}})
-    spec2 = body2["questions"]["c::labels"]
-    assert "none" in spec2["criteria"] and spec2["fallback"] == "none"
-
-    with pytest.raises(ValueError):
-        tasks.expand({"state": "Ticket.", "questions": {
-            "c": {"type": "classify", "labels": ["a", "b"], "multi_label": True, "exclusive": ["missing"]}}})
-    with pytest.raises(ValueError):
-        tasks.expand({"state": "Ticket.", "questions": {
-            "c": {"type": "classify", "labels": ["a", "b"], "multi_label": True, "fallback_threshold": 0.3}}})
-    with pytest.raises(ValueError):
-        tasks.expand({"state": "Ticket.", "questions": {
-            "c": {"type": "classify", "labels": ["a", "b"], "multi_label": True, "none": True, "fallback": "a"}}})
-
-    # End-to-end through FakeServer: exclusive singleton beats lower normal labels
-    def probs(prompt, ids):
-        s = "".join(map(chr, prompt))
-        p = 0.8 if "„g”" in s or '"g"' in s else 0.3
-        return [p, 1 - p] if "A. Yes" in s else [1 - p, p]
-    out = asyncio.run(FakeServer(probs)._run({"state": "General question.", "questions": {
-        "c": {"type": "classify", "labels": ["a", "b", "g"], "multi_label": True, "exclusive": ["g"]}}}))
-    ans = out["answers"]["c"]
-    assert ans["labels"] == ["g"] and ans["constraints_applied"]["chosen"] == "exclusive"
+from basal import evidence, media, navcut, navigate, navtree, pdf, sets
 
 
 # ---------------------------------------------------------------------------------------------------- R4-REQ-05: sets

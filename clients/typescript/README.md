@@ -3,7 +3,7 @@
 A client for `basal-serve`'s `POST /v1/systemone` ([docs/API.md](https://github.com/rkinas/basal/blob/main/docs/API.md)),
 with types for every question type and answer. It covers less than the Python client (basal-sdk, `clients/python`):
 `choice()`, `yesNo()` and `score()` ask one question, `decide()` and `request()` ask any (`multi`, `act`, `tool`,
-`rank` and the task types included), `preset()`, `guard()` and `route()` ask the ready question sets, and `models()`,
+`rank` included), `preset()`, `guard()` and `route()` ask the ready question sets, and `models()`,
 `capabilities()` and `health()` read the server. The Python client's other helpers (a method for each other question
 type, `decision()`, a client-wide `lang` and the agent-framework adapters) are not in it.
 

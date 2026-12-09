@@ -2,8 +2,6 @@
 docs, docstrings, type declarations and packaging say must match what the code does. Each test reads the text the
 finding names and, where the code decides what is true, checks the code first: a fix may change either side."""
 import ast
-import asyncio
-import io
 import json
 import os
 import re
@@ -265,52 +263,6 @@ def test_mk_l64__python_capabilities_docstring_names_every_field_the_server_retu
     doc = Basal.capabilities.__doc__
     missing = [k for k in _capability_keys() if f'"{k}"' not in doc]
     assert not missing, missing
-
-
-# -- MK-L65: request_sha256 of a task request ---------------------------------------------------------------------------
-
-def test_mk_l65__request_sha256_of_a_task_request_is_what_the_docs_say():
-    """SERVING.md: `request_sha256` is the sha256 of the request's state and questions. For a task question the
-    server logs the hash of the body it expanded the task into, not of what was sent. Either the logged hash is the
-    sent request's, or the docs say a task request is keyed by its expanded decisions."""
-    from basal.server import Server
-    from tests.test_server import FakeServer
-    srv = FakeServer([0.6, 0.4])
-    srv.log = io.StringIO()
-    sent = {"state": "Order 1240 arrived damaged.", "questions": {
-        "t": {"type": "classify", "instructions": "What is it about?", "labels": {"a": "Damage", "b": "Billing"}}}}
-    asyncio.run(srv._run(json.loads(json.dumps(sent))))
-    lines = [json.loads(x) for x in srv.log.getvalue().splitlines() if x.strip()]
-    assert len(lines) == 1, lines
-    if lines[0]["request_sha256"] == Server.request_sha256(sent):
-        return
-    doc = text("docs/SERVING.md")
-    start = doc.index("`--log-decisions file.jsonl`")
-    bullet = doc[start:doc.index("\n- `", start)]
-    said = [s for s in sentences(bullet) if "request_sha256" in s and re.search(r"\btask", s)
-            and re.search(r"expand|decisions it is answered|as answered|not of the request|not what", s)]
-    assert said, "the logged request_sha256 of a task request is not the sent request's, and SERVING.md does not say so"
-
-
-# -- MK-L66: basal-finetune and task questions --------------------------------------------------------------------------
-
-def test_mk_l66__task_questions_are_counted_as_skipped_or_the_docstring_does_not_say_so(tmp_path):
-    """basal-finetune's docstring: "multi questions and task types are skipped (counted)". A line holding only task
-    questions is in neither the training nor the held-out part, and appears in no count."""
-    from basal import finetune
-    lines = [{"state": f"Ticket {i}: the parcel arrived damaged.", "group": f"g{i}", "questions": {
-        "q": {"type": "choice", "instructions": "What next?", "criteria": {"r": "Refund", "w": "Wait"}, "gold": "r"}}}
-        for i in range(6)]
-    lines += [{"state": f"Ticket {i}: I was charged twice.", "group": f"t{i}", "questions": {
-        "t": {"type": "classify", "instructions": "Topic?", "labels": {"d": "Damage", "b": "Billing"}, "gold": "b"}}}
-        for i in range(6, 9)]
-    path = tmp_path / "labelled.jsonl"
-    path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
-    train, held, skipped = finetune.split(path, holdout=0.0, seed=0)
-    counted = sum(v for k, v in skipped.items() if k != "multi")
-    doc = flat(module_doc("basal/finetune.py"))
-    claim = [s for s in sentences(doc) if re.search(r"task", s) and "(counted)" in s]
-    assert counted >= 3 or not claim, (skipped, claim)
 
 
 # -- MK-L67: MLX Metal docstrings and the paths serving takes -----------------------------------------------------------

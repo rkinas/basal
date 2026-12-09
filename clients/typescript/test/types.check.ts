@@ -205,8 +205,16 @@ async function check(b: Basal) {
 
   // @ts-expect-error a choice question needs criteria
   await b.decide("s", { q: { type: "choice", instructions: "?" } });
-  // @ts-expect-error an unknown question type is not accepted by name (task types have their own list)
+  // @ts-expect-error an unknown question type is not accepted by name
   await b.decide("s", { q: { instructions: "?" } });
+  // @ts-expect-error removed experimental task types are not accepted
+  await b.decide("s", { q: { type: "classify", labels: ["a", "b"] } });
+  // @ts-expect-error removed experimental task types are not accepted
+  await b.decide("s", { q: { type: "verify", claims: ["x"] } });
+  // @ts-expect-error removed experimental task types are not accepted
+  await b.decide("s", { q: { type: "compress", instructions: "?" } });
+  // @ts-expect-error removed experimental task types are not accepted
+  await b.decide("s", { q: { type: "extract", schema: {} } });
 }
 void check;
 

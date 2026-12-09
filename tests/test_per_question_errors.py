@@ -201,18 +201,6 @@ def test_the_per_question_checks_read_the_whole_state_a_fixed_number_of_times(mo
     assert counts[0] == counts[1], counts
 
 
-def test_a_task_question_is_still_checked_over_the_state():
-    """A task question reads the state's text (compress splits it), so its check keeps the state: over a blank state
-    it fails as that state makes it fail (over an empty one it would say that compress needs a text state)."""
-    qs = {"team": CHOICE, "x": BAD["unknown_type"], "short": {"type": "compress", "instructions": "Keep the facts."}}
-    body = {"state": "   ", "questions": qs}
-    today = post(server(), dict(body, questions={"team": CHOICE, "short": qs["short"]}))
-    assert today.status_code == 422 and today.json()["error"] == "question 'short': the state has no text to compress"
-    got = answers_of(post(server(), dict(body, errors="per_question")))
-    assert got["short"] == {"error": today.json()["error"], "code": "INVALID_REQUEST"}
-    assert got["x"]["code"] == "INVALID_REQUEST" and got["team"]["type"] == "choice"
-
-
 def _each(srv, body):
     """srv.respond(body) with FakeServer's stand-in worker on the text queue."""
     async def go():

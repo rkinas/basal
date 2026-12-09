@@ -32,10 +32,8 @@ Per request, on a `--think auto` server:
   `answer_set` under the second readout's calibration (without one it abstains, and the set is every option); every
   answer carries `"meta": {"think": {"used", "tokens"}}`;
 - `ask_if` reads the answers after thinking, so a question is skipped (or not) by the answer the request gets;
-- `multi` questions, tool sets, tasks, `rank` questions, requests with images or audio (the second readout reads text
-  only) and requests whose state was truncated never think; an `extract` text field's span decision (its second round
-  of decisions) follows the request's `think`: with `"think": "off"` it is not read again (3.0; before, it followed the
-  server's `--think`);
+- `multi` questions, tool sets, `rank` questions, requests with images or audio (the second readout reads text
+  only) and requests whose state was truncated never think;
 - the second readout reads the canonical prompt layout, as its thinking weights and `CALIBRATION.think.json` were
   made, also when the first readout uses another one (`--layout` or the model's `basal.json`); basal-serve says so at
   start-up.

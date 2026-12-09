@@ -41,7 +41,7 @@ from pathlib import Path
 
 import torch
 
-from . import derive
+from . import derive, readout
 from .cli import non_negative
 from .agree import QUESTIONS, build, compare, decisions, orders, own_questions  # noqa: F401 (shared with basal-agree)
 from .engine import ATTN, GraphBackend, resolve
@@ -57,21 +57,32 @@ def reference(be, toks, ids):
     if getattr(be, "gemma", None) is not None:
         return reference_gemma(be, toks, ids)
     h = be.model.model(input_ids=torch.tensor([toks], device=be.dev), use_cache=False).last_hidden_state[0, -1]
-    lp = torch.log_softmax(be.model.lm_head(h).float(), -1)
+    cfg = getattr(be.model, "config", None)
+    tc = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+    z = readout.scaled(be.model.lm_head(h).float(), *readout.logit_scales_of(cfg))
+    softcap = getattr(be, "softcap", None)
+    if softcap is None:
+        softcap = getattr(tc, "final_logit_softcapping", None)
+    if softcap:
+        z = readout.capped(z, softcap)
+    lp = torch.log_softmax(z, -1)
     return torch.softmax(lp[ids], -1).tolist()
 
 
 @torch.no_grad()
 def reference_gemma(be, toks, ids):
     """Gemma 4 (basal-omni): the transformers forward of the decoder on SDPA's math kernel, as --mode eager runs it, and
-    the code logits as eager reads them (fp32 from the head's input, the final logit softcap in fp32; a softmax over
-    the code rows equals the softmax over the codes of the full log-softmax)."""
+    the code logits as eager reads them (fp32 from the head's input, output logit scaling and the final logit softcap
+    in fp32; a softmax over the code rows equals the softmax over the codes of the full log-softmax)."""
     from torch.nn.attention import SDPBackend, sdpa_kernel
     with sdpa_kernel([SDPBackend.MATH]):
         h = be.gemma.lm(input_ids=torch.tensor([toks], device=be.dev), use_cache=False).last_hidden_state[0, -1]
     z = h.float() @ be.model.lm_head.weight[ids].float().T
+    if getattr(be.model.lm_head, "bias", None) is not None:
+        z = z + be.model.lm_head.bias[ids].float()
+    z = readout.scaled(z, *readout.logit_scales_of(getattr(be.model, "config", None)))
     if be.softcap:
-        z = torch.tanh(z / be.softcap) * be.softcap
+        z = readout.capped(z, be.softcap)
     return torch.softmax(z, -1).tolist()
 
 

@@ -105,13 +105,20 @@ def test_evidence_that_cannot_be_given_is_refused_before_the_run(q, said):
     assert r.status_code == 422 and said in r.json()["error"] and srv.backend.calls == 0
 
 
-def test_task_questions_count_their_branches_before_the_run():
+def test_multi_questions_count_their_branches_before_the_run():
     srv = srv_with(max_branches=4)
-    claims = [f"claim {i}" for i in range(5)]  # verify: one question per claim
-    r = post(srv, {"state": "x", "questions": {"v": {"type": "verify", "claims": claims}}})
+    labels = {f"l{i}": f"label {i}" for i in range(5)}  # multi: one branch per label
+    r = post(srv, {"state": "x", "questions": {"m": {"type": "multi", "instructions": "Which?", "criteria": labels}}})
     assert r.status_code == 422 and "--max-branches 4" in r.json()["error"] and srv.backend.calls == 0
-    r = post(srv, {"state": "x", "questions": {"v": {"type": "verify", "claims": claims[:4]}}})
+    r = post(srv, {"state": "x", "questions": {"m": {"type": "multi", "instructions": "Which?",
+                                                     "criteria": dict(list(labels.items())[:4])}}})
     assert r.status_code == 200 and srv.backend.calls > 0
+
+
+def test_removed_task_type_is_refused_before_the_run():
+    srv = srv_with()
+    r = post(srv, {"state": "x", "questions": {"v": {"type": "verify", "claims": ["a"]}}})
+    assert r.status_code == 422 and "removed" in r.json()["error"] and srv.backend.calls == 0
 
 
 def test_a_rank_request_with_an_invalid_question_runs_nothing():

@@ -241,9 +241,8 @@ print(round(a["score"], 2), a["probabilities"])          # expected level 0-3 an
 print(b.yes_no(state, "Czy problem dotyczy płatności kartą?")["noul"])   # P(yes)
 ```
 
-Every question and task type has a method (`choice`, `yes_no`, `score`, `multi`, `act`, `tool`, `classify`, `verify`,
-`compress`, `extract`); `decide` asks several questions over one state in one request, and `AsyncBasal` has the same
-methods for asyncio:
+Every question type has a method (`choice`, `yes_no`, `score`, `multi`, `act`, `tool`, `rank`); `decide` asks
+several questions over one state in one request, and `AsyncBasal` has the same methods for asyncio:
 
 ```python
 import asyncio
@@ -603,9 +602,9 @@ basal-serve --model Remek/basal-2.0-4.5B --port 8000   # --mode tpu is the defau
 ### CPU
 
 `basal-serve --model Remek/basal-2.0-mini --mode eager --device cpu` runs everywhere, for tests and low volumes.
-Requests with several questions or option orders over one state (tasks, `--orders 2`) run faster with
+Requests with several questions or option orders over one state (`multi`, `--orders 2`) run faster with
 `--mode mps --device cpu`: the packed engine computes the state once, where `eager` computes it once per prompt
-(basal-2.0-mini, `--dtype float32`, a 6-core Zen 2: 838 s -> 88 s on three task requests, 75 of 75 top answers the
+(basal-2.0-mini, `--dtype float32`, a 6-core Zen 2: 838 s -> 88 s on three multi-question requests, 75 of 75 top answers the
 same; single questions take as long as in `eager`).
 
 ### Images and audio: basal-omni (experimental)

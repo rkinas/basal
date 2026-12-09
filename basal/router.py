@@ -349,7 +349,7 @@ def _script(ch):
 
 
 def top_probability(answer):
-    """The top probability of an answer (its option probabilities), None for answers without one (multi, tasks)."""
+    """The top probability of an answer (its option probabilities), None for answers without one (multi)."""
     p = answer.get("probabilities") if isinstance(answer, dict) else None
     if not isinstance(answer, dict) or answer.get("type") == "multi" or answer.get("multi") \
             or not isinstance(p, dict) or not p:
@@ -358,17 +358,16 @@ def top_probability(answer):
 
 
 BLENDS = ("choice", "noul", "score")
-PLAIN = ("coverage", "max_error", "evidence", "multi")  # question fields whose answers are not blended
 CERTIFIED = ("abstain", "max_error", "answer_set", "coverage", "coverage_note", "calibration")  # one model's calibration
 
 
 def _is_plain_question(question):
-    """Whether a question has no active coverage, max_error, evidence, or multi fields (matching basal-serve)."""
+    """Whether a question has no active coverage, max_error, evidence, or tool multi fields (matching basal-serve)."""
     return (isinstance(question, dict)
             and question.get("coverage") is None
             and question.get("max_error") is None
             and not question.get("evidence")
-            and not question.get("multi"))
+            and not (question.get("type") == "tool" and question.get("multi")))
 
 
 def blendable(question, answer):
@@ -1414,8 +1413,10 @@ class Router:
         usage = resp.setdefault("usage", {})
         if isinstance(usage, dict):
             if err_map or isinstance(usage.get("errors"), list):
+                pos = {k: i for i, k in enumerate(qs)}
                 seen_err = [eq for eq in err_map
                             if eq not in skipped_set and (eq not in answers or failed(answers.get(eq)))]
+                seen_err.sort(key=lambda n: pos.get(n, len(pos)))
                 if seen_err:
                     usage["errors"] = seen_err
                 else:
@@ -1554,6 +1555,7 @@ class Router:
                 continue
         per_q = req.get("errors") == "per_question"
         traces = traces_of(resp)
+        pos = {k: i for i, k in enumerate(qs)}
         for q in want:
             a = answers[q]
             a_err = isinstance(a, dict) and "error" in a and not blendable(qs[q], a)
@@ -1595,8 +1597,10 @@ class Router:
                     usage = resp.setdefault("usage", {})
                     if isinstance(usage, dict):
                         errs = usage.setdefault("errors", [])
-                        if isinstance(errs, list) and q not in errs:
-                            errs.append(q)
+                        if isinstance(errs, list):
+                            if q not in errs:
+                                errs.append(q)
+                            errs[:] = sorted(dict.fromkeys(errs), key=lambda n: pos.get(n, len(pos)))
                     if traces is not None:
                         traces[q] = chosen_trace if isinstance(chosen_trace, dict) else {
                             "candidates": None, "probabilities": None, "chosen": None, "threshold": None,
@@ -1615,7 +1619,8 @@ class Router:
             if a_err:
                 usage = resp.get("usage")
                 if isinstance(usage, dict) and isinstance(usage.get("errors"), list):
-                    usage["errors"] = [e for e in usage["errors"] if e != q]
+                    usage["errors"] = sorted(dict.fromkeys(e for e in usage["errors"] if e != q),
+                                             key=lambda n: pos.get(n, len(pos)))
                     if not usage["errors"]:
                         usage.pop("errors", None)
             if traces is not None:

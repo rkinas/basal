@@ -50,23 +50,13 @@ def test_per_level_kish_deff_uses_accepted_set_not_all_fit():
     # Whole-FIT deff is huge (>100), so top 100 gets crushed if whole-FIT deff is used
     assert calibrate.design_effect_of(groups) > 100
     assert calibrate.threshold(cs, 0.05, groups=groups) == 0.99
-    # Also through per_type_thresholds and fit_tasks
-    rows = [dict(prim="noul", p=[c, 1 - c] if ok else [1 - c, c], gold=0 if ok else 0, group=g, family="f",
-                 keys=["true", "false"])
-            for (c, ok), g in zip(cs, groups)]
-    # Fix rows so top_cs are correct (gold=0, p=[0.99, 0.01]) and tail_cs are wrong (gold=1, p=[0.55, 0.45])
+    # Also through per_type_thresholds
     rows = ([dict(prim="noul", p=[0.99, 0.01], gold=0, group=g, family="f", keys=["true", "false"]) for g in top_g]
             + [dict(prim="noul", p=[0.55, 0.45], gold=1, group=g, family="f", keys=["true", "false"]) for g in tail_g]
             + [dict(prim="noul", p=[0.99, 0.01], gold=0, group=CERT_G[i], family="f", keys=["true", "false"])
                for i in range(60)])
     cal, _ = calibrate.fit(rows, {"temperature_per_prim": {"noul": 1.0}}, [0.05], min_per_type=10 ** 9, min_blend=0)
     assert cal["thresholds"]["0.05"]["per_type"]["noul"]["confidence"] is not None
-
-    task_rows = ([dict(task="verify", group=g, c=0.99, ok=True) for g in top_g]
-                 + [dict(task="verify", group=g, c=0.55, ok=False) for g in tail_g]
-                 + [dict(task="verify", group=CERT_G[i], c=0.99, ok=True) for i in range(60)])
-    t_thr, _ = calibrate.fit_tasks(task_rows, [0.05])
-    assert t_thr["verify"]["0.05"] == 0.99
 
 
 def test_per_level_kish_deff_is_monotone_in_errors():
@@ -140,7 +130,7 @@ def test_sample_size_discounts_by_fit_design_effect():
     """600 FIT decisions in 60 groups (deff 10 -> worth 60 independent): cannot certify 1% (needs 299) or even 5% if
     worth < 59."""
     decisions = [dict(prim="noul", group=FIT_G[i // 10]) for i in range(500)]  # 50 FIT groups x 10 = 500 -> worth 50
-    warns = calibrate.sample_size(decisions, [], [0.05])
+    warns = calibrate.sample_size(decisions, [0.05])
     assert len(warns) == 1 and "deff 10.00" in warns[0] and "worth 50 independent" in warns[0]
 
 
@@ -168,9 +158,9 @@ def test_chained_floor_preserves_original_source():
     assert entries["0.1"]["floored_from"] == "0.01"
 
 
-def test_kept_whole_multi_only_preserves_conformal_gates_untouched_multi_and_refit_tasks(tmp_path):
-    """A multi-only fit/refit keeps baseline's thresholds, conformal, gates, untouched multi label sets, and
-    task_thresholds."""
+def test_kept_whole_multi_only_preserves_conformal_gates_untouched_multi_and_omits_legacy_tasks(tmp_path):
+    """A multi-only fit/refit keeps baseline's thresholds, conformal, gates, and untouched multi label sets,
+    while cleanly loading and omitting legacy task_thresholds."""
     base = {
         "prompt": 1,
         "temperature_per_prim": {"choice": 1.3, "noul": 1.2, "score": 1.1},
@@ -192,7 +182,7 @@ def test_kept_whole_multi_only_preserves_conformal_gates_untouched_multi_and_ref
     assert cal["gates"] == base["gates"]
     assert "existing_set" in cal["multi"] and "new_set" in cal["multi"]
 
-    # Also through --from-rows refit() preserving task_thresholds
+    # Also through --from-rows refit(): legacy task_thresholds is loaded cleanly and omitted from the new output
     base_path = tmp_path / "base.json"
     base_path.write_text(json.dumps(base), encoding="utf-8")
     head = dict(basal_calibrate_rows=1, fmt=1, kind="eager", quant=None, model="stub", engine="eager",
@@ -202,7 +192,7 @@ def test_kept_whole_multi_only_preserves_conformal_gates_untouched_multi_and_ref
     out_path = tmp_path / "out.json"
     calibrate.main([str(rows_path), "--from-rows", "--out", str(out_path), "--targets", "0.05", "--min-per-set", "10"])
     refit_cal = json.loads(out_path.read_text(encoding="utf-8"))
-    assert refit_cal["task_thresholds"] == base["task_thresholds"]
+    assert "task_thresholds" not in refit_cal and "task_gates" not in refit_cal
     assert refit_cal["conformal"] == base["conformal"]
     assert refit_cal["gates"] == base["gates"]
     assert "existing_set" in refit_cal["multi"] and "new_set" in refit_cal["multi"]
@@ -236,7 +226,7 @@ def test_media_decisions_fit_temperatures_only_not_thresholds_or_conformal(tmp_p
                       "questions": {"q": {"type": "noul", "instructions": "?", "gold": "yes"}}}) + "\n",
         encoding="utf-8",
     )
-    _, decisions, _, _ = calibrate.read(p)
+    _, decisions = calibrate.read(p)
     assert [bool(d.get("media")) for d in decisions] == [False, True, True]
 
     # refit records fitted_on.media_decisions
@@ -260,7 +250,7 @@ def test_canonical_json_keys_match_in_process_and_over_http(tmp_path):
         {"state": "s3", "questions": {"q": {"type": "choice", "instructions": "?", "criteria": [None, "x"], "gold": None}}},
     ]
     p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
-    _, decisions, _, _ = calibrate.read(p)
+    _, decisions = calibrate.read(p)
     assert [d["keys"] for d in decisions] == [["1", "2"], ["true", "false"], ["null", "x"]]
     assert [d["gold"] for d in decisions] == [0, 0, 0]
 

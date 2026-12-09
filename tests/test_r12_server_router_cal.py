@@ -27,7 +27,7 @@ from basal import (
 )
 from basal.prompt import FORMATS, PREFILL, RequestError
 from tests.test_decision_rules_signature import Kept
-from tests.test_http_dual_shapes import DUAL, gemma as make_dual_gemma
+from tests.test_http_dual_shapes import DUAL
 from tests.test_http_status import AppServer
 from tests.test_reread import BODY as REREAD_BODY, server as make_reread_server
 from tests.test_server import FakeServer
@@ -84,81 +84,6 @@ def _make_app_server(probs=None, fmt=2):
     srv.orders = 1
     srv.tok = _CodeTok()
     return srv
-
-
-# -- 1. Multi-round extract under --dual-reading auto -----------------------------------------------------------------
-
-
-def test_extract_second_round_keeps_first_round_dual_mode_and_calibrates(tmp_path):
-    """Under --dual-reading auto, an extract task whose Round 1 uses prefix/header layout must keep
-    prefix/header layout and cal_prefix in Round 2 (even when Round 2 has 1 span question), so
-    basal-calibrate does not fail with mixed layouts and basal-serve does not mix calibrations."""
-    md = make_dual_gemma(SimpleNamespace(mktemp=lambda n: (tmp_path / n).mkdir() or (tmp_path / n)), "dual_g", DUAL)
-
-    # 1a. Live basal-calibrate on a 1-line extract JSONL with 1 boolean + 1 string field
-    p = tmp_path / "extract.jsonl"
-    p.write_text(
-        json.dumps({
-            "state": "Customer: Alice Smith\nUrgent: yes",
-            "questions": {
-                "inv": {
-                    "type": "extract",
-                    "schema": {
-                        "type": "object",
-                        "properties": {
-                            "urgent": {"type": "boolean"},
-                            "customer": {"type": "string"},
-                        },
-                    },
-                    "gold": {"urgent": True, "customer": "Alice Smith"},
-                }
-            },
-        }) + "\n",
-        encoding="utf-8",
-    )
-    out = tmp_path / "cal.json"
-    calibrate.main([str(p), "--model", str(md), "--mode", "eager", "--device", "cpu", "--out", str(out)])
-    cal = json.loads(out.read_text(encoding="utf-8"))
-    assert cal["fitted_on"]["layout"] == "header"
-
-    # 1b. Direct Server.decide verifies Round 1 and Round 2 both use prefix/header layout
-    srv = server_mod.Server(server_mod.parser().parse_args([
-        "--mode", "eager", "--device", "cpu", "--model", str(md), "--no-calibration",
-    ]))
-    seen_rounds = []
-    orig_prepare = srv.prepare
-
-    def spy_prepare(qs, media=False, forced_mode=None):
-        orig_prepare(qs, media, forced_mode=forced_mode)
-        seen_rounds.append((len(qs), [q.get("mode") for q in qs], [q.get("layout") for q in qs]))
-
-    srv.prepare = spy_prepare
-
-    async def run():
-        worker = asyncio.get_running_loop().create_task(srv.worker())
-        try:
-            return await srv.decide({
-                "state": "Customer: Alice Smith\nUrgent: yes",
-                "questions": {
-                    "inv": {
-                        "type": "extract",
-                        "schema": {
-                            "type": "object",
-                            "properties": {
-                                "urgent": {"type": "boolean"},
-                                "customer": {"type": "string"},
-                            },
-                        },
-                    }
-                },
-            })
-        finally:
-            worker.cancel()
-
-    asyncio.run(run())
-    assert len(seen_rounds) >= 1
-    assert all(m == "prefix" for _, modes, _ in seen_rounds for m in modes)
-    assert all(lay == "header" for _, _, lays in seen_rounds for lay in lays)
 
 
 def test_prepare_forced_mode_propagates_across_truncation_and_single_round_two_way():
@@ -1004,9 +929,8 @@ def test_huge_int_gate_value_does_not_overflow_and_is_isolated_per_question():
         assert "error" in ans["bad"] and ans["bad"]["code"] == "INVALID_REQUEST"
 
 
-def test_truncation_propagated_in_mixed_rank_and_extract_and_longest_prompt_across_passes():
-    """Mixed rank preserves ordinary sub-response usage.truncated; extract preserves Round 2 truncation
-    (and largest dropped_tokens when both rounds truncate); longest_prompt_tokens takes max across passes."""
+def test_truncation_propagated_in_mixed_rank_and_longest_prompt_across_passes():
+    """Mixed rank preserves ordinary sub-response usage.truncated; longest_prompt_tokens takes max across passes."""
     # 8a. Mixed rank + truncating ordinary question
     srv_rank = _make_app_server()
     srv_rank.context = (1100, "test context")
@@ -1033,56 +957,6 @@ def test_truncation_propagated_in_mixed_rank_and_extract_and_longest_prompt_acro
         assert r_mixed.status_code == 200, r_mixed.text
         mixed_trunc = r_mixed.json()["usage"].get("truncated")
         assert mixed_trunc == plain_trunc
-
-    # 8b. Extract Round 2 truncation + longest_prompt_tokens across Round 1 and Round 2
-    srv_ex = _make_app_server()
-    be_ex = srv_ex.backend
-    srv_ex.overflow = "truncate"
-    ext_state = " ".join(f"color{i}" for i in range(120))
-    # First run without context limit to measure Round 1 vs Round 2 prompt lengths
-    with TestClient(server_mod.http_app(srv_ex, "eager")) as client:
-        out_unlim = client.post("/v1/systemone", json={
-            "state": ext_state,
-            "lang": "en",
-            "questions": {"x": {"type": "extract", "schema": {"type": "string"}}},
-        }).json()
-        assert len(be_ex.lengths) == 2
-        assert max(be_ex.lengths) > min(be_ex.lengths)
-        assert out_unlim["usage"]["longest_prompt_tokens"] == max(be_ex.lengths)
-
-        # Now set context between Round 1 length and Round 2 length so ONLY Round 2 truncates
-        r1_len, r2_len = be_ex.lengths[0], be_ex.lengths[1]
-        srv_ex.context = (r2_len - 100, "test context")
-        assert r1_len < srv_ex.context[0] < r2_len
-        out_r2_trunc = client.post("/v1/systemone", json={
-            "state": ext_state,
-            "lang": "en",
-            "questions": {"x": {"type": "extract", "schema": {"type": "string"}}},
-        }).json()
-        assert out_r2_trunc["usage"].get("truncated") is not None
-        assert out_r2_trunc["usage"]["truncated"]["dropped_tokens"] > 0
-
-        # When BOTH Round 1 and Round 2 truncate, preserve the largest dropped_tokens
-        both_state = "red blue\n" + ("pad " * 400)
-        srv_ex.context = None
-        be_ex.lengths.clear()
-        client.post("/v1/systemone", json={
-            "state": both_state,
-            "lang": "en",
-            "questions": {"x": {"type": "extract", "schema": {"type": "string"}}},
-        })
-        assert len(be_ex.lengths) == 2
-        b_r1, b_r2 = be_ex.lengths[0], be_ex.lengths[1]
-        srv_ex.context = (min(b_r1, b_r2) - 100, "test context")
-        r_both = client.post("/v1/systemone", json={
-            "state": both_state,
-            "lang": "en",
-            "questions": {"x": {"type": "extract", "schema": {"type": "string"}}},
-        })
-        assert r_both.status_code == 200, r_both.text
-        out_both_trunc = r_both.json()
-        assert out_both_trunc["usage"].get("truncated") is not None
-        assert out_both_trunc["usage"]["truncated"]["dropped_tokens"] >= max(b_r1, b_r2) - srv_ex.context[0]
 
     # 8c. --reread updates longest_prompt_tokens to include the longer state_twice reread pass
     srv_rr = make_reread_server(reread=0.8)
@@ -1296,28 +1170,7 @@ def test_decision_rules_docs_and_comments_match_full_file_sha256():
 
 
 def test_trace_handles_huge_and_nonfinite_max_error_without_overflow():
-    """trace.one and trace.trace must not raise OverflowError on huge integer or non-finite max_error
-    (including live HTTP requests with trace=True)."""
-    srv = _make_app_server(probs=[0.8, 0.2])
-    with TestClient(server_mod.http_app(srv, "eager")) as client:
-        r = client.post(
-            "/v1/systemone",
-            content=json.dumps({
-                "state": "Doc",
-                "trace": True,
-                "questions": {
-                    "c": {
-                        "type": "compress",
-                        "max_error": 10**309,
-                    }
-                },
-            }),
-            headers={"content-type": "application/json"},
-        )
-        assert r.status_code == 200, r.text
-        tr = r.json()["trace"]["c"]
-        assert tr["action"] == "answer" and tr["threshold"] is None
-
+    """trace.one and trace.trace must not raise OverflowError on huge integer or non-finite max_error."""
     # Direct trace.one with huge int / inf / nan max_error on choice and act
     ans_choice = {"type": "choice", "choice": "a", "probabilities": {"a": 0.8, "b": 0.2}, "confidence": 0.8}
     for bad_me in (10**309, float("inf"), float("-inf"), float("nan")):
@@ -2226,71 +2079,6 @@ def test_adapter_owned_prefix_calibration_validation_and_base_fallback(tmp_path,
     assert srv_broken_canon.cal_mismatch and "other@000000000000" in srv_broken_canon.cal_mismatch
     assert "other@000000000000" in (server_mod.calibration_warning_of(srv_broken_canon) or "")
     assert not server_mod.models_entry(srv_broken_canon, "eager").get("certified")
-
-
-# -- 20. Multi-round extract Round 2 second_order_branches, reread_branches, and media_tokens --------------------------
-
-
-def test_extract_second_round_accumulates_second_order_reread_and_media_tokens():
-    """Round 2 of multi-round extract accumulates second_order_branches, reread_branches (keeping both
-    keys omitted when unconfigured), and usage.media.media_tokens without doubling image/audio counts."""
-    from tests.test_media import MediaServer, png
-
-    extract_body = {
-        "state": "Customer: Alice Smith\nOrder: 42",
-        "lang": "en",
-        "questions": {
-            "inv": {
-                "type": "extract",
-                "schema": {"type": "object", "properties": {"customer": {"type": "string"}}},
-            }
-        },
-    }
-
-    # 20a. Plain server (orders=1, reread=None): keys remain absent across multi-round extract
-    plain_srv = FakeServer([0.9, 0.05, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0])
-    plain_srv.fmt, plain_srv.max_options, plain_srv.orders = 2, 255, 1
-    out_plain = asyncio.run(plain_srv._run(extract_body))
-    assert out_plain["usage"]["branches"] == 2
-    assert "second_order_branches" not in out_plain["usage"]
-    assert "reread_branches" not in out_plain["usage"]
-
-    # 20b. Server with orders="auto" and reread=0.99: Round 1 + Round 2 both accumulate
-    auto_srv = FakeServer(lambda _prompt, ids: [1 / len(ids)] * len(ids), soam=True)
-    auto_srv.fmt, auto_srv.max_options, auto_srv.layout = 2, 255, "canonical"
-    auto_srv.orders = "auto"
-    auto_srv.tau, auto_srv.band = 0.99, (0.05, 0.95)
-    auto_srv.reread, auto_srv.reread_combine, auto_srv.reread_max = 0.99, "mean", 2048
-    out_auto = asyncio.run(auto_srv._run(extract_body))
-    assert out_auto["usage"]["branches"] == 2
-    assert out_auto["usage"]["second_order_branches"] == 2
-    assert out_auto["usage"]["reread_branches"] == 2
-
-    # 20c. Media multi-round extract: media_tokens summed across Round 1 and Round 2, images/audio counts unchanged
-    media_srv = MediaServer([0.85, 0.15])
-
-    def _uniformish_media(msgs, ids, images, audio, soft, max_tokens=None):
-        res = []
-        for code_list in ids:
-            n = len(code_list)
-            probs = [0.6] + [0.4 / max(1, n - 1)] * (n - 1) if n > 1 else [1.0]
-            res.append((probs, 120, 280))
-        return res
-
-    media_srv.backend.run_media = _uniformish_media
-    out_media = asyncio.run(media_srv._run({
-        **extract_body,
-        "media": [{"type": "image", "data": png()}],
-        "detail": "high",
-    }))
-    assert out_media["usage"]["branches"] == 2
-    assert out_media["usage"]["input_tokens"] == 240
-    assert out_media["usage"]["media"] == {
-        "images": 1,
-        "audio": 0,
-        "media_tokens": 560,
-        "detail": "high",
-    }
 
 
 # -- 21. Upfront --think-url #fragment rejection with credential redaction --------------------------------------------

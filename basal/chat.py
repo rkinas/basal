@@ -32,8 +32,14 @@ from .decisions import DecisionsError
 # The item's text runs to the end of the line, and lists() strips its trailing whitespace. A lazy match followed by
 # \s*$ rescanned the rest of the line from every character (quadratic in a long run of spaces).
 ITEM = re.compile(r"^\s*(?:\[(\d{1,3})\]|\(?(\d{1,3})\s*[.):\-–]|(\d{1,3})\s*=)\s*(\S.*)$")
-NONE_WORDS = (r"(?<!\w)(?:none|nothing|neither|others?|not\s+(?:listed|any)|no\s+\w+\s+(?:fits?|applies|matches)"
-              r"|żaden|żadn(?:a|e|y|ej|ego|ych|ym|ą)|nic|brak(?:u)?|inn(?:a|e|y|i|ej|ego|ych|ym|ą))(?!\w)")
+NONE_ALTS = (
+    r"none", r"nothing", r"neither", r"others?",
+    r"not\s+(?:listed|any|(?:find|see|match)\s+any)",
+    r"no\s+\w+\s+(?:fits?|applies|matches)",
+    r"żaden", r"żadn(?:a|e|y|ej|ego|ych|ym|ą)", r"nic", r"brak(?:u)?",
+    r"inn(?:a|e|y|i|ej|ego|ych|ym|ą)",
+)
+NONE_WORDS = r"(?<!\w)(?:" + "|".join(NONE_ALTS) + r")(?!\w)"
 # (whole words: "other" is no part of "mother", "inn" of "beginning"; the Polish words by their forms, so "brake" and
 # "Innovation" are not read as "brak" or "inne")
 ZERO_NUM = r"(?<![\w.,])0(?![\w,]|\.\d)"  # a 0 on its own (not 0.5, 0,5, 10 or 01)
@@ -41,9 +47,50 @@ ZERO = re.compile(ZERO_NUM + r".{0,48}" + NONE_WORDS + "|" + NONE_WORDS + r".{0,
 # said_zero finds what ZERO finds from these: each 0, and each place a "none" word can match with its end (every
 # alternative of NONE_WORDS on its own: its end at a word boundary is the only one it can have)
 ZEROS = re.compile(ZERO_NUM, re.I)
-NONE_AT = [re.compile(r"(?=(?<!\w)(" + alt + r")(?!\w))", re.I) for alt in (
-    r"none", r"nothing", r"neither", r"others?", r"not\s+(?:listed|any)", r"no\s+\w+\s+(?:fits?|applies|matches)",
-    r"żaden", r"żadn(?:a|e|y|ej|ego|ych|ym|ą)", r"nic", r"brak(?:u)?", r"inn(?:a|e|y|i|ej|ego|ych|ym|ą)")]
+NONE_AT = [re.compile(r"(?=(?<!\w)(" + alt + r")(?!\w))", re.I) for alt in NONE_ALTS]
+# Clause boundaries that do not split common abbreviations (e.g., i.e., np., tzn., tj., etc., ex.)
+CLAUSE_BREAK = re.compile(r"(?<!\w)(?:[a-z]\.[a-z]|np|tzn|tj|etc|ex)\.,?|([,.;:!?\n])", re.I)
+_ACTION_VERBS = (
+    r"answer\w*|reply\w*|repli\w*|respond\w*|return\w*|output\w*|use|used|using|"
+    r"pick\w*|choos\w*|select\w*|giv\w*|emit\w*|say\w*|writ\w*|enter\w*|send\w*|"
+    r"provid\w*|produc\w*|print\w*|report\w*|typ(?:e|ing|ed)|"
+    r"odpowiadaj\w*|odpowiadać|odpowiadani\w*|odpowiedz\w*|odpowiedź\w*|odpowiedzieć|"
+    r"zwracaj\w*|zwracać|zwróć\w*|zwrócić|używaj\w*|używać|użyj\w*|użyć|"
+    r"wybieraj\w*|wybierać|wybierz\w*|wybrać|podawaj\w*|podawać|podaj\w*|podać|"
+    r"wpisuj\w*|wpisywać|wpisz\w*|wpisać|pisz\w*|pisać|wysyłaj\w*|wysyłać|wyślij\w*"
+)
+_ZERO_FILLER = (
+    r"(?:(?:[a-z]\.[a-z]|np|tzn|tj|etc|ex)\.,?|"
+    r"with|as|the|a|an|option|number|digit|value|code|label|category|choice|"
+    r"jako|cyfr\w*|liczb\w*|opcj\w*|wartoś\w*|kod\w*|numer\w*)"
+)
+ZERO_PRE_NEG = re.compile(
+    r"(?<!\w)(?:"
+    # Negator + optional short adverb + answer/action verb + short filler directly before 0
+    r"(?:don['’]?t|do\s+not|mustn['’]?t|must\s+not|can['’]?t|cannot|"
+    r"shouldn['’]?t|should\s+not|won['’]?t|will\s+not|may\s+not|"
+    r"never|not|no\s+longer|nie(?:\s+(?:wolno|należy))?|nigdy(?:\s+nie)?)"
+    r"(?:\s+(?:ever|just|simply|directly|only|also|even|be))?"
+    r"\s+(?:" + _ACTION_VERBS + r")(?:\s+[\"'«„(\[`]*" + _ZERO_FILLER + r"){0,4}"
+    # Explicit prohibitive word + up to 4 non-condition tokens directly before 0
+    r"|(?:never|forbid\w*|prohibit\w*|avoid\w*|disallow\w*|nigdy|zabroni\w*|unikaj\w*|nie\s+wolno|nie\s+należy)"
+    r"(?:\s+[\"'«„(\[`]*(?!(?:if|when|unless|jeśli|jeżeli|gdy|gdyby)\b)"
+    r"(?:(?:[a-z]\.[a-z]|np|tzn|tj|etc|ex)\.,?|\w+(?:['’-]\w+)*)){0,4}"
+    # Direct "not 0" / "not option 0" / "nie 0"
+    r"|(?:not|nie)(?:\s+[\"'«„(\[`]*" + _ZERO_FILLER + r"){0,3}"
+    r")\s+[\"'«„(\[`]*$",
+    re.I,
+)
+ZERO_POST_NEG = re.compile(
+    r"^[\"'»”)\]`]*[ \t]*(?:"
+    r"(?:is|are|should|must|can|will|may)[ \t]+"
+    r"(?:not|never|no[ \t]+longer|(?:(?:strictly|completely|explicitly)[ \t]+)?(?:forbidden|prohibited|disallowed|invalid))\b"
+    r"|(?:isn|aren|shouldn|mustn|can|won)['’]t\b|cannot\b"
+    r"|nie[ \t]+(?:jest|może|wolno|należy)\b"
+    r"|jest[ \t]+(?:zabroni\w*|niedozwol\w*|nieprawid\w*|nieważn\w*)(?!\w)"
+    r")",
+    re.I,
+)
 QUESTION = {"en": "Which numbered option fits the text?", "pl": "Która z ponumerowanych opcji pasuje do tekstu?"}
 NONE = {"en": "None of the options", "pl": "Żadna z opcji"}
 REFUSED = {"stream": "streaming is not supported: send \"stream\": false",
@@ -170,25 +217,38 @@ def to_systemone(body, max_options=255):
 
 
 def said_zero(text):
-    """Whether ZERO matches somewhere in text: a 0 on its own, then up to 48 characters of its line, then a "none"
-    word, or the word first and the 0 after it. Found from every 0 and every place a word can match (with bisection),
-    which is what the regex finds: its search held the event loop for about a second per MiB of "0 0 0 ...", a table
-    of zeros (each 0 tried a word at each of the 49 places after it)."""
+    """Whether ZERO matches somewhere in text without a negation scoped tightly around the 0 (immediately before or
+    immediately after 0 in the same clause): a 0 on its own, then up to 48 characters of its line, then a "none" word,
+    or the word first and the 0 after it. Found from every 0 and every place a word can match (with bisection), which
+    keeps the search linear even on a huge table of zeros."""
     zeros = [m.start() for m in ZEROS.finditer(text)]
     if not zeros:
         return False
     words = sorted({m.span(1) for r in NONE_AT for m in r.finditer(text)})
+    if not words:
+        return False
     breaks = [m.start() for m in re.finditer("\n", text)]
 
     def one_line(a, b):  # (no line break in text[a:b]: "." does not match one)
         i = bisect.bisect_left(breaks, a)
         return i == len(breaks) or breaks[i] >= b
+
+    def negated(z):  # negation tightly scoped around z in the same clause (pre-0 or post-0)
+        seg = text[max(0, z - 96):z]
+        cstart = 0
+        for m in CLAUSE_BREAK.finditer(seg):
+            if m.group(1) is not None:
+                cstart = m.end(1)
+        if ZERO_PRE_NEG.search(seg[cstart:]):
+            return True
+        return ZERO_POST_NEG.match(text[z + 1:z + 65]) is not None
+
     for s, e in words:
         j = bisect.bisect_right(zeros, s - 1) - 1  # (the last 0 before the word: the shortest gap)
-        if j >= 0 and zeros[j] >= s - 49 and one_line(zeros[j] + 1, s):
+        if j >= 0 and zeros[j] >= s - 49 and one_line(zeros[j] + 1, s) and not negated(zeros[j]):
             return True
         j = bisect.bisect_left(zeros, e)  # (the first 0 after it)
-        if j < len(zeros) and zeros[j] <= e + 48 and one_line(e, zeros[j]):
+        if j < len(zeros) and zeros[j] <= e + 48 and one_line(e, zeros[j]) and not negated(zeros[j]):
             return True
     return False
 

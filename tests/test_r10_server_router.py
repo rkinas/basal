@@ -31,7 +31,7 @@ from tests.test_long_lane import LONG, SHORT, lane_server, serving
 from tests.test_rank import INSTR as RANK_INSTR
 from tests.test_router import FB, LLM, MID, SMALL, _choice
 from tests.test_server import FakeServer
-from tests.test_think_requests import EXTRACT, Q as THINK_Q, STATE as THINK_STATE, Probe, Spans
+from tests.test_think_requests import Probe
 from tests.test_trace import Backend as TraceBackend, post as trace_post
 
 
@@ -1158,43 +1158,6 @@ def test_think_routed_uses_prefix_calibration_for_prefix_questions():
     srv.cal, srv.cal_prefix = srv.cal_prefix, srv.cal
     assert srv.routed(q_canon, ans, "auto") is False
     assert srv.routed(q_prefix, ans, "auto") is True
-
-
-# -- 10. Extraction accumulates inner reasoning tokens & think_questions ----------------------------------------------
-
-
-def test_extract_accumulates_inner_think_tokens_and_think_questions():
-    class CountedSpans(Spans):
-        async def think_one(self, q):
-            self.thought.append(q["name"])
-            n = len(q["options"])
-            toks = 7 if "::" in q["name"] else 5
-            return ([0.9] + [0.1 / (n - 1)] * (n - 1), "note", toks, 0), None
-
-    # Extract-only request: inner span reasoning tokens & think_questions preserved in outer usage
-    s1 = CountedSpans("auto")
-    out1 = asyncio.run(s1._run({"state": THINK_STATE, "questions": EXTRACT}))
-    assert s1.thought == ["x::s::seller"]
-    assert out1["usage"]["output_tokens"] == 7
-    assert out1["usage"]["think_questions"] == 1
-
-    # Extract + outer plain question: BOTH inner and outer reasoning tokens & think_questions summed
-    s2 = CountedSpans("auto")
-    out2 = asyncio.run(s2._run({
-        "state": THINK_STATE,
-        "think": "force",
-        "questions": {**EXTRACT, "q": THINK_Q},
-    }))
-    assert set(s2.thought) == {"x::s::seller", "q"}
-    assert out2["usage"]["output_tokens"] == 12
-    assert out2["usage"]["think_questions"] == 2
-
-    # Non-think server keeps output_tokens=0 and omits think_questions
-    s3 = CountedSpans("off")
-    out3 = asyncio.run(s3._run({"state": THINK_STATE, "questions": EXTRACT}))
-    assert s3.thought == []
-    assert out3["usage"]["output_tokens"] == 0
-    assert "think_questions" not in out3["usage"]
 
 
 # -- 11. Decision trace fitted-rule reason & string max_error on act --------------------------------------------------

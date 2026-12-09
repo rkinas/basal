@@ -118,19 +118,12 @@ changes known from 2.8.1, including those made after 7afc3bf:
   where one shared context is slower (1.4x the time at 17,700 tokens, 6x at 84,000). Each candidate of such a list is
   judged beside the 49 others of its request instead of all of them; the final choice still reads the shortlist
   together. Shorter lists, and `basal-navigate`'s final stage below that size, are read as before.
-- **`"think": "off"` holds for an `extract` field's span decision** (servers started with `--think auto`,
-  experimental): that second round followed the server's `--think`. Only requests with `"think": "off"` and an
-  `extract` text field change.
 - **Concurrent long requests under `--long-lane auto`** are answered by the main lane's graphs, the path a single
   client gets ([the long lane](#the-long-lane)): their answers move in the last digits, closer to the one-client
   answers. Requests alone on the server are unchanged.
 - **basal-omni on a Mac's GPU** (`--mode eager` and `mps` on Apple Silicon): requests in flight together are no longer
   batched into one engine call, so each is answered as it is alone, byte for byte; batching moved some of them by up
   to 0.013. A request alone is unchanged, and the MLX engine (the default on Apple Silicon) batches as before.
-- **`--mode ollama` answers `extract` text and list fields over documents of more than 19 lines**, which were refused
-  with HTTP 422. A value can change where a line's candidate spans are now capped at 19. Other engines are unchanged.
-- **An `extract` request's `early_exit` holds for its second round too** (`--mode fast-exit`): only `extract`
-  requests with `early_exit` and a text or list field change.
 
 ## Dual models
 
@@ -142,7 +135,7 @@ changes known from 2.8.1, including those made after 7afc3bf:
   `--dual-reading two-way` or `prefix` reads every request that way, and a request with images or audio is read
   two-way. An evaluation that compares runs pins the reading it measured.
 - **Calibration files:** the prefix reading takes its own file when the model ships one,
-  `CALIBRATION[.<engine>].header.json` (its temperatures and its certified, fallback and task thresholds), chosen by
+  `CALIBRATION[.<engine>].header.json` (its temperatures and its certified and fallback thresholds), chosen by
   the main file's rules (the file of the served `--orders` when the model ships one; under `--adapter` the adapter's
   own file first, the base model's for its temperatures only), else the main file serves both readings. The ready
   line at start names the calibration file; how basal-serve picks one: [FORMATS](FORMATS.md#calibration-files).
@@ -197,7 +190,6 @@ that has its beginning cached).
 - `"trace": true`: per question, the candidates, probabilities, threshold, action and the reason; the answers are the
   same bytes as without it.
 - `multipart/form-data` on `/v1/systemone` and `/v1/basal`: images and audio as file parts instead of base64.
-- `extract` list fields (experimental): the lines of an invoice or an order, read with decisions, never generated.
 
 ## Clients
 
@@ -223,9 +215,14 @@ Both clients (Python `basal-sdk`, TypeScript `basal-client`):
 
 - Tool outputs carry `null` where 2.8 wrote `NaN` or `Infinity`, and their files are written whole or not at all; a
   bad JSONL line names its file, line and column.
-- The decision log (`--log-decisions`) has one line per request, also for `extract`, and every line gains
+- The decision log (`--log-decisions`) has one line per request, and every line gains
   `request_id`, `id`, `group`, `serving` and, per question, `review_p`. The file is created 0600, and an existing one
   is made 0600.
+- **Removed in 3.0.5 — experimental task types (`classify`, `verify`, `compress`, `extract`):** the experimental
+  server-side task types (`basal/tasks.py`) and their SDK helpers were removed in 3.0.5 to keep the inference engine
+  simpler and cleaner. Requests with those types return HTTP `422`, legacy `task_thresholds` and `task_gates` in
+  shipped calibration files continue to load cleanly (and are ignored), and applications should compose core primitives
+  (`choice`, `noul`, `score`, `act`, `multi`, `tool`, `rank`) directly.
 - basal-serve refuses a model without a chat template at start-up, where it used to answer every request with HTTP 500.
 - `GET /health` answers 503 "stalled" while an engine call is stalled ([limits](#limits-and-checks)).
 

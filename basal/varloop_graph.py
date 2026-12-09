@@ -1846,23 +1846,28 @@ class VarLoopGemma4Graph:
             if self.rt_cfg.auto_mode != "off":
                 meta = _read_u1a16_meta(mdir)
                 if meta is not None:
-                    u1_from_meta = {int(x) for x in meta.get("u1_layers", ())}
+                    raw_u1 = meta.get("u1_layers")
+                    if raw_u1 is not None:
+                        if not isinstance(raw_u1, list) or not all(
+                            isinstance(x, int) and not isinstance(x, bool) for x in raw_u1
+                        ):
+                            raise ValueError(
+                                f"{mdir / 'u1a16_gauge_meta.json'}: u1_layers must be a list of integers, "
+                                f"got {raw_u1!r}"
+                            )
+                        u1_from_meta = set(raw_u1)
+                    else:
+                        u1_from_meta = set()
                     if u1_from_meta:
-                        if u1_from_meta == _OUTER17:
-                            spec = "outer17"
-                        elif u1_from_meta == _SLIDING37:
-                            spec = "sliding37"
-                        else:
-                            spec = ",".join(str(x) for x in sorted(u1_from_meta))
+                        spec = ",".join(str(x) for x in sorted(u1_from_meta))
         if spec is None:
             if not pack_emb:
                 return None
-            spec = "none"
             u1_set = set()
-        elif spec == "outer17":
-            u1_set = _OUTER17
-        elif spec == "sliding37":
-            u1_set = _SLIDING37
+        elif spec.lower() == "outer17":
+            u1_set = set(_OUTER17)
+        elif spec.lower() == "sliding37":
+            u1_set = set(_SLIDING37)
         else:
             try:
                 u1_set = {int(x) for x in spec.split(",") if x.strip()}
@@ -1873,6 +1878,16 @@ class VarLoopGemma4Graph:
             where = "VARLOOP_U1_A16_LAYERS" if env_spec is not None else str(mdir / "u1a16_gauge_meta.json")
             raise ValueError(f"{where}: W4A16 layers {bad} are not layers of this model (0..{len(self.layers) - 1}); "
                              "name layers it has, or set VARLOOP_U1_A16_LAYERS=off to serve them unpacked")
+        if not u1_set:
+            if not pack_emb:
+                return None
+            spec = "none"
+        elif u1_set == _OUTER17:
+            spec = "outer17"
+        elif u1_set == _SLIDING37:
+            spec = "sliding37"
+        else:
+            spec = ",".join(str(x) for x in sorted(u1_set))
         dev = self.lm.norm.weight.device
         r_mat = u1a.get_had16_3_matrix(dev, torch.float32)
 

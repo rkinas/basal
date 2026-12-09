@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 
 from basal import calibrate
-from basal.calibrate import (ALPHA, accepted_needed, cp_upper, fit, fit_tasks, fit_temperature, levels,
+from basal.calibrate import (ALPHA, accepted_needed, cp_upper, fit, fit_temperature, levels,
                              no_threshold_reason, per_type_thresholds, served, threshold)
 
 
@@ -159,10 +159,3 @@ def test_choice_thresholds_are_certified_on_the_served_confidences():
     assert ten["confidence"] is None                                     # the wrong ones first at T = 10
     assert fit(rows, {}, [0.05], min_per_type=10 ** 9, min_blend=0)[0]["thresholds"]["0.05"]["per_type"]["choice"][
         "confidence"] == one["confidence"]
-
-
-def test_fit_tasks_uses_the_same_test():
-    conf = np.linspace(0.999, 0.5, 2000).tolist()
-    rows = [dict(task="verify", group=f"g{i}", c=c, ok=i not in (10, 20)) for i, c in enumerate(conf)]
-    thr, rep = fit_tasks(rows, [0.05])
-    assert thr == {} and "first level tested" in rep["verify"]["targets"]["0.05"]["reason"]

@@ -42,6 +42,8 @@ def test_plain_question_accepts_unset_optional_fields_and_rejects_active_or_inva
         {"evidence": None},
         {"multi": False},
         {"multi": None},
+        {"multi": True},
+        {"multi": 1},
         {"coverage": None, "max_error": None, "evidence": False, "multi": False},
     ):
         q = {**base, **extra}
@@ -59,14 +61,19 @@ def test_plain_question_accepts_unset_optional_fields_and_rejects_active_or_inva
         {"max_error": False},
         {"evidence": True},
         {"evidence": "yes"},
-        {"multi": True},
-        {"multi": 1},
     ):
         q = {**base, **extra}
         assert router_mod._is_plain_question(q) is False, extra
         assert router_mod.blendable(q, ans) is False, extra
         assert router_mod._blendable_question(q) is False, extra
         assert router_mod.fallback_options(q, ans) is None, extra
+
+    # multi applies only to tool questions (matching basal-serve)
+    tool_q = {"type": "tool", "tools": [{"name": "a"}, {"name": "b"}]}
+    assert router_mod._is_plain_question({**tool_q, "multi": False}) is True
+    assert router_mod._is_plain_question({**tool_q, "multi": None}) is True
+    assert router_mod._is_plain_question({**tool_q, "multi": True}) is False
+    assert router_mod._is_plain_question({**tool_q, "multi": 1}) is False
 
     # decision_rule: null and type: null are rejected by basal-serve (422), so they stay non-blendable
     assert router_mod._blendable_question({**base, "decision_rule": None}) is False

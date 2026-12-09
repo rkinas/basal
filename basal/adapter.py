@@ -321,14 +321,43 @@ def _remove_orphans(tmp=None):
         os.close(fd)
 
 
-def _weight_names(ad, md):
-    """{canonical key: (safetensors file, tensor name)} of the adapter's modules in checkpoint md; refused when a module
-    is missing or found twice."""
+def _shard_files(md):
+    """Safetensors weight files of checkpoint `md` as sorted relative Paths: when `model.safetensors.index.json`
+    exists, the unique shard paths from its `weight_map` (validated to stay inside `md`, rejecting absolute paths,
+    drives/roots, or `..` components); otherwise non-stale top-level `*.safetensors` files."""
+    from .interpolate import outside
+    md = Path(md)
+    index = md / "model.safetensors.index.json"
+    if index.exists():
+        try:
+            data = json.loads(index.read_text(encoding="utf-8"))
+            wmap = data["weight_map"]
+            if not isinstance(wmap, dict) or not wmap:
+                raise ValueError("weight_map must be a non-empty object")
+        except (OSError, UnicodeError, ValueError, KeyError, TypeError) as e:
+            raise SystemExit(f"{index}: invalid safetensors index ({e})") from None
+        rels, seen = [], set()
+        for v in wmap.values():
+            if not isinstance(v, str) or not v or outside(v):
+                raise SystemExit(f"{index}: shard path {v!r} is outside the model folder")
+            rel = Path(v)
+            if rel not in seen:
+                seen.add(rel)
+                if not (md / rel).is_file():
+                    raise SystemExit(f"{index}: shard file {v!r} not found in {md}")
+                rels.append(rel)
+        return sorted(rels)
+    return [Path(f.name) for f in sorted(md.glob("*.safetensors")) if not derive.stale(f.name)]
+
+
+def _weight_names(ad, md, shard_rels=None):
+    """{canonical key: (relative shard Path, tensor name)} of the adapter's modules in checkpoint md; refused when a
+    module is missing or found twice."""
     from safetensors import safe_open
+    md = Path(md)
     found = {}
-    for f in sorted(Path(md).glob("*.safetensors")):
-        if derive.stale(f.name):
-            continue
+    for rel in (shard_rels if shard_rels is not None else _shard_files(md)):
+        f = md / rel
         with safe_open(f, "pt") as st:
             for name in st.keys():
                 if not name.endswith(".weight"):
@@ -340,7 +369,7 @@ def _weight_names(ad, md):
                 if key in ad.deltas:
                     if key in found:
                         raise SystemExit(f"--adapter {ad.name}: {key}: two weights in {md} ({found[key][1]}, {name})")
-                    found[key] = (f, name)
+                    found[key] = (rel, name)
     missing = sorted(set(ad.deltas) - set(found))
     if missing:
         raise SystemExit(f"--adapter {ad.name}: {missing[0]}: no such module in the model"
@@ -373,13 +402,14 @@ def fuse_checkpoint(md, ad, out):
         raise SystemExit(f"--out {out}: overlaps the adapter directory {ad.path}; choose another --out")
     if why := derive.varloop_refused(md, md, "basal-fuse-adapter", LOOPED_FUSE):  # (before anything is written)
         raise SystemExit(why)
-    names = _weight_names(ad, md)
+    shard_rels = _shard_files(md)
+    names = _weight_names(ad, md, shard_rels=shard_rels)
     by_file = {}
-    for key, (f, name) in names.items():
-        by_file.setdefault(f, {})[name] = key
+    for key, (rel, name) in names.items():
+        by_file.setdefault(rel, {})[name] = key
     # Pre-check every target shard's dtype and shape before creating/writing anything to out.
-    for f, targets in sorted(by_file.items()):
-        with safe_open(f, "pt") as st:
+    for rel, targets in sorted(by_file.items()):
+        with safe_open(md / rel, "pt") as st:
             for name, key in targets.items():
                 sl = st.get_slice(name)
                 if sl.get_dtype() not in ("BF16", "F16", "F32"):
@@ -388,18 +418,19 @@ def fuse_checkpoint(md, ad, out):
                                      "checkpoint: fuse the bf16 repository)")
                 _check_shape(ad, key, sl.get_shape())
     out.mkdir(parents=True, exist_ok=True)
-    for f in sorted(md.glob("*.safetensors")):
-        if derive.stale(f.name):
-            continue
-        if f not in by_file:  # nothing of the adapter in this file: the same bytes
-            shutil.copyfile(f, out / f.name)
+    for rel in shard_rels:
+        f = md / rel
+        dst = out / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if rel not in by_file:  # nothing of the adapter in this file: the same bytes
+            shutil.copyfile(f, dst)
             continue
         tensors = {}
         with safe_open(f, "pt") as st:
             meta = st.metadata()
             for name in st.keys():
                 t = st.get_tensor(name)
-                key = by_file[f].get(name)
+                key = by_file[rel].get(name)
                 if key is not None:
                     if t.dtype not in (torch.bfloat16, torch.float16, torch.float32):
                         raise SystemExit(f"--adapter {ad.name}: {key}: {t.dtype} weights cannot take a merge (an FP8 "
@@ -407,7 +438,7 @@ def fuse_checkpoint(md, ad, out):
                     _check_shape(ad, key, t.shape)
                     t = merged(t, delta(ad, key))
                 tensors[name] = t
-        save_file(tensors, str(out / f.name), metadata=meta)
+        save_file(tensors, str(dst), metadata=meta)
         del tensors
     for f in sorted(md.iterdir()):
         if f.is_file() and f.suffix != ".safetensors" and not derive.stale(f.name):
@@ -421,7 +452,8 @@ def check_space(md, where, why):
     where = Path(where).resolve()
     while not where.exists():
         where = where.parent
-    need = sum(f.stat().st_size for f in Path(md).glob("*.safetensors")) + (1 << 30)
+    md = Path(md)
+    need = sum((md / rel).stat().st_size for rel in _shard_files(md)) + (1 << 30)
     free = shutil.disk_usage(where).free
     if free < need:
         raise SystemExit(f"{why}: {need / 2 ** 30:.1f} GB needed in {where}, {free / 2 ** 30:.1f} GB free")

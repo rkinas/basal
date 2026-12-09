@@ -29,8 +29,6 @@ SEEDS = [
     {"state": {"order": 1240, "items": [1, 2]}, "questions": {"q": CHOICE}},
     {"state": STATE, "questions": {"q": {"type": "rank", "instructions": "Does {candidate} fit?", "top": 2,
                                          "candidates": ["refund", "shipping", "returns"], "prior": {"0": 2.0}}}},
-    {"state": STATE, "questions": {"q": {"type": "classify", "labels": {"refund": "Refund", "other": "Other"}}}},
-    {"state": STATE, "questions": {"q": {"type": "verify", "claims": ["The order arrived damaged."]}}},
 ]
 DECISIONS = [
     {"input": STATE, "questions": [{"type": "predicate", "instructions": "Damaged?", "name": "d"}]},

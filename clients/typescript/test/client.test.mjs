@@ -134,7 +134,10 @@ describe("decide against basal-serve", () => {
   test("capabilities", async () => {
     const c = await b.capabilities();
     assert.equal(c.model, "basal-stub");
-    assert.ok(c.question_types.includes("extract") && c.endpoints.includes("/v1/capabilities"));
+    assert.ok(c.question_types.includes("choice") && c.question_types.includes("rank") && c.endpoints.includes("/v1/capabilities"));
+    for (const removed of ["classify", "verify", "compress", "extract"]) {
+      assert.ok(!c.question_types.includes(removed), `removed task type ${removed} should not be advertised`);
+    }
     assert.equal(c.options.min, 2);
     assert.ok(c.request.max_error.length > 0);  // (the stub's calibration certifies thresholds)
     assert.ok("state_cache" in c && c.state_cache === null);  // (typed since 3.0.5: the stub runs without one)

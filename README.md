@@ -113,8 +113,8 @@ All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NE
   state prefix read both ways once (`--dual-reading`); prefix-bidirectional models are served as they were trained.
 - **Requests and answers**: `GET /v1/capabilities` says what a server takes; `"errors": "per_question"` answers the
   other questions when one is invalid; `"trace": true` says why each question got its answer; images and audio go as
-  `multipart/form-data` files; `extract` reads the lines of an invoice or an order (experimental); and
-  `--chat-classify on` answers an LLM gateway's "pick 1..n" chat prompt with one calibrated decision.
+  `multipart/form-data` files; and `--chat-classify on` answers an LLM gateway's "pick 1..n" chat prompt with one
+  calibrated decision.
 - **Serving**: a response cache (`--response-cache-mb`); the state cache on disk, also after a restart
   (`--state-cache-dir`); a stalled engine call fails its requests and `/health` says so (`--stall-s auto`, and
   `--stall-exit on` for a supervisor); concurrent long requests at 1.7x (H100) to 3.6x (RTX PRO 6000) the throughput
@@ -205,14 +205,14 @@ Max-Q 96 GB across 1,848 requests / 13,423 decisions;
 | **basal-cortex-1.0-expert** | 26B-A4B MoE (`3.8B` active, `--mode fast`) | **81.66%** (`81.28%` `T=1`) | **73.97%** (`73.61%` `T=1`) | **18.8 dec/s** (`25.3` `T=1`) | `48.80 / 73.50 GiB` (`73.90` `T=1`) | [`Remek/basal-cortex-1.0-expert`](https://huggingface.co/Remek/basal-cortex-1.0-expert) |
 | **basal-cortex-1.0-expert-edge** | 26B-A4B MoE Edge (`--mode fp8`) | **81.27%** (`84.85%` Core) | **73.76%** | **`24.4 dec/s`** (`+29.8%`, `p50` `347.5 ms`) | **`35.13 / 72.33 GiB`** (`-28%` ready) | [`Remek/basal-cortex-1.0-expert-edge`](https://huggingface.co/Remek/basal-cortex-1.0-expert-edge) |
 | **basal-cortex-1.0-ultra** | 31B Dense (`google/gemma-4-31B-it`, `--mode fast`) | **88.02%** (`91.42%` Core; `87.83%` `T=1`) | **77.13%** (`76.84%` `T=1`) | **5.9 dec/s** (`6.8` `T=1`) | `84.87 / 86.98 GiB` (`72.80` `T=1`) | [`Remek/basal-cortex-1.0-ultra`](https://huggingface.co/Remek/basal-cortex-1.0-ultra) |
-| **basal-cortex-1.0-ultra-edge** | 31B Dense Edge (`--mode fp8`) | **88.13%** (`91.24%` Core) | *measuring* | **4.4 dec/s** | **`31.17 / 80.50 GiB`** (`-63%` ready) | [`Remek/basal-cortex-1.0-ultra-edge`](https://huggingface.co/Remek/basal-cortex-1.0-ultra-edge) |
+| **basal-cortex-1.0-ultra-edge** | 31B Dense Edge (`--mode fp8`) | **88.13%** (`91.24%` Core) | **77.19%** | **4.4 dec/s** | **`31.17 / 80.50 GiB`** (`-63%` ready) | [`Remek/basal-cortex-1.0-ultra-edge`](https://huggingface.co/Remek/basal-cortex-1.0-ultra-edge) |
 
 VRAM above is measured on a 96 GB GPU under 16-client replay; smaller cards can bound KV/state pools via `--max-len` and `--state-cache-gb`. All six `basal-cortex-1.0` models support four runtime operating options in both `--mode fast` (16-bit) and `--mode fp8` (Edge):
 
 - **Adaptive Loop (default):** zero extra flags (`default_passes=2`, `default_exit_tau=0.80` on 12B and `0.88` on 26B/31B loaded from `varloop.json`; confident questions exit after Pass 1, harder questions loop to Pass 2).
 - **Base Mode (`T=1`, single pass):** `--varloop-passes 1` (maximum throughput, zero loop overhead).
 - **Full 2-Pass Loop:** `--varloop-passes 2 --varloop-exit-tau off` (always runs 2 passes).
-- **Optional Contrastive Loop Decoding (`LoopCD`):** `VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1` with `--varloop-contrast-omega 0.10` (contrasts Pass-2 vs. Pass-1 states with zero extra passes; small `< 0.1–0.2 pt` shift: `78.78%` Enterprise / `84.25%` Core / `71.70%` 21-Set on `12B max`, `81.65% / 85.17% / 73.80%` on `26B expert`, `87.96% / 91.37%` on `31B ultra`).
+- **Optional Contrastive Loop Decoding (`LoopCD`):** `VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1` with `--varloop-contrast-omega 0.10` (contrasts Pass-2 vs. Pass-1 states with zero extra passes; small `< 0.1–0.2 pt` shift: `78.78%` Enterprise / `84.25%` Core / `71.70%` 21-Set on `12B max`, `81.65% / 85.17% / 73.80%` on `26B expert`, `87.96% / 91.37% / 77.28%` on `31B ultra`).
 
 ```bash
 # Mixed-precision 12B Edge (13.27 GiB ready / 46.96 GiB c=16 post-load VRAM)
@@ -239,7 +239,7 @@ VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1 \
 | **basal-omni-1.0-mini** | 4B (Gemma 4 E4B) | decisions about text, images and audio; about 16 GB of GPU memory | [`Remek/basal-omni-1.0-mini`](https://huggingface.co/Remek/basal-omni-1.0-mini) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-mini-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-mini-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.0-mini-MLX) |
 | **basal-omni-2.0-mini (preview)** | 4B (Gemma 4 E4B) | typed decisions about text, read two-way; the preview checkpoint that preceded the final E4B mini; about 21 GB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-mini-preview`](https://huggingface.co/Remek/basal-omni-2.0-mini-preview) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-mini-preview-GGUF) (experimental, one-way) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-mini-preview-MLX) (experimental, one-way) |
 | **basal-omni-1.0-max** | 12B | the default 12B model (Werdykt 0.823); text, images and audio; about 24 GB of GPU memory | [`Remek/basal-omni-1.0-max`](https://huggingface.co/Remek/basal-omni-1.0-max) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-max-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-max-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.0-max-MLX) |
-| **basal-omni-1.1-max** | 12B | *experimental task model*: better on `classify`, `verify`, `compress` and `extract`, slightly behind 1.0-max on general decisions (Werdykt 0.821) | [`Remek/basal-omni-1.1-max`](https://huggingface.co/Remek/basal-omni-1.1-max) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.1-max-MLX) |
+| **basal-omni-1.1-max** | 12B | *previous 12B variant*: slightly behind 1.0-max on general decisions (Werdykt 0.821) | [`Remek/basal-omni-1.1-max`](https://huggingface.co/Remek/basal-omni-1.1-max) · [`-MLX`](https://huggingface.co/Remek/basal-omni-1.1-max-MLX) |
 | **basal-omni-1.0-ultra** | 31B (Gemma 4 31B) | highest Werdykt score of the basal models (0.879); text and images (no audio); 59 GB of bf16 weights | [`Remek/basal-omni-1.0-ultra`](https://huggingface.co/Remek/basal-omni-1.0-ultra) · [`-FP8`](https://huggingface.co/Remek/basal-omni-1.0-ultra-FP8) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-1.0-ultra-GGUF) |
 
 **basal-2.0** (Bielik-based text models)
@@ -258,7 +258,7 @@ This engine still serves the 2.x models; the answers that change from 2.x are in
 The Werdykt 2.0 scores of the basal-3.0 and basal-omni-2.0 launch models are in the [Models](#models) tables, and
 each model card gives its full results. The results below are those of the 2.x models.
 
-The published Werdykt macro accuracy is 0.823 for basal-omni-1.0-max, 0.821 for the 1.1-max task specialist and 0.879 for basal-omni-1.0-ultra. The model table links each checkpoint and its evaluation.
+The published Werdykt macro accuracy is 0.823 for basal-omni-1.0-max, 0.821 for basal-omni-1.1-max and 0.879 for basal-omni-1.0-ultra. The model table links each checkpoint and its evaluation.
 
 [Werdykt](https://basal.si5.pl/benchmark/): 10 categories in Polish and English, 5,000 decisions whose items are
 not published, one protocol for every model. Each basal-2.0 model against the basal-1.5 model of the same size:
@@ -373,7 +373,7 @@ claude mcp add --transport http basal http://127.0.0.1:8000/mcp     # Claude Cod
 | [INSTALL](https://github.com/rkinas/basal/blob/main/docs/INSTALL.md) · [SERVING](https://github.com/rkinas/basal/blob/main/docs/SERVING.md) | engines, model files and every install path; serving modes and flags, a JSONL file, benchmarking your GPU |
 | [API](https://github.com/rkinas/basal/blob/main/docs/API.md) · [QUESTION_TYPES](https://github.com/rkinas/basal/blob/main/docs/QUESTION_TYPES.md) · [FEATURES](https://github.com/rkinas/basal/blob/main/docs/FEATURES.md) | request, response, using the confidence, how to ask; every question type on one page; `multi`, `act`, `tool` and evidence in detail |
 | [CALIBRATION](https://github.com/rkinas/basal/blob/main/docs/CALIBRATION.md) · [FINETUNE](https://github.com/rkinas/basal/blob/main/docs/FINETUNE.md) | calibrating on your own data; LoRA on your own labelled decisions (`basal-finetune`) |
-| [TASKS](https://github.com/rkinas/basal/blob/main/docs/TASKS.md) · [NAVIGATE](https://github.com/rkinas/basal/blob/main/docs/NAVIGATE.md) | *experimental*: `classify`, `verify`, `compress`, `extract`; `rank` and `basal-navigate` (retrieval by navigating a document tree) |
+| [NAVIGATE](https://github.com/rkinas/basal/blob/main/docs/NAVIGATE.md) | *experimental*: `rank` and `basal-navigate` (retrieval by navigating a document tree) |
 | [BACKEND](https://github.com/rkinas/basal/blob/main/docs/BACKEND.md) · [MCP](https://github.com/rkinas/basal/blob/main/docs/MCP.md) | basal-serve as the local backend of code that asked a hosted LLM for decisions; the MCP server and bridge |
 | [RESULTS](https://github.com/rkinas/basal/blob/main/docs/RESULTS.md) · [THINKING](https://github.com/rkinas/basal/blob/main/docs/THINKING.md) | results against basal-1.5: Werdykt, other benchmarks, speed; the experimental thinking mode |
 | [OMNI](https://github.com/rkinas/basal/blob/main/docs/OMNI.md) · [HARDWARE](https://github.com/rkinas/basal/blob/main/docs/HARDWARE.md) · [OLD_GPUS](https://github.com/rkinas/basal/blob/main/docs/OLD_GPUS.md) | basal-omni on the engine; which mode on which GPU; GTX 10xx, RX 480 / 580, Iris Xe with llama.cpp's Vulkan backend |
@@ -397,8 +397,8 @@ models from a stock `vllm serve` through a thin client (community-maintained, no
   the facts and rules in the state. Compute exact arithmetic and thresholds in code before passing the state.
   basal-2.0-mini has an 8,192-token context; longer states are cut in the middle.
 - Experimental: the thinking mode (less accurate, less calibrated and slower on Werdykt); `act`, `tool`, `multi` over
-  many labels and evidence spans; the task types (`automated` needs task thresholds: only basal-omni-1.1-max ships one,
-  `classify` at 5%); basal-omni's images and audio, read zero-shot by Gemma 4's encoders with the text calibration.
+  many labels and evidence spans; basal-omni's images and audio, read zero-shot by Gemma 4's encoders with the text
+  calibration.
 
 ## Previous releases
 

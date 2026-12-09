@@ -26,7 +26,7 @@ from pathlib import Path
 
 import torch
 
-from . import derive
+from . import derive, readout
 from .engine import EagerBackend, default_device, resolve
 from .gemma4 import is_gemma4, text_model
 from .jsonl import read_lines
@@ -103,6 +103,9 @@ def torch_lens(model, dev, ids, codes, parts=None):
     if head.bias is not None:
         logits = logits + head.bias[codes].float()
         top_logits = top_logits + head.bias.float()
+    ls, div = readout.logit_scales_of(getattr(model, "config", None))
+    logits = readout.scaled(logits, ls, div)
+    top_logits = readout.scaled(top_logits.float(), ls, div)
     if softcap:
         logits = torch.tanh(logits / softcap) * softcap
         top_logits = torch.tanh(top_logits.float() / softcap) * softcap
@@ -141,6 +144,7 @@ def mlx_lens(be, ids, codes):
         H = mx.stack([mm.norm(h) for h in caught[:-1]] + [final])
         per_layer = be._letters(H, [codes] * len(caught))
         z = be._head(H[-1:])[0].astype(mx.float32)
+        z = readout.scaled(z, getattr(be, "logit_scale", None), getattr(be, "logits_scaling", None))
         if be.softcap:
             z = mx.tanh(z / be.softcap) * be.softcap
         top = mx.argsort(-z)[:5]

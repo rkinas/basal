@@ -11,7 +11,7 @@ follows 3.0.3.
   text-only `basal-cortex 1.0` lineup — 16-bit (**`basal-cortex-1.0-max`** 12B, **`basal-cortex-1.0-expert`** 26B-A4B
   MoE, **`basal-cortex-1.0-ultra`** 31B) and mixed-precision Edge editions (**`basal-cortex-1.0-edge`** `13.27 GiB`
   ready / `46.96 GiB` `c=16`, **`basal-cortex-1.0-expert-edge`** `24.4 dec/s`, `35.13 / 72.33 GiB`, `73.76%` 21-Set,
-  **`basal-cortex-1.0-ultra-edge`** `88.13%` vs. `88.02%`, `31.17 / 80.50 GiB`; unused multimodal parts of the base
+  **`basal-cortex-1.0-ultra-edge`** `88.13%` / `77.19%` 21-Set, `31.17 / 80.50 GiB`; unused multimodal parts of the base
   model are omitted from the checkpoint files, with zero change to answer probabilities) — runs its middle layers up to
   twice per read and decides per question whether the second pass is needed, automatically with zero env vars:
   - `varloop.json` `default_exit_tau` + `core_gate_head.safetensors`: a question the first pass already answers with
@@ -33,7 +33,7 @@ follows 3.0.3.
   (`--varloop-passes 2 --varloop-exit-tau off`), and optional **Contrastive Loop Decoding (`LoopCD`)**
   (`VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1` with `--varloop-contrast-omega 0.10`, a small `< 0.1–0.2 pt`
   switch: `78.78%` Enterprise / `84.25%` Core / `71.70%` 21-Set on `12B max`, `81.65% / 85.17% / 73.80%` on
-  `26B expert`, `87.96% / 91.37%` on `31B ultra`). Smaller GPUs can bound KV/state pools via `--max-len` and
+  `26B expert`, `87.96% / 91.37% / 77.28%` on `31B ultra`). Smaller GPUs can bound KV/state pools via `--max-len` and
   `--state-cache-gb`.
 
   `--varloop-auto off` turns off the automatic settings (the checkpoint's default early exit, Edge packed layers and
@@ -168,6 +168,11 @@ follows 3.0.3.
   applications compute derived arithmetic and calendar values directly before passing `state` (keeping the inference
   server leaner). Legacy decision-rule files fitted with `"facts": "off"` normalize cleanly; legacy files fitted with
   `"facts": "auto"` are rejected at start-up.
+- **Removed experimental task types (`classify`, `verify`, `compress`, `extract`):** the experimental server-side task
+  types (`basal/tasks.py`) and their SDK helpers were removed in 3.0.5 to keep the inference engine simpler and
+  cleaner. Requests with those types return HTTP `422`, legacy `task_thresholds` and `task_gates` in shipped
+  calibration files continue to load cleanly (and are ignored), and applications should compose core primitives
+  (`choice`, `noul`, `score`, `act`, `multi`, `tool`, `rank`) directly.
 
 ## Fixes from the pre-release review
 
@@ -421,13 +426,11 @@ Each refusal names what to use instead.
 - `multi` under the default objective refuses a negative or fractional `min` / `max` and a `threshold` outside 0..1,
   as under iou and f1; `threshold: null` means the default.
 - HTTP 422 for duplicate option keys in a list (also keys that are one key of the answer: `1` and `"1"`, `true` and
-  `1`), a string as a score question's levels, and an act `max_error` outside 0..1. `classify` with `"none": true`
-  refuses a label of the request's own named `none`.
+  `1`), a string as a score question's levels, and an act `max_error` outside 0..1.
 - `/v1/decisions` reads `"description": null` as no description.
 - `"errors": "per_question"` no longer re-reads the whole state once per question on the event loop.
-- An `ask_if` / `depends_on` chain of thousands of questions is ordered in linear time. The `compress` sentence
-  splitter (and navtree's) and `--chat-classify`'s list reader run in linear time on long runs of punctuation or
-  spaces.
+- An `ask_if` / `depends_on` chain of thousands of questions is ordered in linear time. The navtree sentence splitter
+  and `--chat-classify`'s list reader run in linear time on long runs of punctuation or spaces.
 - `--think auto`: a failed think call keeps readout 1's answer with `"think": {"skipped": "error"}` instead of failing
   the request with HTTP 500. A request runs at most 256 think calls at once, so vLLM may batch readout 2 of a larger
   request differently, as under any concurrent load. A rank question's own requests never think, as THINKING.md says,
@@ -449,16 +452,11 @@ Each refusal names what to use instead.
 - New `--shutdown-timeout S` (default 25) on basal-serve and basal-router: stopping waits at most that long for the
   requests in flight. SIGHUP stops basal-serve as SIGTERM does.
 - HTTP 422 instead of 500 for a number beyond the largest float, an `act` cost over 1e300 in size (scale the costs
-  down), an object or a list as an option key, and a task question whose name ends in `:`. Also a 422: a multi
-  question's `threshold`, `min` or `max` given as `true` or `false`, and a `min` larger than its labels without the
-  exclusive and fallback ones (lower `min`); a task `max_error` outside (0, 1); an empty, null-only or non-list `enum`,
-  a list item property named `""`, and a `compress` `threshold` or `keep_ratio` of `true` or `"NaN"` (they were misread;
-  enum keys `1`, `"1"` and `'"1"'` stay distinct); a rank question's `"label": null`, `"choice_instructions": null` or
-  `"prior": []`, before any request runs.
+  down), and an object or a list as an option key. Also a 422: a multi question's `threshold`, `min` or `max` given
+  as `true` or `false`, and a `min` larger than its labels without the exclusive and fallback ones (lower `min`); and
+  a rank question's `"label": null`, `"choice_instructions": null` or `"prior": []`, before any request runs.
 - `ask_if` names a choice key given as a number or null by the number or by its JSON text (`1` or `"1"`, `"null"`), on
   basal-serve and basal-router; it gave an HTTP 500.
-- A task's extract number whose decimal separator the language decided carries `"ambiguous_separator": true` and is not
-  automated.
 - A prompt too long for any tokenization to fit the context is refused (422, as before) before it is tokenized; under
   truncate, a state of more than 4 × context × token_chars characters is cut from its start and end without tokenizing
   all of it. `"errors": "per_question"` with a long dependency chain and `--chat-classify on` with a
@@ -467,8 +465,7 @@ Each refusal names what to use instead.
   bounded by the parallel limit, with the same answers. Its requests no longer count against `--max-requests`: two rank
   requests in flight no longer refuse a third client's request, and together they take at most half the cap.
 - `--log-decisions`: every line has `"request_key"` (`v2:` and the sha256 of the request as sent, without its `id` and
-  `group`), and `serving` has `"v": 2`, `model_content` and `signature_sha256`. A task request's `request_sha256` is the
-  key of the request as sent, as SERVING.md says, so it differs from 3.0.3's for the same task request. A question
+  `group`), and `serving` has `"v": 2`, `model_content` and `signature_sha256`. A question
   `ask_if` skipped is logged as null, as the client got it, and a `--think auto` server's lines keep the client
   request's audit draw, `request_id`, `id`, `group` and a rank question's `"rank"` part. With a Hugging Face snapshot,
   the server reads the model files once at start-up to record the signature; without `--log-requests`, each image or
@@ -650,9 +647,8 @@ Each refusal names what to use instead.
 - `basal-calibrate` refuses `--orders auto` and `--reread`, in process and for a `--url` server that runs with them
   (their picks would use other temperatures). `--conformal` takes levels from 1e-6 to 1 − 1e-6; the answer sets of
   accepted levels are unchanged (at 1e-12 it took the smallest p(gold), and close to 1 the count took seconds to
-  minutes). A run on labelled multi questions only keeps the compared file's `choice`, `noul` and `score` thresholds and
-  its task thresholds, as a run on task questions only does. The error-correlation estimate is much faster on large
-  groups, with the same results.
+  minutes). A run on labelled multi questions only keeps the compared file's `choice`, `noul` and `score` thresholds.
+  The error-correlation estimate is much faster on large groups, with the same results.
 - `basal-attach --force` onto a folder attached to another base removes that base's links, the copies it made and the
   chat template it wrote, and keeps your own files (`basal.json` `attached` gains `files`); a `chat_template.jinja` in
   `--out` that is not the base's, and that basal-attach did not write, is refused.
@@ -666,8 +662,7 @@ Each refusal names what to use instead.
   isolated-options model, with the server's reason, and they, the identity gate and basal-finetune refuse an unusable
   count before the model downloads.
 - `basal-finetune`: bad `--epochs`, `--lr`, `--batch`, `--max-steps`, `--rank`, `--alpha` or `--max-len` stop it at
-  start; an over-limit question is skipped and counted, a header-layout model is refused, and task questions are counted
-  as skipped. basal-selfcheck, adapters and `--order-check` stop with a message on a URL that is no basal server, an
+  start; an over-limit question is skipped and counted, and a header-layout model is refused. basal-selfcheck, adapters and `--order-check` stop with a message on a URL that is no basal server, an
   `adapter_config.json` that is not JSON, or no usable item. basal-viz compares a question `ask_if` skipped as
   unanswered instead of crashing, and keeps a server error's text in the terminal.
 - basal-bench, basal-agree and library code that build an engine without a looped forward (`--mode` vllm, sglang,
@@ -702,7 +697,7 @@ Each refusal names what to use instead.
 - `basal-fold-temperature`: a calibration file that holds for the source (one option order; for example a file without
   `fitted_on` in a Hugging Face snapshot) is bound to the folded files, so basal-serve applies its thresholds on the
   folded model. One fitted on other weights, or with no binding to a local source's weights, keeps its own identity,
-  loses its thresholds (and multi, task thresholds and conformal), is marked `recertification_required`, and the tool
+  loses its thresholds (and multi and conformal), is marked `recertification_required`, and the tool
   warns. A `--calibration` file outside the model folder is written into `--out` too, rescaled, under its own name (a
   name the model's files already take is refused first); a path that is not a file, or a file that is not JSON, is
   refused before anything is written. The final norm folded is the one `model.safetensors.index.json` names, shards in
@@ -788,8 +783,7 @@ Each refusal names what to use instead.
   repositories; NOTICE names their base models.
 - The release workflow publishes only a tag whose commit is on main, after the whole CPU suite. On a final tag it
   refuses a placeholder left in the release text, or a RELEASE_DATE other than this file's date.
-- Docs: FINETUNE.md no longer shows a RESULTS placeholder; TASKS.md says how an extract without a schema, or with a
-  scalar one, answers (one field at the root, keyed `""`; a labelled question's gold is `{"": value}`); CALIBRATION.md
+- Docs: FINETUNE.md no longer shows a RESULTS placeholder; CALIBRATION.md
   says what certificates on grouped data assume; INSTALL.md says where the W4A16 cache is and how to clear it, and why
   basal-engine wants a fresh environment (its exact transformers pin).
 - For contributors: CI also runs the whole CPU suite on torch 2.11.0, pyproject.toml's floor and the image's torch, and
@@ -3541,7 +3535,7 @@ basal-serve --model Remek/basal-omni-1.0-max --mode eager --calibration CALIBRAT
 - **Task thresholds from your labels.** `basal-calibrate` now takes labelled `classify`, `verify` and `extract`
   questions and certifies the `automated` flag of their answers (`task_thresholds`), by the same bound as the decision
   types, on the answers as served. A file with task questions only keeps the decision calibration and adds the task
-  thresholds. [CALIBRATION.md](CALIBRATION.md#tasks-classify-verify-extract)
+  thresholds (experimental task types were removed in 3.0.5).
 - **`extract` fields report `automated`**, like `classify` and each `verify` claim.
 - **A few dozen labels are enough to start.** Below `--min-per-type` decisions, a type's temperature is blended with
   the shipped one in proportion to the labels you have (`--min-blend`, from 10), instead of being left as shipped.
@@ -3587,9 +3581,9 @@ Release notes: [v2.2.0](https://github.com/rkinas/basal/releases/tag/v2.2.0).
   JSON schema filled with values taken exactly from the document, with character offsets).
 - Each task is expanded into the decision types over the shared state, so it costs about as much as the decisions it
   asks: no text is generated, and `extract` values are always exact text of the document.
-- Measured on public sets the models were not trained on, with basal-omni-1.0-max: see
-  [TASKS.md](TASKS.md#results). Experimental: the API may change, and the `automated` flag of a task answer needs
-  thresholds fitted for that task.
+- Measured on public sets the models were not trained on, with basal-omni-1.0-max (formerly documented in TASKS.md;
+  experimental task types were removed in 3.0.5). Experimental: the API may change, and the `automated` flag of a task
+  answer needs thresholds fitted for that task.
 - Every other request takes the same code path as in v2.0.0 (on basal-omni-1.0-max, 23,276 of 23,278 served-check
   answers were the same; the two others were near-ties).
 
@@ -3597,7 +3591,8 @@ Release notes: [v2.2.0](https://github.com/rkinas/basal/releases/tag/v2.2.0).
 - **basal-omni-1.0-ultra** (31B, Gemma 4 31B; text and images): Werdykt 0.879, the highest of the basal models; and
   **basal-omni-1.0-ultra-FP8** for `--mode vllm` (text only).
 - **basal-omni-1.1-max** (*experimental*): basal-omni-1.0-max with extra training on the task formats, better on the
-  tasks and slightly behind 1.0-max on general decisions; 1.0-max stays the default ([TASKS.md](TASKS.md#results)).
+  tasks and slightly behind 1.0-max on general decisions; 1.0-max stays the default (formerly in TASKS.md; experimental
+  task types were removed in 3.0.5).
 
 Release notes: [v2.1.0](https://github.com/rkinas/basal/releases/tag/v2.1.0).
 

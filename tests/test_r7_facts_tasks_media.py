@@ -1,57 +1,9 @@
-"""Regression tests for tasks and media defects."""
+"""Regression tests for media defects."""
 import io
 
 import pytest
 
-from basal import media, tasks
-
-
-# ---------------------------------------------------------------- basal/tasks: prefix vs postfix currency leading signs
-
-@pytest.mark.parametrize("state, s0, span, want_txt, lang, want_val", [
-    ("Total: $-500", 9, "500", "-500", "en", -500),
-    ("Total: €-100,50", 9, "100,50", "-100,50", "pl", -100.5),
-    ("Total: $ - 500", 11, "500", "-500", "en", -500),
-    ("Total: $- 500", 10, "500", "-500", "en", -500),
-    ("£-50.25", 2, "50.25", "-50.25", "en", -50.25),
-    ("(¥-1000)", 3, "1000", "-1000", "en", -1000),
-])
-def test_tasks_with_leading_sign_prefix_currency_negative(state, s0, span, want_txt, lang, want_val):
-    assert state[s0:s0 + len(span)] == span
-    got = tasks._with_leading_sign(state, s0, span)
-    assert got == want_txt
-    assert tasks.parse_number(got, lang=lang) == want_val
-
-
-@pytest.mark.parametrize("text, lang, want", [
-    ("$ - 500", "en", -500),
-    ("$- 500", "en", -500),
-    ("€ - 100,50", "pl", -100.5),
-    ("Total: $-500", "en", -500),
-    ("Total: €-100,50", "pl", -100.5),
-    ("Total: $ - 500", "en", -500),
-])
-def test_tasks_parse_number_prefix_currency_negative(text, lang, want):
-    assert tasks.parse_number(text, lang=lang) == want
-
-
-@pytest.mark.parametrize("state, span, want", [
-    ("10$ - 20$", "20$", 20),
-    ("10$ - 20$", "20", 20),
-    ("10$ - 20$", "- 20$", 20),
-    ("100€ - 50€", "50€", 50),
-    ("100€ - 50€", "50", 50),
-    ("100 € - 50 €", "50 €", 50),
-    ("100€-50€", "50€", 50),
-    ("100 - $50", "$50", 50),
-    ("100 - $50", "50", 50),
-    ("100 - $50", "- $50", 50),
-])
-def test_tasks_postfix_currency_ranges_stay_positive(state, span, want):
-    s0 = state.rfind(span)
-    assert s0 >= 0
-    num_txt = tasks._with_leading_sign(state, s0, span)
-    assert tasks.parse_number(num_txt, lang="en") == want
+from basal import media
 
 
 # ------------------------------------------------------------------ basal/media: wide float32/int32 TIFF before thumbnail

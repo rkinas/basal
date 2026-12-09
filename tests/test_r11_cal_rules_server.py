@@ -330,11 +330,9 @@ def dual_gemma(tmp_path_factory):
     return gemma(tmp_path_factory, "dual_gemma", DUAL)
 
 
-def test_dual_request_layout_handles_empty_state_media_prefix_and_task_expansion():
+def test_dual_request_layout_handles_empty_state_media_and_prefix():
     q1 = {"q": {"type": "noul", "instructions": "Ok?"}}
     q2 = {"q1": {"type": "noul", "instructions": "A?"}, "q2": {"type": "noul", "instructions": "B?"}}
-    v2 = {"v": {"type": "verify", "claims": ["claim 1", "claim 2"]}}
-    v1 = {"v": {"type": "verify", "claims": ["claim 1"]}}
 
     # Empty state falls back to canonical in BOTH auto and prefix
     assert calibrate._request_layout({"state": "", "questions": q2}, "canonical", "header", "auto") == "canonical"
@@ -351,9 +349,9 @@ def test_dual_request_layout_handles_empty_state_media_prefix_and_task_expansion
         "canonical", "header", "auto",
     ) == "canonical"
 
-    # Task expansion: 2-claim verify expands to 2 questions -> header in auto; 1-claim -> canonical
-    assert calibrate._request_layout({"state": "doc", "questions": v2}, "canonical", "header", "auto") == "header"
-    assert calibrate._request_layout({"state": "doc", "questions": v1}, "canonical", "header", "auto") == "canonical"
+    # Multi-question -> header in auto; single question -> canonical in auto, header in prefix
+    assert calibrate._request_layout({"state": "doc", "questions": q2}, "canonical", "header", "auto") == "header"
+    assert calibrate._request_layout({"state": "doc", "questions": q1}, "canonical", "header", "auto") == "canonical"
     # Non-empty text in prefix -> header even for 1 question
     assert calibrate._request_layout({"state": "doc", "questions": q1}, "canonical", "header", "prefix") == "header"
 
@@ -407,55 +405,13 @@ def test_dual_prefix_mixed_empty_state_refused_over_http(tmp_path, monkeypatch):
     assert "layout" not in cal["fitted_on"]
 
 
-def test_real_dual_gemma_task_only_layout_and_explicit_header_calibration_roundtrip(dual_gemma, tmp_path, capsys):
+def test_real_dual_gemma_explicit_header_calibration_roundtrip(dual_gemma, tmp_path, capsys):
     """End-to-end on a real CPU dual Gemma 4 model:
-    1) Task-only 2-claim verify calibration under --dual-reading auto records layout='header';
-    2) Mixed 1-claim and 2-claim verify tasks are refused as mixed;
-    3) Multi-question decision calibration prints a working _serve_hint;
-    4) Serving with --calibration <header_cal> routes it to cal_prefix with certified thresholds active
+    1) Multi-question decision calibration prints a working _serve_hint;
+    2) Serving with --calibration <header_cal> routes it to cal_prefix with certified thresholds active
        (both auto + --layout header and --dual-reading prefix, including --strict-calibration), while
        --dual-reading two-way marks it unvalidated."""
-    # 1. Task-only 2-claim verify under --dual-reading auto -> records layout="header"
-    v2_path = tmp_path / "verify2.jsonl"
-    v2_lines = [
-        json.dumps({
-            "state": f"Order {i} shipped on Monday and arrived on Tuesday.",
-            "group": f"g{i}",
-            "questions": {"v": {
-                "type": "verify", "binary": True,
-                "claims": ["The order shipped on Monday.", "The order arrived on Tuesday."],
-                "gold": ["supported", "supported"] if i % 2 else ["not_supported", "supported"],
-            }},
-        })
-        for i in range(6)
-    ]
-    v2_path.write_text("\n".join(v2_lines) + "\n", encoding="utf-8")
-    cal_task = tmp_path / "CAL_task.json"
-    calibrate.main([
-        str(v2_path), "--model", str(dual_gemma), "--mode", "eager", "--device", "cpu",
-        "--no-calibration", "--out", str(cal_task),
-    ])
-    capsys.readouterr()
-    assert json.loads(cal_task.read_text(encoding="utf-8"))["fitted_on"]["layout"] == "header"
-
-    # 2. Mixed 1-claim and 2-claim verify tasks -> refused before writing
-    vmix_path = tmp_path / "verify_mix.jsonl"
-    vmix_path.write_text(
-        json.dumps({"state": "Doc 1.", "group": "g1", "questions": {"v": {
-            "type": "verify", "binary": True, "claims": ["C1."], "gold": ["supported"],
-        }}}) + "\n"
-        + json.dumps({"state": "Doc 2.", "group": "g2", "questions": {"v": {
-            "type": "verify", "binary": True, "claims": ["C1.", "C2."], "gold": ["supported", "not_supported"],
-        }}}) + "\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(SystemExit, match="mixed layouts"):
-        calibrate.main([
-            str(vmix_path), "--model", str(dual_gemma), "--mode", "eager", "--device", "cpu",
-            "--no-calibration", "--out", str(tmp_path / "CAL_vmix.json"),
-        ])
-
-    # 3. Multi-question decision calibration on real dual Gemma -> fitted_on.layout == "header" & working _serve_hint
+    # Multi-question decision calibration on real dual Gemma -> fitted_on.layout == "header" & working _serve_hint
     multi_p = tmp_path / "multi.jsonl"
     multi_p.write_text(
         "\n".join(json.dumps({
@@ -795,19 +751,6 @@ def test_plain_question_with_double_colon_isolates_context_errors_without_blamin
     assert got_ch["team::long"]["code"] == "INVALID_REQUEST"
     assert "characters" in got_ch["team::long"]["error"]
     assert r_ch.json()["usage"]["errors"] == ["team::long"]
-
-    # 8c. Task question over context STILL maps expanded child back to parent task name
-    r_task = post_pq(srv, {
-        "state": STATE, "errors": "per_question",
-        "questions": {
-            "urgent": NOUL,
-            "ver": {"type": "verify", "binary": True, "claims": ["short", "x" * 500]},
-        },
-    })
-    got_task = answers_of(r_task)
-    assert got_task["urgent"]["type"] == "noul" and "error" not in got_task["urgent"]
-    assert got_task["ver"]["code"] == "INVALID_REQUEST"
-    assert r_task.json()["usage"]["errors"] == ["ver"]
 
 
 # -- 9. READING_CAL preserved across rank.every() child tasks for trace: true ----------------------------------------

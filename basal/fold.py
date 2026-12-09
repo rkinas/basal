@@ -66,10 +66,21 @@ def norm_kind(cfg):
 
 def folded_norm(w, T, kind):
     """The final norm's weight w with T folded in, in w's dtype (computed in float64): the norm's scale divided by T,
-    so w / T for a "scale" norm and (1 + w) / T - 1 for an "offset" one (whose scale is 1 + w)."""
+    so w / T for a "scale" norm and (1 + w) / T - 1 for an "offset" one (whose scale is 1 + w). Raises ValueError if
+    any scaled weight overflows to inf or nan when cast back to w's dtype."""
     import torch
+    if isinstance(T, bool) or not isinstance(T, (int, float)) or not (T > 0 and math.isfinite(T)):
+        raise ValueError(f"temperature {T!r}: give a finite positive number")
     w64 = w.to(torch.float64)
-    return (w64 / T if kind == "scale" else (1 + w64) / T - 1).to(w.dtype)
+    scaled = w64 / T if kind == "scale" else (1 + w64) / T - 1
+    out = scaled.to(w.dtype)
+    if not torch.isfinite(out).all():
+        peak = float(scaled.abs().max().item()) if scaled.numel() else 0.0
+        raise ValueError(
+            f"folding temperature T={T:g} overflows {w.dtype} final norm weights to inf/nan "
+            f"(max |scaled|={peak:.4g})"
+        )
+    return out
 
 
 def pick(cal, q_type="choice", bucket=None):
@@ -97,6 +108,9 @@ def rescaled(cal, T, out_dir=None, content=None, weights=None, foreign=None, sou
     a file keeps its own fitted_on (it held for other weights before folding and does not hold for the folded ones
     either) and loses its certified parts, named in recertification_required."""
     from .server import UNVALIDATED_OUT, calibration_orders
+    if isinstance(T, bool) or not isinstance(T, (int, float)) or not (T > 0 and math.isfinite(T)):
+        raise ValueError(f"temperature {T!r}: give a finite positive number")
+    T = float(T)
     out = json.loads(json.dumps(cal))
     fitted = cal.get("fitted_on")
     named = isinstance(fitted, dict) and bool(fitted.get("model"))
@@ -119,11 +133,26 @@ def rescaled(cal, T, out_dir=None, content=None, weights=None, foreign=None, sou
     prim = dict(cal.get("temperature_per_prim") or {})
     defaulted = sorted(set(cal.get("temperature_defaulted") or ()) | {t for t in TEMPERATURE_TYPES if t not in prim})
     prim.update({t: 1.0 for t in TEMPERATURE_TYPES if t not in prim})
-    out["temperature_per_prim"] = {t: float(v) / T for t, v in prim.items()}
+    scaled_prim = {}
+    for t, v in prim.items():
+        val = float(v) / T
+        if not math.isfinite(val) or val <= 0:
+            reason = "overflows" if not math.isfinite(val) else "underflows to non-positive"
+            raise ValueError(f"rescaling temperature_per_prim[{t!r}]={v!r} by T={T:g} {reason} ({val})")
+        scaled_prim[t] = val
+    out["temperature_per_prim"] = scaled_prim
     if defaulted:
         out["temperature_defaulted"] = defaulted
-    out["temperature_per_bucket"] = {t: {b: float(v) / T for b, v in bs.items()}
-                                     for t, bs in (cal.get("temperature_per_bucket") or {}).items()}
+    scaled_buckets = {}
+    for t, bs in (cal.get("temperature_per_bucket") or {}).items():
+        scaled_buckets[t] = {}
+        for b, v in bs.items():
+            val = float(v) / T
+            if not math.isfinite(val) or val <= 0:
+                reason = "overflows" if not math.isfinite(val) else "underflows to non-positive"
+                raise ValueError(f"rescaling temperature_per_bucket[{t!r}][{b!r}]={v!r} by T={T:g} {reason} ({val})")
+            scaled_buckets[t][b] = val
+    out["temperature_per_bucket"] = scaled_buckets
     if foreign:
         removed = [key for key in UNVALIDATED_OUT if key in out]
         for key in removed:
@@ -138,7 +167,11 @@ def rescaled(cal, T, out_dir=None, content=None, weights=None, foreign=None, sou
         if removed:
             out["recertification_required"] = {"reason": "temperature folded before averaging option orders",
                                                "orders": calibration_orders(cal), "removed": removed}
-    out["temperature_folded"] = float(T) * float(cal.get("temperature_folded", 1.0))
+    folded_T = T * float(cal.get("temperature_folded", 1.0))
+    if not math.isfinite(folded_T) or folded_T <= 0:
+        reason = "overflows" if not math.isfinite(folded_T) else "underflows to non-positive"
+        raise ValueError(f"folding temperature T={T:g} {reason} temperature_folded ({folded_T})")
+    out["temperature_folded"] = folded_T
     return out
 
 
@@ -165,6 +198,8 @@ def fold_checkpoint(md, out, T):
     md, out = Path(md), Path(out)
     if (out.is_symlink() or out.exists()) and not out.is_dir():
         raise SystemExit(f"--out {out}: not a directory")
+    if out.exists() and any(out.iterdir()):
+        raise ValueError(f"{out} already exists and is not empty")
     if derive.paths_overlap(out, md):
         raise SystemExit(f"--out {out}: overlaps the source model directory {md}; choose another --out")
     why = looped_refused(md, md)
@@ -187,33 +222,67 @@ def fold_checkpoint(md, out, T):
             raise SystemExit(f"basal-fold-temperature: the final norm {name} is in {len(held)} files ({', '.join(held)}) "
                              "and no model.safetensors.index.json says which one is loaded: remove the leftover files")
     files = sorted(set(where.values()) | set(md.glob("*.safetensors")))  # (unindexed top-level files: copied as they are)
-    out.mkdir(parents=True, exist_ok=True)
-    for f in files:
-        rel = f.relative_to(md)
-        (out / rel).parent.mkdir(parents=True, exist_ok=True)
-        if f != where[name]:
-            shutil.copyfile(f, out / rel)
-            continue
-        with safe_open(f, "pt") as st:
-            meta = st.metadata()
-            tensors = {n: st.get_tensor(n) for n in st.keys()}
-        tensors[name] = folded_norm(tensors[name], T, kind)
-        save_file(tensors, str(out / rel), metadata=meta)
-        del tensors
-    for f in sorted(md.iterdir()):
-        if f.is_file() and f.suffix != ".safetensors" and not f.match(CALIBRATIONS) and f.name not in (
-                "config.json", "basal.json", "MANIFEST.md", "SHA256SUMS"):  # (their checksums are the source's)
-            shutil.copy2(f, out / f.name)
+    # Pre-validate the scaled final norm tensor, soft cap, and metadata BEFORE creating or writing into out, so an
+    # overflow to inf/nan never publishes a half-written checkpoint directory.
+    with safe_open(where[name], "pt") as st:
+        new_norm = folded_norm(st.get_tensor(name), T, kind)
     tc = text_config(cfg)
     cap = tc.get("final_logit_softcapping")
     for c in {id(tc): tc, id(cfg): cfg}.values():  # (a multimodal config may repeat it at the top)
         if c.get("final_logit_softcapping"):
-            c["final_logit_softcapping"] = float(c["final_logit_softcapping"]) / T
-    (out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            new_cap = float(c["final_logit_softcapping"]) / T
+            if not math.isfinite(new_cap) or new_cap <= 0:
+                reason = "overflows" if not math.isfinite(new_cap) else "underflows to non-positive"
+                raise ValueError(f"folding temperature T={T:g} {reason} final_logit_softcapping={c['final_logit_softcapping']!r}")
+            c["final_logit_softcapping"] = new_cap
     bj = md / "basal.json"
     meta = json.loads(bj.read_text(encoding="utf-8")) if bj.exists() else {}
-    meta["temperature_folded"] = float(T) * float(meta.get("temperature_folded", 1.0))
-    (out / "basal.json").write_text(json.dumps(meta, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    new_folded = float(T) * float(meta.get("temperature_folded", 1.0))
+    if not math.isfinite(new_folded) or new_folded <= 0:
+        reason = "overflows" if not math.isfinite(new_folded) else "underflows to non-positive"
+        raise ValueError(f"folding temperature T={T:g} {reason} temperature_folded")
+    meta["temperature_folded"] = new_folded
+    existed = out.exists()
+    out.mkdir(parents=True, exist_ok=True)
+    created_top = set()
+    try:
+        for f in files:
+            rel = f.relative_to(md)
+            top = out / rel.parts[0]
+            if not top.exists():
+                created_top.add(top)
+            (out / rel).parent.mkdir(parents=True, exist_ok=True)
+            if f != where[name]:
+                shutil.copyfile(f, out / rel)
+                continue
+            with safe_open(f, "pt") as st:
+                smeta = st.metadata()
+                tensors = {n: st.get_tensor(n) for n in st.keys()}
+            tensors[name] = new_norm
+            save_file(tensors, str(out / rel), metadata=smeta)
+            del tensors
+        for f in sorted(md.iterdir()):
+            if f.is_file() and f.suffix != ".safetensors" and not f.match(CALIBRATIONS) and f.name not in (
+                    "config.json", "basal.json", "MANIFEST.md", "SHA256SUMS"):  # (their checksums are the source's)
+                dst = out / f.name
+                if not dst.exists():
+                    created_top.add(dst)
+                shutil.copy2(f, dst)
+        for fname, payload in (
+            ("config.json", json.dumps(cfg, indent=2) + "\n"),
+            ("basal.json", json.dumps(meta, indent=1, ensure_ascii=False) + "\n"),
+        ):
+            dst = out / fname
+            if not dst.exists():
+                created_top.add(dst)
+            dst.write_text(payload, encoding="utf-8")
+    except BaseException:
+        if not existed:
+            shutil.rmtree(out, ignore_errors=True)
+        else:
+            for item in created_top:
+                shutil.rmtree(item, ignore_errors=True) if item.is_dir() and not item.is_symlink() else item.unlink(missing_ok=True)
+        raise
     return name, cap, kind
 
 
@@ -296,6 +365,10 @@ def main(argv=None):
     T = a.temperature if a.temperature is not None else pick(cal, a.q_type, a.bucket)
     if not (T > 0 and math.isfinite(T)):
         raise SystemExit(f"temperature {T}: give a positive number")
+    todo = [(f, f.name, read_calibration(f), foreign_calibration) for f in sorted(md.glob(CALIBRATIONS))]
+    todo += [(calp, given_name, cal, calibration_mismatch)] if given else []
+    for _, _, c, _ in todo:
+        rescaled(c, T)  # pre-check calibration temperature rescaling finiteness before writing anything to out
     check_space(md, out, f"--out {out}: the folded checkpoint has the size of the model's weights")
     name, cap, kind = fold_checkpoint(md, out, T)
     from .server import model_content_id, model_weights_id
@@ -304,8 +377,6 @@ def main(argv=None):
     # each file is checked against the source as basal-serve checks it (the model's own files: foreign_calibration; the
     # given one: calibration_mismatch) before rescaled() binds it to the folded folder: rebound, a file of other weights
     # passed the server's identity check with its thresholds
-    todo = [(f, f.name, read_calibration(f), foreign_calibration) for f in sorted(md.glob(CALIBRATIONS))]
-    todo += [(calp, given_name, cal, calibration_mismatch)] if given else []
     for f, dest_name, c, check in todo:
         foreign = check(c, a.model, md)
         if foreign and any(c.get(k) for k in UNVALIDATED_OUT):

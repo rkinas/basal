@@ -313,52 +313,6 @@ def test_finetune_clean_stale_removes_hf_quant_config(tmp_path):
     assert (out / "keep.txt").exists()
 
 
-def test_finetune_split_links_task_groups_without_leakage_or_task_only_lines(tmp_path):
-    """A task question's group on an eligible line links into the union-find so training and heldout groups stay
-    disjoint, while task-only lines remain excluded and split anchors stay preserved."""
-    # Pick two groups that hash to opposite sides of holdout=0.25, seed=0
-    g_train = next(f"group{i}" for i in range(100) if not finetune.in_holdout(f"group{i}", 0.25, 0))
-    g_held = next(f"group{i}" for i in range(100) if finetune.in_holdout(f"group{i}", 0.25, 0))
-    g_task_only = "task_only_group"
-
-    noul = {"type": "noul", "instructions": "Ok?", "gold": "yes"}
-    cls = {"type": "classify", "labels": ["a", "b"], "gold": "a"}
-    lines = [
-        # Line 1: noul has g_held, classify has g_train -> linked with Line 2 via g_train, anchored on g_held!
-        {"state": "s1", "questions": {"q": dict(noul, group=g_held), "c": dict(cls, group=g_train)}},
-        # Line 2: noul has g_train -> must go to the SAME side as Line 1 (heldout)!
-        {"state": "s2", "questions": {"q": dict(noul, group=g_train)}},
-        # Line 3: task-only -> must stay in neither train nor heldout!
-        {"state": "s3", "questions": {"c": dict(cls, group=g_task_only)}},
-        # Additional independent lines to ensure both train and heldout are populated
-        *[{"state": f"x{i}", "group": f"indep_{i}", "questions": {"q": noul}} for i in range(30)],
-    ]
-    p = tmp_path / "data.jsonl"
-    p.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
-
-    train, held, skipped = finetune.split(p, holdout=0.25, seed=0)
-    assert skipped == {"task": 2}
-
-    train_groups = {d["group"] for _, d in train}
-    held_records = [json.loads(line) for line in held]
-    held_groups = set()
-    for rec in held_records:
-        if rec.get("group") is not None:
-            held_groups.add(str(rec["group"]))
-        for q in rec["questions"].values():
-            if q.get("group") is not None:
-                held_groups.add(str(q["group"]))
-
-    # Disjointness across all decision and task groups
-    assert not (train_groups & held_groups)
-    # Both line 1 and line 2 landed together in heldout (anchored on line 1's first decision group g_held)
-    assert g_held in held_groups and g_train in held_groups
-    assert g_train not in train_groups
-    # Task-only line 3 is in neither side
-    assert g_task_only not in held_groups and g_task_only not in train_groups
-    assert all(rec["state"] != "s3" for rec in held_records)
-
-
 def test_finetune_rejects_negative_eval_max(monkeypatch, capsys):
     """Negative --eval-max is rejected at argument parsing while --eval-max 0 is accepted."""
     monkeypatch.setattr(finetune, "resolve", lambda *a, **k: pytest.fail("resolved"))
@@ -652,14 +606,14 @@ def test_calibrate_sample_size_no_false_impossibility_on_uneven_groups():
     # Whole-FIT effective count is tiny (<< 59), yet 60 distinct FIT groups CAN certify max_error 0.05
     deff = calibrate.design_effect_of([r["group"] for r in rows if not calibrate.is_cert(r["group"])])
     assert calibrate.effective(260, 0, deff)[0] < calibrate.accepted_needed(0.05)
-    assert calibrate.sample_size(rows, [], [0.05]) == []
+    assert calibrate.sample_size(rows, [0.05]) == []
 
     cal, _ = calibrate.fit(rows, {"temperature_per_prim": {"noul": 1.0}}, [0.05], min_per_type=10 ** 9, min_blend=0)
     assert cal["thresholds"]["0.05"]["per_type"]["noul"]["confidence"] is not None
 
     # Truly insufficient distinct FIT groups (50 < 59) still produce the categorical warning
     small_rows = [dict(prim="noul", group=fit_g[i // 10]) for i in range(500)]
-    warns = calibrate.sample_size(small_rows, [], [0.05])
+    warns = calibrate.sample_size(small_rows, [0.05])
     assert len(warns) == 1 and "will not be certified at max_error 0.05" in warns[0]
 
 
@@ -672,6 +626,8 @@ def test_selfcheck_make_reference_rejects_truncated_response(tmp_path, monkeypat
     def fake_call(url, path, body=None, timeout=300, key=None):
         if path == "/v1/models":
             return {"models": [{"name": "m", "mode": "eager", "temperature_per_prim": {}}]}
+        if path == "/v1/capabilities":
+            return {}
         idx = calls["n"]
         calls["n"] += 1
         def _keys(q):

@@ -399,7 +399,7 @@ def test_r1_cli_13__an_explicit_group_does_not_join_a_line_numbers_group(tmp_pat
     path = tmp_path / "labels.jsonl"
     path.write_text(json.dumps({"state": "a", "group": "2", "questions": q}) + "\n"
                     + json.dumps({"state": "b", "questions": q}) + "\n", encoding="utf-8")
-    _, decisions, _, _ = read(path)
+    _, decisions = read(path)
     groups = [d["group"] for d in sorted(decisions, key=lambda d: d["line"])]
     assert len(groups) == 2 and groups[0] != groups[1], groups
 
@@ -476,30 +476,6 @@ def test_r1_cli_13__the_unused_in_process_helper_is_gone():
 
 
 # --- CLI-14: the other tools ----------------------------------------------------------------------------------------
-
-def test_r1_cli_14__classify_none_does_not_overwrite_a_label_named_none():
-    """classify with "none": true and a user label named none: the user's label is not silently replaced."""
-    from basal.tasks import expand
-    body = {"state": "The parcel never arrived.", "questions": {"c": {
-        "type": "classify", "labels": {"none": "no complaint at all", "delivery": "a delivery problem"},
-        "none": True}}}
-    try:
-        out, _ = expand(body)
-    except ValueError as e:
-        assert "none" in str(e)
-        return
-    crit = [q for q in out["questions"].values() if isinstance(q, dict) and q.get("criteria")][0]["criteria"]
-    assert "no complaint at all" in crit.values(), crit
-
-
-def test_r1_cli_14__extract_without_a_schema_answers_its_root_field():
-    """Not a bug: an extract question without a schema is one field at the root, answered under the key "", the
-    documented behaviour since 3.0.3 (tests/test_tasks.py pins the answer). Pinned here as the reviewed case: it is
-    accepted, not refused, and expanded as that one root field."""
-    from basal.tasks import expand
-    _, meta = expand({"state": "Invoice 12 of 3 May.", "questions": {"e": {"type": "extract"}}})
-    assert [f[0] for f in meta["e"]["fields"]] == [""] and meta["e"]["keys"] == {"": ("",)}
-
 
 def _loadtest(monkeypatch, tmp_path, handler, *extra):
     from basal import loadtest

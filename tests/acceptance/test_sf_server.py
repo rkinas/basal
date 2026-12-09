@@ -20,8 +20,6 @@ from tests.test_http_status import BODY, AppServer, Engine, post
 
 XF_H13_3 = pytest.mark.xfail(strict=True, reason="SF-H-13.3: rejected: null/true/false keys are served, shown as JSON "
                                                  "(MK-L10); unhashable keys are 422")
-XF_M05_2 = pytest.mark.xfail(strict=True, reason="SF-M-05.2: rejected: documented, with --think auto a task question is "
-                                                 "logged as the task answer served (SERVING.md)")
 
 
 def _serve_with_ui(args, full=True, srv=None):
@@ -152,25 +150,6 @@ def test_sf_m_05_2__think_log_swap_is_undone_when_logging_fails():
     except OSError:
         pass
     assert s.log is None
-
-
-@XF_M05_2
-def test_sf_m_05_2__think_log_keeps_a_task_questions_decisions():
-    """The think server's log line of a request with a classify task must keep the task's decisions
-    (<task>::<label>, with their probabilities), not only the task answer tasks.finish built from them."""
-    from basal.tasks import SEP
-    from basal.think import ThinkServer
-    from tests.test_server import FakeServer
-
-    class Probe(ThinkServer, FakeServer):
-        def __init__(self):
-            FakeServer.__init__(self, lambda p, ids: [1 / len(ids)] * len(ids))
-            self.think, self.think_cal, self.think_cal_name, self.think_log = "auto", {}, "off", "think.jsonl"
-    s, logged = Probe(), []
-    s.log_decision = lambda body, out, *a, **k: logged.append(out)
-    asyncio.run(s._run({"state": "Money back please.", "think": "off",
-                        "questions": {"i": {"type": "classify", "labels": ["refund", "track"]}}}))
-    assert logged and any(SEP in k for k in logged[-1]["answers"])
 
 
 # -- M-05.3: the lanes, the media thread and MPS out of memory ---------------------------------------------------------

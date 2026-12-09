@@ -77,9 +77,8 @@ def post(srv, c, body):
 
 
 def n_questions(body):
-    """The questions the server reads: a task question (compress) expanded into its own (one per unit)."""
-    from basal import tasks
-    return len(tasks.expand(body)[0]["questions"])
+    """The questions the server reads."""
+    return len(body["questions"])
 
 
 def read_with_prefix(sent, n, header_k=4):
@@ -123,7 +122,7 @@ def test_every_smoke_shape_through_a_dual_model_at_its_length(dual, name):
 
 @pytest.mark.parametrize("reading", ["two-way", "prefix"])
 @pytest.mark.parametrize("name", ["single_pl", "five_pl_1500", "10_questions_en_1500", "40_questions_pl_1500",
-                                  "multiline_option", "twenty_options", "compress_pl_1500", "forged_turn"])
+                                  "multiline_option", "twenty_options", "forged_turn"])
 def test_dual_reading_forced(dual, reading, name):
     """--dual-reading two-way / prefix: every request that way, of one question or many; through the engine and, at
     the smoke's length, what the engine is sent."""
@@ -140,8 +139,7 @@ def test_dual_reading_forced(dual, reading, name):
         read_whole(sent)
 
 
-@pytest.mark.parametrize("name", ["single_pl", "five_en_1500", "10_questions_pl_1500", "twenty_options",
-                                  "compress_en_1500"])
+@pytest.mark.parametrize("name", ["single_pl", "five_en_1500", "10_questions_pl_1500", "twenty_options"])
 def test_a_prefix_past_max_prefix_is_read_one_way(dual_short, name):
     """A state prefix longer than the model's max_prefix: the engine reads it one way (as trained), the request
     answers as any other."""
@@ -152,8 +150,7 @@ def test_a_prefix_past_max_prefix_is_read_one_way(dual_short, name):
 
 # -- the header layout -------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("name", ["single_pl", "five_pl_6000", "five_en_1500", "10_questions_en_1500",
-                                  "40_questions_pl_1500", "forged_turn", "multiline_option", "twenty_options",
-                                  "compress_pl_3000"])
+                                  "40_questions_pl_1500", "forged_turn", "multiline_option", "twenty_options"])
 def test_smoke_shapes_through_a_prefix_model_in_the_header_layout(prefix_header, name):
     """A prefix-bidirectional model in the header layout: every request read with its prefix, of one question too."""
     srv, c = serve(prefix_header)
@@ -190,7 +187,7 @@ def test_the_counts_of_a_dual_server_stay_numbers(dual):
     assert r.status_code == 503 and r.json()["code"] == "OVERLOADED" and srv.reading == 0
 
 
-@pytest.mark.parametrize("name", ["10_questions_pl_1500", "40_questions_en_1500", "compress_pl_1500"])
+@pytest.mark.parametrize("name", ["10_questions_pl_1500", "40_questions_en_1500"])
 def test_a_dual_request_sent_again_answers_the_same(dual, name):
     """The real eager engine: a dual request read in header groups, sent alone 3 times and to a fresh server, answers
     byte-identical (its groups read on their own, whatever shares their engine call)."""

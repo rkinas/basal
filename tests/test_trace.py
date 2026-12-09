@@ -101,14 +101,12 @@ def test_act_tells_a_refused_action_from_a_cheapest_defer():
     assert c["action"] == "defer" and c["reason"].endswith("the defer action") and "below" not in c["reason"]
 
 
-def test_skip_and_error_and_a_task():
-    qs = {"team": CHOICE, "billing": dict(NOUL, ask_if={"team": ["b"]}), "bad": {"type": "colour"},
-          "kind": {"type": "classify", "labels": ["invoice", "complaint"]}}
+def test_skip_and_error():
+    qs = {"team": CHOICE, "billing": dict(NOUL, ask_if={"team": ["b"]}), "bad": {"type": "colour"}}
     out = traced(qs, errors="per_question")
     t = out["trace"]
     assert out["answers"]["billing"] is None and t["billing"]["action"] == "skip" and "ask_if" in t["billing"]["reason"]
     assert t["bad"]["action"] == "error" and t["bad"]["reason"] == out["answers"]["bad"]["error"]
-    assert t["kind"]["action"] == "answer" and "classify" in t["kind"]["reason"]
 
 
 @pytest.mark.parametrize("value", ["yes", 1, None])

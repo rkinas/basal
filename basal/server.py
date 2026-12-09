@@ -6,8 +6,7 @@
                         "early_exit": "off"|"0.99"|... (optional)}
                        also the shape of vLLM's structured-diffusion example: "ask_if" / "depends_on" on a question (a
                        skipped question is answered null) and "images" for image media
-  POST /v1/basal       same as /v1/systemone; also the experimental task types classify, verify, compress, extract
-                       (basal/tasks.py) and rank (any number of candidates, basal/rank.py; on /v1/systemone too)
+  POST /v1/basal       same as /v1/systemone; also rank (any number of candidates, basal/rank.py; on /v1/systemone too)
   POST /v1/decisions   OpenAI's Decisions API (predicate / choice / score), decided as /v1/systemone (basal/decisions.py)
   GET  /v1/models
   GET  /health
@@ -65,7 +64,7 @@ from .textio import read_text
 from .gdn_graph import (default_fast as gdn_default_fast, fp8_experimental_warning as gdn_fp8_experimental_warning,
                         fp8_shape_refused as gdn_fp8_shape_refused, is_gdn, options_refused as gdn_options_refused,
                         refused as gdn_refused)
-from . import decision_log, decision_rules, rank, tasks
+from . import decision_log, decision_rules, rank
 from .request import (BIG_BODY, BODY_TIMEOUT_S, CHECKED, HEAD_TIMEOUT_S, MAX_BODY_BYTES, MAX_HEAD_BYTES,
                       _check_option_keys, _find_head_end, bounded_http_protocol, check_json, is_multipart, json_key,
                       limit_body, multipart_body, multipart_key, named_options, read_multipart, request_json, text_of)
@@ -397,7 +396,7 @@ class _OwnTimeout(Exception):
 
 def branch_count(q):
     """What a question of a request costs before it is read: one branch per label of a multi question or a tool set
-    ("multi": true), one for any other question (tasks and rank have limits of their own)."""
+    ("multi": true), one for any other question (rank has limits of its own)."""
     if q.get("type", "choice") == "multi" and isinstance(q.get("criteria"), (dict, list)):
         return max(1, len(q["criteria"]))
     if q.get("type") == "tool" and q.get("multi") and isinstance(q.get("tools"), list):
@@ -420,20 +419,16 @@ def check_body(body, max_branches=MAX_BRANCHES):
     check_branches(body["questions"], max_branches)
 
 
-def check_branches(questions, max_branches=MAX_BRANCHES, tasks_of=None, later=0):
-    """At most max_branches branches (branch_count) in a request's questions; tasks_of: the task questions they were
-    expanded from (each claim, unit or field a question of its own), named in the message; later: the most decisions
-    the items of its extract list fields can take in their second round (3.0), counted with them before the run."""
-    n = sum(branch_count(q) for q in questions.values()) + later
+def check_branches(questions, max_branches=MAX_BRANCHES):
+    """At most max_branches branches (branch_count) in a request's questions."""
+    n = sum(branch_count(q) for q in questions.values())
     if n > max_branches:
-        how = " (its task questions expanded)" if tasks_of else ""
-        if later:
-            how = f" (its task questions expanded, {later} of them the most decisions its list items can take)"
-        raise RequestError(f"{n} branches{how} (a question counts 1, a multi question or a tool set one per label): "
+        raise RequestError(f"{n} branches (a question counts 1, a multi question or a tool set one per label): "
                            f"more than this server's --max-branches {max_branches}")
 
 
 QUESTION_TYPES = ("choice", "noul", "score", "act", "multi", "tool")  # the types a question can have
+REMOVED_TASK_TYPES = ("classify", "verify", "compress", "extract")  # experimental task types removed in 3.0.5
 
 
 def multi_threshold(q):
@@ -456,6 +451,9 @@ def to_items(state, questions, max_opts=MAX_OPTIONS, force_lang=None, langs=None
     state_pl = not force_lang and lang_of(state) == "pl"
     for name, q in questions.items():
         t = q.get("type", "choice")
+        if t in REMOVED_TASK_TYPES:
+            raise RequestError(f"question {name!r}: experimental task type {t!r} was removed in basal 3.0.5; "
+                               "use choice, noul, score, act, multi, tool, or rank directly")
         if t not in QUESTION_TYPES:
             raise RequestError(f"question {name!r}: unknown type {t!r}")
         instr = _text(q.get("instructions", ""))
@@ -602,10 +600,11 @@ def act_spec(name, q, outcomes):
                                f"'defer' (the short form {{\"wrong\": W, \"defer\": D}} has no other action)")
         return _needs_defer(name, dict(costs=None, short=(w, d), outcomes=list(outcomes), defer=defer,
                                        max_error=max_error))
+    by_key = {json_key(z): z for z in outcomes}
     for a, row in costs.items():
-        if not isinstance(row, dict) or set(row) != set(outcomes):
+        if not isinstance(row, dict) or set(row) != set(by_key):
             raise RequestError(f"question {name!r}: costs[{a!r}] must give a cost for every outcome {outcomes}")
-    C = {a: {z: _cost(name, v) for z, v in row.items()} for a, row in costs.items()}
+    C = {a: {by_key[k]: _cost(name, v) for k, v in row.items()} for a, row in costs.items()}
     defer = q.get("defer_action") or next((a for a in ("defer", "human") if a in C), None)
     if defer not in C and q.get("defer_action") is not None:
         raise RequestError(f"question {name!r}: defer_action {defer!r} is not among the actions {list(C)}")
@@ -1013,7 +1012,7 @@ def _sections(cal, path):
     a request with a traceback) -> SystemExit naming the part."""
     if not isinstance(cal, dict):
         raise SystemExit(f"{path}: a calibration file is a JSON object, got {type(cal).__name__}")
-    for key in ("temperature_per_prim", "temperature_per_bucket", "thresholds", "conformal", "multi", "task_thresholds"):
+    for key in ("temperature_per_prim", "temperature_per_bucket", "thresholds", "conformal", "multi"):
         if cal.get(key) is not None and not isinstance(cal[key], dict):
             raise SystemExit(f"{path}: {key} must be an object, got {type(cal[key]).__name__}")
     for t, bs in (cal.get("temperature_per_bucket") or {}).items():
@@ -1052,8 +1051,8 @@ def _entries(path, where, section):
 
 
 def check_thresholds(cal, path):
-    """The thresholds, conformal levels, fitted fallback thresholds and task thresholds of a calibration file, as
-    basal-serve reads them at a request (certified, plain_limits, stored_fallback, tasks): objects where it reads
+    """The thresholds, conformal levels and fitted fallback thresholds of a calibration file, as
+    basal-serve reads them at a request (certified, plain_limits, stored_fallback): objects where it reads
     objects, and each value None, a number or numeric text within 0..1, read as a number (in place). A hand-edited
     or corrupt file is refused at start-up with the key named, not answered 500 at a request or GET /v1/models; the
     files basal-calibrate writes, and every published one, pass unchanged. The max_error and coverage keys are read as
@@ -1072,8 +1071,6 @@ def check_thresholds(cal, path):
         parent[name] = out
     numeric_keys(cal, "thresholds", "thresholds")
     numeric_keys(cal.get("conformal"), "levels", "conformal.levels")
-    for task in list((cal.get("task_thresholds") or {}) if isinstance(cal.get("task_thresholds"), dict) else ()):
-        numeric_keys(cal["task_thresholds"], task, f"task_thresholds[{task!r}]")
     for target, e in _entries(path, "thresholds", cal.get("thresholds")):
         _share(path, f"thresholds key {target!r}", target, key=True)
         if "confidence" in e:
@@ -1089,10 +1086,6 @@ def check_thresholds(cal, path):
     for sid, e in _entries(path, "multi", cal.get("multi")):
         if e.get("fallback_threshold") is not None:
             e["fallback_threshold"] = _share(path, f"multi[{sid!r}].fallback_threshold", e["fallback_threshold"])
-    for task, e in _entries(path, "task_thresholds", cal.get("task_thresholds")):
-        for target, thr in e.items():
-            _share(path, f"task_thresholds[{task!r}] key {target!r}", target, key=True)
-            e[target] = _share(path, f"task_thresholds[{task!r}][{target!r}]", thr)
 
 
 def check_calibration(cal, fmt, path):
@@ -1927,7 +1920,7 @@ def refuse_backend(path, sig):
         raise SystemExit(f"--decision-rules {path}: {e} ({e.code})") from None
 
 
-SERVED_TYPES = QUESTION_TYPES + ("rank",) + tasks.TASKS  # the question types a request may ask (GET /v1/capabilities)
+SERVED_TYPES = QUESTION_TYPES + ("rank",)  # the question types a request may ask (GET /v1/capabilities)
 
 
 def capabilities_payload(srv, mode, mcp=False, ui=False):
@@ -2193,6 +2186,48 @@ WEIGHTS_ELSEWHERE = ("gguf", "ollama", "llamacpp")
 NOT_MODEL_FILES = ("*.md", "SHA256SUMS*", ".gitattributes", "LICENSE*", "*.png", "*.jpg", "*.jpeg", "*.gif", "*.svg",
                    "*.webp", "CALIBRATION*.json", "prepared/*")
 WEIGHTS = (".safetensors", ".bin", ".gguf", ".pt", ".pth", ".npz")  # a snapshot without one holds the metadata only
+INDEX_FILES = ("model.safetensors.index.json", "pytorch_model.bin.index.json")
+
+
+def _indexed_shards(p):
+    """Unique (normalized_posix_rel, Path) entries named in weight_map of any weight index in p."""
+    from pathlib import PurePosixPath, PureWindowsPath
+    out = {}
+    for idx_name in INDEX_FILES:
+        idx_path = p / idx_name
+        if idx_path.is_symlink() and not idx_path.exists():
+            raise OSError(f"{idx_path}: broken weight index symlink")
+        if not idx_path.is_file():
+            continue
+        try:
+            data = json.loads(idx_path.read_text(encoding="utf-8"))
+        except ValueError as e:
+            raise ValueError(f"{idx_path}: invalid weight index ({e})") from e
+        wm = data.get("weight_map") if isinstance(data, dict) else None
+        if not isinstance(wm, dict):
+            raise ValueError(f"{idx_path}: weight_map must be an object")
+        for raw_rel in wm.values():
+            if not isinstance(raw_rel, str) or not raw_rel or "\\" in raw_rel or raw_rel.startswith("/"):
+                raise ValueError(f"{idx_path}: indexed shard path {raw_rel!r} must be a relative checkpoint path")
+            rel_p = PurePosixPath(raw_rel)
+            win_p = PureWindowsPath(raw_rel)
+            if rel_p.is_absolute() or Path(raw_rel).is_absolute() or win_p.is_absolute() or win_p.drive \
+                    or ".." in rel_p.parts:
+                raise ValueError(f"{idx_path}: indexed shard path {raw_rel!r} escapes checkpoint directory")
+            norm_parts = [part for part in rel_p.parts if part not in ("", ".")]
+            if not norm_parts:
+                raise ValueError(f"{idx_path}: indexed shard path {raw_rel!r} is empty")
+            rel = "/".join(norm_parts)
+            if rel not in out:
+                out[rel] = p.joinpath(*norm_parts)
+    return sorted(out.items())
+
+
+def _has_weight_files(md):
+    p = Path(md)
+    if any(f.is_file() for f in p.rglob("*") if f.name.endswith(WEIGHTS)):
+        return True
+    return any(rel.endswith(WEIGHTS) and shard.is_file() for rel, shard in _indexed_shards(p))
 
 
 def model_files(md):
@@ -2210,7 +2245,14 @@ def model_files(md):
         if f.is_dir() or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
             continue
         # the link itself names the blob (a blob may link on, to a store elsewhere)
-        blob = Path(os.path.normpath(f.parent / os.readlink(f))) if f.is_symlink() else None
+        blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
+        if blob is None or blob.parent.resolve() != blobs or not f.is_file():
+            return None
+        out[rel] = (f.stat().st_size, blob.name)
+    for rel, f in _indexed_shards(p):
+        if rel in out:
+            continue
+        blob = Path(os.path.normpath(f.parent.resolve() / os.readlink(f))) if f.is_symlink() else None
         if blob is None or blob.parent.resolve() != blobs or not f.is_file():
             return None
         out[rel] = (f.stat().st_size, blob.name)
@@ -2235,6 +2277,12 @@ def model_content(md):
         if not f.is_file() or hidden or any(fnmatchcase(rel, x) for x in NOT_MODEL_FILES):
             continue
         out[rel] = verified_file(f)
+    for rel, shard in _indexed_shards(p):
+        if rel in out:
+            continue
+        if not shard.is_file():
+            raise FileNotFoundError(f"{p}: indexed shard {rel!r} is missing or not a file")
+        out[rel] = verified_file(shard)
     return out if any(r.endswith(WEIGHTS) for r in out) else None
 
 
@@ -2310,7 +2358,7 @@ def calibration_mismatch(cal, name, md, adapter=None, kind=None, content=None, h
     if (md is not None and kind not in WEIGHTS_ELSEWHERE
             and (had_thresholds or any(cal.get(k) for k in UNVALIDATED_OUT))
             and not (isinstance(fitted, dict) and fitted.get("model") and fitted.get("model_content"))
-            and model_files(md) is None and any(f.is_file() for f in Path(md).rglob("*") if f.name.endswith(WEIGHTS))):
+            and model_files(md) is None and _has_weight_files(md)):
         return "the local checkpoint has no verified calibration content binding; refit on these weights"
     fitted = cal.get("fitted_on")
     if not isinstance(fitted, dict) or not fitted.get("model"):
@@ -2401,7 +2449,7 @@ def foreign_calibration(cal, name, md, kind=None, content=None, had_thresholds=F
 
 # the parts of a file fitted on other option orders, another layout or another model that do not hold for the served
 # ones
-UNVALIDATED_OUT = ("thresholds", "multi", "task_thresholds", "conformal")
+UNVALIDATED_OUT = ("thresholds", "multi", "conformal")
 ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
 
 
@@ -2493,6 +2541,38 @@ def _vl_norm_val(val):
     return val
 
 
+_VL_OUTER17 = frozenset({1, 2, 3, 4, 6, 7, 8, 9, 10, 37, 38, 39, 40, 42, 43, 44, 45})
+_VL_SLIDING37 = frozenset({
+    1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22,
+    24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 37, 38, 39, 40, 42, 43, 44, 45,
+})
+
+
+def _vl_norm_u1_layers(val):
+    if not isinstance(val, str):
+        return val
+    s = val.strip()
+    low = s.lower()
+    if low in ("outer17", "sliding37", "none"):
+        return low
+    if not s:
+        return "none"
+    parts = [p.strip() for p in s.split(",")]
+    if all(p == "" for p in parts):
+        return "none"
+    try:
+        ints = {int(p) for p in parts if p}
+    except ValueError:
+        return s
+    if not ints:
+        return "none"
+    if ints == _VL_OUTER17:
+        return "outer17"
+    if ints == _VL_SLIDING37:
+        return "sliding37"
+    return ",".join(str(x) for x in sorted(ints))
+
+
 def _vl_norm(key, val):
     if val is None or isinstance(val, bool):
         return val
@@ -2511,7 +2591,10 @@ def _vl_norm(key, val):
     if key == "varloop_options":
         if isinstance(val, dict) and not val:
             return None
-        return _vl_norm_val(val)
+        norm = _vl_norm_val(val)
+        if isinstance(norm, dict) and isinstance(norm.get("u1_a16_layers"), str):
+            norm["u1_a16_layers"] = _vl_norm_u1_layers(norm["u1_a16_layers"])
+        return norm
     return val
 
 
@@ -2589,6 +2672,8 @@ def read_calibration(path):
     except (TypeError, ValueError, OverflowError):
         raise SystemExit(f"{path}: its option orders (fitted_on.orders or orders) are no number of orders, \"auto\" "
                          "or \"2le...\": fix the file, or refit it with basal-calibrate") from None
+    data.pop("task_thresholds", None)
+    data.pop("task_gates", None)
     return data
 
 
@@ -2597,8 +2682,8 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     """The calibration basal-serve applies -> (calibration dict, its file, None or why it is unvalidated). A file
     fitted on other option orders than the served ones gives wrong temperatures and thresholds: the file for the
     served orders, CALIBRATION[.<engine>].o<orders>.json, is used when the model ships one; otherwise the file is kept
-    for its temperatures without its thresholds, fitted fallback thresholds, task thresholds and conformal levels
-    (max_error defers, tasks report automated: null, answer sets hold every option), and the answers are marked
+    for its temperatures without its thresholds, fitted fallback thresholds and conformal levels
+    (max_error defers, answer sets hold every option), and the answers are marked
     unvalidated. An explicit --calibration file is not replaced. adapter (--adapter): the adapter directory's own files
     come first; the model's file is the base model's, kept the same way as a file of other orders. An explicit
     --calibration file is applied as it is under an adapter too (it may be fitted with one); calibration_mismatch checks
@@ -3626,13 +3711,13 @@ class Server:
             return (f"question {q['name']!r}: the prompt is {longest[j]} tokens (state, question and options), more "
                     f"than the {limit[0]} tokens of {limit[1]}; {hint}")
         e = RequestError(message(i))
-        # (every question over the context, by the name the request gave it (a task question's, for its parts), with
-        # the message of its longest prompt: "errors": "per_question" answers each with its own)
+        # (every question over the context, with the message of its longest prompt: "errors": "per_question" answers
+        # each with its own)
         e.questions = {}
         for j in sorted(range(len(longest)), key=longest.__getitem__, reverse=True):
             if longest[j] > cap:
                 q = qs[branches[j][0]]
-                e.questions.setdefault(q.get("client_name", q["name"]), message(j))
+                e.questions.setdefault(q["name"], message(j))
         raise e
 
     async def serve(self, body):
@@ -3786,7 +3871,7 @@ class Server:
             bare = dict(small, state="")
 
             def fields_for(qs):
-                return small if any(tasks.is_task(x) or rank.is_rank(x) for x in qs.values()) else bare
+                return small if any(rank.is_rank(x) for x in qs.values()) else bare
             for name, q in questions.items():  # each question on its own fields (without its gates), over the state
                 try:
                     self.admit(dict(fields_for({name: q}), questions={name: ungated(q)}))
@@ -3835,7 +3920,7 @@ class Server:
         out["usage"]["errors"] = [n for n in questions if n in bad]
         out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)  # (every pass of the request)
         if not left and (self.log or getattr(self, "think_log", None)):
-            self.log_served(body, body, out["answers"], out, None, None, False)
+            self.log_served(body, body, out["answers"], out, None, None)
         return out
 
     reading = 0  # requests whose body the HTTP routes are reading (not yet in flight)
@@ -3895,22 +3980,21 @@ class Server:
 
     def option_cap(self):
         """The most options a question can have here: the prompt format's (max_options), or fewer when the engine
-        reads fewer option codes (max_codes: Ollama's 20). Task questions and rank shortlists are built within it."""
+        reads fewer option codes (max_codes: Ollama's 20). Rank shortlists are built within it."""
         cap = getattr(self.backend, "max_codes", None)
         return self.max_options if cap is None else min(self.max_options, cap)
 
     def admit(self, body):
         """Every check of a request that needs no engine work, in one place before any of it (media decoding,
         rendering, the queue), so an invalid request answers 422 before the engine runs, never after: the body's shape
-        and JSON (check_json), early_exit, lang, media against this server, task questions expanded within
-        --max-branches, rank questions (rank.admit), every question read as to_items reads it (without the state),
-        ask_if / depends_on, the engine's option cap and evidence. Server.decide admits every request it decides
-        (rank's and tasks' own requests too). -> (the request with its task questions expanded, the task plans or None,
-        its ask_if gates: ask_gates, read here once for decide; None for a rank request)."""
+        and JSON (check_json), early_exit, lang, media against this server, rank questions (rank.admit), every
+        question read as to_items reads it (without the state), ask_if / depends_on, the engine's option cap and
+        evidence. Server.decide admits every request it decides (rank's own requests too). -> (the request, its
+        ask_if gates: ask_gates, read here once for decide; None for a rank request)."""
         max_branches = getattr(self, "max_branches", MAX_BRANCHES)
         check_body(body, max_branches)
         check_json(body, known=CHECKED.get())  # (the fields of a long body were checked as it was read)
-        check_selectors(body)  # (decision rules: noul and score questions without media, before task expansion)
+        check_selectors(body)  # (decision rules: noul and score questions without media)
         pol = body.get("early_exit")
         if pol is not None:
             allowed = sorted(getattr(self.backend, "policies", {}))
@@ -3944,17 +4028,11 @@ class Server:
                     raise RequestError(f"media {i}: data must be a base64 string")
         if any(rank.is_rank(q) for q in body["questions"].values()):
             rank.admit(self, body)  # (its own requests are admitted as they are made)
-            return body, None, None
-        orig, plans = body, None
-        if any(tasks.is_task(q) for q in body["questions"].values()):  # classify / verify / compress / extract
-            # (each claim, unit or field: a question of its own; a text field's lines grouped within the option cap)
-            body, plans = tasks.expand(body, self.option_cap())
-            check_branches(body["questions"], max_branches, tasks_of=plans,
-                           later=sum(p.get("later", 0) for p in plans.values()))
+            return body, None
         qs = to_items("", body["questions"], self.max_options, force_lang=lang or "en")  # (read, nothing rendered)
         # (the gates name question keys, noul's yes / no and score levels as the client gave them, never the state's
         # language or text: decide takes them from here, the check of a long chain no longer run twice)
-        gates = ask_gates(orig["questions"], qs)
+        gates = ask_gates(body["questions"], qs)
         cap = getattr(self.backend, "max_codes", None)  # an engine that reads fewer option codes (Ollama: 20)
         for q in qs:
             if cap is not None and len(q["options"]) > cap:
@@ -3973,7 +4051,7 @@ class Server:
             for q in ev_q:
                 if q["type"] == "multi" or q.get("multi"):
                     raise RequestError(f"question {q['name']!r}: evidence is not supported for multi")
-        return body, plans, gates
+        return body, gates
 
     def media_refused(self, body, pol):
         """A request with media that this server or the request's other fields rule out -> RequestError, before any
@@ -4810,7 +4888,7 @@ class Server:
         t0 = time.perf_counter()
         orig = body
         logged_req = orig if request is None else request
-        body, plans, gates = self.admit(body)  # (every check that needs no engine work, before any)
+        body, gates = self.admit(body)  # (every check that needs no engine work, before any)
         media_selectors(body)  # (decision rules: refused per question with media, before it is decoded)
         rate = getattr(self, "review_rate", None)  # --review-sample (basal/decision_log.py), and the log's ids
         # (the think server's log is its think_log: its rank requests take this draw and these ids too)
@@ -4830,11 +4908,6 @@ class Server:
         m = self.media_of(body, pol) if body.get("media") is None else \
             await asyncio.get_running_loop().run_in_executor(self.prep_pool(), self.media_of, body, pol)
         qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"))
-        if plans:
-            for q in qs:
-                head = q["name"].split(tasks.SEP, 1)[0]
-                if q["name"] not in orig["questions"] and head in plans:
-                    q["client_name"] = head
         if _dual_mode is not None:
             self.prepare(qs, m is not None, forced_mode=_dual_mode)
         else:
@@ -4885,78 +4958,27 @@ class Server:
             all_longest.extend(r_long)
         out = await self.assemble(body, qs, branches, outs, m, n_tok, n_media, all_longest, second, truncation, lane, t0,
                                   reread, rules)
-        a2 = None
-        if plans:  # extract's spans need a second round of decisions
-            r2 = tasks.second_round(out, orig, plans, self.option_cap())
-            if r2 is not None:
-                dual_mode = qs[0].get("mode") if getattr(self, "dual", False) and qs else None
-                try:
-                    if dual_mode is not None:
-                        out2 = await self.decide(r2, log=False, _dual_mode=dual_mode)
-                    else:
-                        out2 = await self.decide(r2, log=False)
-                except RequestError as e:
-                    if getattr(e, "questions", None):
-                        mapped = {}
-                        for k, msg in e.questions.items():
-                            head = k.split(tasks.SEP, 1)[0]
-                            mapped.setdefault(head if head in plans else k, msg)
-                        e.questions = mapped
-                    raise
-                a2 = out2["answers"]
-                for k in ("input_tokens", "output_tokens", "branches"):
-                    out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
-                for k in ("second_order_branches", "reread_branches"):
-                    if k in out["usage"] or k in out2["usage"]:
-                        out["usage"][k] = out["usage"].get(k, 0) + out2["usage"].get(k, 0)
-                if "media" in out["usage"] and "media" in out2["usage"]:
-                    out["usage"]["media"]["media_tokens"] = (
-                        out["usage"]["media"].get("media_tokens", 0)
-                        + out2["usage"]["media"].get("media_tokens", 0)
-                    )
-                out["usage"]["longest_prompt_tokens"] = max(
-                    out["usage"].get("longest_prompt_tokens", 0),
-                    out2["usage"].get("longest_prompt_tokens", 0),
-                )
-                trunc2 = out2["usage"].get("truncated")
-                if trunc2:
-                    trunc1 = out["usage"].get("truncated")
-                    if not trunc1 or trunc2.get("dropped_tokens", 0) > trunc1.get("dropped_tokens", 0):
-                        out["usage"]["truncated"] = dict(trunc2)
-                if "think_questions" in out2["usage"]:
-                    out["usage"]["think_questions"] = (
-                        out["usage"].get("think_questions", 0) + out2["usage"]["think_questions"]
-                    )
-                if "reasoning_tokens" in out2["usage"]:
-                    out["usage"]["reasoning_tokens"] = (
-                        out["usage"].get("reasoning_tokens", 0) + out2["usage"]["reasoning_tokens"]
-                    )
-        decisions = {**out["answers"], **(a2 or {})}  # (the log's: before finish turns them into the task answers)
-        if plans:  # the task answers from their decision answers
-            out = tasks.finish(out, orig, plans, self.cal_of(qs[0] if qs else None) if m is None else {}, a2)
-            out["usage"]["latency_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+        decisions = dict(out["answers"])
         out = await self.second_readout(orig, out, qs, log)
         if gates:  # (after a second readout: the gates read the answers the request gets)
             skipped = skip_answers(out["answers"], gates, qs)
             if skipped:
                 out["usage"]["skipped"] = skipped
         if log:  # (after ask_if: a question the client gets as null is logged null)
-            self.log_served(body, logged_req, decisions, out, review, part, bool(plans))
+            self.log_served(body, logged_req, decisions, out, review, part)
         self.mark_review(out, review, orig["questions"])
         return decisions_last(out)
 
-    def log_served(self, body, request, decisions, out, review, part, tasks_in=False):
-        """--log-decisions: the request's line, once its answers are final (ask_if decided): its decisions (a task's
-        decisions take the review probability of its task answer), those of a question ask_if skipped null, with the
-        client request's draw and ids (review) and, for a request of a rank question, its part. The think server
-        logs its served answers instead (ThinkServer.log_served)."""
+    def log_served(self, body, request, decisions, out, review, part):
+        """--log-decisions: the request's line, once its answers are final (ask_if decided): its decisions, those of a
+        question ask_if skipped null, with the client request's draw and ids (review) and, for a request of a rank
+        question, its part. The think server logs its served answers instead (ThinkServer.log_served)."""
         if not self.log:
             return
         skipped = set(out["usage"].get("skipped") or ())
-        if skipped:  # (a task question's decisions are <question>::<part>)
-            decisions = {k: None if k in skipped or tasks_in and k.split(tasks.SEP, 1)[0] in skipped else a
-                         for k, a in decisions.items()}
-        self.log_decision(body, {"answers": decisions}, review, request, part, final=out["answers"])
+        if skipped:
+            decisions = {k: None if k in skipped else a for k, a in decisions.items()}
+        self.log_decision(body, {"answers": decisions}, review, request, part)
 
     @staticmethod
     def mark_review(out, review, questions):
@@ -5108,12 +5130,9 @@ class Server:
                 break
             truncation = t
             langs = {q["name"]: q["lang"] for q in qs}
-            clients = {q["name"]: q["client_name"] for q in qs if "client_name" in q}
             qs = to_items(state, body["questions"], self.max_options, force_lang=body.get("lang"), langs=langs)
             for q in qs:
                 q["lang"] = langs[q["name"]]  # the language of the whole state
-                if q["name"] in clients:
-                    q["client_name"] = clients[q["name"]]
             if forced_mode is not None:
                 self.prepare(qs, forced_mode=forced_mode)
             else:
@@ -5126,7 +5145,7 @@ class Server:
             e = RequestError("evidence is not available for a state truncated to the context (shorten the state)")
             # (each question that asks for evidence, by its name: "errors": "per_question" answers each with this
             # error and decides the others, as for a prompt over the context)
-            e.questions = {q.get("client_name", q["name"]): f"question {q['name']!r}: {e}" for q in qs
+            e.questions = {q["name"]: f"question {q['name']!r}: {e}" for q in qs
                            if body["questions"][q["name"]].get("evidence")}
             raise e
         self.check_context(qs, branches, longest)
@@ -5243,12 +5262,11 @@ class Server:
             raw = text.encode("utf-8", "surrogatepass")
         return hashlib.sha256(raw).hexdigest()
 
-    def log_decision(self, body, out, review=None, request=None, part=None, final=None):
+    def log_decision(self, body, out, review=None, request=None, part=None):
         """Propensity log (one JSON line per request): the served probabilities q(a) of every question, so production
         feedback can later be used off-policy. `reviewed` is filled in by the caller's feedback, not here.
-        request_sha256: the sha256 of the request's state and questions as sent (request, default body: a task
-        request's questions as the client gave them, not the decisions they were expanded into), and of its media and
-        language when it has them; the "images" alias is keyed as the media items it stands for (the think server logs
+        request_sha256: the sha256 of the request's state and questions as sent (request, default body), and of its
+        media and language when it has them; the "images" alias is keyed as the media items it stands for (the think server logs
         the request as it came, decide() as it turned it into media). The audit sample draws by this same key.
         request_key: the request's identity for basal-feedback, from the request as received in the form
         --log-requests stores it (decision_log.request_key: its order and its reading settings kept). After those
@@ -5270,19 +5288,12 @@ class Server:
                 return [finite(x) for x in v]
             return v
         questions = body.get("questions") if isinstance(body.get("questions"), dict) else {}
-        final = final or {}
-
-        def review_p(k, a):  # (a task's decision <task>::<part>: as its task answer, which says whether it is automated)
-            task = k.split(tasks.SEP, 1)[0]
-            if k not in final and tasks.SEP in k and task in final:
-                return decision_log.review_p(final[task], review)
-            return decision_log.review_p(a, review, questions.get(k))
         rec = {"ts": time.time(), "model": self.name, "request_sha256": h, "reviewed": None,
                "answers": {k: None if a is None else  # (null: skipped by ask_if, as the client got it)
                            {**{f: v for f, v in a.items() if f in ("type", "choice", "action", "selected", "tool",
                                                                    "tools", "probabilities", "confidence", "error",
                                                                    "code")},
-                            "review_p": review_p(k, a)}
+                            "review_p": decision_log.review_p(a, review, questions.get(k))}
                            for k, a in out["answers"].items()},
                "request_id": review["request_id"], "id": review["id"], "group": review["group"],
                "request_key": decision_log.request_key(stored),

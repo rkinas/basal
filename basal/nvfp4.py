@@ -256,6 +256,15 @@ class NVFP4Linear(torch.nn.Module):
         xg = torch.tensor([max(float(amax), 1e-6) * MARGIN / (FP4_MAX * E4M3_MAX)], device=q.device)
         return cls(q, s, wg, xg, None if lin.bias is None else lin.bias.detach())
 
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                       missing_keys, unexpected_keys, error_msgs)
+        inv_g = self.inv_g.detach().float()
+        alpha = self.alpha.detach().float()
+        self.register_buffer("xg", (1.0 / inv_g).reshape(self.xg.shape), persistent=False)
+        self.register_buffer("wg", (alpha * inv_g).reshape(self.wg.shape), persistent=False)
+
     def part(self, o, n):
         if o % 128 != 0 or n % 128 != 0:
             raise ValueError(f"NVFP4Linear.part requires multiples of 128, got rows {o} .. {o + n}")
@@ -263,8 +272,15 @@ class NVFP4Linear(torch.nn.Module):
             raise ValueError(f"NVFP4Linear.part rows {o} .. {o + n} out of range for out_features={self.out_features}")
         cols = self.in_features // BLOCK
         C = -(-cols // 4) * 4
-        return NVFP4Linear(self.weight[o: o + n], self.weight_scale[o * C: (o + n) * C], self.wg, self.xg,
-                           None if self.bias is None else self.bias[o: o + n])
+        inv_g = self.inv_g.detach()
+        alpha = self.alpha.detach()
+        xg = (1.0 / inv_g.float()).reshape(self.xg.shape)
+        wg = (alpha.float() * inv_g.float()).reshape(self.wg.shape)
+        sub = NVFP4Linear(self.weight[o: o + n], self.weight_scale[o * C: (o + n) * C], wg, xg,
+                          None if self.bias is None else self.bias[o: o + n])
+        sub.alpha = torch.nn.Parameter(alpha if alpha.is_meta else alpha.clone(), requires_grad=False)
+        sub.inv_g = torch.nn.Parameter(inv_g if inv_g.is_meta else inv_g.clone(), requires_grad=False)
+        return sub
 
     def forward(self, x):
         return linear(x, self.weight, self.weight_scale, self.alpha, self.inv_g, self.bias)

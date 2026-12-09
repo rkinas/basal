@@ -30,6 +30,7 @@ import copy
 import functools
 import gc
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -37,7 +38,7 @@ import re
 import threading
 import traceback
 from contextlib import contextmanager, nullcontext
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -48,7 +49,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from . import adapter as adapter_module
 from .prompt import (PREFILL, RequestError, check_option_tokenizer, model_option_isolation, model_prefix_bidir,
                      model_two_way, shared_length)
-from .readout import WROWS_BYTES, CodeReadout, code_rows  # noqa: F401  (the one code readout; re-exported)
+from .readout import WROWS_BYTES, CodeReadout, code_rows, logit_scales_of  # noqa: F401  (the one code readout; re-exported)
 
 
 METADATA_FILES = ["*.json", "*.jinja", "*.model", "*.txt", "*.md", "Modelfile*"]  # tokenizer, template, calibration
@@ -414,6 +415,7 @@ class EagerBackend(Capable):
         self.head = self.model.get_output_embeddings()
         cfg = self.model.config.get_text_config() if hasattr(self.model.config, "get_text_config") else self.model.config
         self.softcap = getattr(cfg, "final_logit_softcapping", None)
+        self.logit_scale, self.logits_scaling = logit_scales_of(cfg)
         self._head_in = None
         self.head.register_forward_hook(self._grab)
         # longrope: transformers chooses its short or long factors in each call by the call's last position, so a
@@ -553,18 +555,49 @@ class EagerBackend(Capable):
                 out.append((p, n, n_media))
             return out
 
+    _NO_KV_CACHE_MODEL_TYPES = (
+        "mamba", "mamba2", "falcon_mamba", "rwkv",
+        "jamba", "zamba", "zamba2", "bamba",
+    )
+
     def _is_noncausal(self):
         m = getattr(self, "model", None)
         return bool(m is not None and noncausal_reason_cfg(getattr(m, "config", None)) is not None)
+
+    def _supports_chunked_kv(self):
+        """Whether self.model.forward supports causal KV-cache chunking via `past_key_values` (False for recurrent
+        and hybrid Mamba-attention models such as Mamba / Mamba2 / FalconMamba / RWKV / Jamba / Zamba / Zamba2 / Bamba
+        whose forward uses `cache_params` or a Mamba-specific hybrid cache instead of plain `DynamicCache`)."""
+        m = getattr(self, "model", None)
+        if m is None:
+            return True
+        cfg = getattr(m, "config", None)
+        tc = cfg.get_text_config() if cfg is not None and hasattr(cfg, "get_text_config") else cfg
+        mt = str(getattr(tc, "model_type", None) or getattr(cfg, "model_type", None) or "")
+        if mt in self._NO_KV_CACHE_MODEL_TYPES:
+            return False
+        for attr in ("layer_types", "layers_block_type"):
+            lts = getattr(tc, attr, None) or getattr(cfg, attr, None) or ()
+            if any("mamba" in str(lt).lower() for lt in lts):
+                return False
+        try:
+            params = inspect.signature(m.forward).parameters
+        except (TypeError, ValueError):
+            return True
+        if "cache_params" in params:
+            return False
+        if "input_ids" in params and "past_key_values" not in params:
+            return False
+        return True
 
     @torch.no_grad()
     def _run(self, prompts, ids_list):
         enc = self.encode(prompts)
         out, cur = [None] * len(enc), []
-        noncausal = self._is_noncausal()
+        whole = self._is_noncausal() or not self._supports_chunked_kv()
         for k in sorted(range(len(enc)), key=lambda k: len(enc[k])):
             if len(enc[k]) > self.CHUNK:
-                out[k] = self._whole(enc[k], ids_list[k]) if noncausal else self._chunked(enc[k], ids_list[k])
+                out[k] = self._whole(enc[k], ids_list[k]) if whole else self._chunked(enc[k], ids_list[k])
                 continue
             if cur and ((len(cur) + 1) * len(enc[k]) > self.MAX_BATCH_TOKENS or self.rope_limit is not None):
                 for j, p in zip(cur, self._batch([enc[j] for j in cur], [ids_list[j] for j in cur])):
@@ -585,7 +618,7 @@ class EagerBackend(Capable):
 
     def _chunked(self, e, lid):
         """One long prompt, prefilled in CHUNK-token parts through the KV cache (exact up to float rounding)."""
-        if self._is_noncausal():
+        if self._is_noncausal() or not self._supports_chunked_kv():
             return self._whole(e, lid)
         from transformers import DynamicCache
         # a hybrid model (Qwen3.5: Gated DeltaNet and attention layers) needs its layer types in the cache, so the
@@ -599,8 +632,11 @@ class EagerBackend(Capable):
             for s0 in range(0, ids.shape[1], self.CHUNK):
                 part = ids[:, s0:s0 + self.CHUNK]
                 pos = torch.arange(s0, s0 + part.shape[1], device=self.dev)[None]
-                cache = self._eager_forward(input_ids=part, position_ids=pos, past_key_values=cache, use_cache=True,
-                                            logits_to_keep=1).past_key_values
+                res = self._eager_forward(input_ids=part, position_ids=pos, past_key_values=cache, use_cache=True,
+                                          logits_to_keep=1)
+                cache = getattr(res, "past_key_values", None)
+                if cache is None and s0 + self.CHUNK < ids.shape[1]:
+                    return self._whole(e, lid)
         return self._codes(self._head_in[:, -1, :].float(), [lid])[0]
 
     @contextmanager
@@ -643,7 +679,9 @@ class EagerBackend(Capable):
 
     def _code_readout(self):
         """The code readout of the output head (basal/readout.py), its fp32 rows cached on the backend."""
-        return CodeReadout(self.head, self.softcap, self.__dict__.setdefault("_wrows", {}))
+        return CodeReadout(self.head, self.softcap, self.__dict__.setdefault("_wrows", {}),
+                           logit_scale=getattr(self, "logit_scale", None),
+                           logits_scaling=getattr(self, "logits_scaling", None))
 
     def _codes(self, h, ids_list):
         """Hidden states [B, D] -> the probabilities over each prompt's codes, each prompt read alone (its numbers do not
@@ -2503,6 +2541,8 @@ class GraphBackend(EagerBackend):
     pb = None                     # basal.json "prefix_bidir": {"max_prefix"} of a prefix-bidirectional model
     two_way = None                # basal.json "two_way": {"max_prompt", "max_record"} of a two-way model
     softcap = None                # the model's final logit softcap (Gemma), applied to the fp32 code logits
+    logit_scale = None            # Cohere output logit multiplier
+    logits_scaling = None         # Granite output logit divisor
     _out = None                   # Llama graphs: the output buffers their captures share (_shared_out)
     _side = None                  # the stream the captures warm up on (one: each new stream pins a cuBLAS workspace)
     _deferred = None              # warm(): graphs waiting for their capture, the largest first (_capture_deferred)
@@ -2589,6 +2629,9 @@ class GraphBackend(EagerBackend):
         self.dev = (torch.device("cuda", torch.cuda.current_device()) if quant_load == "cpu"
                     else next(self.model.parameters()).device)
         self.prefill = PREFILL
+        _tc = self.model.config.get_text_config() if hasattr(self.model.config, "get_text_config") else self.model.config
+        self.softcap = getattr(_tc, "final_logit_softcapping", None)
+        self.logit_scale, self.logits_scaling = logit_scales_of(self.model.config)
         from .varloop import is_varloop_dir
         if is_varloop_dir(model_dir):
             self._varloop_graph_init(model_dir, merge, quant, compile, fp8_scaling, fp8_bf16_layers,
@@ -4126,7 +4169,9 @@ class GraphBackend(EagerBackend):
         head = getattr(self, "head", None)
         if head is None or not hasattr(head, "weight"):
             head = getattr(self.model, "lm_head", None) or self.model.get_output_embeddings()
-        return CodeReadout(head, self.softcap, self.__dict__.setdefault("_wrows", {}), self._to_dev)
+        return CodeReadout(head, self.softcap, self.__dict__.setdefault("_wrows", {}), self._to_dev,
+                           logit_scale=getattr(self, "logit_scale", None),
+                           logits_scaling=getattr(self, "logits_scaling", None))
 
     def _rows(self, lids):
         """The fp32 code rows (and bias) of the LM head for the codes in lids, each readout's columns into them and their
@@ -4836,7 +4881,17 @@ class GraphBackend(EagerBackend):
         for k, (pk, _, g, _) in enumerate(units):
             cut = groups[g][2] if len(groups[g]) > 2 else None
             root = pk[2].index(1) if len(pk[4]) > 1 else None
-            key = self.state_cache.key(pk[0][:root]) if cut and root == cut else None
+            if cut and root == cut:
+                root_toks = pk[0][:root]
+                if self.pb:
+                    bidir = int(getattr(pk, "bidir", 0))
+                    canonical = (bidir == root) if root <= self.pb["max_prefix"] else (bidir == 0)
+                    key = (self.state_cache.key(root_toks) if canonical
+                           else self.state_cache.key(list(root_toks) + [-1, bidir]))
+                else:
+                    key = self.state_cache.key(root_toks)
+            else:
+                key = None
             keys.append(key)
             if key is not None and not self._reads_root(pk):
                 e = self.state_cache.get(key)
@@ -5672,12 +5727,12 @@ def _split(flat, groups):
     return out
 
 
-def _qwen35_interval(cfg):
+def _qwen35_interval(cfg, _parent_type=None):
     """For a Qwen3.5 config with explicit layer_types, return (interval, error):
     - (None, None) if not a Qwen3.5 config or layer_types is absent;
     - (k, None) if layer_types is periodic (every k-th layer is full_attention, others linear_attention);
     - (None, reason) if layer_types is nonperiodic or incompatible with mlx-lm."""
-    mt = str(cfg.get("model_type") or "")
+    mt = str(cfg.get("model_type") or _parent_type or "")
     if not (mt == "qwen3_5" or mt.startswith("qwen3_5_")):
         return None, None
     types = cfg.get("layer_types")
@@ -5699,27 +5754,149 @@ def _qwen35_interval(cfg):
     return k, None
 
 
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+@functools.lru_cache(maxsize=None)
+def _hf_default_rope_theta(model_type):
+    """Transformers' default scalar rope_theta for `model_type`, or None when unknown or per-layer."""
+    if not model_type:
+        return None
+    try:
+        from transformers import CONFIG_MAPPING
+        if model_type not in CONFIG_MAPPING:
+            return None
+        c = CONFIG_MAPPING[model_type]()
+        tc = c.get_text_config() if hasattr(c, "get_text_config") else c
+        rp = getattr(tc, "rope_parameters", None)
+        if isinstance(rp, dict):
+            if "rope_theta" in rp:
+                return float(rp["rope_theta"]) if _is_number(rp["rope_theta"]) else None
+            return None
+        rt = getattr(tc, "rope_theta", None)
+        return float(rt) if _is_number(rt) else None
+    except Exception:
+        return None
+
+
+def _hf_effective_rope_theta(cfg, _parent_type=None):
+    """Resolve the effective scalar RoPE base frequency that Transformers uses for `cfg`, honoring nested
+    `rope_parameters["rope_theta"]` precedence over legacy top-level `rope_theta` and model-family defaults."""
+    mt = cfg.get("model_type") or _parent_type
+    rp = cfg.get("rope_parameters") if isinstance(cfg.get("rope_parameters"), dict) else None
+    rs = cfg.get("rope_scaling") if isinstance(cfg.get("rope_scaling"), dict) else None
+    if mt:
+        try:
+            from transformers import CONFIG_MAPPING
+            if mt in CONFIG_MAPPING:
+                cls = CONFIG_MAPPING[mt]
+                sub_configs = getattr(cls, "sub_configs", None) or {}
+                payload = ({"text_config": copy.deepcopy(cfg)}
+                           if "text_config" in sub_configs and not isinstance(cfg.get("text_config"), dict)
+                           else copy.deepcopy(cfg))
+                c = cls.from_dict(payload)
+                tc = c.get_text_config() if hasattr(c, "get_text_config") else c
+                tf_rp = getattr(tc, "rope_parameters", None)
+                if isinstance(tf_rp, dict):
+                    if "rope_theta" in tf_rp:
+                        return tf_rp["rope_theta"] if _is_number(tf_rp["rope_theta"]) else None
+                    return None
+                rt = getattr(tc, "rope_theta", None)
+                return rt if _is_number(rt) else None
+        except Exception:
+            pass
+    rp_src = rs or rp
+    if isinstance(rp_src, dict) and _is_number(rp_src.get("rope_theta")):
+        return rp_src["rope_theta"]
+    if _is_number(cfg.get("rope_theta")):
+        return cfg["rope_theta"]
+    return _hf_default_rope_theta(mt)
+
+
+# Fallback table used only when mlx_lm is not installed (e.g. host-only tests on Linux).
+_MLX_DEFAULT_ROPE_THETA_FALLBACK = {
+    "llama": 10000.0,
+    "mistral": 10000.0,
+    "gemma": 10000.0,
+    "gemma2": 10000.0,
+    "phi3": 10000.0,
+    "qwen2": 1000000.0,
+    "qwen2_moe": 1000000.0,
+    "qwen3": None,
+    "qwen3_moe": None,
+    "qwen3_5": 100000.0,
+    "qwen3_5_text": 100000.0,
+    "cohere": 8000000.0,
+    "cohere2": 50000.0,
+    "granite": None,
+    "granitemoe": None,
+    "granitemoehybrid": 10000.0,
+    "smollm3": 10000.0,
+    "starcoder2": 100000.0,
+}
+
+
+@functools.lru_cache(maxsize=None)
+def _mlx_default_rope_theta(model_type):
+    """(has_rope_theta_field, default_value_or_None) for mlx_lm's ModelArgs of `model_type`."""
+    if not model_type:
+        return False, None
+    mlx_mt = "qwen3_5" if model_type == "qwen3_5_text" else model_type
+    try:
+        import dataclasses
+        import importlib
+        import mlx_lm.utils as mlx_utils
+        _, args_cls = mlx_utils._get_classes({"model_type": mlx_mt})
+        target = args_cls
+        if dataclasses.is_dataclass(args_cls) and "rope_theta" not in {f.name for f in dataclasses.fields(args_cls)}:
+            mod = importlib.import_module(args_cls.__module__)
+            tma = getattr(mod, "TextModelArgs", None)
+            if tma is not None and dataclasses.is_dataclass(tma):
+                target = tma
+        if not dataclasses.is_dataclass(target):
+            return False, None
+        fmap = {f.name: f for f in dataclasses.fields(target)}
+        if "rope_theta" not in fmap:
+            return False, None
+        default = fmap["rope_theta"].default
+        if default is dataclasses.MISSING or default is None:
+            return True, None
+        if _is_number(default):
+            return True, float(default)
+        return True, None
+    except ImportError:
+        if model_type in _MLX_DEFAULT_ROPE_THETA_FALLBACK:
+            return True, _MLX_DEFAULT_ROPE_THETA_FALLBACK[model_type]
+        return False, None
+    except (Exception, SystemExit):
+        if model_type in _MLX_DEFAULT_ROPE_THETA_FALLBACK:
+            return True, _MLX_DEFAULT_ROPE_THETA_FALLBACK[model_type]
+        return False, None
+
+
 def mlx_config_overrides(cfg, _parent_type=None):
     """transformers 5 writes the rotary settings as `rope_parameters`; mlx-lm reads `rope_theta` / `rope_scaling` only
-    (without this override it silently uses rope_theta = 10000). HF Llama / Mistral / Qwen2 / Qwen3 configs default
-    `tie_word_embeddings` to False while mlx-lm defaults it to True or requires it, and HF LlamaForCausalLM ignores
-    `layer_types` / `sliding_window` while mlx-lm honors them. Gemma 4 (basal-omni): transformers 5 writes the global
-    layers' head size (and KV heads) in `per_layer_config`; mlx-lm reads `global_head_dim` /
-    `num_global_key_value_heads` only (without, it assumes 512), and HF defaults `final_logit_softcapping` to None
-    while mlx-lm defaults it to 30.0. Qwen3.5 (basal-omni-pico): transformers writes the text-only decoder as
-    model_type `qwen3_5_text`, which mlx-lm does not know; its `qwen3_5` reads a config without `text_config` as that
-    decoder, and transformers omits `full_attention_interval` when `layer_types` is written. A multimodal config gets
-    its `text_config` back whole."""
+    (and uses model-specific defaults such as 1_000_000 for Qwen2 where HF defaults to 10_000). HF Llama / Mistral /
+    Qwen2 / Qwen3 / Granite configs default `tie_word_embeddings` to False while mlx-lm defaults it to True or requires
+    it, and HF LlamaForCausalLM ignores `layer_types` / `sliding_window` while mlx-lm honors them. Gemma 4
+    (basal-omni): transformers 5 writes the global layers' head size (and KV heads) in `per_layer_config`; mlx-lm reads
+    `global_head_dim` / `num_global_key_value_heads` only (without, it assumes 512), and HF defaults
+    `final_logit_softcapping` to None while mlx-lm defaults it to 30.0. Qwen3.5 (basal-omni-pico): transformers writes
+    the text-only decoder as model_type `qwen3_5_text`, which mlx-lm does not know; its `qwen3_5` reads a config without
+    `text_config` as that decoder, and transformers omits `full_attention_interval` when `layer_types` is written. A
+    multimodal config gets its `text_config` back whole."""
     if isinstance(cfg.get("text_config"), dict):
         t = mlx_config_overrides(cfg["text_config"], _parent_type=cfg.get("model_type") or _parent_type)
         return {"text_config": {**cfg["text_config"], **t}} if t else {}
-    rp = cfg.get("rope_parameters") or {}
+    raw_rp = cfg.get("rope_parameters")
+    rp = raw_rp if isinstance(raw_rp, dict) else {}
     mt = cfg.get("model_type")
-    eff_mt = mt or _parent_type or ""
+    eff_mt = mt or _parent_type
     out = {"model_type": "qwen3_5"} if mt == "qwen3_5_text" else {}
-    if mt in ("llama", "mistral", "qwen2", "qwen3") and "tie_word_embeddings" not in cfg:
+    if eff_mt in ("llama", "mistral", "qwen2", "qwen3", "granite", "granitemoe", "granitemoehybrid") and "tie_word_embeddings" not in cfg:
         out["tie_word_embeddings"] = False
-    if str(eff_mt).startswith("gemma4") and "final_logit_softcapping" not in cfg:
+    if str(eff_mt or "").startswith("gemma4") and "final_logit_softcapping" not in cfg:
         if _parent_type is None and mt in ("gemma4", "gemma4_unified") and cfg.get("text_config") is None:
             out["text_config"] = {"final_logit_softcapping": None}
         else:
@@ -5729,14 +5906,39 @@ def mlx_config_overrides(cfg, _parent_type=None):
             out["layer_types"] = None
         if cfg.get("sliding_window") is not None:
             out["sliding_window"] = None
-    k, err = _qwen35_interval(cfg)
+    k, err = _qwen35_interval(cfg, _parent_type=eff_mt)
     if err is not None:
         raise Refused(err)
     if k is not None and cfg.get("full_attention_interval") is None:
         out["full_attention_interval"] = k
-    if "rope_theta" not in cfg and "rope_theta" in rp:
-        out["rope_theta"] = rp["rope_theta"]
-    if not cfg.get("rope_scaling") and rp.get("rope_type", "default") != "default":
+    eff_theta = _hf_effective_rope_theta(cfg, _parent_type=eff_mt)
+    if eff_theta is not None:
+        if "rope_theta" in cfg:
+            raw_rt = cfg["rope_theta"]
+            if not _is_number(raw_rt) or float(raw_rt) != float(eff_theta):
+                out["rope_theta"] = float(eff_theta)
+        elif isinstance(raw_rp, dict) and "rope_theta" in raw_rp:
+            out["rope_theta"] = float(eff_theta)
+        else:
+            has_field, mlx_default = _mlx_default_rope_theta(eff_mt)
+            if has_field and (mlx_default is None or float(mlx_default) != float(eff_theta)):
+                out["rope_theta"] = float(eff_theta)
+        if eff_mt in ("qwen3_5", "qwen3_5_text"):
+            needs_rp_theta = (not isinstance(raw_rp, dict)
+                              or not _is_number(raw_rp.get("rope_theta"))
+                              or float(raw_rp["rope_theta"]) != float(eff_theta))
+            needs_rp_prf = "partial_rotary_factor" in cfg and (
+                not isinstance(raw_rp, dict) or "partial_rotary_factor" not in raw_rp
+            )
+            if needs_rp_theta or needs_rp_prf:
+                new_rp = dict(raw_rp) if isinstance(raw_rp, dict) else {"rope_type": "default"}
+                if "partial_rotary_factor" in cfg and "partial_rotary_factor" not in new_rp:
+                    new_rp["partial_rotary_factor"] = cfg["partial_rotary_factor"]
+                new_rp["rope_theta"] = float(eff_theta)
+                out["rope_parameters"] = new_rp
+                out["rope_theta"] = float(eff_theta)
+    rp_type = (rp.get("rope_type") or rp.get("type") or "default") if isinstance(rp, dict) else "default"
+    if not cfg.get("rope_scaling") and rp_type != "default":
         out["rope_scaling"] = {k: v for k, v in rp.items() if k != "rope_theta"}
     types = cfg.get("layer_types") or []
     full = [c for i, c in (cfg.get("per_layer_config") or {}).items()
@@ -5748,6 +5950,173 @@ def mlx_config_overrides(cfg, _parent_type=None):
     return out
 
 
+def _safetensors_shards(model_dir):
+    """Resolve checkpoint safetensors files -> (ordered shard Paths, {shard Path: set(tensor_keys)} | None).
+    When `model.safetensors.index.json` exists, strictly parse and validate its `weight_map` (relative paths within
+    `model_dir`, every shard present as a file) and never fall back to globbing unrelated top-level files. Without an
+    index, return sorted top-level `model*.safetensors` and None."""
+    from .interpolate import outside
+    root = Path(model_dir)
+    index = root / "model.safetensors.index.json"
+    if not index.exists():
+        return sorted(root.glob("model*.safetensors")), None
+    try:
+        data = json.loads(index.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{index}: invalid safetensors index JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{index}: expected a JSON object")
+    wm = data.get("weight_map")
+    if not isinstance(wm, dict) or not wm:
+        raise ValueError(f"{index}: weight_map must be a non-empty JSON object")
+    shards = []
+    shard_keys = {}
+    for tensor_name, rel in wm.items():
+        if not isinstance(tensor_name, str) or not tensor_name:
+            raise ValueError(f"{index}: invalid tensor name {tensor_name!r} in weight_map")
+        if not isinstance(rel, str) or not rel or rel.strip() != rel:
+            raise ValueError(f"{index}: invalid shard path {rel!r} for tensor {tensor_name!r}")
+        norm = rel.replace("\\", "/")
+        parts = Path(norm).parts
+        if (not parts or parts == (".",) or outside(rel) or outside(norm)
+                or outside(rel, PureWindowsPath) or norm.startswith("/")):
+            raise ValueError(f"{index}: shard path {rel!r} is outside the model folder")
+        shard_path = root.joinpath(*parts)
+        if shard_path not in shard_keys:
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"{index}: indexed shard {rel!r} not found at {shard_path}")
+            shards.append(shard_path)
+            shard_keys[shard_path] = set()
+        shard_keys[shard_path].add(tensor_name)
+    return shards, shard_keys
+
+
+def _load_mlx_model(model_path, lazy=False, strict=True, model_config=None):
+    """Load an MLX model from `model_path`, strictly honoring `model.safetensors.index.json` when present (including
+    shards in subdirectories and ignoring unindexed top-level `.safetensors` files). Falls back to
+    `mlx_lm.utils.load_model` directly when no index file exists."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_map
+    import mlx_lm.utils as mlx_utils
+
+    md = Path(model_path)
+    shards, shard_keys = _safetensors_shards(md)
+    if shard_keys is None:
+        return mlx_utils.load_model(md, lazy=lazy, strict=strict, model_config=model_config)
+
+    config = mlx_utils.load_config(md)
+    if model_config is not None:
+        config.update(model_config)
+
+    weights = {}
+    index_path = md / "model.safetensors.index.json"
+    for wf in shards:
+        loaded = mx.load(str(wf))
+        wanted = shard_keys[wf]
+        missing = [k for k in sorted(wanted) if k not in loaded]
+        if missing:
+            raise ValueError(
+                f"{index_path}: shard {wf.relative_to(md).as_posix()!r} is missing indexed tensor(s) {missing[:5]}"
+            )
+        for k in wanted:
+            weights[k] = loaded[k]
+
+    if (model_file := config.get("model_file")) is not None:
+        raise ValueError(
+            f"The model at {md} requires importing and running a custom module ({model_file!r}) to build its "
+            "architecture. This is disabled by default."
+        )
+    model_class, model_args_class = mlx_utils._get_classes(config=config)
+
+    if "quantization_config" not in config:
+        text_config = config.get("text_config", {})
+        if isinstance(text_config, dict) and "quantization_config" in text_config:
+            config["quantization_config"] = text_config["quantization_config"]
+
+    model_args = model_args_class.from_dict(config)
+    model = model_class(model_args)
+
+    if hasattr(model, "sanitize"):
+        weights = model.sanitize(weights)
+
+    def _quantize(quantization):
+        def class_predicate(p, m):
+            if p in config["quantization"]:
+                return config["quantization"][p]
+            if not hasattr(m, "to_quantized"):
+                return False
+            if f"{p}.scales" not in weights:
+                return False
+            return mlx_utils.infer_quant_config(p, m, weights)
+
+        nn.quantize(
+            model,
+            group_size=quantization["group_size"],
+            bits=quantization["bits"],
+            mode=quantization.get("mode", "affine"),
+            class_predicate=class_predicate,
+        )
+
+    if (quantization := config.get("quantization", None)) is not None:
+        _quantize(quantization)
+    elif quantization_config := config.get("quantization_config", False):
+        quant_method = quantization_config["quant_method"]
+        if quant_method == "bitnet":
+            from mlx_lm.models.bitlinear_layers import bitnet_quantize
+            model = bitnet_quantize(model, quantization_config)
+        elif quant_method == "mxfp4":
+            quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif quant_method == "mxfp8":
+            quantization = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif (
+            quant_method == "fp8"
+            and quantization_config.get("scale_fmt") == "ue8m0"
+            and list(quantization_config.get("weight_block_size", ())) == [32, 32]
+        ):
+            quantization = {"group_size": 32, "bits": 8, "mode": "mxfp8"}
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif quant_method == "compressed-tensors":
+            quantization = mlx_utils._compressed_tensors_quantization(quantization_config)
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+        elif quant_method in ("awq", "gptq"):
+            weights, quantization = mlx_utils._transform_awq_weights(weights, quantization_config)
+            config["quantization"] = quantization
+            config["quantization_config"] = quantization
+            _quantize(quantization)
+
+    if config.get("quantize_activations", False):
+        def _maybe_qq(m):
+            if isinstance(m, nn.QuantizedLinear):
+                if m.mode not in ("nvfp4", "mxfp8"):
+                    raise ValueError(f"Mode ({m.mode}) does not support activation quantization")
+                if m.get("bias", False):
+                    raise ValueError("Linear layer with bias does not support activation quantization")
+                out_dims, in_dims = m.weight.shape
+                in_dims *= 32 // m.bits
+                return nn.QQLinear(in_dims, out_dims, m.group_size, m.bits, m.mode)
+            return m
+
+        leaves = tree_map(_maybe_qq, model.leaf_modules(), is_leaf=nn.Module.is_module)
+        model.update_modules(leaves)
+
+    model.eval()
+    model.load_weights(list(weights.items()), strict=strict)
+    if not lazy:
+        mx.eval(model.parameters())
+    return model, config
+
+
 # transformers' Qwen3_5RMSNorm scales by (1 + w): the decoder layers' two norms, the attention layers' q / k norms and the
 # final norm (not the Gated DeltaNet output norm, which scales by w)
 QWEN35_NORMS = (".input_layernorm.weight", ".post_attention_layernorm.weight", ".q_norm.weight", ".k_norm.weight",
@@ -5756,16 +6125,21 @@ QWEN35_NORMS = (".input_layernorm.weight", ".post_attention_layernorm.weight", "
 
 def qwen35_norms(model_dir):
     """{checkpoint key: 1 + w in float32} of the (1 + w) RMSNorms of a Qwen3.5 checkpoint (QWEN35_NORMS), read from its
-    safetensors files; {} for a checkpoint that already holds 1 + w (mlx-lm's export, recognised by its transposed
-    conv1d weights or format='mlx' metadata when linear_conv_kernel_dim == 1)."""
+    safetensors files (strictly following model.safetensors.index.json when present); {} for a checkpoint that already
+    holds 1 + w (mlx-lm's export, recognised by its transposed conv1d weights or format='mlx' metadata when
+    linear_conv_kernel_dim == 1)."""
     from safetensors import safe_open
     out, raw, conv1d_shapes, formats = {}, False, set(), set()
-    for f in sorted(Path(model_dir).glob("model*.safetensors")):
+    shards, shard_keys = _safetensors_shards(model_dir)
+    for f in shards:
+        allowed = shard_keys[f] if shard_keys is not None else None
         with safe_open(str(f), framework="pt") as t:
             meta = t.metadata() or {}
             if "format" in meta:
                 formats.add(meta["format"])
             for k in t.keys():
+                if allowed is not None and k not in allowed:
+                    continue
                 if "conv1d.weight" in k:
                     shape = tuple(t.get_slice(k).get_shape())
                     conv1d_shapes.add(shape)
@@ -6043,7 +6417,6 @@ class MLXBackend(Capable):
             os.environ.setdefault("MLX_ENABLE_TF32", "0")
         import mlx.core as mx
         from mlx.utils import tree_flatten, tree_unflatten
-        from mlx_lm.utils import load_model
         self.mx = mx
         cfg = json.loads((md / "config.json").read_text(encoding="utf-8"))
         if quant not in (None, "q8"):
@@ -6060,12 +6433,13 @@ class MLXBackend(Capable):
                              "its bf16 weights with --mode mlx")
         # lazy for q8: the weights are materialised once, after quantisation (never the full bf16 copy)
         overrides = mlx_config_overrides(cfg)
-        self.model, self.config = load_model(md, lazy=bool(quant), model_config=overrides)
+        self.model, self.config = _load_mlx_model(md, lazy=bool(quant), model_config=overrides)
         # --adapter: merged before q8 quantises the merged bf16 weights; merge_mlx evaluates only the adapter's layers,
         # so q8 still never materialises the full bf16 copy (keep this order)
         self.adapter_modules = adapter_module.merge_mlx(self.model, adapter) if adapter else 0
-        # the final logit softcap of the decoder (Gemma) is applied to the fp32 code logits
+        # the final logit softcap (Gemma) and output logit scaling (Cohere / Granite) are applied to fp32 code logits
         self.softcap = getattr(self.lm.args, "final_logit_softcapping", None)
+        self.logit_scale, self.logits_scaling = logit_scales_of(self.lm.args)
         self.quantization = self.config.get("quantization")
         if what:
             # Qwen3.5 computes in float32, its bf16 weights upcast here: with bf16 activations the 0.8B pico's readouts
@@ -6242,9 +6616,18 @@ class MLXBackend(Capable):
         basal-omni; mlx-lm drops its image / audio towers)."""
         return getattr(self.model, "language_model", self.model)
 
+    def _tied_head(self):
+        """Whether the decoder uses tied input embeddings as its output head (safe when ModelArgs omits
+        `tie_word_embeddings`, e.g. Cohere / Cohere2 / Gemma2)."""
+        m = self.lm
+        tie = getattr(getattr(m, "args", None), "tie_word_embeddings", None)
+        if tie is not None:
+            return bool(tie)
+        return getattr(m, "lm_head", None) is None
+
     def _head(self, h):
         m = self.lm
-        return m.model.embed_tokens.as_linear(h) if m.args.tie_word_embeddings else m.lm_head(h)
+        return m.model.embed_tokens.as_linear(h) if self._tied_head() else m.lm_head(h)
 
     def _code_rows(self, key):
         """fp32 rows of the output head for the code ids in key (cached), as GraphBackend._rows: the code logits are
@@ -6252,7 +6635,7 @@ class MLXBackend(Capable):
         probabilities). None for a quantised head (its logits come from the head itself)."""
         def make():
             m = self.lm
-            head = m.model.embed_tokens if m.args.tie_word_embeddings else m.lm_head
+            head = m.model.embed_tokens if self._tied_head() else m.lm_head
             return None if hasattr(head, "scales") else head.weight[self.mx.array(key)].astype(self.mx.float32)
         return code_rows(self.__dict__.setdefault("_wrows", {}), key, make)
 
@@ -6265,6 +6648,12 @@ class MLXBackend(Capable):
             z, col = self._head(h).astype(mx.float32), None
         else:
             z, col = h.astype(mx.float32) @ W.T, {t: j for j, t in enumerate(key)}
+        ls = getattr(self, "logit_scale", None)
+        if ls is not None:
+            z = z * ls
+        lsc = getattr(self, "logits_scaling", None)
+        if lsc is not None:
+            z = z / lsc
         if self.softcap:
             z = mx.tanh(z / self.softcap) * self.softcap
         K = max(map(len, lids))

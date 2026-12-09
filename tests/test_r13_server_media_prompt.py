@@ -593,9 +593,9 @@ def test_prefix_bidir_refuses_qfirst_and_state_twice_without_state_cache(tmp_pat
 # -- 8. check_thresholds coerces numeric strings in-place ------------------------------------------------------------
 
 
-def test_check_thresholds_coerces_multi_and_task_threshold_strings_in_place():
-    """String thresholds under multi[*].fallback_threshold and task_thresholds[*][*] are coerced to float in-place
-    so serving multi fallback and task max_error never fails with TypeError."""
+def test_check_thresholds_coerces_multi_threshold_strings_in_place():
+    """String thresholds under multi[*].fallback_threshold are coerced to float in-place
+    so serving multi fallback never fails with TypeError."""
     from basal.sets import label_set_id
 
     sid = label_set_id(["a", "b", "other"], ["a", "b", "other"], "other")
@@ -603,15 +603,12 @@ def test_check_thresholds_coerces_multi_and_task_threshold_strings_in_place():
         "prompt": 1,
         "temperature_per_prim": {"choice": 1.0, "noul": 1.0},
         "multi": {sid: {"fallback_threshold": "0.45"}},
-        "task_thresholds": {"classify": {"0.05": "0.75"}},
     }
     check_thresholds(cal, "CALIBRATION.json")
     assert type(cal["multi"][sid]["fallback_threshold"]) is float
     assert cal["multi"][sid]["fallback_threshold"] == pytest.approx(0.45)
-    assert type(cal["task_thresholds"]["classify"]["0.05"]) is float
-    assert cal["task_thresholds"]["classify"]["0.05"] == pytest.approx(0.75)
 
-    # End-to-end serve check: multi fallback compares against coerced float 0.45 and classify compares against 0.75
+    # End-to-end serve check: multi fallback compares against coerced float 0.45
     def probs(prompt, ids):
         s = "".join(map(chr, prompt))
         if 'Does this apply: "other"' in s:
@@ -625,11 +622,9 @@ def test_check_thresholds_coerces_multi_and_task_threshold_strings_in_place():
         "state": "Item arrived broken.",
         "questions": {
             "tags": {"type": "multi", "instructions": "Tags?", "criteria": ["a", "b", "other"], "fallback": "other"},
-            "cls": {"type": "classify", "labels": {"a": "A", "b": "B"}, "max_error": 0.05},
         },
     }))
     assert out["answers"]["tags"]["selected"] == ["other"]
-    assert out["answers"]["cls"]["automated"] == {"0.05": True}
 
 
 # -- 9. Thresholds-only stripped calibration monotonicity, dual fallback discard, & dual decision-rule validation ----

@@ -213,14 +213,13 @@ def test_counts_and_rates_below_one_step_are_refused_before_anything_loads(monke
     assert e.value.code == 2 and flag in capsys.readouterr().err
 
 
-def test_task_questions_are_counted_where_they_are_skipped(tmp_path):
-    """The docstring said task types are skipped (counted); a line with task questions only was in neither part and
-    counted nowhere."""
-    dec = {"type": "choice", "instructions": "Which?", "criteria": {"a": "Alpha", "b": "Beta"}, "gold": "a"}
-    task = {"type": "classify", "labels": ["x", "y"], "gold": "x"}
-    lines = [{"state": "s", "group": f"g{i}", "questions": {"d": dec, "t": task}} for i in range(20)]
-    lines += [{"state": "s", "group": f"t{i}", "questions": {"t": task}} for i in range(5)]
+@pytest.mark.parametrize("task_type", ["classify", "verify", "compress", "extract"])
+def test_removed_task_questions_are_rejected_clearly(tmp_path, task_type):
+    """Experimental task types were removed in basal 3.0.5 and are rejected clearly by finetune.split()."""
     p = tmp_path / "data.jsonl"
-    p.write_text("\n".join(map(json.dumps, lines)) + "\n", encoding="utf-8")
-    train, held, skipped = finetune.split(p, 0.25, 0)
-    assert skipped == {"task": 25} and len(train) + len(held) == 20
+    p.write_text(
+        json.dumps({"state": "s", "group": "g0", "questions": {"t": {"type": task_type, "gold": "x"}}}) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(finetune.InputError, match=r"removed in basal 3\.0\.5"):
+        finetune.split(p, 0.25, 0)

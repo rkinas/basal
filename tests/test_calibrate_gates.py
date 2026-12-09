@@ -250,22 +250,23 @@ def test_accepted_needed():
 
 
 def test_sample_size_warns_before_the_readouts():
-    """Feedback from BRAUN SI: 275 verify claims cannot certify 1% (299 accepted FIT decisions without an error are
-    needed, the FIT split holds about 70% of them); 5% can be. Said up front, per type and task and target."""
-    units = [dict(task="verify", group=f"g{i}") for i in range(275)]
-    decisions = [dict(prim="noul", group=f"n{i}") for i in range(1000)] + [dict(prim="multi", group="m")]
-    n_fit = sum(not is_cert(u["group"]) for u in units)
-    (w,) = sample_size(decisions, units, [0.01, 0.05])
-    assert w.startswith(f"verify: max_error 0.01 needs >= 299 accepted FIT decisions without an error (473 with 1 "
+    """275 choice questions cannot certify 1% (299 accepted FIT decisions without an error are needed, the FIT split
+    holds about 70% of them); 5% can be. Said up front, per type and target."""
+    decisions = ([dict(prim="choice", group=f"g{i}") for i in range(275)]
+                 + [dict(prim="noul", group=f"n{i}") for i in range(1000)]
+                 + [dict(prim="multi", group="m")])
+    n_fit = sum(not is_cert(f"g{i}") for i in range(275))
+    (w,) = sample_size(decisions, [0.01, 0.05])
+    assert w.startswith(f"choice: max_error 0.01 needs >= 299 accepted FIT decisions without an error (473 with 1 "
                         f"error, 628 with 2); this file gives {n_fit} FIT decisions of 275")
-    assert "label about 153 more verify claims. verify will not be certified at max_error 0.01" in w
+    assert "label about 153 more choice questions. choice will not be certified at max_error 0.01" in w
 
 
 def test_cert_note_when_cert_cannot_confirm_a_written_threshold():
-    """Feedback from BRAUN SI / NovaraX: a threshold certified on FIT whose CERT upper bound is above the target is
-    kept, but the report says CERT cannot confirm it; an observed CERT error above the target is said more strongly."""
+    """A threshold certified on FIT whose CERT upper bound is above the target is kept, but the report says CERT
+    cannot confirm it; an observed CERT error above the target is said more strongly."""
     x = dict(confidence=0.97, cert_accepted=41, cert_error=0.0, cert_upper95=0.0705)
-    assert cert_note("verify", 0.05, x) == ("verify at max_error 0.05: certified on FIT; CERT has 41 accepted, 0 "
+    assert cert_note("choice", 0.05, x) == ("choice at max_error 0.05: certified on FIT; CERT has 41 accepted, 0 "
                                             "errors, upper bound 7.05% > 5%, too few to confirm on CERT (0 errors "
                                             "would need >= 59 accepted CERT decisions)")
     assert "does not hold on CERT" in cert_note("noul", 0.01, dict(x, cert_accepted=100, cert_error=0.02))
@@ -452,9 +453,10 @@ def test_a_multi_only_fit_keeps_the_compared_files_thresholds_of_the_other_types
     assert not rep["kept_whole"] and set(cal["thresholds"]) == {"0.05"}
 
 
-def test_a_multi_only_run_writes_the_compared_files_thresholds_and_task_thresholds(tmp_path, engine, capsys):
-    """basal-calibrate on multi questions only: the written file keeps the compared file's temperatures, thresholds and
-    task thresholds (which hold for the unchanged temperatures), fits the label set, and says where they come from."""
+def test_a_multi_only_run_writes_the_compared_files_thresholds_and_omits_legacy_task_thresholds(tmp_path, engine, capsys):
+    """basal-calibrate on multi questions only: loads a baseline with legacy task_thresholds cleanly, keeps its
+    temperatures and decision thresholds (and omits legacy task_thresholds), fits the label set, and says where they
+    come from."""
     full = tmp_path / "full.jsonl"
     labelled(full, n=600)
     only = tmp_path / "multi.jsonl"
@@ -470,6 +472,6 @@ def test_a_multi_only_run_writes_the_compared_files_thresholds_and_task_threshol
     main([str(only), "--mode", "eager", "--model", "stub", "--calibration", str(compared), "--out", str(out)])
     cal = json.loads(out.read_text(encoding="utf-8"))
     assert cal["thresholds"] == base["thresholds"] and cal["temperature_per_prim"] == base["temperature_per_prim"]
-    assert cal["task_thresholds"] == base["task_thresholds"] and cal["multi"]
+    assert "task_thresholds" not in cal and "task_gates" not in cal and cal["multi"]
     assert cal["decision_calibration"].startswith("choice, noul and score kept from")
     assert "their temperatures and thresholds kept from" in capsys.readouterr().out

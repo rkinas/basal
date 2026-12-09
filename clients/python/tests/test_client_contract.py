@@ -215,3 +215,67 @@ def test_an_avif_or_heif_file_is_known_by_its_bytes(brand, ctype):
 def test_a_retry_after_that_is_no_date_is_ignored():
     """The TypeScript client read "foo 2099" as a date 73 years ahead (which ended its retries); this one never did."""
     assert C._retry_after(httpx.Response(503, headers={"Retry-After": "foo 2099"})) is None
+
+
+@pytest.mark.parametrize("cls", [Basal, AsyncBasal])
+def test_constructor_keeps_v303_positional_facts_slot_and_rejects_non_none_facts(cls):
+    """v3.0.3 positional callers passing facts=None keep exact argument alignment; non-None facts raise ValueError."""
+    import inspect
+
+    params = list(inspect.signature(cls.__init__).parameters)
+    assert params == [
+        "self", "url", "timeout", "early_exit", "facts", "lang",
+        "retries", "backoff", "http", "transport", "api_key", "fail_open",
+    ]
+    c = cls("http://basal", 60, None, None, "pl")
+    try:
+        assert c.defaults == {"lang": "pl"}
+        assert c.retries == 0
+        assert c.backoff == 0.5
+        assert "facts" not in c._body("s", {"q": C.yes_no("Ok?")}, {})
+    finally:
+        if isinstance(c, Basal):
+            c.close()
+        else:
+            asyncio.run(c.aclose())
+
+    sent = []
+    transport = httpx.MockTransport(answering(sent))
+
+    def fo(e, qs):
+        return {}
+
+    full = cls("http://basal", 30, "0.99", None, "en", 2, 0.25, None, transport, "secret-key", fo)
+    try:
+        assert full.defaults == {"early_exit": "0.99", "lang": "en"}
+        assert full.retries == 2
+        assert full.backoff == 0.25
+        assert full.auth == {"Authorization": "Bearer secret-key"}
+        assert full.fail_open is fo
+        if isinstance(full, Basal):
+            full.yes_no("s", "Ok?")
+        else:
+            asyncio.run(full.yes_no("s", "Ok?"))
+        body = json.loads(sent[0].content)
+        assert body["lang"] == "en" and body["early_exit"] == "0.99" and "facts" not in body
+    finally:
+        if isinstance(full, Basal):
+            full.close()
+        else:
+            asyncio.run(full.aclose())
+
+    for bad in ("auto", "off", True, False, ""):
+        with pytest.raises(ValueError, match="facts was removed in basal 3.0.5"):
+            cls("http://basal", 60, None, bad, "pl")
+        with pytest.raises(ValueError, match="facts was removed in basal 3.0.5"):
+            cls("http://basal", facts=bad)
+
+
+def test_removed_experimental_task_helpers_are_absent_from_sdk():
+    """Experimental task helpers (classify, verify, compress, extract) were removed in 3.0.5."""
+    for name in ("classify", "verify", "compress", "extract"):
+        assert not hasattr(basal_sdk, name)
+        assert name not in basal_sdk.__all__
+        assert not hasattr(C, name)
+        assert not hasattr(Basal, name)
+        assert not hasattr(AsyncBasal, name)

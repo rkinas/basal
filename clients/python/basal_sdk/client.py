@@ -1,4 +1,4 @@
-"""Python client of basal-serve: every question and task type, blocking (Basal) or asyncio (AsyncBasal). It is the
+"""Python client of basal-serve: every question type, blocking (Basal) or asyncio (AsyncBasal). It is the
 basal-sdk distribution (httpx only); with basal-engine installed, basal.client is this same module.
 
   from basal_sdk import Basal, choice, yes_no
@@ -683,7 +683,7 @@ def _auth(api_key):
     return {"Authorization": f"Bearer {key}"}
 
 
-# Questions, for decide with several of them; the keyword options are the question's own fields (API.md, TASKS.md).
+# Questions, for decide with several of them; the keyword options are the question's own fields (API.md).
 
 def choice(question, criteria, **opts):
     """criteria: {key: description} or a list of keys."""
@@ -724,32 +724,14 @@ def rank(question, candidates, **opts):
     return {"type": "rank", "instructions": question, "candidates": candidates, **opts}
 
 
-def classify(labels, **opts):
-    """labels: {name: rubric}, a list of names or of {"name", "rubric"}; opts: none, multi_label, ..."""
-    return {"type": "classify", "labels": labels, **opts}
-
-
-def verify(claims, **opts):
-    """claims: {key: statement} or a list; opts: binary."""
-    return {"type": "verify", "claims": claims, **opts}
-
-
-def compress(question=None, **opts):
-    """opts: unit, keep_ratio, threshold."""
-    return {"type": "compress", **({"instructions": question} if question else {}), **opts}
-
-
-def extract(schema, **opts):
-    """schema: a JSON schema of the fields to copy from the state."""
-    return {"type": "extract", "schema": schema, **opts}
-
-
 class _Client:
     """What Basal and AsyncBasal share: the request body and one method per question type (in AsyncBasal each
     returns a coroutine)."""
 
-    def __init__(self, url, early_exit, lang, retries, backoff, fail_open):
+    def __init__(self, url, early_exit, facts, lang, retries, backoff, fail_open):
         _check_url(url)
+        if facts is not None:
+            raise ValueError("facts was removed in basal 3.0.5; pass facts=None or omit it")
         self.base = _normalize_base(url)
         self.url = _join_url(self.base, "/v1/systemone")
         self.defaults = {k: v for k, v in (("early_exit", early_exit), ("lang", lang)) if v}
@@ -808,18 +790,6 @@ class _Client:
     def rank(self, state, question, candidates, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
         return self._one(state, rank(question, candidates, **opts), timeout, fail_open, trace, errors)
 
-    def classify(self, state, labels, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
-        return self._one(state, classify(labels, **opts), timeout, fail_open, trace, errors)
-
-    def verify(self, state, claims, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
-        return self._one(state, verify(claims, **opts), timeout, fail_open, trace, errors)
-
-    def compress(self, state, question=None, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
-        return self._one(state, compress(question, **opts), timeout, fail_open, trace, errors)
-
-    def extract(self, state, schema, *, timeout=None, fail_open=None, trace=None, errors=None, **opts):
-        return self._one(state, extract(schema, **opts), timeout, fail_open, trace, errors)
-
     @staticmethod
     def _ruled(question, rule):
         """decision()'s question: a yes_no or score question (a dict) with its decision_rule."""
@@ -849,9 +819,9 @@ class Basal(_Client):
     host (a server on this machine directly). api_key: sent as "Authorization: Bearer <key>". timeout, retries, backoff and
     fail_open: the module's docstring."""
 
-    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, lang=None, retries=0,
+    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
-        super().__init__(url, early_exit, lang, retries, backoff, fail_open)
+        super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)  # (a timeout of -1 or NaN failed every call as a timeout)
         self.auth = _auth(api_key)  # per request: a shared http stays untouched
         self.owned = http is None  # (an http client of the caller's stays open: it may serve other clients)
@@ -970,9 +940,9 @@ class AsyncBasal(_Client):
     """The asyncio client: the methods of Basal as coroutines. http: an httpx.AsyncClient of your own, which aclose()
     leaves open."""
 
-    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, lang=None, retries=0,
+    def __init__(self, url="http://127.0.0.1:8000", timeout=60, early_exit=None, facts=None, lang=None, retries=0,
                  backoff=0.5, http=None, transport=None, api_key=None, fail_open=None):
-        super().__init__(url, early_exit, lang, retries, backoff, fail_open)
+        super().__init__(url, early_exit, facts, lang, retries, backoff, fail_open)
         timeout = _client_timeout(timeout)
         self.auth = _auth(api_key)  # per request: a shared http stays untouched
         self.owned = http is None

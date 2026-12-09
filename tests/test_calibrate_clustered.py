@@ -1,21 +1,10 @@
-"""The bound of a threshold counts decisions as independent: basal-calibrate warns when a type or task has more FIT
-decisions than groups (claims or fields of one document share their errors), and stays quiet with one per group."""
+"""The bound of a threshold counts decisions as independent: basal-calibrate warns when a type has more FIT
+decisions than groups (decisions of one document share their errors), and stays quiet with one per group."""
 import numpy as np
 import pytest
 
 from basal import calibrate
-from basal.calibrate import fit, fit_tasks, is_cert, task_warnings, threshold, warnings
-
-
-def test_a_task_with_many_decisions_per_group_is_warned():
-    rows = [dict(task="verify", group=f"doc{i // 30}", c=0.99, ok=True) for i in range(3000)]
-    _, rep = fit_tasks(rows, [0.05])
-    groups = len({r["group"] for r in rows if not is_cert(r["group"])})
-    assert rep["verify"]["fit_groups"] == groups and rep["verify"]["n_fit"] == 30 * groups
-    w = [x for x in task_warnings(rep) if "per group" in x]
-    assert len(w) == 1 and w[0].startswith(f"verify: {30 * groups} FIT decisions in {groups} groups (30.0 per group)")
-    single = [dict(r, group=f"c{i}") for i, r in enumerate(rows)]
-    assert not [x for x in task_warnings(fit_tasks(single, [0.05])[1]) if "per group" in x]
+from basal.calibrate import fit, is_cert, threshold, warnings
 
 
 def test_a_decision_type_with_shared_groups_is_warned():
@@ -38,16 +27,16 @@ def documents(rng, docs, per, mean, conc=2.0):
 
 
 def test_clustered_errors_are_certified_far_less_often():
-    """100 documents x 30 claims (70 in FIT) whose error rate varies by document, mean 1.2%, target 1%: counting the
-    claims as independent certified the target in about 15% of runs; the design effect brings it near 5% (the ICC is
-    estimated from the same 70 documents, so it is an approximation, not an exact bound)."""
+    """100 documents x 30 decisions (70 in FIT) whose error rate varies by document, mean 1.2%, target 1%: counting the
+    decisions as independent certified the target in about 15% of runs; the design effect brings it near 5%."""
     rng = np.random.default_rng(2026)
     trials, naive, clus = 300, 0, 0
     for _ in range(trials):
         cs, groups = documents(rng, 100, 30, 0.012)
-        rows = [dict(task="verify", group=g, c=c, ok=ok) for (c, ok), g in zip(cs, groups)]
-        naive += threshold([(r["c"], r["ok"]) for r in rows if not is_cert(r["group"])], 0.01) is not None
-        clus += "verify" in fit_tasks(rows, [0.01])[0]
+        fit_cs = [(c, ok) for (c, ok), g in zip(cs, groups) if not is_cert(g)]
+        fit_g = [g for g in groups if not is_cert(g)]
+        naive += threshold(fit_cs, 0.01) is not None
+        clus += threshold(fit_cs, 0.01, groups=fit_g) is not None
     assert naive / trials >= 0.1 and clus / trials <= min(0.08, naive / trials / 2)
 
 
@@ -67,11 +56,12 @@ def test_one_decision_per_group_or_unshared_errors_change_nothing():
 def test_the_report_names_the_correlation_and_the_independent_count():
     rng = np.random.default_rng(4)
     cs, groups = documents(rng, 300, 20, 0.002, conc=0.5)
-    rows = [dict(task="verify", group=g, c=c, ok=ok) for (c, ok), g in zip(cs, groups)]
-    _, rep = fit_tasks(rows, [0.05])
-    v = rep["verify"]
+    rows = [dict(prim="noul", p=[c, 1 - c] if ok else [c, 1 - c], gold=0 if ok else 1, group=g, family="f")
+            for (c, ok), g in zip(cs, groups)]
+    _, rep = fit(rows, {"temperature_per_prim": {"noul": 1.0}}, [0.05], min_per_type=10 ** 9, min_blend=0)
+    v = rep["types"]["noul"]
     assert v["icc"] > 0.2
-    w = [x for x in task_warnings(rep) if "per group" in x][0]
+    w = [x for x in warnings(rep, [0.05]) if "per group" in x][0]
     assert "20.00 times fewer independent decisions" in w and f"reported only: ICC {v['icc']:.2f})" in w
     assert v["icc_use"].startswith("reported only")
     assert v["design_effect"] == 20.0          # groups of 20: the groups' count, whatever the errors (rho 1)

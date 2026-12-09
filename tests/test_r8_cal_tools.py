@@ -460,34 +460,6 @@ def test_calibrate_and_fit_decisions_refuse_input_output_and_absent_case_collisi
             fd.run(argv)
 
 
-# -- 2d. basal/calibrate.py: task_units classify with True / False / None golds --------------------------------------
-
-def test_calibrate_task_units_classify_typed_bool_and_none_golds(tmp_path):
-    """task_units for classify canonicalizes True/False/None golds via json_key to match _labels."""
-    q_bool = {"type": "classify", "labels": [True, False]}
-    assert calibrate.task_units("cls", q_bool, True, "State") == [(None, "true")]
-    assert calibrate.task_units("cls", q_bool, False, "State") == [(None, "false")]
-
-    q_null = {"type": "classify", "labels": [None, "other"]}
-    assert calibrate.task_units("cls", q_null, None, "State") == [(None, "null")]
-
-    p = tmp_path / "typed_cls.jsonl"
-    p.write_text(
-        "\n".join(json.dumps(x) for x in [
-            {"state": "S1", "questions": {"c": {"type": "classify", "labels": [True, False], "gold": True}}},
-            {"state": "S2", "questions": {"c": {"type": "classify", "labels": [None, "other"], "gold": None}}},
-        ]) + "\n",
-        encoding="utf-8",
-    )
-    _, _, _, units = calibrate.read(p)
-    assert [u["gold"] for u in units] == ["true", "null"]
-    trows, failed = calibrate.task_rows(units, [
-        {"answers": {"c": {"label": "true", "confidence": 0.9}}},
-        {"answers": {"c": {"label": "null", "confidence": 0.8}}},
-    ])
-    assert not failed and [r["ok"] for r in trows] == [True, True]
-
-
 # -- 2e. basal/calibrate.py: printed basal-serve next-step hint ------------------------------------------------------
 
 def test_calibrate_finish_serve_hint_includes_used_options(tmp_path, capsys):
@@ -507,7 +479,7 @@ def test_calibrate_finish_serve_hint_includes_used_options(tmp_path, capsys):
         a = argparse.Namespace(**{**a_defaults, **args_kw})
         c = argparse.Namespace(**{**c_defaults, **ctx_kw})
         fitted = dict(rows=[], cal={"prompt": 2, "temperature_per_prim": {}, "thresholds": {}}, report=None, requests=0)
-        calibrate.finish(a, c, fitted, [0.05], [], 0, [], 0, [])
+        calibrate.finish(a, c, fitted, [0.05], [], 0)
         return capsys.readouterr().out
 
     out1 = run_finish({"orders": 2, "layout": "qfirst"},

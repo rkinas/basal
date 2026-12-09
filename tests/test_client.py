@@ -53,14 +53,6 @@ def client(handler, **kw):
       "costs": {"wrong": 99, "defer": 1}, "max_error": 0.05}),
     (lambda b: b.tool(STATE, [{"name": "pay", "inputSchema": {}}], rank=2),
      {"type": "tool", "tools": [{"name": "pay", "inputSchema": {}}], "rank": 2}),
-    (lambda b: b.classify(STATE, {"invoice": "an invoice"}, none=True),
-     {"type": "classify", "labels": {"invoice": "an invoice"}, "none": True}),
-    (lambda b: b.verify(STATE, {"total": "The total is 1240 PLN."}),
-     {"type": "verify", "claims": {"total": "The total is 1240 PLN."}}),
-    (lambda b: b.compress(STATE, "Payment terms?", unit="sentence"),
-     {"type": "compress", "instructions": "Payment terms?", "unit": "sentence"}),
-    (lambda b: b.extract(STATE, {"type": "object", "properties": {"total": {"type": "number"}}}),
-     {"type": "extract", "schema": {"type": "object", "properties": {"total": {"type": "number"}}}}),
 ])
 def test_each_method_sends_its_question_and_returns_its_answer(call, question):
     sent, handler = recording()
@@ -147,10 +139,6 @@ EVERY_TYPE = {
     "act": C.act("Pay?", {"true": "valid", "false": "invalid"}, {"wrong": 99, "defer": 1}),
     "tool": C.tool([{"name": "pay", "description": "Pay it", "inputSchema": {"type": "object", "properties": {}}}],
                    "Next step?"),
-    "classify": C.classify({"invoice": "an invoice", "letter": "a letter"}, none=True),
-    "verify": C.verify({"total": "The total is 1240 PLN."}),
-    "compress": C.compress("Payment terms?", unit="sentence"),
-    "extract": C.extract({"type": "object", "properties": {"total": {"type": "number"}}}),
 }
 
 

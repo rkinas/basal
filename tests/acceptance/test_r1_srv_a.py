@@ -18,7 +18,7 @@ import httpx
 import pytest
 import torch
 
-from basal import chat, navtree, tasks
+from basal import chat, navtree
 from basal import server as server_module
 from basal.decisions import DecisionsError
 from basal.prompt import RequestError
@@ -230,15 +230,14 @@ LIMIT_S = 0.3  # the fixed splitter takes milliseconds here; the quadratic one t
 
 @pytest.mark.parametrize("run", [".", "!?", "…"])
 def test_r1_srv_02__a_run_of_sentence_punctuation_splits_in_linear_time(run):
-    """tasks.units("." * n, "sentence") retried the sentence-end match from every position inside the run: 0.59 s at
-    10k characters and 2.27 s at 20k on the reviewer's machine."""
+    """navtree.units("." * n, "sentence") retried the sentence-end match from every position inside the run."""
     text = (run * 10_000)[:10_000]
     t = time.perf_counter()
-    tasks.units(text, "sentence")
+    navtree.units(text, "sentence")
     took = time.perf_counter() - t
     assert took < LIMIT_S, f"units() took {took:.2f} s on {len(text)} punctuation characters"
     # the splitter still splits sentences
-    assert len(tasks.units("Ala ma kota. Kot ma Alę! Czy na pewno? Tak.", "sentence")) == 4
+    assert len(navtree.units("Ala ma kota. Kot ma Alę! Czy na pewno? Tak.", "sentence")) == 4
 
 
 def test_r1_srv_02__a_compress_request_over_a_punctuation_run_is_admitted_without_freezing_the_server():

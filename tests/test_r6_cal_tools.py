@@ -100,89 +100,6 @@ def test_calibrate_rejects_blended_answer_fallback(tmp_path, monkeypatch):
     assert not out.exists()
 
 
-def test_task_rows_excludes_mandatory_review_extract_fields():
-    """Extract fields with ambiguous_separator or candidate_coverage='partial' must never enter task certification."""
-    units = [
-        dict(line=1, req=0, name="e", task="extract", part="ambig", gold=("number", 2500), group="g0"),
-        dict(line=1, req=0, name="e", task="extract", part="partial", gold=("number", 2500), group="g1"),
-        dict(line=1, req=0, name="e", task="extract", part="ok_field", gold=("number", 2500), group="g2"),
-        dict(line=1, req=0, name="e", task="extract", part="err_field", gold=("number", 2500), group="g3"),
-    ]
-    responses = [{
-        "answers": {
-            "e": {
-                "fields": {
-                    "ambig": {"value": 2500, "confidence": 0.99, "ambiguous_separator": True},
-                    "partial": {"value": 2500, "confidence": 0.99, "candidate_coverage": "partial"},
-                    "ok_field": {"value": 2500, "confidence": 0.85, "automated": {"0.05": None}},
-                    "err_field": {"value": None, "confidence": 0.99, "error": "not a number"},
-                }
-            }
-        }
-    }]
-    rows, failed = calibrate.task_rows(units, responses)
-    assert not failed
-    assert rows == [dict(task="extract", group="g2", c=0.85, ok=True)]
-
-    # 500 correct review-only fields plus 1 wrong eligible field in FIT and CERT must NOT certify an extract threshold
-    many_units = (
-        [dict(line=i + 1, req=i, name="e", task="extract", part="total", gold=("number", 2500), group=FIT_G[i])
-         for i in range(350)]
-        + [dict(line=351 + i, req=350 + i, name="e", task="extract", part="total", gold=("number", 2500), group=CERT_G[i])
-           for i in range(150)]
-        + [dict(line=501, req=500, name="e", task="extract", part="total", gold=("number", 100), group=FIT_G[400]),
-           dict(line=502, req=501, name="e", task="extract", part="total", gold=("number", 100), group=CERT_G[200])]
-    )
-    many_resps = (
-        [{"answers": {"e": {"fields": {"total": {"value": 2500, "confidence": 0.9, "ambiguous_separator": True}}}}}
-         for _ in range(250)]
-        + [{"answers": {"e": {"fields": {"total": {"value": 2500, "confidence": 0.9, "candidate_coverage": "partial"}}}}}
-           for _ in range(250)]
-        + [{"answers": {"e": {"fields": {"total": {"value": 2500, "confidence": 0.95}}}}},
-           {"answers": {"e": {"fields": {"total": {"value": 2500, "confidence": 0.95}}}}}]
-    )
-    trows, _ = calibrate.task_rows(many_units, many_resps)
-    assert len(trows) == 2
-    thr, _ = calibrate.fit_tasks(trows, [0.05])
-    assert thr == {}
-
-
-def test_integer_gold_exact_comparison_and_validation(tmp_path):
-    """Integer fields compare exactly (including .0 float/string golds), reject fractional golds, avoid float rounding."""
-    g = calibrate.field_gold("n", "integer", {}, 2000000000.0)
-    assert type(g) is int and g == 2000000000
-
-    g_str = calibrate.field_gold("n", "integer", {}, "2000000000.0")
-    assert type(g_str) is int and g_str == 2000000000
-
-    g_big = calibrate.field_gold("n", "integer", {}, "9007199254740993.0")
-    assert type(g_big) is int and g_big == 9007199254740993
-
-    for bad in (3.5, "3.5", float("nan"), float("inf"), True, False):
-        with pytest.raises(ValueError):
-            calibrate.field_gold("n", "integer", {}, bad)
-
-    assert calibrate.field_correct("integer", 2000000001, 2000000000.0) is False
-    assert calibrate.field_correct("integer", 2000000000, 2000000000.0) is True
-    assert calibrate.field_correct("integer", 9007199254740993, 9007199254740992.0) is False
-    assert calibrate.field_correct("integer", 3.5, 3) is False
-
-    # End-to-end through calibrate.read + task_rows with JSON 2000000000.0
-    p = tmp_path / "int_gold.jsonl"
-    p.write_text(json.dumps({
-        "state": "Number: 2000000001", "group": "g0",
-        "questions": {"e": {
-            "type": "extract",
-            "schema": {"type": "object", "properties": {"id": {"type": "integer"}}},
-            "gold": {"id": 2000000000.0},
-        }},
-    }) + "\n", encoding="utf-8")
-    _, _, _, units = calibrate.read(p)
-    assert units[0]["gold"] == ("integer", 2000000000) and type(units[0]["gold"][1]) is int
-    rows, _ = calibrate.task_rows(units, [{"answers": {"e": {"fields": {"id": {"value": 2000000001, "confidence": 0.9}}}}}])
-    assert rows[0]["ok"] is False
-
-
 def test_multi_set_probs_metrics_and_fit_fallback_canonicalize_typed_keys():
     """set_probs, set_metrics, and fit_fallback canonicalize raw typed keys (bool/int/None) with json_key."""
     sid = label_set_id([True, "other"], ["true", "other"], True)
@@ -296,42 +213,6 @@ def test_options_checks_out_and_save_rows_parent_dirs(tmp_path):
     # --save-rows still writes even with --report-only, so its missing parent is refused
     with pytest.raises(SystemExit, match="--save-rows"):
         calibrate.options(calibrate.parser().parse_args(["in.jsonl", "--report-only", "--save-rows", missing_rows]))
-
-
-def test_fitted_on_task_requests_counts_non_exception_responses_only(tmp_path):
-    """fitted_on.task_requests must count non-Exception task responses, never going negative on multi-claim failures."""
-    out_path = tmp_path / "cal.json"
-    # 2 task requests: request 0 has 1 valid claim, request 1 has 3 claims whose confidences are invalid (3 tfailed)
-    units = [
-        dict(line=1, req=0, name="v", task="verify", part="0", gold="supported", group=FIT_G[0]),
-        dict(line=2, req=1, name="v", task="verify", part="0", gold="supported", group=FIT_G[1]),
-        dict(line=2, req=1, name="v", task="verify", part="1", gold="supported", group=FIT_G[1]),
-        dict(line=2, req=1, name="v", task="verify", part="2", gold="supported", group=FIT_G[1]),
-        dict(line=3, req=2, name="v", task="verify", part="0", gold="supported", group=FIT_G[2]),
-    ]
-    task_responses = [
-        {"answers": {"v": {"claims": {"0": {"verdict": "supported", "confidence": 0.95}}}}},
-        {"answers": {"v": {"claims": {
-            "0": {"verdict": "supported", "confidence": float("nan")},
-            "1": {"verdict": "supported", "confidence": float("nan")},
-            "2": {"verdict": "supported", "confidence": float("nan")},
-        }}}},
-        RuntimeError("HTTP 500"),
-    ]
-    args = argparse.Namespace(
-        input="labels.jsonl", out=str(out_path), save_rows=None, report_only=False, strict=False,
-        min_family=30, calibration=None, model="stub", adapter=None, layout="canonical",
-    )
-    ctx = argparse.Namespace(
-        baseline={}, base_file=None, base_why=None, fmt=1, kind="eager", quant=None, preset=None,
-        llama_graph=False, mlx_metal=False, model="stub", engine="eager", revision=None, files=None,
-        content=None, weights=None, adapter=None, orders=1, mode="eager",
-    )
-    fitted = dict(rows=[], cal={"prompt": 1, "temperature_per_prim": {}, "thresholds": {}}, report=None, requests=0)
-    calibrate.finish(args, ctx, fitted, [0.05], [], 0, units, len(task_responses), task_responses)
-    cal = json.loads(out_path.read_text(encoding="utf-8"))
-    # 2 non-Exception responses out of 3 (even though tfailed has 4 entries!)
-    assert cal["fitted_on"]["task_requests"] == 2
 
 
 # -- basal/fit_decisions.py ------------------------------------------------------------------------------------------

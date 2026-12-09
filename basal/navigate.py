@@ -207,8 +207,13 @@ def query_state(query, lang, turns=6):
         if isinstance(t, str):
             lines.append(t)
         else:
-            role = roles.get(t.get("role"), roles["agent"] if t.get("role") == "assistant" else t.get("role", ""))
-            lines.append(f"{role}: {t['text']}")
+            raw_role = t.get("role")
+            if not isinstance(raw_role, str) or not raw_role.strip():
+                lines.append(t["text"])
+            else:
+                raw = raw_role.strip()
+                role = roles.get(raw, roles["agent"] if raw == "assistant" else raw)
+                lines.append(f"{role}: {t['text']}")
     return conv + ":\n" + "\n".join(lines)
 
 
@@ -239,6 +244,26 @@ class Navigator:
                      ("final.top", self.final["top"]), ("final.chunk", self.final["chunk"])):
             if isinstance(v, bool) or not isinstance(v, int) or v < 0:
                 raise ValueError(f"{k} must be a whole number of at least 0, not {v!r}")
+        if lang is not None and (not isinstance(lang, str) or lang not in QUERY):
+            raise ValueError(f"lang must be one of {', '.join(QUERY)} (or null), not {lang!r}")
+        valid_styles = WORDS[lang or "en"]
+        if style is not None and (not isinstance(style, str) or style not in valid_styles):
+            raise ValueError(f"style must be one of {', '.join(valid_styles)} (or null), not {style!r}")
+        if wording is not None:
+            if not isinstance(wording, dict):
+                raise ValueError(f"wording must be an object {{kind: template}}, not {type(wording).__name__}")
+            for k, v in wording.items():
+                if k is not None and not isinstance(k, str):
+                    raise ValueError(f"wording key must be a string (or null), not {k!r}")
+                if not isinstance(v, str) or not v.strip():
+                    raise ValueError(f"wording[{k!r}] must be a non-empty string, not {v!r}")
+                if k != "choice" and "{candidate}" not in v:
+                    raise ValueError(f"wording[{k!r}] must contain '{{candidate}}', got {v!r}")
+        if order not in ("state_first", "candidates_first"):
+            raise ValueError(f'order must be "state_first" or "candidates_first", not {order!r}')
+        if self.final.get("choice_context") not in ("auto", "screen", "shortlist"):
+            raise ValueError(f'final.choice_context must be "auto", "screen" or "shortlist", '
+                             f'not {self.final.get("choice_context")!r}')
         self.style, self.lang, self.wording, self.chunk, self.order, self.turns = style, lang, wording or {}, chunk, \
             order, turns
 

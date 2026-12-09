@@ -44,11 +44,15 @@ def rope_cache(n, head_dim, theta):
 
 
 def rope(x, pos, cos, sin):
-    """x (b, L, heads, d), pos (b, L): HF "rotate half" RoPE at explicit positions."""
+    """x (b, L, heads, d), pos (b, L): HF "rotate half" RoPE at explicit positions. Rounds cos, sin, and each
+    product to x.dtype before adding, matching transformers' apply_rotary_pos_emb."""
     half = x.shape[-1] // 2
-    c, s = cos[pos][:, :, None], sin[pos][:, :, None]
+    dt = x.dtype
+    c, s = cos[pos].astype(dt)[:, :, None], sin[pos].astype(dt)[:, :, None]
     x1, x2 = x[..., :half], x[..., half:]
-    return jnp.concatenate([x1 * c - x2 * s, x1 * s + x2 * c], -1).astype(x.dtype)
+    y1 = ((x1 * c).astype(dt) - (x2 * s).astype(dt)).astype(dt)
+    y2 = ((x1 * s).astype(dt) + (x2 * c).astype(dt)).astype(dt)
+    return jnp.concatenate([y1, y2], -1)
 
 
 def tree_mask(end):

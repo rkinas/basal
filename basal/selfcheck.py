@@ -160,16 +160,89 @@ def uncalibrated(entry):
     return all(float(t) == 1.0 for t in temps)
 
 
+def _models_routing(raw, models):
+    """Active routing/blending/multi-model signals in a GET /v1/models payload, or []."""
+    reasons = []
+    if isinstance(raw, dict):
+        if raw.get("blend"):
+            reasons.append("router blend")
+        rm = raw.get("router_models")
+        if isinstance(rm, dict) and any(rm.values()):
+            reasons.append(", ".join(k for k, v in rm.items() if v))
+    if isinstance(models, list) and len(models) > 1:
+        reasons.append(f"multiple models ({len(models)})")
+    return reasons
+
+
+def _active_routing(caps):
+    """Active multi-model routing/blending/pooling advertised by GET /v1/capabilities, or []."""
+    if not isinstance(caps, dict):
+        return []
+    reasons = []
+    rinfo = caps.get("router")
+    if isinstance(rinfo, dict):
+        if rinfo.get("blend_models"):
+            reasons.append(f"router blend ({rinfo['blend_models']} models)")
+        if rinfo.get("cascade_levels"):
+            reasons.append(f"cascade escalation ({rinfo['cascade_levels']} levels)")
+        if rinfo.get("fallback"):
+            reasons.append("LLM fallback")
+        routes = rinfo.get("routes")
+        if routes:
+            desc = ", ".join(map(str, routes)) if isinstance(routes, (list, tuple)) else str(routes)
+            reasons.append(f"script routes ({desc})")
+        replicas = rinfo.get("replicas")
+        if isinstance(replicas, int) and not isinstance(replicas, bool) and replicas > 1:
+            reasons.append(f"multi-replica router ({replicas} replicas)")
+    if not reasons:
+        rm = caps.get("router_models")
+        if isinstance(rm, dict) and any(rm.values()):
+            reasons.append(", ".join(k for k, v in rm.items() if v))
+    return reasons
+
+
+def _routed_response_reason(res, expected_model=None):
+    """Why a /v1/systemone response cannot be recorded as a single-model reference, or None."""
+    if not isinstance(res, dict):
+        return None
+    exp = expected_model if isinstance(expected_model, str) and expected_model else None
+    resp_model = res.get("model")
+    if exp and isinstance(resp_model, str) and resp_model and resp_model != exp:
+        return f"the server answered with model {resp_model!r} instead of {exp!r} (routed to another replica)"
+    if res.get("fallback"):
+        return 'the server returned a fallback-routed response ("fallback" in reply)'
+    if res.get("cascade"):
+        return 'the server returned a cascade-escalated response ("cascade" in reply)'
+    answers = res.get("answers")
+    if not isinstance(answers, dict):
+        return None
+    for qn, ans in answers.items():
+        if not isinstance(ans, dict):
+            continue
+        if "blend" in ans:
+            return f'question {qn!r}: the server returned blended answers ("blend" in answer)'
+        answered_by = ans.get("answered_by")
+        if answered_by is not None and answered_by != "first":
+            return f'question {qn!r}: the server returned a replaced answer ("answered_by": {answered_by!r})'
+        if "basal" in ans:
+            return f'question {qn!r}: the server returned a fallback-replaced answer ("basal" in answer)'
+        ans_model = ans.get("model")
+        if exp and isinstance(ans_model, str) and ans_model and ans_model != exp:
+            return f"question {qn!r}: the server answered with model {ans_model!r} instead of {exp!r}"
+    return None
+
+
 def server_info(url, key=None):
     base = _base_url(url)
-    models = call(base, "/v1/models", key=key)
-    models = models.get("models") if isinstance(models, dict) else None
+    raw = call(base, "/v1/models", key=key)
+    models = raw.get("models") if isinstance(raw, dict) else None
     if not isinstance(models, list) or not models or not isinstance(models[0], dict):  # (a KeyError before)
         raise SystemExit(
             f"{_safe_url(join_url(base, '/v1/models'))}: not the answer of a basal server (no \"models\" list): check --url"
         )
     m = models[0]
-    return {"name": m.get("name"), "mode": m.get("mode"), "uncalibrated": uncalibrated(m)}
+    return {"name": m.get("name"), "mode": m.get("mode"), "uncalibrated": uncalibrated(m),
+            "routing": _models_routing(raw, models)}
 
 
 def find(reference):
@@ -189,11 +262,33 @@ def make_reference(url, out, note="", key=None):
     info = server_info(base, key)
     if not info["uncalibrated"]:
         raise SystemExit("the reference needs raw probabilities: start the server with --no-calibration")
+    routing = list(info.get("routing") or ())
+    if routing:
+        raise SystemExit(
+            f"basal-selfcheck: --make-reference: {_safe_url(base)} uses {', '.join(routing)}; "
+            "a reference file must be collected from a single served model, not a routed or blended pool"
+        )
     if not out_p.absolute().parent.is_dir():
         raise SystemExit(f"basal-selfcheck: --make-reference {out}: directory {out_p.absolute().parent} does not exist")
+    try:
+        caps = call(base, "/v1/capabilities", key=key)
+    except (SystemExit, Exception):  # noqa: BLE001 (older server or mock without /v1/capabilities)
+        caps = None
+    cap_routing = _active_routing(caps)
+    if cap_routing:
+        raise SystemExit(
+            f"basal-selfcheck: --make-reference: {_safe_url(base)} uses {', '.join(cap_routing)}; "
+            "a reference file must be collected from a single served model, not a routed or blended pool"
+        )
     items = []
     for req in build_requests():
         res = call(base, "/v1/systemone", {"state": req["state"], "questions": req["questions"]}, key=key)
+        why = _routed_response_reason(res, info.get("name"))
+        if why:
+            raise SystemExit(
+                f"basal-selfcheck: --make-reference: {req['id']}: {why}; "
+                "a reference file must be collected from a single served model, not a routed or blended pool"
+            )
         if isinstance(res, dict) and isinstance(res.get("usage"), dict) and res["usage"].get("truncated"):
             raise SystemExit(f"basal-selfcheck: {req['id']}: the server truncated the request (usage.truncated); "
                              "a reference needs the full prompt (increase the server's context limit)")

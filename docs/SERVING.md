@@ -321,10 +321,7 @@ benchmarking a GPU.
   its `type`, answer, `probabilities` and `confidence`. Each line is strict JSON: a NaN or infinite number is written
   as null. `request_sha256` is the sha256 of the request's state and questions and, from 2.8, of its media (each
   item's sha256) and `lang` when the request has them; a request without either keeps the key of earlier releases.
-  A task question is logged as the decisions it is answered from (`<name>::<part>`; with `--think auto`, as the task
-  answer served). From 3.0 a request with an `extract` text field is one line too: its second round of decisions
-  (which span of the chosen line is the value, `<name>::s::<field>`) goes on the request's line, after the line
-  decisions, no longer on a line of its own. The requests of a `rank` question are logged one line each
+  The requests of a `rank` question are logged one line each
   ([NAVIGATE.md](NAVIGATE.md)); from 3.0 each such line names the client's question and its step, `"rank":
   {"question", "step": "screen" | "choice", "chunk", "chunks"}` (a screening chunk's number and their count), and
   takes the client request's `--review-sample` draw, which also marks the rank answer. A request with `"errors": "per_question"` is logged with the questions it answered, and
@@ -352,13 +349,9 @@ benchmarking a GPU.
     under the same name, make another configuration. To record the signature, basal-serve reads the model files once
     at start-up, as `GET /v1/models` does on its first call;
   - per question `review_p`: the probability that basal-serve sent the decision to a person. It is 1 when it
-    deferred, the `--review-sample` rate when it was automated, and 0 without that option. Deferred are: `abstain`;
-    an `act` whose action is its defer action, deferred by `max_error` or the cheapest without it; and a task answer
-    whose `automated` is false at one `max_error` target and true at none (for `verify` and `extract`, any claim or
-    field so). A task answer without a task certificate (`automated` null at every target) is not deferred:
-    basal-serve sends it to no one and its client decides, so it gets the rate, and a drawn one gets `"review":
-    true`. A task's decisions (`<name>::<part>`) take their task answer's, and the same rule decides which answers of
-    a drawn request get `"review": true`.
+    deferred, the `--review-sample` rate when it was automated, and 0 without that option. Deferred are: `abstain`,
+    and an `act` whose action is its defer action (deferred by `max_error` or the cheapest without it); the same rule
+    decides which answers of a drawn request get `"review": true`.
 
   The file is created with mode 0600, and an existing one is made 0600.
 - `--log-requests` (3.0; off by default; needs `--log-decisions`) also stores every request body in the log, as
@@ -607,7 +600,7 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
   as that replica returns it) is under P is asked again of the escalation replicas, usually a bigger model, and its
   answer replaces the first one. Every answer says `"answered_by": "first"` or `"escalated"`, the response lists the
   escalated questions under `"cascade"`, and `/metrics` counts both (`basal_router_answers_total`). Questions without
-  option probabilities (multi, tasks) are never escalated.
+  option probabilities (`multi`, `rank`) are never escalated.
 - **`ask_if` with a cascade, a blend or the fallback:** the questions asked again go without their `ask_if` /
   `depends_on`, and the router applies `ask_if` to the final answers: a question whose gate a replaced answer fails
   is `null` (and in `usage.skipped`), one whose gate it now passes is asked of the first replica and goes through the
@@ -644,7 +637,7 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
   model that is down or does not answer 200 is left out and the remaining positive-weight models' weights are used;
   the primary `--replicas` model fails over to positive-weight `--blend` pools only when its own weight `W0` is 0 (a
   positive-weight primary that is down returns 503).
-  Multi, act, tool and task answers, and questions with `coverage`, `max_error` or `evidence`, keep the first
+  Multi, act, tool and rank answers, and questions with `coverage`, `max_error` or `evidence`, keep the first
   replica's answer (its certificates hold for that one model). `/metrics` counts blended answers by the number of
   models in them (`basal_router_blend_answers_total`).
   - **A quality option, not a speed option:** every question is asked of every model, so a blend is slower than its
@@ -683,7 +676,7 @@ basal-router --replicas http://127.0.0.1:8001 --route cyrillic=http://127.0.0.1:
     took 54 s at the median and 308 s at p95 (one request at a time). The default `--fallback-timeout 60` suits live
     serving, but it cuts many such calls: in that measurement 46 of 100 calls took longer and kept the basal answer.
     For offline or review use, where waiting is fine, set `--fallback-timeout 600`.
-  - Never sent: multi, act, tool and task questions, noul and score, questions with `coverage`, `max_error` or
+  - Never sent: multi, act, tool and rank questions, noul and score, questions with `coverage`, `max_error` or
     `evidence`, and requests with media.
   - `--fallback-extra JSON` is merged into the chat request, for example a model's thinking switch:
     `'{"chat_template_kwargs": {"enable_thinking": true}}'`. The endpoint's context must hold the prompt plus

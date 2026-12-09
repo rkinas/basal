@@ -21,7 +21,6 @@ from pathlib import Path
 
 from .derive import same_destination
 from .jsonl import records
-from .tasks import units
 
 SUFFIXES = {".md": "markdown", ".markdown": "markdown", ".html": "html", ".htm": "html", ".txt": "text",
             ".jsonl": "jsonl", ".pdf": "pdf"}
@@ -36,6 +35,47 @@ STOP_PL = ("a", "aby", "albo", "ale", "bez", "być", "był", "była", "było", "
            "we", "z", "za", "ze", "że")  # key terms of a topic: not these
 HEADING = re.compile(r"^(#{1,6})\s+(.*)$")  # (the closing #s and spaces are cut by heading(): no backtracking)
 ITEM = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+")
+ABBREV = {"np", "itd", "itp", "tzw", "ul", "nr", "sp", "o.o", "tj", "ok", "godz", "pkt", "art", "ust", "zł", "e.g",
+          "i.e", "etc", "mr", "mrs", "dr", "prof", "inc", "ltd", "co", "no", "vs", "st", "jr", "fig", "al"}
+# A match starts where a run of sentence punctuation starts. Tried inside a run, it rescanned the rest of the run
+# from every position (quadratic in a long run), and it never matches there when it does not at the run's start.
+SENT_END = re.compile(r"(?<![.!?…])[.!?…]+[\"”»)\]]*\s+(?=[\"„«(\[]?[A-ZĄĆĘŁŃÓŚŹŻ0-9])")
+WORD_BEFORE = re.compile(r"[.!?…]*(\w[\w.]*)")  # matched on the reversed text before a sentence end
+
+
+def units(text, unit="sentence"):
+    """The text's units as (start, end) character spans, whitespace trimmed: lines, paragraphs (blank-line separated) or
+    sentences (sentence ends, blank lines and line breaks before a capital, digit or bullet; common abbreviations and
+    single letters do not end a sentence)."""
+    if unit not in ("sentence", "line", "paragraph"):
+        raise ValueError('unit must be "sentence", "line" or "paragraph"')
+    if unit == "line":
+        cuts = [m.end() for m in re.finditer(r"\n", text)]
+    elif unit == "paragraph":
+        cuts = [m.end() for m in re.finditer(r"\r?\n[ \t]*\r?\n", text)]
+    else:
+        cuts, prev = [], 0
+        for m in SENT_END.finditer(text):
+            # The word before the sentence end: the window starts after the previous match (no word spans its
+            # whitespace) and is read backwards from the end, so every character is scanned once (O(n) per document).
+            word = WORD_BEFORE.match(text[prev:m.start() + 1][::-1])
+            prev = m.end()
+            w = word.group(1)[::-1].lower() if word else ""
+            if m.group(0)[0] == "." and (w in ABBREV or len(w) == 1 and w.isalpha()):
+                continue
+            cuts.append(m.end())
+        cuts += [m.end() for m in re.finditer(r"\r?\n[ \t]*\r?\n|\r?\n(?=[ \t]*[A-ZĄĆĘŁŃÓŚŹŻ0-9•\-*–])", text)]
+    out, s = [], 0
+    for c in sorted(set(cuts)) + [len(text)]:
+        a, b = s, c
+        while a < b and text[a].isspace():
+            a += 1
+        while b > a and text[b - 1].isspace():
+            b -= 1
+        if b > a:
+            out.append((a, b))
+        s = c
+    return out
 
 
 def _clean(s):
@@ -159,7 +199,7 @@ def parse_html(text, keep_h1=False):
 
 
 def parse_text(text, keep_h1=False):
-    return None, [((), _clean(b)) for b in re.split(r"\n[ \t]*\n", text) if b.strip()]
+    return None, [((), _clean(b)) for b in re.split(r"\r?\n[ \t]*\r?\n", text) if b.strip()]
 
 
 def split_long(text, max_chars):
@@ -243,7 +283,7 @@ def pdf_pages(f, name, pdf=None):
 def parse_pdf(page, keep_h1=False):
     """A PDF page's text -> (None, blocks): blank-line paragraphs (a page with none is one block, split at sentence ends
     later), each under the page's heading path."""
-    return None, [(page["path"], _clean(b)) for b in re.split(r"\n[ \t]*\n", page["text"]) if b.strip()]
+    return None, [(page["path"], _clean(b)) for b in re.split(r"\r?\n[ \t]*\r?\n", page["text"]) if b.strip()]
 
 
 def pdf_description(title, page):

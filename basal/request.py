@@ -546,6 +546,7 @@ _S_CHUNK_CRLF = 4
 _S_TRAILERS = 5
 _S_PASSTHROUGH = 6
 _S_UPGRADE_DROP = 7
+_S_REJECT_400 = 8
 _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 
 
@@ -571,17 +572,24 @@ def _chunk_line_cost(line):
 
 
 def _parse_head_framing(head, ws_enabled, is_httptools):
-    """Inspect a completed HTTP/1.1 request head block -> (next_state, body_rem)."""
+    """Inspect a completed HTTP/1.1 request head block -> (next_state, body_rem).
+
+    Fails closed (_S_REJECT_400: send 400 and close) whenever framing or upgrade headers are malformed, ambiguous, or
+    contain HTAB/syntax that can diverge from llhttp/h11, instead of dropping into _S_PASSTHROUGH. Only a clean
+    WebSocket upgrade when ws_enabled=True enters _S_PASSTHROUGH.
+    """
     lines = [ln[:-1] if ln.endswith(b"\r") else ln for ln in head.split(b"\n")]
-    if not lines or not lines[0]:
-        return _S_PASSTHROUGH, 0
+    if not lines or not lines[0] or b"\r" in lines[0]:
+        return _S_REJECT_400, 0
     headers = []
     for line in lines[1:]:
         if not line:
             break
+        if b"\r" in line:
+            return _S_REJECT_400, 0
         if line[0] in (32, 9):
             if is_httptools or not headers:
-                return _S_PASSTHROUGH, 0
+                return _S_REJECT_400, 0
             headers[-1] += b" " + line.strip(b" \t")
             continue
         headers.append(line)
@@ -596,38 +604,65 @@ def _parse_head_framing(head, ws_enabled, is_httptools):
     for line in headers:
         colon = line.find(b":")
         if colon <= 0:
-            return _S_PASSTHROUGH, 0
+            return _S_REJECT_400, 0
         raw_name = line[:colon]
         if b" " in raw_name or b"\t" in raw_name:
-            return _S_PASSTHROUGH, 0
+            return _S_REJECT_400, 0
         name = raw_name.lower()
-        val = line[colon + 1:].strip(b" \t")
-        if name == b"connection":
-            tokens = [t.strip(b" \t").lower() for t in val.split(b",")]
-            last_conn_upgrade = b"upgrade" in tokens
-            conn_upgrade |= last_conn_upgrade
+        raw_val = line[colon + 1:]
+        if name in (b"connection", b"proxy-connection"):
+            trimmed = raw_val.lstrip(b" \t")
+            if b"\t" in trimmed:
+                return _S_REJECT_400, 0
+            tokens = [t.strip(b" ").lower() for t in trimmed.split(b",")]
+            has_upg = b"upgrade" in tokens
+            conn_upgrade |= has_upg
+            if name == b"connection":
+                last_conn_upgrade = has_upg
         elif name == b"upgrade":
+            trimmed = raw_val.lstrip(b" \t")
+            if b"\t" in trimmed:
+                return _S_REJECT_400, 0
+            val = trimmed.strip(b" ")
             has_upgrade |= bool(val)
-            last_upgrade_ws = val.lower() == b"websocket"
+            last_upgrade_ws = (trimmed if is_httptools else val).lower() == b"websocket"
         elif name == b"transfer-encoding":
+            trimmed = raw_val.lstrip(b" \t")
+            if b"\t" in trimmed:
+                return _S_REJECT_400, 0
+            val = trimmed.strip(b" ")
             if val or not is_httptools:
                 has_te = True
-                te_tokens.extend(t.strip(b" \t").lower() for t in val.split(b",") if t.strip(b" \t"))
+                raw_parts = [t.strip(b" ").lower() for t in val.split(b",")]
+                if raw_parts and raw_parts[-1] == b"":
+                    return _S_REJECT_400, 0
+                te_tokens.extend(t for t in raw_parts if t)
         elif name == b"content-length":
+            trimmed = raw_val.lstrip(b" \t")
+            if b"\t" in trimmed:
+                return _S_REJECT_400, 0
+            if is_httptools and (has_cl or b"," in trimmed):
+                return _S_REJECT_400, 0
+            val = trimmed.strip(b" ")
             has_cl = True
-            parts = [p.strip(b" \t") for p in val.split(b",")]
+            parts = [p.strip(b" ") for p in val.split(b",")]
             if not parts:
-                return _S_PASSTHROUGH, 0
+                return _S_REJECT_400, 0
             for p in parts:
                 if not p or not (p.isdigit() and p.isascii()):
-                    return _S_PASSTHROUGH, 0
+                    return _S_REJECT_400, 0
                 norm = p.lstrip(b"0") or b"0"
                 if len(norm) > 20:
-                    return _S_PASSTHROUGH, 0
+                    return _S_REJECT_400, 0
                 n = int(norm)
                 if cl_val is not None and cl_val != n:
-                    return _S_PASSTHROUGH, 0
+                    return _S_REJECT_400, 0
                 cl_val = n
+    is_chunked = bool(te_tokens) and te_tokens[-1] == b"chunked" and te_tokens.count(b"chunked") == 1
+    if has_te and not is_chunked:
+        return _S_REJECT_400, 0
+    if is_chunked and has_cl and is_httptools:
+        return _S_REJECT_400, 0
     if conn_upgrade and has_upgrade:
         if ws_enabled and last_conn_upgrade and last_upgrade_ws:
             return _S_PASSTHROUGH, 0
@@ -635,11 +670,6 @@ def _parse_head_framing(head, ws_enabled, is_httptools):
             return _S_UPGRADE_DROP, 0
     if is_httptools and lines[0].startswith(b"CONNECT "):
         return _S_UPGRADE_DROP, 0
-    is_chunked = bool(te_tokens) and te_tokens[-1] == b"chunked" and te_tokens.count(b"chunked") == 1
-    if has_te and not is_chunked:
-        return _S_PASSTHROUGH, 0
-    if is_chunked and has_cl:
-        return (_S_PASSTHROUGH, 0) if is_httptools else (_S_CHUNK_LINE, 0)
     if is_chunked:
         return _S_CHUNK_LINE, 0
     if cl_val is not None and cl_val > 0:
@@ -705,6 +735,9 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
         def _send_431(self):
             self._send_head_error(b"HTTP/1.1 431 Request Header Fields Too Large\r\n",
                                   "Request header fields too large.")
+
+        def _send_400(self):
+            self._send_head_error(b"HTTP/1.1 400 Bad Request\r\n", "Invalid HTTP request.")
 
         def _on_head_timeout(self):
             self._head_timer = None
@@ -779,6 +812,9 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                         self._head_started = False
                         ws_enabled = getattr(self, "ws_protocol_class", None) is not None
                         nxt, body_rem = _parse_head_framing(head, ws_enabled, is_httptools)
+                        if nxt == _S_REJECT_400:
+                            self._send_400()
+                            return False
                         if nxt == _S_UPGRADE_DROP:
                             self._state = _S_HEAD
                             self._head_bytes = 0
@@ -825,16 +861,19 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                         if self._framing_bytes > self.max_head_bytes:
                             self._send_431()
                             return False
+                        if not line.endswith(b"\r\n") or b"\r" in line[:-2]:
+                            self._send_400()
+                            return False
                         semi = line.find(b";")
                         size_part = line[:semi] if semi >= 0 else line
                         size_hex = size_part.rstrip(b"\r\n").rstrip(b" \t")
                         if not size_hex or not all(c in _HEX_BYTES for c in size_hex):
-                            self._state = _S_PASSTHROUGH
-                            return True
+                            self._send_400()
+                            return False
                         norm_hex = size_hex.lstrip(b"0") or b"0"
                         if len(norm_hex) > 16:
-                            self._state = _S_PASSTHROUGH
-                            return True
+                            self._send_400()
+                            return False
                         size = int(norm_hex, 16)
                         if size == 0:
                             self._state = _S_TRAILERS
@@ -857,17 +896,14 @@ def bounded_http_protocol(max_head=MAX_HEAD_BYTES, head_timeout=HEAD_TIMEOUT_S):
                             self._crlf_seen_cr = False
                             self._state = _S_CHUNK_LINE
                         else:
-                            self._state = _S_PASSTHROUGH
-                            return True
+                            self._send_400()
+                            return False
                     elif b == 13:
                         pos += 1
                         self._crlf_seen_cr = True
-                    elif b == 10:
-                        pos += 1
-                        self._state = _S_CHUNK_LINE
                     else:
-                        self._state = _S_PASSTHROUGH
-                        return True
+                        self._send_400()
+                        return False
                 elif st == _S_TRAILERS:
                     nl = data.find(b"\n", pos)
                     if nl < 0:

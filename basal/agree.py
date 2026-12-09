@@ -16,8 +16,8 @@ freed one at a time; each answers the requests as served: both orders of a quest
 a request in one call. Per backend:
 
   readouts     top-1 agreement with the reference, with a 95% bootstrap interval over requests; near ties among the
-               disagreements (top two within 0.02 in the reference); mean / p99 / max |dp| (per readout: the largest
-               change of an option's probability)
+               disagreements (backend's top within 0.02 of the reference's top, in the reference); mean / p99 / max
+               |dp| (per readout: the largest change of an option's probability)
   decisions    the single questions as the server answers them by default: both orders averaged for prompt-format-1
                models, the given order for format-2 models (basal-serve's default orders): top-1 agreement
   accuracy     items with gold: accuracy and the paired bootstrap difference to the reference (95% interval)
@@ -25,8 +25,9 @@ a request in one call. Per backend:
                against its readout in the request (top-1 agreement, max |dp|); a backend whose answer moves with the
                other questions of the request shows it here, whatever the reference says
 
-Gate: the readout agreement outside near ties (a disagreement whose reference top two are within 0.02 counts as
-agreeing: any change of rounding can flip those) >= --gate (default 0.99), and the same for question independence.
+Gate: the readout agreement outside near ties (a disagreement whose backend top option is within 0.02 of the
+reference's top, in the reference, counts as agreeing: any change of rounding can flip those) >= --gate (default 0.99),
+and the same for question independence.
 The exit status is 0 when every backend passes, 1 otherwise.
 """
 import argparse
@@ -114,8 +115,7 @@ def compare(ref, got):
         a, b = top(r), top(g)
         agree += a == b
         if a != b:
-            hi = sorted(r, reverse=True)
-            ties += len(hi) > 1 and hi[0] - hi[1] < 0.02
+            ties += r[a] - r[b] < 0.02
         dps.append(max(abs(x - y) for x, y in zip(r, g)))
     mean = sum(dps) / len(dps)
     dps.sort()

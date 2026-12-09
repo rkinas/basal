@@ -7,7 +7,7 @@ import math
 
 import pytest
 
-from basal.calibrate import fit, gold_index, raw_rows, read, task_rows, warnings
+from basal.calibrate import fit, gold_index, raw_rows, read, warnings
 from basal.server import to_items
 
 CHOICE = {"type": "choice", "instructions": "Which?", "criteria": {"a": "Alpha", "b": "Beta"}}
@@ -22,24 +22,20 @@ def test_conditional_questions_are_asked_unconditionally(tmp_path):
     p = write(tmp_path / "l.jsonl", [{"state": "s", "questions": {
         "kind": dict(CHOICE, gold="a"),
         "late": {"type": "noul", "instructions": "Late?", "gold": "no", "ask_if": {"kind": ["b"]},
-                 "depends_on": ["kind"]},
-        "cls": {"type": "classify", "labels": ["x", "y"], "gold": "x", "ask_if": {"kind": ["a"]}}}}])
-    bodies, decisions, task_bodies, units = read(p)
+                 "depends_on": ["kind"]}}}])
+    bodies, decisions = read(p)
     assert not {"ask_if", "depends_on"} & set(bodies[0]["questions"]["late"])
-    assert "ask_if" not in task_bodies[0]["questions"]["cls"]
     # a response without an answer (a server that skipped it) is a failed row, not a TypeError after the run
     resp = [{"answers": {"kind": {"probabilities": {"a": 0.9, "b": 0.1}}, "late": None}}]
     rows, failed = raw_rows(decisions, resp)
     assert [r["name"] for r in rows] == ["kind"] and failed == ["line 1, question 'late': no answer"]
-    trows, tfailed = task_rows(units, [{"answers": {"cls": None}}])
-    assert trows == [] and tfailed == ["line 1, question 'cls': no answer"]
 
 
 def test_a_null_group_or_id_is_not_one_shared_group(tmp_path):
     lines = [{"id": f"t{i}", "group": None, "state": "s", "questions": {"q": dict(CHOICE, gold="a")}} for i in range(3)]
     lines += [{"id": None, "group": None, "state": "s", "questions": {"q": dict(CHOICE, gold="a", group=None)}}
               for _ in range(2)]
-    _, decisions, _, _ = read(write(tmp_path / "l.jsonl", lines))
+    _, decisions = read(write(tmp_path / "l.jsonl", lines))
     assert [d["group"] for d in decisions] == ["t0", "t1", "t2", "4", "5"]
     assert "None" not in {d["family"] for d in decisions}
 
@@ -84,12 +80,10 @@ def test_a_line_number_is_not_the_group_another_line_names(tmp_path):
     split of every other file is unchanged)."""
     lines = [{"group": "3", "state": "s", "questions": {"q": dict(CHOICE, gold="a")}},
              {"id": "x", "state": "s", "questions": {"q": dict(CHOICE, gold="a")}},
-             {"state": "s", "questions": {"q": dict(CHOICE, gold="a"),
-                                          "c": {"type": "classify", "labels": ["x", "y"], "gold": "x"}}},
+             {"state": "s", "questions": {"q": dict(CHOICE, gold="a")}},
              {"state": "s", "questions": {"q": dict(CHOICE, gold="a")}}]
-    _, decisions, _, units = read(write(tmp_path / "l.jsonl", lines))
+    _, decisions = read(write(tmp_path / "l.jsonl", lines))
     assert [d["group"] for d in decisions] == ["3", "x", "line 3", "4"]
-    assert {u["group"] for u in units} == {"line 3"}
 
 
 def test_from_rows_refuses_a_head_or_row_without_its_fields(tmp_path, capsys):
