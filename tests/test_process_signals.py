@@ -202,12 +202,15 @@ def test_sigterm_ends_basal_serve_in_shutdown_timeout_with_a_request_in_flight(t
     proc = subprocess.Popen([sys.executable, "-c", HANGING_SERVE, str(port)], env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True)
     try:
-        for _ in range(300):
+        ready = False
+        for _ in range(1200):
             try:
                 if httpx.get(f"http://127.0.0.1:{port}/health", timeout=1, trust_env=False).status_code == 200:
+                    ready = True
                     break
             except httpx.HTTPError:
                 time.sleep(0.05)
+        assert ready, f"test server did not start within 60s (poll={proc.poll()})"
         def hang():
             try:
                 httpx.get(f"http://127.0.0.1:{port}/hang", timeout=60, trust_env=False)

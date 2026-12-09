@@ -306,16 +306,19 @@ def test_attention_without_a_mask_keeps_the_sliding_window(tmp_path):
     assert torch.allclose(o, _ref_attention(q, k, v, 0.2, 10 ** 6), atol=1e-5)
 
 
-def test_attention_takes_sdpa_where_flash_attention_cannot_run(tmp_path):
+def test_attention_takes_sdpa_where_flash_attention_cannot_run(tmp_path, monkeypatch):
     """The CUDA fast path called torch's FlashAttention-2 op wherever its name existed, which is in every build: on a
     torch built without it (native Windows wheels) or a GPU before sm80 every request failed. It now runs only where
     engine.torch_varlen_available says it can, and SDPA serves the rest. (A tensor that reports is_cuda stands in for a
     CUDA one on a machine where FlashAttention-2 cannot run: the op has no CPU kernel and raised.)"""
+    import basal.engine as eng_mod
+
     class CudaLike(torch.Tensor):
         @property
         def is_cuda(self):
             return True
 
+    monkeypatch.setattr(eng_mod, "torch_varlen_available", lambda *a, **k: "no flash-attention")
     md, model, _, _ = tv._save_varloop_gemma4_files(tmp_path, n_layers=8, D=64, awaken=True)
     g = vg.VarLoopGemma4Graph(copy.deepcopy(model), md, num_passes=2, merge=True)
     gen = torch.Generator().manual_seed(2)
@@ -325,7 +328,7 @@ def test_attention_takes_sdpa_where_flash_attention_cannot_run(tmp_path):
                       sliding_window=window).as_subclass(torch.Tensor)
         ref = _ref_attention(q, k, v, 0.2, window or 10 ** 6)
         assert torch.allclose(o.float(), ref, atol=2e-2), f"{window}: {(o.float() - ref).abs().max()}"
-    assert g._fa2_ok is False  # (no CUDA here)
+    assert g._fa2_ok is False
 
 
 def test_plain_masks_build_no_square_tensor_for_flash_attention(tmp_path, monkeypatch):

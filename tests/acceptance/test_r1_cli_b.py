@@ -643,7 +643,7 @@ def test_r1_cli_14__pdf_reader_output_is_not_decoded_with_a_strict_locale_codec(
     pdf = tmp_path / "doc.pdf"
     pdf.write_bytes(b"%PDF-1.4\n%stub\n")
     script = ("import sys\nimport basal.pdf as p\n"
-              "p._CHILD = \"import sys\\nsys.stderr.buffer.write('zażółć gęślą jaźń\\\\n'.encode('utf-8'))\\n"
+              "p._CHILD = \"import sys\\nsys.stderr.buffer.write(b'za\\\\xc5\\\\xbc\\\\xc3\\\\xb3\\\\xc5\\\\x82\\\\xc4\\\\x87 g\\\\xc4\\\\x99\\\\xc5\\\\x9bl\\\\xc4\\\\x85 ja\\\\xc5\\\\xba\\\\xc5\\\\x84\\\\n')\\n"
               "sys.exit(3)\\n\"\n"
               "try:\n    p.read(sys.argv[1])\nexcept p.PDFError as e:\n    print('PDFError', ascii(str(e)))\n")
     env = child_env(LC_ALL="C", LANG="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")

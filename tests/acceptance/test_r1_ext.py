@@ -802,6 +802,9 @@ def test_r1_ext_10__qwen35_pass1_rows_never_exceed_the_state_rows(monkeypatch, t
     """TREE_ROWS[-1] rows of state buffers; a captured pass-1 graph bucketed to more rows (BATCHES) wrote no roots, and
     pass 2 read stale state. Safe only while both grids hold the same last entry: with TREE_ROWS ending at 5 (BATCHES
     has 6, not 5), five branched requests must be refused or still answered right."""
+    import importlib.util
+    if importlib.util.find_spec("fla") is None:
+        pytest.skip("needs flash-linear-attention (fla)")
     from tests.test_recurrent import gdn_backend, max_dp, tiny_qwen35
 
     from basal.gdn_graph import GDNGraphBackend

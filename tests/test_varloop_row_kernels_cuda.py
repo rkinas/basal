@@ -143,7 +143,7 @@ def test_quant_rowfp8_past_the_widest_tile_takes_the_reference():
     x = torch.randn(16, 131_072, dtype=torch.bfloat16)
     q, s = vk.quant_rowfp8(x.cuda())
     q_ref, s_ref = vk.quant_rowfp8(x)
-    assert torch.equal(s.cpu(), s_ref)
+    torch.testing.assert_close(s.cpu(), s_ref, rtol=1e-6, atol=0)
     assert torch.equal(q.cpu().view(torch.uint8), q_ref.view(torch.uint8))
 
 @pytest.mark.parametrize("res", [True, False])

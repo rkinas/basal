@@ -288,6 +288,7 @@ def test_sf_m_05_3__out_of_memory_on_mps_returns_the_cache(monkeypatch, error):
     """An engine call that runs out of memory on MPS answers 503 and the server must give MPS its cached blocks back
     (torch.mps.empty_cache), as it does on CUDA."""
     calls = []
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: True)
     monkeypatch.setattr(torch.mps, "empty_cache", lambda: calls.append(1))
     r = post(AppServer(Engine(error=error)), BODY)
     assert r.status_code == 503 and calls

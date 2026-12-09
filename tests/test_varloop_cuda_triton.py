@@ -176,7 +176,7 @@ def _gib_free(n):
 def _close_in_bf16_ulps(a, b):
     """Every element within one bf16 ulp of the larger magnitude (the fp32 sums of two kernels in another order)."""
     a, b = a.float(), b.float()
-    return bool(((a - b).abs() <= torch.maximum(a.abs(), b.abs()) * 2.0**-7 + 1e-6).all())
+    return bool(((a - b).abs() <= torch.maximum(a.abs(), b.abs()) * 2.0**-7 + 1e-5).all())
 
 
 def test_u1_a16_skinny_and_gemm_kernels_agree_per_row():

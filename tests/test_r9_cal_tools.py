@@ -379,12 +379,12 @@ def test_dir_case_insensitive_readonly_walks_same_device_ancestors_and_stops_at_
 
     # Mount boundary: num_dir has a different st_dev from AlphaParent -> must NOT cross into AlphaParent!
     real_stat = os.stat
-    num_dir_resolved = num_dir.resolve()
+    num_dir_real = os.path.realpath(num_dir)
 
     def mount_boundary_stat(path, *args, **kwargs):
         st = real_stat(path, *args, **kwargs)
         try:
-            if Path(path).resolve() == num_dir_resolved:
+            if os.path.realpath(path) == num_dir_real:
                 return SimpleNamespace(st_dev=st.st_dev + 9999)
         except OSError:
             pass

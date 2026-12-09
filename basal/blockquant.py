@@ -53,12 +53,12 @@ def fuse(mods):
     return w, sizes
 
 
-def _check_gemm(q, s, w, ws):
+def _check_gemm(q, s, w, ws, *, require_k_aligned=False):
     if q.ndim != 2 or w.ndim != 2:
         raise ValueError(f"block GEMM: expected 2D q and w, got {tuple(q.shape)} and {tuple(w.shape)}")
     M, K = q.shape
     N, Kw = w.shape
-    if K % BLOCK != 0 or N % BLOCK != 0:
+    if N % BLOCK != 0 or K < BLOCK or (require_k_aligned and K % BLOCK != 0):
         raise ValueError(f"block GEMM: K={K} and N={N} must be multiples of {BLOCK}")
     if Kw != K:
         raise ValueError(f"block GEMM: w shape {tuple(w.shape)} does not match K={K}")
@@ -72,11 +72,12 @@ def _check_gemm(q, s, w, ws):
 
 def reference(q, s, w, ws, dtype):
     """The GEMM's maths without the kernel (CPU, tests): both operands dequantised, fp32 products."""
-    _check_gemm(q, s, w, ws)
+    _check_gemm(q, s, w, ws, require_k_aligned=True)
     M, K = q.shape
     N = w.shape[0]
-    x = (q.float().reshape(M, K // BLOCK, BLOCK) * s[..., None]).reshape(M, K)
-    y = (w.float().reshape(N // BLOCK, BLOCK, K // BLOCK, BLOCK) * ws[:, None, :, None]).reshape(N, K)
+    x = (q.contiguous().float().reshape(M, K // BLOCK, BLOCK) * s.contiguous()[..., None]).reshape(M, K)
+    y = (w.contiguous().float().reshape(N // BLOCK, BLOCK, K // BLOCK, BLOCK)
+         * ws.contiguous()[:, None, :, None]).reshape(N, K)
     return (x @ y.t()).to(dtype)
 
 
@@ -223,9 +224,9 @@ class BlockFormat:
 
     def gemm(self, q, s, w, ws, dtype):
         """(q, s) [M, K] x (w, ws) [N, K]^T -> [M, N] in dtype."""
-        _check_gemm(q, s, w, ws)
         if not q.is_cuda:
             return reference(q, s, w, ws, dtype)
+        _check_gemm(q, s, w, ws)
         self.build()
         # The kernel reads row r of each operand at r * K (and of the scales at r * K / 128): a transposed or sliced one
         # (act_quant keeps its input's layout) is copied into that layout first; a row-major one passes as it is.

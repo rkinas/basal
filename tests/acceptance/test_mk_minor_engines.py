@@ -214,6 +214,10 @@ def restore_module_state():
     for m in mods:
         snap = {k: (v, copy.copy(v) if isinstance(v, (list, dict, set)) else None) for k, v in vars(m).items()}
         saved.append((m, snap))
+        for attr in ("_OPS", "_KERNEL", "_BUILD_ERROR"):
+            val = getattr(m, attr, None)
+            if isinstance(val, list):
+                val.clear()
     yield
     for m, snap in saved:
         for k in [k for k in vars(m) if k not in snap]:

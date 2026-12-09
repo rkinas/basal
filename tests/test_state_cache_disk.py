@@ -765,6 +765,9 @@ def test_other_signatures_files_go_before_this_servers_own_and_dir_stays_within_
     a = _filled(root, "sig-a", (30, 31, 32), keyfn)
     one = a.used // 3
     old = sorted(a.root.glob("*/*" + state_disk.SUFFIX), key=lambda f: f.stat().st_mtime_ns)
+    base_t = time.time() - 60
+    for idx, f in enumerate(old):
+        os.utime(f, (base_t + idx * 10, base_t + idx * 10))
     a.close()
     other = sum(f.stat().st_size for f in old)
     b = state_disk.DiskTier(root, other + int(1.5 * one), "sig-b", keyfn, lambda t: [], lambda n, kv: None)

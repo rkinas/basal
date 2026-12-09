@@ -2346,9 +2346,9 @@ def identity_mismatch(cal, model, rev, adapter=None, md=None, kind=None, files=N
         if served is not None and fitted["model_content"] != served:
             old = re.match(r"basal-calibrate (\d+)\.", str(fitted.get("tool") or ""))
             if old and int(old.group(1)) < 3:  # (model_content then read the first, middle and last MiB of a file)
-                return (f"it was fitted on {fitted['model']} by {fitted['tool']}, whose model_content read samples of "
-                        f"each file; this version reads every file whole, so it cannot tell whether the served model "
-                        f"{model} holds the same files: refit with basal-calibrate")
+                return (f"it was fitted on {fitted['model']} by {fitted['tool']}, whose older model_content digest "
+                        f"read samples of each file; this version reads every file whole, so it cannot tell whether "
+                        f"the served model {model} holds the same files: refit with basal-calibrate")
             return (f"it was fitted on {fitted['model']}, and the served model {model} holds other model files "
                     "(weights, tokenizer or configuration)")
         if served_weights is not None and fitted["model_weights"] != served_weights:
