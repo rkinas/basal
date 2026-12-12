@@ -2642,7 +2642,33 @@ class GraphBackend(EagerBackend):
         self.attn = set_attention(opt.attn)
         self.tok = AutoTokenizer.from_pretrained(model_dir)
         self.tok.pad_token = self.tok.pad_token or self.tok.eos_token
-        if self.fp8_checkpoint:
+        self.u1a16_compact = is_u1a16_compact(model_dir)
+        if self.u1a16_compact:
+            if adapter:
+                raise ValueError(f"--adapter {adapter.name}: {model_dir} is a physical W4A16 compact checkpoint; "
+                                 "its weights cannot take a merge, serve the bf16 repository")
+            if quant not in (None, "fp8"):
+                raise ValueError(f"{model_dir} is a physical W4A16 compact checkpoint; serve it with --mode fast or --mode fp8")
+            self.model, quant = load_u1a16_compact(model_dir, "cuda", getattr(torch, dtype)), None
+            self.adapter_modules = 0
+            _tb_env = os.environ.get("BASAL_TOKEN_BUDGET", "").strip()
+            if _tb_env:
+                self.TOKEN_BUDGET = int(_tb_env)
+            else:
+                try:
+                    _cm = json.loads((Path(model_dir) / "u1a16_gauge_meta.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    _cm = {}
+                _gpu = torch.cuda.current_device()  # the GPU the compact weights were loaded on, not GPU 0
+                _eff_vram = (
+                    torch.cuda.get_device_properties(_gpu).total_memory
+                    * (torch.cuda.get_per_process_memory_fraction(_gpu) if hasattr(torch.cuda, "get_per_process_memory_fraction") else 1.0)
+                )
+                if _eff_vram <= 28 * (1024 ** 3):
+                    self.TOKEN_BUDGET = int(_cm.get("token_budget_24g", 4096)) if isinstance(_cm, dict) else 4096
+                elif isinstance(_cm, dict) and isinstance(_cm.get("token_budget"), int):
+                    self.TOKEN_BUDGET = int(_cm["token_budget"])
+        elif self.fp8_checkpoint:
             if adapter:
                 raise ValueError(f"--adapter {adapter.name}: {model_dir} is an FP8 checkpoint; its weights cannot take "
                                  "a merge, serve the bf16 repository with --quant fp8")
@@ -2971,6 +2997,10 @@ class GraphBackend(EagerBackend):
         with fused Triton cross-loop gates, independent per-pass KV cache, two-way reading, adaptive early exit,
         WorkSet v2 active-token attention, and Rowwise-FP8 / Had.16.3+A16 W4A16 quantization."""
         from . import gemma4_graph, llama_graph as lg, llama_kernels, varloop_graph as vg
+        if getattr(self, "u1a16_compact", False):
+            # a physical W4A16 compact checkpoint runs its own graph module (fused W4A16 kernels, merged projections,
+            # a sparse code head); every other looped model keeps varloop_graph and its answers
+            from . import varloop_graph_compact as vg
         row_fp8 = quant == "fp8" and fp8_scaling == "row"
         block = quant == "fp8" and fp8_scaling == "block"
         int8 = quant == "int8"
@@ -3397,6 +3427,9 @@ class GraphBackend(EagerBackend):
         would change shapes); afterwards neither lane captures (frozen: a missing graph runs eagerly)."""
         if self.dev.type != "cuda":
             raise ValueError("--lanes needs a CUDA GPU")
+        if getattr(self, "u1a16_compact", False):
+            # its W4A16 kernels keep one scratch buffer per GPU: lanes running at the same time would share it
+            raise ValueError("--lanes: a physical W4A16 compact checkpoint is served by one lane; leave --lanes at 1")
         new = self._lane_copy()
         new.pool = torch.cuda.graph_pool_handle()
         # its own capture stream: cuBLAS keeps one workspace per handle and stream, and a graph keeps the workspace of
@@ -5022,6 +5055,13 @@ class GraphBackend(EagerBackend):
             h_out = self._continue(list(packs[idx[0]][0]))[1][None]
         else:
             try:
+                if getattr(self, "u1a16_compact", False):
+                    # the compact graph reads the codes itself (its sparse head never builds full-vocabulary logits)
+                    _, p_out, _ = vg.forward_with_exit(
+                        ids, ro, self._code_readout(), row_lids, twl=twl)
+                    if prow == list(range(b)):
+                        return p_out
+                    return p_out.index_select(0, self._to_dev(torch.tensor(prow, dtype=torch.long)))
                 h_out, _, _ = vg.forward_with_exit(
                     ids, ro, self._code_readout(), row_lids, twl=twl)
             except torch.OutOfMemoryError as e:
@@ -7900,10 +7940,29 @@ def modelopt_message(algo, kind, mode=None, gdn=False, default=False, where='con
             f"GPU, or serve its bf16 model{'' if default else ' with this mode'}")
 
 
+def is_u1a16_compact(model_dir) -> bool:
+    """Whether model_dir is a physical W4A16 compact checkpoint (u1a16_gauge_meta.json "physical_compact": true). Metadata
+    that names a compact format without that flag is refused: its packed weights would otherwise load as a 16-bit
+    model with the missing tensors initialised at random."""
+    try:
+        meta = json.loads((Path(model_dir) / "u1a16_gauge_meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict):
+        return False
+    if meta.get("compact_format") is not None and meta.get("physical_compact") is not True:
+        raise ValueError(f"{model_dir}: u1a16_gauge_meta.json names compact_format {meta.get('compact_format')!r} but "
+                         "\"physical_compact\" is not true: refusing to load its packed weights as a 16-bit model")
+    return meta.get("physical_compact") is True
+
+
 def modelopt_refused(model_dir, kind, mode=None, gdn=False):
     """Why the engine `kind` (--mode `mode`; gdn: a Qwen3.5 model) cannot serve the model at model_dir as a ModelOpt
-    checkpoint (MODELOPT_READERS), from its config.json before any weights load; None for any other model, or an
+    or physical W4A16 compact checkpoint, from its metadata before any weights load; None for any other model, or an
     engine that reads it."""
+    if is_u1a16_compact(model_dir) and kind != "graph":
+        return (f"--mode {mode or kind} cannot read a physical W4A16 compact checkpoint "
+                "(u1a16_gauge_meta.json \"physical_compact\"): serve it with --mode fast or --mode fp8 on a CUDA GPU")
     q = modelopt_quant(model_dir)
     if q is None:
         return None
@@ -8163,6 +8222,143 @@ def load_modelopt_fp8(model_dir, device="cuda", dtype=torch.bfloat16):
         raise ValueError(f"{model_dir}: checkpoint does not match the model (missing {missing[:5]}, unexpected "
                          f"{unexpected[:5]}): basal reads a ModelOpt FP8 export's decoder linears and the model's own "
                          f"tensors only (not FP8 key / value cache scales or other additions). {MODELOPT_ELSE}")
+    return model.eval()
+
+
+def load_u1a16_compact(model_dir, device="cuda", dtype=torch.bfloat16):
+    """Load a pre-packed physical Had.16.3 + A_16 W4A16 (+ optional RowFP8 / BF16 boundary) VarLoop checkpoint
+    directly onto `device` using meta-device skeleton initialization (zero transient 57 GiB BF16 allocation!)."""
+    from accelerate import init_empty_weights
+    from safetensors.torch import load_file
+    from transformers import AutoConfig
+    try:
+        from transformers.initialization import no_init_weights
+    except ImportError:
+        from transformers.modeling_utils import no_init_weights
+    from . import u1_a16_compact as u1a, varloop_kernels as vk
+
+    root = Path(model_dir)
+    meta = json.loads((root / "u1a16_gauge_meta.json").read_text(encoding="utf-8"))
+    cfg = AutoConfig.from_pretrained(model_dir)
+    if hasattr(cfg, "quantization_config"):
+        del cfg.quantization_config
+    with torch.device(device), init_empty_weights(include_buffers=False), no_init_weights():
+        model = AutoModelForCausalLM.from_config(cfg, dtype=dtype)
+    if hasattr(model, "model"):
+        for tower_nm in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
+            if getattr(model.model, tower_nm, None) is not None:
+                setattr(model.model, tower_nm, None)
+
+    sd = {}
+    shards, shard_keys = _safetensors_shards(root)
+    if not shards and shard_keys is None:
+        shards = [
+            f for f in sorted(root.glob("*.safetensors"))
+            if f.name not in ("varloop_gates.safetensors", "pass2_lora.safetensors", "v6_controller.safetensors",
+                              "v7_controller.safetensors", "core_gate_head.safetensors")
+            and not f.name.startswith("u1_a16_cache_")
+        ]
+    index_path = root / "model.safetensors.index.json"
+    for f in shards:
+        loaded = load_file(str(f), device=str(device))
+        if shard_keys is not None:
+            wanted = shard_keys[f]
+            missing_shard = [k for k in sorted(wanted) if k not in loaded]
+            if missing_shard:
+                raise ValueError(
+                    f"{index_path}: shard {f.relative_to(root).as_posix()!r} is missing indexed tensor(s) "
+                    f"{missing_shard[:5]}"
+                )
+            for k in wanted:
+                sd[k] = loaded[k]
+        else:
+            dups = [k for k in sorted(loaded) if k in sd]
+            if dups:
+                raise ValueError(
+                    f"{root}: duplicate tensor key(s) {dups[:5]} across unindexed safetensors shards "
+                    f"(including {f.name!r})"
+                )
+            sd.update(loaded)
+
+    try:
+        from transformers.conversion_mapping import get_model_conversion_mapping
+        from transformers.core_model_loading import WeightRenaming
+        renames = [t for t in get_model_conversion_mapping(model) if type(t) is WeightRenaming]
+    except ImportError:
+        renames = []
+    if renames:
+        have = set(model.state_dict())
+        remapped = {}
+        for k, v in sd.items():
+            matched_sfx = None
+            for sfx in (".qweight", ".scales", ".row_scale"):
+                if k.endswith(sfx):
+                    matched_sfx = sfx
+                    break
+            probe_k = (k[: -len(matched_sfx)] + ".weight") if matched_sfx else k
+            if probe_k not in have:
+                r = probe_k
+                for t in renames:
+                    r, _ = t.rename_source_key(r)
+                if r in have:
+                    k = (r[: -len(".weight")] + matched_sfx) if matched_sfx else r
+            remapped[k] = v
+        sd = remapped
+
+    r_mat = u1a.get_had16_3_matrix(device, torch.bfloat16)
+    tc = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+    default_emb_scale = float(meta.get("embed_scale", math.sqrt(float(tc.hidden_size))))
+    replaced = set()
+    packed_emb_mod = None
+
+    for name, mod in list(model.named_modules()):
+        if isinstance(mod, torch.nn.Linear) and f"{name}.qweight" in sd:
+            parent, child = name.rsplit(".", 1)
+            qw = sd.pop(f"{name}.qweight")
+            sc = sd.pop(f"{name}.scales")
+            b = sd.pop(f"{name}.bias", None)
+            setattr(model.get_submodule(parent), child, u1a.PackedU1A16Linear(qw, sc, r_mat, b, _keep_views=True))
+            replaced.add(name)
+        elif isinstance(mod, torch.nn.Linear) and f"{name}.row_scale" in sd:
+            parent, child = name.rsplit(".", 1)
+            wq = sd.pop(f"{name}.weight")
+            ws = sd.pop(f"{name}.row_scale")
+            b = sd.pop(f"{name}.bias", None)
+            setattr(model.get_submodule(parent), child, vk.RowFP8Linear(wq, ws, b))
+            replaced.add(name)
+        elif name.endswith("embed_tokens") and f"{name}.qweight" in sd:
+            parent, child = name.rsplit(".", 1)
+            qw = sd.pop(f"{name}.qweight")
+            sc = sd.pop(f"{name}.scales")
+            raw_es = getattr(mod, "scalar_embed_scale", getattr(mod, "embed_scale", None))
+            if isinstance(raw_es, torch.Tensor):
+                emb_scale = default_emb_scale if raw_es.is_meta else float(raw_es.item())
+            elif isinstance(raw_es, (int, float)):
+                emb_scale = float(raw_es)
+            else:
+                emb_scale = default_emb_scale
+            packed_emb_mod = u1a.PackedU1A16Embedding(qw, sc, r_mat, embed_scale=emb_scale, out_dtype=dtype)
+            setattr(model.get_submodule(parent), child, packed_emb_mod)
+            replaced.add(name)
+
+    if not replaced:
+        raise ValueError(f"{model_dir}: physical_compact checkpoint contains no packed W4A16 or RowFP8 modules")
+
+    if packed_emb_mod is not None and getattr(tc, "tie_word_embeddings", True) and "lm_head.weight" not in sd:
+        model.lm_head = u1a.PackedU1A16Head(packed_emb_mod)
+        replaced.add("lm_head")
+
+    ref = model.state_dict()
+    sd = {k: v.to(ref[k].dtype) if k in ref and v.is_floating_point() and v.dtype != ref[k].dtype else v
+          for k, v in sd.items()}
+    missing, unexpected = model.load_state_dict(sd, strict=False, assign=True)
+    del ref, sd
+    missing = [k for k in missing if k.rsplit(".", 1)[0] not in replaced]
+    if getattr(tc, "tie_word_embeddings", False) and "lm_head.weight" in missing:
+        model.tie_weights()
+        missing.remove("lm_head.weight")
+    if missing or unexpected:
+        raise ValueError(f"{model_dir}: physical_compact checkpoint mismatch (missing {missing[:5]}, unexpected {unexpected[:5]})")
     return model.eval()
 
 
