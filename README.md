@@ -1,8 +1,10 @@
-# basal 3.0
+# basal 3.0.5
 
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--cortex--1.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-cortex-10-6b1d31d472765c22db532865)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--3.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-30-6b043088e52f449b99649734)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--omni--2.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-omni-20-6b04308b8a39b1d979c2cee0)
 [![Website](https://img.shields.io/badge/web-basal.si5.pl-0a7d5a)](https://basal.si5.pl/)
+[![basal-cortex](https://img.shields.io/badge/web-basal--cortex.si5.pl-0a7d5a)](https://basal-cortex.si5.pl/)
 [![basal-1.0 technical report](https://img.shields.io/badge/basal--1.0%20technical%20report-PDF-b31b1b.svg)](https://github.com/rkinas/basal/blob/main/docs/basal-1.pdf)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23022986.svg)](https://doi.org/10.5281/zenodo.23022986)
 
@@ -96,14 +98,39 @@ The answers look like this (example numbers):
 
 ## Contents
 
-- [Quick start](#quick-start) · [What is new in basal 3.0](#what-is-new-in-basal-30) · [Upgrading from 2.x](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Install and run](#install-and-run) · [API](#api)
+- [Quick start](#quick-start) · [What is new in basal 3.0.5](#what-is-new-in-basal-305) · [Upgrading from 2.x](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Install and run](#install-and-run) · [API](#api)
 - [Images and audio: basal-omni](#images-and-audio-basal-omni-experimental) · [MCP for agents](#mcp-basal-as-a-tool-for-agents) · [Documentation](#documentation)
 - [Limitations](#limitations) · [Previous releases](#previous-releases) · [Citation](#citation) · [Contributors](#contributors) · [License](#license)
 
-## What is new in basal 3.0
+## What is new in basal 3.0.5
 
-3.0.3 was released on 2 December 2026, 3.0.5 on 12 December 2026. See the [basal 3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md) and the [basal 3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md). The [2.x upgrade guide](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) describes changes in returned answers and the new package names.
-All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NEW.md).
+<a id="what-is-new-in-basal-30"></a>
+
+Released as 3.0.5 on 12 December 2026: the [basal 3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md). All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NEW.md).
+
+- **basal-cortex 1.0, looped models (VarLoop)**: checkpoints with a `varloop.json` run their middle layers more than
+  once per read, with learned gates between the passes (`--mode fast`, `fp8`, `int8` and `eager`; the compact checkpoint:
+  `fast` or `fp8`). `basal-cortex` is
+  now basal's main architecture for 12B+ models, launching as a 7-model text-only `v1.0` lineup — 16-bit
+  (**`basal-cortex-1.0-max`** 12B Dense, **`basal-cortex-1.0-expert`** 26B-A4B MoE, **`basal-cortex-1.0-ultra`** 31B
+  Dense) and mixed-precision Edge editions (**`basal-cortex-1.0-edge`** at `13.27 GiB` ready VRAM,
+  **`basal-cortex-1.0-expert-edge`** at `24.4 dec/s` / `35.13 GiB`, and **`basal-cortex-1.0-ultra-edge`** at `88.13%`
+  Enterprise / `31.17 GiB`) and the pre-packed 4.5-bit **`basal-cortex-1.0-ultra-compact`** (31B, `20.56 GiB` ready
+  VRAM) — with confidence early exit after the first pass, adaptive middle-layer looping, optional
+  Contrastive Loop Decoding (`--varloop-contrast-omega`), grouped-MoE kernels, and pre-packed mixed-precision Edge
+  quantization (`--mode fp8`). All seven models configure automatically from their own files with zero environment
+  variables, exclusively on **`basal-engine >= 3.0.5`** on NVIDIA GPUs. Other models are served as before, apart from
+  the fixes the 3.0.5 release notes list.
+- **Chat beside the decisions** (`--chat sidecar`, experimental): `POST /v1/chat/completions` on the same port,
+  answered by a vLLM server on the chat model you name, which basal-serve starts and stops.
+- **Removed**: the experimental task types `classify`, `verify`, `compress` and `extract` and their SDK helpers. A
+  request that uses one is refused (HTTP 422) with the question types to use instead.
+- **Fixes**: basal-omni on Apple Silicon, the state cache with `--llama-graph on`, and the fixes of the pre-release
+  review ([release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#fixes)).
+
+### What came with basal 3.0.3
+
+Released on 2 December 2026: the [basal 3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md).
 
 - **Two packages**: `basal-engine`, the server (**uninstall 2.x's `basal` first**: [why](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md#install-two-packages)),
   and `basal-sdk`, the Python client alone (httpx only, `import basal_sdk`; `basal.client` keeps working with the
@@ -135,21 +162,6 @@ All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NE
   for Bielik/Llama models on Apple Silicon (`CALIBRATION.mlx.metal.json`; default `mlx-lm` and `basal` stay untouched).
   Measured on a 48 GB Apple M4 Pro: **14% to 33% higher batched throughput** and state-cache hits up to **1.68×
   faster**.
-- **Looped models (VarLoop / basal-cortex 1.0)**: checkpoints with a `varloop.json` run their middle layers more than
-  once per read, with learned gates between the passes (`--mode fast`, `fp8`, `int8` and `eager`; the compact checkpoint:
-  `fast` or `fp8`). `basal-cortex` is
-  now basal's main architecture for 12B+ models, launching as a 7-model text-only `v1.0` lineup — 16-bit
-  (**`basal-cortex-1.0-max`** 12B Dense, **`basal-cortex-1.0-expert`** 26B-A4B MoE, **`basal-cortex-1.0-ultra`** 31B
-  Dense) and mixed-precision Edge editions (**`basal-cortex-1.0-edge`** at `13.27 GiB` ready VRAM,
-  **`basal-cortex-1.0-expert-edge`** at `24.4 dec/s` / `35.13 GiB`, and **`basal-cortex-1.0-ultra-edge`** at `88.13%`
-  Enterprise / `31.17 GiB`) and the pre-packed 4.5-bit **`basal-cortex-1.0-ultra-compact`** (31B, `20.56 GiB` ready
-  VRAM) — with confidence early exit after the first pass, adaptive middle-layer looping, optional
-  Contrastive Loop Decoding (`--varloop-contrast-omega`), grouped-MoE kernels, and pre-packed mixed-precision Edge
-  quantization (`--mode fp8`). All seven models configure automatically from their own files with zero environment
-  variables, exclusively on **`basal-engine >= 3.0.5`** on NVIDIA GPUs. Other models are served as before, apart from
-  the fixes the 3.0.5 release notes list.
-- **Chat beside the decisions** (3.0.5, `--chat sidecar`, experimental): `POST /v1/chat/completions` on the same port,
-  answered by a vLLM server on the chat model you name, which basal-serve starts and stops.
 - **basal-router**: bounded (`--max-requests`), checks API keys itself (`--api-keys`, `--max-requests-per-key`), and
   sends a growing state to the replica that has its beginning cached (`--prefix-affinity`, `--state-holders`).
 - **Clients** (Python and TypeScript): a timeout per call, retries with jittered backoff, `fail_open`; the
