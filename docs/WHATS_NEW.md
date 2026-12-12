@@ -7,11 +7,12 @@ some of them change answers that were wrong, and [answers that change](#answers-
 and condition. The [release notes](RELEASE_NOTES_3_0_5.md). 3.0.4 was an internal build and was not published: 3.0.5
 follows 3.0.3.
 
-- **Looped models: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and `--mode fp8`). The 6-model
+- **Looped models: basal-cortex 1.0** (VarLoop; the CUDA graph engine, `--mode fast` and `--mode fp8`). The 7-model
   text-only `basal-cortex 1.0` lineup — 16-bit (**`basal-cortex-1.0-max`** 12B, **`basal-cortex-1.0-expert`** 26B-A4B
   MoE, **`basal-cortex-1.0-ultra`** 31B) and mixed-precision Edge editions (**`basal-cortex-1.0-edge`** `13.27 GiB`
   ready / `46.96 GiB` `c=16`, **`basal-cortex-1.0-expert-edge`** `24.4 dec/s`, `35.13 / 72.33 GiB`, `73.76%` 21-Set,
-  **`basal-cortex-1.0-ultra-edge`** `88.13%` / `77.19%` 21-Set, `31.17 / 80.50 GiB`; unused multimodal parts of the base
+  **`basal-cortex-1.0-ultra-edge`** `88.13%` / `77.19%` 21-Set, `31.17 / 80.50 GiB`, and the pre-packed 4.5-bit
+  **`basal-cortex-1.0-ultra-compact`** 31B, `87.02%` / `76.39%` 21-Set, `20.56 / 30.77 GiB`; unused multimodal parts of the base
   model are omitted from the checkpoint files, with zero change to answer probabilities) — runs its middle layers up to
   twice per read and decides per question whether the second pass is needed, automatically with zero env vars:
   - `varloop.json` `default_exit_tau` + `core_gate_head.safetensors`: a question the first pass already answers with
@@ -26,7 +27,13 @@ follows 3.0.3.
     pass-1 confidence guard;
   - pre-packed Edge metadata (`u1a16_gauge_meta.json`): automatically loads the checkpoint's pre-packed mixed-precision
     Edge layers and, when `"fp8_experts": true` is present (`basal-cortex-1.0-expert-edge`), automatically enables FP8
-    routed experts under `--mode fp8` (`VARLOOP_FP8_EXPERTS=0` forces BF16 experts).
+    routed experts under `--mode fp8` (`VARLOOP_FP8_EXPERTS=0` forces BF16 experts);
+  - physical compact checkpoints (`u1a16_gauge_meta.json` `"physical_compact": true`, `basal-cortex-1.0-ultra-compact`):
+    the 4.5-bit weights load straight into packed modules, without a 16-bit copy in GPU memory, and run fused W4A16
+    kernels, merged projections and a code head that reads only the option codes, in a graph module of their own, so
+    the other models' answers do not change. The metadata sets the pass-2 working set, a 0.95 pass-1 confidence guard
+    and a 0.10 contrast step, and on a GPU of 28 GiB or less a smaller token budget. `--mode fast` and `--mode fp8`
+    serve them on a CUDA GPU; every other engine refuses them before loading, and so does `--adapter`.
 
   Four runtime operating options work across `--mode fast` (16-bit) and `--mode fp8` (Edge): **Adaptive Loop**
   (default, zero extra flags), **Base Mode (`T=1`)** (`--varloop-passes 1`), **Full 2-Pass Loop**

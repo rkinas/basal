@@ -7,9 +7,9 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23022986.svg)](https://doi.org/10.5281/zenodo.23022986)
 
 Inference engine and models for **basal-cortex-1.0**, **basal-3.0**, and **basal-omni-2.0**: fast, calibrated
-*typed-decision* models for Polish and English. The 6-model basal-cortex-1.0 family — 16-bit (`max` 12B, `expert`
-26B-A4B MoE, `ultra` 31B) and mixed-precision Edge editions (`edge` 12B, `expert-edge` 26B-A4B MoE, `ultra-edge`
-31B) — is our main architecture for 12B+ models ([3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#launch-models)).
+*typed-decision* models for Polish and English. The 7-model basal-cortex-1.0 family — 16-bit (`max` 12B, `expert`
+26B-A4B MoE, `ultra` 31B), mixed-precision Edge editions (`edge` 12B, `expert-edge` 26B-A4B MoE, `ultra-edge`
+31B) and the 4.5-bit `ultra-compact` 31B — is our main architecture for 12B+ models ([3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#launch-models)).
 The basal-omni-2.0 models are nano (Gemma 4 E2B), mini (Gemma 4 E4B) and max (Gemma 4 12B); the basal-omni-1.0 models
 also take **images and audio** in a request (experimental). The basal-3.0 text models, built on Bielik v3.0, are
 basal-3.0-mini (4.5B) and basal-3.0-max (11B) ([3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md#launch-models)).
@@ -136,14 +136,16 @@ All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NE
   Measured on a 48 GB Apple M4 Pro: **14% to 33% higher batched throughput** and state-cache hits up to **1.68×
   faster**.
 - **Looped models (VarLoop / basal-cortex 1.0)**: checkpoints with a `varloop.json` run their middle layers more than
-  once per read, with learned gates between the passes (`--mode fast`, `fp8`, `int8` and `eager`). `basal-cortex` is
-  now basal's main architecture for 12B+ models, launching as a 6-model text-only `v1.0` lineup — 16-bit
+  once per read, with learned gates between the passes (`--mode fast`, `fp8`, `int8` and `eager`; the compact checkpoint:
+  `fast` or `fp8`). `basal-cortex` is
+  now basal's main architecture for 12B+ models, launching as a 7-model text-only `v1.0` lineup — 16-bit
   (**`basal-cortex-1.0-max`** 12B Dense, **`basal-cortex-1.0-expert`** 26B-A4B MoE, **`basal-cortex-1.0-ultra`** 31B
   Dense) and mixed-precision Edge editions (**`basal-cortex-1.0-edge`** at `13.27 GiB` ready VRAM,
   **`basal-cortex-1.0-expert-edge`** at `24.4 dec/s` / `35.13 GiB`, and **`basal-cortex-1.0-ultra-edge`** at `88.13%`
-  Enterprise / `31.17 GiB`) — with confidence early exit after the first pass, adaptive middle-layer looping, optional
+  Enterprise / `31.17 GiB`) and the pre-packed 4.5-bit **`basal-cortex-1.0-ultra-compact`** (31B, `20.56 GiB` ready
+  VRAM) — with confidence early exit after the first pass, adaptive middle-layer looping, optional
   Contrastive Loop Decoding (`--varloop-contrast-omega`), grouped-MoE kernels, and pre-packed mixed-precision Edge
-  quantization (`--mode fp8`). All six models configure automatically from their own files with zero environment
+  quantization (`--mode fp8`). All seven models configure automatically from their own files with zero environment
   variables, exclusively on **`basal-engine >= 3.0.5`** on NVIDIA GPUs. Other models are served as before, apart from
   the fixes the 3.0.5 release notes list.
 - **Chat beside the decisions** (3.0.5, `--chat sidecar`, experimental): `POST /v1/chat/completions` on the same port,
@@ -206,8 +208,9 @@ Max-Q 96 GB across 1,848 requests / 13,423 decisions;
 | **basal-cortex-1.0-expert-edge** | 26B-A4B MoE Edge (`--mode fp8`) | **81.27%** (`84.85%` Core) | **73.76%** | **`24.4 dec/s`** (`+29.8%`, `p50` `347.5 ms`) | **`35.13 / 72.33 GiB`** (`-28%` ready) | [`Remek/basal-cortex-1.0-expert-edge`](https://huggingface.co/Remek/basal-cortex-1.0-expert-edge) |
 | **basal-cortex-1.0-ultra** | 31B Dense (`google/gemma-4-31B-it`, `--mode fast`) | **88.02%** (`91.42%` Core; `87.83%` `T=1`) | **77.13%** (`76.84%` `T=1`) | **5.9 dec/s** (`6.8` `T=1`) | `84.87 / 86.98 GiB` (`72.80` `T=1`) | [`Remek/basal-cortex-1.0-ultra`](https://huggingface.co/Remek/basal-cortex-1.0-ultra) |
 | **basal-cortex-1.0-ultra-edge** | 31B Dense Edge (`--mode fp8`) | **88.13%** (`91.24%` Core) | **77.19%** | **4.4 dec/s** | **`31.17 / 80.50 GiB`** (`-63%` ready) | [`Remek/basal-cortex-1.0-ultra-edge`](https://huggingface.co/Remek/basal-cortex-1.0-ultra-edge) |
+| **basal-cortex-1.0-ultra-compact** | 31B Dense Compact (pre-packed 4.5-bit, `--mode fast`) | **87.02%** (`90.36%` Core) | **76.39%** | **6.9 dec/s** | **`20.56 / 30.77 GiB`** (`-76%` ready) | [`Remek/basal-cortex-1.0-ultra-compact`](https://huggingface.co/Remek/basal-cortex-1.0-ultra-compact) |
 
-VRAM above is measured on a 96 GB GPU under 16-client replay; smaller cards can bound KV/state pools via `--max-len` and `--state-cache-gb`. All six `basal-cortex-1.0` models support four runtime operating options in both `--mode fast` (16-bit) and `--mode fp8` (Edge):
+VRAM above is measured on a 96 GB GPU under 16-client replay; smaller cards can bound KV/state pools via `--max-len` and `--state-cache-gb`. `basal-cortex-1.0-ultra-compact` is a 19.6 GB download and is ready in `20.56 GiB`, so one 24 GB GPU holds it (tested on an H100 capped at 24 GiB); other engines refuse it before loading. All six other `basal-cortex-1.0` models support four runtime operating options in both `--mode fast` (16-bit) and `--mode fp8` (Edge):
 
 - **Adaptive Loop (default):** zero extra flags (`default_passes=2`, `default_exit_tau=0.80` on 12B and `0.88` on 26B/31B loaded from `varloop.json`; confident questions exit after Pass 1, harder questions loop to Pass 2).
 - **Base Mode (`T=1`, single pass):** `--varloop-passes 1` (maximum throughput, zero loop overhead).
@@ -223,6 +226,9 @@ basal-serve --model Remek/basal-cortex-1.0-expert-edge --mode fp8 --port 8000
 
 # Flagship 31B Edge (88.13% Enterprise, 31.17 GiB ready / 80.50 GiB c=16 post-load VRAM)
 basal-serve --model Remek/basal-cortex-1.0-ultra-edge --mode fp8 --port 8000
+
+# 31B on one 24 GB GPU: pre-packed 4.5-bit weights (87.02% Enterprise, 20.56 GiB ready VRAM)
+basal-serve --model Remek/basal-cortex-1.0-ultra-compact --port 8000
 
 # Optional Contrastive Loop Decoding (LoopCD)
 VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1 \

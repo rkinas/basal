@@ -4,7 +4,7 @@ basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). I
 
 ## Looped models: basal-cortex 1.0
 
-`basal-cortex` is now basal's main architecture for 12B+ models, launching as a **6-model text-only `v1.0` lineup** (unused multimodal parts of the base model are omitted from the checkpoint files, with zero change to answer probabilities) — three **16-bit** models (**`Remek/basal-cortex-1.0-max`** 12B Dense, **`Remek/basal-cortex-1.0-expert`** 26B-A4B MoE, **`Remek/basal-cortex-1.0-ultra`** 31B Dense) and three **mixed-precision `EDGE` editions** (**`Remek/basal-cortex-1.0-edge`** 12B at `13.27 GiB` ready VRAM, **`Remek/basal-cortex-1.0-expert-edge`** 26B-A4B MoE at `24.4 dec/s` / `35.13 GiB`, and **`Remek/basal-cortex-1.0-ultra-edge`** 31B at `88.13%` Enterprise / `31.17 GiB`). These models work exclusively with **`basal-engine >= 3.0.5`** on NVIDIA GPUs, configuring automatically from their own files with **zero environment variables**:
+`basal-cortex` is now basal's main architecture for 12B+ models, launching as a **7-model text-only `v1.0` lineup** (unused multimodal parts of the base model are omitted from the checkpoint files, with zero change to answer probabilities) — three **16-bit** models (**`Remek/basal-cortex-1.0-max`** 12B Dense, **`Remek/basal-cortex-1.0-expert`** 26B-A4B MoE, **`Remek/basal-cortex-1.0-ultra`** 31B Dense) and three **mixed-precision `EDGE` editions** (**`Remek/basal-cortex-1.0-edge`** 12B at `13.27 GiB` ready VRAM, **`Remek/basal-cortex-1.0-expert-edge`** 26B-A4B MoE at `24.4 dec/s` / `35.13 GiB`, and **`Remek/basal-cortex-1.0-ultra-edge`** 31B at `88.13%` Enterprise / `31.17 GiB`), and the pre-packed 4.5-bit **`Remek/basal-cortex-1.0-ultra-compact`** 31B at `87.02%` Enterprise / `20.56 GiB` ready VRAM. These models work exclusively with **`basal-engine >= 3.0.5`** on NVIDIA GPUs, configuring automatically from their own files with **zero environment variables**:
 
 - **Early exit:** `varloop.json` `default_exit_tau` + `core_gate_head.safetensors` let a question the first pass answers with confidence (`0.80` on 12B `max`/`edge`, `0.88` on 26B `expert`/`expert-edge` and 31B `ultra`/`ultra-edge`) skip the second pass.
 - **Pass-2 refinement:** `pass2_lora.safetensors` and `pass_embed` refine the later passes while leaving the first pass (`T=1`) bit-for-bit unchanged.
@@ -68,7 +68,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` for 16-bit or `--m
 
 ## Launch models
 
-**basal-cortex 1.0** (6 text-only recurrent typed-decision models — 16-bit `--mode fast` and mixed-precision Edge `--mode fp8`, `basal-engine >= 3.0.5` on NVIDIA GPUs, zero environment variables; raw engine-served results on 1× NVIDIA RTX PRO 6000 Blackwell Max-Q 96 GB across 1,848 requests / 13,423 decisions; Enterprise Decision Suite = 6,000 EN+PL business tasks; General Suite = 21 public decision & reasoning benchmarks):
+**basal-cortex 1.0** (7 text-only recurrent typed-decision models — 16-bit `--mode fast`, mixed-precision Edge `--mode fp8` and the pre-packed 4.5-bit `ultra-compact`, `basal-engine >= 3.0.5` on NVIDIA GPUs, zero environment variables; raw engine-served results on 1× NVIDIA RTX PRO 6000 Blackwell Max-Q 96 GB across 1,848 requests / 13,423 decisions; Enterprise Decision Suite = 6,000 EN+PL business tasks; General Suite = 21 public decision & reasoning benchmarks):
 
 | Model | Base & Precision | Runtime Option | Enterprise (`n=6,000`) | Core 3-Task | 21-Set General | `c=16` dec/s | `c=1` `p50 / p95` | Ready / `c=16` Post-Load VRAM |
 |---|---|---|---|---|---|---|---|---|
@@ -84,6 +84,7 @@ They need an NVIDIA GPU (the CUDA graph engine, `--mode fast` for 16-bit or `--m
 | [basal-cortex-1.0-ultra](https://huggingface.co/Remek/basal-cortex-1.0-ultra) | 31B Dense (`--mode fast`) | Adaptive Loop (`T=2, τ=0.88`) | **88.02%** | **91.42%** | **77.13%** | **5.9** | 1062.3 / 2401.4 ms | 84.87 / 86.98 GiB |
 | [basal-cortex-1.0-ultra](https://huggingface.co/Remek/basal-cortex-1.0-ultra) | 31B Dense (`--mode fast`) | Adaptive Loop + `LoopCD` *(opt.)* | 87.96% | 91.37% | **77.28%** | **5.9** | 1062.3 / 2401.4 ms | 84.87 / 86.98 GiB |
 | [basal-cortex-1.0-ultra-edge](https://huggingface.co/Remek/basal-cortex-1.0-ultra-edge) | 31B Dense Edge (`--mode fp8`) | Adaptive Loop (`T=2, τ=0.88`) | **88.13%** | **91.24%** | **77.19%** | **4.4** | 1469.6 / 3205.6 ms | **31.17 / 80.50 GiB** |
+| [basal-cortex-1.0-ultra-compact](https://huggingface.co/Remek/basal-cortex-1.0-ultra-compact) | 31B Dense Compact (pre-packed 4.5-bit, `--mode fast`) | Adaptive Loop (`T=2, τ=0.88`) | **87.02%** | **90.36%** | **76.39%** | **6.9** | 1038.5 / 2097.8 ms | **20.56 / 30.77 GiB** |
 
 Full 2-pass (`--varloop-passes 2 --varloop-exit-tau off`) throughput in 16-bit BF16: `10.4 dec/s` on `max` (`34.40 / 75.56 GiB`), `15.0 dec/s` on `expert` (`48.80 / 74.20 GiB`), and `4.1 dec/s` on `ultra` (`84.87 / 87.20 GiB`). All VRAM values above are measured on the 96 GB Blackwell benchmark card; smaller cards can bound KV/state pools via `--max-len` and `--state-cache-gb`.
 
@@ -92,6 +93,7 @@ Full 2-pass (`--varloop-passes 2 --varloop-exit-tau off`) throughput in 16-bit B
 basal-serve --model Remek/basal-cortex-1.0-edge --mode fp8 --port 8000           # 13.27 GiB ready / 46.96 GiB c=16 post-load
 basal-serve --model Remek/basal-cortex-1.0-expert-edge --mode fp8 --port 8000    # 24.4 dec/s, 35.13 GiB ready / 72.33 GiB c=16
 basal-serve --model Remek/basal-cortex-1.0-ultra-edge --mode fp8 --port 8000     # 88.13% Enterprise, 31.17 GiB ready / 80.50 GiB c=16
+basal-serve --model Remek/basal-cortex-1.0-ultra-compact --port 8000             # 31B in 20.56 GiB ready VRAM: one 24 GB GPU
 
 # Optional runtime operating modes (16-bit or Edge):
 basal-serve --model Remek/basal-cortex-1.0-max --mode fast --varloop-passes 1 --port 8000                      # Base Mode (T=1)
