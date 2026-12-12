@@ -18,7 +18,10 @@ import shutil
 import subprocess
 import sys
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10: the two pyproject checks below need 3.11's tomllib
+    tomllib = None
 from pathlib import Path
 
 import httpx
@@ -657,12 +660,16 @@ def test_r1_cl_04__npm_package_ships_license_and_notice():
 
 @pytest.mark.parametrize("pyproject", ["pyproject.toml", "clients/python/pyproject.toml"])
 def test_r1_cl_04__python_distributions_have_project_urls(pyproject):
+    if tomllib is None:
+        pytest.skip("tomllib needs Python 3.11")
     """basal-engine and basal-sdk had no [project.urls] (no links on their PyPI pages)."""
     assert tomllib.loads(read(pyproject))["project"].get("urls"), f"{pyproject}: no [project.urls]"
 
 
 @pytest.mark.parametrize("pyproject", ["pyproject.toml", "clients/python/pyproject.toml"])
 def test_r1_cl_04__python_distributions_have_classifiers(pyproject):
+    if tomllib is None:
+        pytest.skip("tomllib needs Python 3.11")
     """basal-engine and basal-sdk had no classifiers (Python versions, OS, topic)."""
     assert tomllib.loads(read(pyproject))["project"].get("classifiers"), f"{pyproject}: no classifiers"
 

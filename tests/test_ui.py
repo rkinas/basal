@@ -453,6 +453,7 @@ def test_the_pages_run_only_their_own_scripts():
     for name in ("ui.html", "router_ui.html", "viz.html"):
         html = (Path(ui_module.__file__).parent / name).read_bytes()
         csp = ui_module.page_headers(html)["Content-Security-Policy"]
+        html = html.replace(b"\r\n", b"\n")  # (a Windows checkout's CRLF: the browser, and the policy, hash LF)
         script_src = next(p.split()[1:] for p in csp.split(";") if p.split()[:1] == ["script-src"])
         scripts = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
         assert scripts and "'unsafe-inline'" not in script_src, (name, csp)

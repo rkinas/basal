@@ -221,6 +221,7 @@ def test_read_only_metadata_is_copied_and_rewritten(pair, tmp_path):
     assert info["name"] == "m2-interp-a1" and os.access(out / "basal.json", os.W_OK)
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows cannot replace the folder a process runs in (WinError 32)")
 def test_out_dot_is_the_current_folder(pair, tmp_path, monkeypatch):
     """--out . (an empty current folder) put the staging folder inside the output, and the run failed (OSError on
     removing ".")."""

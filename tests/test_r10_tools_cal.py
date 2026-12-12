@@ -335,7 +335,8 @@ def test_agree_validates_alt_tokenizer_rendered_prompts_and_code_ids(tmp_path, m
 
     class DifferentCodeTok(Tok):
         def _ids(self, text):
-            return [200 + ord(t) - 64 if len(t) == 1 and "A" <= t <= "Z" else super()._ids(t)[0]
+            base = super()._ids  # (a zero-argument super() inside the comprehension fails before Python 3.12)
+            return [200 + ord(t) - 64 if len(t) == 1 and "A" <= t <= "Z" else base(t)[0]
                     for t in __import__("re").findall(r"[A-Za-z]+|.", text, __import__("re").S)]
 
     base_tok = Tok()

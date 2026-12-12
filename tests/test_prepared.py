@@ -510,7 +510,8 @@ def test_under_moves_a_foreign_path_into_the_own_cache(tmp_path):
     own = str(tmp_path / "own")
     moved = os.path.join(own, "ab", "cab.py")  # the platform's separator (backslashes on Windows), as torch's own
     assert prepared._under("/tmp/basal-prepare/.cache/basal/torchinductor/ab/cab.py", own) == moved
-    assert prepared._under(f"{own}/ab/cab.py", own) == f"{own}/ab/cab.py"  # already its own: as it is
+    # already its own: the same path (on Windows with the platform's separators)
+    assert os.path.normpath(prepared._under(f"{own}/ab/cab.py", own)) == os.path.normpath(f"{own}/ab/cab.py")
     assert prepared._under(None, own) is None and prepared._under("", own) == ""
     assert prepared._under(f"{own}-other/ab/x.best_config", own) == os.path.join(own, "ab", "x.best_config")  # foreign
 

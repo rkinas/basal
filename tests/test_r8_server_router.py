@@ -275,7 +275,8 @@ def test_gate_order_matches_reference_on_random_dags_and_cycles_and_is_linear():
             qs = {"self": {"type": "choice", "ask_if": {"self": ["a"]}}}
         assert router_mod.gate_order(qs) == _ref_gate_order(qs) == []
 
-    # 4,096-question chain finishes in < 0.1 s (reversed insertion order is worst-case for quadratic scans)
+    # 4,096-question chain finishes in < 1 s (reversed insertion order is worst-case for quadratic scans; a quadratic
+    # scan takes far longer, and a slow CI runner needed 0.36 s for the linear one)
     n = 4096
     chain = {"q0": {"type": "choice"}}
     for i in range(n - 1, 0, -1):
@@ -284,7 +285,7 @@ def test_gate_order_matches_reference_on_random_dags_and_cycles_and_is_linear():
     got = router_mod.gate_order(chain)
     dt = time.perf_counter() - t0
     assert [name for name, _ in got] == [f"q{i}" for i in range(1, n)]
-    assert dt < 0.1, f"gate_order took {dt:.3f}s on 4,096-question chain"
+    assert dt < 1.0, f"gate_order took {dt:.3f}s on 4,096-question chain"
 
 
 def test_reopened_ask_if_child_queries_all_healthy_blend_pools():

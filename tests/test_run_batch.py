@@ -394,11 +394,13 @@ def test_a_second_run_on_the_same_output_is_refused_before_it_writes(tmp_path):
         first = Held(hold_at=8)
         job = asyncio.ensure_future(run_module.run(args(tmp_path, 1), transport=httpx.MockTransport(first)))
         await first.holding.wait()
-        files = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+        # (the first run's .lock is left out: Windows refuses to read a locked file)
+        files = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file() and p.suffix != ".lock"}
         second = Server()
         with pytest.raises(run_module.Busy, match="another basal-run is writing this --output"):
             await run_module.run(args(tmp_path, 4, restart=True), transport=httpx.MockTransport(second))
-        assert second.posts == [] and {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == files
+        assert second.posts == [] and {p.name: p.read_bytes() for p in tmp_path.iterdir()
+                                        if p.is_file() and p.suffix != ".lock"} == files
         first.release.set()
         await job
     asyncio.run(both())
