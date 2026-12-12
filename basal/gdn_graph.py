@@ -1722,7 +1722,7 @@ class GDNGraphBackend(GraphBackend):
                 # of memory, the state runs again as without the cache (causal attention, no mask), instead of the
                 # request failing where it would pass without --state-cache-gb. Not a prefix hit (get counted the
                 # miss), and the state computed again replaces the entry it extends, as a continued one does
-                del kv, st
+                kv = st = None  # free the buffers (pyflakes reads a del here as the names gone below)
                 with self._superseded_lock:
                     if self._superseded is None:
                         self._superseded = {}
