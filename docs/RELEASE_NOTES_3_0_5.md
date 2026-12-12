@@ -1,6 +1,6 @@
 # basal 3.0.5 release notes
 
-basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni on Apple Silicon and the state cache with `--llama-graph on`. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3, apart from the fixes of the pre-release review: some of them change answers that were wrong, on the engine and in the case each one names. Released [[DAY]] December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-305) lists every change. To upgrade from 3.0.3: `pip install -U "basal-engine[fp8]"`; nothing else is needed, and a few things happen once ([below](#upgrading-from-303)).
+basal 3.0.5 follows 3.0.3 (3.0.4 was an internal build and was not published). It serves the basal-cortex 1.0 looped models, adds chat beside the decisions on one port (experimental), and fixes basal-omni on Apple Silicon and the state cache with `--llama-graph on`. Every other model, and every looped checkpoint from 3.0.3, is served as in 3.0.3, apart from the fixes of the pre-release review: some of them change answers that were wrong, on the engine and in the case each one names. Released 12 December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-305) lists every change. To upgrade from 3.0.3: `pip install -U "basal-engine[fp8]"`; nothing else is needed, and a few things happen once ([below](#upgrading-from-303)).
 
 ## Looped models: basal-cortex 1.0
 

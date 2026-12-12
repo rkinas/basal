@@ -1,6 +1,6 @@
 # What is new in basal 3.0.5
 
-Released [[DAY]] December 2026. Serving for the basal-cortex 1.0 looped models, chat beside the decisions on one port
+Released 12 December 2026. Serving for the basal-cortex 1.0 looped models, chat beside the decisions on one port
 (experimental), and fixes for Apple Silicon, the state cache with `--llama-graph on` and the router. Every other model,
 and every looped checkpoint without the new files listed below, is served as in 3.0.3, apart from the fixes below:
 some of them change answers that were wrong, and [answers that change](#answers-that-change) names each one's engine

@@ -102,7 +102,7 @@ The answers look like this (example numbers):
 
 ## What is new in basal 3.0
 
-3.0.3 was released on 2 December 2026, 3.0.5 on [[DAY]] December 2026. See the [basal 3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md) and the [basal 3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md). The [2.x upgrade guide](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) describes changes in returned answers and the new package names.
+3.0.3 was released on 2 December 2026, 3.0.5 on 12 December 2026. See the [basal 3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md) and the [basal 3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md). The [2.x upgrade guide](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) describes changes in returned answers and the new package names.
 All changes: [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NEW.md).
 
 - **Two packages**: `basal-engine`, the server (**uninstall 2.x's `basal` first**: [why](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md#install-two-packages)),
