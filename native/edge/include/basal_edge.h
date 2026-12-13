@@ -21,7 +21,8 @@ basal_edge_model *basal_edge_load(const char *gguf_path, const basal_edge_params
 int basal_edge_info(const basal_edge_model *m, int *hidden, int *n_layers, int *vocab, char *desc, size_t desc_len);
 
 /* The caller serializes model access. Pack n prompts end to end, without padding.
- * two_way[i] enables bidirectional global attention for prompt i. On success
+ * two_way[i] enables bidirectional global attention for prompt i (max 4096
+ * tokens, causal max 8192, total bounded by max_batch_tokens). On success
  * return 0 and write n * hidden fp32 values at the prompts' final positions. */
 int basal_edge_forward(basal_edge_model *m, const int32_t *tokens, const int32_t *lens, const uint8_t *two_way,
                        int n, float *out, char *err, size_t err_len);

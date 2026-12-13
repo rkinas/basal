@@ -11,6 +11,7 @@ namespace edge {
 
 using Tensor = ggml_tensor *;
 constexpr int max_prompt = 4096;
+constexpr int max_causal = 8192;
 constexpr int max_readouts = 64;
 
 struct Mapping {

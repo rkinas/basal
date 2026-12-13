@@ -40,9 +40,18 @@ struct basal_edge_model {
     std::unique_ptr<edge::Graph> current;
     std::string description;
     int capacity;
+    bool cuda = false;
+
+    int bucket(int used) const {
+        // On CUDA the global 512-wide flash kernel requires a multiple
+        // of 256 keys. Use the same rule for sizing and actual requests.
+        if (cuda) return (used + 255) / 256 * 256;
+        if (used < 32) return used;
+        return std::min(capacity, (used + 31) / 32 * 32);
+    }
 
     basal_edge_model(const char *path, const basal_edge_params &p) : w(path) {
-        if (p.max_batch_tokens < 0 || p.gpu_budget_mb < 0 ||
+        if (p.max_batch_tokens < 0 || p.n_threads < 0 || p.gpu_budget_mb < 0 ||
             uint64_t(p.gpu_budget_mb) > std::numeric_limits<size_t>::max() / mib ||
             p.host_tables < 0 || p.host_tables > 1)
             throw std::invalid_argument("invalid edge parameters");
@@ -53,7 +62,6 @@ struct basal_edge_model {
             cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
             pool.attach(cpu.get(), p.n_threads);
         }
-        edge::CpuAffinity guard(pool);
         auto backend = gpu ? gpu.get() : cpu.get();
         alloc.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
         if (!alloc) throw std::bad_alloc();
@@ -71,8 +79,9 @@ struct basal_edge_model {
         if (gpu) {
             // Reserve enough arena space for a full pack before accepting work.
             // Account for allocator-independent driver and kernel workspace too.
-            int t = std::min(capacity, edge::max_prompt);
-            edge::Graph worst(w, gpu.get(), t, std::min(t, edge::max_readouts));
+            cuda = std::string(ggml_backend_name(backend)).find("CUDA") == 0;
+            int t = bucket(std::min(capacity, edge::max_causal));
+            edge::Graph worst(w, gpu.get(), t, 1);
             size_t scratch = 0;
             ggml_gallocr_reserve_n_size(alloc.get(), worst.graph, nullptr, nullptr, &scratch);
             constexpr size_t margin = 384 * mib;
@@ -96,7 +105,9 @@ struct basal_edge_model {
             throw std::invalid_argument("invalid edge batch");
         int total = 0;
         for (int i = 0; i < n; ++i) {
-            if (lens[i] < 1 || lens[i] > edge::max_prompt || lens[i] > capacity - total || two_way[i] > 1)
+            if (two_way[i] && lens[i] > edge::max_prompt)
+                throw std::invalid_argument("two-way prompts are limited to 4096 tokens");
+            if (lens[i] < 1 || lens[i] > edge::max_causal || lens[i] > capacity - total || two_way[i] > 1)
                 throw std::invalid_argument("invalid prompt length, direction or batch token count");
             total += lens[i];
         }
@@ -104,14 +115,18 @@ struct basal_edge_model {
             if (tokens[i] < 0 || tokens[i] >= w.vocab) throw std::invalid_argument("token id outside vocabulary");
 
         edge::CpuAffinity guard(pool);
-        // Keep quadratic masks bounded even when the caller sets a large
-        // aggregate budget. Never split the tokens of a two-way prompt.
+        // A prompt keeps its standalone attention geometry. Changing a
+        // reduction boundary can change the next Q8 activation scale. GPU
+        // kernel selection is shape-dependent. CPU flash also splits long
+        // single queries over workers only for a single stream.
         for (int b = 0; b < n;) {
-            int rows = 0, used = 0;
-            while (b + rows < n && rows < edge::max_readouts && used + lens[b + rows] <= edge::max_prompt)
+            int rows = 1, used = lens[b], length = bucket(used);
+            // ggml's AMX kernel indexes a distinct weight plane per batch,
+            // so it cannot broadcast these 2D matrices across streams.
+            while (!gpu && pool.isa != "AMX_INT8" && length < 512 && rows < edge::max_readouts && b + rows < n &&
+                   (rows + 1) * length <= std::min(capacity, edge::max_causal) &&
+                   bucket(lens[b + rows]) == length)
                 used += lens[b + rows++];
-            int multiple = used < 64 ? 1 : 32;
-            int length = std::min(capacity, (used + multiple - 1) / multiple * multiple);
             if (!current || current->length != length || current->batch != rows) {
                 current.reset();
                 auto next = std::make_unique<edge::Graph>(w, gpu.get(), length, rows);

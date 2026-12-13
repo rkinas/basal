@@ -172,8 +172,13 @@ def bind(path):
 
 def check(lib, path, dtype, device):
     w = fixture(path, dtype)
-    params = Params(device.encode(), 2, 0, 1, 64)
+    params = Params(device.encode(), 2, 0, 1, 1024)
     err = C.create_string_buffer(512)
+    if device != "cpu":
+        params.gpu_budget_mb = 1
+        assert not lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+        assert b"budget" in err.value
+        params.gpu_budget_mb = 0
     model = lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
     assert model, err.value
     try:
@@ -202,8 +207,21 @@ def check(lib, path, dtype, device):
                 assert np.isfinite(result).all()
                 return result
 
-        for bad in ([], [-1], [VOCAB], [0] * 65):
+        for bad in ([], [-1], [VOCAB], [0] * 1025):
             forward([bad], [1], invalid=True)
+        forward([[1]], [2], invalid=True)
+        forward([[1] * 4097], [1], invalid=True)
+        assert b"4096" in err.value
+
+        # Check both heterogeneous and shared buckets. Comparing only the
+        # cosine to a dequantized oracle can miss order-dependent rounding.
+        rng = np.random.default_rng(42)
+        for lengths in [(40, 300), (33, 40, 53, 61), (256, 256), (521, 31)]:
+            prompts = [rng.integers(0, VOCAB, n, dtype=np.int32) for n in lengths]
+            for modes in ([1] * len(lengths), [i % 2 for i in range(len(lengths))]):
+                alone = np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])
+                np.testing.assert_array_equal(forward(prompts, modes), alone)
+                np.testing.assert_array_equal(forward(prompts[::-1], modes[::-1])[::-1], alone)
 
         # A nonuniform pack, including identical tokens read in opposite directions.
         # Reordering keeps the graph shape but changes positions, masks and readouts.
