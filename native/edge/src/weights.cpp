@@ -54,6 +54,7 @@ Weights::Weights(const char *path) : file(path) {
         return x;
     };
     int count = number("block_count", 128);
+    if (count < 3) throw std::runtime_error("expected Gemma 4 with shared KV layers");
     last_kv = count - 1 - number("attention.shared_kv_layers", count - 2);
     hidden = number("embedding_length", 8192);
     ple = number("embedding_length_per_layer_input", 1024);
@@ -154,6 +155,18 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
         if (!buf) throw std::runtime_error("cannot allocate transformer weights");
         buffers.emplace_back(buf);
         ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+#ifdef __linux__
+        // Request transparent huge pages for the page-aligned interior of
+        // large packed CPU tensors before first touch. Never advise GPU VA.
+        const auto page = uintptr_t(sysconf(_SC_PAGESIZE));
+        auto advise = [page](void *ptr, size_t size, int hint) {
+            auto start = reinterpret_cast<uintptr_t>(ptr);
+            auto end = (start + size) / page * page;
+            start = (start + page - 1) / page * page;
+            if (start < end) madvise(reinterpret_cast<void *>(start), end - start, hint);
+        };
+        if (!gpu) advise(ggml_backend_buffer_get_base(buf), ggml_backend_buffer_get_size(buf), MADV_HUGEPAGE);
+#endif
         if (gpu) device_bytes += ggml_backend_buffer_get_size(buf);
         else packed += std::string(" ") + ggml_backend_buft_name(type);
         auto dest = ggml_get_first_tensor(temp.get());
@@ -163,6 +176,10 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
             t->buffer = dest->buffer;
             t->extra = dest->extra;
             ggml_backend_tensor_set(t, src, 0, ggml_nbytes(t));
+#ifdef __linux__
+            // Drop this mapping's duplicate pages after repacking/upload.
+            if (ggml_nbytes(t) >= 1024 * 1024) advise(src, ggml_nbytes(t), MADV_DONTNEED);
+#endif
             dest = ggml_get_next_tensor(temp.get(), dest);
         }
     }
