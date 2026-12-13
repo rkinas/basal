@@ -6,10 +6,14 @@ separately in fp32, including the layers that reuse earlier keys and values.
 import argparse
 import ctypes as C
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bench import Params  # noqa: E402
 
 HIDDEN, VOCAB, PLE = 128, 64, 32
 HEADS, KV, WINDOW = 4, 2, 8
@@ -148,18 +152,14 @@ def reference(w, ids, two_way):
     return rms(h[-1], w["output_norm"])
 
 
-class Params(C.Structure):
-    _fields_ = [("device", C.c_char_p), ("n_threads", C.c_int), ("gpu_budget_mb", C.c_int64),
-                ("host_tables", C.c_int), ("max_batch_tokens", C.c_int)]
-
-
 def bind(path):
     lib = C.CDLL(str(path.resolve()))
     model, integer, string, size = C.c_void_p, C.c_int, C.c_char_p, C.c_size_t
     array = lambda dtype: np.ctypeslib.ndpointer(dtype, flags="C_CONTIGUOUS")
     ids, flags, out = array(np.int32), array(np.uint8), array(np.float32)
     lib.basal_edge_abi_version.argtypes = []
-    assert lib.basal_edge_abi_version() == 1
+    if lib.basal_edge_abi_version() != 1:
+        raise SystemExit("Expected basal_edge ABI 1")
     lib.basal_edge_load.argtypes = [string, C.POINTER(Params), string, size]
     lib.basal_edge_load.restype = model
     lib.basal_edge_info.argtypes = [model] + [C.POINTER(integer)] * 3 + [string, size]
