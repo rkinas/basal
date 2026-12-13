@@ -146,3 +146,10 @@ def test_edge_mode_is_registered():
     from basal.server import ENGINE_FILES, MODES, WEIGHTS_ELSEWHERE
     assert MODES["edge"][0] == "edge" and "edge" in ENGINE_FILES and "edge" in WEIGHTS_ELSEWHERE
     assert mode_kind("edge") == mode_kind("edge@/tmp/x.gguf") == "edge"
+
+
+def test_context_is_the_native_longest_prompt(make):
+    be, _ = make(max_batch_tokens=8192)
+    assert be.context == 8192 and "edge" in be.context_reason
+    be, _ = make(max_batch_tokens=4096)
+    assert be.context == 4096

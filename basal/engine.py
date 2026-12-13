@@ -7697,6 +7697,7 @@ class EdgeBackend(GraphBackend):
     prompts of a call go to the library in chunks of at most max_batch_tokens tokens."""
 
     KIND = "edge"
+    EDGE_MAX_PROMPT = 8192  # the native graph's longest single prompt (one-way; two-way prompts stop at 4,096)
 
     def __init__(self, model_dir, gguf, device="auto", threads=0, gpu_budget_mb=0, max_batch_tokens=8192, native=None):
         from .prompt import model_option_isolation, model_prefix_bidir, model_two_way
@@ -7715,6 +7716,10 @@ class EdgeBackend(GraphBackend):
             native = EdgeModel(gguf, device=device, threads=threads, gpu_budget_mb=gpu_budget_mb,
                                max_batch_tokens=max_batch_tokens)
         self.native, self.max_batch_tokens = native, int(max_batch_tokens)
+        # the longest prompt the native forward takes: one-way (causal) up to max_batch_tokens and at most 8,192 (a
+        # two-way model's max_record); two-way prompts are within max_prompt (4,096) by two_way_rows
+        self.context = min(self.max_batch_tokens, self.EDGE_MAX_PROMPT)
+        self.context_reason = f"the native edge forward's longest prompt ({self.context} tokens; --edge-batch-tokens)"
         cp = Path(model_dir) / "config.json"
         cfg = json.loads(cp.read_text(encoding="utf-8")) if cp.exists() else {}
         cfg = cfg.get("text_config") or cfg
