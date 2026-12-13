@@ -48,8 +48,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # 3.0.0 (tests/test_versions.py). Their dependencies install at uv.lock's versions, the ones CI tests:
 # docker/constraints.txt, from the build context (scripts/docker_constraints.py writes it; torch, torchvision, triton
 # and the CUDA libraries are the image's own, above)
-ARG BASAL="basal-engine[fp8,media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz"
-ARG BASAL_SDK="basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz#subdirectory=clients/python"
+ARG BASAL="basal-engine[fp8,media] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.6.tar.gz"
+ARG BASAL_SDK="basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.6.tar.gz#subdirectory=clients/python"
 # Candidate CI passes two source archives through the read-only build context, beside docker/constraints.txt.
 RUN --mount=type=bind,target=/run/basal-input \
     --mount=type=cache,target=/root/.cache/uv \

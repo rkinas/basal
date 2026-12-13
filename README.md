@@ -1,4 +1,4 @@
-# basal 3.0.5
+# basal 3.0.6
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--cortex--1.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-cortex-10-6b1d31d472765c22db532865)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--3.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-30-6b043088e52f449b99649734)
@@ -9,9 +9,10 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23022986.svg)](https://doi.org/10.5281/zenodo.23022986)
 
 Inference engine and models for **basal-cortex-1.0**, **basal-3.0**, and **basal-omni-2.0**: fast, calibrated
-*typed-decision* models for Polish and English. The 7-model basal-cortex-1.0 family — 16-bit (`max` 12B, `expert`
+*typed-decision* models for Polish and English. The 9-model basal-cortex-1.0 family — 16-bit (`max` 12B, `expert`
 26B-A4B MoE, `ultra` 31B), mixed-precision Edge editions (`edge` 12B, `expert-edge` 26B-A4B MoE, `ultra-edge`
-31B) and the 4.5-bit `ultra-compact` 31B — is our main architecture for 12B+ models ([3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#launch-models)).
+31B) and the 4-bit compact editions (`ultra-compact` 31B, and from 3.0.6 `max-compact` 12B and `expert-compact`
+26B-A4B MoE) — is our main architecture for 12B+ models ([3.0.5 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_5.md#launch-models), [3.0.6](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_6.md)).
 The basal-omni-2.0 models are nano (Gemma 4 E2B), mini (Gemma 4 E4B) and max (Gemma 4 12B); the basal-omni-1.0 models
 also take **images and audio** in a request (experimental). The basal-3.0 text models, built on Bielik v3.0, are
 basal-3.0-mini (4.5B) and basal-3.0-max (11B) ([3.0.3 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_3.md#launch-models)).
@@ -47,7 +48,7 @@ basal-serve --model Remek/basal-3.0-mini --mode fast --llama-graph on --template
 **Docker** (NVIDIA GPU and the NVIDIA Container Toolkit; the image holds the install above):
 
 ```bash
-docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.5 \
+docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.6 \
     --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off
 ```
 
@@ -101,6 +102,14 @@ The answers look like this (example numbers):
 - [Quick start](#quick-start) · [What is new in basal 3.0.5](#what-is-new-in-basal-305) · [Upgrading from 2.x](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Install and run](#install-and-run) · [API](#api)
 - [Images and audio: basal-omni](#images-and-audio-basal-omni-experimental) · [MCP for agents](#mcp-basal-as-a-tool-for-agents) · [Documentation](#documentation)
 - [Limitations](#limitations) · [Previous releases](#previous-releases) · [Citation](#citation) · [Contributors](#contributors) · [License](#license)
+
+## What is new in basal 3.0.6
+
+Released as 3.0.6 on [[DAY]]. Two compact basal-cortex 1.0 models: **`basal-cortex-1.0-max-compact`** (12B, a `7.49 GiB` checkpoint, 90.69% mean
+exact match on three development sets vs. 93.11% for Max) and **`basal-cortex-1.0-expert-compact`** (26B-A4B MoE with
+all 128 experts in 4 bits, a `13.70 GiB` checkpoint, 93.48% vs. 95.21% for Expert, and 2.17× the throughput of Expert
+on a mixed workload). Expert Compact needs basal-engine 3.0.6 or later; every other model is served as in 3.0.5. The
+[basal 3.0.6 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_6.md).
 
 ## What is new in basal 3.0.5
 

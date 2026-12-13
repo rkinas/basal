@@ -807,7 +807,7 @@ def test_r1_cl_06__varloop_auto_off_docs_say_learned_controllers_stay():
     it turns off the automatic defaults while the learned controller weights still load and apply. WHATS_NEW and the
     release notes must say which stay."""
     texts = {"WHATS_NEW": paragraphs_with(read("docs/WHATS_NEW.md"), "--varloop-auto off"),
-             "release notes": paragraphs_with(read(f"docs/RELEASE_NOTES_{version().replace('.', '_')}.md"),
+             "release notes": paragraphs_with(read("docs/RELEASE_NOTES_3_0_5.md"),  # (3.0.5's, where it came in)
                                               "--varloop-auto off")}
     for where, paras in texts.items():
         assert paras, f"{where}: no text on --varloop-auto off"

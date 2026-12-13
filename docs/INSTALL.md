@@ -24,9 +24,10 @@ basal-omni-2.0 (3.0.3):
   cards measure the cost. max has no ports (bf16 only).
 - Fine-tuned from Apache-2.0 Gemma 4 models (see [NOTICE](../NOTICE)) and released under Apache-2.0.
 
-basal-cortex 1.0 (3.0.5; [release notes](RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10)):
+basal-cortex 1.0 (3.0.5 and 3.0.6; [release notes](RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10),
+[3.0.6](RELEASE_NOTES_3_0_6.md#compact-models-basal-cortex-10-max-compact-and-expert-compact)):
 
-- 7 text-only recurrent looped models (`varloop.json`; unused multimodal parts of the base model are omitted from the
+- 9 text-only recurrent looped models (`varloop.json`; unused multimodal parts of the base model are omitted from the
   checkpoint files, with zero change to answer probabilities) in both **16-bit (`--mode fast`)** —
   **basal-cortex-1.0-max** (12B Dense, `google/gemma-4-12B-it`), **basal-cortex-1.0-expert** (26B-A4B MoE,
   `google/gemma-4-26B-A4B-it`, 3.8B active, grouped-MoE kernels), and **basal-cortex-1.0-ultra** (31B Dense,
@@ -35,8 +36,10 @@ basal-cortex 1.0 (3.0.5; [release notes](RELEASE_NOTES_3_0_5.md#looped-models-ba
   (26B-A4B MoE Edge, `24.4 dec/s`, `35.13 / 72.33 GiB` VRAM, `73.76%` 21-Set, automatic FP8 routed experts), and
   **basal-cortex-1.0-ultra-edge** (31B Edge, `31.17 / 80.50 GiB` VRAM, holding `88.13%` vs. `88.02%` on Enterprise
   Decisions), plus **basal-cortex-1.0-ultra-compact** (31B, pre-packed 4.5-bit weights, `20.56 GiB` ready VRAM: one
-  24 GB GPU; `--mode fast`); smaller cards can bound KV/state pools via `--max-len` and `--state-cache-gb`. `basal-serve`
-  (`basal-engine >= 3.0.5`) configures all seven automatically from their own files with zero environment variables
+  24 GB GPU; `--mode fast`), and from 3.0.6 **basal-cortex-1.0-max-compact** (12B, a `7.49 GiB` checkpoint) and
+  **basal-cortex-1.0-expert-compact** (26B-A4B MoE, all 128 experts in 4 bits, a `13.70 GiB` checkpoint; it needs
+  `basal-engine >= 3.0.6`), both `--mode fast`; smaller cards can bound KV/state pools via `--max-len` and `--state-cache-gb`. `basal-serve`
+  (`basal-engine >= 3.0.5`) configures all nine automatically from their own files with zero environment variables
   (confidence early exit, adaptive middle-layer looping, pre-packed Edge weights, and certified calibration files).
   Optional runtime flags: `--varloop-passes 1` (Base Mode `T=1`), `--varloop-passes 2 --varloop-exit-tau off` (Full
   2-Pass Loop), and `VARLOOP_CD_OUTLIER_THRESH=8.0 VARLOOP_CD_RMS_MATCH=1` with `--varloop-contrast-omega 0.10`
@@ -122,8 +125,8 @@ basal-serve --model Remek/basal-3.0-mini --mode fast --llama-graph on --template
   alone looks for basal-sdk on PyPI:
 
   ```bash
-  uv pip install "basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz#subdirectory=clients/python" \
-      "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.5.tar.gz"
+  uv pip install "basal-sdk @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.6.tar.gz#subdirectory=clients/python" \
+      "basal-engine[fp8] @ https://github.com/rkinas/basal/archive/refs/tags/v3.0.6.tar.gz"
   ```
 - **Install torch first, from the CUDA 12.8 index.** A plain `pip install basal-engine` takes the newest torch from
   PyPI, which may be built for a newer CUDA than your GPU driver ("The NVIDIA driver on your system is too old"). The
@@ -362,8 +365,8 @@ release, with its other dependencies at the versions of the release's `uv.lock`,
 start it with your model.
 
 ```bash
-docker pull ghcr.io/rkinas/basal-serve:3.0.5
-docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.5 \
+docker pull ghcr.io/rkinas/basal-serve:3.0.6
+docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.6 \
     --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off
 ```
 
@@ -420,7 +423,7 @@ basal-serve --model Remek/basal-2.0-4.5B --mode vllm --port 8000          # --ma
 uv venv --python 3.12 --allow-existing ~/basal-sglang && source ~/basal-sglang/bin/activate
 uv pip install --prerelease=allow "sglang[srt]==0.5.21"
 uv pip install --no-deps "basal-engine"
-uv pip install "basal-sdk==3.0.5"   # the Python client (basal.client, presets, adapters) at the engine's version
+uv pip install "basal-sdk==3.0.6"   # the Python client (basal.client, presets, adapters) at the engine's version
 uv pip install starlette uvicorn httpx accelerate safetensors   # if missing
 basal-serve --model Remek/basal-2.0-4.5B --mode sglang --port 8000
 ```

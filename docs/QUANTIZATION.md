@@ -657,6 +657,6 @@ calibration file for 1.5; both use `CALIBRATION.json`.
 
 SGLang runs in its own environment. Install it with `uv pip install --prerelease=allow "sglang[srt]==0.5.21"` (its kernels need a CUDA 12.9+ toolkit), then
 `uv pip install --no-deps "basal-engine"`, then the
-Python client at the engine's version, `uv pip install "basal-sdk==3.0.5"` (basal-engine requires it; `--no-deps`
+Python client at the engine's version, `uv pip install "basal-sdk==3.0.6"` (basal-engine requires it; `--no-deps`
 left it out), and, if missing, `uv pip install starlette uvicorn httpx accelerate safetensors`. This is the setup the
 SGLang numbers were measured with; the basal engine's own modes (`fast`, `eager`) and vLLM use the default install.

@@ -630,7 +630,7 @@ def test_r4_eng_09__workset_live_and_inert_signature_options_and_whats_new(tmp_p
 
     # WHATS_NEW.md describes 0.95 pass-1 guard accurately (keeps first pass's answer, not "skipped contrast step")
     wn = (Path(__file__).resolve().parents[1] / "docs" / "WHATS_NEW.md").read_text(encoding="utf-8")
-    head = "\n".join(wn.splitlines()[:30])
+    head = "\n".join(wn[wn.index("# What is new in basal 3.0.5"):].splitlines()[:30])  # (3.0.5's section)
     assert "skipped when the first pass's answer has probability 0.95" not in head
     assert "first" in head and "0.95" in head
 

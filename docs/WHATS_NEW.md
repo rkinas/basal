@@ -1,3 +1,25 @@
+# What is new in basal 3.0.6
+
+Released [[DAY]]. Two compact basal-cortex 1.0 models, and the engine changes they need. Every other model, among
+them `basal-cortex-1.0-ultra-compact`, is served as in 3.0.5. The [release notes](RELEASE_NOTES_3_0_6.md).
+
+- **Packed 4-bit experts** (`u1a16_gauge_meta.json` `"expert_format": "had16_int4_g32_v1"`,
+  **`basal-cortex-1.0-expert-compact`**, 26B-A4B MoE): every layer's 128 experts stay in two 4-bit stacks (one FP16
+  scale per 32 weights, one Hadamard rotation), run by a grouped GPU kernel that picks each token's experts on the GPU,
+  skips empty experts and padding (`"skip_pad": true` sets `VARLOOP_SKIP_PAD`'s default) and bounds the expert
+  activations to 4,096 rows at a time; no BF16 copy of the experts is made. The router stays in BF16, and the inference
+  signature records `expert_format`. An unknown `expert_format`, one on a model without MoE layers, or a missing or
+  malformed packed tensor is refused at start-up; basal 3.0.5 refuses such a checkpoint too.
+- **Long-input memory** (`"quantizer": "had16_mse_int4_g32_v1"`, **`basal-cortex-1.0-max-compact`** and Expert
+  Compact): past 4,096 positions the query rotation runs in blocks of 1,024 positions and a dense layer's feed-forward
+  in blocks of 2,048 rows, a one-query readout groups the query heads instead of repeating keys and values, the
+  working set keeps only the readout rows of the queries it scores, and buffers no longer read are released earlier.
+  The answers are those of the layers run at once.
+- **Fix: a compact model on a second GPU** (`BASAL_DEVICE=cuda:1`, `basal-cortex-1.0-ultra-compact` since 3.0.5 and
+  the new compact models): the packed kernels launched on the calling thread's current device, which in a server
+  thread is cuda:0, and failed ("cannot be accessed from Triton"). They now launch on the model's GPU. On the current
+  device nothing changes.
+
 # What is new in basal 3.0.5
 
 Released 12 December 2026. Serving for the basal-cortex 1.0 looped models, chat beside the decisions on one port
