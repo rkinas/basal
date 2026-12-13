@@ -1587,12 +1587,16 @@ class VarLoopGemma4Graph:
         self.v6v7 = v67.PackedV6V7Controller.from_dir(model_dir, dev, rms_eps=self.cfg_vl.rms_eps,
                                                       hidden_size=cfg.hidden_size, layers=self.layers, cfg_vl=self.cfg_vl)
         self.rt_cfg = parse_varloop_runtime_config(default_v6=(self.v6v7 is not None), auto_mode=auto_mode)
+        self.chunk_long = False
         if self.rt_cfg.auto_mode != "off":
             _m_rt = _read_u1a16_meta(model_dir)
             if _m_rt is not None:
+                self.chunk_long = _m_rt.get("quantizer") == "had16_mse_int4_g32_v1"
                 _rt_upd = {}
                 if "fast_kernels" in _m_rt and "VARLOOP_FAST_KERNELS" not in _os.environ:
                     _rt_upd["fast_kernels"] = bool(_m_rt["fast_kernels"])
+                if "skip_pad" in _m_rt and "VARLOOP_SKIP_PAD" not in _os.environ:
+                    _rt_upd["skip_pad"] = bool(_m_rt["skip_pad"])
                 if "workset" in _m_rt and "VARLOOP_WORKSET" not in _os.environ:
                     _rt_upd["workset"] = bool(_m_rt["workset"])
                 if "workset_min_len" in _m_rt and "VARLOOP_WORKSET_MIN_LEN" not in _os.environ:
@@ -1751,6 +1755,8 @@ class VarLoopGemma4Graph:
         for P, C in self.args:
             if not C.has_moe:
                 continue
+            if "experts_w4" in P:
+                continue
             fe = P.get("experts_fp8")
             if not (vk._can_grouped_fp8_mm(x, fe) and vk.prepare() if fe is not None
                     else vk._can_grouped_mm(x, P["experts_gu"])):
@@ -1792,6 +1798,8 @@ class VarLoopGemma4Graph:
             "fast_kernels": c.fast_kernels,
             "skip_pad": skip_pad_live,
         }
+        if any("experts_w4" in p for p, _ in self.args):
+            opts["expert_format"] = "had16_int4_g32_v1"
         if ws_live:
             opts["workset_v2"] = c.workset_v2
             opts["workset_suffix"] = c.workset_suffix
@@ -2281,7 +2289,10 @@ class VarLoopGemma4Graph:
                 P["ln_ff1"] = layer.post_feedforward_layernorm_1.weight
                 P["ln_ff2"] = layer.post_feedforward_layernorm_2.weight
                 P["router"] = layer.router
-                if i in self.fp8_experts:
+                from .compact_experts import PackedExperts
+                if isinstance(layer.experts, PackedExperts):
+                    P["experts_w4"] = layer.experts
+                elif i in self.fp8_experts:
                     P["experts_fp8"] = self.fp8_experts[i]
                 else:
                     P["experts_gu"] = layer.experts.gate_up_proj
@@ -2332,6 +2343,14 @@ class VarLoopGemma4Graph:
                     with sdpa_kernel([SDPBackend.FLASH_ATTENTION, SDPBackend.MATH]):
                         return F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=scale)
             g = H // k.shape[1]
+            # Readout: one query per head, one mask shared by every head.
+            # Group the queries instead of materializing g copies of all K/V.
+            group_readout = self._has_moe or (self.chunk_long and k.shape[2] > 4096)
+            if group_readout and g > 1 and Sq == 1 and (mask is None or mask.shape[1] == 1):
+                with sdpa_kernel([SDPBackend.MATH]):
+                    grouped = q.reshape(B, k.shape[1], g, D)
+                    return F.scaled_dot_product_attention(grouped, k, v, attn_mask=mask,
+                                                          scale=scale).reshape_as(q)
             if g > 1:
                 k = k.repeat_interleave(g, dim=1)
                 v = v.repeat_interleave(g, dim=1)
@@ -2345,6 +2364,8 @@ class VarLoopGemma4Graph:
 
     @staticmethod
     def _moe_run(h_ff2_flat, top_k_index, top_k_weights, P):
+        if "experts_w4" in P:
+            return P["experts_w4"](h_ff2_flat, top_k_index, top_k_weights)
         if "experts_fp8" in P:
             return vk.grouped_moe_forward_fp8(h_ff2_flat, top_k_index, top_k_weights, P["experts_fp8"])
         return vk.grouped_moe_forward(h_ff2_flat, top_k_index, top_k_weights, P["experts_gu"], P["experts_down"])
@@ -2363,6 +2384,33 @@ class VarLoopGemma4Graph:
         pos = torch.arange(L, device=ro.device)[None].expand(B, L)
         return (pos <= max_pos[:, None]).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
 
+    def _rotate_q(self, raw, weight, eps, cos, sin):
+        # A long global query has 8192 channels. Bound intermediate tensors
+        # while retaining the same norm, arithmetic and token positions.
+        if not self.chunk_long or raw.shape[1] <= 4096:
+            return _gemma4_rot(self._rms(raw, weight, eps), cos, sin)
+        # K/V are already normalized and the raw query projection is dead.
+        # Store only in the query slice of a fused QKV projection.
+        out = raw.transpose(1, 2)
+        for start in range(0, raw.shape[1], 1024):
+            part = slice(start, start + 1024)
+            x = self._rms(raw[:, part], weight, eps)
+            out[:, :, part] = _gemma4_rot(x, cos[:, part], sin[:, part])
+        return out
+
+    def _dense_ff_chunks(self, h, P, C):
+        """Bound long prefill gate/up, GELU and rotated down activations independently of KV length."""
+        rows = h.flatten(0, 1)
+        result = torch.empty_like(rows)
+        for start in range(0, len(rows), 2048):
+            x = rows[start:start + 2048]
+            gu = _vl_rms_linear(x, P["ln_pre"], C.eps, P["gu"], self._rms)
+            act = vk.gemma_gelu_mul(gu)
+            del gu
+            down = _vl_linear(act, P["down"])
+            result[start:start + len(x)] = (x + self._rms(down, P["ln_ff"], C.eps)) * P["scalar"]
+        return result.view_as(h)
+
     def _layer_step(self, phys_idx, logical_idx, h, rope_ctx, masks, kv, prefix, core_j=None,
                     v2_hat=None, v3_hat=None, beta_layer=None, ro=None, kv_only=False, active_idx=None,
                     pass_idx=None, coda_p_idx=0):
@@ -2375,7 +2423,7 @@ class VarLoopGemma4Graph:
         ctrl = self.v6v7
 
         p2 = self.pass2_lora if (gated and self.pass2_lora is not None and self.pass2_lora.has_layer(phys_idx)) else None
-        q_prefused = None
+        qkv_parts = v_lin = q_prefused = None
         if not gated and ro is None and not kv_only and ctrl is None and "qkv" in P:
             h_q = h_k = h_v = None
             qkv_parts = _vl_rms_linear(h, P["ln_in"], C.eps, P["qkv"], self._rms).split(P["qkv_sizes"], dim=-1)
@@ -2448,12 +2496,14 @@ class VarLoopGemma4Graph:
         if ctrl is not None:
             q_lin = ctrl.apply_core(phys_idx, "q", pass_idx, h_q, q_lin) if gated else ctrl.apply_coda(phys_idx, "q", coda_p_idx, h_q, q_lin)
         q_raw = q_lin.view(B, Sq, C.heads, C.d)
-        q = _gemma4_rot(self._rms(q_raw, P["q_norm"], C.eps), cos, sin)
+        q = self._rotate_q(q_raw, P["q_norm"], C.eps, cos, sin)
+        del qkv_parts, q_prefused, q_lin, q_raw, k_lin, k_raw, v_lin, v_lin_pre, v_raw, h_q, h_k, h_v
         if (ro is None and prefix is None and not C.sliding and m is None
                 and masks.get("fast_global") and C.d in (64, 128, 256, 512)):
             o = vk.attn512_twoway(q, k, v, C.scale, twl=masks.get("twl") if C.bidir else None)
         else:
             o = self._attend(q, k, v, m, C.scale, is_causal_plain=(m is None), sliding_window=C.window)
+        del q, k, v
         o_in = o.transpose(1, 2).reshape(B, Sq, C.heads * C.d)
         o = _vl_linear(o_in, P["o"])
         if p2 is not None:
@@ -2462,6 +2512,9 @@ class VarLoopGemma4Graph:
             o = ctrl.apply_core(phys_idx, "o", pass_idx, o_in, o) if gated else ctrl.apply_coda(phys_idx, "o", coda_p_idx, o_in, o)
         h = h + self._rms(o, P["ln_attn"], C.eps)
 
+        del o, o_in
+        if self.chunk_long and not gated and not C.has_moe and ctrl is None and B * Sq > 4096 and "gu" in P:
+            return self._dense_ff_chunks(h, P, C)
         residual = h
         skip_pad = C.has_moe and ro is None and active_idx is not None
         if gated:
@@ -2474,6 +2527,7 @@ class VarLoopGemma4Graph:
             if ctrl is not None:
                 gu = ctrl.apply_core_gu(phys_idx, pass_idx, h_ff1, gu)
             act = vk.gemma_gelu_mul(gu)
+            del gu, h_ff1
             ff_out = _vl_linear(act, P["down"])
             if p2 is not None:
                 ff_out = p2.apply(phys_idx, "down", act, ff_out)
@@ -2481,6 +2535,7 @@ class VarLoopGemma4Graph:
                 ff_out = ctrl.apply_core(phys_idx, "down", pass_idx, act, ff_out)
             if C.has_moe:
                 h1 = self._rms(ff_out, P["ln_ff1"], C.eps)
+                del ff_out, act
                 x_flat = x_ff.reshape(-1, D)
                 h_ff2_flat = h_ff2.reshape(-1, D)
                 if skip_pad:
@@ -2508,6 +2563,7 @@ class VarLoopGemma4Graph:
                 ff_out = ctrl.apply_coda(phys_idx, "down", coda_p_idx, act_u, ff_out)
             if C.has_moe:
                 h1 = self._rms(ff_out, P["ln_ff1"], C.eps)
+                del ff_out, act_u
                 x_flat = h.reshape(-1, D)
                 if skip_pad:
                     x_act = x_flat.index_select(0, active_idx)
@@ -2572,7 +2628,7 @@ class VarLoopGemma4Graph:
         m_slide = base & (d >= 0) & (d < self.window)
         return {"full_attention": base, "sliding_attention": m_slide}
 
-    def _layer_step_pass1_cache(self, phys_idx, h, rope_ctx, masks, core_kv_slot, capture_qk=False, active_idx=None):
+    def _layer_step_pass1_cache(self, phys_idx, h, rope_ctx, masks, core_kv_slot, capture_qk=False, active_idx=None, query_rows=None):
         """Pass-1 Core layer step that caches full-document (K_1, V_1) into `core_kv_slot` and, with capture_qk,
         returns `(h_out, q, k)`: WorkSet's salience reads them on the last global Core layer, in either block."""
         P, C = self.args[phys_idx]
@@ -2581,6 +2637,7 @@ class VarLoopGemma4Graph:
         cos, sin = rope_ctx[t]
         m = masks["full_bidir"] if (C.bidir and "full_bidir" in masks) else masks[t]
 
+        qkv_parts = h_in = None
         if "qkv" in P:
             qkv_parts = _vl_rms_linear(h, P["ln_in"], C.eps, P["qkv"], self._rms).split(P["qkv_sizes"], dim=-1)
             q_raw = qkv_parts[0].view(B, S, C.heads, C.d)
@@ -2595,14 +2652,24 @@ class VarLoopGemma4Graph:
         v = self._rms(v_raw, None, C.eps).transpose(1, 2)
         core_kv_slot[0] = k
         core_kv_slot[1] = v
-        q = _gemma4_rot(self._rms(q_raw, P["q_norm"], C.eps), cos, sin)
+        q = self._rotate_q(q_raw, P["q_norm"], C.eps, cos, sin)
+        del qkv_parts, h_in, q_raw, k_raw, v_raw
         if not C.sliding and m is None and masks.get("fast_global") and C.d in (64, 128, 256, 512):
             o = vk.attn512_twoway(q, k, v, C.scale, twl=masks.get("twl") if C.bidir else None)
         else:
             o = self._attend(q, k, v, m, C.scale, is_causal_plain=(m is None), sliding_window=C.window)
+        # Salience v2 only consumes the decision rows. Drop the full QKV
+        # storage before the output projection, even on the capture layer.
+        if not capture_qk:
+            q = None
+        elif query_rows is not None:
+            q = q.gather(2, query_rows[:, None, :, None].expand(-1, q.shape[1], -1, q.shape[3]))
         o_in = o.transpose(1, 2).reshape(B, S, C.heads * C.d)
         h = h + self._rms(_vl_linear(o_in, P["o"]), P["ln_attn"], C.eps)
-
+        del o, o_in
+        if self.chunk_long and B * S > 4096 and "gu" in P:
+            h_out = self._dense_ff_chunks(h, P, C)
+            return (h_out, q, k) if capture_qk else h_out
         residual = h
         if "gu" in P:
             gu = _vl_rms_linear(h, P["ln_pre"], C.eps, P["gu"], self._rms)
@@ -2990,18 +3057,19 @@ class VarLoopGemma4Graph:
             v1_ws = hh
             ckv = [[None, None] for _ in range(lc.n_core)]
             q_sal = k_sal = None
+            compact_q = self.chunk_long and ws_v2 and L_ws > 4096
             # (the last global Core layer, in whichever block holds it; the last Core layer when all of them slide)
             last_g = max((cj for cj in range(lc.n_core) if not self.args[lc.n_prelude + cj][1].sliding), default=lc.n_core - 1)
             for jj in range(lc.n_block2):
                 if jj == last_g:
-                    hh, q_sal, k_sal = self._layer_step_pass1_cache(lc.n_prelude + jj, hh, rope_ws, masks_ws, ckv[jj], capture_qk=True, active_idx=act_ws)
+                    hh, q_sal, k_sal = self._layer_step_pass1_cache(lc.n_prelude + jj, hh, rope_ws, masks_ws, ckv[jj], capture_qk=True, active_idx=act_ws, query_rows=ro if compact_q else None)
                 else:
                     hh = self._layer_step_pass1_cache(lc.n_prelude + jj, hh, rope_ws, masks_ws, ckv[jj], active_idx=act_ws)
             hb2_ws = hh
             for jj in range(lc.n_block3):
                 cjj = lc.n_block2 + jj
                 if cjj == last_g:
-                    hh, q_sal, k_sal = self._layer_step_pass1_cache(lc.n_prelude + cjj, hh, rope_ws, masks_ws, ckv[cjj], capture_qk=True, active_idx=act_ws)
+                    hh, q_sal, k_sal = self._layer_step_pass1_cache(lc.n_prelude + cjj, hh, rope_ws, masks_ws, ckv[cjj], capture_qk=True, active_idx=act_ws, query_rows=ro if compact_q else None)
                 else:
                     hh = self._layer_step_pass1_cache(lc.n_prelude + cjj, hh, rope_ws, masks_ws, ckv[cjj], active_idx=act_ws)
             hc1_ws = hh
@@ -3046,7 +3114,10 @@ class VarLoopGemma4Graph:
                 tw_d = twl[idx_d] if twl is not None else None
                 hi_d = v67.active_end(L_ws, ro[idx_d], tw_d)
                 if ws_v2:
-                    sal_1d = v67.score_salience_v2(q_sal[idx_d], k_sal[idx_d], ro=ro[idx_d], span_dilate=True,
+                    sal_ro = ro[idx_d]
+                    if compact_q:
+                        sal_ro = torch.arange(ro.shape[1], device=ro.device)[None].expand(n_d, -1)
+                    sal_1d = v67.score_salience_v2(q_sal[idx_d], k_sal[idx_d], ro=sal_ro, span_dilate=True,
                                                    act_hi=hi_d)
                     w_idx, s_ro = v67.select_w_idx_from_sal(sal_1d, L_ws, w_suf, k_top, ro=ro[idx_d], twl=tw_d)
                 else:
@@ -3128,6 +3199,9 @@ class VarLoopGemma4Graph:
                         f_hc, hc1_ws[idx_d], self.contrast_omega,
                         p_gate=(pg[idx_d] if ws_use_gate else None), h_prev=hist_d[-1], **self._cd_kw,
                     )
+                # No coda operation reads the core KV buffers.
+                ckv_d.clear()
+                ckv.clear()
                 p_used[idx_d] = T
                 d_rope = {t: (c[idx_d], s[idx_d]) for t, (c, s) in rope_ws.items()}
                 d_masks = {k: (v[idx_d] if isinstance(v, torch.Tensor) else v) for k, v in masks_ws.items()}
@@ -3138,8 +3212,6 @@ class VarLoopGemma4Graph:
                     isl = ii == lc.n_coda - 1
                     hc_d = self._layer_step(ph, 0, hc_d, d_rope, d_masks, None, None,
                                             ro=ro[idx_d] if isl else None, active_idx=None if isl else d_act, coda_p_idx=T - 1)
-                ckv_d.clear()
-                ckv.clear()
                 h_ro_d = self._rms(hc_d, self.lm.norm.weight, self.lm.norm.eps)[:, 0]
                 if post_cd_w > 0.0:
                     h_ro_d = _postcoda_clean_cd(h_ro_d, h_ro_p1_all[idx_d], post_cd_w)
@@ -3175,6 +3247,7 @@ class VarLoopGemma4Graph:
 
         # Prelude + Pass 1
         h = h0
+        del h0
         for i in range(lc.n_prelude):
             h = self._layer_step(i, i, h, rope_ctx, masks, None, None, active_idx=active_idx)
         v1 = h
@@ -3230,10 +3303,11 @@ class VarLoopGemma4Graph:
                 return h_out_p1_all, p1_all, passes_used
             else:
                 idx = need_deep.nonzero(as_tuple=False).squeeze(-1)
-                sub_v1 = v1[idx]
+                # No gather or three document-sized copies if every row continues.
+                sub_v1 = v1 if n_deep == B else v1[idx]
                 sub_v1_ref = sub_v1
-                sub_hb2 = h_b2[idx]
-                sub_h = h_core[idx]
+                sub_hb2 = h_b2 if n_deep == B else h_b2[idx]
+                sub_h = h_core if n_deep == B else h_core[idx]
                 hist_sub = [sub_v1, sub_h]
                 d_prev = None
                 sub_rope = {t: (c[idx], s[idx]) for t, (c, s) in rope_ctx.items()}
@@ -3272,6 +3346,8 @@ class VarLoopGemma4Graph:
                         sub_h, h_core_1[idx], self.contrast_omega,
                         p_gate=(p_gate[idx] if ws_use_gate else None), h_prev=hist_sub[-1], **self._cd_kw,
                     )
+                if T > 1:
+                    del v2_hat, v3_hat, betas
                 passes_used[idx] = T
                 h_cd_d = self.v6v7.format_for_coda(sub_h, hist_sub, T - 1) if self.v6v7 is not None else sub_h
                 base_logical = lc.n_prelude + T * lc.n_core

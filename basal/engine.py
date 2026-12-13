@@ -8311,7 +8311,16 @@ def load_u1a16_compact(model_dir, device="cuda", dtype=torch.bfloat16):
     replaced = set()
     packed_emb_mod = None
 
+    expert_format = meta.get("expert_format")
+    if expert_format is not None and (expert_format != "had16_int4_g32_v1" or not tc.enable_moe_block):
+        raise ValueError(f"{model_dir}: unsupported packed expert format {expert_format!r}")
     for name, mod in list(model.named_modules()):
+        if expert_format and name.endswith(".experts"):
+            from .compact_experts import PackedExperts
+            parent, child = name.rsplit(".", 1)
+            setattr(model.get_submodule(parent), child, PackedExperts.from_checkpoint(mod, name, sd, r_mat))
+            replaced.add(name)
+            continue
         if isinstance(mod, torch.nn.Linear) and f"{name}.qweight" in sd:
             parent, child = name.rsplit(".", 1)
             qw = sd.pop(f"{name}.qweight")
