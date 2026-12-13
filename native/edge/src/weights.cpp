@@ -1,10 +1,12 @@
 #include "model.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <map>
 #include <stdexcept>
+#include <unordered_set>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -137,9 +139,28 @@ Weights::Weights(const char *path) : file(path) {
 // One allocation per buffer type, with the original GGUF tensors retained as
 // the graph's weight handles. The vocab tables never enter a device buffer.
 void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
+    std::unordered_set<Tensor> prefill;
+    const char *opt = std::getenv("BASAL_EDGE_AMX_BF16");
+    if (!gpu && opt && std::strcmp(opt, "1") == 0) {
+        if (pool.isa != "AMX_INT8" || !Bf16::available())
+            throw std::runtime_error("BASAL_EDGE_AMX_BF16 requires a usable AMX-BF16 CPU backend");
+        bf16 = std::make_unique<Bf16>();
+        prefill.insert(projection);
+        for (int i = 0; i <= last_kv; ++i) {
+            auto &l = layers[i];
+            prefill.insert({l.k, l.v});
+            if (i < last_kv)
+                prefill.insert({l.q, l.output, l.gate, l.up, l.down, l.inp_gate, l.proj});
+        }
+        packed += " AMX_BF16";
+    }
     std::map<ggml_backend_buffer_type_t, std::vector<Tensor>> groups;
     for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {
         if (!t->data || t == tokens || t == per_layer || t == head) continue;
+        if (prefill.count(t)) {
+            bf16->prepare(t);
+            continue;
+        }
         auto type = gpu ? ggml_backend_get_default_buffer_type(gpu) : pool.packed_type(t);
         if (type) groups[type].push_back(t);
     }

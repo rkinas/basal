@@ -27,6 +27,9 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         for (auto &m : mask[cut]) m = nullptr;
     }
     auto mm = [&](Tensor a, Tensor x) {
+        if (w.bf16) {
+            if (auto z = w.bf16->mul(c, a, x)) return z;
+        }
         // Preserve the GEMV path after the cut even for multiple readouts.
         // Every stream retains its own row count and quantization grouping.
         if (batch == 1) return ggml_mul_mat(c, a, x);
