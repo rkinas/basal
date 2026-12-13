@@ -73,25 +73,30 @@ struct basal_edge_model {
             if (available) limit = available;
             if (p.gpu_budget_mb) limit = std::min(limit, size_t(p.gpu_budget_mb) * mib);
         }
-        w.place(gpu.get(), pool, limit);
+        cuda = gpu && std::string(ggml_backend_name(backend)).find("CUDA") == 0;
+        // CUDA 12.9 on H100 used about 800 MiB outside the ggml arena
+        // and weights. Leave space for the context and kernel workspace
+        // before attempting a large weight allocation.
+        const size_t margin = (cuda ? 896 : 384) * mib;
+        if (gpu && limit <= margin) throw std::runtime_error("GPU budget too small for device overhead");
+        w.place(gpu.get(), pool, limit - margin);
         std::ostringstream s;
         s << ggml_backend_name(backend);
         if (gpu) {
             // Reserve enough arena space for a full pack before accepting work.
             // Account for allocator-independent driver and kernel workspace too.
-            cuda = std::string(ggml_backend_name(backend)).find("CUDA") == 0;
             int t = bucket(std::min(capacity, edge::max_causal));
             edge::Graph worst(w, gpu.get(), t, 1);
             size_t scratch = 0;
             ggml_gallocr_reserve_n_size(alloc.get(), worst.graph, nullptr, nullptr, &scratch);
-            constexpr size_t margin = 384 * mib;
             size_t required = w.device_bytes + scratch + margin;
             if (required > limit)
                 throw std::runtime_error("GPU plan needs " + std::to_string((required + mib - 1) / mib) +
                                          " MiB, available budget " + std::to_string(limit / mib) + " MiB");
             if (!ggml_gallocr_reserve(alloc.get(), worst.graph))
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
-            s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib << "MiB reserve=384MiB";
+            s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib
+              << "MiB reserve=" << margin / mib << "MiB";
         } else {
             s << " " << pool.isa << " threads=" << pool.threads << w.packed;
         }

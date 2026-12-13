@@ -210,8 +210,10 @@ def check(lib, path, dtype, device):
         for bad in ([], [-1], [VOCAB], [0] * 1025):
             forward([bad], [1], invalid=True)
         forward([[1]], [2], invalid=True)
+        forward([[1] * 600, [2] * 425], [0, 1], invalid=True)
         forward([[1] * 4097], [1], invalid=True)
         assert b"4096" in err.value
+        forward([[1] * 8193], [0], invalid=True)
 
         # Check both heterogeneous and shared buckets. Comparing only the
         # cosine to a dequantized oracle can miss order-dependent rounding.
@@ -239,8 +241,21 @@ def check(lib, path, dtype, device):
         print(f"{dtype.name} ({desc.value.decode()}) min cosine {np.min(cos):.8f}")
         # Q8_0 matmuls can quantize activations too. The fp32 oracle only dequantizes weights.
         assert np.min(cos) >= (0.9999 if dtype.name == "F16" else 0.998), cos
+
+        # A partial bucket large enough to exercise the optional prefill
+        # kernels. The short prompts above use their ggml fallback.
+        prompt = rng.integers(0, VOCAB, 57, dtype=np.int32)
+        actual = forward([prompt, prompt], [0, 1])
+        expected = np.stack([reference(w, prompt, mode) for mode in (0, 1)])
+        norms = np.linalg.norm(actual, axis=1) * np.linalg.norm(expected, axis=1)
+        cos = np.sum(actual * expected, axis=1) / norms
+        assert np.min(cos) >= (0.9999 if dtype.name == "F16" else 0.998), cos
     finally:
         lib.basal_edge_free(model)
+    with path.open("r+b") as f:
+        f.truncate(path.stat().st_size // 2)
+    assert not lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+    assert err.value
 
 
 if __name__ == "__main__":
