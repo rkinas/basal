@@ -3,17 +3,41 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
+#include <filesystem>
 #include <map>
 #include <stdexcept>
 #include <unordered_set>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 namespace edge {
 
 Mapping::Mapping(const char *path) {
+#ifdef _WIN32
+    const auto name = std::filesystem::u8path(path);
+    auto file = CreateFileW(name.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) throw std::runtime_error(std::string("cannot open GGUF: ") + path);
+    LARGE_INTEGER bytes{};
+    if (GetFileType(file) != FILE_TYPE_DISK || !GetFileSizeEx(file, &bytes) || bytes.QuadPart < 24 ||
+        uint64_t(bytes.QuadPart) > SIZE_MAX) {
+        CloseHandle(file);
+        throw std::runtime_error("expected a nonempty GGUF file");
+    }
+    size = size_t(bytes.QuadPart);
+    auto mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    CloseHandle(file);
+    if (!mapping) throw std::runtime_error("cannot create GGUF mapping");
+    data = static_cast<char *>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
+    CloseHandle(mapping);
+    if (!data) throw std::runtime_error("cannot map GGUF");
+#else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error(std::string("cannot open GGUF: ") + path);
     struct stat st{};
@@ -25,10 +49,15 @@ Mapping::Mapping(const char *path) {
     data = static_cast<char *>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
     close(fd);
     if (data == MAP_FAILED) throw std::runtime_error("cannot map GGUF");
+#endif
 }
 
 Mapping::~Mapping() {
+#ifdef _WIN32
+    UnmapViewOfFile(data);
+#else
     munmap(data, size);
+#endif
 }
 
 Weights::Weights(const char *path) : file(path) {
@@ -140,11 +169,14 @@ Weights::Weights(const char *path) : file(path) {
 // the graph's weight handles. The vocab tables never enter a device buffer.
 void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
     std::unordered_set<Tensor> prefill;
-    const char *opt = std::getenv("BASAL_EDGE_AMX_BF16");
-    if (!gpu && opt && std::strcmp(opt, "1") == 0) {
+    const char *opt = std::getenv("BASAL_EDGE_PREFILL");
+    if (!gpu && opt && *opt && std::strcmp(opt, "ggml") != 0) {
+        if (std::strcmp(opt, "amx-bf16") != 0)
+            throw std::invalid_argument(std::string("unknown BASAL_EDGE_PREFILL: ") + opt);
         if (pool.isa != "AMX_INT8" || !Bf16::available())
-            throw std::runtime_error("BASAL_EDGE_AMX_BF16 requires a usable AMX-BF16 CPU backend");
+            throw std::runtime_error("amx-bf16 requires a usable AMX-BF16 CPU backend");
         bf16 = std::make_unique<Bf16>();
+        packed += " AMX_BF16";
         prefill.insert(projection);
         for (int i = 0; i <= last_kv; ++i) {
             auto &l = layers[i];
@@ -152,7 +184,6 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
             if (i < last_kv)
                 prefill.insert({l.q, l.output, l.gate, l.up, l.down, l.inp_gate, l.proj});
         }
-        packed += " AMX_BF16";
     }
     std::map<ggml_backend_buffer_type_t, std::vector<Tensor>> groups;
     for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {

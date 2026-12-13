@@ -16,7 +16,12 @@
 #include <thread>
 #include <vector>
 
-#ifdef GGML_BACKEND_DL
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(GGML_BACKEND_DL)
 #include <dlfcn.h>
 #endif
 #ifdef __APPLE__
@@ -36,24 +41,42 @@ void load_backends() {
         const std::string_view isa = env && *env ? env : "auto";
 #ifdef GGML_BACKEND_DL
         // The executable may be a Python interpreter. Look next to libbasal_edge.
+#ifdef _WIN32
+        HMODULE module = nullptr;
+        const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if (!GetModuleHandleExW(flags, reinterpret_cast<LPCWSTR>(&once), &module)) {
+            throw std::runtime_error("cannot locate the edge runtime library");
+        }
+        std::wstring path(32768, L'\0');
+        const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+        if (!length || length >= path.size()) throw std::runtime_error("cannot read the edge runtime library path");
+        path.resize(length);
+        const auto dir = fs::path(path).parent_path();
+        const auto backend = [&](const std::string &name) { return dir / ("ggml-" + name + ".dll"); };
+#else
         Dl_info info{};
         if (!dladdr(&once, &info) || !info.dli_fname) {
             throw std::runtime_error("cannot locate the edge runtime library");
         }
         const auto dir = fs::canonical(info.dli_fname).parent_path();
+        const auto backend = [&](const std::string &name) { return dir / ("libggml-" + name + ".so"); };
+#endif
         if (isa == "auto") {
-            ggml_backend_load_all_from_path(dir.c_str());
+            const auto utf8 = dir.u8string();
+            ggml_backend_load_all_from_path(reinterpret_cast<const char *>(utf8.c_str()));
         } else {
             // ggml_backend_load also checks the variant's CPU feature score.
             const char *tag = isa == "avx2" ? "haswell" :
                                isa == "avx-vnni" ? "alderlake" :
                                isa == "avx512-vnni" ? "cascadelake" :
                                isa == "amx-int8" ? "sapphirerapids" : nullptr;
-            if (!tag || !ggml_backend_load((dir / (std::string("libggml-cpu-") + tag + ".so")).c_str())) {
+            // The individual-file loader takes a native narrow path, unlike load_all_from_path (UTF-8).
+            if (!tag || !ggml_backend_load(backend(std::string("cpu-") + tag).string().c_str())) {
                 throw std::runtime_error("unavailable BASAL_EDGE_CPU_ISA: " + std::string(isa));
             }
-            for (auto name : {"libggml-cuda.so", "libggml-vulkan.so", "libggml-metal.so"}) {
-                if (fs::exists(dir / name)) ggml_backend_load((dir / name).c_str());
+            for (auto name : {"cuda", "vulkan", "metal"}) {
+                auto file = backend(name);
+                if (fs::exists(file)) ggml_backend_load(file.string().c_str());
             }
         }
 #else
@@ -121,6 +144,23 @@ std::vector<int> placement(int requested) {
     if (requested) cpus.insert(cpus.end(), siblings.begin(), siblings.end());
     return cpus;
 }
+#elif defined(_WIN32)
+// One variable-sized record per physical core, including all processor groups.
+int physical_cores(int fallback) {
+    DWORD bytes = 0;
+    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &bytes);
+    if (!bytes) return fallback;
+    std::vector<unsigned char> data(bytes);
+    using Record = PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX;
+    if (!GetLogicalProcessorInformationEx(RelationProcessorCore, reinterpret_cast<Record>(data.data()), &bytes)) {
+        return fallback;
+    }
+    int count = 0;
+    for (DWORD pos = 0; pos < bytes; ++count) {
+        pos += reinterpret_cast<Record>(data.data() + pos)->Size;
+    }
+    return count ? count : fallback;
+}
 #endif
 
 } // namespace
@@ -151,6 +191,8 @@ void CpuPool::attach(ggml_backend_t cpu, int requested_threads) {
         size_t size = sizeof(available);
         sysctlbyname("hw.physicalcpu", &available, &size, nullptr, 0);
     }
+#elif defined(_WIN32)
+    if (!requested_threads) available = physical_cores(available);
 #endif
     threads = std::min(requested_threads ? requested_threads : GGML_MAX_N_THREADS, available);
     auto params = ggml_threadpool_params_default(threads);

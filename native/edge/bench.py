@@ -13,8 +13,8 @@ import ctypes as C
 import json
 import math
 import os
+import platform
 import random
-import resource
 import statistics
 import sys
 import time
@@ -25,6 +25,25 @@ from pathlib import Path
 class Params(C.Structure):
     _fields_ = [("device", C.c_char_p), ("n_threads", C.c_int), ("gpu_budget_mb", C.c_int64),
                 ("host_tables", C.c_int), ("max_batch_tokens", C.c_int)]
+
+
+def peak_rss_mib():
+    if sys.platform != "win32":
+        import resource
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
+
+    class ProcessMemoryCounters(C.Structure):
+        _fields_ = [("cb", C.c_uint32), ("PageFaultCount", C.c_uint32), ("PeakWorkingSetSize", C.c_size_t),
+                    ("other_counters", C.c_size_t * 7)]
+
+    kernel = C.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = C.c_void_p
+    kernel.K32GetProcessMemoryInfo.argtypes = [C.c_void_p, C.POINTER(ProcessMemoryCounters), C.c_uint32]
+    counters = ProcessMemoryCounters()
+    counters.cb = C.sizeof(counters)
+    if not kernel.K32GetProcessMemoryInfo(kernel.GetCurrentProcess(), C.byref(counters), counters.cb):
+        raise C.WinError(C.get_last_error())
+    return counters.PeakWorkingSetSize / 2**20
 
 
 @contextmanager
@@ -110,13 +129,12 @@ def measure(args, desc, vocab, prepare, length, batch):
         if i >= args.warmup:
             times.append(elapsed)
     seconds = statistics.median(times)
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
-    print(json.dumps(dict(model=args.model.absolute().name, backend=desc, arch=os.uname().machine,
+    print(json.dumps(dict(model=args.model.absolute().name, backend=desc, arch=platform.machine(),
                           threads=args.threads, two_way=not args.one_way, gpu_budget_mb=args.gpu_budget_mb,
                           length=length, batch=batch, chunks=len(runs), max_batch_tokens=args.max_batch_tokens,
                           warmup=args.warmup, reps=args.reps, median_batch_ms=round(seconds * 1000, 3),
                           ms_per_decision=round(seconds * 1000 / batch, 3), decisions_s=round(batch / seconds, 3),
-                          tokens_s=round(batch * length / seconds, 2), peak_rss_mib=round(peak, 1))), flush=True)
+                          tokens_s=round(batch * length / seconds, 2), peak_rss_mib=round(peak_rss_mib(), 1))), flush=True)
 
 
 def main():
