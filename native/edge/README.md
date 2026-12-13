@@ -1,0 +1,54 @@
+# Gemma 4 decision runtime
+
+The runtime reads nano (E2B) and mini (E4B) GGUF files using the ggml revision pinned in [CMakeLists.txt](CMakeLists.txt). It computes one final hidden row per prompt. It keeps no KV cache across calls.
+
+## Build and stage
+
+Use CMake 3.24+, a C++17 compiler and a fresh build directory per target. Run from the repository root. Add the target flags below to the configure command.
+
+```sh
+cmake -S native/edge -B build/edge -DCMAKE_BUILD_TYPE=Release
+cmake --build build/edge --config Release --parallel 4
+cmake --install build/edge --config Release --prefix build/edge-stage
+```
+
+| Wheel target | Additional CMake flags | Files to keep together under the staging prefix |
+| --- | --- | --- |
+| Linux x86_64 CPU + Vulkan | `-DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON` | `lib/libbasal_edge.so`, `lib/libggml*.so*` including the CPU and Vulkan modules |
+| Windows x86_64 CPU + Vulkan | `-G "Visual Studio 17 2022" -A x64 -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON` | `bin/basal_edge.dll`, `bin/ggml*.dll` |
+| macOS arm64 CPU + Metal | `-DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON` | `lib/libbasal_edge.dylib` |
+| Linux x86_64 CUDA | `-DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_CUDA=ON` | Same as Linux, with the CUDA module |
+
+Vulkan needs the SDK with `glslc` and SPIRV-Headers. CUDA needs a compatible toolkit and driver. The H100 test used CUDA 12.9 and `-DCMAKE_CUDA_ARCHITECTURES=90`. Leave architectures at the pinned ggml defaults for a general CUDA build. Omit GPU flags for CPU only. For a single CPU library, set `GGML_CPU_ALL_VARIANTS`, `GGML_BACKEND_DL` and `BUILD_SHARED_LIBS` to `OFF`. For offline builds use `-DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP=/path/to/llama.cpp` at revision `5e2a182d83913362371493031fe8f3a0c3aa1d82`.
+
+Include the ggml license from [NOTICE](../../NOTICE). Preserve Linux SONAME filenames when packaging. Dynamic builds find modules beside the runtime, including when loaded by Python. The Linux install uses `$ORIGIN`.
+
+## ABI v1
+
+See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`, inspect dimensions and the selected backend with `basal_edge_info`, and serialize calls on each handle. Keep the GGUF unchanged until `basal_edge_free`.
+
+- `basal_edge_forward` takes consecutive unpadded int32 token IDs, one positive length and one uint8 direction per prompt. Supply space for `n * hidden` fp32 values. A direction of 1 enables bidirectional global attention up to 4,096 tokens. A direction of 0 keeps global attention causal up to 8,192. Sliding layers always use their causal window.
+- `max_batch_tokens` limits the sum of input lengths and defaults to 4,096. Compatible short CPU prompts can share a graph. Other requests, including AMX and GPU batches, run prompt by prompt to preserve standalone arithmetic. Each prompt produces all keys and values through the final KV-producing layer, then only its readout row continues.
+- `basal_edge_head_rows` returns the requested unscaled fp32 code vectors. The caller computes option dot products, logit softcap and probabilities. Check return codes and the error buffer on load and forward.
+
+## Devices and memory
+
+`auto` tries an available GPU then CPU. Explicit `cpu`, `metal`, `vulkan` and `cuda` require that backend. CPU thread count 0 selects physical cores. The Linux pool honors process affinity and prefers one NUMA node. Set `BASAL_EDGE_CPU_ISA` before the first load to test an installed variant (`avx2`, `avx-vnni`, `avx512-vnni`, `amx-int8`). The default is automatic. Set `BASAL_EDGE_REPACK=0` to disable ggml CPU repacking.
+
+On Linux x86_64 with AMX support, `BASAL_EDGE_PREFILL=amx-bf16` packs eligible F16 or Q8_0 matrices once at load, uses BF16 products with fp32 accumulation and retains ggml for short inputs and readout rows. Use the F16 file for the high-precision path. The default `ggml` uses the selected backend's kernels. MSVC builds omit AMX.
+
+Token, per-layer and head tables stay memory-mapped on the host for both values of `host_tables`. Only gathered rows transfer. GPU load checks transformer weights, the graph arena at the largest supported prompt within capacity, and a reserve of 896 MiB for CUDA or 384 MiB otherwise. The limit is the smaller of reported free memory and a nonzero `gpu_budget_mb` in MiB. An oversized plan fails at load. The driver can allocate additional memory outside the plan. Larger capacities can increase the plan. On an H100 at capacity 4,096, nano F16 and mini Q8_0 fit a 6,144 MiB budget. Mini F16 exceeded 8,192 MiB.
+
+## Check and measure
+
+The synthetic test needs NumPy and `gguf>=0.19`. It compares against an independent full-row reference and checks exact packed and reversed results. Change the library path and `--device` for other targets.
+
+```sh
+lib=build/edge-stage/lib/libbasal_edge.so
+python native/edge/tests/test_forward.py "$lib" --device cpu
+python native/edge/bench.py model.gguf --lib "$lib" --threads 8 --batch-sizes 1 --warmup 1 --reps 3
+python native/edge/tests/parity_dump.py public-reference model.gguf --lib "$lib" --out candidate
+python tools/edge/compare.py public-reference candidate --gate runtime
+```
+
+The parity commands use the separate quality tools and a public reference dump. Benchmark JSON reports warm median latency, throughput and process peak RSS. Measure device memory separately.
