@@ -1,0 +1,237 @@
+"""Exercise ABI v1 on tiny synthetic Gemma 4 files. Run with the path to the built library.
+
+Requires NumPy and gguf >= 0.19. The reference computes every row of each prompt
+separately in fp32, including the layers that reuse earlier keys and values.
+"""
+import argparse
+import ctypes as C
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+HIDDEN, VOCAB, PLE = 128, 64, 32
+HEADS, KV, WINDOW = 4, 2, 8
+SLIDING = [True, False] * 3
+LAYERS, SHARED = len(SLIDING), 2
+FF = [256] * (LAYERS - SHARED) + [512] * SHARED
+EPS = 1e-6
+
+
+def fixture(path, dtype):
+    import gguf
+
+    writer = gguf.GGUFWriter(str(path), arch="gemma4")
+    writer.add_context_length(4096)
+    writer.add_embedding_length(HIDDEN)
+    writer.add_block_count(LAYERS)
+    writer.add_head_count(HEADS)
+    writer.add_head_count_kv(KV)
+    writer.add_feed_forward_length(FF)
+    writer.add_embedding_length_per_layer_input(PLE)
+    writer.add_layer_norm_rms_eps(EPS)
+    writer.add_sliding_window(WINDOW)
+    writer.add_sliding_window_pattern(SLIDING)
+    writer.add_shared_kv_layers(SHARED)
+    writer.add_key_length(128)
+    writer.add_value_length(128)
+    writer.add_key_length_swa(64)
+    writer.add_value_length_swa(64)
+    writer.add_rope_dimension_count(128)
+    writer.add_rope_dimension_count_swa(64)
+    writer.add_rope_freq_base(1e6)
+    writer.add_rope_freq_base_swa(1e4)
+    rng = np.random.default_rng(42)
+    weights = {}
+
+    def matrix(name, rows, cols, scale=None):
+        x = rng.normal(0, scale or cols ** -0.5, (rows, cols)).astype(np.float32)
+        raw = gguf.quantize(x, dtype)
+        writer.add_tensor(name + ".weight", raw, raw_dtype=dtype)
+        weights[name] = gguf.dequantize(raw, dtype)
+
+    def gain(name, size, scale=1.0):
+        weights[name] = rng.uniform(0.8 * scale, 1.2 * scale, size).astype(np.float32)
+        writer.add_tensor(name + ".weight", weights[name])
+
+    # Proportional RoPE rotates only the first quarter of each half of a global head.
+    writer.add_tensor("rope_freqs.weight", np.array([1.0] * 16 + [1e30] * 48, np.float32))
+    matrix("token_embd", VOCAB, HIDDEN)
+    matrix("per_layer_token_embd", VOCAB, PLE * LAYERS, PLE ** -0.5)
+    matrix("per_layer_model_proj", PLE * LAYERS, HIDDEN)
+    gain("per_layer_proj_norm", PLE)
+    gain("output_norm", HIDDEN)
+    for i, sliding in enumerate(SLIDING):
+        p = f"blk.{i}."
+        d = 64 if sliding else 128
+        gain(p + "attn_norm", HIDDEN)
+        matrix(p + "attn_q", HEADS * d, HIDDEN)
+        gain(p + "attn_q_norm", d, 0.45)
+        if i < LAYERS - SHARED:
+            matrix(p + "attn_k", KV * d, HIDDEN)
+            matrix(p + "attn_v", KV * d, HIDDEN)
+            gain(p + "attn_k_norm", d, 0.45)
+        matrix(p + "attn_output", HIDDEN, HEADS * d)
+        gain(p + "post_attention_norm", HIDDEN, 0.4)
+        gain(p + "ffn_norm", HIDDEN)
+        matrix(p + "ffn_gate", FF[i], HIDDEN)
+        matrix(p + "ffn_up", FF[i], HIDDEN)
+        matrix(p + "ffn_down", HIDDEN, FF[i])
+        gain(p + "post_ffw_norm", HIDDEN, 0.4)
+        matrix(p + "inp_gate", PLE, HIDDEN)
+        matrix(p + "proj", HIDDEN, PLE)
+        gain(p + "post_norm", HIDDEN, 0.4)
+        gain(p + "layer_output_scale", 1)
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return weights
+
+
+def rms(x, weight=1.0):
+    return x / np.sqrt((x * x).mean(axis=-1, keepdims=True) + EPS) * weight
+
+
+def gelu(x):
+    return x * 0.5 * (1 + np.tanh(0.79788456 * (x + 0.044715 * x**3)))
+
+
+def linear(x, weight):
+    return np.einsum("ni,oi->no", x, weight)
+
+
+def rotate(x, sliding):
+    n, _, d = x.shape
+    freq = (1e4 if sliding else 1e6) ** (-np.arange(0, d, 2, dtype=np.float32) / d)
+    if not sliding:
+        freq[d // 8:] = 0
+    angle = np.arange(n, dtype=np.float32)[:, None, None] * freq
+    a, b = np.split(x, 2, axis=-1)
+    return x * np.tile(np.cos(angle), 2) + np.concatenate((-b, a), -1) * np.tile(np.sin(angle), 2)
+
+
+def reference(w, ids, two_way):
+    n = len(ids)
+    h = w["token_embd"][ids] * HIDDEN**0.5
+    projection = (linear(h, w["per_layer_model_proj"]) * HIDDEN**-0.5).reshape(n, LAYERS, PLE)
+    table = w["per_layer_token_embd"][ids].reshape(n, LAYERS, PLE) * PLE**0.5
+    inputs = (rms(projection, w["per_layer_proj_norm"]) + table) * 2**-0.5
+    positions = np.arange(n)
+    offset = positions[:, None] - positions
+    saved = {}
+    for i, sliding in enumerate(SLIDING):
+        get = lambda name: w[f"blk.{i}.{name}"]
+        x = rms(h, get("attn_norm"))
+        q = rotate(rms(linear(x, get("attn_q")).reshape(n, HEADS, -1), get("attn_q_norm")), sliding)
+        if i < LAYERS - SHARED:
+            k = rotate(rms(linear(x, get("attn_k")).reshape(n, KV, -1), get("attn_k_norm")), sliding)
+            v = rms(linear(x, get("attn_v")).reshape(n, KV, -1))
+            saved[sliding] = (k.repeat(HEADS // KV, 1), v.repeat(HEADS // KV, 1))
+        k, v = saved[sliding]
+        scores = np.einsum("qhd,khd->hqk", q, k)
+        if sliding:
+            scores[:, (offset < 0) | (offset >= WINDOW)] = -np.inf
+        elif not two_way:
+            scores[:, offset < 0] = -np.inf
+        prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
+        prob /= prob.sum(axis=-1, keepdims=True)
+        attn = np.einsum("hqk,khd->qhd", prob, v).reshape(n, -1)
+        h += rms(linear(attn, get("attn_output")), get("post_attention_norm"))
+        x = rms(h, get("ffn_norm"))
+        ffn = gelu(linear(x, get("ffn_gate"))) * linear(x, get("ffn_up"))
+        h += rms(linear(ffn, get("ffn_down")), get("post_ffw_norm"))
+        gate = gelu(linear(h, get("inp_gate"))) * inputs[:, i]
+        h += rms(linear(gate, get("proj")), get("post_norm"))
+        h *= get("layer_output_scale")
+    return rms(h[-1], w["output_norm"])
+
+
+class Params(C.Structure):
+    _fields_ = [("device", C.c_char_p), ("n_threads", C.c_int), ("gpu_budget_mb", C.c_int64),
+                ("host_tables", C.c_int), ("max_batch_tokens", C.c_int)]
+
+
+def bind(path):
+    lib = C.CDLL(str(path.resolve()))
+    model, integer, string, size = C.c_void_p, C.c_int, C.c_char_p, C.c_size_t
+    array = lambda dtype: np.ctypeslib.ndpointer(dtype, flags="C_CONTIGUOUS")
+    ids, flags, out = array(np.int32), array(np.uint8), array(np.float32)
+    lib.basal_edge_abi_version.argtypes = []
+    assert lib.basal_edge_abi_version() == 1
+    lib.basal_edge_load.argtypes = [string, C.POINTER(Params), string, size]
+    lib.basal_edge_load.restype = model
+    lib.basal_edge_info.argtypes = [model] + [C.POINTER(integer)] * 3 + [string, size]
+    lib.basal_edge_forward.argtypes = [model, ids, ids, flags, integer, out, string, size]
+    lib.basal_edge_head_rows.argtypes = [model, ids, integer, out]
+    lib.basal_edge_free.argtypes = [model]
+    lib.basal_edge_free.restype = None
+    return lib
+
+
+def check(lib, path, dtype, device):
+    w = fixture(path, dtype)
+    params = Params(device.encode(), 2, 0, 1, 64)
+    err = C.create_string_buffer(512)
+    model = lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+    assert model, err.value
+    try:
+        dims = [C.c_int() for _ in range(3)]
+        desc = C.create_string_buffer(512)
+        assert lib.basal_edge_info(model, *map(C.byref, dims), desc, len(desc)) == 0
+        assert [x.value for x in dims] == [HIDDEN, LAYERS, VOCAB] and desc.value
+        ids = np.array([VOCAB - 1, 0, 3, 0], np.int32)
+        out = np.empty((len(ids), HIDDEN), np.float32)
+        assert lib.basal_edge_head_rows(model, ids, len(ids), out) == 0
+        np.testing.assert_allclose(out, w["token_embd"][ids], atol=1e-6)
+        ids[-1] = VOCAB
+        assert lib.basal_edge_head_rows(model, ids, len(ids), out) != 0
+
+        def forward(prompts, modes, invalid=False):
+            flat = np.array([token for prompt in prompts for token in prompt], np.int32)
+            lens = np.array(list(map(len, prompts)), np.int32)
+            result = np.full((len(prompts), HIDDEN), np.nan, np.float32)
+            err.value = b""
+            status = lib.basal_edge_forward(model, flat, lens, np.array(modes, np.uint8), len(prompts),
+                                            result, err, len(err))
+            if invalid:
+                assert status != 0 and err.value
+            else:
+                assert status == 0, err.value
+                assert np.isfinite(result).all()
+                return result
+
+        for bad in ([], [-1], [VOCAB], [0] * 65):
+            forward([bad], [1], invalid=True)
+
+        # A nonuniform pack, including identical tokens read in opposite directions.
+        # Reordering keeps the graph shape but changes positions, masks and readouts.
+        long = list(range(17))
+        prompts = [long, [63], list(range(WINDOW)), list(range(WINDOW + 1)), long]
+        modes = [1, 1, 0, 1, 0]
+        ref = np.stack([reference(w, p, m) for p, m in zip(prompts, modes)])
+        assert np.linalg.norm(ref[0] - ref[-1]) > 0.5
+        results = [forward(prompts, modes), forward(prompts[::-1], modes[::-1])[::-1],
+                   np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])]
+        norms = np.linalg.norm(results, axis=-1)
+        expected = np.linalg.norm(ref, axis=-1)
+        np.testing.assert_allclose(norms / expected, 1, atol=0.01)
+        cos = np.sum(results * ref, axis=-1) / (norms * expected)
+        print(f"{dtype.name} ({desc.value.decode()}) min cosine {np.min(cos):.8f}")
+        # Q8_0 matmuls can quantize activations too. The fp32 oracle only dequantizes weights.
+        assert np.min(cos) >= (0.9999 if dtype.name == "F16" else 0.998), cos
+    finally:
+        lib.basal_edge_free(model)
+
+
+if __name__ == "__main__":
+    from gguf import GGMLQuantizationType as Type
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("library", type=Path)
+    parser.add_argument("--device", default="cpu")
+    args = parser.parse_args()
+    with TemporaryDirectory() as directory:
+        for kind in (Type.F16, Type.Q8_0):
+            check(bind(args.library), Path(directory) / (kind.name + ".gguf"), kind, args.device)
