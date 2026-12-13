@@ -3039,6 +3039,8 @@ def serve_options(a):
         raise SystemExit("--media on needs --mode eager or vllm (the media paths of basal-omni)")
     if getattr(a, "ple_offload", "off") == "on" and kind != "eager":
         raise SystemExit("--ple-offload on needs --mode eager")
+    if getattr(a, "table_offload", "off") == "on" and kind not in ("eager", "graph"):
+        raise SystemExit("--table-offload on needs --mode eager, fast, fast-nocompile, fp8 or int8")
     if getattr(a, "eager_attn", "math") != "math" and kind != "eager":
         raise SystemExit("--eager-attn needs --mode eager (the CUDA graph engine takes --attn)")
     return kind, quant, comp
@@ -3316,6 +3318,7 @@ class Server:
             self.backend = EagerBackend(md, a.dtype, device=a.device, media=getattr(a, "media", "off") == "on",
                                         forward=getattr(a, "eager_forward", None),
                                         ple_offload=getattr(a, "ple_offload", "off") == "on",
+                                        table_offload=getattr(a, "table_offload", "off"),
                                         attn=getattr(a, "eager_attn", "math"), adapter=self.adapter, **vl_kw)
         elif kind == "exit":
             self.backend = ExitGraphBackend(md, a.dtype, quant, compile=comp, heads_dir=a.exit_heads,
@@ -3374,6 +3377,8 @@ class Server:
                                         **({"fp8_experimental": True} if self.fp8_experimental else {}),
                                         **({"llama_graph": getattr(a, "llama_graph", "off")}
                                            if getattr(a, "llama_graph", "off") != "off" else {}),
+                                        **({"table_offload": getattr(a, "table_offload", "off")}
+                                           if getattr(a, "table_offload", "off") != "off" else {}),
                                         **vl_kw)
             if getattr(a, "state_cache_lock", "off") == "on":  # before lane() copies the backend
                 self.backend.state_cache_lock = True
@@ -5581,6 +5586,10 @@ def add_engine_args(ap):
                          "host memory and copy only the rows of each forward's tokens (E4B: 5.6 GB less GPU memory). "
                          "On MPS with torch before 2.14.1 it stays there without it (--mode eager and mps): MPS there "
                          "reads its rows from element 2**31 on as zeros")
+    ap.add_argument("--table-offload", dest="table_offload", choices=["off", "on", "auto"], default="off",
+                    help="Gemma 4 E2B / E4B (basal-omni nano / mini) on 6-8 GB CUDA GPUs: keep PLE, token embeddings "
+                         "and the output head in pinned host memory (only option-code rows on GPU) and use a compact "
+                         "graph grid in --mode fast / fp8 / int8 (auto enables on CUDA GPUs with <= 10 GiB VRAM)")
     ap.add_argument("--mlx-packed", dest="mlx_packed", action="store_true",
                     help="--mode mlx, opt-in: a group of a Llama model (basal-1.x, 2.x; static RoPE) whose state and "
                          "option orders fit in 512 tokens runs as one packed forward (explicit positions, block mask) "

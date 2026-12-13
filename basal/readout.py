@@ -102,10 +102,12 @@ class CodeReadout:
         self.head, self.softcap = head, softcap
         self.logit_scale, self.logits_scaling = logit_scale, logits_scaling
         self.cache = {} if cache is None else cache
-        self.to_dev = to_dev or (lambda x: x.to(head.weight.device))
+        self.to_dev = to_dev or (
+            (lambda x: x.to(head.device)) if hasattr(head, "select_rows") else (lambda x: x.to(head.weight.device))
+        )
 
     def cache_key(self, codes):
-        device = self.head.weight.device
+        device = self.head.device if hasattr(self.head, "select_rows") else self.head.weight.device
         if device.type == "cuda":
             # Rows produced on another stream can still be in flight. The LRU budget spans all streams.
             return (torch.cuda.current_stream(device).cuda_stream, codes)
@@ -115,6 +117,8 @@ class CodeReadout:
         key = tuple(sorted({i for ids in lids for i in ids}))
 
         def make():
+            if hasattr(self.head, "select_rows"):
+                return self.head.select_rows(key, self.to_dev)
             sel = self.to_dev(torch.tensor(key))
             b = self.head.bias.index_select(0, sel).float() if getattr(self.head, "bias", None) is not None else None
             return self.head.weight.index_select(0, sel).float(), b
@@ -153,6 +157,8 @@ class CodeReadout:
             key = tuple(ids)
 
             def make(key=key):
+                if hasattr(self.head, "select_rows"):
+                    return self.head.select_rows(key, self.to_dev)
                 sel = self.to_dev(torch.tensor(key))
                 bias = self.head.bias.index_select(0, sel).float() if getattr(self.head, "bias", None) is not None else None
                 return self.head.weight.index_select(0, sel).float(), bias

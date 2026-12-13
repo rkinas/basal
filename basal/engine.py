@@ -304,7 +304,7 @@ class EagerBackend(Capable):
 
     def __init__(self, model_dir, dtype="bfloat16", device=None, media=False, forward=None, ple_offload=False,
                  attn="math", adapter=None, varloop_passes=None, varloop_exit_tau=None, varloop_contrast_omega=None,
-                 varloop_auto="auto"):
+                 varloop_auto="auto", table_offload="off", quant=None):
         why = modelopt_refused(model_dir, self.KIND)  # (eager, and mps through MPSBackend: transformers' loader)
         if why:
             raise ValueError(f"{model_dir}: {why}")
@@ -345,7 +345,21 @@ class EagerBackend(Capable):
         self.lock, self.media_lock = threading.Lock(), threading.Lock()
         self.model = cls.from_pretrained(model_dir, dtype=getattr(torch, dtype))
         self.adapter_modules = adapter_module.merge_torch(self.model, adapter) if adapter else 0  # --adapter
-        if ple_offload:  # --ple-offload on (Gemma 4 E2B / E4B): the per-layer embedding table stays in host memory
+        use_table_offload = resolve_table_offload(table_offload, model_dir, dev)
+        if use_table_offload:
+            from .gemma4 import is_gemma4, offload_tables
+            if not is_gemma4(self.model):
+                raise Refused("--table-offload on: basal-omni (Gemma 4) models only")
+            if not media:
+                # text-only edge serving: drop unused vision/audio towers before moving to GPU (~0.9-1.0 GiB on E2B/E4B)
+                for name in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
+                    if getattr(self.model.model, name, None) is not None:
+                        setattr(self.model.model, name, None)
+            offload_tables(self.model, dev)
+            vram = effective_vram_bytes(dev)
+            if vram is not None and vram <= SMALL_GPU_VRAM_BYTES:
+                self.MAX_BATCH_TOKENS = 4096
+        elif ple_offload:  # --ple-offload on (Gemma 4 E2B / E4B): the per-layer embedding table stays in host memory
             from .gemma4 import offload_ple
             if not offload_ple(self.model):
                 raise Refused("--ple-offload on: the model has no per-layer embeddings (Gemma 4 E2B / E4B)")
@@ -355,7 +369,40 @@ class EagerBackend(Capable):
             # (Gemma 4 E2B / E4B on MPS: their per-layer embedding table, which MPS would read in part as zeros)
             print(f"basal: the per-layer embedding table ({held / 2 ** 30:.1f} GiB) stays in host memory: MPS in torch "
                   f"{torch.__version__} reads its rows from element 2**31 on as zeros", flush=True)
-        self.model = self.model.to(dev).eval()
+        if quant in ("fp8", "int8", "int8_w8a16") and torch.device(dev).type == "cuda":
+            from . import gemma4_graph
+            from .gemma4 import is_gemma4, text_model
+            if not is_gemma4(self.model):
+                raise Refused(f"--mode eager quant={quant!r}: basal-omni (Gemma 4) only")
+            lm = text_model(self.model)
+            gemma4_graph.move_except(self.model, dev, lm.layers)
+            if quant == "int8_w8a16":
+                from .int8block import Int8W8A16Linear as QLin, fits, int8_refused, w8a16_build
+                if why := int8_refused():
+                    raise ValueError(why)
+                if torch.cuda.get_device_capability(dev) >= (8, 0):
+                    w8a16_build()
+            elif quant == "int8":
+                from .int8block import Int8BlockLinear as QLin, build, fits, int8_refused
+                if why := int8_refused():
+                    raise ValueError(why)
+                if torch.cuda.get_device_capability(dev) >= (8, 0):
+                    build()
+            else:
+                from .fp8block import BlockFP8Linear as QLin, fits, sm90
+                sm90(dev)
+            for layer in lm.layers:
+                layer.to(dev)
+                a, m = layer.self_attn, layer.mlp
+                for mod, nm in ((a, "q_proj"), (a, "k_proj"), (a, "v_proj"), (a, "o_proj"),
+                                (m, "gate_proj"), (m, "up_proj"), (m, "down_proj")):
+                    lin = getattr(mod, nm, None)
+                    if isinstance(lin, torch.nn.Linear) and fits(lin):
+                        setattr(mod, nm, QLin.of(lin))
+                torch.cuda.empty_cache()
+            self.model = self.model.eval()
+        else:
+            self.model = self.model.to(dev).eval()
         if torch.device(dev).type == "cuda":
             # no cuDNN attention for any model (the graph engine never uses it either): it builds an execution plan for
             # every new prompt length (H100, torch 2.11: 573 ms for a new length, 20 ms for a repeated one), so
@@ -1177,7 +1224,7 @@ def quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma4, fp8_c
     ok_arch = gemma4 or llama_graph == "on"
     if quant_load == "cpu" and (fp8_checkpoint or not ok_arch or not (
             quant == "fp8" and fp8_scaling == "block" or quant == "nvfp4" and nvfp4_amax is not None and gemma4
-            or quant == "int8")):
+            or quant in ("int8", "int8_w8a16"))):
         return ("--quant-load cpu: basal-omni (Gemma 4) in --mode fp8 (block scaling), int8 or nvfp4 with "
                 "--nvfp4-amax, or --llama-graph on in --mode fp8 (block scaling) or int8, from its bf16 weights")
     return None
@@ -1281,9 +1328,40 @@ def v6v7_serving_policy(v6v7_op, shared, two_way, has_pb, prefix, state_cache_gb
 # calibration: ultra (31B) in all three (NVFP4 by a narrow margin, 2.4% of top answers change; int8 0.6%); max (12B)
 # failed NVFP4 and int8 (int8: 1.13% errors among the answers accepted at the 1% target)
 OMNI_QUANT_SHAPES = {(5376, 60): "basal-omni ultra (31B)"}
+OMNI_EDGE_QUANT_SHAPES = {(2560, 42): "basal-omni mini (E4B)"}
+SMALL_GPU_VRAM_BYTES = 10 * (1 << 30)  # <= 10 GiB (6-8 GB cards) triggers auto table-offload & compact graph plan
 
 
-def omni_quant_refused(model_dir, quant, nvfp4_amax=None):
+def effective_vram_bytes(dev=None):
+    """Total usable VRAM on a CUDA device, respecting torch.cuda.set_per_process_memory_fraction (None off CUDA)."""
+    if not torch.cuda.is_available():
+        return None
+    d = torch.device(dev) if dev is not None else torch.device("cuda", torch.cuda.current_device())
+    if d.type != "cuda":
+        return None
+    idx = d.index if d.index is not None else torch.cuda.current_device()
+    total = torch.cuda.get_device_properties(idx).total_memory
+    frac = (torch.cuda.get_per_process_memory_fraction(idx)
+            if hasattr(torch.cuda, "get_per_process_memory_fraction") else 1.0)
+    return int(total * frac)
+
+
+def resolve_table_offload(spec, model_dir, dev=None):
+    """Resolve table_offload ('off'|'on'|'auto'|bool) -> bool: offloads PLE, token embeddings, and lm_head to host."""
+    if isinstance(spec, bool):
+        return spec
+    if spec in (None, "off"):
+        return False
+    if spec == "on":
+        return True
+    if spec == "auto":
+        from . import gemma4_graph
+        vram = effective_vram_bytes(dev)
+        return bool(vram is not None and vram <= SMALL_GPU_VRAM_BYTES and gemma4_graph.is_gemma4_dir(model_dir))
+    raise ValueError(f"--table-offload {spec!r}: off, on or auto")
+
+
+def omni_quant_refused(model_dir, quant, nvfp4_amax=None, table_offload=False):
     """None when basal-omni at `model_dir` may be quantised at load time with `quant` (fp8 = block FP8, nvfp4 = NVFP4
     with calibrated input scales), else why not; read from config.json before any weight is loaded."""
     if quant == "nvfp4" and nvfp4_amax is None:
@@ -1296,6 +1374,8 @@ def omni_quant_refused(model_dir, quant, nvfp4_amax=None):
     text = cfg.get("text_config") or cfg
     shape = (text.get("hidden_size"), text.get("num_hidden_layers"))
     if shape in OMNI_QUANT_SHAPES:
+        return None
+    if table_offload and quant in ("fp8", "int8", "int8_w8a16") and shape in OMNI_EDGE_QUANT_SHAPES:
         return None
     return (f"--mode {quant} at load time passed its accuracy gate on {', '.join(OMNI_QUANT_SHAPES.values())} only; "
             f"this model (hidden size {shape[0]}, {shape[1]} layers) is refused. Serve it with --mode fast (bf16) or "
@@ -1980,7 +2060,7 @@ def graph_fp8_refused(model_dir):
 def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="auto", lean=False, tree="dense",
                   state_cache_gb=0, prefix=False, batches="default", readout_layer="off", template="off",
                   gemma_attn="auto", fp8_scaling="auto", fp8_bf16_layers=None, nvfp4_amax=None, quant_load="gpu",
-                  global_attn="flex", state_cache_dir=None, llama_graph="off"):
+                  global_attn="flex", state_cache_dir=None, llama_graph="off", table_offload="off"):
     """Every check of GraphBackend's options that needs no weights, in one pure function (ValueError with the reason;
     only the model's config / basal.json and what this machine runs are read): recurrent models, two-way and
     prefix-bidirectional reading (with --global-attn, --state-cache-dir), the quantisations, --compile-scope layer, --fp8-scaling /
@@ -2024,7 +2104,7 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
         raise ValueError(varloop_nvfp4_refused(model_dir))
     if quant == "nvfp4" and nvfp4_refused():
         raise ValueError(nvfp4_refused())
-    if quant == "int8":
+    if quant in ("int8", "int8_w8a16"):
         from .int8block import int8_refused
         if int8_refused():
             raise ValueError(int8_refused())
@@ -2047,11 +2127,12 @@ def graph_options(model_dir, dtype="bfloat16", quant=None, compile=False, attn="
                          "with --llama-graph on only; leave --fp8-scaling at auto for this one")
     if fp8_bf16_layers is not None and fp8_bf16_layers < 0:
         raise ValueError(f"--fp8-bf16-layers {fp8_bf16_layers}: give 0 or more layers")
-    if gemma and not varloop_m and (fp8_scaling == "block" or quant in ("nvfp4", "int8")):
-        why = omni_quant_refused(model_dir, quant, nvfp4_amax)
+    use_table_offload = resolve_table_offload(table_offload, model_dir)
+    if gemma and not varloop_m and (fp8_scaling == "block" or quant in ("nvfp4", "int8", "int8_w8a16")):
+        why = omni_quant_refused(model_dir, quant, nvfp4_amax, table_offload=use_table_offload)
         if why:
             raise ValueError(why)
-    if quant == "int8" and not gemma and llama_graph != "on" and not varloop_m:
+    if quant in ("int8", "int8_w8a16") and not gemma and llama_graph != "on" and not varloop_m:
         raise ValueError("--mode int8 (block-scaled int8 weights and activations) is for basal-omni (Gemma 4), looped "
                          "models and Llama models with --llama-graph on; serve this one with --mode fast (bf16)")
     why = quant_load_refused(quant_load, quant, fp8_scaling, nvfp4_amax, gemma or varloop_m, ckpt, llama_graph,
@@ -2612,13 +2693,16 @@ class GraphBackend(EagerBackend):
                  nvfp4_amax=None, nvfp4_scope="all", quant_load="gpu", state_cache_bits=16, graph_memory_gb=None,
                  global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
                  state_cache_match="prefix", llama_graph="off", varloop_passes=None, varloop_exit_tau=None,
-                 varloop_contrast_omega=None, varloop_auto="auto"):
+                 varloop_contrast_omega=None, varloop_auto="auto", table_offload="off"):
         if compile:
             persist_compile_cache()  # before anything compiles
         # every option checked before anything is loaded (graph_options); then the process-wide settings
+        self.table_offload = resolve_table_offload(table_offload, model_dir)
+        if self.table_offload and quant in ("fp8", "int8") and quant_load == "gpu":
+            quant_load = "cpu"  # stream decoder layers to GPU one at a time so 6-8 GB cards never hold full bf16
         opt = graph_options(model_dir, dtype, quant, compile, attn, lean, tree, state_cache_gb, prefix, batches,
                             readout_layer, template, gemma_attn, fp8_scaling, fp8_bf16_layers, nvfp4_amax, quant_load,
-                            global_attn, state_cache_dir, llama_graph)
+                            global_attn, state_cache_dir, llama_graph, table_offload=self.table_offload)
         # basal.json "two_way" (a model trained with two-way reading): every prompt is a plain row of its own, read
         # two-way in the global layers where it fits the limits (Gemma4Graph._plain_masks), nothing shared or cached
         # basal.json "prefix_bidir" (prefix-bidirectional reading): a request's state prefix (the server's cut) read
@@ -2681,6 +2765,9 @@ class GraphBackend(EagerBackend):
             # --adapter: merged on the CPU (as basal-fuse-adapter, so the weights are the same), before the projection
             # merge and the torchao quantisation
             self.adapter_modules = adapter_module.merge_torch(self.model, adapter) if adapter else 0
+            if self.table_offload:
+                from .gemma4 import offload_tables
+                offload_tables(self.model, torch.device("cuda", torch.cuda.current_device()))
             if quant_load == "cpu":  # the bf16 weights stay in host memory until _gemma_init moves them, layer by layer
                 self.model = self.model.eval()
             else:
@@ -2960,8 +3047,11 @@ class GraphBackend(EagerBackend):
         torch.cuda.empty_cache()
         block = quant == "fp8" and fp8_scaling == "block"  # --fp8-scaling block: basal/fp8block.py, after merging
         fp4 = quant == "nvfp4" and nvfp4_amax is not None  # basal/nvfp4.py with calibrated input scales (--nvfp4-amax)
-        int8 = quant == "int8"  # basal/int8block.py: fp8block's blocks with int8 values (GPUs without FP8)
-        if quant and not (block or fp4 or int8):  # NVFP4: its vLLM ports failed (15 Oct); torchao FP8 (per-row scales) on 1.1-max failed
+        cfg = self.model.config.get_text_config() if hasattr(self.model.config, "get_text_config") else self.model.config
+        shape = (getattr(cfg, "hidden_size", None), getattr(cfg, "num_hidden_layers", None))
+        int8_w8a16 = quant == "int8_w8a16" or (quant == "int8" and self.table_offload and shape in OMNI_EDGE_QUANT_SHAPES)
+        int8 = quant == "int8" and not int8_w8a16  # basal/int8block.py: W8A8 on ultra; W8A16 on edge mini (6-8 GB GPUs)
+        if quant and not (block or fp4 or int8 or int8_w8a16):  # NVFP4: its vLLM ports failed (15 Oct); torchao FP8 (per-row scales) on 1.1-max failed
             # the port gate (2-10 options at margin >= 0.2: 0.9892, bar 0.9893; 20 Oct). The -FP8 checkpoints run in
             # --mode fast / fp8 as stored
             raise ValueError(f"--mode {quant} quantisation at load time is not available for basal-omni (Gemma 4) "
@@ -2982,10 +3072,14 @@ class GraphBackend(EagerBackend):
         compile = compile and kernels != "math"
         # merged projections: bf16 linears only (an FP8 checkpoint's FP8Linear layers keep theirs); block FP8 quantises
         # the merged weights
+        vram = effective_vram_bytes(self.dev)
+        scores_cap = (1 << 24) if (vram is not None and vram <= SMALL_GPU_VRAM_BYTES) else None
         self.gemma = gemma4_graph.Gemma4Graph(self.model, kernels, compile=compile, merge=merge is True,
-                                              fp8="block" if block else "nvfp4" if fp4 else "int8" if int8 else None,
+                                              fp8=("block" if block else "nvfp4" if fp4 else "int8_w8a16" if int8_w8a16
+                                                   else "int8" if int8 else None),
                                               fp8_bf16_layers=fp8_bf16_layers, nvfp4_amax=nvfp4_amax,
-                                              nvfp4_scope=nvfp4_scope, stream=stream, global_attn=global_attn)
+                                              nvfp4_scope=nvfp4_scope, stream=stream, global_attn=global_attn,
+                                              scores_cap=scores_cap)
         self.softcap, self.merged, self.lean = self.gemma.softcap, self.gemma.merged, None
         self.fwd, self.fwd_sfx = self.gemma.forward, self.gemma.forward_suffix
         self.flex = all(k != "math" for k in self.gemma.kernels.values())
@@ -3135,12 +3229,11 @@ class GraphBackend(EagerBackend):
     def _dtype(self):
         """The dtype of the model body (its token embeddings)."""
         if self.gemma is not None:
-            m = self.gemma.lm
-        elif self.varloop_graph is not None:
+            from .gemma4 import decoder_dtype
+            return decoder_dtype(self.gemma.lm)
+        if self.varloop_graph is not None:
             return self.varloop_graph.dtype  # (VARLOOP_U1_A16_EMBED packs the embedding: it has no weight then)
-        else:
-            m = self.model.model
-        return m.embed_tokens.weight.dtype
+        return self.model.model.embed_tokens.weight.dtype
 
     def _alloc_kv(self):
         """The keys / values buffer that pass 1 writes and pass 2 reads: per layer, room for the largest plain graph
@@ -3152,6 +3245,8 @@ class GraphBackend(EagerBackend):
         if self.gemma is not None:
             self.kv_shapes = list(self.gemma.kv_shapes)
             self._fit_grid()
+            self._fit_small_gpu()
+            self._alloc_host_emb_bufs()
         elif self.varloop_graph is not None:
             self.kv_shapes = list(self.varloop_graph.kv_shapes)
             self._fit_grid()
@@ -3213,6 +3308,42 @@ class GraphBackend(EagerBackend):
             # compact rows hold no keys / values, but their activations and graph pool grow with the row: 31B with
             # compact rows of 12,288 tokens ran out of memory in warm-up (12.5 GB of graph pool, 20 Oct)
             self.COMPACT_LENS = [x for x in self.COMPACT_LENS if x <= self.TOKEN_BUDGET]
+
+    def _fit_small_gpu(self):
+        """Compact graph grid & token budget for 6-8 GB NVIDIA GPUs (Gemma 4 with host-side tables)."""
+        if self.dev.type != "cuda" or self.gemma is None:
+            return
+        vram = effective_vram_bytes(self.dev)
+        if vram is None or vram > SMALL_GPU_VRAM_BYTES:
+            return
+        torch.cuda.empty_cache()
+        free_eff = self._free_memory()
+        # Two-way prompts cap at 4,096 tokens; keep graph count tiny so CUDA graph pool + cuBLAS workspace fit.
+        if free_eff >= int(2.2 * (1 << 30)):
+            self.PLAIN_LENS = [256, 512, 1024, 2048, 4096]
+            self.BATCHES = [1, 2, 4]
+            self.TOKEN_BUDGET = 4096 if free_eff >= int(2.8 * (1 << 30)) else 2048
+        else:
+            self.PLAIN_LENS = [256, 512, 1024, 2048]
+            self.BATCHES = [1]
+            self.TOKEN_BUDGET = 2048
+        self.LENS = [x for x in self.LENS if x <= self.PLAIN_LENS[-1]]
+        self.COMPACT_LENS = [x for x in self.COMPACT_LENS if x <= self.TOKEN_BUDGET]
+
+    def _alloc_host_emb_bufs(self):
+        """Allocate ONE shared static GPU input buffer pair for Gemma 4 host-table CUDA graphs."""
+        self._host_emb_buf = None
+        self._host_ple_buf = None
+        if self.gemma is None or not self.gemma.host_tables:
+            return
+        max_tok = max(b * L for b, L in self.grid(self.PLAIN_LENS))
+        cfg = self.gemma.cfg
+        self._host_emb_buf = torch.empty((max_tok, cfg.hidden_size), dtype=self._dtype, device=self.dev)
+        if self.gemma.ple:
+            self._host_ple_buf = torch.empty(
+                (max_tok, cfg.num_hidden_layers * cfg.hidden_size_per_layer_input),
+                dtype=self._dtype, device=self.dev,
+            )
 
     def _prefix_graph_shapes(self):
         """(rows, branch tokens, root length) of the pass-2 graphs over cached template prefixes (--prefix-cache); Gemma 4:
@@ -3392,7 +3523,9 @@ class GraphBackend(EagerBackend):
         n = self.PLAIN_LENS[-1] + 64
         cfg = self.model.config
         cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg  # Gemma 4: the decoder's settings
-        if getattr(cfg, "max_position_embeddings", 0) >= n + 8:
+        _small_tight = (self.gemma is not None and self.gemma.host_tables
+                        and self.dev.type == "cuda" and (self._free_memory() or 0) < int(1.5 * (1 << 30)))
+        if getattr(cfg, "max_position_embeddings", 0) >= n + 8 and not _small_tight:
             # the longest state run as one forward, from the memory the graphs left: set first, so the long shapes warm
             # up the path a request of their length takes (one forward, not chunks). A lane keeps its backend's: with
             # the memory left after the other lanes' graphs, a long state ran in chunks in one lane, whole in another
@@ -3543,6 +3676,11 @@ class GraphBackend(EagerBackend):
         """Plain causal forward; kv: per-layer (K, V) buffers [rows, kv heads, length, head dim] it fills (pass 1).
         Gemma 4 / LlamaGraph: uncompiled; ro [rows, R]: the readout positions -> [rows, R, D]; twl: two-way rows."""
         if self.gemma is not None:
+            if self.gemma.host_tables:
+                h_cpu, ple_cpu = self.gemma.gather_host_inputs(ids)
+                pre = (h_cpu.to(self.dev, non_blocking=True),
+                       ple_cpu.to(self.dev, non_blocking=True) if ple_cpu is not None else None)
+                return self.gemma.forward(None, kv, ro, compiled=False, twl=twl, pre_emb=pre)
             return self.gemma.forward(ids, kv, ro, compiled=False, twl=twl)
         if self.llama is not None:
             return self.llama.forward(ids, kv, ro, compiled=False, twl=twl, kv_only=kv_only)
@@ -3996,8 +4134,15 @@ class GraphBackend(EagerBackend):
 
     def _free_memory(self):
         """Free GPU memory in bytes as the shape decisions see it (None off CUDA: no budget): with --graph-memory-gb,
-        less what was free beyond it after the weights (_pin_memory)."""
-        return torch.cuda.mem_get_info(self.dev)[0] - self._memory_offset if self.dev.type == "cuda" else None
+        less what was free beyond it after the weights (_pin_memory). Also respects set_per_process_memory_fraction."""
+        if self.dev.type != "cuda":
+            return None
+        phys_free = torch.cuda.mem_get_info(self.dev)[0] - self._memory_offset
+        eff = effective_vram_bytes(self.dev)
+        if eff is not None:
+            cap_free = max(0, eff - torch.cuda.memory_allocated(self.dev))
+            return min(phys_free, cap_free)
+        return phys_free
 
     graph_memory = None  # --graph-memory-gb in bytes: the free GPU memory after the weights the graph shapes are sized
     _memory_offset = 0   # for instead of the measured one; the offset: the measured free memory beyond it (_pin_memory)
@@ -4040,10 +4185,23 @@ class GraphBackend(EagerBackend):
 
     def _graph(self, b, L):
         """Plain graph (b rows, length L): (graph, ids, kv buffers or None, hidden states [b, L, D]); Gemma 4: (graph,
-        ids, kv buffers or None, readout position of every row [b, 1], hidden states there [b, 1, D])."""
+        ids, kv buffers or None, readout position of every row [b, 1], hidden states there [b, 1, D]).
+        When Gemma 4 runs with host-side tables, captures on shared static (h_raw, ple_raw) GPU input views instead
+        of token ids so the host table lookup runs outside the CUDA graph."""
         key = ("p", b, L)
         if key in self.graphs:
             return self.graphs[key]
+        if self.gemma is not None and self.gemma.host_tables:
+            h_in = self._host_emb_buf[: b * L].view(b, L, -1)
+            ple_in = self._host_ple_buf[: b * L].view(b, L, -1) if self._host_ple_buf is not None else None
+            ro = torch.zeros((b, 1), dtype=torch.long, device=self.dev)
+            eng = self.gemma
+            if self.two_way or self.pb:
+                twl = torch.full((b,), -1, dtype=torch.long, device=self.dev)
+                return self._capture(key, lambda h, p, kv, r, w: eng.forward(None, kv, r, twl=w, pre_emb=(h, p)),
+                                     h_in, ple_in, self._kv_views(b, L), ro, twl)
+            return self._capture(key, lambda h, p, kv, r: eng.forward(None, kv, r, pre_emb=(h, p)),
+                                 h_in, ple_in, self._kv_views(b, L), ro)
         ids = torch.full((b, L), self.tok.pad_token_id, dtype=torch.long, device=self.dev)
         if self.gemma is not None or self.llama is not None or self.varloop_graph is not None:
             ro = torch.zeros((b, 1), dtype=torch.long, device=self.dev)
@@ -4349,9 +4507,13 @@ class GraphBackend(EagerBackend):
                 self.one_forward = min(self.one_forward, n - 1)
                 return self._plain_hidden(packs, idx)
         L, b = self._bucket(n, self.PLAIN_LENS), self._bucket(len(idx), self.BATCHES)
-        g, ids, _, *ro, out = self._graph(b, L)
         h_ids, _, _, rows, cols, _ = self._host_rows(packs, idx, b, L)
-        ids.copy_(self._to_dev(h_ids), non_blocking=True)
+        if self.gemma is not None and self.gemma.host_tables:
+            g, h_in, ple_in, _, *ro, out = self._graph(b, L)
+            self.gemma.fill_host_inputs(h_ids, h_in, ple_in)
+        else:
+            g, ids, _, *ro, out = self._graph(b, L)
+            ids.copy_(self._to_dev(h_ids), non_blocking=True)
         if ro:  # Gemma 4: the forward reads out at each row's last token (duplicates share it)
             h_ro = np.zeros((b, 1), dtype=np.int64)
             for r, c in zip(rows, cols):

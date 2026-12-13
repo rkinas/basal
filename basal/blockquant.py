@@ -25,6 +25,7 @@ BLOCK = 128
 # tiles per group, warps; pipeline stages per format. Fixed for every shape (no autotuning: a CUDA graph replays what
 # warm-up chose, and a row's output must not depend on how many rows there are)
 TILES = dict(BM=128, BN=128, GROUP_M=8, num_warps=8)
+W8A16_TILES = dict(BM=64, BN=128, BK=64, GROUP_M=8, num_warps=4)
 
 
 def fits(lin):
@@ -142,6 +143,159 @@ def _kernel(do_not_specialize=()):
     return kernel
 
 
+def _w8a16_kernel(do_not_specialize=()):
+    """Weight-only 1 x 128 row-block int8 GEMM with native bf16 / fp16 activations: loads int8 weights (1 byte/param),
+    casts lossless int8 (-127..127) -> activation dtype in registers, runs two BK=64 tensor-core tl.dot steps per
+    128-element scale block, and multiplies by each output row's fp32 block scale [N, K / 128]."""
+    import triton
+    import triton.language as tl
+
+    @triton.jit(do_not_specialize=do_not_specialize)
+    def kernel(a, b, b_s, c, M, N, K, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+               BLOCK_SZ: tl.constexpr, GROUP_M: tl.constexpr, ALIGNED: tl.constexpr):
+        pid = tl.program_id(0)
+        nm, nn = tl.cdiv(M, BM), N // BN
+        width = GROUP_M * nn
+        first = (pid // width) * GROUP_M
+        gm = tl.minimum(nm - first, GROUP_M)
+        pm = first + (pid % width) % gm
+        pn = (pid % width) // gm
+        rm = pm * BM + tl.arange(0, BM)
+        rn = pn * BN + tl.arange(0, BN)
+        ra = (rm % M).to(tl.int64)
+        rk = tl.arange(0, BK)
+        nkb = K // BLOCK_SZ
+        if ALIGNED:
+            sk, sn = nkb * BLOCK_SZ, nn * BN
+        else:
+            sk, sn = K, N
+        ap = a + ra[:, None] * sk + rk[None, :]
+        bp = b + rn.to(tl.int64)[None, :] * sk + rk[:, None]
+        bsp = b_s + rn.to(tl.int64) * nkb
+        acc = tl.zeros((BM, BN), dtype=tl.float32)
+        for _ in range(nkb):
+            x0 = tl.load(ap)
+            y0 = tl.load(bp).to(x0.dtype)
+            dot = tl.dot(x0, y0)
+            ap += BK
+            bp += BK
+            x1 = tl.load(ap)
+            y1 = tl.load(bp).to(x1.dtype)
+            dot += tl.dot(x1, y1)
+            ap += BK
+            bp += BK
+            s = tl.load(bsp)
+            acc += dot * s[None, :]
+            bsp += 1
+        cp = c + rm.to(tl.int64)[:, None] * sn + rn[None, :]
+        tl.store(cp, acc.to(c.dtype.element_ty), mask=(rm < M)[:, None])
+
+    return kernel
+
+
+@torch.no_grad()
+def w8a16_quantize(w, qmax=127.0):
+    """[N, K] (bf16 / fp32) -> (int8 [N, K], fp32 scales [N, K / 128]): each 1 x 128 row-block divided by amax / 127."""
+    N, K = w.shape
+    b = w.float().view(N, K // BLOCK, BLOCK)
+    s = b.abs().amax(-1).clamp(min=1e-12) / qmax
+    q = (b / s[..., None]).round().clamp(-qmax, qmax).to(torch.int8).view(N, K)
+    return q.contiguous(), s.contiguous()
+
+
+def w8a16_reference(x, w, ws, dtype):
+    """Exact fp32 dequantised reference for 1 x 128 row-block int8 weights with unquantised activations."""
+    M, K = x.shape
+    N = w.shape[0]
+    if N % BLOCK != 0 or K < BLOCK or K % BLOCK != 0:
+        raise ValueError(f"w8a16 GEMM: K={K} and N={N} must be multiples of {BLOCK}")
+    if w.shape[1] != K:
+        raise ValueError(f"w8a16 GEMM: w shape {tuple(w.shape)} does not match K={K}")
+    want_ws = (N, K // BLOCK)
+    if tuple(ws.shape) != want_ws:
+        raise ValueError(f"w8a16 GEMM: weight scale shape {tuple(ws.shape)} != expected {want_ws}")
+    y = (w.contiguous().float().reshape(N, K // BLOCK, BLOCK) * ws.contiguous()[..., None]).reshape(N, K)
+    return (x.contiguous().float() @ y.t()).to(dtype)
+
+
+class W8A16Op:
+    """Triton op wrapper for weight-only 128 x 128 block-int8 GEMM with bf16 / fp16 activations (zero activation
+    quantization error, half the weight memory of bf16, capturable in CUDA graphs and torch.compile)."""
+
+    def __init__(self, op, stages):
+        self.op, self.stages = op, stages
+        self.kernel = []
+        self._build_lock = threading.Lock()
+        self._build_error = []
+
+    def stages_per_device(self):
+        n = torch.cuda.device_count()
+        return [self.stages(i) if callable(self.stages) else self.stages for i in range(n)]
+
+    def _build(self):
+        from torch.library import triton_op, wrap_triton
+        kernel = _w8a16_kernel()
+        stages = self.stages_per_device()
+
+        @triton_op(f"basal::{self.op}", mutates_args=())
+        def op(x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+            M, K = x.shape
+            N = w.shape[0]
+            c = torch.empty((M, N), dtype=dtype, device=x.device)
+            if M:
+                g = grid(M, N, W8A16_TILES)
+                if torch.compiler.is_compiling():
+                    wrap_triton(kernel)[g](x, w, ws, c, M, N, K, BLOCK_SZ=BLOCK,
+                                           ALIGNED=aligned(K, N, W8A16_TILES),
+                                           num_stages=stages[x.device.index], **W8A16_TILES)
+                else:
+                    with torch.cuda.device(x.device):
+                        wrap_triton(kernel)[g](x, w, ws, c, M, N, K, BLOCK_SZ=BLOCK,
+                                               ALIGNED=aligned(K, N, W8A16_TILES),
+                                               num_stages=stages[x.device.index], **W8A16_TILES)
+            return c
+
+        return op
+
+    def build(self):
+        if torch.cuda.is_available() and not self.kernel:
+            with self._build_lock:
+                if self._build_error:
+                    raise RuntimeError(
+                        f"the {self.op} Triton kernel failed to build: {self._build_error[0]!r} (restart the server "
+                        "once the cause is fixed)") from self._build_error[0]
+                if not self.kernel:
+                    try:
+                        self.kernel.append(self._build())
+                    except Exception as exc:
+                        self._build_error.append(exc)
+                        raise
+
+    def gemm(self, x, w, ws, dtype):
+        """x [M, K] (bf16/fp16/fp32) x (w [N, K] int8, ws [N/128, K/128] fp32)^T -> [M, N] in dtype."""
+        if not x.is_cuda or x.dtype == torch.float32:
+            return w8a16_reference(x, w, ws, dtype)
+        if torch.cuda.is_available() and torch.cuda.get_device_capability(x.device) < (8, 0):
+            # Turing (sm_75): no native bf16 tensor cores; dequant weight row-blocks into fp16 cuBLAS GEMM
+            M, K = x.shape
+            N = w.shape[0]
+            comp = torch.float16 if x.dtype == torch.bfloat16 else x.dtype
+            y = (w.contiguous().to(comp).reshape(N, K // BLOCK, BLOCK)
+                 * ws.contiguous().to(comp)[..., None]).reshape(N, K)
+            return torch.nn.functional.linear(x.contiguous().to(comp), y).to(dtype)
+        self.build()
+        return getattr(torch.ops.basal, self.op)(x.contiguous(), w.contiguous(), ws.contiguous(), dtype)
+
+    def linear(self, x, w, ws, bias=None):
+        shape = x.shape
+        x2 = x.reshape(-1, shape[-1])
+        if bias is not None:
+            y = (self.gemm(x2, w, ws, torch.float32) + bias.float()).to(x.dtype)
+        else:
+            y = self.gemm(x2, w, ws, x.dtype)
+        return y.reshape(*shape[:-1], w.shape[0])
+
+
 class BlockFormat:
     """One block-scaled format: values of `dtype` within +-qmax (rounded to the nearest integer, ties to even, when
     `rounded`; else saturated and cast), its GEMM the torch op basal::<op> with `stages` pipeline stages (an int, or a
@@ -232,6 +386,17 @@ class BlockFormat:
         """(q, s) [M, K] x (w, ws) [N, K]^T -> [M, N] in dtype."""
         if not q.is_cuda:
             return reference(q, s, w, ws, dtype)
+        if not self.dtype.is_floating_point and torch.cuda.is_available() and torch.cuda.get_device_capability(q.device) < (8, 0):
+            # Turing (sm_75): Triton int8 tensor-core MMA requires sm_80+; keep weights compact in int8 on VRAM
+            # and dequantize per layer on the fly into fp16/dtype cuBLAS GEMM (same block-int8 maths).
+            _check_gemm(q, s, w, ws, require_k_aligned=True)
+            M, K = q.shape
+            N = w.shape[0]
+            comp = torch.float16 if dtype == torch.bfloat16 else dtype
+            x = (q.contiguous().to(comp).reshape(M, K // BLOCK, BLOCK) * s.contiguous().to(comp)[..., None]).reshape(M, K)
+            y = (w.contiguous().to(comp).reshape(N // BLOCK, BLOCK, K // BLOCK, BLOCK)
+                 * ws.contiguous().to(comp)[:, None, :, None]).reshape(N, K)
+            return torch.nn.functional.linear(x, y).to(dtype)
         _check_gemm(q, s, w, ws)
         self.build()
         # The kernel reads row r of each operand at r * K (and of the scales at r * K / 128): a transposed or sliced one
