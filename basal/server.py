@@ -98,6 +98,8 @@ MODES = {
     "mlx-q8": ("mlx", "q8", False),         # "mlx" with 8-bit weights made at load time (less memory, not faster)
     "mps": ("mps", None, False),            # Apple Silicon: PyTorch MPS + shared prefix, no graphs
     "gguf": ("gguf", None, False),          # llama.cpp in process on a GGUF file (--gguf; Metal, CUDA or CPU)
+    "edge": ("edge", None, False),          # basal-edge (3.0.7): the native decision forward on a GGUF file (--gguf;
+                                            # CPU, Vulkan, CUDA or Metal), two-way models read as trained
     "strix": ("strix", None, False),       # AMD Strix Halo: Triton attention / FFN kernels, one sequence per chunk
     "ollama": ("ollama", None, False),      # Ollama with the GGUF exports (1.5); --ollama-url, --ollama-model
     "llamacpp": ("llamacpp", None, False),  # llama.cpp server with the GGUF exports (1.5); --llamacpp-url
@@ -1127,10 +1129,10 @@ def calibration_name(kind, quant, preset=None, llama_graph=False, mlx_metal=Fals
         return quant
     if kind == "vllm" and preset not in (None, "default"):
         return f"vllm.{preset}"
-    return kind if kind in ("vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu") else None
+    return kind if kind in ("vllm", "sglang", "mlx", "gguf", "edge", "ollama", "llamacpp", "tpu") else None
 
 
-DETERMINISTIC_KINDS = ("graph", "exit", "eager", "mps", "mlx", "gguf", "strix", "tpu")  # engines that run in this process
+DETERMINISTIC_KINDS = ("graph", "exit", "eager", "mps", "mlx", "gguf", "edge", "strix", "tpu")  # engines that run in this process
 
 
 def deterministic_setup(kind):
@@ -1139,7 +1141,7 @@ def deterministic_setup(kind):
     before the first cuBLAS call (the workspace setting is read when the handle is created)."""
     if kind not in DETERMINISTIC_KINDS:
         raise SystemExit("--deterministic needs an engine that runs in this process (fast, fast-nocompile, fast-exit, "
-                         "fp8, nvfp4, eager, mps, mlx, gguf, strix, tpu); vLLM, SGLang, Ollama and llama.cpp server "
+                         "fp8, nvfp4, eager, mps, mlx, gguf, edge, strix, tpu); vLLM, SGLang, Ollama and llama.cpp server "
                          "batch requests their own way")
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     torch.use_deterministic_algorithms(True)
@@ -1703,7 +1705,7 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
     else:
         vl_passes = vl_tau = vl_omega = vl_opts = None
     return {
-        "gguf": path_digest(g("gguf")) if kind == "gguf" else None,
+        "gguf": path_digest(g("gguf")) if kind in ("gguf", "edge") else None,
         "ollama_model": g("ollama_model") if kind == "ollama" else None,
         "dtype": g("dtype", "bfloat16") if kind in DTYPE_KINDS else None,
         "device": device_of(backend, g("device")) if kind in ("eager", "mps") else None,
@@ -1793,7 +1795,7 @@ def content_of(srv):
         md = getattr(srv, "md", None)
         kind = getattr(srv, "kind", None)
         mc = model_content_id(md, kind) if md is not None else None
-        if mc is None and kind == "gguf":
+        if mc is None and kind in ("gguf", "edge"):
             from .calibrate import external_content_id
             mc = external_content_id(md, kind, getattr(srv, "gguf", None))
         srv._model_content = mc
@@ -1994,7 +1996,7 @@ def state_cache_caps(backend):
 
 
 # --adapter: the engines that refuse it, and why
-ADAPTER_REFUSED = dict.fromkeys(("gguf", "ollama", "llamacpp"),
+ADAPTER_REFUSED = dict.fromkeys(("gguf", "edge", "ollama", "llamacpp"),
                                 "serves weights the engine cannot merge into (a GGUF file / another process); fuse "
                                 "them with basal-fuse-adapter and convert with basal-export-gguf")
 ADAPTER_REFUSED["exit"] = ("reads exit heads trained on the base model's hidden states, whose thresholds do not hold "
@@ -2053,8 +2055,8 @@ def two_way_refused(kind, a):
     if kind == "mlx":
         if getattr(a, "mlx_forward", "mlx-lm") != "metal":
             return "a two-way model (basal.json \"two_way\") on --mode mlx needs --mlx-forward metal"
-    elif kind not in ("eager", "graph"):
-        return ("a two-way model (basal.json \"two_way\") is served with --mode eager, fast, fast-nocompile or "
+    elif kind not in ("eager", "graph", "edge"):
+        return ("a two-way model (basal.json \"two_way\") is served with --mode eager, fast, fast-nocompile, edge or "
                 "mlx (--mlx-forward metal) in this version")
     if kind == "graph" and getattr(a, "long_lane", "off") == "on":
         return "--long-lane: not with a two-way model (its long prompts are read one way, like the others)"
@@ -2179,7 +2181,7 @@ def model_identity(name, md):
 
 # the engines that serve weights the model directory does not hold (a --gguf file, an Ollama or llama.cpp server): only
 # the model's tokenizer, template and calibration are downloaded for them
-WEIGHTS_ELSEWHERE = ("gguf", "ollama", "llamacpp")
+WEIGHTS_ELSEWHERE = ("gguf", "edge", "ollama", "llamacpp")
 # the files of a model repository that do not make its answers: the card (with its images, checksums and git
 # attributes), the shipped calibration (a --calibration file is applied instead) and the prepared start-up kernels
 # (prepared/, fetched per GPU)
@@ -2577,7 +2579,8 @@ def foreign_calibration(cal, name, md, kind=None, content=None, had_thresholds=F
 # the parts of a file fitted on other option orders, another layout or another model that do not hold for the served
 # ones
 UNVALIDATED_OUT = ("thresholds", "multi", "conformal")
-ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
+ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "edge", "ollama", "llamacpp",
+                "tpu")
 
 
 def engine_family(engine):
@@ -2840,12 +2843,13 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
 
 
 def gguf_calibration_note(kind, a, cal, data):
-    """--mode gguf with the calibration of the bf16 model (no CALIBRATION.gguf.json next to the model, no
+    """--mode gguf / edge with the calibration of the bf16 model (no CALIBRATION.<kind>.json next to the model, no
     --calibration): the start-up line that says so, else None. Its thresholds were certified on bf16 readouts."""
-    if kind != "gguf" or a.calibration or a.no_calibration or not data or cal.name.startswith("CALIBRATION.gguf."):
+    if kind not in ("gguf", "edge") or a.calibration or a.no_calibration or not data \
+            or cal.name.startswith(f"CALIBRATION.{kind}."):
         return None
-    return (f"--mode gguf: no CALIBRATION.gguf.json next to the model, so {cal.name} (fitted on bf16 readouts) applies; "
-            "fit a GGUF one with basal-calibrate for exact thresholds")
+    return (f"--mode {kind}: no CALIBRATION.{kind}.json next to the model, so {cal.name} (fitted on bf16 readouts) "
+            f"applies; fit a {kind} one with basal-calibrate for exact thresholds")
 
 
 def prefix_calibration(md, kind, quant, orders, preset, layout, adapter, llama_graph=False, mlx_metal=False):
@@ -2944,8 +2948,8 @@ def serve_options(a):
     if band is not None and band[0] > band[1]:
         raise SystemExit(f"--auto-band {band[0]:g} {band[1]:g}: give the lower bound first (--auto-band "
                          f"{band[1]:g} {band[0]:g}); no probability is inside this band")
-    if kind == "gguf" and not a.gguf:
-        raise SystemExit("--mode gguf needs --gguf <file.gguf> (--model gives tokenizer and calibration)")
+    if kind in ("gguf", "edge") and not a.gguf:
+        raise SystemExit(f"--mode {kind} needs --gguf <file.gguf> (--model gives tokenizer and calibration)")
     if a.calibration and not a.no_calibration and not Path(a.calibration).exists():
         raise SystemExit(f"--calibration {a.calibration}: no such file")  # a typo must not serve uncalibrated
     if getattr(a, "response_cache_ttl", None) is not None and not getattr(a, "response_cache_mb", None):
@@ -3340,6 +3344,12 @@ class Server:
             self.backend = MPSBackend(md, a.dtype, shared=shared, device=a.device, adapter=self.adapter)
         elif kind == "gguf":
             self.backend = GGUFBackend(md, a.gguf)
+        elif kind == "edge":
+            from .engine import EdgeBackend
+            self.backend = EdgeBackend(md, a.gguf, device=getattr(a, "edge_device", "auto"),
+                                       threads=getattr(a, "edge_threads", 0), gpu_budget_mb=getattr(a, "edge_gpu_mb", 0),
+                                       max_batch_tokens=getattr(a, "edge_batch_tokens", 8192))
+            print(f"basal: --mode edge: {self.backend.device_desc}", flush=True)
         elif kind == "strix":
             from .strix import StrixHaloFastBackend
             self.backend = StrixHaloFastBackend(md, a.dtype, adapter=self.adapter)
@@ -3405,7 +3415,7 @@ class Server:
             and not self.adapter else None
         self.md, self.kind, self.gguf = md, kind, getattr(a, "gguf", None)
         ext_content = None
-        if kind == "gguf":
+        if kind in ("gguf", "edge"):
             from .calibrate import external_content_id
             ext_content = external_content_id(md, kind, self.gguf)
             if ext_content is not None:
@@ -5677,7 +5687,18 @@ def add_engine_args(ap):
     ap.add_argument("--max-len", dest="max_len", type=_positive(int), default=4096,
                     help="--mode vllm / sglang / tpu: context length in tokens (longer states are refused; raise it for "
                          "long documents)")
-    ap.add_argument("--gguf", default=None, help="--mode gguf: GGUF weights (a -GGUF file or one converted from --model)")
+    ap.add_argument("--gguf", default=None, help="--mode gguf / edge: GGUF weights (a -GGUF file or one converted from "
+                    "--model)")
+    ap.add_argument("--edge-device", dest="edge_device", default="auto", choices=["auto", "cpu", "vulkan", "cuda", "metal"],
+                    help="--mode edge: where the native forward runs (auto: a GPU backend the library was built with, "
+                    "else the CPU)")
+    ap.add_argument("--edge-threads", dest="edge_threads", type=int, default=0,
+                    help="--mode edge: CPU threads (0: the physical cores)")
+    ap.add_argument("--edge-gpu-mb", dest="edge_gpu_mb", type=int, default=0,
+                    help="--mode edge: the GPU memory the model may use, in MiB (0: no cap); the start is refused when "
+                    "the model and a 4,096-token prompt do not fit")
+    ap.add_argument("--edge-batch-tokens", dest="edge_batch_tokens", type=int, default=8192,
+                    help="--mode edge: prompt tokens per native forward (prompts packed back to back)")
     ap.add_argument("--ollama-url", dest="ollama_url", default="http://127.0.0.1:11434", help="--mode ollama")
     ap.add_argument("--ollama-model", dest="ollama_model", default=None,
                     help="--mode ollama: Ollama model name (the -GGUF repositories); --model gives the tokenizer")
