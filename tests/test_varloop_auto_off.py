@@ -50,8 +50,11 @@ def test_the_release_text_says_the_learned_weights_still_apply():
     """WHATS_NEW said `--varloop-auto off` "turns all of them off", the controller included; WHATS_NEW and the release
     notes now say what this file pins: the automatic settings go, the learned weights still apply."""
     from scripts import check_release_text as crt
-    top = crt.top_section()
-    notes = (crt.ROOT / "docs" / f"RELEASE_NOTES_{crt.version().replace('.', '_')}.md").read_text(encoding="utf-8")
+    # (3.0.5's text, where the option came in; 3.0.6 does not change it)
+    wn = (crt.ROOT / "docs" / "WHATS_NEW.md").read_text(encoding="utf-8")
+    top = wn[wn.index("# What is new in basal 3.0.5"):]
+    top = top[:top.index("\n# What is new in basal", 1)]
+    notes = (crt.ROOT / "docs" / "RELEASE_NOTES_3_0_5.md").read_text(encoding="utf-8")
     assert "turns all of them off" not in top
     for text in (top, notes):
         para = " ".join(text[text.index("`--varloop-auto off`"):].split("\n\n")[0].split())

@@ -14,7 +14,7 @@ from .client import (BUILTIN_RULE, AsyncBasal, AuthError, Basal, BasalError, Dec
                      fails_open, media_type, multi, rank, retryable, score, tool, yes_no)
 
 # basal-engine's: the two are released together (tests/test_versions.py)
-__version__ = "3.0.5"
+__version__ = "3.0.6"
 __all__ = ["BUILTIN_RULE", "AsyncBasal", "AuthError", "Basal", "BasalError", "Decision", "EngineStalled",
            "InvalidRequest", "NotReady",
            "OutOfMemory", "QuestionError", "ServerError", "act", "choice", "complete",
