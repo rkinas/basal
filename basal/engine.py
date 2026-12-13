@@ -22,6 +22,8 @@ Backends:
                     recurrent states
   GGUFBackend       a GGUF file in process through llama.cpp (llama-cpp-python; Metal, CUDA or CPU); shared prefix as
                     llama.cpp sequences
+  EdgeBackend       (3.0.7) a GGUF file in basal-edge, the native decision forward (basal/edge.py; CPU, Vulkan, CUDA
+                    or Metal): two-way models read as trained, one prompt per unit
   OllamaBackend     Ollama with the GGUF exports (1.5): raw prompt, one token, top log-probabilities of the letters
   LlamaCppBackend   llama.cpp server with the GGUF exports (1.5): token-id prompt, `n_probs` log-probabilities
   TPUBackend        (basal/tpu.py, extra basal-engine[tpu]; experimental) the same SOAM packing in JAX / XLA on Google TPU
@@ -263,6 +265,7 @@ KIND_CAPS = {
     "mps": Capabilities(),
     "mlx": Capabilities(state_cache=True, prefix_cache=True, two_way=True),
     "gguf": Capabilities(),
+    "edge": Capabilities(two_way=True),
     "strix": Capabilities(),
     "tpu": Capabilities(streams=True),
     "vllm": Capabilities(media=True, in_process=False),
@@ -7681,6 +7684,91 @@ class GGUFBackend(GraphBackend):
         return self._assemble(groups, units, probs)
 
 
+class EdgeBackend(GraphBackend):
+    """basal-edge (3.0.7): a GGUF file in the native decision forward (native/edge through basal/edge.py; CPU with
+    runtime ISA dispatch, Vulkan, CUDA or Metal). Only the weights come from the GGUF file; tokenizer, chat template,
+    basal.json and calibration come from the model directory, as for GGUFBackend. Unlike llama.cpp it reads a two-way
+    model (basal.json "two_way") as trained: each prompt whole, the global layers both ways where two_way_rows allows,
+    the sliding-window layers causal, so it serves the bf16 model's reading. The library returns the final normalised
+    hidden state at each prompt's last token; the code rows are read here in fp32 with the model's soft cap
+    (basal/readout.py), as in every torch engine.
+
+    Every prompt is a unit of its own (no prefix trie: a two-way prompt's state is read knowing its question); the
+    prompts of a call go to the library in chunks of at most max_batch_tokens tokens."""
+
+    KIND = "edge"
+    EDGE_MAX_PROMPT = 8192  # the native graph's longest single prompt (one-way; two-way prompts stop at 4,096)
+
+    def __init__(self, model_dir, gguf, device="auto", threads=0, gpu_budget_mb=0, max_batch_tokens=8192, native=None):
+        from .prompt import model_option_isolation, model_prefix_bidir, model_two_way
+        refuse_looped(model_dir, "edge")
+        if model_option_isolation(model_dir) or model_prefix_bidir(model_dir):
+            raise Refused(f"{model_dir}: isolated options and state prefixes read both ways are not in --mode edge; "
+                          "serve this model with --mode eager")
+        if why := noncausal_refused(model_dir, "edge"):
+            raise Refused(f"{model_dir}: {why}")
+        self.tok = AutoTokenizer.from_pretrained(model_dir)
+        self.prefill = PREFILL
+        self._init_packing(torch.device("cpu"), shared=False)
+        self.two_way = model_two_way(model_dir)
+        if native is None:
+            from .edge import EdgeModel
+            native = EdgeModel(gguf, device=device, threads=threads, gpu_budget_mb=gpu_budget_mb,
+                               max_batch_tokens=max_batch_tokens)
+        self.native, self.max_batch_tokens = native, int(max_batch_tokens)
+        # the longest prompt the native forward takes: one-way (causal) up to max_batch_tokens and at most 8,192 (a
+        # two-way model's max_record); two-way prompts are within max_prompt (4,096) by two_way_rows
+        self.context = min(self.max_batch_tokens, self.EDGE_MAX_PROMPT)
+        self.context_reason = f"the native edge forward's longest prompt ({self.context} tokens; --edge-batch-tokens)"
+        cp = Path(model_dir) / "config.json"
+        cfg = json.loads(cp.read_text(encoding="utf-8")) if cp.exists() else {}
+        cfg = cfg.get("text_config") or cfg
+        for name, got in (("num_hidden_layers", native.n_layers), ("hidden_size", native.hidden),
+                          ("vocab_size", native.vocab)):
+            want = cfg.get(name)
+            if want is not None and want != got:
+                raise ValueError(f"{gguf}: {name} is {got}, but {model_dir}/config.json specifies {want}")
+        if native.vocab < len(self.tok):
+            raise ValueError(f"{gguf}: vocabulary of {native.vocab} tokens, tokenizer of {model_dir} has {len(self.tok)}")
+        self.softcap = cfg.get("final_logit_softcapping")
+        from .edge import EdgeHead
+        self.head = EdgeHead(native)
+        self.device_desc = native.desc
+
+    def _to_dev(self, x):  # (everything here is on the host)
+        return torch.from_numpy(x) if isinstance(x, np.ndarray) else x
+
+    def close(self):
+        native, self.native = getattr(self, "native", None), None
+        if native is not None:
+            native.close()
+
+    def _chunks(self, units):
+        """Unit indices sorted by length, in chunks of at most max_batch_tokens tokens (a longer prompt alone)."""
+        out, cur, n = [], [], 0
+        for k in sorted(range(len(units)), key=lambda k: len(units[k][0][0])):
+            t = len(units[k][0][0])
+            if cur and n + t > self.max_batch_tokens:
+                out.append(cur); cur, n = [], 0
+            cur.append(k); n += t
+        return out + ([cur] if cur else [])
+
+    def run(self, prompts, ids_list):
+        return [r[0] for r in self.run_shared([([p], [x]) for p, x in zip(prompts, ids_list)])]
+
+    @_one_call
+    def run_shared(self, groups, policy=None):
+        units = self._units(groups)
+        probs = [None] * len(units)
+        for idx in self._chunks(units):
+            packs = [units[k][0] for k in idx]
+            h = self.native.forward([list(pk[0]) for pk in packs], [bool(getattr(pk, "two_way", False)) for pk in packs])
+            lids = [list(units[k][1][0]) for k in idx]
+            for k, p in zip(idx, self._code_readout().probs_each(torch.from_numpy(h), lids)):
+                probs[k] = [p]
+        return self._assemble(groups, units, probs)
+
+
 class _HTTPLetters(Capable):
     """Shared part of the HTTP backends (Ollama, llama.cpp server): one request per prompt (one generated token with
     the top log-probabilities at the answer position), sent sequentially so that the engine's prompt cache reuses the
@@ -7925,7 +8013,7 @@ def modelopt_algo(model_dir):
 # RTX PRO 6000, 15 Nov: a sign bf16 read as "stop" at 0.36 became "zakaz" at 0.98). They refuse it before any weights
 # load
 MODELOPT_READERS = {"graph": ("FP8",), "exit": ("FP8",), "vllm": None, "sglang": None, "gguf": None, "ollama": None,
-                    "llamacpp": None}
+                    "llamacpp": None, "edge": None}
 
 
 def modelopt_message(algo, kind, mode=None, gdn=False, default=False, where='config.json "quantization_config"'):

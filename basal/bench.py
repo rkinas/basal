@@ -18,6 +18,7 @@ import argparse
 import gc
 import json
 import math
+import os
 import random
 import statistics
 import time
@@ -34,7 +35,7 @@ from .prompt import letter_ids, max_options, model_format, model_layout, render
 from .request import text_of
 from .server import MODES, adapter_refused, adapter_refused_kind, default_mode
 
-GGUF_KINDS = ("gguf", "ollama", "llamacpp")  # the engine serves GGUF weights: --model gives tokenizer and calibration
+GGUF_KINDS = ("gguf", "edge", "ollama", "llamacpp")  # the engine serves GGUF weights: --model gives tokenizer and calibration
 MIN_ITEMS = 6  # the latency runs warm up on the first 5 items and time the ones after them
 
 
@@ -46,6 +47,8 @@ def mode_kind(mode):
         return "exit" if mode.split("@", 1)[1] else ""
     if mode == "gguf" or mode.startswith("gguf@"):
         return "gguf"
+    if mode == "edge" or mode.startswith("edge@"):
+        return "edge"
     if mode in ("tpu", "tpu-fp32"):
         return "tpu"
     if mode.startswith("vllm@"):
@@ -115,6 +118,13 @@ def build(mode, md, vllm_model=None, gguf=None, ollama_model=None, ollama_url="h
         if not path:
             raise SystemExit("mode gguf needs --gguf <file.gguf> (or gguf@<file.gguf>)")
         return GGUFBackend(md, path)
+    if mode == "edge" or mode.startswith("edge@"):  # basal-edge (3.0.7): BASAL_EDGE_DEVICE / BASAL_EDGE_THREADS
+        from .engine import EdgeBackend
+        path = mode.split("@", 1)[1] if "@" in mode else gguf
+        if not path:
+            raise SystemExit("mode edge needs --gguf <file.gguf> (or edge@<file.gguf>)")
+        return EdgeBackend(md, path, device=os.environ.get("BASAL_EDGE_DEVICE", "auto"),
+                           threads=int(os.environ.get("BASAL_EDGE_THREADS", "0")))
     if mode in ("tpu", "tpu-fp32"):  # Google TPU (basal-engine[tpu]); tpu-fp32: the same engine in fp32 (parity reference)
         from .tpu import TPUBackend
         return TPUBackend(md, "float32" if mode == "tpu-fp32" else "bfloat16", warm=False, **ad)
@@ -369,7 +379,7 @@ def main():
                          "(--modes eager-fp32 mps mlx for fp32 agreement if memory allows). Modes: eager-fp32, eager, "
                          "fast, fast-nocompile, fp8, nvfp4, vllm, vllm@deterministic (--vllm-preset), "
                          "sglang, fast-exit@off|0.999|0.995|0.99|0.98; Apple Silicon: mlx, mlx-q8, mps; GGUF: gguf, "
-                         "gguf@<file.gguf>, ollama, llamacpp; AMD Strix Halo: strix; Google TPU (basal-engine[tpu]): tpu, "
+                         "gguf@<file.gguf>, edge, edge@<file.gguf>, ollama, llamacpp; AMD Strix Halo: strix; Google TPU (basal-engine[tpu]): tpu, "
                          "tpu-fp32")
     ap.add_argument("--questions", nargs="+", default=DEFAULT_QUESTIONS,
                     help="JSONL file(s) with simple items (default: the bundled examples, 44 items)")

@@ -1761,7 +1761,7 @@ def as_served(data, path, fmt=None):
     return out
 
 
-EXTERNAL_ENGINES = ("gguf", "llamacpp", "ollama")
+EXTERNAL_ENGINES = ("gguf", "edge", "llamacpp", "ollama")
 
 
 def content_for_file(kind, data, path, content):
@@ -2370,7 +2370,7 @@ QUANTS = ("fp8", "nvfp4", "int8", "q8")  # basal-serve --quant's choices
 def external_content_id(md, kind, gguf=None):
     """Content digest for gguf when a local weights file is known (so stale calibrations on a replaced GGUF are
     detected)."""
-    if kind != "gguf":
+    if kind not in ("gguf", "edge"):
         return None
     if gguf and Path(gguf).is_file():
         return path_digest(gguf)
