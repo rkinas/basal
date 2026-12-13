@@ -65,6 +65,24 @@ def _buf_key(device: torch.device) -> tuple:
 _MAX_SCRATCH_ELEMS = 250_000_000
 
 
+def _on_input_device(fn):
+    """Run fn under its first CUDA tensor argument's device. Triton launches on the current device, not the tensors':
+    a model on cuda:1 (BASAL_DEVICE=cuda:1) called from a thread whose current device is cuda:0 (a server thread)
+    failed ("cannot be accessed from Triton"). On the current device nothing is entered."""
+    import functools
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        for a in args:
+            if isinstance(a, torch.Tensor):
+                if a.is_cuda and a.device.index != torch.cuda.current_device():
+                    with torch.cuda.device(a.device):
+                        return fn(*args, **kwargs)
+                break
+        return fn(*args, **kwargs)
+    return run
+
+
 def get_had16_3_matrix(device: torch.device | str, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     dev = torch.device(device)
     key = (dev, dtype)
@@ -552,6 +570,7 @@ if HAS_TRITON:
             tl.store(Out_ptr + pid_m * stride_om + cols, acc.to(Out_ptr.dtype.element_ty), mask=mask_n)
 
 
+@_on_input_device
 def u1_had16_rotate_split(x_2d: torch.Tensor, r_mat: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Rotate `[M, K]` activations by `I_{K/16} x R^T` and split into contiguous `(x_lo [M, K//2], x_hi [M, K//2])`."""
     m, k = x_2d.shape
@@ -581,6 +600,7 @@ def u1_had16_rotate_split(x_2d: torch.Tensor, r_mat: torch.Tensor) -> tuple[torc
     return x_lo, x_hi
 
 
+@_on_input_device
 def _unpack_to_rotated_scratch(qweight_u8: torch.Tensor, scales_fp16: torch.Tensor) -> torch.Tensor:
     n, kp = qweight_u8.shape
     k = kp * 2
@@ -599,6 +619,7 @@ def _unpack_to_rotated_scratch(qweight_u8: torch.Tensor, scales_fp16: torch.Tens
     return w_rot
 
 
+@_on_input_device
 def u1_had16_w4a16_gemm_prerot(
     x_lo: torch.Tensor,
     x_hi: torch.Tensor,
@@ -692,6 +713,7 @@ def _should_use_scratch_cublas(m: int, n: int, k: int, qw: torch.Tensor, sc: tor
     )
 
 
+@_on_input_device
 def u1_had16_w4a16_linear(
     x: torch.Tensor,
     qweight_u8: torch.Tensor,
@@ -737,6 +759,7 @@ def u1_had16_w4a16_linear(
     return out.reshape(*orig_shape[:-1], n)
 
 
+@_on_input_device
 def u1_rms_had16_w4a16_linear(
     x: torch.Tensor,
     w_ln: torch.Tensor,
@@ -847,6 +870,7 @@ class PackedU1A16Embedding(nn.Module):
         self.register_buffer("r_mat", r_mat if (r_mat.dtype == torch.bfloat16 and r_mat.is_contiguous()) else r_mat.to(torch.bfloat16).contiguous())
         self.register_buffer("scale_t", torch.tensor(self.embed_scale, device=qweight_u8.device).to(out_dtype), persistent=False)
 
+    @_on_input_device
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         flat = input_ids.reshape(-1)
         q_sel = self.qweight.index_select(0, flat)
@@ -901,5 +925,6 @@ class PackedU1A16Head(nn.Module):
     def weight(self) -> _PackedRows:
         return _PackedRows(self._emb)
 
+    @_on_input_device
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         return self._emb.project_logits(h)

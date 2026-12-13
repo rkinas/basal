@@ -84,3 +84,31 @@ def test_fuse_and_part_views_answer_as_the_modules_they_join():
     biased = u1c.PackedU1A16Linear(b.qweight, b.scales, b.r_mat, torch.zeros(16))
     with pytest.raises(ValueError, match="biased and unbiased"):
         u1c.PackedU1A16Linear.fuse([a, biased])
+
+
+@pytest.mark.skipif(not (torch.cuda.is_available() and u1c.HAS_TRITON and torch.cuda.device_count() >= 2),
+                    reason="two CUDA GPUs and Triton required")
+def test_a_compact_linear_on_the_second_gpu_launches_there():
+    """BASAL_DEVICE=cuda:1: server threads call the model with cuda:0 as their current device. The packed linear, its
+    fused-norm form and the packed embedding failed there ("cannot be accessed from Triton"); they now launch on the
+    tensors' GPU and answer as with cuda:1 current."""
+    torch.manual_seed(0)
+    n, k = 512, 1024
+    rot = u1c.get_had16_3_matrix("cuda:1", torch.bfloat16)
+    qw = torch.randint(0, 256, (n, k // 2), dtype=torch.uint8, device="cuda:1")
+    sc = (torch.rand(n, k // 32, device="cuda:1") * .01).half()
+    lin = u1c.PackedU1A16Linear(qw, sc, rot, None, _keep_views=True)
+    emb = u1c.PackedU1A16Embedding(qw, sc, rot, embed_scale=2.0, out_dtype=torch.bfloat16)
+    ln = torch.rand(k, device="cuda:1")
+    ids = torch.randint(0, n, (2, 9), device="cuda:1")
+    for m in (1, 7, 300):
+        x = torch.randn(m, k, device="cuda:1", dtype=torch.bfloat16)
+        calls = (lambda: lin(x), lambda: u1c.u1_rms_had16_w4a16_linear(x, ln, 1e-6, qw, sc, rot, None),
+                 lambda: emb(ids))
+        for call in calls:
+            with torch.cuda.device(1):
+                want = call()
+            with torch.cuda.device(0):
+                got = call()
+            torch.cuda.synchronize(1)
+            assert got.device == x.device and torch.equal(got, want)
