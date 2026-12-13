@@ -85,14 +85,22 @@ class PackedExperts(nn.Module):
             return torch.zeros_like(x)
         if not u1.HAS_TRITON or not x.is_cuda or x.dtype != torch.bfloat16:
             raise ValueError("Packed Gemma experts require CUDA, Triton and bfloat16 activations")
-        # Bound the transient top-k expansion (eight wide in Gemma). No
-        # expert capacity or cross-token normalization depends on the chunk.
-        if len(x) > 4096:
-            result = torch.empty_like(x)
-            for start in range(0, len(x), 4096):
-                part = slice(start, start + 4096)
-                result[part] = self.forward(x[part], top_k_index[part], top_k_weights[part])
-            return result
+        if x.device != self.gu_q.device:
+            raise ValueError(f"Packed Gemma experts are on {self.gu_q.device}, the activations on {x.device}")
+        # Triton launches on the current device, not the tensors' one: a model on cuda:1 called from a thread whose
+        # current device is cuda:0 would read cuda:1 memory from a cuda:0 kernel.
+        with torch.cuda.device(x.device):
+            # Bound the transient top-k expansion (eight wide in Gemma). No
+            # expert capacity or cross-token normalization depends on the chunk.
+            if len(x) > 4096:
+                result = torch.empty_like(x)
+                for start in range(0, len(x), 4096):
+                    part = slice(start, start + 4096)
+                    result[part] = self._grouped(x[part], top_k_index[part], top_k_weights[part])
+                return result
+            return self._grouped(x, top_k_index, top_k_weights)
+
+    def _grouped(self, x, top_k_index, top_k_weights):
         m, d = x.shape
         e, top = self.gu_q.shape[0], top_k_index.shape[1]
         pairs = m * top
