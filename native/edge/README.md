@@ -39,6 +39,10 @@ See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`
 
 On Linux x86_64 with AMX support, `BASAL_EDGE_PREFILL=amx-bf16` packs eligible F16 or Q8_0 matrices once at load, uses BF16 products with fp32 accumulation and retains ggml for short inputs and readout rows. Use the F16 file for the high-precision path. The default `ggml` uses the selected backend's kernels. MSVC builds omit AMX.
 
+On x86_64 CPUs with AVX2, FMA and F16C, set `BASAL_EDGE_PREFILL=avx2-f16` to pack the F16 prefill matrices at load. The kernel reorders the original half-precision values into groups of 16 outputs. It processes up to six tokens per tile with fp32 activations and accumulation. Prompts shorter than 32 tokens, unsupported shapes and the final readout layers stay on ggml. CPU load rejects non-F16 prefill weights in this mode.
+
+Packing adds two bytes per packed weight alongside the file mapping. Linux can reclaim the original file-backed pages. Short prompts can bring them back into memory. For a smaller file, use Q8_0 with the default `ggml` mode.
+
 Token, per-layer and head tables stay memory-mapped on the host for both values of `host_tables`. Only gathered rows transfer. GPU load checks transformer weights, the graph arena at the largest supported prompt within capacity, and a reserve of 896 MiB for CUDA or 384 MiB otherwise. The limit is the smaller of reported free memory and a nonzero `gpu_budget_mb` in MiB. An oversized plan fails at load. The driver can allocate additional memory outside the plan. Larger capacities can increase the plan. On an H100 at capacity 4,096, nano F16 and mini Q8_0 fit a 6,144 MiB budget. Mini F16 exceeded 8,192 MiB.
 
 ## Check and measure
@@ -54,3 +58,5 @@ python tools/edge/compare.py public-reference candidate --gate runtime
 ```
 
 The parity commands use the separate quality tools and a public reference dump. Benchmark JSON reports warm median latency, throughput and process peak RSS. Measure device memory separately.
+
+To check packed F16 on a supported x86_64 CPU, set `BASAL_EDGE_PREFILL=avx2-f16` before running the commands above. The synthetic test also exercises a final single-row tile and verifies that the loader rejects Q8_0 in this mode.

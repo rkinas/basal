@@ -180,12 +180,18 @@ def check(lib, path, dtype, device):
         assert b"budget" in err.value
         params.gpu_budget_mb = 0
     model = lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+    packed_f16 = device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "avx2-f16"
+    if packed_f16 and dtype.name == "Q8_0":
+        assert not model and b"requires F16" in err.value, err.value
+        return
     assert model, err.value
     try:
         dims = [C.c_int() for _ in range(3)]
         desc = C.create_string_buffer(512)
         assert lib.basal_edge_info(model, *map(C.byref, dims), desc, len(desc)) == 0
         assert [x.value for x in dims] == [HIDDEN, LAYERS, VOCAB] and desc.value
+        if packed_f16:
+            assert b"AVX2_F16" in desc.value
         ids = np.array([VOCAB - 1, 0, 3, 0], np.int32)
         out = np.empty((len(ids), HIDDEN), np.float32)
         assert lib.basal_edge_head_rows(model, ids, len(ids), out) == 0
@@ -193,12 +199,12 @@ def check(lib, path, dtype, device):
         ids[-1] = VOCAB
         assert lib.basal_edge_head_rows(model, ids, len(ids), out) != 0
 
-        def forward(prompts, modes, invalid=False):
+        def forward(prompts, modes, invalid=False, handle=model):
             flat = np.array([token for prompt in prompts for token in prompt], np.int32)
             lens = np.array(list(map(len, prompts)), np.int32)
             result = np.full((len(prompts), HIDDEN), np.nan, np.float32)
             err.value = b""
-            status = lib.basal_edge_forward(model, flat, lens, np.array(modes, np.uint8), len(prompts),
+            status = lib.basal_edge_forward(handle, flat, lens, np.array(modes, np.uint8), len(prompts),
                                             result, err, len(err))
             if invalid:
                 assert status != 0 and err.value
@@ -250,6 +256,17 @@ def check(lib, path, dtype, device):
         norms = np.linalg.norm(actual, axis=1) * np.linalg.norm(expected, axis=1)
         cos = np.sum(actual * expected, axis=1) / norms
         assert np.min(cos) >= (0.9999 if dtype.name == "F16" else 0.998), cos
+        if packed_f16:
+            # Cap the bucket at 57 so the kernel must handle a final single row.
+            params.max_batch_tokens = len(prompt)
+            limited = lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+            assert limited, err.value
+            try:
+                tail = forward([prompt], [1], handle=limited)[0]
+                cosine = tail @ expected[1] / (np.linalg.norm(tail) * np.linalg.norm(expected[1]))
+                assert cosine >= 0.9999, cosine
+            finally:
+                lib.basal_edge_free(limited)
     finally:
         lib.basal_edge_free(model)
     with path.open("r+b") as f:

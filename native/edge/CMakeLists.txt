@@ -40,7 +40,7 @@ FetchContent_Declare(llama_cpp
     SOURCE_SUBDIR ggml)
 FetchContent_MakeAvailable(llama_cpp)
 
-add_library(basal_edge SHARED src/edge.cpp src/weights.cpp src/graph.cpp src/cpu.cpp src/bf16.cpp)
+add_library(basal_edge SHARED src/edge.cpp src/weights.cpp src/graph.cpp src/cpu.cpp src/bf16.cpp src/avx2.cpp)
 target_compile_features(basal_edge PRIVATE cxx_std_17)
 target_include_directories(basal_edge PUBLIC include)
 target_link_libraries(basal_edge PRIVATE ggml ${CMAKE_DL_LIBS})

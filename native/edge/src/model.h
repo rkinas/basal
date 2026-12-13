@@ -1,5 +1,6 @@
 #pragma once
 #include "basal_edge.h"
+#include "avx2.h"
 #include "bf16.h"
 #include "cpu.h"
 #include "ggml-cpp.h"
@@ -45,6 +46,7 @@ struct Weights {
     Tensor tokens, per_layer, head, projection, proj_norm, output_norm, freqs;
     std::vector<Layer> layers;
     std::unique_ptr<Bf16> bf16;
+    std::unique_ptr<Avx2F16> avx2;
     size_t device_bytes = 0;
     std::string packed;
 };

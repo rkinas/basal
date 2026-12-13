@@ -171,12 +171,19 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
     std::unordered_set<Tensor> prefill;
     const char *opt = std::getenv("BASAL_EDGE_PREFILL");
     if (!gpu && opt && *opt && std::strcmp(opt, "ggml") != 0) {
-        if (std::strcmp(opt, "amx-bf16") != 0)
+        if (std::strcmp(opt, "avx2-f16") == 0) {
+            if (!Avx2F16::available())
+                throw std::runtime_error("avx2-f16 requires AVX2, FMA and F16C");
+            avx2 = std::make_unique<Avx2F16>();
+            packed += " AVX2_F16";
+        } else if (std::strcmp(opt, "amx-bf16") == 0) {
+            if (pool.isa != "AMX_INT8" || !Bf16::available())
+                throw std::runtime_error("amx-bf16 requires a usable AMX-BF16 CPU backend");
+            bf16 = std::make_unique<Bf16>();
+            packed += " AMX_BF16";
+        } else {
             throw std::invalid_argument(std::string("unknown BASAL_EDGE_PREFILL: ") + opt);
-        if (pool.isa != "AMX_INT8" || !Bf16::available())
-            throw std::runtime_error("amx-bf16 requires a usable AMX-BF16 CPU backend");
-        bf16 = std::make_unique<Bf16>();
-        packed += " AMX_BF16";
+        }
         prefill.insert(projection);
         for (int i = 0; i <= last_kv; ++i) {
             auto &l = layers[i];
@@ -184,12 +191,19 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
             if (i < last_kv)
                 prefill.insert({l.q, l.output, l.gate, l.up, l.down, l.inp_gate, l.proj});
         }
+        if (avx2) {
+            for (auto t : prefill) {
+                if (t->type != GGML_TYPE_F16)
+                    throw std::runtime_error("avx2-f16 requires F16 prefill weights");
+            }
+        }
     }
     std::map<ggml_backend_buffer_type_t, std::vector<Tensor>> groups;
     for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {
         if (!t->data || t == tokens || t == per_layer || t == head) continue;
         if (prefill.count(t)) {
-            bf16->prepare(t);
+            if (avx2) avx2->prepare(t);
+            else bf16->prepare(t);
             continue;
         }
         auto type = gpu ? ggml_backend_get_default_buffer_type(gpu) : pool.packed_type(t);

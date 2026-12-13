@@ -27,6 +27,11 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         for (auto &m : mask[cut]) m = nullptr;
     }
     auto mm = [&](Tensor a, Tensor x) {
+        // Select the kernel by per-prompt length, even when many short
+        // prompts occupy the same graph.
+        if (w.avx2 && length >= 32) {
+            if (auto z = w.avx2->mul(c, a, x)) return z;
+        }
         if (w.bf16) {
             if (auto z = w.bf16->mul(c, a, x)) return z;
         }
