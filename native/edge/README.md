@@ -23,6 +23,8 @@ Vulkan needs the SDK with `glslc` and SPIRV-Headers. CUDA needs a compatible too
 
 Include the ggml license from [NOTICE](../../NOTICE). Preserve Linux SONAME filenames when packaging. Dynamic builds find modules beside the runtime, including when loaded by Python. The Linux install uses `$ORIGIN`.
 
+Fresh x86_64 builds enable ggml's tiled llamafile matrix multiplication. Set `-DGGML_LLAMAFILE=ON` explicitly when reusing an older CMake cache. See [CPU measurements](BENCHMARKS.md) for timings and parity results.
+
 ## ABI v1
 
 See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`, inspect dimensions and the selected backend with `basal_edge_info`, and serialize calls on each handle. Keep the GGUF unchanged until `basal_edge_free`.

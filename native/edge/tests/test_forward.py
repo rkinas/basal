@@ -218,7 +218,7 @@ def check(lib, path, dtype, device):
         # Check both heterogeneous and shared buckets. Comparing only the
         # cosine to a dequantized oracle can miss order-dependent rounding.
         rng = np.random.default_rng(42)
-        for lengths in [(40, 300), (33, 40, 53, 61), (256, 256), (521, 31)]:
+        for lengths in [(3, 3, 3), (17, 17), (40, 300), (33, 40, 53, 61), (256, 256), (521, 31)]:
             prompts = [rng.integers(0, VOCAB, n, dtype=np.int32) for n in lengths]
             for modes in ([1] * len(lengths), [i % 2 for i in range(len(lengths))]):
                 alone = np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])
