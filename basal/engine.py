@@ -8312,8 +8312,11 @@ def load_u1a16_compact(model_dir, device="cuda", dtype=torch.bfloat16):
     packed_emb_mod = None
 
     expert_format = meta.get("expert_format")
-    if expert_format is not None and (expert_format != "had16_int4_g32_v1" or not tc.enable_moe_block):
-        raise ValueError(f"{model_dir}: unsupported packed expert format {expert_format!r}")
+    if expert_format is not None and (expert_format != "had16_int4_g32_v1"
+                                      or not getattr(tc, "enable_moe_block", False)):
+        raise ValueError(f"{model_dir}: unsupported packed expert format {expert_format!r}"
+                         + ("" if expert_format == "had16_int4_g32_v1" else " (this engine reads had16_int4_g32_v1)")
+                         + ("" if getattr(tc, "enable_moe_block", False) else " for a model without MoE layers"))
     for name, mod in list(model.named_modules()):
         if expert_format and name.endswith(".experts"):
             from .compact_experts import PackedExperts

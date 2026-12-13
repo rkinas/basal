@@ -1689,6 +1689,8 @@ class VarLoopGemma4Graph:
             self.merged += self._fuse_qkv()
         self.args = self._layer_args()
         self._has_moe = any(c.has_moe for _, c in self.args)
+        # packed 4-bit experts (expert_format had16_int4_g32_v1, basal-cortex-1.0-expert-compact)
+        self._packed_experts = any("experts_w4" in p for p, _ in self.args)
         # the mask-free fast path (fast_kernels) reads two-way in attn512_twoway, which takes these head sizes; a global
         # layer of another size would fall back to causal attention there and lose its two-way reading, so such a
         # model keeps the dense masks (every Gemma 4 global layer is 512 wide)
@@ -1784,6 +1786,7 @@ class VarLoopGemma4Graph:
             or fp8_exp_live
             or c.fast_kernels
             or skip_pad_live
+            or self._packed_experts
             or (cd_live and (c.cd_ref != "first" or c.cd_outlier_thresh > 0.0 or c.cd_rms_match))
         )
         if not active:
@@ -1798,7 +1801,7 @@ class VarLoopGemma4Graph:
             "fast_kernels": c.fast_kernels,
             "skip_pad": skip_pad_live,
         }
-        if any("experts_w4" in p for p, _ in self.args):
+        if self._packed_experts:
             opts["expert_format"] = "had16_int4_g32_v1"
         if ws_live:
             opts["workset_v2"] = c.workset_v2
@@ -2345,7 +2348,9 @@ class VarLoopGemma4Graph:
             g = H // k.shape[1]
             # Readout: one query per head, one mask shared by every head.
             # Group the queries instead of materializing g copies of all K/V.
-            group_readout = self._has_moe or (self.chunk_long and k.shape[2] > 4096)
+            # Only the compact models read this way: every other model keeps the
+            # path its calibration and published numbers were measured on.
+            group_readout = self._packed_experts or (self.chunk_long and k.shape[2] > 4096)
             if group_readout and g > 1 and Sq == 1 and (mask is None or mask.shape[1] == 1):
                 with sdpa_kernel([SDPBackend.MATH]):
                     grouped = q.reshape(B, k.shape[1], g, D)
@@ -2663,7 +2668,9 @@ class VarLoopGemma4Graph:
         if not capture_qk:
             q = None
         elif query_rows is not None:
-            q = q.gather(2, query_rows[:, None, :, None].expand(-1, q.shape[1], -1, q.shape[3]))
+            # (clamped as score_salience_v2 clamps the readout rows it reads)
+            rows = query_rows.clamp(0, S - 1)
+            q = q.gather(2, rows[:, None, :, None].expand(-1, q.shape[1], -1, q.shape[3]))
         o_in = o.transpose(1, 2).reshape(B, S, C.heads * C.d)
         h = h + self._rms(_vl_linear(o_in, P["o"]), P["ln_attn"], C.eps)
         del o, o_in
