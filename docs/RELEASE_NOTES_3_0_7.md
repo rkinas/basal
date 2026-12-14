@@ -27,10 +27,18 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
   - **Packed AVX2 F16 (`BASAL_EDGE_PREFILL=avx2-f16`):** on x86_64 laptops with AVX2, FMA, and F16C, packs F16 prefill
     weights into 16-output tiles with fp32 accumulation (`nano` F16 on 8 Xeon Platinum 8460Y+ cores forced to AVX2, 256
     tokens: `641 ms`, `4.6 GiB` RSS, `2,052/2,052` vs fp32).
-- **Native CUDA (`--edge-device cuda`):** on an NVIDIA H100 80 GB under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096
-  tokens): `nano` F16 `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`), `nano-tier2` `10.9 / 40.9 / 221.4 ms` (`3,019 MiB`),
-  `mini-tier2` `18.3 / 65.5 / 311.5 ms` (`5,361 MiB`). `mini-tier1` plans about `6,234 MiB` at 4,096 tokens (8 GB);
-  `mini` F16 needs an 11 GiB budget.
+- **Native CUDA (`--edge-device cuda`) vs PyTorch `--table-offload` (H100 under a 6 GiB cap):** on matched 400×5
+  public `LocalLLaMA/typed-decisions` HTTP traffic (4 / 16 concurrent clients, NVIDIA H100 80 GB capped to 6 GiB):
+  - **`nano`:** use PyTorch `--mode fast-nocompile --table-offload auto` when the card is free (**`146.7 / 161.0 dec/s`**,
+    exact BF16, peak `6,059 MiB`), or native edge `nano-tier1` (`71.0 / 72.0 dec/s`, `3,191 MiB`) / `nano-tier2`
+    (`70.4 / 71.1 dec/s`, `2,835 MiB` on original tier2) when GPU memory is shared or under 6 GB (~half the memory).
+  - **`mini`:** use native edge **`mini-tier2`** first (**`43.1 / 43.5 dec/s`**, peak `4,969 MiB` on original tier2,
+    ~1.2 GiB headroom; `mini-tier1` `43.2 / 43.7 dec/s`, `5,935 MiB`), then PyTorch `--mode int8 --table-offload auto`
+    W8A16 (`32.3 / 32.3 dec/s`, peak `5,831 MiB`) when serving directly from safetensors.
+  - Single-prompt native CUDA latency on H100 under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tokens): `nano` F16
+    `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`), recut `nano-tier2` `10.9 / 40.9 / 221.4 ms` (`3,019 MiB`), recut
+    `mini-tier2` `18.3 / 65.5 / 311.5 ms` (`5,361 MiB`). `mini-tier1` plans about `6,234 MiB` at 4,096 tokens (8 GB);
+    `mini` F16 needs an 11 GiB budget. These are H100-under-cap numbers; physical 6–8 GB cards will differ.
 
 ## 6–8 GB NVIDIA GPUs in PyTorch (`--table-offload` and 1×128 W8A16)
 
