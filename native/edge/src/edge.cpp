@@ -2,31 +2,56 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 constexpr size_t mib = 1024 * 1024;
 constexpr size_t cuda_floor = 896 * mib;
 constexpr size_t gpu_reserve = 384 * mib;
+constexpr int cuda_tile = 256;
+
+int cuda_batch_limit() {
+    const char *env = std::getenv("BASAL_EDGE_CUDA_BATCH");
+    const std::string_view value = env ? env : "";
+    if (value.empty() || value == "auto" || value == "4") return 4;
+    if (value == "2") return 2;
+    if (value == "1") return 1;
+    throw std::invalid_argument("BASAL_EDGE_CUDA_BATCH must be auto, 1, 2 or 4");
+}
+
+bool cuda_uses_cublas(ggml_backend_t backend) {
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
+    auto features = reinterpret_cast<ggml_backend_get_features_t>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_features"));
+    if (!features) return false;
+    for (auto f = features(reg); f && f->name; ++f)
+        if (std::string_view(f->name) == "FORCE_CUBLAS") return true;
+    return false;
+}
 
 // ggml's CUDA pool lives outside the graph allocator. The pinned cuBLAS
-// prefill converts a matrix, its activations and its output to half. These
-// temporaries overlap within a matmul and are reused by the next one.
+// prefill converts a matrix, its activations and its output to half. Include
+// materialized attention if flash is unavailable. Operations reuse the pool.
 size_t cuda_reserve(ggml_cgraph *graph) {
     size_t peak = 0;
     for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
         auto node = ggml_graph_node(graph, i);
         if (node->op != GGML_OP_MUL_MAT || node->src[1]->ne[1] == 1) continue;
         auto a = node->src[0];
-        if (a->op != GGML_OP_NONE) continue; // attention scores, not a weight
         size_t weights = size_t(ggml_nelements(a));
         size_t x = size_t(ggml_nelements(node->src[1]));
         size_t y = size_t(ggml_nelements(node));
         size_t half = 2 * (x + y + (a->type == GGML_TYPE_F16 ? 0 : weights));
-        peak = std::max({peak, half, 4 * weights});
+        // BF16 uses a direct F32 output. F32 can require a full weight cast.
+        peak = std::max({peak, half, 2 * (weights + x), 4 * weights});
     }
     // Include the CUDA context and handle. Round up for allocator alignment.
     constexpr size_t step = 16 * mib;
@@ -64,11 +89,12 @@ struct basal_edge_model {
     std::string description;
     int capacity;
     bool cuda = false;
+    int cuda_rows = 1;
 
     int bucket(int used) const {
         // On CUDA the global 512-wide flash kernel requires a multiple
         // of 256 keys. Use the same rule for sizing and actual requests.
-        if (cuda) return (used + 255) / 256 * 256;
+        if (cuda) return (used + cuda_tile - 1) / cuda_tile * cuda_tile;
         if (used < 32) return used;
         return std::min(capacity, (used + 31) / 32 * 32);
     }
@@ -117,8 +143,8 @@ struct basal_edge_model {
                 // Check smaller buckets from the top. On backends with
                 // unpadded capacity, bisect the token range instead.
                 int fit = 0, upper = t;
-                while (upper - fit > (cuda ? 256 : 1)) {
-                    int n = cuda ? upper - 256 : (upper + fit) / 2;
+                while (upper - fit > (cuda ? cuda_tile : 1)) {
+                    int n = cuda ? upper - cuda_tile : (upper + fit) / 2;
                     edge::Graph probe(w, gpu.get(), n, 1);
                     size_t bytes = 0;
                     ggml_gallocr_reserve_n_size(alloc.get(), probe.graph, nullptr, nullptr, &bytes);
@@ -141,12 +167,99 @@ struct basal_edge_model {
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
             s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib
               << "MiB reserve=" << margin / mib << "MiB";
+            if (cuda) {
+                auto start = std::chrono::steady_clock::now();
+                auto reason = configure_cuda_batch(scratch, margin);
+                auto elapsed = std::chrono::steady_clock::now() - start;
+                s << " cuda_rows=" << cuda_rows << " cuda_pack=" << reason
+                  << " cuda_check_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+            }
         } else {
             s << " " << pool.isa << " threads=" << pool.threads << w.packed;
         }
         s << " blocks=" << ggml_type_name(w.layers.front().q->type)
           << " mmap token=" << ggml_type_name(w.tokens->type) << " ple=" << ggml_type_name(w.per_layer->type);
         description = s.str();
+    }
+
+    const char *configure_cuda_batch(size_t scratch, size_t margin) {
+        int limit = cuda_batch_limit();
+        if (limit == 1) return "disabled";
+        if (!cuda_uses_cublas(gpu.get())) return "mmq";
+        if (capacity < cuda_tile) return "capacity";
+
+        // A backend may lack a packed operation even when it supports
+        // the complete single-prompt graph. Preserve the latter on failure.
+        const char *reason;
+        try {
+            reason = probe_cuda_batch(limit, scratch, margin);
+        } catch (const std::runtime_error &) {
+            reason = "probe-error";
+            cuda_rows = 1;
+        }
+        current.reset();
+        return reason;
+    }
+
+    const char *probe_cuda_batch(int limit, size_t scratch, size_t margin) {
+        // A pack cannot increase the advertised single-prompt memory plan.
+        // Use a separate sizing allocator to leave the reserved arena intact.
+        ggml_gallocr_ptr probe(ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu.get())));
+        if (!probe) throw std::bad_alloc();
+        for (int rows = 2; rows <= limit; ++rows) {
+            edge::Graph pack(w, gpu.get(), cuda_tile, rows);
+            size_t bytes = 0;
+            ggml_gallocr_reserve_n_size(probe.get(), pack.graph, nullptr, nullptr, &bytes);
+            if (bytes > scratch || cuda_reserve(pack.graph) > margin) break;
+            cuda_rows = rows;
+        }
+        if (cuda_rows == 1) return "budget";
+        if (!check_cuda_batch()) {
+            cuda_rows = 1;
+            return "mismatch";
+        }
+        return "verified";
+    }
+
+    bool check_cuda_batch() {
+        // cuBLAS can split a reduction differently across columns, depending
+        // on the GPU and weight shape. Cross column 128 in both pack orders
+        // and exercise every enabled readout count on the actual weights.
+        int32_t lengths[] = {165, 56, 21, 14};
+        if (cuda_rows == 2) lengths[1] = 91;
+        if (cuda_rows == 3) lengths[2] = 35;
+        constexpr uint8_t directions[] = {1, 0, 1, 0};
+        std::vector<std::vector<int32_t>> prompts(cuda_rows);
+        std::vector<float> solo(cuda_rows * w.hidden), packed(solo.size());
+        uint32_t seed = 307;
+        for (int i = 0; i < cuda_rows; ++i) {
+            prompts[i].resize(lengths[i]);
+            for (auto &id : prompts[i]) {
+                seed = seed * 1664525u + 1013904223u;
+                id = int32_t(seed % w.vocab);
+            }
+            forward(prompts[i].data(), lengths + i, directions + i, 1, solo.data() + i * w.hidden);
+        }
+        for (float v : solo) if (!std::isfinite(v)) return false;
+        for (int n = 2; n <= cuda_rows; ++n) {
+            for (bool reverse : {false, true}) {
+                std::vector<int32_t> tokens, lens;
+                std::vector<uint8_t> flags;
+                for (int i = 0; i < n; ++i) {
+                    int j = reverse ? n - 1 - i : i;
+                    tokens.insert(tokens.end(), prompts[j].begin(), prompts[j].end());
+                    lens.push_back(lengths[j]);
+                    flags.push_back(directions[j]);
+                }
+                forward(tokens.data(), lens.data(), flags.data(), n, packed.data());
+                for (int i = 0; i < n; ++i) {
+                    int j = reverse ? n - 1 - i : i;
+                    if (std::memcmp(packed.data() + i * w.hidden, solo.data() + j * w.hidden,
+                                    w.hidden * sizeof(float))) return false;
+                }
+            }
+        }
+        return true;
     }
 
     void forward(const int32_t *tokens, const int32_t *lens, const uint8_t *two_way, int n, float *out) {
@@ -164,12 +277,12 @@ struct basal_edge_model {
             if (tokens[i] < 0 || tokens[i] >= w.vocab) throw std::invalid_argument("token id outside vocabulary");
 
         edge::CpuAffinity guard(pool);
-        // A prompt keeps its standalone attention geometry. Changing a
-        // reduction boundary can change the next Q8 activation scale. GPU
-        // kernel selection is shape-dependent. CPU flash also splits long
-        // single queries over workers only for a single stream.
+        // GPU kernel selection is shape-dependent. Keep each prompt's
+        // standalone attention geometry and the same prefill column count.
         for (int b = 0; b < n;) {
             int rows = 1, used = lens[b], length = bucket(used);
+            while (rows < cuda_rows && b + rows < n && used + lens[b + rows] <= cuda_tile)
+                used += lens[b + rows++];
             // ggml's AMX buffers index a distinct weight plane per stream.
             // Our BF16 panels instead multiply all input rows together.
             // Mapped F16 readouts can still use one GEMV per stream.

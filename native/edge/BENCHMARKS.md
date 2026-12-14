@@ -62,3 +62,16 @@ The replay compares 2,052 public decisions with FP32. Every path agreed at a mar
 | mini tier 2 | 2,037 → 2,042 | 0.00776 → 0.00673 | −0.147 (−0.444, +0.145) |
 
 Both original tier 2 files still exceed twice the BF16 probability error. Peak device usage was sampled with `nvidia-smi` every 50 ms through the 4,352-token CUDA bucket. A separate 4,352-token causal run confirmed 6,063 MiB for mini tier 1 with cuBLAS. Its 6,139 MiB plan includes 928 MiB for the CUDA context and workspace. On a 6 GiB device, display memory alone can prevent this plan from fitting. The speed comparison remains unmeasured on consumer Turing, Ampere and Ada GPUs. MMQ may win there.
+
+## CUDA packing
+
+On the same H100, a 256-column prefill can fit four 64-token prompts or two 128-token prompts. These are median milliseconds per prompt over seven calls after three warmups. At 192 tokens each prompt ran alone.
+
+| Model | 64 tokens, one → four | 128 tokens, one → two | 192 tokens, one |
+| --- | ---: | ---: | ---: |
+| nano tier 2 | 8.13 → 3.94 | 9.00 → 6.22 | 9.87 |
+| mini tier 1 | 14.81 → 6.28 | 15.62 → 10.05 | 16.67 |
+
+With eight decisions per call, the full public replay matched the standalone hidden rows bit for bit in both ascending and descending length order on each of the four mixed files. Peak device memory was 6,065 MiB. The 2,000 typed-decision records were all at least 167 tokens long. Only 13 of the 2,052 individual prefill calls were saved in ascending order, all among the bundled examples.
+
+The startup probe took 333 ms for nano tier 2 and 428 ms for mini tier 1 on the first load in a fresh process. Warm medians over three reloads were 134 and 218 ms respectively. A negative control that packed mini's per-layer embedding projection changed outputs past column 128. The probe disabled packing, and both input orders then matched standalone execution exactly.

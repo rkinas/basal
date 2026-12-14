@@ -9,8 +9,12 @@ namespace edge {
 
 Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : length(length), batch(batch) {
     const int layers = int(w.layers.size());
-    const int p = w.ple, h = w.hidden, total = length * batch;
-    const size_t nodes = 128 + layers * 80;
+    // Attention always operates on a padded block per prompt. A CUDA
+    // pack concatenates only live rows for the shared prefill matmuls.
+    const int p = w.ple, h = w.hidden, padded = length * batch;
+    const int lanes = gpu ? batch : 1;
+    const int total = gpu ? length : padded;
+    const size_t nodes = 128 + layers * (80 + 24 * (lanes - 1));
     ctx.reset(ggml_init({ggml_graph_overhead_custom(nodes, false) + nodes * ggml_tensor_overhead(), nullptr, true}));
     auto c = ctx.get();
     if (!c) throw std::bad_alloc();
@@ -20,9 +24,20 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         ggml_set_input(t);
         return t;
     };
-    read = input(GGML_TYPE_I32, batch);
+    // A CUDA pack always has exactly one standalone GEMM's worth of columns.
+    // Keep the row maps in one upload alongside the readout indices.
+    read = input(GGML_TYPE_I32, batch + (lanes > 1 ? padded + total : 0));
+    auto last = read;
+    Tensor expand = nullptr, compact = nullptr;
+    if (lanes > 1) {
+        last = ggml_view_1d(c, read, batch, 0);
+        expand = ggml_view_1d(c, read, padded, batch * sizeof(int32_t));
+        compact = ggml_view_1d(c, read, total, (batch + padded) * sizeof(int32_t));
+        for (auto part : {last, expand, compact}) ggml_build_forward_expand(graph, part);
+    }
+    auto unpack = [&](Tensor t) { return expand ? ggml_get_rows(c, t, expand) : t; };
     for (int cut : {0, 1}) {
-        int n = cut ? batch : total;
+        int n = cut ? batch : padded;
         pos[cut] = input(GGML_TYPE_I32, n);
         for (auto &m : mask[cut]) m = nullptr;
     }
@@ -37,16 +52,31 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         }
         // Preserve the GEMV path after the cut even for multiple readouts.
         // Every stream retains its own row count and quantization grouping.
-        if (batch == 1) return ggml_mul_mat(c, a, x);
+        if (batch == 1 || (gpu && x->ne[1] == total)) return ggml_mul_mat(c, a, x);
         auto planes = ggml_reshape_3d(c, x, x->ne[0], x->ne[1] / batch, batch);
         return ggml_reshape_2d(c, ggml_mul_mat(c, a, planes), a->ne[1], x->ne[1]);
     };
     auto norm = [&](Tensor x, Tensor gain) { return ggml_mul(c, ggml_rms_norm(c, x, w.eps), gain); };
-    auto row = [&](Tensor x) { return ggml_get_rows(c, x, read); };
-    auto heads_first = [&](Tensor x) {
-        x = ggml_reshape_4d(c, x, x->ne[0], x->ne[1], x->ne[2] / batch, batch);
+    auto row = [&](Tensor x) { return ggml_get_rows(c, x, last); };
+    auto heads_first = [&](Tensor x, int streams) {
+        x = ggml_reshape_4d(c, x, x->ne[0], x->ne[1], x->ne[2] / streams, streams);
         return ggml_permute(c, x, 0, 2, 1, 3);
     };
+    auto plane = [&](Tensor t, int b) {
+        if (lanes == 1) return t;
+        return ggml_view_4d(c, t, t->ne[0], t->ne[1], t->ne[2], 1,
+                            t->nb[1], t->nb[2], t->nb[3], b * t->nb[3]);
+    };
+    std::vector<std::array<Tensor, 2>> positions(lanes);
+    for (int b = 0; b < lanes; ++b) {
+        for (int cut : {0, 1}) {
+            const auto count = pos[cut]->ne[0] / lanes;
+            auto &t = positions[b][cut];
+            t = lanes == 1 ? pos[cut] : ggml_view_1d(c, pos[cut], count, b * count * sizeof(int32_t));
+            // Avoid inserting a view in the middle of RMS_NORM/MUL/ROPE.
+            if (lanes > 1) ggml_build_forward_expand(graph, t);
+        }
+    }
 
     Tensor x, table;
     if (gpu) {
@@ -58,7 +88,21 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         table = ggml_get_rows(c, w.per_layer, ids);
     }
     x = ggml_scale(c, x, std::sqrt(float(h)));
-    auto projected = ggml_scale(c, mm(w.projection, x), 1 / std::sqrt(float(h)));
+    Tensor projected = nullptr;
+    if (lanes > 1) {
+        // mini's 2560 x 10752 PLE projection changes the reduction for
+        // columns 128..255. Preserve each prompt's standalone columns.
+        auto expanded = unpack(x);
+        for (int b = 0; b < lanes; ++b) {
+            auto part = ggml_view_2d(c, expanded, h, length, expanded->nb[1], b * length * expanded->nb[1]);
+            auto result = ggml_mul_mat(c, w.projection, part);
+            projected = projected ? ggml_concat(c, projected, result, 1) : result;
+        }
+        projected = ggml_get_rows(c, projected, compact);
+    } else {
+        projected = mm(w.projection, x);
+    }
+    projected = ggml_scale(c, projected, 1 / std::sqrt(float(h)));
     projected = norm(ggml_reshape_3d(c, projected, p, layers, total), w.proj_norm);
     auto inp = ggml_add(c, ggml_reshape_2d(c, projected, p * layers, total), ggml_scale(c, table, std::sqrt(float(p))));
     Tensor tail = nullptr;
@@ -83,12 +127,12 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         };
         auto a = norm(x, l.attn_norm);
         if (l.k) {
-            auto k = ggml_reshape_3d(c, mm(l.k, a), d, w.kv_heads, total);
-            auto v = ggml_reshape_3d(c, mm(l.v, a), d, w.kv_heads, total);
+            auto k = ggml_reshape_3d(c, unpack(mm(l.k, a)), d, w.kv_heads, padded);
+            auto v = ggml_reshape_3d(c, unpack(mm(l.v, a)), d, w.kv_heads, padded);
             k = rotate(norm(k, l.k_norm), pos[0]);
             v = ggml_rms_norm(c, v, w.eps);
-            keys[sw] = heads_first(gpu ? ggml_cast(c, k, GGML_TYPE_F16) : k);
-            values[sw] = heads_first(gpu ? ggml_cast(c, v, GGML_TYPE_F16) : v);
+            keys[sw] = heads_first(gpu ? ggml_cast(c, k, GGML_TYPE_F16) : k, batch);
+            values[sw] = heads_first(gpu ? ggml_cast(c, v, GGML_TYPE_F16) : v, batch);
         }
         // last_kv contributes K/V for every token, even though its own Q,
         // residuals, MLP and all later layers only need the readouts.
@@ -97,24 +141,34 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
             a = row(a);
             inp = tail ? tail : row(inp);
         }
-        auto q = ggml_reshape_3d(c, mm(l.q, a), d, w.heads, n);
-        q = heads_first(rotate(norm(q, l.q_norm), pos[cut]));
+        auto queries = mm(l.q, a);
+        if (!cut) queries = unpack(queries);
         auto &m = mask[cut][sw];
         if (!m) {
-            m = ggml_new_tensor_4d(c, GGML_TYPE_F16, length, n / batch, 1, batch);
+            m = ggml_new_tensor_4d(c, GGML_TYPE_F16, length, cut ? 1 : length, 1, batch);
             ggml_set_input(m);
         }
-        // Gemma 4 has unit attention scale, including the 512-wide global heads.
-        auto o = ggml_flash_attn_ext(c, q, keys[sw], values[sw], m, 1, 0, 0);
-        if (gpu && !ggml_backend_supports_op(gpu, o)) {
-            // Some devices lack a 512-wide flash kernel. Keep the same GQA
-            // broadcast and explicit mask with materialized attention scores.
-            auto scores = ggml_mul_mat(c, keys[sw], q);
-            auto probs = ggml_soft_max_ext(c, scores, m, 1, 0);
-            auto vt = ggml_cont(c, ggml_transpose(c, values[sw]));
-            o = ggml_cont(c, ggml_permute(c, ggml_mul_mat(c, vt, probs), 0, 2, 1, 3));
+        // Keep both query normalization and attention at standalone size.
+        Tensor o = nullptr;
+        for (int b = 0; b < lanes; ++b) {
+            const int rows = (cut ? batch : padded) / lanes;
+            auto part = lanes == 1 ? queries : ggml_view_2d(c, queries, queries->ne[0], rows,
+                                                           queries->nb[1], b * rows * queries->nb[1]);
+            auto q = ggml_reshape_3d(c, part, d, w.heads, rows);
+            q = heads_first(rotate(norm(q, l.q_norm), positions[b][cut]), batch / lanes);
+            auto k = plane(keys[sw], b), v = plane(values[sw], b), block = plane(m, b);
+            // Gemma 4 has unit attention scale, including the 512-wide global heads.
+            auto output = ggml_flash_attn_ext(c, q, k, v, block, 1, 0, 0);
+            if (gpu && !ggml_backend_supports_op(gpu, output)) {
+                auto scores = ggml_mul_mat(c, k, q);
+                auto probs = ggml_soft_max_ext(c, scores, block, 1, 0);
+                auto vt = ggml_cont(c, ggml_transpose(c, v));
+                output = ggml_cont(c, ggml_permute(c, ggml_mul_mat(c, vt, probs), 0, 2, 1, 3));
+            }
+            output = ggml_reshape_2d(c, output, d * w.heads, rows);
+            o = o ? ggml_concat(c, o, output, 1) : output;
         }
-        o = ggml_reshape_2d(c, o, d * w.heads, n);
+        if (!cut && compact) o = ggml_get_rows(c, o, compact);
         x = ggml_add(c, x, norm(mm(l.output, o), l.post_attn));
         auto y = norm(x, l.ffn_norm);
         y = ggml_mul(c, ggml_gelu(c, mm(l.gate, y)), mm(l.up, y));
@@ -142,15 +196,28 @@ static void upload(Tensor t, const void *data) {
 
 void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens, const int32_t *lens,
                 const uint8_t *two_way, float *out) {
-    std::vector<int32_t> positions(length * batch), last(batch), read_pos(batch);
-    std::vector<int32_t> padded(length * batch);
+    std::vector<int32_t> positions(length * batch), last(read->ne[0]), read_pos(batch);
+    std::vector<int32_t> padded(ids ? length * batch : length);
+    int used = 0;
     for (int b = 0; b < batch; ++b) {
+        if (!ids && used + lens[b] > length) throw std::invalid_argument("GPU pack exceeds prefill width");
         const int start = b * length;
         std::iota(positions.begin() + start, positions.begin() + start + lens[b], 0);
-        std::copy_n(tokens, lens[b], padded.begin() + start);
+        const int offset = ids ? start : used;
+        std::copy_n(tokens, lens[b], padded.begin() + offset);
         tokens += lens[b];
-        last[b] = start + lens[b] - 1;
+        last[b] = offset + lens[b] - 1;
         read_pos[b] = lens[b] - 1;
+        if (!ids && batch > 1) {
+            // Padded queries can see only themselves. Duplicate the prompt's
+            // first row there, so they never read another prompt's values.
+            auto expand = last.data() + batch + start;
+            std::fill_n(expand, length, offset);
+            std::iota(expand, expand + lens[b], offset);
+            auto compact = last.data() + batch + length * batch + offset;
+            std::iota(compact, compact + lens[b], start);
+        }
+        used += lens[b];
     }
     upload(read, last.data());
     upload(pos[0], positions.data());
@@ -161,7 +228,7 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
     } else {
         for (auto pair : {std::make_pair(w.tokens, embeddings), std::make_pair(w.per_layer, ple)}) {
             std::vector<float> rows(ggml_nelements(pair.second));
-            gather(pair.first, padded.data(), lens[0], rows.data());
+            gather(pair.first, padded.data(), used, rows.data());
             upload(pair.second, rows.data());
         }
     }
@@ -181,7 +248,7 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
                 std::fill(r + first, r + end + 1, 0);
             }
             for (int j = lens[b]; j < length; ++j) block[size_t(j) * length + j] = 0;
-            std::copy_n(full.data() + size_t(last[b]) * length, length, ends.data() + size_t(b) * length);
+            std::copy_n(block + size_t(read_pos[b]) * length, length, ends.data() + size_t(b) * length);
         }
         if (mask[0][sw]) upload(mask[0][sw], full.data());
         if (mask[1][sw]) upload(mask[1][sw], ends.data());

@@ -202,6 +202,14 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
         assert lib.basal_edge_info(model, *map(C.byref, dims), desc, len(desc)) == 0
         assert [x.value for x in dims] == [HIDDEN, LAYERS, VOCAB] and desc.value
         if desc.value.startswith(b"CUDA"):
+            assert b"cuda_rows=" in desc.value and b"cuda_check_ms=" in desc.value
+            if os.environ.get("BASAL_EDGE_CUDA_BATCH") == "1":
+                assert b"cuda_rows=1 cuda_pack=disabled" in desc.value
+            elif b"cuda_rows=1 " not in desc.value:
+                assert b"cuda_pack=verified" in desc.value
+            with patch.dict(os.environ, BASAL_EDGE_CUDA_BATCH="invalid"):
+                assert not lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+                assert b"BASAL_EDGE_CUDA_BATCH" in err.value
             # Give an 8k request only the 1k plan plus rounding room.
             # A recommendation must itself load, and one more token must
             # require a larger CUDA bucket than the budget allows.
@@ -262,6 +270,8 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
         # The eight 128-token buckets exercise a full AMX prefill pack.
         cases = [(3, 3, 3), (16, 16), (17, 17), (32, 32), (40, 300), (33, 40, 53, 61),
                  (97, 99, 101, 109, 112, 117, 127, 128), (256, 256), (521, 31)]
+        if desc.value.startswith(b"CUDA"):
+            cases.extend([(1, 255), (165, 91), (165, 92), (128, 128), (1, 127, 128), (64,) * 4])
         if overrides:
             # The full set of bucket shapes is covered by the uniform files.
             cases = [(33, 40, 53, 61)]
