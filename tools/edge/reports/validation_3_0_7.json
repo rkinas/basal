@@ -170,8 +170,61 @@
         "passed": true
       },
       "vulkan_nointdot": {
-        "status": "gap",
-        "reason": "Full 2,052 Vulkan replay not yet run on nano-f16.gguf"
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.001557,
+        "bf16_ratio": 0.35,
+        "p99_dp": 0.01222,
+        "max_dp": 0.034556,
+        "same_top_all": 0.997076,
+        "same_top_all_count": "2046/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999995,
+        "hidden_cos_min": 0.999551,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.659658,
+        "acc_delta_pt": -0.147,
+        "acc_ci95_pt": [
+          -0.344,
+          0.0
+        ],
+        "backend": "Vulkan0 weights=3580MiB arena=473MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "nano-f16.gguf",
+        "elapsed_s": 31.17,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/nano-f16-vulkan/check-2052.json",
+        "job": "67539137",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=3580MiB arena=450MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 10.379,
+              "peak_rss_mib": 237.3
+            },
+            "1024": {
+              "median_ms": 23.066,
+              "peak_rss_mib": 361.2
+            },
+            "4096": {
+              "median_ms": 125.431,
+              "peak_rss_mib": 816.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/gaps-f98c9b7af337/validation/nano-f16-vulkan/speed.jsonl"
+        ],
+        "speed_job": "67539137",
+        "peak_vram_mib": 4410,
+        "vram_source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/nano-f16-vulkan/vram",
+        "same_top_all_matched": 2046,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       },
       "cpu_amx_w8a16": {
         "status": "not_applicable",
@@ -573,8 +626,58 @@
         "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
       },
       "metal": {
-        "status": "gap",
-        "reason": "Full 2,052 Metal replay not yet run on nano-tier1.gguf"
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007042,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.049763,
+        "max_dp": 0.085899,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999797,
+        "hidden_cos_min": 0.99513,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.348,
+          0.248
+        ],
+        "backend": "MTL0 weights=2045MiB arena=414MiB reserve=384MiB gather_threads=4 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 169.95,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/nano-tier1-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=2045MiB arena=393MiB reserve=384MiB gather_threads=4 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 58.146,
+              "peak_rss_mib": 4261.7
+            },
+            "1024": {
+              "median_ms": 208.14,
+              "peak_rss_mib": 4321.0
+            },
+            "4096": {
+              "median_ms": 911.278,
+              "peak_rss_mib": 4582.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/nano-tier1-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       }
     },
     "nano-tier2": {
@@ -790,8 +893,58 @@
         "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
       },
       "metal": {
-        "status": "gap",
-        "reason": "Full 2,052 Metal replay not yet run on nano-tier2-recut.gguf"
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007891,
+        "bf16_ratio": 1.79,
+        "p99_dp": 0.051525,
+        "max_dp": 0.104485,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999703,
+        "hidden_cos_min": 0.993696,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660147,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.395,
+          0.197
+        ],
+        "backend": "MTL0 weights=1784MiB arena=407MiB reserve=384MiB gather_threads=4 upload=f32/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "nano-tier2.gguf",
+        "elapsed_s": 164.98,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/nano-tier2-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=1784MiB arena=386MiB reserve=384MiB gather_threads=4 upload=f32/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 57.159,
+              "peak_rss_mib": 3733.3
+            },
+            "1024": {
+              "median_ms": 213.328,
+              "peak_rss_mib": 3814.8
+            },
+            "4096": {
+              "median_ms": 901.128,
+              "peak_rss_mib": 4068.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/nano-tier2-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       }
     },
     "mini-f16": {
@@ -857,8 +1010,61 @@
         "passed": true
       },
       "vulkan_nointdot": {
-        "status": "gap",
-        "reason": "Full 2,052 Vulkan replay not yet run on mini-f16.gguf"
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.001196,
+        "bf16_ratio": 0.39,
+        "p99_dp": 0.009334,
+        "max_dp": 0.034666,
+        "same_top_all": 0.999025,
+        "same_top_all_count": "2050/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999989,
+        "hidden_cos_min": 0.999226,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.724694,
+        "acc_delta_pt": 0.098,
+        "acc_ci95_pt": [
+          0.0,
+          0.249
+        ],
+        "backend": "Vulkan0 weights=7579MiB arena=601MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "mini-f16.gguf",
+        "elapsed_s": 44.79,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-vulkan/check-2052.json",
+        "job": "67539137",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=7579MiB arena=572MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 19.075,
+              "peak_rss_mib": 173.1
+            },
+            "1024": {
+              "median_ms": 45.386,
+              "peak_rss_mib": 308.4
+            },
+            "4096": {
+              "median_ms": 213.182,
+              "peak_rss_mib": 808.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-vulkan/speed.jsonl"
+        ],
+        "speed_job": "67539137",
+        "peak_vram_mib": 8594,
+        "vram_source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-vulkan/vram",
+        "same_top_all_matched": 2050,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       },
       "cpu_amx_w8a16": {
         "status": "not_applicable",
@@ -919,34 +1125,112 @@
         "passed": true
       },
       "cpu_avx2_f16": {
-        "status": "gap",
-        "reason": "8-core AVX2-F16 speed measured (2,403 / 9,198 / 38,563 ms) but full 2,052 parity replay not run on mini-f16 avx2-f16",
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 9.1e-05,
+        "bf16_ratio": 0.03,
+        "p99_dp": 0.000804,
+        "max_dp": 0.002432,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999997,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "CPU AVX2 threads=8 AVX2_F16 prefill=avx2-f16(explicit) blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "mini-f16.gguf",
+        "elapsed_s": 2254.45,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-avx2-f16/check-2052.json",
+        "job": "67539135",
         "speed": {
           "threads": 8,
-          "backend": "CPU AVX2 threads=8 AVX2_F16 blocks=f16 mmap token=f16 ple=f16",
+          "backend": "CPU AVX2 threads=8 AVX2_F16 prefill=avx2-f16(explicit) blocks=f16 mmap token=f16 ple=f16",
           "lengths": {
             "256": {
-              "median_ms": 2403.048,
-              "peak_rss_mib": 7681.8
+              "median_ms": 2338.481,
+              "peak_rss_mib": 7684.6
             },
             "1024": {
-              "median_ms": 9198.3,
-              "peak_rss_mib": 7907.3
+              "median_ms": 8919.232,
+              "peak_rss_mib": 7918.0
             },
             "4096": {
-              "median_ms": 38562.911,
-              "peak_rss_mib": 8819.5
+              "median_ms": 37145.141,
+              "peak_rss_mib": 8863.8
             }
           }
         },
         "speed_source_files": [
-          "edge307/runtime/lp-mini-tuned-avx2-f16.jsonl",
-          "edge307/runtime/lp-mini-tuned-avx2-f16-long.jsonl"
-        ]
+          "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-avx2-f16/speed.jsonl"
+        ],
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       },
       "metal": {
-        "status": "gap",
-        "reason": "Full 2,052 Metal replay not yet run on mini-f16.gguf"
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000135,
+        "bf16_ratio": 0.04,
+        "p99_dp": 0.001144,
+        "max_dp": 0.002972,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999985,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "MTL0 weights=7579MiB arena=601MiB reserve=384MiB gather_threads=4 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "mini-f16.gguf",
+        "elapsed_s": 634.83,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/mini-f16-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=7579MiB arena=572MiB reserve=384MiB gather_threads=4 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 197.145,
+              "peak_rss_mib": 10779.5
+            },
+            "1024": {
+              "median_ms": 729.719,
+              "peak_rss_mib": 10779.5
+            },
+            "4096": {
+              "median_ms": 3032.208,
+              "peak_rss_mib": 10779.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/mini-f16-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       }
     },
     "mini-tier1": {
@@ -1226,8 +1510,58 @@
         "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
       },
       "metal": {
-        "status": "gap",
-        "reason": "Full 2,052 Metal replay not yet run on final mini-tier1-ple-q6k.gguf (44-row smoke existed only for earlier IQ4_XS PLE mini-tier1)"
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.00475,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.038107,
+        "max_dp": 0.086908,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999666,
+        "hidden_cos_min": 0.98866,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.495,
+          0.097
+        ],
+        "backend": "MTL0 weights=4577MiB arena=633MiB reserve=384MiB gather_threads=4 upload=q8_0/f32 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1.gguf",
+        "elapsed_s": 645.84,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/mini-tier1-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=4577MiB arena=602MiB reserve=384MiB gather_threads=4 upload=q8_0/f32 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 199.537,
+              "peak_rss_mib": 9323.1
+            },
+            "1024": {
+              "median_ms": 909.6,
+              "peak_rss_mib": 9434.2
+            },
+            "4096": {
+              "median_ms": 3580.053,
+              "peak_rss_mib": 9878.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/mini-tier1-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       }
     },
     "mini-tier2": {
@@ -1445,67 +1779,68 @@
         "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
       },
       "metal": {
-        "status": "gap",
-        "reason": "Full 2,052 Metal replay not yet run on final mini-tier2-ple-q6k.gguf (44-row smoke existed only for earlier pre-recut mini-tier2)"
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.00524,
+        "bf16_ratio": 1.71,
+        "p99_dp": 0.038497,
+        "max_dp": 0.092477,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999083,
+        "hidden_cos_min": 0.987441,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.295,
+          0.294
+        ],
+        "backend": "MTL0 weights=3874MiB arena=622MiB reserve=384MiB gather_threads=4 upload=f32/f32 blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "mini-tier2.gguf",
+        "elapsed_s": 680.09,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/mini-tier2-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=3874MiB arena=592MiB reserve=384MiB gather_threads=4 upload=f32/f32 blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 196.08,
+              "peak_rss_mib": 7938.2
+            },
+            "1024": {
+              "median_ms": 748.817,
+              "peak_rss_mib": 8054.4
+            },
+            "4096": {
+              "median_ms": 3146.617,
+              "peak_rss_mib": 8552.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/mini-tier2-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       }
     }
   },
-  "gaps": [
-    {
-      "file": "nano-f16",
-      "gguf_path": "edge307/runtime/nano-f16.gguf",
-      "runtime": "vulkan_nointdot",
-      "runtime_label": "Vulkan (int-dot off)",
-      "reason": "Full 2,052 Vulkan replay not yet run on nano-f16.gguf"
-    },
-    {
-      "file": "nano-tier1",
-      "gguf_path": "edge307/quality/gguf/nano-tier1.gguf",
-      "runtime": "metal",
-      "runtime_label": "Metal (Apple Silicon)",
-      "reason": "Full 2,052 Metal replay not yet run on nano-tier1.gguf"
-    },
-    {
-      "file": "nano-tier2",
-      "gguf_path": "edge307/quality/gguf/nano-tier2-recut.gguf",
-      "runtime": "metal",
-      "runtime_label": "Metal (Apple Silicon)",
-      "reason": "Full 2,052 Metal replay not yet run on nano-tier2-recut.gguf"
-    },
-    {
-      "file": "mini-f16",
-      "gguf_path": "edge307/runtime/mini-f16.gguf",
-      "runtime": "vulkan_nointdot",
-      "runtime_label": "Vulkan (int-dot off)",
-      "reason": "Full 2,052 Vulkan replay not yet run on mini-f16.gguf"
-    },
-    {
-      "file": "mini-f16",
-      "gguf_path": "edge307/runtime/mini-f16.gguf",
-      "runtime": "cpu_avx2_f16",
-      "runtime_label": "CPU avx2-f16",
-      "reason": "8-core AVX2-F16 speed measured (2,403 / 9,198 / 38,563 ms) but full 2,052 parity replay not run on mini-f16 avx2-f16"
-    },
-    {
-      "file": "mini-f16",
-      "gguf_path": "edge307/runtime/mini-f16.gguf",
-      "runtime": "metal",
-      "runtime_label": "Metal (Apple Silicon)",
-      "reason": "Full 2,052 Metal replay not yet run on mini-f16.gguf"
-    },
-    {
-      "file": "mini-tier1",
-      "gguf_path": "edge307/quality/gguf/mini-tier1-ple-q6k.gguf",
-      "runtime": "metal",
-      "runtime_label": "Metal (Apple Silicon)",
-      "reason": "Full 2,052 Metal replay not yet run on final mini-tier1-ple-q6k.gguf (44-row smoke existed only for earlier IQ4_XS PLE mini-tier1)"
-    },
-    {
-      "file": "mini-tier2",
-      "gguf_path": "edge307/quality/gguf/mini-tier2-ple-q6k.gguf",
-      "runtime": "metal",
-      "runtime_label": "Metal (Apple Silicon)",
-      "reason": "Full 2,052 Metal replay not yet run on final mini-tier2-ple-q6k.gguf (44-row smoke existed only for earlier pre-recut mini-tier2)"
-    }
-  ]
+  "gaps": [],
+  "summary": {
+    "measured_cells": 28,
+    "passed_cells": 28,
+    "failed_cells": 0,
+    "gap_cells": 0,
+    "na_cells": 14,
+    "total_cells": 42
+  }
 }
