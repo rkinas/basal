@@ -18,6 +18,8 @@ env:
 
 jobs:
   base:
+    # A branch-only Linux retry can reuse independently verified desktop jobs.
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[linux only]')
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -74,17 +76,9 @@ jobs:
           if-no-files-found: error
 
   linux:
-    name: ${{ matrix.target }}
-    runs-on: ${{ matrix.os }}
+    name: linux-x86_64-vulkan
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: linux-x86_64-vulkan
-            os: ubuntu-24.04
-          - target: linux-aarch64-cpu
-            os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -94,22 +88,50 @@ jobs:
           version: "0.10.9"
           python-version: "3.12"
       - name: Build and audit the CPU and Vulkan wheel
-        if: runner.arch == 'X64'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends glslc libvulkan-dev spirv-headers
           docker run --rm -v "$PWD:/io" -w /io -v /usr:/host:ro "$MANYLINUX_X86_64" \
             bash tools/edge/build_manylinux.sh vulkan
-      - name: Build and audit the ARM CPU wheel
-        if: runner.arch == 'ARM64'
-        run: |
-          docker run --rm -v "$PWD:/io" -w /io "$MANYLINUX_AARCH64" \
-            bash tools/edge/build_manylinux.sh cpu
       - name: Check the installed native wheel and engine on Ubuntu
         run: bash tools/edge/test_linux.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: edge-${{ matrix.target }}
+          name: edge-linux-x86_64-vulkan
+          path: dist/*.whl
+          if-no-files-found: error
+
+  arm:
+    name: linux-aarch64-cpu
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.10.9"
+          python-version: "3.12"
+      - name: Build and audit the ARM CPU wheel
+        run: |
+          docker run --rm -v "$PWD:/io" -w /io "$MANYLINUX_AARCH64" \
+            bash tools/edge/build_manylinux.sh cpu
+      - name: Check the installed native wheel and engine on Ubuntu
+        id: installed
+        run: bash tools/edge/test_linux.sh
+      - name: Diagnose ARM dispatch on failure
+        if: failure() && steps.installed.outcome == 'failure'
+        run: |
+          if ! command -v gdb; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gdb
+          fi
+          bash tools/edge/diagnose_arm.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: "!cancelled() && steps.installed.outcome != 'skipped'"
+        with:
+          name: ${{ steps.installed.outcome == 'success' && 'edge-linux-aarch64-cpu' || 'debug-linux-aarch64-cpu' }}
           path: dist/*.whl
           if-no-files-found: error
 
