@@ -16,14 +16,15 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   non-causal models, or a `num_hidden_layers` / `hidden_size` / `vocab_size` mismatch with `config.json`. Loads
   `CALIBRATION.edge.json` when present, otherwise falls back to `CALIBRATION.json` (bf16 thresholds) with a start-up
   note; `basal-calibrate` fits a `CALIBRATION.edge.json` file.
-- **CPU prefill selection (`BASAL_EDGE_PREFILL`)**: `auto` (default) selects `amx-bf16` on Linux x86_64 when the AMX
-  backend is active, OS tile permission is granted, and every transformer matrix (excluding host-mapped token, PLE, and
-  head tables) is F16 or BF16; all other files — including mixed quantized tiers — stay on `ggml`. `amx-bf16` forces
-  AMX BF16 prefill (on mixed files this expands `Q8_0` weights into BF16 panels, doubling memory, and forces prompts
-  to run one at a time). `avx2-f16` packs F16 prefill weights into 16-output tiles (6-token tiles, fp32 accumulation)
-  on x86_64 CPUs with AVX2, FMA, and F16C, keeps prompts under 32 tokens and readout layers on `ggml`, and refuses
-  non-F16 prefill weights at load. `ggml` forces ggml's own CPU kernels (x86_64 wheels build with tiled llamafile
-  matmul).
+- **CPU prefill selection (`BASAL_EDGE_PREFILL`)**: on CPU, use the F16 files — `auto` (default) selects `amx-bf16` on
+  Linux x86_64 servers when the AMX backend is active, OS tile permission is granted, and every transformer matrix
+  (excluding host-mapped token, PLE, and head tables) is F16 or BF16; `avx2-f16` packs F16 prefill weights into
+  16-output tiles (6-token tiles, fp32 accumulation) on x86_64 laptops with AVX2, FMA, and F16C (keeping prompts under
+  32 tokens and readout layers on `ggml`, and refusing non-F16 prefill weights at load). The quantized tiers target GPU
+  and Metal backends because ggml's CPU kernels quantize activations for `Q8_0` and K-quant matmuls (a CPU W8A16 path
+  is being built). `amx-bf16` forces AMX BF16 prefill (on mixed files this expands `Q8_0` weights into BF16 panels,
+  doubling memory, and forces prompts to run one at a time). `ggml` forces ggml's own CPU kernels (x86_64 wheels build
+  with tiled llamafile matmul).
 - **GPU memory planning (`--edge-gpu-mb N`)**: on GPU backends, start-up checks transformer weights, the graph arena
   at the largest supported prompt within capacity, and a driver reserve (`896 MiB` on CUDA, `384 MiB` otherwise)
   against the smaller of reported free VRAM and `--edge-gpu-mb` (`0` = uncapped), and refuses to start when the plan
