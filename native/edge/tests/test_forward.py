@@ -192,6 +192,8 @@ def check(lib, path, dtype, device):
         assert [x.value for x in dims] == [HIDDEN, LAYERS, VOCAB] and desc.value
         if packed_f16:
             assert b"AVX2_F16" in desc.value
+        if device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "amx-bf16":
+            assert b"AMX_BF16" in desc.value
         ids = np.array([VOCAB - 1, 0, 3, 0], np.int32)
         out = np.empty((len(ids), HIDDEN), np.float32)
         assert lib.basal_edge_head_rows(model, ids, len(ids), out) == 0
@@ -224,7 +226,14 @@ def check(lib, path, dtype, device):
         # Check both heterogeneous and shared buckets. Comparing only the
         # cosine to a dequantized oracle can miss order-dependent rounding.
         rng = np.random.default_rng(42)
-        for lengths in [(3, 3, 3), (17, 17), (40, 300), (33, 40, 53, 61), (256, 256), (521, 31)]:
+        # Two 16-token prompts must keep their short-prompt arithmetic.
+        # The eight 128-token buckets exercise a full AMX prefill pack.
+        cases = [(3, 3, 3), (16, 16), (17, 17), (32, 32), (40, 300), (33, 40, 53, 61),
+                 (97, 99, 101, 109, 112, 117, 127, 128), (256, 256), (521, 31)]
+        if b"AMX_BF16" in desc.value and dtype.name == "F16":
+            # Even a full tile of readout rows must keep per-prompt GEMV.
+            cases.append((32,) * 32)
+        for lengths in cases:
             prompts = [rng.integers(0, VOCAB, n, dtype=np.int32) for n in lengths]
             for modes in ([1] * len(lengths), [i % 2 for i in range(len(lengths))]):
                 alone = np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])

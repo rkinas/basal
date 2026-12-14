@@ -66,7 +66,7 @@ Fresh x86_64 builds enable ggml's tiled llamafile matrix multiplication. Set `-D
 See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`, inspect dimensions and the selected backend with `basal_edge_info`, and serialize calls on each handle. Keep the GGUF unchanged until `basal_edge_free`.
 
 - `basal_edge_forward` takes consecutive unpadded int32 token IDs, one positive length and one uint8 direction per prompt. Supply space for `n * hidden` fp32 values. A direction of 1 enables bidirectional global attention up to 4,096 tokens. A direction of 0 keeps global attention causal up to 8,192. Sliding layers always use their causal window.
-- `max_batch_tokens` limits the sum of input lengths and defaults to 4,096. Compatible short CPU prompts can share a graph. Other requests, including AMX and GPU batches, run prompt by prompt to preserve standalone arithmetic. Each prompt produces all keys and values through the final KV-producing layer, then only its readout row continues.
+- `max_batch_tokens` limits the sum of input lengths and defaults to 4,096. Compatible short CPU prompts can share a graph. GPU requests and batches with ggml AMX weight buffers run prompt by prompt. Each prompt produces all keys and values through the final KV-producing layer, then only its readout row continues.
 - `basal_edge_head_rows` returns the requested unscaled fp32 code vectors. The caller computes option dot products, logit softcap and probabilities. Check return codes and the error buffer on load and forward.
 
 ## Devices and memory
@@ -74,6 +74,8 @@ See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`
 `auto` tries an available GPU then CPU. Explicit `cpu`, `metal`, `vulkan` and `cuda` require that backend. CPU thread count 0 selects physical cores. The Linux pool honors process affinity and prefers one NUMA node. Set `BASAL_EDGE_CPU_ISA` before the first load to test an installed variant (`avx2`, `avx-vnni`, `avx512-vnni`, `amx-int8`). The default is automatic. Set `BASAL_EDGE_REPACK=0` to disable ggml CPU repacking.
 
 On Linux x86_64 with AMX support, `BASAL_EDGE_PREFILL=amx-bf16` packs eligible F16 or Q8_0 matrices once at load, uses BF16 products with fp32 accumulation and retains ggml for short inputs and readout rows. Use the F16 file for the high-precision path. The default `ggml` uses the selected backend's kernels. MSVC builds omit AMX.
+
+With AMX-BF16 and memory-mapped readout weights, consecutive prompts with the same padded length (32 through 480 tokens in steps of 32) share projection and MLP matrix multiplies. Attention masks, positions and readout operations stay separate per prompt. For best throughput, group similar lengths before calling `basal_edge_forward`. The engine does this automatically.
 
 On x86_64 CPUs with AVX2, FMA and F16C, set `BASAL_EDGE_PREFILL=avx2-f16` to pack the F16 prefill matrices at load. The kernel reorders the original half-precision values into groups of 16 outputs. It processes up to six tokens per tile with fp32 activations and accumulation. Prompts shorter than 32 tokens, unsupported shapes and the final readout layers stay on ggml. CPU load rejects non-F16 prefill weights in this mode.
 

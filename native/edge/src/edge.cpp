@@ -126,9 +126,12 @@ struct basal_edge_model {
         // single queries over workers only for a single stream.
         for (int b = 0; b < n;) {
             int rows = 1, used = lens[b], length = bucket(used);
-            // ggml's AMX kernel indexes a distinct weight plane per batch,
-            // so it cannot broadcast these 2D matrices across streams.
-            while (!gpu && pool.isa != "AMX_INT8" && length < 512 && rows < edge::max_readouts && b + rows < n &&
+            // ggml's AMX buffers index a distinct weight plane per stream.
+            // Our BF16 panels instead multiply all input rows together.
+            // Mapped F16 readouts can still use one GEMV per stream.
+            const bool packed_bf16 = w.bf16 && w.buffers.empty() && length % 32 == 0;
+            while (!gpu && (pool.isa != "AMX_INT8" || packed_bf16) &&
+                   length < 512 && rows < edge::max_readouts && b + rows < n &&
                    (rows + 1) * length <= std::min(capacity, edge::max_causal) &&
                    bucket(lens[b + rows]) == length)
                 used += lens[b + rows++];
