@@ -53,8 +53,10 @@ two-way prompts):
 - **`--mode edge`** loads `CALIBRATION.edge.json` when the model folder contains one; otherwise it falls back to
   `CALIBRATION.json` (fitted on bf16 readouts) and prints a start-up note. `basal-calibrate` fits a
   `CALIBRATION.edge.json` file.
-- **`--mode int8 --table-offload` on `mini`** loads `CALIBRATION.int8.json` (or `--calibration <file>`) and refuses
-  start-up without it unless `--no-calibration` is passed; `basal-calibrate` fits one on int8 readouts.
+- **`--mode int8 --table-offload` on `mini`** resolves `quant` to `int8_w8a16` (distinct from 128×128 W8A8 `int8` in
+  the inference signature and calibration engine check), loads `CALIBRATION.int8_w8a16.json` (or `--calibration
+  <file>`), and refuses start-up without it unless `--no-calibration` is passed; `basal-calibrate` fits one on
+  `int8_w8a16` readouts.
 
 ## Four GGUF tiers and two-way reading gain
 

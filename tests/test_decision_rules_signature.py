@@ -205,6 +205,15 @@ def cases(tmp_path):
                                      (d / "v6_controller.safetensors").write_bytes(b"")) and d)(model(tmp_path, "vl_v6"))),
             "--varloop-auto", "off",
         ),
+        "table_offload": (
+            ("--mode", "int8", "--no-calibration", "--model",
+             str((lambda d: (d / "config.json").write_text(json.dumps({
+                 "model_type": "gemma4",
+                 "text_config": {"model_type": "gemma4_text", "hidden_size": 2560, "num_hidden_layers": 42},
+             }), encoding="utf-8") and d)(model(tmp_path, "mini_to"))),
+             "--table-offload", "off"),
+            ("--mode", "int8", "--no-calibration", "--model", str(tmp_path / "mini_to"), "--table-offload", "on"),
+        ),
     }
 
 

@@ -453,6 +453,7 @@ class EagerBackend(Capable):
                 raise Refused(f"{model_dir}: isolated options (basal.json \"option_isolation\") run in the engine's "
                                  "own Gemma 4 forward only (a Gemma 4 model, --eager-forward basal), text only")
             check_option_tokenizer(self.tok)
+        self.resolved_quant = quant
         self.dev = dev
         self.sdpa_kernels = eager_sdpa_kernels(dev)
         self.prefill = PREFILL
@@ -1359,6 +1360,23 @@ def resolve_table_offload(spec, model_dir, dev=None):
         vram = effective_vram_bytes(dev)
         return bool(vram is not None and vram <= SMALL_GPU_VRAM_BYTES and gemma4_graph.is_gemma4_dir(model_dir))
     raise ValueError(f"--table-offload {spec!r}: off, on or auto")
+
+
+def resolved_quant_of(quant, model_dir, table_offload="off", backend=None):
+    """Actual quantization format served for `quant`: on Gemma 4 E4B (mini) with table offload active,
+    --mode int8 selects weight-only 1x128 row-block W8A16 ('int8_w8a16') instead of 128x128 W8A8 ('int8')."""
+    rq = getattr(backend, "resolved_quant", None)
+    if isinstance(rq, str):
+        return rq
+    if quant == "int8" and model_dir is not None and resolve_table_offload(table_offload, model_dir):
+        try:
+            cfg = json.loads((Path(model_dir) / "config.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+        text = cfg.get("text_config") or cfg
+        if (text.get("hidden_size"), text.get("num_hidden_layers")) in OMNI_EDGE_QUANT_SHAPES:
+            return "int8_w8a16"
+    return quant
 
 
 def omni_quant_refused(model_dir, quant, nvfp4_amax=None, table_offload=False):
@@ -3051,6 +3069,7 @@ class GraphBackend(EagerBackend):
         shape = (getattr(cfg, "hidden_size", None), getattr(cfg, "num_hidden_layers", None))
         int8_w8a16 = quant == "int8_w8a16" or (quant == "int8" and self.table_offload and shape in OMNI_EDGE_QUANT_SHAPES)
         int8 = quant == "int8" and not int8_w8a16  # basal/int8block.py: W8A8 on ultra; W8A16 on edge mini (6-8 GB GPUs)
+        self.resolved_quant = "int8_w8a16" if int8_w8a16 else quant
         if quant and not (block or fp4 or int8 or int8_w8a16):  # NVFP4: its vLLM ports failed (15 Oct); torchao FP8 (per-row scales) on 1.1-max failed
             # the port gate (2-10 options at margin >= 0.2: 0.9892, bar 0.9893; 20 Oct). The -FP8 checkpoints run in
             # --mode fast / fp8 as stored

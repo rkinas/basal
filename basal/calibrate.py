@@ -2364,7 +2364,7 @@ def server_identity(c, entry, a):
               f"cache's (--revision {c.revision} compares with the server's own)", file=sys.stderr)
 
 
-QUANTS = ("fp8", "nvfp4", "int8", "q8")  # basal-serve --quant's choices
+QUANTS = ("fp8", "nvfp4", "int8", "int8_w8a16", "q8")  # basal-serve --quant's choices (and resolved int8 W8A16)
 
 
 def external_content_id(md, kind, gguf=None):

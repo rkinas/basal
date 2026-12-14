@@ -108,6 +108,7 @@ SERVE_OPTIONS = {
     "calibration": "calibration_sha256", "no_calibration": "calibration_sha256",
     "varloop_passes": "varloop_passes", "varloop_exit_tau": "varloop_exit_tau",
     "varloop_contrast_omega": "varloop_contrast_omega", "varloop_auto": "varloop_options",
+    "table_offload": "quant",
 }
 _LOAD = "load: which requests share a forward or when they run (the noise --deterministic removes)"
 _CACHED = "load: whether a state was cached by an earlier request"

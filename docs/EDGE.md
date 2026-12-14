@@ -145,9 +145,11 @@ BASAL_DEVICE=cpu BASAL_EDGE_DEVICE=cpu BASAL_EDGE_THREADS=8 \
   `CALIBRATION.edge.json` is absent, the server falls back to `CALIBRATION.json` (fitted on bf16 readouts) and prints
   a start-up note. Use `basal-calibrate` to fit a `CALIBRATION.edge.json` file for exact thresholds, or
   `--no-calibration` to serve uncalibrated.
-- **`--mode int8 --table-offload` on `mini`**: loads `CALIBRATION.int8.json` from the model folder (or
-  `--calibration <file>`) and refuses start-up without it unless `--no-calibration` is passed. Fit a
-  `CALIBRATION.int8.json` file on int8 readouts with `basal-calibrate`.
+- **`--mode int8 --table-offload` on `mini`**: resolves to `int8_w8a16` (distinct from 128×128 W8A8 `int8` in both
+  the inference signature and calibration engine tag), loads `CALIBRATION.int8_w8a16.json` from the model folder (or
+  `--calibration <file>`), and refuses start-up without it unless `--no-calibration` is passed. A calibration file
+  fitted on 128×128 W8A8 (`int8`) is not applied to `int8_w8a16` (and vice versa). Fit a `CALIBRATION.int8_w8a16.json`
+  file on W8A16 readouts with `basal-calibrate`.
 
 ## Exact files (F16) on the native runtime
 

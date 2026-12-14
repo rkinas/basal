@@ -44,8 +44,10 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   hidden, `42` layers) with `table_offload` enabled, `--mode int8` automatically selects `Int8W8A16Linear` (1×128
   row-block int8 weights with native BF16 activations via Triton `basal::int8_w8a16_gemm` on `sm_80+`, fp16 block
   dequant fallback on Turing `sm_75`). `basal-omni-1.0-ultra` keeps its calibrated 128×128 W8A8 `--mode int8` path
-  unchanged. Like `ultra`, `--mode int8` on `mini` looks for `CALIBRATION.int8.json` (or `--calibration <file>`) and
-  refuses start-up without it unless `--no-calibration` is passed.
+  unchanged. Resolved `quant` in the inference signature and calibration engine tag is `int8_w8a16` (distinct from
+  128×128 W8A8 `int8`, so files fitted on one int8 path are refused on the other); `--mode int8 --table-offload` on
+  `mini` looks for `CALIBRATION.int8_w8a16.json` (or `--calibration <file>`) and refuses start-up without it unless
+  `--no-calibration` is passed.
 
 # What is new in basal 3.0.6
 

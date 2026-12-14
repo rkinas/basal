@@ -125,14 +125,15 @@ def nvfp4_calibration_refused(md, kind, quant, a):
     (CALIBRATION.nvfp4.json / CALIBRATION.int8.json in the model folder, or --calibration). NVFP4 changes about 2% of
     the top answers and makes them more confident, so the thresholds fitted on bf16 readouts do not hold; int8 passed
     its accuracy check with its own file."""
-    if quant not in ("nvfp4", "int8") or kind not in ("graph", "exit") or a.calibration \
+    if quant not in ("nvfp4", "int8", "int8_w8a16") or kind not in ("graph", "exit") or a.calibration \
             or getattr(a, "no_calibration", False):
         return None
     from .gemma4_graph import is_gemma4_dir
     if not is_gemma4_dir(md) or (Path(md) / f"CALIBRATION.{quant}.json").exists():
         return None
     name = quant.upper() if quant == "nvfp4" else quant
-    return (f"--mode {quant} with basal-omni needs its own calibration: CALIBRATION.{quant}.json in the model folder "
+    mode_flag = "int8" if quant == "int8_w8a16" else quant
+    return (f"--mode {mode_flag} with basal-omni needs its own calibration: CALIBRATION.{quant}.json in the model folder "
             f"or --calibration <file> (fitted on {name} readouts; the bf16 thresholds do not hold)")
 
 
@@ -1120,10 +1121,10 @@ def calibration_name(kind, quant, preset=None, llama_graph=False, mlx_metal=Fals
     (fp8, nvfp4, int8), the engines other than the basal bf16 path and a --vllm-preset other than the default
     (vllm.<preset>); None = CALIBRATION.json."""
     if kind == "graph" and llama_graph:
-        return f"llamagraph.{quant}" if quant in ("fp8", "nvfp4", "int8") else "llamagraph"
+        return f"llamagraph.{quant}" if quant in ("fp8", "nvfp4", "int8", "int8_w8a16") else "llamagraph"
     if kind == "mlx" and mlx_metal:
         return "mlx.metal.q8" if quant == "q8" else "mlx.metal"
-    if kind in ("graph", "exit") and quant in ("fp8", "nvfp4", "int8"):
+    if kind in ("graph", "exit") and quant in ("fp8", "nvfp4", "int8", "int8_w8a16"):
         return quant
     if kind == "vllm" and preset not in (None, "default"):
         return f"vllm.{preset}"
@@ -2577,7 +2578,8 @@ def foreign_calibration(cal, name, md, kind=None, content=None, had_thresholds=F
 # the parts of a file fitted on other option orders, another layout or another model that do not hold for the served
 # ones
 UNVALIDATED_OUT = ("thresholds", "multi", "conformal")
-ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama", "llamacpp", "tpu")
+ENGINE_FILES = ("fp8", "nvfp4", "int8", "int8_w8a16", "llamagraph", "vllm", "sglang", "mlx", "gguf", "ollama",
+                "llamacpp", "tpu")
 
 
 def engine_family(engine):
@@ -3294,7 +3296,8 @@ class Server:
             print(note, flush=True)
         base = Path(a.model).name or Path(a.model).resolve().name  # --model . : the directory's name
         self.name = a.name or (f"{base}+{self.adapter.name}" if self.adapter else base)
-        quant = a.quant or quant
+        from .engine import resolved_quant_of
+        quant = resolved_quant_of(a.quant or quant, md, getattr(a, "table_offload", "off"))
         why = nvfp4_calibration_refused(md, kind, quant, a)
         if why:
             raise SystemExit(why)
@@ -3392,6 +3395,8 @@ class Server:
         check_graph_shapes(self.backend, getattr(a, "require_graph_shapes", None))
         if self.adapter:  # every backend has consumed the factors (merged, or written to its PEFT directory)
             self.adapter.deltas.clear()
+        quant = resolved_quant_of(quant, md, getattr(a, "table_offload", "off"), self.backend)
+        self.quant = quant
         self.llama_graph = getattr(self.backend, "llama", None) is not None
         self.mlx_metal = bool(getattr(self.backend, "_metal", False))
         if self.llama_graph and self.mode_label is None:
@@ -3649,6 +3654,9 @@ class Server:
         # served as it is (--strict-calibration refuses it)
         self.cal_foreign = (foreign_calibration(self.cal, a.model, md, kind, content=cal_content,
                                                 had_thresholds=cal_had_thr)
+                            or (engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
+                                                self.llama_graph, self.mlx_metal)
+                                if quant in ("nvfp4", "int8", "int8_w8a16") else None)
                             or varloop_mismatch(self.cal, served_vl)) \
             if not own and not self.adapter and not a.no_calibration and (self.cal or cal_had_thr) else None
         # a dual model's file for its prefix reading (CALIBRATION[.<engine>].<layout>.json), in the model's own folder

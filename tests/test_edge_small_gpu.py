@@ -147,6 +147,84 @@ def test_int8_w8a16_triton_kernel_cuda(M):
     assert torch.equal(one, got[-1:])
 
 
+def test_int8_w8a16_vs_w8a8_calibration_and_signature_isolation(tmp_path, monkeypatch):
+    """1x128 W8A16 (mini + --table-offload) and 128x128 W8A8 (int8) have distinct inference signatures (quant),
+    separate calibration filenames (CALIBRATION.int8_w8a16.json vs CALIBRATION.int8.json), and mutually refuse
+    each other's calibration files and decision-rules signatures rather than silently applying them."""
+    import json
+    from pathlib import Path
+
+    from basal import decision_rules as dr
+    from basal import server as server_module
+    from basal.server import Server, engine_mismatch, model_content_id, models_entry, nvfp4_calibration_refused, parser
+    from test_calibrate import SHIPPED
+    from test_decision_rules_signature import Kept
+
+    # Build a minimal Gemma 4 E4B (mini: 2560, 42) model dir with W8A8 CALIBRATION.int8.json only.
+    mini = tmp_path / "mini"
+    mini.mkdir()
+    (mini / "config.json").write_text(json.dumps({
+        "model_type": "gemma4",
+        "text_config": {"model_type": "gemma4_text", "hidden_size": 2560, "num_hidden_layers": 42},
+    }), encoding="utf-8")
+    (mini / "model.safetensors").write_bytes(b"w" * 64)
+    mc = model_content_id(mini)
+    w8a8_cal = {**SHIPPED, "engine": "int8", "fitted_on": {"model": "mini", "model_content": mc}}
+    w8a16_cal = {**SHIPPED, "engine": "int8_w8a16", "fitted_on": {"model": "mini", "model_content": mc}}
+    (mini / "CALIBRATION.json").write_text(json.dumps(SHIPPED), encoding="utf-8")
+    (mini / "CALIBRATION.int8.json").write_text(json.dumps(w8a8_cal), encoding="utf-8")
+
+    # 1. Start-up gate: mini --mode int8 --table-offload on requires CALIBRATION.int8_w8a16.json, not CALIBRATION.int8.json
+    a = parser().parse_args(["--mode", "int8", "--model", str(mini), "--table-offload", "on"])
+    assert "CALIBRATION.int8_w8a16.json" in nvfp4_calibration_refused(mini, "graph", "int8_w8a16", a)
+    assert nvfp4_calibration_refused(mini, "graph", "int8", a) is None
+
+    # 2. engine_mismatch refuses W8A8 calibration on W8A16 server and vice versa
+    assert "int8_w8a16" in (engine_mismatch(w8a8_cal, "graph", "int8_w8a16") or "")
+    assert "int8" in (engine_mismatch(w8a16_cal, "graph", "int8") or "")
+    assert engine_mismatch(w8a16_cal, "graph", "int8_w8a16") is None
+    assert engine_mismatch(w8a8_cal, "graph", "int8") is None
+
+    # 3. Full Server + inference_signature + --strict-calibration enforcement
+    monkeypatch.setattr(server_module, "GraphBackend", Kept)
+    monkeypatch.setattr(server_module, "refuse_graph_options", lambda *_, **__: None)
+    monkeypatch.setattr(server_module, "resolve", lambda m, *_, **__: Path(m))
+
+    def make_entry(*argv):
+        args = parser().parse_args(list(argv))
+        srv = Server(args)
+        return models_entry(srv, args.mode)
+
+    # bf16 table-offload leaves inference signature identical (quant=None)
+    sig_bf16_off = dr.inference_signature(make_entry("--mode", "fast", "--model", str(mini), "--table-offload", "off"))
+    sig_bf16_on = dr.inference_signature(make_entry("--mode", "fast", "--model", str(mini), "--table-offload", "on"))
+    assert sig_bf16_off["quant"] is None and sig_bf16_off == sig_bf16_on
+
+    # int8 W8A8 vs int8 W8A16 produce distinct inference signatures on field 'quant'
+    sig_w8a8 = dr.inference_signature(make_entry("--mode", "int8", "--no-calibration", "--model", str(mini), "--table-offload", "off"))
+    sig_w8a16 = dr.inference_signature(make_entry("--mode", "int8", "--no-calibration", "--model", str(mini), "--table-offload", "on"))
+    assert sig_w8a8["quant"] == "int8"
+    assert sig_w8a16["quant"] == "int8_w8a16"
+    assert dr.signature_diff(sig_w8a8, sig_w8a16) == ["quant"]
+
+    # Explicit --calibration fitted on W8A8 is refused under --strict-calibration on W8A16 server
+    w8a8_path = tmp_path / "cal_w8a8.json"
+    w8a8_path.write_text(json.dumps(w8a8_cal), encoding="utf-8")
+    with pytest.raises(SystemExit, match="int8_w8a16"):
+        make_entry("--mode", "int8", "--model", str(mini), "--table-offload", "on",
+                   "--calibration", str(w8a8_path), "--strict-calibration")
+
+    # Even if renamed to CALIBRATION.int8_w8a16.json in the model dir, W8A8 engine tag is still refused
+    (mini / "CALIBRATION.int8_w8a16.json").write_text(json.dumps(w8a8_cal), encoding="utf-8")
+    with pytest.raises(SystemExit, match="int8_w8a16"):
+        make_entry("--mode", "int8", "--model", str(mini), "--table-offload", "on", "--strict-calibration")
+
+    # Proper W8A16 calibration file succeeds cleanly
+    (mini / "CALIBRATION.int8_w8a16.json").write_text(json.dumps(w8a16_cal), encoding="utf-8")
+    entry_ok = make_entry("--mode", "int8", "--model", str(mini), "--table-offload", "on", "--strict-calibration")
+    assert entry_ok["quant"] == "int8_w8a16"
+
+
 def test_resolve_table_offload_modes(tmp_path, monkeypatch):
     from test_nvfp4 import _omni
 
