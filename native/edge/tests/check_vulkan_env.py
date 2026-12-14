@@ -55,6 +55,8 @@ def trial(lib, path, expected, vulkan):
         policy = b"allowed" if expected is None else b"off"
         label = load(b"vulkan")
         assert b"vk_integer_dot_policy=" + policy in label.split(), label
+        activation = b"backend" if expected is None else b"f16-or-f32"
+        assert b"vk_activations=" + activation in label.split(), label
         assert native_env() == expected
 
 

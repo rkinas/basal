@@ -213,8 +213,10 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
                      "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT" not in os.environ)
             policy = b"allowed" if allow else b"off"
             assert b"vk_integer_dot_policy=" + policy in desc.value.split(), desc.value
+            activation = b"backend" if allow else b"f16-or-f32"
+            assert b"vk_activations=" + activation in desc.value.split(), desc.value
         else:
-            assert b"vk_integer_dot_policy=" not in desc.value
+            assert b"vk_integer_dot_policy=" not in desc.value and b"vk_activations=" not in desc.value
         if desc.value.startswith(b"CUDA"):
             assert b"cuda_rows=" in desc.value and b"cuda_check_ms=" in desc.value
             if os.environ.get("BASAL_EDGE_CUDA_BATCH") == "1":

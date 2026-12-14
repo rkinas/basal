@@ -60,6 +60,12 @@ Single-prompt timings use the same warmup and two-run median as the CPU latency 
 
 All 470 packable decisions in the 500-prompt mini sample returned bitwise-identical hidden rows in both input orders. Separate stress tests on each model matched all 116 comparisons, including mixed attention directions. The decoder reproduced ggml's Q8_0-to-FP32-to-BF16 conversion for every half-scale and signed-byte pair.
 
+## Vulkan activation precision
+
+The pinned ggml Vulkan backend can select a Q8_0 × Q8_1 kernel on AMD RDNA3 and RDNA4 through KHR cooperative matrices even with integer dot products disabled. Edge also sets the activation operand's minimum precision to FP16 on quantized matrix multiplies. `BASAL_EDGE_VULKAN_INTEGER_DOT=1` restores the backend's choice when the ggml disable variable is absent.
+
+On one H100 with `GGML_VK_DISABLE_COOPMAT2=1`, the device log confirmed `KHR_coopmat`. Both default and override runs produced identical hidden states and probabilities on the same 500 public decisions for each original tier 1 file. Nano agreed with FP32 on 496/500 decisions (454/454 high margin, mean probability error 0.00745). Mini agreed on 499/500 (444/444 high margin, 0.00496). The H100 exercises the KHR path. The RDNA-specific kernels still need testing on AMD hardware.
+
 ## CUDA prefill
 
 One H100, CUDA 12.9 build, one host thread and a 6,144 MiB budget. Each timing is median milliseconds for one two-way prompt after two warmups and five timed calls. These measurements use the original mixed files, including the first tier 2 recipes. Each pair shows ggml's default MMQ path followed by forced cuBLAS. MMQ quantizes activations. cuBLAS dequantizes the matrix and uses FP16 activations on this host. Single-row readouts still use the standard vector kernels.

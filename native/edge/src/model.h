@@ -48,6 +48,7 @@ struct Weights {
     std::unique_ptr<Bf16> bf16;
     std::unique_ptr<Avx2F16> avx2;
     size_t device_bytes = 0;
+    bool vk_float_activations = false;
     std::string packed;
 };
 

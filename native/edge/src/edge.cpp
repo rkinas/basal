@@ -145,6 +145,8 @@ struct basal_edge_model {
             if (p.gpu_budget_mb) limit = std::min(limit, size_t(p.gpu_budget_mb) * mib);
         }
         cuda = gpu && std::string(ggml_backend_name(backend)).find("CUDA") == 0;
+        const bool vulkan = gpu && vk_dot && std::string_view(ggml_backend_name(backend)).find("Vulkan") == 0;
+        w.vk_float_activations = vulkan && std::string_view(vk_dot) == "off";
         size_t margin = cuda ? cuda_floor : gpu_reserve;
         if (gpu && limit <= margin)
             throw std::runtime_error("GPU budget too small for device overhead (largest context is 0 tokens)");
@@ -189,8 +191,9 @@ struct basal_edge_model {
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
             s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib
               << "MiB reserve=" << margin / mib << "MiB";
-            if (vk_dot && std::string_view(ggml_backend_name(backend)).find("Vulkan") == 0)
-                s << " vk_integer_dot_policy=" << vk_dot;
+            if (vulkan)
+                s << " vk_integer_dot_policy=" << vk_dot
+                  << " vk_activations=" << (w.vk_float_activations ? "f16-or-f32" : "backend");
             if (cuda) {
                 auto start = std::chrono::steady_clock::now();
                 auto reason = configure_cuda_batch(scratch, margin);

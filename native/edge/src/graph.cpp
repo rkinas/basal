@@ -184,6 +184,12 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     if (gpu) {
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             auto node = ggml_graph_node(graph, i);
+            // Vulkan KHR cooperative matrices can still pick Q8_1 inputs
+            // independently of the integer dot product extension. Require
+            // at least FP16 for the activation operand of quantized weights.
+            if (w.vk_float_activations && node->op == GGML_OP_MUL_MAT &&
+                ggml_is_quantized(node->src[0]->type) && !ggml_prec_set_src(node, GGML_PREC_F16, 1))
+                throw std::runtime_error("cannot set Vulkan activation precision");
             if (!ggml_backend_supports_op(gpu, node))
                 throw std::runtime_error(std::string("GPU does not support ") + ggml_op_desc(node));
         }
