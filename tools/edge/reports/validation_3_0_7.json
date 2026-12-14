@@ -653,7 +653,7 @@
       },
       "cpu_avx2_f16": {
         "status": "not_applicable",
-        "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
       },
       "metal": {
         "n": 2052,
@@ -1091,7 +1091,7 @@
       },
       "cpu_avx2_f16": {
         "status": "not_applicable",
-        "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
       },
       "metal": {
         "n": 2052,
@@ -1840,7 +1840,7 @@
       },
       "cpu_avx2_f16": {
         "status": "not_applicable",
-        "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
       },
       "metal": {
         "n": 2052,
@@ -2280,7 +2280,7 @@
       },
       "cpu_avx2_f16": {
         "status": "not_applicable",
-        "reason": "avx2-f16 rejects non-F16 prefill weights (AVX2 W8A16 path pending)"
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
       },
       "metal": {
         "n": 2052,

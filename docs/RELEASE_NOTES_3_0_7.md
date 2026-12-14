@@ -22,12 +22,13 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
 
 - **CPU serving:**
   - **Automatic AMX-BF16 and AMX-W8A16 (`BASAL_EDGE_PREFILL=auto`, Linux only):** on Linux x86_64 servers with AMX tile permission,
-    `auto` selects `amx-bf16` for F16 / BF16 files and `amx-w8a16` for `Q8_0 + F16` files (`nano-tier1` and
-    `mini-tier1`, offering a lower-memory option next to F16 without activation quantization loss). On an Intel Xeon
-    Platinum 8460Y+ (8 physical cores): `nano` F16 `133 ms` @ 256 tok (`2,050/2,052` vs fp32), `mini` F16 `346 ms` @
-    256 tok (`2,049/2,052` vs fp32), 44 bundled examples (best of 3): `7.98 dec/s` vs `5.44 dec/s` for eager BF16;
-    automatic `amx-w8a16` (256 / 1,024 / 4,096 tok): `nano-tier1` `144 / 749 / 4,105 ms` (`1.66×` BF16 `|dp|`),
-    `mini-tier1` `380.8 / 1,814.1 / 9,207.5 ms` (`1.62×` BF16 `|dp|`, `1,883/1,883` m >= 0.20).
+    `auto` selects `amx-bf16` for F16 / BF16 files and `amx-w8a16` for `Q8_0 + F16` files
+    (`basal-omni-2.0-nano-edge-Q8.gguf` and `basal-omni-2.0-mini-edge-Q8.gguf`, offering a lower-memory option next to
+    F16 without activation quantization loss). On an Intel Xeon Platinum 8460Y+ (8 physical cores): `nano` F16 `133 ms`
+    @ 256 tok (`2,050/2,052` vs fp32), `mini` F16 `346 ms` @ 256 tok (`2,049/2,052` vs fp32), 44 bundled examples (best
+    of 3): `7.98 dec/s` vs `5.44 dec/s` for eager BF16; automatic `amx-w8a16` (256 / 1,024 / 4,096 tok): `nano-edge-Q8`
+    `144 / 749 / 4,105 ms` (`1.66×` BF16 `|dp|`), `mini-edge-Q8` `380.8 / 1,814.1 / 9,207.5 ms` (`1.62×` BF16 `|dp|`,
+    `1,883/1,883` m >= 0.20).
   - **Automatic AVX2 W8A16 (`BASAL_EDGE_PREFILL=auto`) and packed AVX2 F16 (`avx2-f16`):** on x86_64 CPUs with AVX2
     and no AMX, `auto` selects `avx2-w8a16` for `Q8_0 + F16` files — recommend **`basal-omni-2.0-nano-edge-Q8.gguf`**
     (`2,957 MiB` peak RSS, `569 / 2,897 / 14,100 ms` at 256 / 1,024 / 4,096 tok on 8 Xeon Platinum 8460Y+ cores
@@ -38,27 +39,32 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
     GPU / Metal.
 - **Consumer NVIDIA GPUs (RTX 5080 SM120 and RTX 3090 SM86, tested on RunPod with preflight CUDA builds) and card-size
   guidance:** all four quantized tiers pass 2,052-decision parity on both cards (`100%` high-margin, `< 2×` BF16 `|dp|`,
-  gold within 95% CI); measured peak VRAM at 4,096 tokens sets the card-size guidance: **4 GB+ cards** for
-  `basal-omni-2.0-nano-edge-Q8.gguf` (`2,866 MiB` RTX 5080 `7.8 / 17.4 / 100.5 ms`, `2,834 MiB` RTX 3090 `13.0 / 30.0 /
-  144.0 ms`) and `basal-omni-2.0-nano-edge-Q6.gguf` (`2,604 MiB` RTX 5080 `7.5 / 17.1 / 101.8 ms`, `2,572 MiB` RTX 3090
-  `12.6 / 30.4 / 145.4 ms`); **6 GB cards** for `basal-omni-2.0-mini-edge-Q5.gguf` (`4,942 MiB` RTX 5080 `20.4 / 50.7 /
-  246.2 ms`, `4,910 MiB` RTX 3090 `31.5 / 82.0 / 347.8 ms`); **8 GB cards** for `basal-omni-2.0-mini-edge-Q8.gguf`
-  (`5,634 MiB` RTX 5080 `21.4 / 51.7 / 247.0 ms`, `5,602 MiB` RTX 3090 `31.2 / 83.3 / 350.9 ms`). A physical 6 GB or
-  8 GB card run is still pending.
+  gold within 95% CI) and complete 16/16 matched 400×5 HTTP trials (4 / 16 concurrent clients, 0 errors); measured peak
+  VRAM at 4,096 tokens sets the card-size guidance: **4 GB+ cards** for `basal-omni-2.0-nano-edge-Q8.gguf` (`2,866 MiB`
+  RTX 5080 `7.8 / 17.4 / 100.5 ms`, HTTP `96.4 / 98.0 dec/s`; `2,834 MiB` RTX 3090 `13.0 / 30.0 / 144.0 ms`, HTTP
+  `56.4 / 56.3 dec/s`) and `basal-omni-2.0-nano-edge-Q6.gguf` (`2,604 MiB` RTX 5080 `7.5 / 17.1 / 101.8 ms`, HTTP
+  `99.0 / 100.7 dec/s`; `2,572 MiB` RTX 3090 `12.6 / 30.4 / 145.4 ms`, HTTP `57.6 / 57.4 dec/s`); **6 GB cards** for
+  `basal-omni-2.0-mini-edge-Q5.gguf` (`4,942 MiB` RTX 5080 `20.4 / 50.7 / 246.2 ms`, HTTP `35.5 / 35.8 dec/s`;
+  `4,910 MiB` RTX 3090 `31.5 / 82.0 / 347.8 ms`, HTTP `22.9 / 22.9 dec/s`); **8 GB cards** for
+  `basal-omni-2.0-mini-edge-Q8.gguf` (`5,634 MiB` RTX 5080 `21.4 / 51.7 / 247.0 ms`, HTTP `34.5 / 34.7 dec/s`;
+  `5,602 MiB` RTX 3090 `31.2 / 83.3 / 350.9 ms`, HTTP `22.4 / 22.6 dec/s`). The all-arch CUDA CI wheel was also verified
+  on RTX 3090 (`11/11` engine tests pass, `176/176` rows bit-for-bit identical vs preflight). A physical 6 GB or 8 GB
+  card run is still pending.
 - **Native CUDA (`--edge-device cuda`) vs PyTorch `--table-offload` (H100 under a 6 GiB cap):** with compressed PLE /
   token uploads on matched 400×5 public `LocalLLaMA/typed-decisions` HTTP traffic (4 / 16 concurrent clients, NVIDIA
   H100 80 GB capped to 6 GiB):
   - **`nano`:** use PyTorch `--mode fast-nocompile --table-offload auto` when the card is free (**`146.7 / 161.0 dec/s`**,
-    exact BF16, peak `~6.06 GiB`), or native edge `nano-tier1` (**`124.3 / 127.0 dec/s`**) / `nano-tier2`
-    (**`128.7 / 131.6 dec/s`**, peak `3,019 MiB` at 4,352 tok) when GPU memory is shared or under 6 GB (~half the
-    memory).
-  - **`mini`:** use native edge **`mini-tier2`** first (**`62.0 / 62.8 dec/s`**, peak `5,361 MiB` at 4,352 tok;
-    `mini-tier1` **`62.5 / 63.3 dec/s`**, peak `6,063 MiB` at 4,352 tok) — nearly 2× faster than PyTorch `--mode int8
-    --table-offload auto` W8A16 (`32.3 / 32.3 dec/s`, peak `5,831 MiB`).
+    exact BF16, peak `~6.06 GiB`), or native edge `basal-omni-2.0-nano-edge-Q8.gguf` (**`124.3 / 127.0 dec/s`**) /
+    `basal-omni-2.0-nano-edge-Q6.gguf` (**`128.7 / 131.6 dec/s`**, peak `3,019 MiB` at 4,352 tok) when GPU memory is
+    shared or under 6 GB (~half the memory).
+  - **`mini`:** use native edge **`basal-omni-2.0-mini-edge-Q5.gguf`** first (**`62.0 / 62.8 dec/s`**, peak
+    `5,361 MiB` at 4,352 tok; `basal-omni-2.0-mini-edge-Q8.gguf` **`62.5 / 63.3 dec/s`**, peak `6,063 MiB` at
+    4,352 tok) — nearly 2× faster than PyTorch `--mode int8 --table-offload auto` W8A16 (`32.3 / 32.3 dec/s`, peak
+    `5,831 MiB`).
   - Single-prompt native CUDA latency on H100 under `--edge-gpu-mb 6144` / `8192` (256 / 1,024 / 4,096 tokens): `nano`
-    F16 `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`), `nano-tier2` `10.9 / 40.9 / 221.4 ms` (`3,019 MiB`), `mini-tier1`
-    `17.4 / 67.6 / 314.0 ms` (`6,063 MiB`), `mini-tier2` `17.5 / 62.8 / 269.6 ms` (`5,361 MiB`). `mini` F16 needs an
-    11 GiB budget. These are H100-under-cap numbers; physical 6–8 GB cards will differ.
+    F16 `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`), `nano-edge-Q6` `10.9 / 40.9 / 221.4 ms` (`3,019 MiB`),
+    `mini-edge-Q8` `17.4 / 67.6 / 314.0 ms` (`6,063 MiB`), `mini-edge-Q5` `17.5 / 62.8 / 269.6 ms` (`5,361 MiB`).
+    `mini` F16 needs an 11 GiB budget. These are H100-under-cap numbers; physical 6–8 GB cards will differ.
 - **Native Vulkan (`--edge-device vulkan`):** keeps FP16 / FP32 activations by default (disabling integer-dot `Q8_1`
   activation quantization) so all four tiers keep full parity across both cooperative-matrix and non-cooperative-matrix
   Vulkan GPUs.
@@ -107,11 +113,11 @@ AMX via automatic `avx2-w8a16`) were built with a 460-prompt non-test two-way im
 
 On the native runtime (all 2,052 public decisions vs FP32; NVIDIA H100 80 GB for CUDA cuBLAS and Vulkan with FP16/FP32
 activations, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16`), all four tiers stay under `2×` BF16 mean `|dp|` with
-`100.00%` high-margin agreement and gold accuracy inside the paired 95% CI: `nano-tier1` `0.00781` CUDA (`1.78×`),
-`0.00723` Vulkan (`1.64×`), `1.66×` AMX W8A16; `nano-tier2` `0.00854` CUDA (`1.94×`, `1,890/1,890`, gold `+0.00 pt`
-`[-0.35, +0.35]`, peak `3,019 MiB`), `0.00797` Vulkan (`1.81×`, peak `2,585 MiB`); `mini-tier1` `0.00505` CUDA (`1.65×`,
+`100.00%` high-margin agreement and gold accuracy inside the paired 95% CI: `nano-edge-Q8` `0.00781` CUDA (`1.78×`),
+`0.00723` Vulkan (`1.64×`), `1.66×` AMX W8A16; `nano-edge-Q6` `0.00854` CUDA (`1.94×`, `1,890/1,890`, gold `+0.00 pt`
+`[-0.35, +0.35]`, peak `3,019 MiB`), `0.00797` Vulkan (`1.81×`, peak `2,585 MiB`); `mini-edge-Q8` `0.00505` CUDA (`1.65×`,
 `1,883/1,883`, gold `-0.15 pt` `[-0.44, +0.15]`, peak `6,063 MiB`), `0.00491` Vulkan (`1.60×`, gold `-0.20 pt`
-`[-0.50, +0.10]`, peak `5,615 MiB`), `0.00497` AMX W8A16 (`1.62×`, gold `-0.24 pt` `[-0.58, +0.05]`); `mini-tier2`
+`[-0.50, +0.10]`, peak `5,615 MiB`), `0.00497` AMX W8A16 (`1.62×`, gold `-0.24 pt` `[-0.58, +0.05]`); `mini-edge-Q5`
 `0.00571` CUDA (`1.86×`, `1,883/1,883`, gold `-0.10 pt` `[-0.39, +0.15]`, peak `5,361 MiB`), `0.00539` Vulkan (`1.76×`,
 `1,883/1,883`, gold `-0.05 pt` `[-0.34, +0.20]`, peak `4,912 MiB`).
 
@@ -119,8 +125,8 @@ activations, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16`), all four tiers sta
 gold set (NVIDIA H100 80 GB, FP32: `nano` `+3.08 pt` `[+1.42, +4.71]`, `mini` `+2.98 pt` `[+1.30, +4.82]`; one-way
 shifts probabilities by `~0.16` mean `|dp|`). Against stock one-way `llama.cpp` on the exact four GGUF files over 200
 stratified gold decisions (Linux x86_64 CPU), one-way shifts probabilities by `0.132–0.149` mean `|dp|`, with two-way
-adding `+2.0–2.5 pt` on `nano-tier1`/`nano-tier2` (within the 95% CI) and a significant `+5.5–6.0 pt` on
-`mini-tier2`/`mini-tier1`.
+adding `+2.0–2.5 pt` on `nano-edge-Q8`/`nano-edge-Q6` (within the 95% CI) and a significant `+5.5–6.0 pt` on
+`mini-edge-Q5`/`mini-edge-Q8`.
 
 ## Limits
 
