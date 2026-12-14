@@ -18,46 +18,73 @@
   },
   "tensor_types": [
     ["^per_layer_token_embd\\.weight$", "iq4_xs"],
-    ["attn_[kv]\\.weight$", "f16"],
+    ["^token_embd\\.weight$", "q6_k"],
+    ["^blk\\.(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23)\\.attn_(q|k|v|output)\\.weight$", "f16"],
     ["^blk\\.(24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41)\\.ffn_(gate|up|down)\\.weight$", "q5_k"]
   ],
   "llama_quantize_args": [
     "--imatrix", "<mini-twoway.dat>",
     "--tensor-type", "^per_layer_token_embd\\.weight$=iq4_xs",
-    "--tensor-type", "attn_[kv]\\.weight$=f16",
+    "--tensor-type", "^token_embd\\.weight$=q6_k",
+    "--tensor-type", "^blk\\.(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23)\\.attn_(q|k|v|output)\\.weight$=f16",
     "--tensor-type", "^blk\\.(24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41)\\.ffn_(gate|up|down)\\.weight$=q5_k",
     "<mini-f16.gguf>", "<mini-tier2.gguf>", "Q8_0"
   ],
   "tensor_type_summary": {
     "per_layer_token_embd.weight": "IQ4_XS (1 tensor, 1428.0 MiB)",
-    "token_embd.weight": "Q8_0 (1 tensor, 680.0 MiB)",
-    "blk.0..23.attn_{k,v}.weight + per_layer_model_proj.weight": "F16 (49 tensors, 192.5 MiB)",
+    "token_embd.weight": "Q6_K (1 tensor, 525.0 MiB)",
+    "blk.0..23.attn_{q,k,v,output}.weight + per_layer_model_proj.weight": "F16 (97 tensors, 752.5 MiB)",
     "blk.24..41.ffn_{gate,up,down}.weight": "Q5_K (54 tensors, 928.1 MiB)",
-    "blk.0..23.ffn_{gate,up,down}, blk.*.attn_{q,output}, blk.*.{inp_gate,proj}": "Q8_0 (240 tensors, 2488.9 MiB)",
+    "blk.0..23.ffn_{gate,up,down}, blk.24..41.attn_{q,output}, blk.*.{inp_gate,proj}": "Q8_0 (192 tensors, 2191.4 MiB)",
     "norms and layer_output_scale": "F32 (321 tensors, 2.1 MiB)"
   },
   "sizes": {
-    "disk_gib": 5.6,
-    "blocks_gib": 3.527,
+    "disk_gib": 5.705,
+    "blocks_gib": 3.783,
     "ple_table_gib": 1.395,
-    "token_embd_gib": 0.664
+    "token_embd_gib": 0.513
   },
   "verified_parity_2052_fp32_bs1": {
     "vs_bf16": {
-      "same_top": 0.9956,
+      "same_top": 0.9961,
       "same_top_m02": 1.0,
-      "mean_dp": 0.00701,
-      "acc_cand": 0.7237,
-      "acc_delta_pt": 0.2,
-      "acc_ci_pt": [-0.05, 0.48]
+      "mean_dp": 0.00638,
+      "acc_cand": 0.7222,
+      "acc_delta_pt": 0.05,
+      "acc_ci_pt": [-0.2, 0.29]
     },
+    "vs_fp32": {
+      "same_top": 0.9961,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00545,
+      "cos_mean": 0.99897,
+      "acc_cand": 0.7222,
+      "acc_delta_pt": -0.15,
+      "acc_ci_pt": [-0.43, 0.1]
+    }
+  },
+  "verified_parity_2052_native_cuda_cublas": {
+    "weights_mib": 3874,
+    "arena_mib_4352": 633,
+    "reserve_mib": 896,
+    "peak_vram_mib": 5361,
     "vs_fp32": {
       "same_top": 0.9946,
       "same_top_m02": 1.0,
-      "mean_dp": 0.00621,
-      "cos_mean": 0.99894,
-      "acc_delta_pt": 0.0,
-      "acc_ci_pt": [-0.3, 0.3]
+      "mean_dp": 0.00599,
+      "bf16_ratio": 1.96,
+      "cos_mean": 0.99872,
+      "acc_cand": 0.7213,
+      "acc_delta_pt": -0.24,
+      "acc_ci_pt": [-0.54, 0.05]
+    },
+    "vs_bf16": {
+      "same_top": 0.9956,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00685,
+      "acc_cand": 0.7213,
+      "acc_delta_pt": -0.05,
+      "acc_ci_pt": [-0.3, 0.2]
     }
   }
 }
