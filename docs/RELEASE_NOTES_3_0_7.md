@@ -12,8 +12,10 @@ file names have not been chosen yet.
 
 ## Native edge serving (`--mode edge`)
 
-`basal-engine[edge]` installs the matching `basal-edge` native wheel (x86_64 CPU + Vulkan on Linux and Windows; CPU +
-embedded Metal on macOS arm64). On Linux x86_64, `basal-edge-cuda` adds the CUDA 12 backend beside the base library.
+`basal-engine[edge]` installs the matching `basal-edge` native wheel for supported 3.0.7 platforms: Linux `x86_64` and
+`aarch64` with glibc 2.28+ (`manylinux_2_28`: RHEL 8+, Debian 11+, Ubuntu 20.04+; CPU + Vulkan), macOS 14+ on Apple
+Silicon (`arm64`) only (no Intel Mac support in 3.0.7; CPU + embedded Metal), and Windows `x64` (MSVC build; CPU +
+Vulkan). On Linux `x86_64`, `basal-edge-cuda` adds the CUDA 12 backend beside the base library.
 The runtime computes exact two-way global attention (up to 4,096 tokens, causal above up to 8,192), runs one forward
 per decision with no KV cache across calls, evaluates only the readout row after the last KV-producing layer, and
 keeps token, per-layer embedding (PLE), and head tables memory-mapped on the host.
@@ -114,6 +116,7 @@ adding `+2.0–2.5 pt` on `nano-tier1`/`nano-tier2` (within the 95% CI) and a si
   and `mini-tier1` AVX-512 VNNI dropped `-0.80 pt` `[-1.62, -0.19]` gold accuracy). On Intel AMX servers, `nano-tier1`
   and `mini-tier1` run cleanly via automatic `amx-w8a16`; on AVX2 laptops and non-AMX CPUs, use F16 files (`avx2-f16`)
   while an AVX2 W8A16 path is being built, and keep `tier2` files on GPU / Metal.
+- **macOS:** macOS 14+ on Apple Silicon (`arm64`) only; Intel Macs are not supported in 3.0.7.
 - **Windows:** the Windows wheel is built with MSVC covering AVX2, AVX-VNNI (laptops), and AVX-512 on CPU, with no AMX
   (the custom `amx-bf16` and `amx-w8a16` paths are Linux only). The Vulkan module is packaged, but CI has not run it on
   a GPU yet.

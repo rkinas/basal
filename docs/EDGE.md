@@ -40,14 +40,19 @@ Laptop clock speeds, cache sizes, and memory bandwidth will differ from the Xeon
 
 ## Install
 
-Install the engine with the `edge` extra to pull the matching `basal-edge` native wheel (CPU + Vulkan on Linux and
-Windows; CPU + embedded Metal on macOS arm64):
+Install the engine with the `edge` extra to pull the matching `basal-edge` native wheel:
 
 ```bash
 pip install "basal-engine[edge]"
 ```
 
-For native CUDA execution on Linux x86_64 (`--mode edge --edge-device cuda`), also install the CUDA 12 add-on wheel
+Supported platforms for `basal-edge` in 3.0.7:
+
+- **Linux (`x86_64` and `aarch64`):** glibc 2.28+ (`manylinux_2_28`: RHEL 8+, Debian 11+, Ubuntu 20.04+); CPU + Vulkan.
+- **macOS:** macOS 14+ on Apple Silicon (`arm64`) only (no Intel Mac support in 3.0.7); CPU + embedded Metal.
+- **Windows (`x64`):** MSVC build (CPU AVX2, AVX-VNNI, AVX-512, no AMX; Vulkan packaged, not yet run on a GPU in CI).
+
+For native CUDA execution on Linux `x86_64` (`--mode edge --edge-device cuda`), also install the CUDA 12 add-on wheel
 alongside a compatible NVIDIA driver:
 
 ```bash
