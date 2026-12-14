@@ -123,10 +123,11 @@ activations, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16`), all four tiers sta
 
 **Two-way vs one-way gain:** reading these models two-way adds **+3.0 percentage points** on the 2,045-decision public
 gold set (NVIDIA H100 80 GB, FP32: `nano` `+3.08 pt` `[+1.42, +4.71]`, `mini` `+2.98 pt` `[+1.30, +4.82]`; one-way
-shifts probabilities by `~0.16` mean `|dp|`). Against stock one-way `llama.cpp` on the exact four GGUF files over 200
-stratified gold decisions (Linux x86_64 CPU), one-way shifts probabilities by `0.132–0.149` mean `|dp|`, with two-way
-adding `+2.0–2.5 pt` on `nano-edge-Q8`/`nano-edge-Q6` (within the 95% CI) and a significant `+5.5–6.0 pt` on
-`mini-edge-Q5`/`mini-edge-Q8`.
+shifts probabilities by `~0.16` mean `|dp|`). In stock one-way `llama.cpp` over 200 stratified gold decisions (Linux
+x86_64 CPU), the shipped files shift probabilities by `0.1346` (`nano-edge-F16`, two-way gain `+3.00 pt`), `0.1339`
+(`nano-edge-Q8`, `+2.00 pt`), and `0.1483` (`mini-edge-F16`, `+4.50 pt`) — **`15×–19×`** (`nano`) and **`26×–32×`**
+(`mini`) larger than the shipped files' quantization error (`0.1308–0.1501` and `+2.5–6.0 pt` on the pre-recut
+quantized files; full breakdown in [EDGE.md](EDGE.md#two-way-vs-one-way-gain)).
 
 ## Limits
 
@@ -135,6 +136,8 @@ adding `+2.0–2.5 pt` on `nano-edge-Q8`/`nano-edge-Q6` (within the 95% CI) and 
   high-margin miss). On x86_64 CPUs, use `basal-omni-2.0-nano-edge-Q8.gguf` / `basal-omni-2.0-mini-edge-Q8.gguf`
   (automatic `amx-w8a16` on Linux AMX, automatic `avx2-w8a16` on AVX2 without AMX) or `F16` files; keep `Q6` / `Q5`
   files on GPU / Metal.
+- **ARM (`aarch64`) CPUs:** no W8A16 kernels on `aarch64` (`amx-w8a16` and `avx2-w8a16` are x86_64 only); `-edge-F16`
+  is exact there, and the quantized files are not yet checked on ARM CPUs (Raspberry Pi run pending).
 - **macOS:** Built for macOS 14 or later on Apple Silicon. The CPU path is tested on macOS 14 (in a virtual machine)
   and on macOS 15; Metal is tested on macOS 15. Intel Macs are not supported in 3.0.7.
 - **Windows:** the Windows wheel is built with MSVC covering AVX2, AVX-VNNI (laptops), and AVX-512 on CPU, with no AMX

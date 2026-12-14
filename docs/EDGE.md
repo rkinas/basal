@@ -279,13 +279,26 @@ public gold set (NVIDIA H100 80 GB, FP32):
 - **mini (E4B)**: `69.39% -> 72.37%` (**`+2.98 pt`**, 95% CI `[+1.30, +4.82]`; one-way agrees on only `83.28%` of top
   answers and shifts probabilities by `0.1554` mean `|dp|`).
 
-Evaluating the exact same four GGUF files through stock one-way `llama.cpp` on 200 stratified gold decisions (44
-bundled + 39 from each of the 4 `LocalLLaMA/typed-decisions` workflows, Linux x86_64 CPU) shows one-way shifting
-probabilities by `0.132–0.149` mean `|dp|` (12×–25× larger than tier quantization error). On this 200-decision slice,
-two-way reading adds `+2.0` to `+2.5` points on `nano-edge-Q8` / `nano-edge-Q6` (within the paired 95% CI: `[-2.48,
-+6.60]` / `[-2.13, +7.32]`) and a statistically significant `+5.5` to `+6.0` points on `mini-edge-Q5` / `mini-edge-Q8`
-(`[+0.51, +10.33]` / `[+1.03, +10.90]`). As a sanity check, stock one-way F16 matched PyTorch causal FP32 on 200/200
-decisions (`0.00013–0.00016` mean `|dp|`).
+Running the edge GGUF files through stock one-way `llama.cpp` on 200 stratified gold decisions (44 bundled + 39 from
+each of the 4 `LocalLLaMA/typed-decisions` workflows, Linux x86_64 CPU) confirms that causal reading overwhelms
+quantization error:
+
+- **Shipped files measured directly in stock one-way `llama.cpp`:** `basal-omni-2.0-nano-edge-F16.gguf` shifts
+  probabilities by `0.1346` mean `|dp|` vs two-way FP32 (`178/200` top agreement; two-way gain `+3.00 pt`, 95% CI
+  `[-1.52, +7.66]`), `basal-omni-2.0-nano-edge-Q8.gguf` shifts by `0.1339` mean `|dp|` (`17×–19×` larger than its
+  shipped quantization error `0.0070–0.0078`; `178/200`, two-way gain `+2.00 pt`, `[-2.48, +6.60]`), and
+  `basal-omni-2.0-mini-edge-F16.gguf` shifts by `0.1483` mean `|dp|` (`170/200`, two-way gain `+4.50 pt`,
+  `[-0.53, +9.64]`). As a sanity check, both shipped F16 files matched PyTorch causal FP32 on `200/200` decisions
+  (`0.00013–0.00016` mean `|dp|`).
+- **One-way shift vs shipped tier quantization error:** comparing the 200-decision stock `llama.cpp` causal shift
+  against the shipped files' 2,052-decision quantization error gives **`15×–19×`** on `nano` (`nano-edge-Q8`
+  `0.0070–0.0078`, `nano-edge-Q6` `0.0079–0.0086`) and **`26×–32×`** on `mini` (`mini-edge-Q8` `0.0048–0.0051`,
+  `mini-edge-Q5` `0.0052–0.0058`); on the full 2,045-decision FP32 set (`0.1597` / `0.1554`), the ratio is `19×–23×`
+  (`nano`) and `27×–33×` (`mini`).
+- **Pre-recut quantized files (not re-run in `llama.cpp` after the final PLE / tier-2 recut):** on the same 200-decision
+  slice, pre-recut `nano` tier 2 shifted by `0.1308` mean `|dp|` (`177/200`, two-way gain `+2.50 pt`, `[-2.13, +7.32]`),
+  pre-recut `mini` tier 1 by `0.1498` (`169/200`, `+6.00 pt`, `[+1.03, +10.90]`), and pre-recut `mini` tier 2 by
+  `0.1501` (`170/200`, `+5.50 pt`, `[+0.51, +10.33]`).
 
 ## Limits
 
@@ -295,6 +308,9 @@ decisions (`0.00013–0.00016` mean `|dp|`).
   (`basal-omni-2.0-nano-edge-Q8.gguf` / `basal-omni-2.0-mini-edge-Q8.gguf`, auto-selecting `amx-w8a16` on Linux AMX or
   `avx2-w8a16` on AVX2 CPUs without AMX) or the `F16` files; keep `basal-omni-2.0-nano-edge-Q6.gguf` and
   `basal-omni-2.0-mini-edge-Q5.gguf` on GPU / Metal.
+- **ARM (`aarch64`) CPUs:** there are no W8A16 kernels on `aarch64` (the `amx-w8a16` and `avx2-w8a16` paths are x86_64
+  only). `-edge-F16` (`basal-omni-2.0-nano-edge-F16.gguf` / `basal-omni-2.0-mini-edge-F16.gguf`) is exact there; the
+  quantized files (`Q8` / `Q6` / `Q5`) are not yet checked on ARM CPUs (Raspberry Pi run pending).
 - **macOS:** Built for macOS 14 or later on Apple Silicon. The CPU path is tested on macOS 14 (in a virtual machine)
   and on macOS 15; Metal is tested on macOS 15. Intel Macs are not supported in 3.0.7.
 - **Windows:** the Windows wheel is built with MSVC with CPU backends for AVX2, AVX-VNNI (laptops), and AVX-512, and
