@@ -16,15 +16,18 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   non-causal models, or a `num_hidden_layers` / `hidden_size` / `vocab_size` mismatch with `config.json`. Loads
   `CALIBRATION.edge.json` when present, otherwise falls back to `CALIBRATION.json` (bf16 thresholds) with a start-up
   note; `basal-calibrate` fits a `CALIBRATION.edge.json` file.
-- **CPU prefill selection (`BASAL_EDGE_PREFILL`)**: on CPU, use the F16 files — `auto` (default) selects `amx-bf16` on
-  Linux x86_64 servers when the AMX backend is active, OS tile permission is granted, and every transformer matrix
-  (excluding host-mapped token, PLE, and head tables) is F16 or BF16; `avx2-f16` packs F16 prefill weights into
-  16-output tiles (6-token tiles, fp32 accumulation) on x86_64 laptops with AVX2, FMA, and F16C (keeping prompts under
-  32 tokens and readout layers on `ggml`, and refusing non-F16 prefill weights at load). The quantized tiers target GPU
-  and Metal backends because ggml's CPU kernels quantize activations for `Q8_0` and K-quant matmuls (a CPU W8A16 path
-  is being built). `amx-bf16` forces AMX BF16 prefill (on mixed files this expands `Q8_0` weights into BF16 panels,
-  doubling memory, and forces prompts to run one at a time). `ggml` forces ggml's own CPU kernels (x86_64 wheels build
-  with tiled llamafile matmul).
+- **CPU prefill selection (`BASAL_EDGE_PREFILL`)**: on Intel AMX servers, `auto` (default) selects `amx-bf16` when
+  every transformer matrix (excluding host-mapped token, PLE, and head tables) is F16 or BF16, and selects `amx-w8a16`
+  automatically for `Q8_0 + F16` files (`nano-tier1` and `mini-tier1`, offering a lower-memory server option without
+  activation quantization loss). On AVX2 laptops and non-AMX CPUs, use F16 files with `avx2-f16` (packs F16 prefill
+  weights into 16-output tiles with fp32 accumulation, keeping prompts under 32 tokens and readout layers on `ggml`,
+  refusing non-F16 prefill weights at load) while an AVX2 W8A16 path is being built; `tier2` files target GPU and Metal
+  backends because ggml's CPU kernels quantize activations for `Q8_0` and K-quant matmuls. `amx-w8a16`, `amx-bf16`, and
+  `ggml` remain explicitly selectable.
+- **Vulkan activation precision and GPU compressed table uploads**: the Vulkan backend keeps FP16 / FP32 activations by
+  default (disabling integer-dot `Q8_1` activation quantization) so quantized tiers preserve parity across both
+  cooperative-matrix and non-cooperative-matrix Vulkan GPUs. On CUDA, host-resident PLE and token rows upload
+  compressed and decode on the device.
 - **GPU memory planning (`--edge-gpu-mb N`)**: on GPU backends, start-up checks transformer weights, the graph arena
   at the largest supported prompt within capacity, and a driver reserve (`896 MiB` on CUDA, `384 MiB` otherwise)
   against the smaller of reported free VRAM and `--edge-gpu-mb` (`0` = uncapped), and refuses to start when the plan
@@ -35,14 +38,15 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   `--context-overflow refuse`).
 - **Benchmarking (`basal-bench`)**: accepts `edge@<file.gguf>` (or `--modes edge --gguf <file.gguf>`) alongside other
   modes, honoring `BASAL_EDGE_DEVICE` and `BASAL_EDGE_THREADS`.
-- **6–8 GB NVIDIA path selection (H100 under a 6 GiB cap)**: on matched 400×5 public `typed-decisions` HTTP traffic
-  (4 / 16 clients, NVIDIA H100 80 GB capped to 6 GiB), `nano` is fastest on PyTorch `--mode fast-nocompile
-  --table-offload auto` (`146.7 / 161.0 dec/s`, exact BF16, peak `6,059 MiB`) when the card is free, while edge
-  `nano-tier1` / `nano-tier2` (`71.0 / 72.0` and `70.4 / 71.1 dec/s`, `3,191` / `2,835 MiB`) use half the memory when
-  the card is shared or under 6 GB; `mini` is fastest with most headroom on edge `mini-tier2` (`6.46 GiB` disk with
-  host-resident `Q6_K` PLE, `3.78 GiB` GPU blocks, peak `5,361 MiB` CUDA / `4,912 MiB` Vulkan; matched HTTP
-  `43.1 / 43.5 dec/s`, peak `4,969 MiB` on original tier2, ~1.2 GiB headroom; `mini-tier1` `43.2 / 43.7 dec/s`,
-  `5,935 MiB`), followed by PyTorch `--mode int8 --table-offload auto` W8A16 (`32.3 / 32.3 dec/s`, `5,831 MiB`).
+- **6–8 GB NVIDIA path selection (H100 under a 6 GiB cap)**: with compressed PLE / token uploads on matched 400×5
+  public `typed-decisions` HTTP traffic (4 / 16 clients, NVIDIA H100 80 GB capped to 6 GiB), `nano` is fastest on
+  PyTorch `--mode fast-nocompile --table-offload auto` (`146.7 / 161.0 dec/s`, exact BF16, peak `~6.06 GiB`) when the
+  card is free, while edge `nano-tier1` (`124.3 / 127.0 dec/s`) and `nano-tier2` (`128.7 / 131.6 dec/s`, peak
+  `3,019 MiB` at 4,352 tok) use half the memory when the card is shared or under 6 GB; `mini` is fastest with most
+  headroom on edge `mini-tier2` (`62.0 / 62.8 dec/s`, `6.46 GiB` disk with host-resident `Q6_K` PLE, `3.78 GiB` GPU
+  blocks, peak `5,361 MiB` CUDA / `4,912 MiB` Vulkan; `mini-tier1` `62.5 / 63.3 dec/s`, `7.30 GiB` disk with `Q6_K`
+  PLE, `4.47 GiB` GPU blocks, peak `6,063 MiB` CUDA / `5,615 MiB` Vulkan), nearly 2× faster than PyTorch `--mode int8
+  --table-offload auto` W8A16 (`32.3 / 32.3 dec/s`, `5,831 MiB`).
 - **Host-resident tables in PyTorch (`--table-offload off|on|auto`)**: keeps Gemma 4's PLE table, token embeddings,
   and tied output head in pinned host memory (`HostRows`, `HostCodeHead`), copying only each prompt's token rows and
   requested option-code rows to the GPU, and drops unused vision/audio towers in text-only eager mode. `auto` enables

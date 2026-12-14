@@ -29,12 +29,12 @@ The native `--mode edge` runtime is built specifically for decision scoring:
 
 | Hardware | Recommended path | Recommended file | Verified speed and memory |
 |---|---|---|---|
-| Intel / AMD laptop (AVX2) | `--mode edge --edge-device cpu` with `BASAL_EDGE_PREFILL=avx2-f16` | `nano` F16 (exact; recommended on CPU while a CPU W8A16 path is being built) | Intel Xeon Platinum 8460Y+ forced to AVX2, 8 physical cores, 256 tokens: `nano` F16 (`avx2-f16`) `641 ms`, `4.6 GiB` RSS (`2,052/2,052` vs fp32). |
-| Intel server (AMX-BF16) | `--mode edge --edge-device cpu` (`BASAL_EDGE_PREFILL=auto`) | `nano` F16 or `mini` F16 (`auto` selects AMX-BF16; recommended on CPU) | Intel Xeon Platinum 8460Y+, 8 physical cores, 256 tokens: `nano` F16 `133 ms` (`2,050/2,052` vs fp32), `mini` F16 `346 ms` (`2,049/2,052` vs fp32); 44 bundled examples (best of 3): `7.98 dec/s` vs eager BF16 `5.44 dec/s`. |
+| Intel / AMD laptop (AVX2) | `--mode edge --edge-device cpu` with `BASAL_EDGE_PREFILL=avx2-f16` | `nano` F16 (exact; keep F16 on laptops while an AVX2 W8A16 path is being built) | Intel Xeon Platinum 8460Y+ forced to AVX2, 8 physical cores, 256 tokens: `nano` F16 (`avx2-f16`) `641 ms`, `4.6 GiB` RSS (`2,052/2,052` vs fp32). |
+| Intel server (AMX) | `--mode edge --edge-device cpu` (`BASAL_EDGE_PREFILL=auto`) | `nano` F16 or `mini` F16 (`auto` selects `amx-bf16`); `nano-tier1` or `mini-tier1` as a lower-memory option (`auto` selects `amx-w8a16` for `Q8_0 + F16` files) | Intel Xeon Platinum 8460Y+, 8 physical cores (256 / 1,024 / 4,096 tok): `nano` F16 `133 ms` @ 256 tok (`2,050/2,052` vs fp32), `mini` F16 `346 ms` @ 256 tok (`2,049/2,052` vs fp32), 44 bundled examples (best of 3): `7.98 dec/s` vs eager BF16 `5.44 dec/s`; `amx-w8a16`: `nano-tier1` `144 / 749 / 4,105 ms` (`1.66×` BF16 `\|dp\|`), `mini-tier1` `380.8 / 1,814.1 / 9,207.5 ms` (`1.62×` BF16 `\|dp\|`, `1,883/1,883` m>=0.20). |
 | Mac (Apple Silicon) | `--mode edge --edge-device metal` (`auto` selects Metal on macOS arm64) | `nano` F16 (`2,051/2,052` vs fp32) or GPU/Metal quantized tiers (`tier1` / `tier2`) | Native Metal parity verified on Apple Silicon (`nano` F16: `2,051/2,052` vs fp32). |
-| NVIDIA 6–8 GB GPU — `nano` | **Dedicated card:** PyTorch `--mode fast-nocompile --table-offload auto` (fastest, exact BF16)<br>**Shared / under 6 GB:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (~half the memory) | Standard safetensors checkpoint for PyTorch; `nano-tier1` / `nano-tier2` (or `nano` F16) for edge | NVIDIA H100 80 GB under a 6 GiB cap (matched 400×5 public `typed-decisions` HTTP traffic, 4 / 16 clients): PyTorch `fast-nocompile --table-offload auto` `146.7 / 161.0 dec/s` (peak `6,059 MiB`) vs edge `nano-tier1` `71.0 / 72.0 dec/s` (`3,191 MiB`) and `nano-tier2` `70.4 / 71.1 dec/s` (`2,835 MiB`, original tier2; recut tier2 peak `3,019 MiB` at 4,352 tok). |
-| NVIDIA 6–8 GB GPU — `mini` | **First choice:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (fastest, ~1.2 GiB headroom)<br>**Second choice:** PyTorch `--mode int8 --table-offload auto` (1×128 W8A16 int8, no GGUF needed) | **6 GB:** `mini-tier2` (recommended first; `6.46 GiB` disk, `3.78 GiB` GPU blocks)<br>**8 GB:** adds `mini-tier1` (plans `~6,234 MiB` at 4k)<br>**11 GB+:** `mini` F16 | NVIDIA H100 80 GB under a 6 GiB cap (matched 400×5 public `typed-decisions` HTTP traffic, 4 / 16 clients): edge `mini-tier2` `43.1 / 43.5 dec/s` (peak `4,969 MiB`, original tier2; final `mini-tier2` peak `5,361 MiB` at 4,352 tok) and `mini-tier1` `43.2 / 43.7 dec/s` (`5,935 MiB`) vs PyTorch `int8` W8A16 `32.3 / 32.3 dec/s` (`5,831 MiB`). Single-prompt H100 under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tok): final `mini-tier2` `17.5 / 62.8 / 269.6 ms`. |
-| Vulkan GPU (Linux / Windows) | `--mode edge --edge-device vulkan` (`auto` selects Vulkan when built and present) | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Uses host-mapped tables and caps device memory with `--edge-gpu-mb`. NVIDIA H100 80 GB Vulkan (integer-dot disabled, 256 / 1,024 / 4,096 tok): `nano-tier2` `12.9 / 51.7 / 227.8 ms` (peak `2,585 MiB`), `mini-tier2` `24.5 / 79.2 / 344.6 ms` (peak `4,912 MiB`). |
+| NVIDIA 6–8 GB GPU — `nano` | **Dedicated card:** PyTorch `--mode fast-nocompile --table-offload auto` (fastest, exact BF16)<br>**Shared / under 6 GB:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (~half the memory) | Standard safetensors checkpoint for PyTorch; `nano-tier1` / `nano-tier2` (or `nano` F16) for edge | NVIDIA H100 80 GB under a 6 GiB cap (matched 400×5 public `typed-decisions` HTTP traffic, 4 / 16 clients, compressed PLE/token uploads): PyTorch `fast-nocompile --table-offload auto` `146.7 / 161.0 dec/s` (peak `~6.06 GiB`) vs edge `nano-tier1` `124.3 / 127.0 dec/s` and `nano-tier2` `128.7 / 131.6 dec/s` (`nano-tier2` peak `3,019 MiB` at 4,352 tok). |
+| NVIDIA 6–8 GB GPU — `mini` | **First choice:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (~2× faster than PyTorch W8A16, ~1.2 GiB headroom)<br>**Second choice:** PyTorch `--mode int8 --table-offload auto` (1×128 W8A16 int8, no GGUF needed) | **6 GB:** `mini-tier2` (recommended first; `6.46 GiB` disk, `3.78 GiB` GPU blocks)<br>**8 GB:** adds `mini-tier1` (`7.30 GiB` disk, `4.47 GiB` GPU blocks)<br>**11 GB+:** `mini` F16 | NVIDIA H100 80 GB under a 6 GiB cap (matched 400×5 public `typed-decisions` HTTP traffic, 4 / 16 clients, compressed PLE/token uploads): edge `mini-tier2` `62.0 / 62.8 dec/s` (peak `5,361 MiB` at 4,352 tok) and `mini-tier1` `62.5 / 63.3 dec/s` (peak `6,063 MiB` at 4,352 tok) vs PyTorch `int8` W8A16 `32.3 / 32.3 dec/s` (`5,831 MiB`). Single-prompt H100 under `--edge-gpu-mb 6144` / `8192` (256 / 1,024 / 4,096 tok): `mini-tier2` `17.5 / 62.8 / 269.6 ms`, `mini-tier1` `17.4 / 67.6 / 314.0 ms`. |
+| Vulkan GPU (Linux / Windows) | `--mode edge --edge-device vulkan` (`auto` selects Vulkan when built and present; keeps FP16 / FP32 activations by default) | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Uses host-mapped tables, keeps FP16/FP32 activations by default, and caps device memory with `--edge-gpu-mb`. NVIDIA H100 80 GB Vulkan (256 / 1,024 / 4,096 tok): `nano-tier2` `12.9 / 51.7 / 227.8 ms` (peak `2,585 MiB`), `mini-tier1` `24.6 / 87.2 / 371.7 ms` (peak `5,615 MiB`), `mini-tier2` `24.5 / 79.2 / 344.6 ms` (peak `4,912 MiB`). |
 
 Laptop clock speeds, cache sizes, and memory bandwidth will differ from the Xeon Platinum 8460Y+ AVX2 rows above.
 
@@ -89,16 +89,20 @@ Flags of `--mode edge`:
 
 ### CPU prefill selection (`BASAL_EDGE_PREFILL`)
 
-On CPUs, use the **F16** files (`BASAL_EDGE_PREFILL=auto` uses AMX-BF16 on Intel servers; `BASAL_EDGE_PREFILL=avx2-f16`
-on AVX2 laptops). The quantized tiers (`tier1`, `tier2`) target GPU and Metal backends: ggml's CPU kernels quantize
-activations for `Q8_0` and K-quant matrix multiplications, which loses accuracy on CPU. A CPU W8A16 path (quantized
-weights with unquantized activations) is being built.
+On Intel AMX servers, `BASAL_EDGE_PREFILL=auto` selects **`amx-bf16`** for F16 / BF16 files and **`amx-w8a16`**
+automatically for `Q8_0 + F16` files (`nano-tier1` and `mini-tier1`, keeping BF16 activations with no activation
+quantization loss). On AVX2 laptops and other non-AMX CPUs, use the **F16** files (`BASAL_EDGE_PREFILL=avx2-f16`)
+while an AVX2 W8A16 path is being built: ggml's CPU kernels quantize activations for `Q8_0` and K-quant matrix
+multiplications, which loses accuracy on CPU. `tier2` files (which use K-quant FFN weights) remain GPU / Metal files.
 
 Set `BASAL_EDGE_PREFILL` before start-up to control CPU prefill kernels:
 
-- `auto` *(default)*: on Linux x86_64, selects `amx-bf16` when the AMX backend is active, the OS grants tile
-  permission, and every transformer matrix (including per-layer projections and readout layers, excluding host-mapped
-  token/PLE/head tables) is F16 or BF16. All other configurations fall back to `ggml`.
+- `auto` *(default)*: on Linux x86_64 with AMX active and OS tile permission granted, selects `amx-bf16` when every
+  transformer matrix (excluding host-mapped token, PLE, and head tables) is F16 or BF16, and selects `amx-w8a16` when
+  the transformer matrices are `Q8_0` and `F16` (`nano-tier1` / `mini-tier1`). All other configurations fall back to
+  `ggml`.
+- `amx-w8a16`: forces AMX W8A16 prefill (on-the-fly `Q8_0` weight dequantization with BF16 activations) on AMX CPUs for
+  `Q8_0 + F16` files.
 - `avx2-f16`: on x86_64 CPUs with AVX2, FMA, and F16C, packs F16 prefill matrices into 16-output tiles (6-token tiles,
   fp32 activations and accumulation). Prompts under 32 tokens and readout layers stay on `ggml`. Rejects non-F16
   prefill weights.
@@ -170,15 +174,16 @@ of `mini` decisions):
 | CUDA | NVIDIA H100 80 GB | `2,050/2,052` | `2,050/2,052` |
 | PyTorch BF16 *(reference)* | NVIDIA H100 80 GB | `2,046/2,052` (`99.71%`) | `2,048/2,052` (`99.81%`) |
 
-## The four GPU / Metal tiers and two-way gain
+## The four quantized tiers and two-way gain
 
-The four quantized tiers are **GPU / Metal** files (for CUDA, Apple Silicon Metal, and Vulkan; on CPU, use the F16 files
-while a CPU W8A16 path is being built). Each tier is built from the F16 GGUF using a two-way importance matrix
-calibrated on 460 non-test prompts ([`tools/edge/imatrix_twoway.py`](../tools/edge/imatrix_twoway.py)) and per-tier
-recipes in [`tools/edge/recipes/`](../tools/edge/recipes/). The host-resident PLE lookup table compresses to `IQ4_XS` on
-`nano-tier1`, `nano-tier2`, and `mini-tier1`, and stays at `Q6_K` on `mini-tier2` (`+0 MiB` VRAM, faster 4k lookup, and
-clean high-margin parity on both CUDA and Vulkan), while KV-producing layers and sensitive attention projections stay at
-`Q8_0` or `F16`.
+The four quantized tiers target **GPU / Metal** backends (CUDA with cuBLAS prefill, Apple Silicon Metal, and Vulkan
+with FP16/FP32 activations enabled by default); on Intel AMX servers, `nano-tier1` and `mini-tier1` also run cleanly
+via automatic `amx-w8a16` as a lower-memory alternative to F16 (keep F16 on AVX2 laptops while a laptop W8A16 path is
+being built). Each tier is built from the F16 GGUF using a two-way importance matrix calibrated on 460 non-test prompts
+([`tools/edge/imatrix_twoway.py`](../tools/edge/imatrix_twoway.py)) and per-tier recipes in
+[`tools/edge/recipes/`](../tools/edge/recipes/). The host-resident PLE lookup table uses `IQ4_XS` on both `nano` tiers
+and `Q6_K` on both `mini` tiers (`+0 MiB` VRAM, faster 4k lookup, and clean high-margin and gold parity across CUDA,
+Vulkan, and AMX W8A16), while KV-producing layers and sensitive attention projections stay at `Q8_0` or `F16`.
 
 Verified in PyTorch (`fp32`, batch size 1, NVIDIA H100 80 GB) by dequantizing the real GGUF files over all 2,052 public
 parity decisions (44 bundled examples, 2,000 `LocalLLaMA/typed-decisions` test decisions, and 8 long-context /
@@ -188,23 +193,31 @@ multi-option synthetic prompts; `n=2,045` gold):
 |---|---:|---:|---|---|---|
 | `nano-tier1` | `3.57 GiB` | `2.00 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{k,v,o}` `F16` | `99.37%` / **100.00%** / `0.00818` / `+0.10 pt` | `99.46%` / **100.00%** / `0.00704` / `0.99980` |
 | `nano-tier2` | `3.23 GiB` | `1.74 GiB` | `nano-tier1` + `tok` `Q6_K` + `blk.15..34` FFN `Q6_K` | `99.46%` / **100.00%** / `0.00901` / `+0.00 pt` | `99.46%` / **100.00%** / `0.00790` / `0.99970` |
-| `mini-tier1` | `6.54 GiB` | `4.47 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{q,k,v,o}` `F16` | `99.61%` / **100.00%** / `0.00592` / `-0.05 pt` | `99.61%` / **100.00%** / `0.00497` / `0.99955` |
+| `mini-tier1` | `7.30 GiB` | `4.47 GiB` | `Q8_0`, PLE `Q6_K`, `attn_{q,k,v,o}` `F16` | `99.56%` / **100.00%** / `0.00576` / `+0.00 pt` | `99.46%` / **100.00%** / `0.00475` / `0.99967` |
 | `mini-tier2` | `6.46 GiB` | `3.78 GiB` | `Q8_0`, PLE `Q6_K`, `tok` `Q6_K`, `blk.0..23` `attn_{q,k,v,o}` `F16`, `blk.24..41` FFN `Q5_K` | `99.51%` / **100.00%** / `0.00621` / `+0.24 pt` | `99.51%` / **100.00%** / `0.00524` / `0.99908` |
 
 Every tier hits **100.00%** top-choice agreement at margin >= 0.20 against both BF16 and FP32, with gold accuracy
 within the paired 95% CI of BF16 and FP32.
 
-On the native CUDA runtime (cuBLAS prefill, NVIDIA H100 80 GB, `--edge-gpu-mb 6144`, all 2,052 public decisions vs
-FP32), both recut tier2 files land under `2×` the BF16 mean `|dp|` baseline with `100.00%` high-margin agreement and
-gold accuracy inside the paired 95% CI:
+On the native runtime (all 2,052 public decisions vs FP32; NVIDIA H100 80 GB for CUDA cuBLAS and Vulkan with FP16/FP32
+activations, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16`), all four tiers stay under `2×` the BF16 mean `|dp|`
+baseline with `100.00%` high-margin agreement and gold accuracy inside the paired 95% CI:
 
-- **`nano-tier2`**: `0.00854` mean `|dp|` (`1.94×` BF16), `99.32%` (`2,038/2,052`) top, **100.00%** (`1,890/1,890`) at
-  margin >= 0.20, gold `66.11%` (`+0.00 pt`, 95% CI `[-0.35, +0.35]`), `1,784 MiB` weights, peak `3,019 MiB` VRAM.
-- **`mini-tier2`** *(recommended 6 GB file for `mini`)*: CUDA cuBLAS `0.00571` mean `|dp|` (`1.86×` BF16), `99.56%`
-  (`2,043/2,052`) top, **100.00%** (`1,883/1,883`) at margin >= 0.20, gold `72.27%` (`-0.10 pt`, 95% CI
-  `[-0.39, +0.15]`), `3,874 MiB` weights, peak `5,361 MiB` VRAM; Vulkan (integer-dot disabled) `0.00539` mean `|dp|`
-  (`1.76×` BF16), `99.61%` (`2,044/2,052`) top, **100.00%** (`1,883/1,883`) at margin >= 0.20, gold `72.32%`
-  (`-0.05 pt`, 95% CI `[-0.34, +0.20]`), peak `4,912 MiB` VRAM.
+- **`nano-tier1`**: CUDA cuBLAS `0.00781` (`1.78×` BF16), `1,890/1,890` m >= 0.20, gold `+0.00 pt` `[-0.38, +0.35]`,
+  peak `3,279 MiB`; Vulkan `0.00723` (`1.64×` BF16), `1,890/1,890`, gold `-0.05 pt` `[-0.39, +0.29]`; CPU `amx-w8a16`
+  `1.66×` BF16 (`144 / 749 / 4,105 ms` on 8 cores).
+- **`nano-tier2`**: CUDA cuBLAS `0.00854` (`1.94×` BF16), `99.32%` (`2,038/2,052`) top, **100.00%** (`1,890/1,890`) at
+  margin >= 0.20, gold `66.11%` (`+0.00 pt`, 95% CI `[-0.35, +0.35]`), `1,784 MiB` weights, peak `3,019 MiB` VRAM;
+  Vulkan `0.00797` (`1.81×` BF16), `1,890/1,890`, peak `2,585 MiB` VRAM.
+- **`mini-tier1`**: CUDA cuBLAS `0.00505` (`1.65×` BF16), `99.51%` (`2,042/2,052`) top, **100.00%** (`1,883/1,883`),
+  gold `72.22%` (`-0.15 pt`, `[-0.44, +0.15]`), `4,577 MiB` weights, peak `6,063 MiB` VRAM; Vulkan `0.00491` (`1.60×`
+  BF16), `1,883/1,883`, gold `72.18%` (`-0.20 pt`, `[-0.50, +0.10]`), peak `5,615 MiB` VRAM; CPU `amx-w8a16` `0.00497`
+  (`1.62×` BF16), `1,883/1,883`, gold `72.13%` (`-0.24 pt`, `[-0.58, +0.05]`; `-0.05 pt` vs BF16), `380.8 / 1,814.1 /
+  9,207.5 ms` on 8 cores.
+- **`mini-tier2`** *(recommended 6 GB file for `mini`)*: CUDA cuBLAS `0.00571` (`1.86×` BF16), `99.56%` (`2,043/2,052`)
+  top, **100.00%** (`1,883/1,883`) at margin >= 0.20, gold `72.27%` (`-0.10 pt`, 95% CI `[-0.39, +0.15]`), `3,874 MiB`
+  weights, peak `5,361 MiB` VRAM; Vulkan `0.00539` (`1.76×` BF16), `99.61%` (`2,044/2,052`) top, **100.00%**
+  (`1,883/1,883`) at margin >= 0.20, gold `72.32%` (`-0.05 pt`, 95% CI `[-0.34, +0.20]`), peak `4,912 MiB` VRAM.
 
 ### Two-way vs one-way gain
 
@@ -226,11 +239,12 @@ two-way reading adds `+2.0` to `+2.5` points on `nano-tier1` / `nano-tier2` (wit
 
 ## Limits
 
-- **Quantized tiers on CPU lose accuracy.** On CPU, ggml quantizes activations for `Q8_0` and K-quant matmuls (for
-  example, on Intel Xeon Platinum 8460Y+ CPU AMX, `mini-tier2` reached `2.63×` BF16 mean `|dp|` with a high-margin
-  mismatch, and on a 500-decision stratified subset `mini-tier2` AVX2 and `mini-tier1` AVX-512 VNNI saw `-0.80 pt`
-  `[-1.62, -0.19]` gold accuracy). On CPU, use the F16 files (`AMX-BF16` automatic on servers, `avx2-f16` on laptops)
-  and treat the quantized tiers as GPU / Metal files; a CPU W8A16 path is being built.
+- **Quantized tiers on non-AMX CPUs (and `tier2` on any CPU) lose accuracy.** ggml's CPU kernels quantize activations
+  for `Q8_0` and K-quant matmuls (for example, on Intel Xeon Platinum 8460Y+ default CPU ggml, original `mini-tier2`
+  reached `2.63×` BF16 mean `|dp|` with a high-margin mismatch, and on a 500-decision stratified subset `mini-tier2`
+  AVX2 and `mini-tier1` AVX-512 VNNI saw `-0.80 pt` `[-1.62, -0.19]` gold accuracy). On Intel AMX servers, `nano-tier1`
+  and `mini-tier1` run cleanly via automatic `amx-w8a16`; on AVX2 laptops and non-AMX CPUs, use the F16 files
+  (`avx2-f16`) while an AVX2 W8A16 path is being built, and keep `tier2` files on GPU / Metal.
 - **Windows has not yet been run end to end.** The Windows x64 CPU + Vulkan wheel is cross-built and the CI workflow
   has not run yet.
 - **No physical 6 GB or 8 GB NVIDIA card has been measured yet.** The 6 GB and 8 GB CUDA numbers above were measured on
