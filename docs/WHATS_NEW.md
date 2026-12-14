@@ -1,6 +1,6 @@
 # What is new in basal 3.0.6
 
-Released [[DAY]]. Two compact basal-cortex 1.0 models, and the engine changes they need. Every other model, among
+Released 14 December 2026. Two compact basal-cortex 1.0 models, and the engine changes they need. Every other model, among
 them `basal-cortex-1.0-ultra-compact`, is served as in 3.0.5. The [release notes](RELEASE_NOTES_3_0_6.md).
 
 - **Packed 4-bit experts** (`u1a16_gauge_meta.json` `"expert_format": "had16_int4_g32_v1"`,
