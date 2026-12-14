@@ -523,7 +523,7 @@ def test_gemma_long_root_graphs_keep_the_reserve():
         SUFFIX_LENS, TREE_ROWS, PASS2_RESERVE = [8, 16], [1, 2], 10
 
     be = Gemma.__new__(Gemma)
-    be.gemma, be.compact, be.shared, be.prefix, be.dev = object(), False, True, False, torch.device("cpu")
+    be.gemma, be.compact, be.shared, be.prefix, be.dev = type("G", (), {"host_tables": False})(), False, True, False, torch.device("cpu")
     be.model, be.graphs = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=0)), {}
     be._graph = lambda b, L: be._capture(("p", b, L), lambda: None)
     be._graph_sfx = lambda b, S, L: be._capture(("x", b, S, L), lambda: None)
@@ -552,7 +552,7 @@ def test_gemma_warm_captures_largest_first_then_the_long_roots():
         SUFFIX_LENS, TREE_ROWS, COMPACT_LENS = [8, 16], [1, 2], [16, 32, 64, 128]
 
     be, ev = Gemma.__new__(Gemma), []
-    be.gemma, be.compact, be.shared, be.prefix, be.dev = object(), True, True, False, torch.device("cpu")
+    be.gemma, be.compact, be.shared, be.prefix, be.dev = type("G", (), {"host_tables": False})(), True, True, False, torch.device("cpu")
     be.model, be.graphs = SimpleNamespace(config=SimpleNamespace(max_position_embeddings=0)), {}
     be._graph_c = lambda T: be._capture(("c", T), lambda: None)
     be._graph = lambda b, L: be._capture(("p", b, L), lambda: None)
