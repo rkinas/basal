@@ -46,6 +46,10 @@ basal-2.0 models: released under the Apache License, Version 2.0.
 basal-omni-1.0 models: released under the Apache License, Version 2.0.
 
 The optional edge runtime links ggml (https://github.com/ggml-org/llama.cpp/tree/master/ggml).
+Edge uses a modified ggml build configuration and supplies its own CPU kernels,
+backend selection and precision policies. The ggml sources from llama.cpp
+revision 5e2a182d83913362371493031fe8f3a0c3aa1d82 are unchanged.
+See native/edge/PATCHES.md in the Edge source distribution for details.
 
 MIT License
 

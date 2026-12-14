@@ -1185,7 +1185,7 @@ class GDNGraphBackend(GraphBackend):
                  device=None, global_attn="flex", adapter=None, state_cache_dir=None, state_cache_disk_gb=20.0,
                  fp8_experimental=False,
                  state_cache_match="prefix", llama_graph="off", varloop_passes=None, varloop_exit_tau=None,
-                 varloop_contrast_omega=None, varloop_auto="auto"):
+                 varloop_contrast_omega=None, varloop_auto="auto", table_offload="off"):
         mode_name = "mps" if self.KIND == "mps" else "graph"
         refuse_looped(model_dir, mode_name)
         why_ow = one_way_refused(model_dir, mode_name)
@@ -1202,6 +1202,10 @@ class GDNGraphBackend(GraphBackend):
         # --fp8-experimental on, FP8 at a shape that has not passed its gate.
         # graph_memory_gb: the pass-2 graphs captured, _pin_memory). device: "mps" / "cpu" (GDNMPSBackend: no CUDA
         # graphs, uncompiled)
+        # table_offload: Gemma 4's per-layer embedding and token tables (resolve_table_offload: auto is off here)
+        if table_offload not in (None, False, "off", "auto"):
+            raise ValueError(f"{model_dir}: --table-offload {table_offload}: Gemma 4 models only (their per-layer "
+                             "embedding and token tables)")
         if compile == "layer":
             raise ValueError(f"{model_dir}: --compile-scope layer: the bf16 Llama forward only (Qwen3.5's compiled "
                              "code is per layer kind already)")
