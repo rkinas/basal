@@ -434,6 +434,42 @@ def test_models_identity_read_clears_failed_future_and_uses_read_pool(monkeypatc
         assert len(used_pool) >= 2
 
 
+def test_models_identity_read_failed_before_the_await_is_cleared_before_the_500(monkeypatch):
+    """A read that has already failed when models() awaits it (here an executor that runs it inline; in the server a
+    worker thread that raises at once): the 500 goes out without the loop turning, so the failed read must be let go by
+    then, not by its done-callback on the next turn. Only Python 3.13+ returns the done future from run_in_executor
+    (its _chain_future sets the state at once); 3.10-3.12 set it on a later turn, and the test passes either way."""
+    import concurrent.futures
+
+    class Inline(concurrent.futures.Executor):
+        def submit(self, fn, *args, **kwargs):
+            f = concurrent.futures.Future()
+            try:
+                f.set_result(fn(*args, **kwargs))
+            except Exception as e:
+                f.set_exception(e)
+            return f
+
+    srv = AppServer(Engine())
+    srv.md = Path(".")
+    srv.read_pool = Inline
+    calls = [0]
+
+    def flaky_content(_srv):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("transient read failure")
+        _srv._model_content = "abc"
+        return "abc"
+
+    monkeypatch.setattr(server_mod, "content_of", flaky_content)
+    monkeypatch.setattr(server_mod, "weights_of", lambda _srv: setattr(_srv, "_model_weights", "w") or "w")
+    with TestClient(server_mod.http_app(srv, "fast"), raise_server_exceptions=False) as c:
+        assert c.get("/v1/models").status_code == 500
+        assert getattr(srv, "_identity_read", None) is None
+        assert c.get("/v1/models").status_code == 200
+
+
 def test_decide_each_passes_full_request_to_log_and_logs_all_error(tmp_path):
     log_path = tmp_path / "decisions.jsonl"
     srv = AppServer(Engine())

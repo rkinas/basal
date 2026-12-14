@@ -4,6 +4,8 @@ server in a subprocess, a listener on 127.0.0.1 that takes the sidecar's port fi
 import asyncio
 import atexit
 import json
+import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,7 +27,9 @@ posix = pytest.mark.skipif(sys.platform == "win32", reason="a script as the side
 # /v1/* need the key of VLLM_API_KEY when one is set (as vLLM's), GET /v1/models lists --served-model-name. Once bound
 # it writes its key, the first entry of PATH and its pid to $FAKE_INFO.
 FAKE_VLLM = '''#!/usr/bin/env python3
-import json, os, sys, time
+import faulthandler, json, os, socketserver, sys, time
+print("stand-in started:", sys.executable, sys.version.split()[0], flush=True)
+faulthandler.dump_traceback_later(10)  # (still not bound after 10 s: where it waits, into think-vllm.log)
 from http.server import BaseHTTPRequestHandler, HTTPServer
 time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
 argv = sys.argv[1:]
@@ -55,7 +59,12 @@ class H(BaseHTTPRequestHandler):
         self.reply(200, {"model": body.get("model"), "served_by": "fake vllm"})
     def log_message(self, *a):
         pass
-srv = HTTPServer(("127.0.0.1", port), H)
+class Server(HTTPServer):
+    def server_bind(self):  # (HTTPServer's own also looks up getfqdn("127.0.0.1"), which is not needed here: on the
+        socketserver.TCPServer.server_bind(self)  # macOS runner that reverse lookup took over 15 s)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+srv = Server(("127.0.0.1", port), H)
+faulthandler.cancel_dump_traceback_later()
 with open(os.environ["FAKE_INFO"], "w") as f:
     json.dump({"key": key, "path0": os.environ["PATH"].split(os.pathsep)[0], "pid": os.getpid(), "port": port}, f)
 srv.serve_forever()
@@ -74,8 +83,9 @@ def fake_python(tmp_path, monkeypatch, delay=0.0):
     return py
 
 
-def info(tmp_path, wait=15.0):
-    """The started stand-in's key, PATH head and pid, once it has bound its port."""
+def info(tmp_path, wait=15.0, car=None):
+    """The started stand-in's key, PATH head and pid, once it has bound its port. If it never does, the failure carries
+    the tail of think-vllm.log (the stand-in's own output: a traceback, or the exec error of its #! line)."""
     end = time.monotonic() + wait
     p = tmp_path / "info.json"
     while time.monotonic() < end:
@@ -83,7 +93,17 @@ def info(tmp_path, wait=15.0):
             return json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             time.sleep(0.02)
-    raise AssertionError("the stand-in vLLM server never bound its port")
+    try:
+        log = (tmp_path / "think-vllm.log").read_text(encoding="utf-8", errors="replace")[-4000:] or "(empty)"
+    except OSError as e:
+        log = f"(not readable: {e})"
+    state = ""
+    if car is not None and car.proc is not None:
+        code = car.proc.poll()
+        state = "still running" if code is None else f"exited with {code}"
+        state = f"; the stand-in (pid {car.proc.pid}) is {state}; python3 on its PATH: " + str(shutil.which(
+            "python3", path=str(tmp_path) + os.pathsep + os.environ.get("PATH", "")))
+    raise AssertionError(f"the stand-in vLLM server never bound its port{state}; think-vllm.log:\n{log}")
 
 
 class Spoof:
@@ -142,7 +162,7 @@ def first_free_port_is(monkeypatch, port):
 def start_think(tmp_path, py, wait=True):
     car = T.Sidecar("model", python=str(py), log=str(tmp_path / "think-vllm.log"))
     if wait:
-        info(tmp_path)
+        info(tmp_path, car=car)
         car.wait_ready(timeout=60)
     return car
 
