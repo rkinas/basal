@@ -1,0 +1,23 @@
+[build-system]
+requires = ["scikit-build-core>=0.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "basal-edge"
+version = "0.1.0"
+description = "Native Gemma 4 decision runtime for basal-engine"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+
+[tool.scikit-build]
+cmake.version = ">=3.24"
+wheel.py-api = "py3"
+wheel.packages = ["basal_edge"]
+wheel.install-dir = "basal_edge"
+install.components = ["edge"]
+build.targets = ["basal_edge"]
+
+[[tool.scikit-build.overrides]]
+if.platform-system = "^darwin$"
+cmake.define.GGML_METAL = "ON"
+cmake.define.GGML_METAL_EMBED_LIBRARY = "ON"

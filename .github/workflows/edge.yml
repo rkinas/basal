@@ -1,0 +1,118 @@
+name: Edge wheels
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  base:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64-vulkan
+            os: ubuntu-24.04
+            tag: linux_x86_64
+            flags: -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON
+          - target: windows-x64-vulkan
+            os: windows-2022
+            tag: win_amd64
+            flags: -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON
+          - target: macos-arm64-metal
+            os: macos-15
+            tag: macosx_*_arm64
+            flags: -DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.10.9"
+          python-version: "3.12"
+      - name: Install Linux Vulkan build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends glslc libvulkan-dev spirv-headers
+      - name: Install the Vulkan SDK and select MSVC x64
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VULKAN_VERSION: "1.4.357.0"
+        run: |
+          $version = $env:VULKAN_VERSION
+          $installer = Join-Path $env:RUNNER_TEMP VulkanSDK.exe
+          Invoke-WebRequest "https://sdk.lunarg.com/sdk/download/$version/windows/vulkansdk-windows-X64-$version.exe" -OutFile $installer
+          if ((Get-AuthenticodeSignature $installer).Status -ne 'Valid') { throw 'Invalid Vulkan SDK signature' }
+          $process = Start-Process $installer -ArgumentList '--accept-licenses --default-answer --confirm-command install' -PassThru -Wait
+          if ($process.ExitCode -ne 0) { throw "Vulkan SDK installer failed with $($process.ExitCode)" }
+          "VULKAN_SDK=C:\VulkanSDK\$version" >> $env:GITHUB_ENV
+          "C:\VulkanSDK\$version\Bin" >> $env:GITHUB_PATH
+          "CMAKE_GENERATOR=Visual Studio 17 2022" >> $env:GITHUB_ENV
+          "CMAKE_GENERATOR_PLATFORM=x64" >> $env:GITHUB_ENV
+      - name: Build and install the platform wheel
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: "4"
+          CMAKE_ARGS: ${{ matrix.flags }}
+        run: |
+          uv venv --seed
+          uv run --no-sync python -m pip wheel --no-deps --wheel-dir dist ./native/edge
+          uv pip install dist/*-py3-none-${{ matrix.tag }}.whl numpy==2.3.5 gguf==0.19.0
+      - name: Check packaged backends and run the F16 and Q8_0 CPU forwards
+        run: uv run --no-sync python -I native/edge/tests/check_wheel.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: edge-${{ matrix.target }}
+          path: dist/*.whl
+          if-no-files-found: error
+
+  cuda:
+    name: linux-x86_64-cuda
+    needs: base
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e  # v6.8.0
+        with:
+          version: "0.10.9"
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: edge-linux-x86_64-vulkan
+          path: base
+      - name: Install CUDA 12.9 compiler, headers and libraries
+        run: |
+          curl -fsSL --retry 3 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb -o cuda-keyring.deb
+          sudo dpkg -i cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-9 cuda-cudart-dev-12-9 cuda-driver-dev-12-9 cuda-cccl-12-9 libcublas-dev-12-9
+          echo /usr/local/cuda-12.9/bin >> "$GITHUB_PATH"
+      - name: Build CUDA plugin and install alongside the Linux wheel
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: "2"
+        run: |
+          uv venv --seed
+          uv run --no-sync python -m pip wheel --no-deps --wheel-dir dist ./native/edge/cuda \
+            -C 'cmake.define.CMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;90;120a-real'
+          uv pip install base/*.whl dist/*-py3-none-linux_x86_64.whl numpy==2.3.5 gguf==0.19.0
+      # Hosted runners have no GPU. Check plugin placement and the base ABI without loading a driver.
+      - name: Check installed CUDA plugin
+        run: uv run --no-sync python -I native/edge/tests/check_wheel.py --cuda
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: edge-linux-x86_64-cuda
+          path: dist/*.whl
+          if-no-files-found: error

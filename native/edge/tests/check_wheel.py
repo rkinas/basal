@@ -1,0 +1,51 @@
+"""Check installed release artifacts in a fresh venv. Run with python -I."""
+
+import argparse
+import ctypes
+import subprocess
+import sys
+from importlib.metadata import distribution
+from pathlib import Path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cuda", action="store_true", help="also check the Linux CUDA plugin")
+    args = parser.parse_args()
+    from basal_edge import lib_path
+
+    lib = Path(lib_path()).resolve(strict=True)
+    assert lib.is_relative_to(Path(sys.prefix).resolve()), lib
+    assert ctypes.CDLL(str(lib)).basal_edge_abi_version() == 1
+    package = lib.parent.parent
+    assert (package / "LICENSE").is_file()
+    notice = (package / "NOTICE").read_text(encoding="utf-8")
+    assert "The ggml authors" in notice and "Mozilla Foundation" in notice
+
+    if sys.platform != "darwin":
+        for module in ("vulkan", "cpu-x64", "cpu-haswell", "cpu-alderlake", "cpu-cascadelake"):
+            name = f"ggml-{module}.dll" if sys.platform == "win32" else f"libggml-{module}.so"
+            assert (lib.parent / name).is_file(), name
+    if sys.platform == "linux":
+        assert (lib.parent / "libggml-cpu-sapphirerapids.so").is_file()
+        # A CPU-only machine need not have the Vulkan loader.
+        assert "libvulkan" not in subprocess.check_output(["ldd", lib], text=True)
+    if args.cuda:
+        plugin = lib.with_name("libggml-cuda.so")
+        assert plugin.is_file()
+        assert (package / "cuda-licenses" / "NOTICE").read_text(encoding="utf-8") == notice
+        base = distribution("basal-edge")
+        cuda = distribution("basal-edge-cuda")
+        assert base.version == cuda.version
+        assert base.files and cuda.files and set(base.files).isdisjoint(cuda.files)
+        # Hosted runners lack the NVIDIA driver. All user-space dependencies
+        # must still resolve from the environment, including the CUDA wheels.
+        for line in subprocess.check_output(["ldd", plugin], text=True).splitlines():
+            if "not found" in line:
+                assert line.split()[0] == "libcuda.so.1", line
+    print(lib, flush=True)
+    subprocess.run([sys.executable, Path(__file__).with_name("test_forward.py"), lib, "--device", "cpu"], check=True)
+
+
+if __name__ == "__main__":
+    main()

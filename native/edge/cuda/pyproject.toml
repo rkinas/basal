@@ -1,0 +1,29 @@
+[build-system]
+requires = ["scikit-build-core>=0.11"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "basal-edge-cuda"
+version = "0.1.0"
+description = "CUDA 12 backend for basal-edge on Linux x86_64"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+dependencies = [
+  "basal-edge==0.1.0",
+  "nvidia-cuda-runtime-cu12>=12.4,<13",
+  "nvidia-cublas-cu12>=12.4,<13",
+]
+
+[tool.scikit-build]
+cmake.version = ">=3.24"
+cmake.source-dir = ".."
+wheel.py-api = "py3"
+wheel.packages = []
+wheel.install-dir = "basal_edge"
+install.components = ["edge-cuda"]
+build.targets = ["ggml-cuda"]
+
+[tool.scikit-build.cmake.define]
+BASAL_EDGE_CUDA_PLUGIN = "ON"
+GGML_CUDA = "ON"
+GGML_CUDA_NCCL = "OFF"

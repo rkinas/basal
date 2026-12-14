@@ -53,5 +53,35 @@ if(MSVC)
 else()
     target_compile_options(basal_edge PRIVATE -Wall -Wextra -Wpedantic)
 endif()
-install(TARGETS basal_edge LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
+install(TARGETS basal_edge LIBRARY DESTINATION lib COMPONENT edge RUNTIME DESTINATION bin COMPONENT edge)
 install(FILES include/basal_edge.h DESTINATION include)
+
+# Wheels use named components to omit ggml headers, CMake files and archives.
+# The CUDA distribution shares the base wheel's directory but owns only the
+# plugin and its own notices, so either wheel can be upgraded independently.
+if(SKBUILD)
+    set(notices "${CMAKE_CURRENT_SOURCE_DIR}/../../LICENSE" "${CMAKE_CURRENT_SOURCE_DIR}/../../NOTICE")
+    if(BASAL_EDGE_CUDA_PLUGIN)
+        if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT variants OR NOT GGML_BACKEND_DL OR NOT TARGET ggml-cuda)
+            message(FATAL_ERROR "basal-edge-cuda requires the Linux x86_64 dynamic CUDA backend")
+        endif()
+        set_property(TARGET ggml-cuda APPEND PROPERTY INSTALL_RPATH
+            "$ORIGIN/../../nvidia/cuda_runtime/lib" "$ORIGIN/../../nvidia/cublas/lib")
+        install(TARGETS ggml-cuda LIBRARY DESTINATION lib COMPONENT edge-cuda)
+        install(FILES ${notices} DESTINATION cuda-licenses COMPONENT edge-cuda)
+    else()
+        install(FILES ${notices} DESTINATION . COMPONENT edge)
+        if(BUILD_SHARED_LIBS)
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+                # Keep the actual SONAME files. Wheels otherwise duplicate
+                # each library once for every symlink in the install tree.
+                get_target_property(ggml_abi ggml SOVERSION)
+                set_target_properties(ggml ggml-base PROPERTIES VERSION "${ggml_abi}")
+            endif()
+            install(TARGETS ggml ggml-base ${GGML_AVAILABLE_BACKENDS}
+                LIBRARY DESTINATION "$<IF:$<PLATFORM_ID:Windows>,bin,lib>" COMPONENT edge NAMELINK_SKIP
+                RUNTIME DESTINATION bin COMPONENT edge
+                PUBLIC_HEADER DESTINATION include COMPONENT edge-devel)
+        endif()
+    endif()
+endif()

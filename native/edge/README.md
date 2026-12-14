@@ -2,6 +2,42 @@
 
 The runtime reads nano (E2B) and mini (E4B) GGUF files using the ggml revision pinned in [CMakeLists.txt](CMakeLists.txt). It computes one final hidden row per prompt. It keeps no KV cache across calls.
 
+## Python wheels
+
+`basal-engine[edge]` installs the matching `basal-edge` wheel. It exposes `basal_edge.lib_path()` for the engine's ctypes binding. An explicit `BASAL_EDGE_LIB` takes precedence. The wheel contains the native libraries, LICENSE and NOTICE. It contains no model files. Keep the model directory for its tokenizer, configuration and calibration.
+
+Build a wheel directly from the repository root with Python 3.10+ and the compiler and SDK for the target. Use a separate environment per platform. The [manual workflow](../../.github/workflows/edge.yml) builds and tests wheels without publishing them.
+
+```sh
+# Linux x86_64 or Windows x64 with the Vulkan SDK
+python -m pip wheel --no-deps -w dist ./native/edge -Ccmake.define.GGML_VULKAN=ON
+
+# macOS arm64 with the Metal kernels embedded
+python -m pip wheel --no-deps -w dist ./native/edge
+```
+
+In a fresh environment on the target machine, install the engine and SDK from the checkout alongside the built wheel. Use `--find-links` to resolve the extra from the local output directory.
+
+```sh
+python -m pip install --find-links dist ./clients/python ".[edge]" numpy gguf
+python -I native/edge/tests/check_wheel.py
+basal-bench --model /path/to/nano --modes eager-fp32 edge@/path/to/nano.gguf --n 44 --lat-n 1
+```
+
+The benchmark uses two option orders per decision. Set `BASAL_DEVICE=cpu` for an eager CPU reference, `BASAL_EDGE_DEVICE=cpu` or `metal` for the native device, and `BASAL_EDGE_THREADS` for the native CPU worker count. Set the eager thread count separately, for example with `OMP_NUM_THREADS`. The server uses `--mode edge --gguf /path/to/nano.gguf --edge-device auto`.
+
+### Linux CUDA add-on
+
+Build with the CUDA 12.9 toolkit. The separate `basal-edge-cuda` wheel depends on the matching base wheel and CUDA 12 runtime and cuBLAS packages. It adds `libggml-cuda.so` beside the base library and has its own license directory. Install both wheels in the same environment. A compatible NVIDIA driver is required for GPU execution.
+
+```sh
+python -m pip wheel --no-deps -w dist ./native/edge/cuda
+python -m pip install --find-links dist basal-edge-cuda
+python -I native/edge/tests/check_wheel.py --cuda
+```
+
+The check verifies plugin placement, CPU execution and shared library dependencies. It runs without a GPU. To exercise CUDA on a GPU host, set `BASAL_EDGE_DEVICE=cuda` for the benchmark.
+
 ## Build and stage
 
 Use CMake 3.24+, a C++17 compiler and a fresh build directory per target. Run from the repository root. Add the target flags below to the configure command.
@@ -12,12 +48,12 @@ cmake --build build/edge --config Release --parallel 4
 cmake --install build/edge --config Release --prefix build/edge-stage
 ```
 
-| Wheel target | Additional CMake flags | Files to keep together under the staging prefix |
+| Native target | Additional CMake flags | Files to keep together under the staging prefix |
 | --- | --- | --- |
 | Linux x86_64 CPU + Vulkan | `-DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON` | `lib/libbasal_edge.so`, `lib/libggml*.so*` including the CPU and Vulkan modules |
 | Windows x86_64 CPU + Vulkan | `-G "Visual Studio 17 2022" -A x64 -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON` | `bin/basal_edge.dll`, `bin/ggml*.dll` |
 | macOS arm64 CPU + Metal | `-DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON` | `lib/libbasal_edge.dylib` |
-| Linux x86_64 CUDA | `-DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_CUDA=ON` | Same as Linux, with the CUDA module |
+| Standalone Linux x86_64 CUDA | `-DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_CUDA=ON` | Same as Linux, with the CUDA module |
 
 Vulkan needs the SDK with `glslc` and SPIRV-Headers. CUDA needs a compatible toolkit and driver. The H100 test used CUDA 12.9 and `-DCMAKE_CUDA_ARCHITECTURES=90`. Leave architectures at the pinned ggml defaults for a general CUDA build. Omit GPU flags for CPU only. For a single CPU library, set `GGML_CPU_ALL_VARIANTS`, `GGML_BACKEND_DL` and `BUILD_SHARED_LIBS` to `OFF`. For offline builds use `-DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP=/path/to/llama.cpp` at revision `5e2a182d83913362371493031fe8f3a0c3aa1d82`.
 
