@@ -2,7 +2,9 @@
 
 Requires NumPy and gguf >= 0.19. The reference computes every row of each prompt
 separately in fp32, including the layers that reuse earlier keys and values.
-Pass --check-amx only on a Linux CPU with usable AMX-BF16 tile permissions.
+Pass --check-amx only on Linux with usable AMX-BF16 and AVX512-BF16.
+For a dynamic CPU build, run again without that flag and with BASAL_EDGE_CPU_ISA=avx2
+in a fresh process to exercise the automatic fallback.
 """
 import argparse
 import ctypes as C
@@ -59,7 +61,12 @@ def fixture(path, dtype, overrides=None):
         kind = overrides.get(name, dtype)
         # BF16 is stored as raw bytes. The fp32 oracle sees the exact rounded
         # values written to the file, including for mixed-precision weights.
-        raw = gguf.quantize(x, kind)
+        if kind in (gguf.GGMLQuantizationType.Q5_K, gguf.GGMLQuantizationType.Q6_K):
+            # gguf-py only decodes these K-quants. Zero blocks encode a valid
+            # all-zero readout matrix for the dispatch fallback checks.
+            raw = np.zeros(gguf.quant_shape_to_byte_shape(x.shape, kind), dtype=np.uint8)
+        else:
+            raw = gguf.quantize(x, kind)
         writer.add_tensor(name + ".weight", raw, raw_dtype=kind)
         weights[name] = gguf.dequantize(raw, kind)
 
@@ -231,9 +238,13 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
             assert b"AVX2_F16" in desc.value
         if device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "amx-bf16":
             assert b"AMX_BF16" in desc.value
+        if (not expected_prefill and device == "cpu" and b"AMX_INT8" not in desc.value.split()
+                and os.getenv("BASAL_EDGE_PREFILL", "") in ("", "auto")):
+            expected_prefill = "ggml(auto)"
         if expected_prefill:
             assert f"prefill={expected_prefill}".encode() in desc.value.split(), desc.value
-            assert (b"AMX_BF16" in desc.value) == expected_prefill.startswith("amx-bf16"), desc.value
+            assert (b"AMX_BF16" in desc.value) == expected_prefill.startswith("amx-"), desc.value
+            assert (b"W8A16" in desc.value) == expected_prefill.startswith("amx-w8a16"), desc.value
         ids = np.array([VOCAB - 1, 0, 3, 0], np.int32)
         out = np.empty((len(ids), HIDDEN), np.float32)
         assert lib.basal_edge_head_rows(model, ids, len(ids), out) == 0
@@ -275,7 +286,7 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
         if overrides:
             # The full set of bucket shapes is covered by the uniform files.
             cases = [(33, 40, 53, 61)]
-        elif b"AMX_BF16" in desc.value and dtype.name in ("F16", "BF16"):
+        elif b"W8A16" in desc.value or (b"AMX_BF16" in desc.value and dtype.name in ("F16", "BF16")):
             # Even a full tile of readout rows must keep per-prompt GEMV.
             cases.append((32,) * 32)
         for lengths in cases:
@@ -341,15 +352,23 @@ def check_amx(lib, directory):
         os.environ.pop("BASAL_EDGE_PREFILL", None)
         run(Type.F16, "amx-bf16(auto)")
         run(Type.BF16, "amx-bf16(auto)")
-        run(Type.Q8_0, "ggml(auto)")
         run(Type.F16, "amx-bf16(auto)", {"blk.2.ffn_up": Type.BF16})
-        # A quantized matrix after the final KV layer still disqualifies the
-        # model. Test the three host tables independently, including an untied head.
-        run(Type.F16, "ggml(auto)", {f"blk.{LAYERS - 1}.ffn_down": Type.Q8_0})
+        run(Type.Q8_0, "amx-w8a16(auto)")
+        run(Type.F16, "amx-w8a16(auto)", {"blk.2.ffn_up": Type.Q8_0, "blk.2.ffn_gate": Type.BF16})
+        # Selection must include even the last readout matrix, and continue
+        # scanning for unsupported types after an earlier Q8_0 matrix.
+        readout = f"blk.{LAYERS - 1}.ffn_down"
+        run(Type.F16, "amx-w8a16(auto)", {readout: Type.Q8_0})
+        run(Type.Q8_0, "ggml(auto)", {readout: Type.Q5_K})
+        run(Type.F16, "ggml(auto)", {readout: Type.Q6_K})
+        # A quantized host table alone must not trigger W8A16.
         for table in ("token_embd", "per_layer_token_embd", "output"):
             run(Type.F16, "amx-bf16(auto)", {table: Type.Q8_0})
         os.environ["BASAL_EDGE_PREFILL"] = "ggml"
         run(Type.F16, "ggml(explicit)")
+        run(Type.Q8_0, "ggml(explicit)")
+        os.environ["BASAL_EDGE_PREFILL"] = "amx-w8a16"
+        run(Type.Q8_0, "amx-w8a16(explicit)")
         os.environ["BASAL_EDGE_PREFILL"] = "amx-bf16"
         run(Type.F16, "amx-bf16(explicit)")
 
@@ -360,7 +379,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--check-amx", action="store_true", help="require and check AMX-BF16 CPU dispatch")
+    parser.add_argument("--check-amx", action="store_true", help="require and check AMX-BF16 and W8A16 dispatch")
     args = parser.parse_args()
     if args.check_amx and args.device != "cpu":
         parser.error("--check-amx requires --device cpu")

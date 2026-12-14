@@ -41,6 +41,25 @@ The runtime gate compares 2,052 decisions against FP32 on the same inputs. Each 
 
 On eight cores, each CPU variant returned identical hidden rows when prompts ran alone, packed and in reversed order. The ggml tests covered nano F16 and Q8_0. The `avx2-f16` tests covered nano and mini F16. The six groups included short prompts, shared padded lengths, the 40/300 pair and the 480/512 packing boundary. Each ran with causal, two-way and mixed directions.
 
+## AMX W8A16
+
+The original tier 1 files use Q8_0 and F16 transformer matrices with IQ4_XS per-layer embeddings. On eight physical Xeon Platinum 8460Y+ cores, the compressed AMX path matched every FP32 decision with margin at least 0.20. Both paired 95% intervals include zero. The upper endpoint for mini is exactly zero. The comparison covers 2,045 labeled decisions in 445 groups, with 2,000 paired bootstrap resamples.
+
+| Tier 1 | Same top | High margin | Mean probability error | Relative to BF16 | Gold change in pp (95% CI) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nano | 2,041/2,052 | 1,890/1,890 | 0.007296 | 1.66× | −0.147 (−0.481, +0.191) |
+| mini | 2,043/2,052 | 1,883/1,883 | 0.005214 | 1.70× | −0.244 (−0.530, 0.000) |
+
+Single-prompt timings use the same warmup and two-run median as the CPU latency table. Mini tier 1 and mini F16 were timed consecutively on the same cores. Peak RSS includes model loading.
+
+| Model | Prefill | 256 tokens (ms) | 1,024 tokens (ms) | 4,096 tokens (ms) | Peak RSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| nano tier 1 | AMX W8A16 | 144 | 749 | 4,105 | 3,004 |
+| mini tier 1 | AMX W8A16 | 385 | 2,022 | 11,040 | 5,779 |
+| mini F16 | AMX BF16 | 366 | 1,663 | 8,715 | 8,841 |
+
+All 470 packable decisions in the 500-prompt mini sample returned bitwise-identical hidden rows in both input orders. Separate stress tests on each model matched all 116 comparisons, including mixed attention directions. The decoder reproduced ggml's Q8_0-to-FP32-to-BF16 conversion for every half-scale and signed-byte pair.
+
 ## CUDA prefill
 
 One H100, CUDA 12.9 build, one host thread and a 6,144 MiB budget. Each timing is median milliseconds for one two-way prompt after two warmups and five timed calls. These measurements use the original mixed files, including the first tier 2 recipes. Each pair shows ggml's default MMQ path followed by forced cuBLAS. MMQ quantizes activations. cuBLAS dequantizes the matrix and uses FP16 activations on this host. Single-row readouts still use the standard vector kernels.

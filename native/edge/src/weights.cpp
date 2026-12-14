@@ -174,18 +174,38 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
         const char *env = std::getenv("BASAL_EDGE_PREFILL");
         std::string opt = env && *env ? env : "auto";
         const bool automatic = opt == "auto";
-        const bool amx = (automatic || opt == "amx-bf16") && pool.isa == "AMX_INT8" && Bf16::available();
-        if (automatic) {
-            opt = amx ? "amx-bf16" : "ggml";
-            // Inspect the entire transformer, including the readout layers.
-            // Mixed files can start with F16 attention and end with Q8 MLPs.
+        const bool amx = (automatic || opt == "amx-bf16" || opt == "amx-w8a16") &&
+                         pool.isa == "AMX_INT8" && Bf16::available();
+        std::string reason = "amx-unavailable";
+        if (automatic || opt == "amx-w8a16") {
+            bool q8 = false;
             if (amx) {
+                reason.clear();
+                // Inspect every matrix, including the readout layers. A late
+                // K-quant disqualifies a file even if prefill is entirely Q8.
                 for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {
-                    if (transformer(t) && t->ne[1] > 1 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) {
-                        opt = "ggml";
+                    if (!transformer(t) || t->ne[1] <= 1) continue;
+                    if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) continue;
+                    if (t->type != GGML_TYPE_Q8_0) {
+                        reason = "other-matrix-type";
                         break;
                     }
+                    if (!ggml_is_matrix(t) || !ggml_is_contiguous(t) || t->ne[0] % 32 || t->ne[1] % 32) {
+                        reason = "unaligned-q8";
+                        break;
+                    }
+                    q8 = true;
                 }
+                if (q8 && reason.empty() && !Bf16::w8_available()) reason = "avx512-bf16-unavailable";
+            }
+            if (!automatic && (!reason.empty() || !q8))
+                throw std::runtime_error("amx-w8a16 requires usable AMX, AVX512-BF16 and aligned Q8_0 "
+                                         "transformer matrices with only F16 or BF16 alongside them");
+            if (reason.empty()) {
+                opt = q8 ? "amx-w8a16" : "amx-bf16";
+                reason = q8 ? "amx+q8_0" : "amx+f16/bf16";
+            } else {
+                opt = "ggml";
             }
         }
         if (opt == "avx2-f16") {
@@ -193,19 +213,16 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
                 throw std::runtime_error("avx2-f16 requires AVX2, FMA and F16C");
             avx2 = std::make_unique<Avx2F16>();
             packed += " AVX2_F16";
-        } else if (opt == "amx-bf16") {
+        } else if (opt == "amx-bf16" || opt == "amx-w8a16") {
             if (!amx)
                 throw std::runtime_error("amx-bf16 requires a usable AMX-BF16 CPU backend");
-            bf16 = std::make_unique<Bf16>();
-            packed += " AMX_BF16";
+            bf16 = std::make_unique<Bf16>(opt == "amx-w8a16");
+            packed += bf16->w8 ? " AMX_BF16 W8A16" : " AMX_BF16";
         } else if (opt != "ggml") {
             throw std::invalid_argument("unknown BASAL_EDGE_PREFILL: " + opt);
         }
         packed += " prefill=" + opt + (automatic ? "(auto)" : "(explicit)");
-        if (automatic) {
-            if (!amx) packed += " reason=amx-unavailable";
-            else packed += bf16 ? " reason=amx+f16/bf16" : " reason=other-matrix-type";
-        }
+        if (automatic) packed += " reason=" + reason;
     }
     if (avx2 || bf16) {
         prefill.insert(projection);
@@ -230,6 +247,8 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
             else bf16->prepare(t);
             continue;
         }
+        // W8A16 uses the mapped rows directly for FP32 readout GEMVs.
+        if (bf16 && bf16->w8) continue;
         auto type = gpu ? ggml_backend_get_default_buffer_type(gpu) : pool.packed_type(t);
         if (type) groups[type].push_back(t);
     }

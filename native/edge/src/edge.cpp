@@ -284,8 +284,8 @@ struct basal_edge_model {
             while (rows < cuda_rows && b + rows < n && used + lens[b + rows] <= cuda_tile)
                 used += lens[b + rows++];
             // ggml's AMX buffers index a distinct weight plane per stream.
-            // Our BF16 panels instead multiply all input rows together.
-            // Mapped F16 readouts can still use one GEMV per stream.
+            // Both AMX prefill paths multiply all input rows together.
+            // Mapped readout weights still use one GEMV per stream.
             const bool packed_bf16 = w.bf16 && w.buffers.empty() && length % 32 == 0;
             while (!gpu && (pool.isa != "AMX_INT8" || packed_bf16) &&
                    length < 512 && rows < edge::max_readouts && b + rows < n &&
