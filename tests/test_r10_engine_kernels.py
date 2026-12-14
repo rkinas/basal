@@ -935,8 +935,40 @@ def test_mlx_kernel_rows_bf16_llama_mlx_lm_bit_exact_36_cases(tmp_path):
                 diffs += 1
     assert total == 36
     assert diffs == 0, f"{diffs}/{total} cached cuts differed from uncached forward"
-    for rows in cached.__dict__.get("_qmm_rows", {}).values():
-        assert rows is None or rows >= 16, f"_kernel_rows underestimated boundary: {cached._qmm_rows}"
+    # (the cuts ran through probed row counts. What a count is depends on the GPU, so none is expected here: 16 for
+    # the (1536, 768) product on an M3, 1 on the M1 of GitHub's macOS runner. Whether a count is an underestimate:
+    # test_mlx_kernel_rows_is_no_underestimate_at_any_row_count)
+    assert cached.__dict__.get("_qmm_rows"), "the cut forwards probed no row counts"
+
+
+def test_mlx_kernel_rows_is_no_underestimate_at_any_row_count():
+    """_kernel_rows for the dense bf16 products of the Llama above, checked against every row count: from the count
+    it gives on, no row count's rows differ from those at PROBE_ROWS. The probe itself looks at a dozen counts (its
+    bisection) and the 64 above its result; an underestimate anywhere else would let a cut forward run at a row count
+    whose bits are not the uncached forward's."""
+    mx = pytest.importorskip("mlx.core")
+    nn = pytest.importorskip("mlx.nn")
+    if not mx.metal.is_available():
+        pytest.skip("needs an Apple GPU (Metal)")
+    be = MLXBackend.__new__(MLXBackend)
+    be.mx = mx
+    # (1,024 rows of the 4,096 the backend probes at: every count up to 4,096 takes 14 s on an M3 Pro and over a
+    # minute on GitHub's macOS runner. At 4,096 the probe's count was the true one for all four products on both, on
+    # three inputs: 16, 673, 673, 769 on the M3 Pro; 1, 337, 337, 769 on the runner)
+    n = be.PROBE_ROWS = 1024
+    for out_dims, in_dims in ((768, 768), (128, 768), (1536, 768), (768, 1536)):
+        lin = nn.Linear(in_dims, out_dims, bias=False)
+        lin.set_dtype(mx.bfloat16)
+        fewest = be._kernel_rows(lambda y, lin=lin: lin(y), mx.zeros((4, in_dims), dtype=mx.bfloat16), lin["weight"],
+                                 {"bias": False})
+        if fewest is None:  # (no such count found: a cut forward then runs at the uncached row count)
+            continue
+        x = mx.random.normal((n, in_dims), key=mx.random.key(1000 + out_dims)).astype(mx.bfloat16)  # (not a probe input)
+        ref = lin(x)
+        mx.eval(ref)
+        differ = [r for r in range(fewest, n + 1) if not bool(mx.array_equal(lin(x[:r]), ref[:r]).item())]
+        assert not differ, (f"_kernel_rows gave {fewest} for ({out_dims}, {in_dims}), but {len(differ)} row counts "
+                            f"from it on differ from {n} rows: {differ[:8]} .. {differ[-1]}")
 
 
 # ---------------------------------------------------------------------------
