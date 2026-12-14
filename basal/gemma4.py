@@ -107,27 +107,89 @@ def is_gemma4(model):
     return str(getattr(model.config, "model_type", "")).startswith("gemma4")
 
 
+def decoder_device(lm):
+    """The compute device of a Gemma 4 decoder (the layers' device, even when embed_tokens is host-resident)."""
+    emb = getattr(lm, "embed_tokens", None)
+    w = getattr(emb, "weight", None)
+    if w is not None:
+        return w.device
+    if getattr(lm, "layers", None):
+        return lm.layers[0].input_layernorm.weight.device
+    return lm.norm.weight.device
+
+
+def decoder_dtype(lm):
+    """The compute dtype of a Gemma 4 decoder (even when embed_tokens is host-resident HostRows)."""
+    emb = getattr(lm, "embed_tokens", None)
+    w = getattr(emb, "weight", None)
+    if w is not None:
+        return w.dtype
+    if isinstance(emb, HostRows):
+        return emb.table.dtype
+    if getattr(lm, "layers", None):
+        return lm.layers[0].input_layernorm.weight.dtype
+    return lm.norm.weight.dtype
+
+
 class HostRows(torch.nn.Module):
-    """Gemma 4's per-layer embedding table in host memory (G3, --ple-offload on): E2B / E4B look up 256 extra numbers
-    per layer for every token in a table of 262,144 rows (E4B: x 42 layers = 10,752 columns, 5.6 GB in bf16, a third
-    of mini's weights). Only the rows of a forward's tokens are copied to the GPU; the values are those of
-    Gemma4TextScaledWordEmbedding (the rows times the scale in the table's dtype). Not a parameter, so model.to(device)
-    leaves the table where it is; the transformers forward reads it the same way."""
+    """A large embedding table kept in pinned host memory (G3, --ple-offload / --table-offload): E2B / E4B look up
+    256 extra numbers per layer for every token in a 262,144-row table (E4B: 5.25 GiB in bf16), plus 0.75-1.25 GiB for
+    token embeddings. Only the rows of a forward's tokens are copied to the GPU; values match
+    Gemma4TextScaledWordEmbedding (rows times scale in the table's dtype). Not a parameter, so model.to(device) leaves
+    the table in host memory."""
 
     def __init__(self, emb):
         super().__init__()
         w = emb.weight.data.to("cpu")
         self.table = w.pin_memory() if torch.cuda.is_available() else w
-        self.scale = emb.scalar_embed_scale
+        self.scale = (emb.embed_scale.detach().cpu() if hasattr(emb, "embed_scale")
+                      else torch.tensor(getattr(emb, "scalar_embed_scale", 1.0)))
         self.embedding_dim = w.shape[1]
 
-    def forward(self, ids):
-        flat = ids.reshape(-1).cpu()
+    @property
+    def dtype(self):
+        return self.table.dtype
+
+    def gather_host(self, ids_cpu):
+        """Gather unscaled rows for CPU token ids [..., S] into a pinned CPU tensor [..., S, embedding_dim]."""
+        flat = ids_cpu.reshape(-1)
+        if flat.device.type != "cpu":
+            flat = flat.cpu()
         rows = torch.empty((flat.numel(), self.embedding_dim), dtype=self.table.dtype,
                            pin_memory=self.table.is_pinned())
         torch.index_select(self.table, 0, flat, out=rows)
-        out = rows.to(ids.device, non_blocking=True).view(*ids.shape, -1)
-        return out * torch.tensor(self.scale, dtype=out.dtype, device=out.device)
+        return rows.view(*ids_cpu.shape, self.embedding_dim)
+
+    def forward(self, ids):
+        rows = self.gather_host(ids)
+        out = rows.to(ids.device, non_blocking=True)
+        return out * self.scale.to(dtype=out.dtype, device=out.device)
+
+
+class HostCodeHead(torch.nn.Module):
+    """Output head whose full vocabulary table stays in host memory (sharing embed_tokens' pinned table when tied).
+    CodeReadout fetches only the requested option-code rows (2..255 rows, ~1.5-2.5 MB in fp32) onto the compute GPU
+    and caches them in its LRU cache; the full vocabulary never enters GPU VRAM."""
+
+    def __init__(self, table, device=None, bias=None):
+        super().__init__()
+        self.table = table  # pinned CPU tensor [vocab, D] (not a Parameter -> model.to(dev) leaves it on host)
+        self.host_bias = bias.detach().to("cpu") if bias is not None else None
+        self.device = torch.device(device) if device is not None else torch.device("cpu")
+
+    def select_rows(self, key, to_dev):
+        """Fetch fp32 option-code rows (and optional bias) for token id tuple `key` onto the compute device."""
+        idx = torch.tensor(key, dtype=torch.long)
+        w = torch.index_select(self.table, 0, idx).float()
+        w = to_dev(w) if to_dev is not None else w.to(self.device)
+        b = None
+        if self.host_bias is not None:
+            b = torch.index_select(self.host_bias, 0, idx).float()
+            b = to_dev(b) if to_dev is not None else b.to(self.device)
+        return w, b
+
+    def forward(self, x):
+        raise RuntimeError("HostCodeHead serves CodeReadout.select_rows only (full-vocabulary logits stay off GPU)")
 
 
 def offload_ple(model):
@@ -139,6 +201,36 @@ def offload_ple(model):
         return 0
     lm.embed_tokens_per_layer = HostRows(emb)
     return lm.embed_tokens_per_layer.table.numel() * lm.embed_tokens_per_layer.table.element_size()
+
+
+def offload_tables(model, device=None):
+    """Move a Gemma 4 model's PLE table, token embeddings, and output head to pinned host memory (before
+    model.to(device)), keeping only option-code rows fetched on demand on the GPU. Shares one host table when
+    embed_tokens and lm_head are tied. -> total host table bytes kept off the GPU."""
+    lm = text_model(model)
+    moved = offload_ple(model)
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else getattr(model, "lm_head", None)
+    emb = getattr(lm, "embed_tokens", None)
+    tied = (head is not None and emb is not None and hasattr(head, "weight") and hasattr(emb, "weight")
+            and head.weight.data_ptr() == emb.weight.data_ptr())
+    if emb is not None and not isinstance(emb, HostRows):
+        lm.embed_tokens = HostRows(emb)
+        moved += lm.embed_tokens.table.numel() * lm.embed_tokens.table.element_size()
+    if head is not None and not isinstance(head, HostCodeHead):
+        if tied and isinstance(lm.embed_tokens, HostRows):
+            table = lm.embed_tokens.table
+        else:
+            w = head.weight.data.to("cpu")
+            table = w.pin_memory() if torch.cuda.is_available() else w
+            moved += table.numel() * table.element_size()
+        host_head = HostCodeHead(table, device=device, bias=getattr(head, "bias", None))
+        if hasattr(model, "set_output_embeddings"):
+            model.set_output_embeddings(host_head)
+        elif hasattr(model, "lm_head"):
+            model.lm_head = host_head
+    elif isinstance(head, HostCodeHead) and device is not None:
+        head.device = torch.device(device)
+    return moved
 
 
 class Gemma4Forward:
@@ -207,9 +299,20 @@ class Gemma4Forward:
         top = model.config
         self.media_ids = {k: getattr(top, f"{k}_token_id", None) for k in ("image", "video", "audio")}
         self.pad = cfg.pad_token_id
-        w = lm.embed_tokens.weight
-        self.kv_row_bytes = 2 * w.element_size() * max(cfg.num_attention_heads * layer.self_attn.head_dim
-                                                       for layer in self.layers)
+        itemsize = decoder_dtype(lm).itemsize
+        self.kv_row_bytes = 2 * itemsize * max(cfg.num_attention_heads * layer.self_attn.head_dim
+                                               for layer in self.layers)
+        dev = decoder_device(lm)
+        if dev.type == "cuda":
+            from .engine import SMALL_GPU_VRAM_BYTES, effective_vram_bytes
+            vram = effective_vram_bytes(dev)
+            if vram is not None and vram <= SMALL_GPU_VRAM_BYTES:
+                # 6-8 GB GPUs: cap batch tokens, attention score scratch and repeated-KV scratch so a batch of
+                # prompts never spikes activation VRAM past the card's headroom (still handles 4k-token two-way).
+                self.MAX_BATCH_TOKENS = 4096
+                self.ATTN_PAIRS = 2048 * 4096
+                self.KV_BYTES = 512 << 20
+                self.SCORES = 1 << 24
 
     # -- embeddings ---------------------------------------------------------------------------------------------------
     def _embed(self, ids, media=None, offsets=None):
@@ -471,7 +574,7 @@ class Gemma4Forward:
     def _rows(self, seqs, starts, media=None, prompts=None):
         """Token rows (right-padded) -> (embeddings, per-layer inputs, positions, valid, block ids, lengths); a row
         starts at position starts[b] of its prompt (prompts[b], for the media offsets)."""
-        dev = self.lm.embed_tokens.weight.device
+        dev = decoder_device(self.lm)
         S = max(map(len, seqs))
         ids = torch.tensor([list(s) + [self.pad] * (S - len(s)) for s in seqs], device=dev)
         lens = torch.tensor([len(s) for s in seqs], device=dev)
@@ -520,7 +623,7 @@ class Gemma4Forward:
             # no room for the scores of a part over 14k keys in one call: 3.5 GB on ultra at 76k)
             split = len(seq) > self.ATTN_PAIRS // self.CHUNK
             kv, bufs, kpos = {}, {}, None  # kpos: set with kv's first keys, at the end of the first part
-            at = torch.arange(len(seq), device=self.lm.embed_tokens.weight.device)[None]
+            at = torch.arange(len(seq), device=decoder_device(self.lm))[None]
             for s0, s1 in self._parts(seq, len(seq)):
                 h, pli, pos, valid, blk, _ = self._rows([seq[s0:s1]], [s0], media, seqs)
                 new, _ = self._pass(h, pli, pos, valid, ctx=(kv, kpos) if kv else None, blk=blk, split=split)
@@ -722,7 +825,7 @@ class Gemma4Forward:
                 self._shared([jb], groups, out, media)
             elif jb is not None:
                 cur = [jb]
-        if jobs and jobs[-1][2] > self.ATTN_PAIRS // self.CHUNK and self.lm.embed_tokens.weight.is_cuda:
+        if jobs and jobs[-1][2] > self.ATTN_PAIRS // self.CHUNK and decoder_device(self.lm).type == "cuda":
             torch.cuda.empty_cache()  # a state over 16k tokens: its parts' cached blocks back to the GPU (as the fast
             # engine's long roots: after one large request the next ones ran out of memory sooner, ultra, 20 Oct)
         return out
@@ -731,14 +834,15 @@ class Gemma4Forward:
     def media_features(self, enc):
         """The soft tokens of a request's media from one prompt's processor output ({kind: [n, D]}): the image and audio
         towers run once for all prompts of the request."""
-        mm, w = self.model.model, self.lm.embed_tokens.weight
+        mm = self.model.model
+        dev, dt = decoder_device(self.lm), decoder_dtype(self.lm)
         out = {}
         if enc.get("pixel_values") is not None:
-            f = mm.get_image_features(enc["pixel_values"].to(w.device, w.dtype), enc["image_position_ids"].to(w.device),
+            f = mm.get_image_features(enc["pixel_values"].to(dev, dt), enc["image_position_ids"].to(dev),
                                       return_dict=True).pooler_output
-            out["image"] = torch.cat(f, 0).to(w.dtype)
+            out["image"] = torch.cat(f, 0).to(dt)
         if enc.get("input_features") is not None and enc.get("input_features_mask") is not None:
-            a = mm.get_audio_features(enc["input_features"].to(w.device, w.dtype),
-                                      enc["input_features_mask"].to(w.device), return_dict=True)
-            out["audio"] = a.pooler_output[a.attention_mask.to(a.pooler_output.device)].to(w.dtype)
+            a = mm.get_audio_features(enc["input_features"].to(dev, dt),
+                                      enc["input_features_mask"].to(dev), return_dict=True)
+            out["audio"] = a.pooler_output[a.attention_mask.to(a.pooler_output.device)].to(dt)
         return out

@@ -21,7 +21,8 @@ benchmarking a GPU.
 | `mlx` *(default on Apple Silicon with `basal-engine[mlx]`)* | Apple Silicon with MLX / mlx-lm: the `-MLX-8bit` ports or bf16 weights; shared-prefix KV cache (opt-in `--mlx-packed`: short Llama groups as one packed forward, [QUANTIZATION.md](QUANTIZATION.md#mlx-apple-silicon)); opt-in `--state-cache-gb N` / `--prefix-cache on` across requests, as on the CUDA graph engine ([HARDWARE.md](HARDWARE.md#apple-m4-state-cache-on---mode-mlx)) | Apple Silicon |
 | `mlx-q8` | `mlx` with 8-bit weights made from bf16 at load time (about half the memory, not faster) | Apple Silicon |
 | `mps` | the PyTorch engine without CUDA graphs: SOAM packing + token-budget batching; on the Mac's GPU, or on the CPU (`--device cpu`, the default without MPS), where a request's state runs once instead of once per prompt as in `eager` | Apple Silicon, CPU |
-| `gguf` | a GGUF file in process through llama.cpp (`--gguf <file>`, extra `basal-engine[gguf]`) | Apple Silicon (Metal), CUDA, CPU |
+| `gguf` | a GGUF file in process through llama.cpp (`--gguf <file>`, extra `basal-engine[gguf]`; one-way reading only) | Apple Silicon (Metal), CUDA, CPU |
+| `edge` | two-way Gemma 4 edge GGUFs in process through the native ggml runtime (`--gguf <file>`, extra `basal-engine[edge]`; [EDGE.md](EDGE.md)) | x86_64 CPU (AVX2 / AMX), Apple Silicon (Metal), Vulkan, CUDA |
 | `strix` *(experimental, community-maintained)* | basal-1.5 / basal-2.0 (Llama architecture): PyTorch + Triton kernels written for gfx1151: flash attention over the packed prefix trie, gate / up + SwiGLU fused, matmuls with the bias and residual add in the epilogue, all rows of a batch in one sequence (bf16; [HARDWARE.md](HARDWARE.md#amd-strix-halo-experimental-community-maintained), [benchmarks](benchmarks/STRIX_HALO.md)) | AMD Strix Halo (ROCm + Triton); measured only there |
 | `ollama` | the basal server in front of Ollama (GGUF ports; `--ollama-model`, `--ollama-url`) | anything Ollama runs on |
 | `llamacpp` | the basal server in front of `llama-server` (GGUF ports; `--llamacpp-url`) | anything llama.cpp runs on |
@@ -162,9 +163,10 @@ benchmarking a GPU.
   A prompt over `max_prompt` tokens, or every prompt of a request over `max_record` tokens (its shared prefix once,
   then every prompt's own tokens), is read one way, as the model was trained. Nothing is shared between questions, so
   such a model is served with SOAM off (`--soam` defaults to off for it; `--soam on` is refused) and without
-  `--state-cache-gb` / `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward) or the CUDA graph
+  `--state-cache-gb` / `--prefix-cache`, by `--mode eager` (the engine's own Gemma 4 forward), the CUDA graph
   engine (`fast`, `fast-nocompile`: every prompt a plain row of its own, the math kernel in the global layers; not
-  with `--batches compact`, `--lean`, `--template-prefix`, `--long-lane` or `--global-attn triton`). `--reread` is
+  with `--batches compact`, `--lean`, `--template-prefix`, `--long-lane` or `--global-attn triton`; add
+  `--table-offload auto` on 6–8 GB GPUs), or `--mode edge` ([EDGE.md](EDGE.md)). `--reread` is
   refused too: it reads the state twice (the state_twice layout), which a two-way model was not trained on.
   `/v1/models` reports the limits.
 - **Isolated options** (basal.json `"option_isolation": true`, a Gemma 4 model trained so): each option is read in a

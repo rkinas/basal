@@ -59,6 +59,8 @@ def _params(m):
     if isinstance(m, FP8Linear):
         return (m.weight, m.weight_scale, m.input_scale, m.bias)
     if isinstance(m, blockquant.BlockLinear):
+        if getattr(m, "W8A16", False):
+            return (m.weight, m.weight_scale, m.bias, None, None, None)
         return (m.weight, m.weight_scale, m.bias)
     if isinstance(m, nvfp4.NVFP4Linear):
         return (m.weight, m.weight_scale, m.alpha, m.inv_g, m.bias)
@@ -75,6 +77,9 @@ def linear(x, p):
             from . import int8block
             return int8block.linear(x, *p)
         return fp8block.linear(x, *p)
+    if len(p) == 6:  # weight-only 128 x 128 block-int8 with native bf16/fp16 activations (Int8W8A16Linear)
+        from . import int8block
+        return int8block.w8a16_linear(x, p[0], p[1], p[2])
     if len(p) == 5:
         return nvfp4.linear(x, *p)
     w, ws, xs, b = p

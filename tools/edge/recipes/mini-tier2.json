@@ -1,0 +1,112 @@
+{
+  "name": "basal-mini-2.0-edge-tier2",
+  "artifact": "mini-tier2.gguf",
+  "model": "basal-omni-2.0-mini",
+  "architecture": "gemma4 (E4B, 42 layers, D=2560, last_kv=23)",
+  "tier": "tier2-memory",
+  "default_type": "Q8_0",
+  "imatrix": {
+    "generator": "tools/edge/imatrix_twoway.py",
+    "two_way": true,
+    "calibration_prompts": 460,
+    "calibration_sources": [
+      "LocalLLaMA/typed-decisions train split (320 prompts, 80 per workflow)",
+      "basal/examples/labelled_tickets.jsonl (100 prompts)",
+      "synthetic PL/EN long-context and multi-option prompts (40 prompts)"
+    ],
+    "imatrix_tensors": 344
+  },
+  "tensor_types": [
+    ["^per_layer_token_embd\\.weight$", "q6_k"],
+    ["^token_embd\\.weight$", "q6_k"],
+    ["^blk\\.(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23)\\.attn_(q|k|v|output)\\.weight$", "f16"],
+    ["^blk\\.(24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41)\\.ffn_(gate|up|down)\\.weight$", "q5_k"]
+  ],
+  "llama_quantize_args": [
+    "--imatrix", "<mini-twoway.dat>",
+    "--tensor-type", "^per_layer_token_embd\\.weight$=q6_k",
+    "--tensor-type", "^token_embd\\.weight$=q6_k",
+    "--tensor-type", "^blk\\.(0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23)\\.attn_(q|k|v|output)\\.weight$=f16",
+    "--tensor-type", "^blk\\.(24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41)\\.ffn_(gate|up|down)\\.weight$=q5_k",
+    "<mini-f16.gguf>", "<mini-tier2.gguf>", "Q8_0"
+  ],
+  "tensor_type_summary": {
+    "per_layer_token_embd.weight + token_embd.weight": "Q6_K (2 tensors, 2730.0 MiB: PLE 2205.0 MiB + token_embd 525.0 MiB)",
+    "blk.0..23.attn_{q,k,v,output}.weight + per_layer_model_proj.weight": "F16 (97 tensors, 752.5 MiB)",
+    "blk.24..41.ffn_{gate,up,down}.weight": "Q5_K (54 tensors, 928.1 MiB)",
+    "blk.0..23.ffn_{gate,up,down}, blk.24..41.attn_{q,output}, blk.*.{inp_gate,proj}": "Q8_0 (192 tensors, 2191.4 MiB)",
+    "norms and layer_output_scale": "F32 (321 tensors, 2.1 MiB)"
+  },
+  "sizes": {
+    "disk_gib": 6.464,
+    "blocks_gib": 3.783,
+    "ple_table_gib": 2.153,
+    "token_embd_gib": 0.513
+  },
+  "verified_parity_2052_fp32_bs1": {
+    "vs_bf16": {
+      "same_top": 0.9951,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00621,
+      "acc_cand": 0.7242,
+      "acc_delta_pt": 0.24,
+      "acc_ci_pt": [0.0, 0.53]
+    },
+    "vs_fp32": {
+      "same_top": 0.9951,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00524,
+      "cos_mean": 0.99908,
+      "acc_cand": 0.7242,
+      "acc_delta_pt": 0.05,
+      "acc_ci_pt": [-0.24, 0.34]
+    }
+  },
+  "verified_parity_2052_native_cuda_cublas": {
+    "weights_mib": 3874,
+    "arena_mib_4352": 633,
+    "reserve_mib": 896,
+    "peak_vram_mib": 5361,
+    "vs_fp32": {
+      "same_top": 0.9956,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00571,
+      "bf16_ratio": 1.86,
+      "acc_cand": 0.7227,
+      "acc_delta_pt": -0.1,
+      "acc_ci_pt": [-0.39, 0.15]
+    },
+    "vs_bf16": {
+      "same_top": 0.9966,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.0066,
+      "acc_cand": 0.7227,
+      "acc_delta_pt": 0.1,
+      "acc_ci_pt": [-0.14, 0.34]
+    }
+  },
+  "verified_parity_2052_native_vulkan_nointdot": {
+    "weights_mib": 3874,
+    "arena_mib_4352": 622,
+    "reserve_mib": 384,
+    "peak_vram_mib": 4912,
+    "vs_fp32": {
+      "same_top": 0.9961,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00539,
+      "bf16_ratio": 1.76,
+      "cos_mean": 0.99907,
+      "acc_cand": 0.7232,
+      "acc_delta_pt": -0.05,
+      "acc_ci_pt": [-0.34, 0.2]
+    },
+    "vs_bf16": {
+      "same_top": 0.9971,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00635,
+      "acc_cand": 0.7232,
+      "acc_delta_pt": 0.15,
+      "acc_ci_pt": [-0.05, 0.39]
+    }
+  }
+}

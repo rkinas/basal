@@ -127,14 +127,15 @@ def nvfp4_calibration_refused(md, kind, quant, a):
     (CALIBRATION.nvfp4.json / CALIBRATION.int8.json in the model folder, or --calibration). NVFP4 changes about 2% of
     the top answers and makes them more confident, so the thresholds fitted on bf16 readouts do not hold; int8 passed
     its accuracy check with its own file."""
-    if quant not in ("nvfp4", "int8") or kind not in ("graph", "exit") or a.calibration \
+    if quant not in ("nvfp4", "int8", "int8_w8a16") or kind not in ("graph", "exit") or a.calibration \
             or getattr(a, "no_calibration", False):
         return None
     from .gemma4_graph import is_gemma4_dir
     if not is_gemma4_dir(md) or (Path(md) / f"CALIBRATION.{quant}.json").exists():
         return None
     name = quant.upper() if quant == "nvfp4" else quant
-    return (f"--mode {quant} with basal-omni needs its own calibration: CALIBRATION.{quant}.json in the model folder "
+    mode_flag = "int8" if quant == "int8_w8a16" else quant
+    return (f"--mode {mode_flag} with basal-omni needs its own calibration: CALIBRATION.{quant}.json in the model folder "
             f"or --calibration <file> (fitted on {name} readouts; the bf16 thresholds do not hold)")
 
 
@@ -1122,10 +1123,10 @@ def calibration_name(kind, quant, preset=None, llama_graph=False, mlx_metal=Fals
     (fp8, nvfp4, int8), the engines other than the basal bf16 path and a --vllm-preset other than the default
     (vllm.<preset>); None = CALIBRATION.json."""
     if kind == "graph" and llama_graph:
-        return f"llamagraph.{quant}" if quant in ("fp8", "nvfp4", "int8") else "llamagraph"
+        return f"llamagraph.{quant}" if quant in ("fp8", "nvfp4", "int8", "int8_w8a16") else "llamagraph"
     if kind == "mlx" and mlx_metal:
         return "mlx.metal.q8" if quant == "q8" else "mlx.metal"
-    if kind in ("graph", "exit") and quant in ("fp8", "nvfp4", "int8"):
+    if kind in ("graph", "exit") and quant in ("fp8", "nvfp4", "int8", "int8_w8a16"):
         return quant
     if kind == "vllm" and preset not in (None, "default"):
         return f"vllm.{preset}"
@@ -2579,8 +2580,8 @@ def foreign_calibration(cal, name, md, kind=None, content=None, had_thresholds=F
 # the parts of a file fitted on other option orders, another layout or another model that do not hold for the served
 # ones
 UNVALIDATED_OUT = ("thresholds", "multi", "conformal")
-ENGINE_FILES = ("fp8", "nvfp4", "int8", "llamagraph", "vllm", "sglang", "mlx", "gguf", "edge", "ollama", "llamacpp",
-                "tpu")
+ENGINE_FILES = ("fp8", "nvfp4", "int8", "int8_w8a16", "llamagraph", "vllm", "sglang", "mlx", "gguf", "edge", "ollama",
+                "llamacpp", "tpu")
 
 
 def engine_family(engine):
@@ -2811,7 +2812,7 @@ def read_calibration(path):
 
 
 def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layout="canonical", adapter=None,
-                     llama_graph=False, mlx_metal=False):
+                     llama_graph=False, mlx_metal=False, gguf=None):
     """The calibration basal-serve applies -> (calibration dict, its file, None or why it is unvalidated). A file
     fitted on other option orders than the served ones gives wrong temperatures and thresholds: the file for the
     served orders, CALIBRATION[.<engine>].o<orders>.json, is used when the model ships one; otherwise the file is kept
@@ -2822,7 +2823,8 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     --calibration file is applied as it is under an adapter too (it may be fitted with one); calibration_mismatch checks
     its fitted_on.adapter."""
     layout = layout or "canonical"
-    cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None, llama_graph, mlx_metal)
+    cal = calibration_file(md, kind, path, quant, preset, layout, adapter.path if adapter else None, llama_graph,
+                           mlx_metal, gguf=gguf)
     data = {} if off or not cal.exists() else read_calibration(cal)
     if data and adapter and not path and cal.parent != adapter.path:
         why = f"{cal.name} belongs to the base model, served with --adapter {adapter.name}"
@@ -2835,48 +2837,74 @@ def load_calibration(md, kind, path, quant, orders, off=False, preset=None, layo
     fitted = calibration_orders(data)
     alt = cal.with_name(f"{cal.stem}.o{orders}{cal.suffix}")
     if calibration_layout(data) == layout and fitted is not None and fitted != orders and not path and alt.exists():
-        return load_calibration(md, kind, alt, quant, orders, off, preset, layout, adapter, llama_graph, mlx_metal)
+        return load_calibration(md, kind, alt, quant, orders, off, preset, layout, adapter, llama_graph, mlx_metal,
+                                gguf=gguf)
     why = validate_baseline(data, cal.name, orders, layout)
     if why is None:
         return data, cal, None
     return {k: v for k, v in data.items() if k not in UNVALIDATED_OUT}, cal, why
 
 
+def _gguf_stem(gguf):
+    """Filename stem of a --gguf path (for CALIBRATION.<engine>.<stem>.json), or None."""
+    if not gguf:
+        return None
+    return Path(gguf).stem or None
+
+
 def gguf_calibration_note(kind, a, cal, data):
-    """--mode gguf / edge with the calibration of the bf16 model (no CALIBRATION.<kind>.json next to the model, no
-    --calibration): the start-up line that says so, else None. Its thresholds were certified on bf16 readouts."""
+    """--mode gguf / edge with the calibration of the bf16 model (no CALIBRATION.<kind>[.<stem>].json next to the
+    model, no --calibration): the start-up line that says so, else None. Its thresholds were certified on bf16 readouts."""
     if kind not in ("gguf", "edge") or a.calibration or a.no_calibration or not data \
             or cal.name.startswith(f"CALIBRATION.{kind}."):
         return None
-    return (f"--mode {kind}: no CALIBRATION.{kind}.json next to the model, so {cal.name} (fitted on bf16 readouts) "
-            f"applies; fit a {kind} one with basal-calibrate for exact thresholds")
+    stem = _gguf_stem(getattr(a, "gguf", None))
+    want = f"CALIBRATION.{kind}.{stem}.json or CALIBRATION.{kind}.json" if stem else f"CALIBRATION.{kind}.json"
+    return (f"--mode {kind}: no {want} next to the model, so {cal.name} (fitted on bf16 readouts) applies; "
+            f"fit a {kind} one with basal-calibrate for exact thresholds")
 
 
-def prefix_calibration(md, kind, quant, orders, preset, layout, adapter, llama_graph=False, mlx_metal=False):
+def prefix_calibration(md, kind, quant, orders, preset, layout, adapter, llama_graph=False, mlx_metal=False,
+                       gguf=None):
     """A dual model's calibration of its prefix reading (requests of several questions): the model's file for that
-    layout (CALIBRATION[.<engine>].<layout>.json; the adapter's own first) when it ships one, by load_calibration's
-    rules (the served orders' file; the base model's under --adapter for its temperatures only) -> (calibration, file,
-    None or why it is unvalidated); (None, None, None) when it ships none (the main file serves both readings)."""
-    f = calibration_file(md, kind, None, quant, preset, layout, adapter.path if adapter else None, llama_graph, mlx_metal)
-    if f"{layout}." not in f.name or not f.exists():
+    layout (CALIBRATION[.<engine>][.<stem>].<layout>.json; the adapter's own first) when it ships one, by
+    load_calibration's rules (the served orders' file; the base model's under --adapter for its temperatures only) ->
+    (calibration, file, None or why it is unvalidated); (None, None, None) when it ships none (the main file serves
+    both readings)."""
+    f = calibration_file(md, kind, None, quant, preset, layout, adapter.path if adapter else None, llama_graph,
+                         mlx_metal, gguf=gguf)
+    if f".{layout}." not in f.name or not f.exists():
         return None, None, None
-    return load_calibration(md, kind, None, quant, orders, False, preset, layout, adapter, llama_graph, mlx_metal)
+    return load_calibration(md, kind, None, quant, orders, False, preset, layout, adapter, llama_graph, mlx_metal,
+                            gguf=gguf)
 
 
 def calibration_file(md, kind, path=None, quant=None, preset=None, layout="canonical", adapter_dir=None,
-                     llama_graph=False, mlx_metal=False):
-    """The calibration file basal-serve loads: `path` (--calibration), else CALIBRATION.<engine>.json when the model
-    ships one for the engine (calibration_name; a --vllm-preset without a file of its own: CALIBRATION.vllm.json),
-    else CALIBRATION.json. Another --layout than canonical: CALIBRATION[.<engine>].<layout>.json first (2.4.1; without
-    one the canonical file is loaded and its thresholds are not applied, load_calibration). adapter_dir (--adapter):
-    any of these files in the adapter directory (fitted with the adapter) before the model's."""
+                     llama_graph=False, mlx_metal=False, gguf=None):
+    """The calibration file basal-serve loads: `path` (--calibration), else for gguf / edge with --gguf a per-file
+    CALIBRATION.<engine>.<gguf-stem>.json (beside --gguf or in the model directory), else CALIBRATION.<engine>.json
+    when the model ships one for the engine (calibration_name; a --vllm-preset without a file of its own:
+    CALIBRATION.vllm.json), else CALIBRATION.json. Another --layout than canonical:
+    CALIBRATION[.<engine>][.<gguf-stem>].<layout>.json first (2.4.1; without one the canonical file is loaded and its
+    thresholds are not applied, load_calibration). adapter_dir (--adapter): any of these files in the adapter directory
+    (fitted with the adapter) before the model's."""
     if path:
         return Path(path)
+    md = Path(md)
     layout = layout or "canonical"
     # 1.5: each engine has its own calibration file when shipped (fp8 too); 2.2.1: each vLLM preset; 3.0.1/3.0.2: llamagraph / mlx.metal
     engines = dict.fromkeys((calibration_name(kind, quant, preset, llama_graph, mlx_metal), calibration_name(kind, quant)))
+    gguf_stem = _gguf_stem(gguf) if kind in ("gguf", "edge") else None
+    gguf_dirs = tuple(dict.fromkeys((Path(gguf).parent, md))) if gguf_stem else ()
     for d in ([Path(adapter_dir)] if adapter_dir else []) + [md]:
         for sfx in ([f".{layout}"] if layout != "canonical" else []) + [""]:
+            if d == md and gguf_stem:
+                for eng in engines:
+                    if not eng:
+                        continue
+                    for gd in gguf_dirs:
+                        if (gd / f"CALIBRATION.{eng}.{gguf_stem}{sfx}.json").exists():
+                            return gd / f"CALIBRATION.{eng}.{gguf_stem}{sfx}.json"
             for eng in engines:
                 if eng and (d / f"CALIBRATION.{eng}{sfx}.json").exists():
                     return d / f"CALIBRATION.{eng}{sfx}.json"
@@ -3043,6 +3071,8 @@ def serve_options(a):
         raise SystemExit("--media on needs --mode eager or vllm (the media paths of basal-omni)")
     if getattr(a, "ple_offload", "off") == "on" and kind != "eager":
         raise SystemExit("--ple-offload on needs --mode eager")
+    if getattr(a, "table_offload", "off") == "on" and kind not in ("eager", "graph"):
+        raise SystemExit("--table-offload on needs --mode eager, fast, fast-nocompile, fp8 or int8")
     if getattr(a, "eager_attn", "math") != "math" and kind != "eager":
         raise SystemExit("--eager-attn needs --mode eager (the CUDA graph engine takes --attn)")
     return kind, quant, comp
@@ -3080,7 +3110,8 @@ def refuse_graph_options(a, quant, comp, attn, md):
                       getattr(a, "gemma_attn", "auto"), getattr(a, "fp8_scaling", "auto"),
                       getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS), nvfp4_args(a, md, quant).get("nvfp4_amax"),
                       getattr(a, "quant_load", "gpu"), getattr(a, "global_attn", "flex"),
-                      getattr(a, "state_cache_dir", None), getattr(a, "llama_graph", "off"))
+                      getattr(a, "state_cache_dir", None), getattr(a, "llama_graph", "off"),
+                      getattr(a, "table_offload", "off"))
     except ValueError as e:
         raise SystemExit(f"{a.model}: {e}") from None
 
@@ -3296,7 +3327,8 @@ class Server:
             print(note, flush=True)
         base = Path(a.model).name or Path(a.model).resolve().name  # --model . : the directory's name
         self.name = a.name or (f"{base}+{self.adapter.name}" if self.adapter else base)
-        quant = a.quant or quant
+        from .engine import resolved_quant_of
+        quant = resolved_quant_of(a.quant or quant, md, getattr(a, "table_offload", "off"))
         why = nvfp4_calibration_refused(md, kind, quant, a)
         if why:
             raise SystemExit(why)
@@ -3320,6 +3352,7 @@ class Server:
             self.backend = EagerBackend(md, a.dtype, device=a.device, media=getattr(a, "media", "off") == "on",
                                         forward=getattr(a, "eager_forward", None),
                                         ple_offload=getattr(a, "ple_offload", "off") == "on",
+                                        table_offload=getattr(a, "table_offload", "off"),
                                         attn=getattr(a, "eager_attn", "math"), adapter=self.adapter, **vl_kw)
         elif kind == "exit":
             self.backend = ExitGraphBackend(md, a.dtype, quant, compile=comp, heads_dir=a.exit_heads,
@@ -3384,6 +3417,8 @@ class Server:
                                         **({"fp8_experimental": True} if self.fp8_experimental else {}),
                                         **({"llama_graph": getattr(a, "llama_graph", "off")}
                                            if getattr(a, "llama_graph", "off") != "off" else {}),
+                                        **({"table_offload": getattr(a, "table_offload", "off")}
+                                           if getattr(a, "table_offload", "off") != "off" else {}),
                                         **vl_kw)
             if getattr(a, "state_cache_lock", "off") == "on":  # before lane() copies the backend
                 self.backend.state_cache_lock = True
@@ -3397,6 +3432,8 @@ class Server:
         check_graph_shapes(self.backend, getattr(a, "require_graph_shapes", None))
         if self.adapter:  # every backend has consumed the factors (merged, or written to its PEFT directory)
             self.adapter.deltas.clear()
+        quant = resolved_quant_of(quant, md, getattr(a, "table_offload", "off"), self.backend)
+        self.quant = quant
         self.llama_graph = getattr(self.backend, "llama", None) is not None
         self.mlx_metal = bool(getattr(self.backend, "_metal", False))
         if self.llama_graph and self.mode_label is None:
@@ -3442,11 +3479,11 @@ class Server:
         if explicit_prefix:
             self.cal_prefix, self.cal_prefix_file, self.cal_prefix_unvalidated = load_calibration(
                 md, kind, a.calibration, quant, self.orders, False, getattr(a, "vllm_preset", None),
-                self.prefix_layout, self.adapter, self.llama_graph, self.mlx_metal)
+                self.prefix_layout, self.adapter, self.llama_graph, self.mlx_metal, gguf=self.gguf)
             check_calibration(self.cal_prefix, self.fmt, self.cal_prefix_file)
             self.cal, cal, self.cal_unvalidated = load_calibration(
                 md, kind, None, quant, self.orders, False, getattr(a, "vllm_preset", None),
-                self.layout, self.adapter, self.llama_graph, self.mlx_metal)
+                self.layout, self.adapter, self.llama_graph, self.mlx_metal, gguf=self.gguf)
             check_calibration(self.cal, self.fmt, cal)
             note = gguf_calibration_note(kind, a, cal, self.cal)
             if note:
@@ -3457,7 +3494,7 @@ class Server:
             self.cal, cal, self.cal_unvalidated = load_calibration(md, kind, a.calibration, quant, self.orders,
                                                                     a.no_calibration, getattr(a, "vllm_preset", None),
                                                                     cal_layout, self.adapter, self.llama_graph,
-                                                                    self.mlx_metal)
+                                                                    self.mlx_metal, gguf=self.gguf)
             check_calibration(self.cal, self.fmt, cal)
             note = gguf_calibration_note(kind, a, cal, self.cal)
             if note:
@@ -3468,7 +3505,8 @@ class Server:
             if getattr(self, "dual", False) and self.dual_reading != "two-way" and not a.no_calibration and not a.calibration:
                 self.cal_prefix, alt, why = prefix_calibration(md, kind, quant, self.orders,
                                                                getattr(a, "vllm_preset", None), self.prefix_layout,
-                                                               self.adapter, self.llama_graph, self.mlx_metal)
+                                                               self.adapter, self.llama_graph, self.mlx_metal,
+                                                               gguf=self.gguf)
                 self.cal_prefix_file = alt
                 if alt is not None:
                     check_calibration(self.cal_prefix, self.fmt, alt)
@@ -3654,6 +3692,9 @@ class Server:
         # served as it is (--strict-calibration refuses it)
         self.cal_foreign = (foreign_calibration(self.cal, a.model, md, kind, content=cal_content,
                                                 had_thresholds=cal_had_thr)
+                            or (engine_mismatch(self.cal, kind, quant, getattr(a, "vllm_preset", None),
+                                                self.llama_graph, self.mlx_metal)
+                                if quant in ("nvfp4", "int8", "int8_w8a16") else None)
                             or varloop_mismatch(self.cal, served_vl)) \
             if not own and not self.adapter and not a.no_calibration and (self.cal or cal_had_thr) else None
         # a dual model's file for its prefix reading (CALIBRATION[.<engine>].<layout>.json), in the model's own folder
@@ -5591,6 +5632,10 @@ def add_engine_args(ap):
                          "host memory and copy only the rows of each forward's tokens (E4B: 5.6 GB less GPU memory). "
                          "On MPS with torch before 2.14.1 it stays there without it (--mode eager and mps): MPS there "
                          "reads its rows from element 2**31 on as zeros")
+    ap.add_argument("--table-offload", dest="table_offload", choices=["off", "on", "auto"], default="off",
+                    help="Gemma 4 E2B / E4B (basal-omni nano / mini) on 6-8 GB CUDA GPUs: keep PLE, token embeddings "
+                         "and the output head in pinned host memory (only option-code rows on GPU) and use a compact "
+                         "graph grid in --mode fast / fp8 / int8 (auto enables on CUDA GPUs with <= 10 GiB VRAM)")
     ap.add_argument("--mlx-packed", dest="mlx_packed", action="store_true",
                     help="--mode mlx, opt-in: a group of a Llama model (basal-1.x, 2.x; static RoPE) whose state and "
                          "option orders fit in 512 tokens runs as one packed forward (explicit positions, block mask) "
