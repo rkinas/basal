@@ -153,3 +153,53 @@ def test_context_is_the_native_longest_prompt(make):
     assert be.context == 8192 and "edge" in be.context_reason
     be, _ = make(max_batch_tokens=4096)
     assert be.context == 4096
+
+
+def test_device_comes_from_the_native_description():
+    from basal.edge import device_type
+    assert [device_type(d) for d in ("CPU AMX threads=8", "CUDA0 weights=1MiB", "Vulkan0 x", "MTL0 y", "Metal z",
+                                     "fake", "", None)] == ["cpu", "cuda", "vulkan", "metal", "metal", None, None, None]
+
+
+def test_cpu_threads_come_from_the_native_description():
+    from basal.edge import cpu_threads
+    assert cpu_threads("CPU AMX_INT8 threads=8 prefill=amx-w8a16(auto) blocks=q8_0") == 8
+    assert cpu_threads("CUDA0 gather_threads=4 cuda_rows=4") is None and cpu_threads("CPU no count") is None
+    assert cpu_threads(None) is None
+
+
+def test_signature_carries_the_resolved_device_and_the_context(make):
+    from basal.server import engine_signature
+    native = FakeNative()
+    native.desc = "CUDA0 weights=2800MiB"
+    be, _ = make(native=native, max_batch_tokens=4096)
+    a = type("A", (), {"gguf": None, "edge_device": "auto"})()
+    sig = engine_signature(a, "edge", None, None, None, be)
+    assert sig["device"] == "cuda" and sig["edge_threads"] is None and be.context == 4096
+    native = FakeNative()
+    native.desc = "CPU AVX2 threads=6 prefill=avx2-w8a16(auto)"
+    be, _ = make(native=native)
+    sig = engine_signature(a, "edge", None, None, None, be)
+    assert sig["device"] == "cpu" and sig["edge_threads"] == 6
+    assert engine_signature(a, "gguf", None, None, None, be)["device"] is None
+
+
+def test_serving_numerics_record_the_resolved_runtime_without_timings():
+    from basal.edge import numerics
+    from basal.server import serving_numerics
+    desc = "CUDA0 weights=2800MiB upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=37 blocks=q8_0"
+    assert numerics(desc) == "CUDA0 weights=2800MiB upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified blocks=q8_0"
+    assert numerics("") is None and numerics(None) is None
+    be = type("B", (), {"device_desc": desc})()
+    srv = type("S", (), {"kind": "edge", "backend": be})()
+    assert serving_numerics(srv)["edge"] == numerics(desc)
+    srv.kind = "eager"
+    assert "edge" not in serving_numerics(srv)
+
+
+def test_edge_batch_tokens_must_be_positive():
+    from basal.server import parser
+    for bad in ("0", "-1"):
+        with pytest.raises(SystemExit):
+            parser().parse_args(["--mode", "edge", "--edge-batch-tokens", bad])
+    assert parser().parse_args(["--mode", "edge", "--edge-batch-tokens", "4096"]).edge_batch_tokens == 4096

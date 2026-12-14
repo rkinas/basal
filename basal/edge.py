@@ -103,6 +103,36 @@ def _ptr(a, t):
     return a.ctypes.data_as(ctypes.POINTER(t))
 
 
+def device_type(desc):
+    """The device type a loaded model runs on, read from basal_edge_info's description, which starts with ggml's
+    backend name (CPU, CUDA0, Vulkan0, MTL0): cpu, cuda, vulkan or metal; None for a description it does not know."""
+    name = (desc or "").split(" ", 1)[0].lower()
+    for prefix, kind in (("cpu", "cpu"), ("cuda", "cuda"), ("vulkan", "vulkan"), ("mtl", "metal"), ("metal", "metal")):
+        if name.startswith(prefix):
+            return kind
+    return None
+
+
+def cpu_threads(desc):
+    """The CPU threads a model loaded on the CPU runs with (the description's threads=N, --edge-threads 0 resolved to
+    the physical cores), else None (a GPU's gather_threads= only copies whole rows). From 512 keys ggml's CPU
+    attention splits a prompt's keys over these threads, so they are in the inference signature."""
+    if device_type(desc) != "cpu":
+        return None
+    for t in (desc or "").split():
+        if t.startswith("threads=") and t[8:].isdigit():
+            return int(t[8:])
+    return None
+
+
+def numerics(desc):
+    """basal_edge_info's description without what changes between two starts of the same plan (cuda_check_ms=, how
+    long the start-up check took): the backend, threads, prefill path, uploads and CUDA pack that GET /v1/models'
+    serving_numerics records (they move answers only at the level of numeric noise: ggml's CPU attention splits a
+    long prompt's keys over the threads)."""
+    return " ".join(t for t in (desc or "").split() if not t.startswith("cuda_check_ms=")) or None
+
+
 class EdgeModel:
     """One GGUF file loaded in the native runtime. forward(prompts, two_way) -> final hidden states [n, hidden] fp32;
     head_rows(ids) -> the output head's rows for token ids [n, hidden] fp32. One forward at a time (a lock); ctypes

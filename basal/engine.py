@@ -7921,6 +7921,11 @@ class EdgeBackend(GraphBackend):
         from .edge import EdgeHead
         self.head = EdgeHead(native)
         self.device_desc = native.desc
+        # the device the native forward resolved (--edge-device auto picks a GPU when the wheel has one): the
+        # inference signature's "device" (decision_rules: kernels differ between devices)
+        from .edge import cpu_threads, device_type
+        self.edge_device = device_type(native.desc)
+        self.edge_threads = cpu_threads(native.desc)  # (CPU only: the order of ggml's split attention sums)
 
     def _to_dev(self, x):  # (everything here is on the host)
         return torch.from_numpy(x) if isinstance(x, np.ndarray) else x

@@ -33,6 +33,18 @@ class Kept(StubBackend):
         self.media_kinds = ("image",) if kw.get("media") else ()
 
 
+class KeptEdge(Kept):
+    """The native edge engine's stand-in: the device --edge-device resolves to (auto: the CPU here) and the context
+    --edge-batch-tokens sets, as EdgeBackend resolves them."""
+
+    def __init__(self, md, gguf, device="auto", threads=0, gpu_budget_mb=0, max_batch_tokens=8192, **kw):
+        super().__init__()
+        self.edge_device = "cpu" if device == "auto" else device
+        self.edge_threads = (threads or 8) if self.edge_device == "cpu" else None  # (0: the physical cores, 8 here)
+        self.context = min(int(max_batch_tokens), 8192)
+        self.context_reason, self.device_desc = "the native edge forward's longest prompt", "stub"
+
+
 class Sidecar:
     """The think server's vLLM process, not started."""
 
@@ -64,6 +76,7 @@ def start(tmp_path, monkeypatch):
     --revision, the snapshot of that revision next to it)."""
     for name in BACKENDS:
         monkeypatch.setattr(server_module, name, Kept)
+    monkeypatch.setattr("basal.engine.EdgeBackend", KeptEdge)  # (imported where --mode edge starts)
     monkeypatch.setattr(server_module, "fp8_refused", lambda: None)  # (the GPU checks of the graph engine's modes)
     monkeypatch.setattr(server_module, "nvfp4_refused", lambda: None)
     monkeypatch.setattr(server_module, "refuse_graph_options", lambda *_, **__: None)
@@ -205,6 +218,9 @@ def cases(tmp_path):
                                      (d / "v6_controller.safetensors").write_bytes(b"")) and d)(model(tmp_path, "vl_v6"))),
             "--varloop-auto", "off",
         ),
+        "edge_device": pair(on("edge", "--gguf", str(gguf_a), "--no-calibration"), "--edge-device", "vulkan"),
+        "edge_threads": pair(on("edge", "--gguf", str(gguf_a), "--no-calibration"), "--edge-threads", "3"),
+        "edge_batch_tokens": pair(on("edge", "--gguf", str(gguf_a), "--no-calibration"), "--edge-batch-tokens", "4096"),
         "table_offload": (
             ("--mode", "int8", "--no-calibration", "--model",
              str((lambda d: (d / "config.json").write_text(json.dumps({

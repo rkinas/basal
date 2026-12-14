@@ -1709,7 +1709,9 @@ def engine_signature(a, kind, quant, comp, md, backend=None):
         "gguf": path_digest(g("gguf")) if kind in ("gguf", "edge") else None,
         "ollama_model": g("ollama_model") if kind == "ollama" else None,
         "dtype": g("dtype", "bfloat16") if kind in DTYPE_KINDS else None,
-        "device": device_of(backend, g("device")) if kind in ("eager", "mps") else None,
+        "device": device_of(backend, g("device")) if kind in ("eager", "mps")
+        else getattr(backend, "edge_device", None) if kind == "edge" else None,
+        "edge_threads": getattr(backend, "edge_threads", None) if kind == "edge" else None,
         "vllm_fast_prefill": g("vllm_fast_prefill", "auto") if kind == "vllm" else None,
         "eager_forward": g("eager_forward") if kind == "eager" else None,
         "eager_attn": g("eager_attn", "math") if kind == "eager" else None,
@@ -1886,10 +1888,17 @@ def models_entry(srv, mode):
 def serving_numerics(srv):
     """GET /v1/models' "serving_numerics" (provenance, not the inference signature): the GPU, --graph-memory-gb and
     the graph shapes the engine resolved (its shapes(), null for an engine without graphs), which the GPU's free memory
-    can set. basal-fit-decisions records them with a fit and warns when an evaluation's differ."""
-    shapes = getattr(getattr(srv, "backend", None), "shapes", None)
-    return {"gpu": getattr(srv, "gpu_name", None), "graph_memory_gb": getattr(srv, "graph_memory_gb", None),
-            "graph_shapes": shapes() if callable(shapes) else None}
+    can set; with --mode edge, what the native runtime resolved (its prefill path, the table upload and CUDA pack
+    --edge-gpu-mb can select: edge.numerics).
+    basal-fit-decisions records them with a fit and warns when an evaluation's differ."""
+    backend = getattr(srv, "backend", None)
+    shapes = getattr(backend, "shapes", None)
+    out = {"gpu": getattr(srv, "gpu_name", None), "graph_memory_gb": getattr(srv, "graph_memory_gb", None),
+           "graph_shapes": shapes() if callable(shapes) else None}
+    if getattr(srv, "kind", None) == "edge":  # (--mode edge: its prefill path, uploads, CUDA pack)
+        from .edge import numerics
+        out["edge"] = numerics(getattr(backend, "device_desc", None))
+    return out
 
 
 def load_decision_rules(path):
@@ -5742,8 +5751,9 @@ def add_engine_args(ap):
     ap.add_argument("--edge-gpu-mb", dest="edge_gpu_mb", type=int, default=0,
                     help="--mode edge: the GPU memory the model may use, in MiB (0: no cap); the start is refused when "
                     "the model and a 4,096-token prompt do not fit")
-    ap.add_argument("--edge-batch-tokens", dest="edge_batch_tokens", type=int, default=8192,
-                    help="--mode edge: prompt tokens per native forward (prompts packed back to back)")
+    ap.add_argument("--edge-batch-tokens", dest="edge_batch_tokens", type=_positive(int), default=8192,
+                    help="--mode edge: prompt tokens per native forward (prompts packed back to back); the longest "
+                         "prompt is the smaller of this and 8,192")
     ap.add_argument("--ollama-url", dest="ollama_url", default="http://127.0.0.1:11434", help="--mode ollama")
     ap.add_argument("--ollama-model", dest="ollama_model", default=None,
                     help="--mode ollama: Ollama model name (the -GGUF repositories); --model gives the tokenizer")
