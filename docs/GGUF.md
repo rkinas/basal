@@ -2,7 +2,8 @@
 
 `basal-serve --mode gguf` runs a GGUF file in process through [llama.cpp](https://github.com/ggml-org/llama.cpp)
 (via [llama-cpp-python](https://github.com/abetlen/llama-cpp-python)): Metal on Apple Silicon, CUDA or CPU elsewhere,
-without a separate Ollama or `llama-server`. Only the weights come from the GGUF file. The tokenizer, chat template and
+without a separate Ollama or `llama-server`. For two-way Gemma 4 edge models (`basal-omni-2.0-nano` / `mini`), use
+`--mode edge` instead ([EDGE.md](EDGE.md)): stock llama.cpp reads prompts one way. Only the weights come from the GGUF file. The tokenizer, chat template and
 `CALIBRATION.json` come from `--model` (a `-GGUF` folder or repository, or the original model), so the token ids are
 exactly those of the other backends. The packed rows of a request (the state once, then every question and option
 order: [SOAM](SOAM.md)) become llama.cpp *sequences*: every readout has its own sequence, every token belongs to the
@@ -151,8 +152,9 @@ llama-quantize basal-2.0-4.5B-F16.gguf basal-2.0-4.5B-Q5_K_M.gguf Q5_K_M
 ```
 
 A model trained to read two ways (basal.json `"two_way"`) is refused. llama.cpp reads a GGUF one way (causally), so
-its answers differ from `basal-serve`'s: on a two-way model we measured, 61% of the top answers agreed. `--one-way`
-exports it for that reading anyway.
+its answers differ from `basal-serve`'s: on a two-way model we measured, 61% of the top answers agreed, and on
+basal-omni-2.0 nano and mini one-way reading drops gold accuracy by about 3 percentage points. Use `--mode edge`
+([EDGE.md](EDGE.md)) for exact two-way GGUF serving; `--one-way` exports it for causal llama.cpp anyway.
 
 `--gguf` fixes an existing file instead of converting the model: a stock conversion, a `llama-quantize` output, or
 the basal-1.0 files of [Files](#files), which carry the stock tokenizer. The model then only supplies
