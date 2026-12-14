@@ -17,43 +17,113 @@
     "imatrix_tensors": 344
   },
   "tensor_types": [
-    ["^per_layer_token_embd\\.weight$", "iq4_xs"],
+    ["^per_layer_token_embd\\.weight$", "q6_k"],
     ["attn_(q|k|v|output)\\.weight$", "f16"]
   ],
   "llama_quantize_args": [
     "--imatrix", "<mini-twoway.dat>",
-    "--tensor-type", "^per_layer_token_embd\\.weight$=iq4_xs",
+    "--tensor-type", "^per_layer_token_embd\\.weight$=q6_k",
     "--tensor-type", "attn_(q|k|v|output)\\.weight$=f16",
     "<mini-f16.gguf>", "<mini-tier1.gguf>", "Q8_0"
   ],
   "tensor_type_summary": {
-    "per_layer_token_embd.weight": "IQ4_XS (1 tensor, 1428.0 MiB)",
+    "per_layer_token_embd.weight": "Q6_K (1 tensor, 2205.0 MiB)",
     "token_embd.weight": "Q8_0 (1 tensor, 680.0 MiB)",
     "blk.*.attn_{q,k,v,output}.weight + per_layer_model_proj.weight": "F16 (133 tensors, 1172.5 MiB)",
     "blk.*.ffn_{gate,up,down}, blk.*.{inp_gate,proj}": "Q8_0 (210 tensors, 3402.7 MiB)",
     "norms and layer_output_scale": "F32 (321 tensors, 2.1 MiB)"
   },
   "sizes": {
-    "disk_gib": 6.543,
-    "blocks_gib": 4.469,
-    "ple_table_gib": 1.395,
+    "disk_gib": 7.302,
+    "blocks_gib": 4.47,
+    "ple_table_gib": 2.153,
     "token_embd_gib": 0.664
   },
   "verified_parity_2052_fp32_bs1": {
     "vs_bf16": {
+      "same_top": 0.9956,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00576,
+      "acc_cand": 0.7218,
+      "acc_delta_pt": 0.0,
+      "acc_ci_pt": [-0.25, 0.24]
+    },
+    "vs_fp32": {
+      "same_top": 0.9946,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00475,
+      "cos_mean": 0.99967,
+      "acc_cand": 0.7218,
+      "acc_delta_pt": -0.2,
+      "acc_ci_pt": [-0.5, 0.1]
+    }
+  },
+  "verified_parity_2052_native_cuda_cublas": {
+    "weights_mib": 4577,
+    "arena_mib_4352": 633,
+    "reserve_mib": 896,
+    "peak_vram_mib": 6063,
+    "vs_fp32": {
+      "same_top": 0.9951,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00505,
+      "bf16_ratio": 1.65,
+      "cos_mean": 0.99945,
+      "acc_cand": 0.7222,
+      "acc_delta_pt": -0.15,
+      "acc_ci_pt": [-0.44, 0.15]
+    },
+    "vs_bf16": {
       "same_top": 0.9961,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00601,
+      "acc_cand": 0.7222,
+      "acc_delta_pt": 0.05,
+      "acc_ci_pt": [-0.2, 0.3]
+    }
+  },
+  "verified_parity_2052_native_vulkan_nointdot": {
+    "weights_mib": 4577,
+    "arena_mib_4352": 622,
+    "reserve_mib": 384,
+    "peak_vram_mib": 5615,
+    "vs_fp32": {
+      "same_top": 0.9946,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00491,
+      "bf16_ratio": 1.6,
+      "cos_mean": 0.99966,
+      "acc_cand": 0.7218,
+      "acc_delta_pt": -0.2,
+      "acc_ci_pt": [-0.5, 0.1]
+    },
+    "vs_bf16": {
+      "same_top": 0.9956,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00586,
+      "acc_cand": 0.7218,
+      "acc_delta_pt": 0.0,
+      "acc_ci_pt": [-0.25, 0.29]
+    }
+  },
+  "verified_parity_2052_native_cpu_amx_w8a16": {
+    "vs_fp32": {
+      "same_top": 0.9937,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00497,
+      "bf16_ratio": 1.62,
+      "cos_mean": 0.99966,
+      "acc_cand": 0.7213,
+      "acc_delta_pt": -0.24,
+      "acc_ci_pt": [-0.58, 0.05]
+    },
+    "vs_bf16": {
+      "same_top": 0.9946,
       "same_top_m02": 1.0,
       "mean_dp": 0.00592,
       "acc_cand": 0.7213,
-      "acc_delta_pt": -0.05
-    },
-    "vs_fp32": {
-      "same_top": 0.9961,
-      "same_top_m02": 1.0,
-      "mean_dp": 0.00497,
-      "cos_mean": 0.99955,
-      "acc_delta_pt": -0.24,
-      "acc_ci_pt": [-0.5, 0.0]
+      "acc_delta_pt": -0.05,
+      "acc_ci_pt": [-0.34, 0.24]
     }
   }
 }
