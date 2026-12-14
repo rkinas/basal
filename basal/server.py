@@ -6562,7 +6562,16 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
                         f.exception()
                 fut.add_done_callback(_clear_identity)
                 srv._identity_read = fut
-            await asyncio.shield(srv._identity_read)  # (a call that ends early leaves the read to the others)
+            read = srv._identity_read
+            try:
+                await asyncio.shield(read)  # (a call that ends early leaves the read to the others)
+            finally:
+                # a read already done when awaited (Python 3.13+: run_in_executor returns a done future when the
+                # worker finished first, shield returns it and the await does not yield) is let go here, before the
+                # reply: _clear_identity, added to a done future, only runs on the loop's next turn. A call cancelled
+                # while the read goes on leaves it pending, to the others.
+                if getattr(srv, "_identity_read", None) is read and read.done():
+                    srv._identity_read = None
         chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar)
         return JSONResponse({"models": [models_entry(srv, mode)], **({"chat": chat.status()} if chat else {})})
 
