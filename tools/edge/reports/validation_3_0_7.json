@@ -96,6 +96,10 @@
       "label": "CUDA SM120 (RTX 5080, RunPod preflight)"
     },
     {
+      "id": "cuda_sm86",
+      "label": "CUDA SM86 (RTX 3090, RunPod preflight)"
+    },
+    {
       "id": "vulkan_nointdot",
       "label": "Vulkan (int-dot off)"
     },
@@ -394,6 +398,10 @@
       "cpu_avx2_w8a16": {
         "status": "not_applicable",
         "reason": "F16 files use avx2-f16 on AVX2 CPUs"
+      },
+      "cuda_sm86": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 3090 (RunPod) run covered the four quantized GPU tiers only"
       }
     },
     "nano-tier1": {
@@ -813,6 +821,64 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007656,
+        "bf16_ratio": 1.74,
+        "p99_dp": 0.050461,
+        "max_dp": 0.078927,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_all_matched": 2041,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.999684,
+        "hidden_cos_min": 0.996458,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661614,
+        "acc_delta_pt": 0.049,
+        "acc_ci95_pt": [
+          -0.248,
+          0.347
+        ],
+        "backend": "CUDA0 weights=2045MiB arena=421MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=415 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 36.64,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/nano-tier1/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=2045MiB arena=393MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=388 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 13.01,
+              "peak_rss_mib": 582.8
+            },
+            "1024": {
+              "median_ms": 29.982,
+              "peak_rss_mib": 598.8
+            },
+            "4096": {
+              "median_ms": 144.042,
+              "peak_rss_mib": 682.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier1/speed.jsonl"
+        ],
+        "peak_vram_mib": 2834,
+        "vram_source_file": "vram/nano-tier1.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
       }
     },
     "nano-tier2": {
@@ -1142,6 +1208,64 @@
       "cpu_avx2_w8a16": {
         "status": "not_applicable",
         "reason": "Contains K-quant FFN blocks (not eligible for Q8_0+F16 avx2-w8a16; GPU/Metal tier)"
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.008603,
+        "bf16_ratio": 1.95,
+        "p99_dp": 0.055917,
+        "max_dp": 0.11015,
+        "same_top_all": 0.993177,
+        "same_top_all_count": "2038/2052",
+        "same_top_all_matched": 2038,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.999583,
+        "hidden_cos_min": 0.993582,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.39,
+          0.294
+        ],
+        "backend": "CUDA0 weights=1784MiB arena=420MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=421 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "nano-tier2-recut.gguf",
+        "elapsed_s": 36.2,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/nano-tier2-recut/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=1784MiB arena=391MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=415 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 12.631,
+              "peak_rss_mib": 580.1
+            },
+            "1024": {
+              "median_ms": 30.43,
+              "peak_rss_mib": 594.1
+            },
+            "4096": {
+              "median_ms": 145.379,
+              "peak_rss_mib": 683.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier2-recut/speed.jsonl"
+        ],
+        "peak_vram_mib": 2572,
+        "vram_source_file": "vram/nano-tier2-recut.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
       }
     },
     "mini-f16": {
@@ -1436,6 +1560,10 @@
       "cpu_avx2_w8a16": {
         "status": "not_applicable",
         "reason": "F16 files use avx2-f16 on AVX2 CPUs"
+      },
+      "cuda_sm86": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 3090 (RunPod) run covered the four quantized GPU tiers only"
       }
     },
     "mini-tier1": {
@@ -1880,6 +2008,64 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005083,
+        "bf16_ratio": 1.66,
+        "p99_dp": 0.040652,
+        "max_dp": 0.081891,
+        "same_top_all": 0.993177,
+        "same_top_all_count": "2038/2052",
+        "same_top_all_matched": 2038,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.999449,
+        "hidden_cos_min": 0.989923,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.537,
+          0.099
+        ],
+        "backend": "CUDA0 weights=4577MiB arena=600MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=609 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 92.56,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/mini-tier1-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=4577MiB arena=561MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=567 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 31.247,
+              "peak_rss_mib": 596.5
+            },
+            "1024": {
+              "median_ms": 83.259,
+              "peak_rss_mib": 620.5
+            },
+            "4096": {
+              "median_ms": 350.854,
+              "peak_rss_mib": 714.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier1-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 5602,
+        "vram_source_file": "vram/mini-tier1-ple-q6k.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
       }
     },
     "mini-tier2": {
@@ -2211,16 +2397,74 @@
       "cpu_avx2_w8a16": {
         "status": "not_applicable",
         "reason": "Contains K-quant FFN blocks (not eligible for Q8_0+F16 avx2-w8a16; GPU/Metal tier)"
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005806,
+        "bf16_ratio": 1.89,
+        "p99_dp": 0.043079,
+        "max_dp": 0.101898,
+        "same_top_all": 0.993665,
+        "same_top_all_count": "2039/2052",
+        "same_top_all_matched": 2039,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.998825,
+        "hidden_cos_min": 0.984306,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722249,
+        "acc_delta_pt": -0.147,
+        "acc_ci95_pt": [
+          -0.447,
+          0.149
+        ],
+        "backend": "CUDA0 weights=3874MiB arena=610MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=552 blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "mini-tier2-ple-q6k.gguf",
+        "elapsed_s": 90.14,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/mini-tier2-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=3874MiB arena=570MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=571 blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 31.518,
+              "peak_rss_mib": 596.7
+            },
+            "1024": {
+              "median_ms": 81.98,
+              "peak_rss_mib": 614.7
+            },
+            "4096": {
+              "median_ms": 347.818,
+              "peak_rss_mib": 709.2
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier2-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 4910,
+        "vram_source_file": "vram/mini-tier2-ple-q6k.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
       }
     }
   },
   "gaps": [],
   "summary": {
-    "measured_cells": 34,
-    "passed_cells": 34,
+    "measured_cells": 38,
+    "passed_cells": 38,
     "failed_cells": 0,
     "gap_cells": 0,
-    "na_cells": 20,
-    "total_cells": 54
+    "na_cells": 22,
+    "total_cells": 60
   }
 }

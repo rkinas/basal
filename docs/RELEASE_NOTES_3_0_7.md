@@ -36,14 +36,15 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
     `basal-omni-2.0-mini-edge-Q8.gguf` also passes `avx2-w8a16` (`2,194 / 11,239 / 50,911 ms`, `5,749 MiB` RSS,
     `1.55×` BF16 `|dp|`, `1,883/1,883`). Hardware laptop latency remains unmeasured. Keep `Q6` / `Q5` K-quant files on
     GPU / Metal.
-- **Consumer Blackwell RTX 5080 (CUDA SM120, tested on RunPod with the preflight CUDA build) and card-size guidance:**
-  all four quantized tiers pass 2,052-decision parity (`100%` high-margin, `< 2×` BF16 `|dp|`, gold within 95% CI);
-  measured peak VRAM at 4,096 tokens sets the card-size guidance: **4 GB+ cards** for
-  `basal-omni-2.0-nano-edge-Q8.gguf` (`2,866 MiB`, `7.8 / 17.4 / 100.5 ms`, HTTP `96.4 / 98.0 dec/s`) and
-  `basal-omni-2.0-nano-edge-Q6.gguf` (`2,604 MiB`, `7.5 / 17.1 / 101.8 ms`, HTTP `99.0 / 100.7 dec/s`); **6 GB cards**
-  for `basal-omni-2.0-mini-edge-Q5.gguf` (`4,942 MiB`, `20.4 / 50.7 / 246.2 ms`, HTTP `35.5 / 35.8 dec/s`); **8 GB
-  cards** for `basal-omni-2.0-mini-edge-Q8.gguf` (`5,634 MiB`, `21.4 / 51.7 / 247.0 ms`, HTTP `34.5 / 34.7 dec/s`). A
-  physical 6 GB or 8 GB card run is still pending.
+- **Consumer NVIDIA GPUs (RTX 5080 SM120 and RTX 3090 SM86, tested on RunPod with preflight CUDA builds) and card-size
+  guidance:** all four quantized tiers pass 2,052-decision parity on both cards (`100%` high-margin, `< 2×` BF16 `|dp|`,
+  gold within 95% CI); measured peak VRAM at 4,096 tokens sets the card-size guidance: **4 GB+ cards** for
+  `basal-omni-2.0-nano-edge-Q8.gguf` (`2,866 MiB` RTX 5080 `7.8 / 17.4 / 100.5 ms`, `2,834 MiB` RTX 3090 `13.0 / 30.0 /
+  144.0 ms`) and `basal-omni-2.0-nano-edge-Q6.gguf` (`2,604 MiB` RTX 5080 `7.5 / 17.1 / 101.8 ms`, `2,572 MiB` RTX 3090
+  `12.6 / 30.4 / 145.4 ms`); **6 GB cards** for `basal-omni-2.0-mini-edge-Q5.gguf` (`4,942 MiB` RTX 5080 `20.4 / 50.7 /
+  246.2 ms`, `4,910 MiB` RTX 3090 `31.5 / 82.0 / 347.8 ms`); **8 GB cards** for `basal-omni-2.0-mini-edge-Q8.gguf`
+  (`5,634 MiB` RTX 5080 `21.4 / 51.7 / 247.0 ms`, `5,602 MiB` RTX 3090 `31.2 / 83.3 / 350.9 ms`). A physical 6 GB or
+  8 GB card run is still pending.
 - **Native CUDA (`--edge-device cuda`) vs PyTorch `--table-offload` (H100 under a 6 GiB cap):** with compressed PLE /
   token uploads on matched 400×5 public `LocalLLaMA/typed-decisions` HTTP traffic (4 / 16 concurrent clients, NVIDIA
   H100 80 GB capped to 6 GiB):
@@ -134,8 +135,8 @@ adding `+2.0–2.5 pt` on `nano-tier1`/`nano-tier2` (within the 95% CI) and a si
   (the custom `amx-bf16` and `amx-w8a16` paths are Linux only). The Vulkan module is packaged, but CI has not run it on
   a GPU yet.
 - **Physical 6 GB / 8 GB NVIDIA GPUs:** a physical 6 GB or 8 GB card run is still pending; CUDA numbers were measured
-  on an NVIDIA H100 80 GB under a process memory cap and on an RTX 5080 (16 GB, tested on RunPod with the preflight
-  CUDA build).
+  on an NVIDIA H100 80 GB under a process memory cap, an RTX 5080 (16 GB), and an RTX 3090 (24 GB; both consumer cards
+  tested on RunPod with preflight CUDA builds).
 - **`mini` on an AVX2 CPU:** slow (`2,194 ms` per 256-token decision for `basal-omni-2.0-mini-edge-Q8.gguf` on 8 Xeon
   Platinum 8460Y+ cores restricted to AVX2; hardware laptop latency remains unmeasured); recommend
   `basal-omni-2.0-nano-edge-Q8.gguf` on AVX2 laptops or run `mini` on AMX, Metal, Vulkan, or CUDA.

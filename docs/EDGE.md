@@ -40,12 +40,13 @@ The native `--mode edge` runtime is built specifically for decision scoring:
 | NVIDIA 6–8 GB GPU — `mini` | **First choice:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (~2× faster than PyTorch W8A16)<br>**Second choice:** PyTorch `--mode int8 --table-offload auto` (1×128 W8A16 int8, no GGUF needed) | **6 GB cards:** `basal-omni-2.0-mini-edge-Q5.gguf` (`4,942 MiB` peak @ 4k; `6.46 GiB` disk, `3.78 GiB` blocks)<br>**8 GB cards:** `basal-omni-2.0-mini-edge-Q8.gguf` (`5,634 MiB` peak @ 4k; `7.30 GiB` disk, `4.47 GiB` blocks)<br>**11 GB+:** `basal-omni-2.0-mini-edge-F16.gguf` | RTX 5080 (tested on RunPod, preflight CUDA build; 256 / 1,024 / 4,096 tok): `mini-edge-Q5` `20.4 / 50.7 / 246.2 ms` (`4,942 MiB` peak, HTTP 4/16c `35.5 / 35.8 dec/s`), `mini-edge-Q8` `21.4 / 51.7 / 247.0 ms` (`5,634 MiB` peak, HTTP 4/16c `34.5 / 34.7 dec/s`). H100 80 GB under 6 GiB cap (matched HTTP 4/16c): edge `mini-edge-Q5` `62.0 / 62.8 dec/s` (`5,361 MiB` @ 4,352 tok) and `mini-edge-Q8` `62.5 / 63.3 dec/s` (`6,063 MiB` @ 4,352 tok) vs PyTorch `int8` W8A16 `32.3 / 32.3 dec/s` (`5,831 MiB`). |
 | Vulkan GPU (Linux / Windows) | `--mode edge --edge-device vulkan` (`auto` selects Vulkan when built and present; keeps FP16 / FP32 activations by default) | `basal-omni-2.0-nano-edge-Q8.gguf` / `Q6.gguf` or `basal-omni-2.0-mini-edge-Q8.gguf` / `Q5.gguf` | Uses host-mapped tables, keeps FP16/FP32 activations by default, and caps device memory with `--edge-gpu-mb`. NVIDIA H100 80 GB Vulkan (256 / 1,024 / 4,096 tok): `nano-edge-Q6` `12.9 / 51.7 / 227.8 ms` (`2,585 MiB`), `mini-edge-Q8` `24.6 / 87.2 / 371.7 ms` (`5,615 MiB`), `mini-edge-Q5` `24.5 / 79.2 / 344.6 ms` (`4,912 MiB`). |
 
-**NVIDIA GPU card-size guidance** (from measured peak device VRAM at 4,096 tokens on an RTX 5080, tested on RunPod with
-the preflight CUDA build; a physical 6 GB or 8 GB card run is still pending):
+**NVIDIA GPU card-size guidance** (from measured peak device VRAM at 4,096 tokens on an RTX 5080 and an RTX 3090,
+tested on RunPod with preflight CUDA builds; a physical 6 GB or 8 GB card run is still pending):
 
-- **4 GB+ cards:** `basal-omni-2.0-nano-edge-Q8.gguf` (`2,866 MiB` peak) and `basal-omni-2.0-nano-edge-Q6.gguf` (`2,604 MiB` peak).
-- **6 GB cards:** `basal-omni-2.0-mini-edge-Q5.gguf` (`4,942 MiB` peak).
-- **8 GB cards:** `basal-omni-2.0-mini-edge-Q8.gguf` (`5,634 MiB` peak).
+- **4 GB+ cards:** `basal-omni-2.0-nano-edge-Q8.gguf` (`2,866 MiB` RTX 5080 / `2,834 MiB` RTX 3090) and
+  `basal-omni-2.0-nano-edge-Q6.gguf` (`2,604 MiB` / `2,572 MiB`).
+- **6 GB cards:** `basal-omni-2.0-mini-edge-Q5.gguf` (`4,942 MiB` / `4,910 MiB`).
+- **8 GB cards:** `basal-omni-2.0-mini-edge-Q8.gguf` (`5,634 MiB` / `5,602 MiB`).
 
 Laptop clock speeds, cache sizes, and memory bandwidth will differ from the Xeon Platinum 8460Y+ AVX2 rows above
 (hardware laptop latency remains unmeasured).
@@ -230,28 +231,34 @@ Every tier hits **100.00%** top-choice agreement at margin >= 0.20 against both 
 within the paired 95% CI of BF16 and FP32.
 
 On the native runtime (all 2,052 public decisions vs FP32; NVIDIA H100 80 GB for CUDA cuBLAS and Vulkan with FP16/FP32
-activations, NVIDIA RTX 5080 tested on RunPod with the preflight CUDA build for consumer Blackwell SM120, Apple M4 Pro
-for Metal on macOS 15, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16` and AVX2-restricted `avx2-w8a16`), all four tiers
+activations, NVIDIA RTX 5080 SM120 and RTX 3090 SM86 tested on RunPod with preflight CUDA builds, Apple M4 Pro for
+Metal on macOS 15, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16` and AVX2-restricted `avx2-w8a16`), all four tiers
 stay under `2×` the BF16 mean `|dp|` baseline with `100.00%` high-margin agreement and gold accuracy inside the paired
 95% CI:
 
 - **`basal-omni-2.0-nano-edge-Q8.gguf`**: CUDA H100 `0.00781` (`1.78×`), `1,890/1,890`, gold `+0.00 pt` `[-0.38, +0.35]`,
-  peak `3,279 MiB`; RTX 5080 (RunPod, preflight CUDA) `0.00773` (`1.76×`), `1,890/1,890`, gold `-0.05 pt` `[-0.43, +0.30]`,
-  4k peak `2,866 MiB`; Vulkan `0.00723` (`1.64×`), `1,890/1,890`; Metal `0.00704` (`1.60×`), `1,890/1,890`; CPU `amx-w8a16`
-  `1.66×` (`144 / 749 / 4,105 ms`, 8 cores); CPU `avx2-w8a16` `0.00703` (`1.60×`), `1,890/1,890`, gold `+0.00 pt`
-  `[-0.29, +0.30]` (`569 / 2,897 / 14,100 ms`, `2,957 MiB` RSS, 8 AVX2 cores).
+  peak `3,279 MiB`; RTX 5080 (preflight CUDA) `0.00773` (`1.76×`), `1,890/1,890`, gold `-0.05 pt` `[-0.43, +0.30]`,
+  4k peak `2,866 MiB`; RTX 3090 (preflight CUDA) `0.00766` (`1.74×`), `1,890/1,890`, gold `+0.05 pt` `[-0.25, +0.35]`,
+  `13.0 / 30.0 / 144.0 ms`, 4k peak `2,834 MiB`; Vulkan `0.00723` (`1.64×`), `1,890/1,890`; Metal `0.00704` (`1.60×`),
+  `1,890/1,890`; CPU `amx-w8a16` `1.66×` (`144 / 749 / 4,105 ms`, 8 cores); CPU `avx2-w8a16` `0.00703` (`1.60×`),
+  `1,890/1,890`, gold `+0.00 pt` `[-0.29, +0.30]` (`569 / 2,897 / 14,100 ms`, `2,957 MiB` RSS, 8 AVX2 cores).
 - **`basal-omni-2.0-nano-edge-Q6.gguf`**: CUDA H100 `0.00854` (`1.94×`), `1,890/1,890`, gold `+0.00 pt` `[-0.35, +0.35]`,
-  peak `3,019 MiB`; RTX 5080 (RunPod, preflight CUDA) `0.00849` (`1.93×`), `1,890/1,890`, gold `-0.20 pt` `[-0.58, +0.15]`,
-  4k peak `2,604 MiB`; Vulkan `0.00797` (`1.81×`), `1,890/1,890`, peak `2,585 MiB`; Metal `0.00789` (`1.79×`), `1,890/1,890`.
+  peak `3,019 MiB`; RTX 5080 (preflight CUDA) `0.00849` (`1.93×`), `1,890/1,890`, gold `-0.20 pt` `[-0.58, +0.15]`,
+  4k peak `2,604 MiB`; RTX 3090 (preflight CUDA) `0.00860` (`1.95×`), `1,890/1,890`, gold `-0.05 pt` `[-0.39, +0.29]`,
+  `12.6 / 30.4 / 145.4 ms`, 4k peak `2,572 MiB`; Vulkan `0.00797` (`1.81×`), `1,890/1,890`, peak `2,585 MiB`; Metal
+  `0.00789` (`1.79×`), `1,890/1,890`.
 - **`basal-omni-2.0-mini-edge-Q8.gguf`**: CUDA H100 `0.00505` (`1.65×`), `1,883/1,883`, gold `-0.15 pt` `[-0.44, +0.15]`,
-  peak `6,063 MiB`; RTX 5080 (RunPod, preflight CUDA) `0.00500` (`1.63×`), `1,883/1,883`, gold `-0.10 pt` `[-0.39, +0.20]`,
-  4k peak `5,634 MiB`; Vulkan `0.00491` (`1.60×`), `1,883/1,883`, peak `5,615 MiB`; Metal `0.00475` (`1.55×`), `1,883/1,883`;
-  CPU `amx-w8a16` `0.00496` (`1.62×`), `1,883/1,883` (`380.8 / 1,814.1 / 9,207.5 ms`, 8 cores); CPU `avx2-w8a16` `0.00475`
-  (`1.55×`), `1,883/1,883`, gold `-0.20 pt` `[-0.50, +0.10]` (`2,194 / 11,239 / 50,911 ms`, `5,749 MiB` RSS, 8 AVX2 cores).
+  peak `6,063 MiB`; RTX 5080 (preflight CUDA) `0.00500` (`1.63×`), `1,883/1,883`, gold `-0.10 pt` `[-0.39, +0.20]`,
+  4k peak `5,634 MiB`; RTX 3090 (preflight CUDA) `0.00508` (`1.66×`), `1,883/1,883`, gold `-0.20 pt` `[-0.54, +0.10]`,
+  `31.2 / 83.3 / 350.9 ms`, 4k peak `5,602 MiB`; Vulkan `0.00491` (`1.60×`), `1,883/1,883`, peak `5,615 MiB`; Metal
+  `0.00475` (`1.55×`), `1,883/1,883`; CPU `amx-w8a16` `0.00496` (`1.62×`), `1,883/1,883` (`380.8 / 1,814.1 /
+  9,207.5 ms`, 8 cores); CPU `avx2-w8a16` `0.00475` (`1.55×`), `1,883/1,883`, gold `-0.20 pt` `[-0.50, +0.10]` (`2,194 /
+  11,239 / 50,911 ms`, `5,749 MiB` RSS, 8 AVX2 cores).
 - **`basal-omni-2.0-mini-edge-Q5.gguf`** *(recommended 6 GB file for `mini`)*: CUDA H100 `0.00571` (`1.86×`),
-  `1,883/1,883`, gold `-0.10 pt` `[-0.39, +0.15]`, peak `5,361 MiB`; RTX 5080 (RunPod, preflight CUDA) `0.00582` (`1.90×`),
-  `1,883/1,883`, gold `-0.10 pt` `[-0.40, +0.19]`, 4k peak `4,942 MiB`; Vulkan `0.00539` (`1.76×`), `1,883/1,883`, peak
-  `4,912 MiB`; Metal `0.00524` (`1.71×`), `1,883/1,883`.
+  `1,883/1,883`, gold `-0.10 pt` `[-0.39, +0.15]`, peak `5,361 MiB`; RTX 5080 (preflight CUDA) `0.00582` (`1.90×`),
+  `1,883/1,883`, gold `-0.10 pt` `[-0.40, +0.19]`, 4k peak `4,942 MiB`; RTX 3090 (preflight CUDA) `0.00581` (`1.89×`),
+  `1,883/1,883`, gold `-0.15 pt` `[-0.45, +0.15]`, `31.5 / 82.0 / 347.8 ms`, 4k peak `4,910 MiB`; Vulkan `0.00539`
+  (`1.76×`), `1,883/1,883`, peak `4,912 MiB`; Metal `0.00524` (`1.71×`), `1,883/1,883`.
 
 ### Two-way vs one-way gain
 
@@ -285,9 +292,9 @@ two-way reading adds `+2.0` to `+2.5` points on `nano-tier1` / `nano-tier2` (wit
   no AMX (the custom `amx-bf16` and `amx-w8a16` paths are Linux only). The Vulkan module is packaged in the Windows
   wheel, but CI has not run it on a GPU yet.
 - **No physical 6 GB or 8 GB NVIDIA card has been measured yet.** The 6 GB and 8 GB CUDA numbers above were measured on
-  an NVIDIA H100 80 GB under a process memory cap (`torch.cuda.set_per_process_memory_fraction` and `--edge-gpu-mb`)
-  and on an NVIDIA RTX 5080 (16 GB, tested on RunPod with the preflight CUDA build). A physical 6 GB or 8 GB card run
-  is still pending.
+  an NVIDIA H100 80 GB under a process memory cap (`torch.cuda.set_per_process_memory_fraction` and `--edge-gpu-mb`),
+  an NVIDIA RTX 5080 (16 GB), and an NVIDIA RTX 3090 (24 GB; both consumer cards tested on RunPod with preflight CUDA
+  builds). A physical 6 GB or 8 GB card run is still pending.
 - **`mini` (E4B) on an AVX2 CPU is slow.** On an Intel Xeon Platinum 8460Y+ restricted to AVX2 (8 physical cores), one
   256-token decision takes `2,194 ms` (`basal-omni-2.0-mini-edge-Q8.gguf`, `avx2-w8a16`) or `2,338 ms` (`F16`,
   `avx2-f16`); recommend `basal-omni-2.0-nano-edge-Q8.gguf` on AVX2 laptops (hardware laptop latency remains
