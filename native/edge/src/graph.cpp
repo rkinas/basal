@@ -61,6 +61,14 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     auto projected = ggml_scale(c, mm(w.projection, x), 1 / std::sqrt(float(h)));
     projected = norm(ggml_reshape_3d(c, projected, p, layers, total), w.proj_norm);
     auto inp = ggml_add(c, ggml_reshape_2d(c, projected, p * layers, total), ggml_scale(c, table, std::sqrt(float(p))));
+    Tensor tail = nullptr;
+    if (gpu) {
+        // Only layers before last_kv need every token. Gather the readout
+        // now so scale can write a compact prefix in the freed table slot.
+        tail = ggml_scale(c, row(inp), std::sqrt(0.5f));
+        ggml_build_forward_expand(graph, tail);
+        inp = ggml_view_2d(c, inp, w.last_kv * p, total, inp->nb[1], 0);
+    }
     inp = ggml_scale(c, inp, std::sqrt(0.5f));
     ggml_build_forward_expand(graph, inp);
 
@@ -87,7 +95,7 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         if (i == w.last_kv) {
             x = row(x);
             a = row(a);
-            inp = row(inp);
+            inp = tail ? tail : row(inp);
         }
         auto q = ggml_reshape_3d(c, mm(l.q, a), d, w.heads, n);
         q = heads_first(rotate(norm(q, l.q_norm), pos[cut]));
