@@ -2,6 +2,8 @@ name: Edge wheels
 
 on:
   workflow_dispatch:
+  push:
+    branches: [rkinas/307-edge-runtime]
 
 permissions:
   contents: read
