@@ -105,7 +105,7 @@ The answers look like this (example numbers):
 
 ## What is new in basal 3.0.6
 
-Released as 3.0.6 on [[DAY]]. Two compact basal-cortex 1.0 models: **`basal-cortex-1.0-max-compact`** (12B, a `7.49 GiB` checkpoint, 90.69% mean
+Released as 3.0.6 on 14 December 2026. Two compact basal-cortex 1.0 models: **`basal-cortex-1.0-max-compact`** (12B, a `7.49 GiB` checkpoint, 90.69% mean
 exact match on three development sets vs. 93.11% for Max) and **`basal-cortex-1.0-expert-compact`** (26B-A4B MoE with
 all 128 experts in 4 bits, a `13.70 GiB` checkpoint, 93.48% vs. 95.21% for Expert, and 2.17× the throughput of Expert
 on a mixed workload). Expert Compact needs basal-engine 3.0.6 or later; every other model is served as in 3.0.5. The

@@ -2,7 +2,7 @@
 
 basal 3.0.6 follows 3.0.5. It serves two new compact basal-cortex 1.0 models, whose 4-bit experts and long-input
 memory bounds need this release. Every other model, including `basal-cortex-1.0-ultra-compact`, is served as in 3.0.5.
-Released [[DAY]]. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-306) lists every change. To upgrade from 3.0.5:
+Released 14 December 2026. [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-306) lists every change. To upgrade from 3.0.5:
 `pip install -U "basal-engine[fp8]"`; nothing else is needed.
 
 ## Compact models: basal-cortex 1.0 Max Compact and Expert Compact
