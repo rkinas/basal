@@ -8,6 +8,7 @@ import argparse
 import ctypes as C
 import os
 import platform
+import re
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -200,6 +201,24 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
         desc = C.create_string_buffer(512)
         assert lib.basal_edge_info(model, *map(C.byref, dims), desc, len(desc)) == 0
         assert [x.value for x in dims] == [HIDDEN, LAYERS, VOCAB] and desc.value
+        if desc.value.startswith(b"CUDA"):
+            # Give an 8k request only the 1k plan plus rounding room.
+            # A recommendation must itself load, and one more token must
+            # require a larger CUDA bucket than the budget allows.
+            parts = re.findall(rb"(?:weights|arena|reserve)=(\d+)MiB", desc.value)
+            assert len(parts) == 3, desc.value
+            probe = Params(device.encode(), 1, sum(map(int, parts)) + 2, 1, 8192)
+            assert not lib.basal_edge_load(os.fsencode(path), C.byref(probe), err, len(err))
+            fit = re.search(rb"--edge-batch-tokens to (\d+)", err.value)
+            assert fit, err.value
+            probe.max_batch_tokens = int(fit[1])
+            assert 1024 <= probe.max_batch_tokens < 8192 and probe.max_batch_tokens % 256 == 0
+            smaller = lib.basal_edge_load(os.fsencode(path), C.byref(probe), err, len(err))
+            assert smaller, err.value
+            lib.basal_edge_free(smaller)
+            probe.max_batch_tokens += 1
+            assert not lib.basal_edge_load(os.fsencode(path), C.byref(probe), err, len(err))
+            assert fit[0] in err.value, err.value
         if packed_f16:
             assert b"AVX2_F16" in desc.value
         if device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "amx-bf16":

@@ -1,4 +1,6 @@
-# x86 CPU measurements
+# Edge runtime measurements
+
+## x86 CPU
 
 These tests forced each ggml CPU variant on a shared Linux host with an Intel Xeon Platinum 8460Y+. Laptop clock speeds, cache sizes and memory bandwidth will differ.
 
@@ -38,3 +40,25 @@ The runtime gate compares 2,052 decisions against FP32 on the same inputs. Each 
 ## Packing checks
 
 On eight cores, each CPU variant returned identical hidden rows when prompts ran alone, packed and in reversed order. The ggml tests covered nano F16 and Q8_0. The `avx2-f16` tests covered nano and mini F16. The six groups included short prompts, shared padded lengths, the 40/300 pair and the 480/512 packing boundary. Each ran with causal, two-way and mixed directions.
+
+## CUDA prefill
+
+One H100, CUDA 12.9 build, one host thread and a 6,144 MiB budget. Each timing is median milliseconds for one two-way prompt after two warmups and five timed calls. These measurements use the original mixed files, including the first tier 2 recipes. Each pair shows ggml's default MMQ path followed by forced cuBLAS. MMQ quantizes activations. cuBLAS dequantizes the matrix and uses FP16 activations on this host. Single-row readouts still use the standard vector kernels.
+
+| Model | 256 tokens | 1,024 tokens | 4,096 tokens | Peak MiB |
+| --- | ---: | ---: | ---: | ---: |
+| nano tier 1 | 12.94 → 10.85 | 53.04 → 40.92 | 230.97 → 204.79 | 3,279 → 3,279 |
+| nano tier 2 | 12.27 → 10.88 | 53.61 → 42.09 | 259.04 → 210.87 | 2,923 → 2,923 |
+| mini tier 1 | 19.31 → 17.64 | 70.78 → 60.84 | 334.98 → 294.70 | 6,017 → 6,063 |
+| mini tier 2 | 21.43 → 17.63 | 82.15 → 61.16 | 369.80 → 296.30 | 5,051 → 5,097 |
+
+The replay compares 2,052 public decisions with FP32. Every path agreed at a margin of at least 0.20 on all 1,890 nano and 1,883 mini decisions. Probability error is the mean of the largest absolute probability difference per decision. BF16 reference errors were 0.00440 and 0.00307 respectively. The last column gives the cuBLAS change in gold accuracy versus FP32 in percentage points, with the paired 95% interval over 2,045 labeled decisions in 445 groups.
+
+| Model | Matching decisions | Probability error | Gold change in pp (95% CI) |
+| --- | ---: | ---: | ---: |
+| nano tier 1 | 2,036 → 2,037 | 0.00996 → 0.00781 | 0.000 (−0.384, +0.346) |
+| nano tier 2 | 2,029 → 2,036 | 0.01231 → 0.01033 | −0.244 (−0.624, +0.146) |
+| mini tier 1 | 2,045 → 2,044 | 0.00643 → 0.00517 | −0.244 (−0.501, 0.000) |
+| mini tier 2 | 2,037 → 2,042 | 0.00776 → 0.00673 | −0.147 (−0.444, +0.145) |
+
+Both original tier 2 files still exceed twice the BF16 probability error. Peak device usage was sampled with `nvidia-smi` every 50 ms through the 4,352-token CUDA bucket. A separate 4,352-token causal run confirmed 6,063 MiB for mini tier 1 with cuBLAS. Its 6,139 MiB plan includes 928 MiB for the CUDA context and workspace. On a 6 GiB device, display memory alone can prevent this plan from fitting. The speed comparison remains unmeasured on consumer Turing, Ampere and Ada GPUs. MMQ may win there.

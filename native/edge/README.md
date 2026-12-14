@@ -38,6 +38,8 @@ python -I native/edge/tests/check_wheel.py --cuda
 
 The check verifies plugin placement, CPU execution and resolution of CUDA 12 libraries from the installed NVIDIA packages with the library search path cleared. It runs without a GPU. To exercise CUDA on a GPU host, set `BASAL_EDGE_DEVICE=cuda` for the benchmark.
 
+CUDA builds default to `GGML_CUDA_FORCE_CUBLAS=ON`. Quantized prefill uses dequantized weights and half-precision activations on the tested H100. Single-row readouts can still use ggml's MMVQ kernels. To test MMQ instead, configure a fresh build with `-DGGML_CUDA_FORCE_CUBLAS=OFF -DGGML_CUDA_FORCE_MMQ=ON`. For the CUDA wheel pass `-Ccmake.define.GGML_CUDA_FORCE_CUBLAS=OFF -Ccmake.define.GGML_CUDA_FORCE_MMQ=ON` to `pip wheel`. See [CUDA measurements](BENCHMARKS.md#cuda-prefill) for the accuracy and speed tradeoff.
+
 ## Build and stage
 
 Use CMake 3.24+, a C++17 compiler and a fresh build directory per target. Run from the repository root. Add the target flags below to the configure command.
@@ -83,7 +85,9 @@ On x86_64 CPUs with AVX2, FMA and F16C, set `BASAL_EDGE_PREFILL=avx2-f16` to pac
 
 Packing adds two bytes per packed weight alongside the file mapping. Linux can reclaim the original file-backed pages. Short prompts can bring them back into memory. For a smaller file, use Q8_0 with the default `ggml` mode.
 
-Token, per-layer and head tables stay memory-mapped on the host for both values of `host_tables`. Only gathered rows transfer. GPU load checks transformer weights, the graph arena at the largest supported prompt within capacity, and a reserve of 896 MiB for CUDA or 384 MiB otherwise. The limit is the smaller of reported free memory and a nonzero `gpu_budget_mb` in MiB. An oversized plan fails at load. The driver can allocate additional memory outside the plan. Larger capacities can increase the plan. On an H100 at capacity 4,096, nano F16 and mini Q8_0 fit a 6,144 MiB budget. Mini F16 exceeded 8,192 MiB.
+Token, per-layer and head tables stay memory-mapped on the host for both values of `host_tables`. Only gathered rows transfer. GPU load checks transformer weights, the graph arena at the largest supported prompt within capacity, and a reserve for the driver and kernel workspace. CUDA reserves at least 896 MiB, increasing this to 768 MiB plus the largest prefill conversion workspace rounded up to 16 MiB when needed. Other GPU backends reserve 384 MiB. Driver allocations can vary.
+
+The limit is the smaller of reported free memory and a nonzero `gpu_budget_mb` in MiB. Mini tier 1 on an H100 planned 6,098 MiB at 4,096 tokens and 6,139 MiB at 4,352 tokens. A display or another process can leave too little free memory on a 6 GiB card. If the requested graph exceeds the budget, load reports the largest context that fits. Lower `--edge-batch-tokens` to the suggested value or use a smaller file such as mini tier 2. At 6,000 MiB the mini tier 1 limit was 3,328 tokens.
 
 ## Check and measure
 

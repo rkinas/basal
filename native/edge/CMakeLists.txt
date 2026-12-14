@@ -21,6 +21,13 @@ option(GGML_OPENMP "Use OpenMP instead of ggml's thread pool" OFF)
 option(GGML_BLAS "Build ggml BLAS" OFF)
 option(GGML_METAL "Include Metal" OFF)
 option(GGML_NATIVE "Build for this CPU" OFF)
+# Preserve half-precision activations during quantized prefill. The pinned
+# MMQ kernels quantize them a second time. Allow an explicit MMQ build.
+if(NOT GGML_CUDA_FORCE_MMQ)
+    option(GGML_CUDA_FORCE_CUBLAS "Use cuBLAS for CUDA prefill" ON)
+elseif(GGML_CUDA_FORCE_CUBLAS)
+    message(FATAL_ERROR "Select only one of GGML_CUDA_FORCE_CUBLAS and GGML_CUDA_FORCE_MMQ")
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$")
     option(GGML_LLAMAFILE "Use tiled x86 CPU matmuls during prefill" ON)
 endif()

@@ -9,6 +9,29 @@
 
 namespace {
 constexpr size_t mib = 1024 * 1024;
+constexpr size_t cuda_floor = 896 * mib;
+constexpr size_t gpu_reserve = 384 * mib;
+
+// ggml's CUDA pool lives outside the graph allocator. The pinned cuBLAS
+// prefill converts a matrix, its activations and its output to half. These
+// temporaries overlap within a matmul and are reused by the next one.
+size_t cuda_reserve(ggml_cgraph *graph) {
+    size_t peak = 0;
+    for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+        auto node = ggml_graph_node(graph, i);
+        if (node->op != GGML_OP_MUL_MAT || node->src[1]->ne[1] == 1) continue;
+        auto a = node->src[0];
+        if (a->op != GGML_OP_NONE) continue; // attention scores, not a weight
+        size_t weights = size_t(ggml_nelements(a));
+        size_t x = size_t(ggml_nelements(node->src[1]));
+        size_t y = size_t(ggml_nelements(node));
+        size_t half = 2 * (x + y + (a->type == GGML_TYPE_F16 ? 0 : weights));
+        peak = std::max({peak, half, 4 * weights});
+    }
+    // Include the CUDA context and handle. Round up for allocator alignment.
+    constexpr size_t step = 16 * mib;
+    return std::max(cuda_floor, 768 * mib + ((peak + step - 1) / step) * step);
+}
 
 void message(char *buf, size_t len, const char *text) {
     if (buf && len) std::snprintf(buf, len, "%s", text);
@@ -74,11 +97,9 @@ struct basal_edge_model {
             if (p.gpu_budget_mb) limit = std::min(limit, size_t(p.gpu_budget_mb) * mib);
         }
         cuda = gpu && std::string(ggml_backend_name(backend)).find("CUDA") == 0;
-        // CUDA 12.9 on H100 used about 800 MiB outside the ggml arena
-        // and weights. Leave space for the context and kernel workspace
-        // before attempting a large weight allocation.
-        const size_t margin = (cuda ? 896 : 384) * mib;
-        if (gpu && limit <= margin) throw std::runtime_error("GPU budget too small for device overhead");
+        size_t margin = cuda ? cuda_floor : gpu_reserve;
+        if (gpu && limit <= margin)
+            throw std::runtime_error("GPU budget too small for device overhead (largest context is 0 tokens)");
         w.place(gpu.get(), pool, limit - margin);
         std::ostringstream s;
         s << ggml_backend_name(backend);
@@ -89,10 +110,33 @@ struct basal_edge_model {
             edge::Graph worst(w, gpu.get(), t, 1);
             size_t scratch = 0;
             ggml_gallocr_reserve_n_size(alloc.get(), worst.graph, nullptr, nullptr, &scratch);
+            if (cuda) margin = cuda_reserve(worst.graph);
             size_t required = w.device_bytes + scratch + margin;
-            if (required > limit)
-                throw std::runtime_error("GPU plan needs " + std::to_string((required + mib - 1) / mib) +
-                                         " MiB, available budget " + std::to_string(limit / mib) + " MiB");
+            if (required > limit) {
+                // CUDA flash dispatch can change at bucket boundaries.
+                // Check smaller buckets from the top. On backends with
+                // unpadded capacity, bisect the token range instead.
+                int fit = 0, upper = t;
+                while (upper - fit > (cuda ? 256 : 1)) {
+                    int n = cuda ? upper - 256 : (upper + fit) / 2;
+                    edge::Graph probe(w, gpu.get(), n, 1);
+                    size_t bytes = 0;
+                    ggml_gallocr_reserve_n_size(alloc.get(), probe.graph, nullptr, nullptr, &bytes);
+                    if (w.device_bytes + bytes + (cuda ? cuda_reserve(probe.graph) : gpu_reserve) <= limit) {
+                        fit = n;
+                        if (cuda) break;
+                    } else {
+                        upper = n;
+                    }
+                }
+                std::ostringstream error;
+                error << "GPU plan needs " << (required + mib - 1) / mib << " MiB, available budget "
+                      << limit / mib << " MiB. The largest context is " << fit << " tokens. ";
+                if (fit) error << "Lower --edge-batch-tokens to " << fit << " or use ";
+                else error << "Use ";
+                error << (w.hidden == 2560 ? "a smaller GGUF such as mini-tier2" : "a smaller GGUF");
+                throw std::runtime_error(error.str());
+            }
             if (!ggml_gallocr_reserve(alloc.get(), worst.graph))
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
             s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib

@@ -157,8 +157,9 @@ def main():
         parser.error("--eager requires a local model directory and CPU only")
     if min(args.threads, args.reps, *args.batch_sizes) < 1 or args.warmup < 0 or args.gpu_budget_mb < 0:
         parser.error("threads, reps and batch sizes must be positive, warmup and GPU budget non-negative")
-    if min(args.lengths) < 1 or max(args.lengths) > min(args.max_batch_tokens, 4096):
-        parser.error("lengths must be in [1, 4096] and fit --max-batch-tokens")
+    limit = 8192 if args.one_way else 4096
+    if min(args.lengths) < 1 or max(args.lengths) > min(args.max_batch_tokens, limit):
+        parser.error(f"lengths must be in [1, {limit}] and fit --max-batch-tokens")
     with (eager if args.eager else native)(args) as (desc, vocab, prepare):
         for length in args.lengths:
             for batch in args.batch_sizes:

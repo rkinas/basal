@@ -240,7 +240,9 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
         if (!temp) throw std::bad_alloc();
         for (auto t : group) ggml_dup_tensor(temp.get(), t);
         auto bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(temp.get(), type);
-        if (gpu && bytes > limit) throw std::runtime_error("GPU budget too small for transformer weights");
+        if (gpu && bytes > limit)
+            throw std::runtime_error("GPU budget too small for transformer weights (largest context is 0 tokens). "
+                                     "Use a smaller GGUF");
         auto buf = ggml_backend_alloc_ctx_tensors_from_buft(temp.get(), type);
         if (!buf) throw std::runtime_error("cannot allocate transformer weights");
         buffers.emplace_back(buf);
