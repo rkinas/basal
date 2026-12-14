@@ -182,3 +182,53 @@ def test_per_gguf_prefix_calibration_and_digest_validation(tmp_path):
     assert S.foreign_calibration(cal_g1, "Remek/basal-omni-2.0-nano", md, kind="edge", content=d1, had_thresholds=True) is None
     bad = S.foreign_calibration(cal_g1, "Remek/basal-omni-2.0-nano", md, kind="edge", content=d2, had_thresholds=True)
     assert bad is not None and "other model files" in bad
+
+
+def test_per_gguf_snapshot_symlink_uses_link_name_not_blob(tmp_path):
+    """When --gguf is an HF cache snapshot symlink to a content-addressed blob, the stem must come from the
+    symlink filename, never from the resolved blob hash."""
+    import json
+
+    md = tmp_path / "model"
+    blobs = tmp_path / "hf" / "blobs"
+    snap = tmp_path / "hf" / "snapshots" / "0123456789abcdef"
+    md.mkdir()
+    blobs.mkdir(parents=True)
+    snap.mkdir(parents=True)
+    blob = blobs / ("a" * 64)
+    blob.write_bytes(b"GGUF-blob-payload")
+    link = snap / "basal-omni-2.0-nano-edge-Q8.gguf"
+    link.symlink_to(blob)
+
+    cal_path = md / "CALIBRATION.edge.basal-omni-2.0-nano-edge-Q8.json"
+    cal_path.write_text(json.dumps({"engine": "edge", "temperature_per_prim": {"choice": 1.11}}), encoding="utf-8")
+    (md / f"CALIBRATION.edge.{blob.stem}.json").write_text(
+        json.dumps({"engine": "edge", "temperature_per_prim": {"choice": 9.99}}), encoding="utf-8"
+    )
+
+    assert S._gguf_stem(link) == "basal-omni-2.0-nano-edge-Q8"
+    assert S.calibration_file(md, "edge", gguf=link) == cal_path
+    # Sidecar in the snapshot directory beside the symlink also resolves by link name.
+    snap_cal = snap / "CALIBRATION.edge.basal-omni-2.0-nano-edge-Q8.json"
+    snap_cal.write_text(json.dumps({"engine": "edge", "temperature_per_prim": {"choice": 1.12}}), encoding="utf-8")
+    assert S.calibration_file(md, "edge", gguf=link) == snap_cal
+
+
+def test_per_gguf_alone_in_directory_finds_calibration_in_model_dir(tmp_path):
+    """A GGUF downloaded on its own into a directory with no calibration files resolves its
+    CALIBRATION.edge.<stem>.json from the model directory."""
+    import json
+
+    md = tmp_path / "model"
+    solo = tmp_path / "downloads"
+    md.mkdir()
+    solo.mkdir()
+    gguf = solo / "basal-omni-2.0-nano-edge-Q6.gguf"
+    gguf.write_bytes(b"GGUF-solo-file")
+    expected = md / "CALIBRATION.edge.basal-omni-2.0-nano-edge-Q6.json"
+    expected.write_text(json.dumps({"engine": "edge", "temperature_per_prim": {"choice": 1.15}}), encoding="utf-8")
+    (md / "CALIBRATION.json").write_text(json.dumps({"temperature_per_prim": {"choice": 1.0}}), encoding="utf-8")
+
+    assert S.calibration_file(md, "edge", gguf=gguf) == expected
+    data, found, why = S.load_calibration(md, "edge", None, None, 1, gguf=gguf)
+    assert found == expected and why is None and data["temperature_per_prim"]["choice"] == 1.15
