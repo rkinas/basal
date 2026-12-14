@@ -18,6 +18,26 @@ constexpr size_t cuda_floor = 896 * mib;
 constexpr size_t gpu_reserve = 384 * mib;
 constexpr int cuda_tile = 256;
 
+// ggml probes Vulkan during backend registration, even on a CPU-first load.
+// The disable switch is presence-based. An existing "0" also disables it.
+const char *configure_vulkan_integer_dot() {
+#if defined(GGML_USE_VULKAN) || defined(GGML_BACKEND_DL)
+    constexpr auto key = "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT";
+    if (std::getenv(key)) return "off";
+    const char *opt = std::getenv("BASAL_EDGE_VULKAN_INTEGER_DOT");
+    if (opt && std::string_view(opt) == "1") return "allowed";
+#ifdef _WIN32
+    const int status = _putenv_s(key, "1");
+#else
+    const int status = setenv(key, "1", 0);
+#endif
+    if (status != 0) throw std::runtime_error("cannot set GGML_VK_DISABLE_INTEGER_DOT_PRODUCT");
+    return "off";
+#else
+    return nullptr;
+#endif
+}
+
 int cuda_batch_limit() {
     const char *env = std::getenv("BASAL_EDGE_CUDA_BATCH");
     const std::string_view value = env ? env : "";
@@ -105,6 +125,8 @@ struct basal_edge_model {
             p.host_tables < 0 || p.host_tables > 1)
             throw std::invalid_argument("invalid edge parameters");
         capacity = p.max_batch_tokens ? p.max_batch_tokens : edge::max_prompt;
+        // C++ serializes first use. Freeze the policy before loading any plugins.
+        static const char *const vk_dot = configure_vulkan_integer_dot();
         edge::load_backends();
         gpu = select_gpu(p.device ? p.device : "auto");
         if (!gpu) {
@@ -167,6 +189,8 @@ struct basal_edge_model {
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
             s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib
               << "MiB reserve=" << margin / mib << "MiB";
+            if (vk_dot && std::string_view(ggml_backend_name(backend)).find("Vulkan") == 0)
+                s << " vk_integer_dot_policy=" << vk_dot;
             if (cuda) {
                 auto start = std::chrono::steady_clock::now();
                 auto reason = configure_cuda_batch(scratch, margin);

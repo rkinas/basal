@@ -208,6 +208,13 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
         desc = C.create_string_buffer(512)
         assert lib.basal_edge_info(model, *map(C.byref, dims), desc, len(desc)) == 0
         assert [x.value for x in dims] == [HIDDEN, LAYERS, VOCAB] and desc.value
+        if desc.value.startswith(b"Vulkan"):
+            allow = (os.getenv("BASAL_EDGE_VULKAN_INTEGER_DOT") == "1" and
+                     "GGML_VK_DISABLE_INTEGER_DOT_PRODUCT" not in os.environ)
+            policy = b"allowed" if allow else b"off"
+            assert b"vk_integer_dot_policy=" + policy in desc.value.split(), desc.value
+        else:
+            assert b"vk_integer_dot_policy=" not in desc.value
         if desc.value.startswith(b"CUDA"):
             assert b"cuda_rows=" in desc.value and b"cuda_check_ms=" in desc.value
             if os.environ.get("BASAL_EDGE_CUDA_BATCH") == "1":
