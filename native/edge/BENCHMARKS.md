@@ -75,3 +75,31 @@ On the same H100, a 256-column prefill can fit four 64-token prompts or two 128-
 With eight decisions per call, the full public replay matched the standalone hidden rows bit for bit in both ascending and descending length order on each of the four mixed files. Peak device memory was 6,065 MiB. The 2,000 typed-decision records were all at least 167 tokens long. Only 13 of the 2,052 individual prefill calls were saved in ascending order, all among the bundled examples.
 
 The startup probe took 333 ms for nano tier 2 and 428 ms for mini tier 1 on the first load in a fresh process. Warm medians over three reloads were 134 and 218 ms respectively. A negative control that packed mini's per-layer embedding projection changed outputs past column 128. The probe disabled packing, and both input orders then matched standalone execution exactly.
+
+### HTTP throughput
+
+The default enables guarded packing of up to four prompts within one 256-token tile. `BASAL_EDGE_CUDA_BATCH=1` runs each prompt alone. Both configurations use the same cuBLAS build. The tables report **decisions per second at 4 / 16 concurrent clients** on one H100 with one engine thread, one option order and calibration disabled. Each pair is a single timed pass at each client count. All timed requests succeeded. The tier 2 files use the original recipes.
+
+Short requests benefited from packing. Each pass below sent 88 single-decision requests drawn from the 44 bundled examples, with one host core.
+
+| Model | Alone | Default |
+| --- | ---: | ---: |
+| nano tier 1 | 80.41 / 76.94 | 85.64 / 84.54 |
+| nano tier 2 | 81.40 / 77.75 | 86.61 / 82.09 |
+| mini tier 1 | 52.27 / 44.40 | 57.75 / 61.69 |
+| mini tier 2 | 52.17 / 52.01 | 57.67 / 61.43 |
+
+The second workload used four host cores and the public `LocalLLaMA/typed-decisions` test split at revision `1d1b0308`. Each pass sent the same 400 requests in seed-0 order after warmup. Each request contained five decisions, for 2,000 decisions and 691,110 input tokens. No pair fit one 256-token tile. The last column gives the highest device memory sample across both client counts for the default or table-offload run.
+
+| Model | Alone | Default | Wider experiment | Table offload | Peak MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nano tier 1 | 71.05 / 72.17 | 70.98 / 71.97 | 71.08 / 72.07 | — | 3,191 |
+| nano tier 2 | 70.27 / 70.99 | 70.43 / 71.14 | 70.67 / 71.66 | — | 2,835 |
+| nano engine | — | — | — | 146.66 / 161.00 | 6,059 |
+| mini tier 1 | 43.04 / 43.52 | 43.19 / 43.65 | 40.24 / 40.92 | — | 5,935 |
+| mini tier 2 | 42.64 / 43.14 | 43.13 / 43.47 | 39.77 / 40.53 | — | 4,969 |
+| mini engine | — | — | — | 32.26 / 32.25 | 5,831 |
+
+The engine comparison used `--table-offload auto` at revision `31da0039`, with math attention, `fast-nocompile` on nano and `int8` (W8A16, CPU weight loading) on mini. Both runs confirmed host-resident tables. The 6,144 MiB cap applied to the Edge memory plan or the PyTorch allocator. Device usage was sampled every 50 ms.
+
+We rejected wider grouping. The experiment packed three or four prompts into two or three tiles of their original width, keeping attention and per-layer embedding projections separate. The startup check allowed 256- and 512-token tiles on mini and only 256 on nano. Both orders of the full replay were bitwise exact with that check enabled and peaked at 6,065 MiB. On typed requests, nano throughput changed by less than 1% and mini throughput fell by 6–7% versus running alone.
