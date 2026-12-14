@@ -4,11 +4,15 @@
 E4B) from GGUF files on CPUs, Apple Silicon, Vulkan GPUs, and 6–8 GB NVIDIA GPUs through a native ggml runtime. On
 6–8 GB NVIDIA GPUs you can also run the PyTorch CUDA engine directly with `--table-offload`.
 
+File names below (`nano-tier1.gguf`, `mini-tier2.gguf`, etc.) are placeholders; final repository and file names have
+not been chosen yet.
+
 ## What edge is
 
 Stock `llama.cpp` (`--mode gguf`) reads prompts one way (causally). Two-way Gemma 4 models were trained so global
 attention layers read the whole prompt in both directions — letting the state see the question and options — while
-sliding-window layers stay causal. Running those models one way drops accuracy by ~3 percentage points ([below](#the-four-tiers-and-two-way-gain)).
+sliding-window layers stay causal. Running those models one way drops accuracy by ~3 percentage points
+([below](#two-way-vs-one-way-gain)).
 
 The native `--mode edge` runtime is built specifically for decision scoring:
 
@@ -23,13 +27,13 @@ The native `--mode edge` runtime is built specifically for decision scoring:
 
 ## Which file, which path
 
-| Hardware | Recommended path | Recommended file | Measured speed and memory |
+| Hardware | Recommended path | Recommended file | Verified speed and memory |
 |---|---|---|---|
-| Intel / AMD laptop (AVX2) | `--mode edge --edge-device cpu` (`BASAL_EDGE_PREFILL=ggml`, default) | `nano-tier2` (low RAM) or `nano-tier1` | 8 cores of an Intel Xeon Platinum 8460Y+ forced to AVX2, 256 tokens: `nano` Q8_0 `705 ms` (`2,894 MiB` RSS), `nano-tier1` `767 ms`; `nano-f16` with `BASAL_EDGE_PREFILL=avx2-f16` `641 ms` (`4,621 MiB` RSS). |
-| Intel server (AMX-BF16) | `--mode edge --edge-device cpu` with `BASAL_EDGE_PREFILL=amx-bf16` | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Intel Xeon Platinum 8460Y+, 8 physical cores, 256 tokens: `nano-tier1` `151 ms` (`2,706 MiB` RSS), `nano-tier2` `130 ms` (`2,229 MiB` RSS), `mini-tier1` `340 ms` (`6,517 MiB` RSS), `mini-tier2` `342 ms` (`5,687 MiB` RSS). |
-| Mac (Apple Silicon) | `--mode edge --edge-device metal` (`auto` selects Metal on macOS arm64) | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Apple M4 Pro 24 GiB, 256 tokens, batch 1: `nano-tier1` `59.8 ms` (`4,263 MiB` RSS), `nano-tier2` `59.8 ms` (`3,553 MiB` RSS), `mini-tier1` `200.9 ms` (`9,324 MiB` RSS), `mini-tier2` `200.6 ms` (`7,400 MiB` RSS). On Mac CPU (`--edge-device cpu`), use `Q8_0` / `tier1` / `tier2`, not `F16`. |
+| Intel / AMD laptop (AVX2) | `--mode edge --edge-device cpu` with `BASAL_EDGE_PREFILL=avx2-f16` for F16, or default (`ggml`) for quantized files | `nano` F16 (exact, fastest); `nano-tier2` / `nano-tier1` when RAM is tight | Intel Xeon Platinum 8460Y+ forced to AVX2, 8 physical cores, 256 tokens: `nano` F16 (`avx2-f16`) `641 ms`, `4.6 GiB` RSS (`2,052/2,052` vs fp32); `nano` Q8_0 (`ggml`) `705 ms`, `2.8 GiB` RSS. |
+| Intel server (AMX-BF16) | `--mode edge --edge-device cpu` (`BASAL_EDGE_PREFILL=auto`) | `nano` F16 or `mini` F16 (`auto` selects AMX-BF16); `tier1` / `tier2` with default (`auto` -> `ggml`) only when RAM is tight | Intel Xeon Platinum 8460Y+, 8 physical cores, 256 tokens: `nano` F16 `133 ms` (`2,050/2,052` vs fp32), `mini` F16 `346 ms` (`2,049/2,052` vs fp32); 44 bundled examples (best of 3): `7.98 dec/s` vs eager BF16 `5.44 dec/s`. |
+| Mac (Apple Silicon) | `--mode edge --edge-device metal` (`auto` selects Metal on macOS arm64) | `nano` F16 (`2,051/2,052` vs fp32) or `tier1` / `tier2`; on Mac CPU (`--edge-device cpu`), use `Q8_0` / `tier1` / `tier2`, not F16 | Native Metal parity verified on Apple Silicon (`nano` F16: `2,051/2,052` vs fp32). |
 | NVIDIA 6–8 GB GPU (PyTorch engine) | `nano`: `--mode fast-nocompile` or `--mode fast` with `--table-offload auto`<br>`mini`: `--mode int8 --table-offload auto` (1×128 row-block W8A16 int8, BF16 activations) | Standard safetensors checkpoint (no GGUF needed) | NVIDIA H100 80 GB capped via `set_per_process_memory_fraction` (`n=2,052` incl. 4k two-way): `nano` bf16 `fast-nocompile` @ `6.0 GiB` cap: `5.49 GiB` peak reserved, `11.4 ms` p50, `149.1 dec/s`; `mini` W8A16 `int8` @ `6.0 GiB` cap: `5.91 GiB` peak reserved (`24.7 ms` p50), @ `8.0 GiB` cap: `6.15 GiB` peak reserved (`24.7 ms` p50, `51.4 dec/s`). |
-| NVIDIA 6–8 GB GPU (native edge) | `--mode edge --edge-device cuda` with `basal-edge-cuda` and `--edge-gpu-mb` | `nano-tier1` / `nano-f16` or `mini-tier1` / `mini-tier2` / `mini` Q8_0 | NVIDIA H100 80 GB at 4,096-token capacity: `nano` F16 and `mini` Q8_0 fit a `6,144 MiB` `--edge-gpu-mb` budget; `mini` F16 exceeds `8,192 MiB`. |
+| NVIDIA 6–8 GB GPU (native edge) | `--mode edge --edge-device cuda` with `basal-edge-cuda` and `--edge-gpu-mb` | **6 GB**: `nano` F16 / Q8_0 / `tier1` / `tier2`, `mini` Q8_0 / `mini-tier2`<br>**8 GB**: adds `mini-tier1` (plans `~6,234 MiB` at 4k)<br>**11 GB+**: `mini` F16 | NVIDIA H100 80 GB under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tokens): `nano` F16 `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`); `nano` Q8_0 `10.0 / 38.1 / 182.2 ms` (peak `2,993 MiB`); `mini` Q8_0 `18.2 / 58.8 / 290.9 ms` (peak `5,431 MiB`). |
 | Vulkan GPU (Linux / Windows) | `--mode edge --edge-device vulkan` (`auto` selects Vulkan when built and present) | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Uses host-mapped tables and caps device memory with `--edge-gpu-mb`. |
 
 Laptop clock speeds, cache sizes, and memory bandwidth will differ from the Xeon Platinum 8460Y+ AVX2 rows above.
@@ -63,7 +67,7 @@ The wheel ships native libraries only — no model weights. Keep the model folde
 ```bash
 basal-serve --mode edge \
   --model ./basal-omni-2.0-nano \
-  --gguf ./nano-tier1.gguf \
+  --gguf ./nano-f16.gguf \
   --edge-device auto \
   --edge-threads 0 \
   --edge-gpu-mb 0 \
@@ -76,7 +80,8 @@ Flags of `--mode edge`:
 - `--gguf <file.gguf>`: GGUF weight file (required).
 - `--edge-device auto|cpu|vulkan|cuda|metal`: where the native forward runs (`auto` selects an available GPU backend
   built into the wheel, else `cpu`).
-- `--edge-threads N`: CPU worker threads (`0`, default, uses physical cores and prefers one NUMA node on Linux).
+- `--edge-threads N`: CPU worker threads (`0`, default, uses physical cores and, on Linux, honors process cpuset
+  affinity and prefers one NUMA node).
 - `--edge-gpu-mb N`: GPU memory budget in MiB (`0`, default, uncapped). Start-up checks transformer weights, the graph
   arena at the largest supported prompt, and a driver reserve (`896 MiB` on CUDA, `384 MiB` otherwise) against the
   smaller of free VRAM and `--edge-gpu-mb`, refusing start-up if the plan does not fit.
@@ -88,21 +93,20 @@ Set `BASAL_EDGE_PREFILL` before start-up to control CPU prefill kernels:
 
 - `auto` *(default)*: on Linux x86_64, selects `amx-bf16` when the AMX backend is active, the OS grants tile
   permission, and every transformer matrix (including per-layer projections and readout layers, excluding host-mapped
-  token/PLE/head tables) is F16 or BF16. All other configurations use `ggml`.
-- `amx-bf16`: forces AMX BF16 prefill on supported CPUs, including mixed `tier1` and `tier2` GGUF files. Aligned F16,
-  BF16, and Q8_0 prefill matrices are packed into BF16 panels at load with fp32 accumulation; Q5_K/Q6_K weights, short
-  prompts, and readout rows stay on `ggml`. Consecutive prompts of matching padded length (32–480 tokens) share
-  projection and MLP matrix multiplies automatically.
+  token/PLE/head tables) is F16 or BF16. All other configurations — including the quantized tiers — use `ggml`.
 - `avx2-f16`: on x86_64 CPUs with AVX2, FMA, and F16C, packs F16 prefill matrices into 16-output tiles (6-token tiles,
   fp32 activations and accumulation). Prompts under 32 tokens and readout layers stay on `ggml`. Rejects non-F16
-  prefill weights (use `ggml` for Q8_0 and mixed tiers).
+  prefill weights (use default `ggml` for Q8_0 and mixed tiers).
+- `amx-bf16`: forces AMX BF16 prefill on supported CPUs. Leave `BASAL_EDGE_PREFILL=auto` for the quantized tiers:
+  forcing `amx-bf16` on mixed files expands `Q8_0` weights into BF16 panels (doubling their memory), and ggml AMX
+  weight buffers force prompts to run one at a time.
 - `ggml`: forces ggml's own CPU kernels (x86_64 wheels build with tiled llamafile matmul enabled).
 
-Example on an Intel AMX server with a mixed tier file:
+Example on an AVX2 laptop with the exact F16 file:
 
 ```bash
-BASAL_EDGE_PREFILL=amx-bf16 basal-serve --mode edge \
-  --model ./basal-omni-2.0-mini --gguf ./mini-tier2.gguf --edge-device cpu
+BASAL_EDGE_PREFILL=avx2-f16 basal-serve --mode edge \
+  --model ./basal-omni-2.0-nano --gguf ./nano-f16.gguf --edge-device cpu
 ```
 
 ### Serving 6–8 GB NVIDIA GPUs with `--table-offload`
@@ -135,18 +139,33 @@ BASAL_DEVICE=cpu BASAL_EDGE_DEVICE=cpu BASAL_EDGE_THREADS=8 \
 
 `basal-bench` honors `BASAL_EDGE_DEVICE` (`auto`, `cpu`, `vulkan`, `cuda`, `metal`) and `BASAL_EDGE_THREADS`.
 
+## Exact files (F16) on the native runtime
+
+Full 2,052-decision public parity replay of the F16 GGUF files against the PyTorch FP32 reference (for comparison, the
+released PyTorch BF16 engine matches FP32 on `99.71%` (`2,046/2,052`) of `nano` decisions and `99.81%` (`2,048/2,052`)
+of `mini` decisions):
+
+| Backend / ISA | Hardware | `nano` F16 vs FP32 | `mini` F16 vs FP32 |
+|---|---|---|---|
+| AVX2 / AVX-VNNI (`ggml` and `avx2-f16`) | Intel Xeon Platinum 8460Y+, 16 physical cores | `2,052/2,052` (mean `\|dp\|` `0.00014`) | — |
+| AMX-BF16 (`auto`) | Intel Xeon Platinum 8460Y+ | `2,050/2,052` | `2,049/2,052` |
+| Metal | Apple Silicon | `2,051/2,052` | — |
+| CUDA | NVIDIA H100 80 GB | `2,050/2,052` | `2,050/2,052` |
+| PyTorch BF16 *(reference)* | NVIDIA H100 80 GB | `2,046/2,052` (`99.71%`) | `2,048/2,052` (`99.81%`) |
+
 ## The four tiers and two-way gain
 
-All four tiers are built from the F16 GGUF using a two-way importance matrix calibrated on 460 non-test prompts
-([`tools/edge/imatrix_twoway.py`](../tools/edge/imatrix_twoway.py)) and per-tier recipes in
+All four quantized tiers are built from the F16 GGUF using a two-way importance matrix calibrated on 460 non-test
+prompts ([`tools/edge/imatrix_twoway.py`](../tools/edge/imatrix_twoway.py)) and per-tier recipes in
 [`tools/edge/recipes/`](../tools/edge/recipes/). The PLE lookup table compresses to `IQ4_XS` with negligible quality
 loss (`-1.16 GiB` on nano, `-1.39 GiB` on mini), while KV-producing layers and sensitive attention projections stay at
 `Q8_0` or `F16`.
 
-Verified on an NVIDIA H100 80 GB (`fp32`, batch size 1) over all 2,052 public parity decisions (44 bundled examples,
-2,000 `LocalLLaMA/typed-decisions` test decisions, and 8 long-context / multi-option synthetic prompts; `n=2,045` gold):
+Verified in PyTorch (`fp32`, batch size 1, NVIDIA H100 80 GB) by dequantizing the real GGUF files over all 2,052 public
+parity decisions (44 bundled examples, 2,000 `LocalLLaMA/typed-decisions` test decisions, and 8 long-context /
+multi-option synthetic prompts; `n=2,045` gold):
 
-| Tier | Disk | Resident blocks | Recipe summary | vs BF16: top / margin >= 0.20 / mean \|dp\| / acc delta | vs FP32: top / margin >= 0.20 / mean \|dp\| / cos |
+| Tier *(placeholder name)* | Disk | Resident blocks | Recipe summary | vs BF16: top / margin >= 0.20 / mean \|dp\| / acc delta | vs FP32: top / margin >= 0.20 / mean \|dp\| / cos |
 |---|---:|---:|---|---|---|
 | `nano-tier1` | `3.57 GiB` | `2.00 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{k,v,o}` `F16` | `99.37%` / **100.00%** / `0.00818` / `+0.10 pt` | `99.46%` / **100.00%** / `0.00704` / `0.99980` |
 | `nano-tier2` | `3.13 GiB` | `1.65 GiB` | `nano-tier1` + `tok` `Q6_K` + `blk.15..34` FFN `Q5_K`/`Q6_K` | `99.27%` / **100.00%** / `0.01081` / `-0.10 pt` | `99.17%` / **100.00%** / `0.00969` / `0.99945` |
@@ -154,10 +173,12 @@ Verified on an NVIDIA H100 80 GB (`fp32`, batch size 1) over all 2,052 public pa
 | `mini-tier2` | `5.60 GiB` | `3.53 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{k,v}` `F16`, `blk.24..41` FFN `Q5_K` | `99.56%` / **100.00%** / `0.00701` / `+0.20 pt` | `99.46%` / **100.00%** / `0.00621` / `0.99894` |
 
 Every tier hits **100.00%** top-choice agreement at margin >= 0.20 against both BF16 and FP32, with gold accuracy
-within the paired 95% CI of BF16 on every slice. On native runs of all four tiers (Intel Xeon Platinum 8460Y+ on
-AMX-BF16 and AVX-512 VNNI; Apple M4 Pro on Metal), all 44 bundled decisions matched both FP32 and BF16 top choices
-(44/44), with Metal bundled probability errors (`0.00659` / `0.00800` / `0.00120` / `0.00141`) matching the table
-above.
+within the paired 95% CI of BF16 on every slice.
+
+On the native runtime (44 bundled examples, one option order, 8 threads, Intel Xeon Platinum 8460Y+ across AVX2,
+AVX-512 VNNI, and the default path on AMX hardware), all four tiers matched **44/44** FP32 top choices, with mean
+`|dp|` vs FP32 of `0.0067–0.0076` (`nano-tier1`), `0.0079–0.0096` (`nano-tier2`), `0.0012–0.0023` (`mini-tier1`), and
+`0.0016–0.0030` (`mini-tier2`). Larger native replays on the four tiers are still running.
 
 ### Two-way vs one-way gain
 
@@ -170,19 +191,22 @@ public gold set (NVIDIA H100 80 GB, FP32):
   answers and shifts probabilities by `0.1554` mean `|dp|`).
 
 Evaluating the exact same four GGUF files through stock one-way `llama.cpp` on 200 stratified gold decisions (44
-bundled + 39 from each of the 4 `LocalLLaMA/typed-decisions` workflows, Linux x86_64 CPU) confirms the same gap:
-one-way shifts probabilities by `0.132–0.149` mean `|dp|` (12×–25× larger than tier quantization error) and loses
-`2.0–2.5` points on `nano-tier1`/`nano-tier2` and `5.5–6.0` points on `mini-tier1`/`mini-tier2` (stock one-way F16
-matched PyTorch causal FP32 on 200/200 decisions with `0.00013–0.00016` mean `|dp|`).
+bundled + 39 from each of the 4 `LocalLLaMA/typed-decisions` workflows, Linux x86_64 CPU) shows one-way shifting
+probabilities by `0.132–0.149` mean `|dp|` (12×–25× larger than tier quantization error). On this 200-decision slice,
+two-way reading adds `+2.0` to `+2.5` points on `nano-tier1` / `nano-tier2` (within the paired 95% CI: `[-2.48, +6.60]`
+/ `[-2.13, +7.32]`) and a statistically significant `+5.5` to `+6.0` points on `mini-tier2` / `mini-tier1` (`[+0.51,
++10.33]` / `[+1.03, +10.90]`). As a sanity check, stock one-way F16 matched PyTorch causal FP32 on 200/200 decisions
+(`0.00013–0.00016` mean `|dp|`).
 
 ## Limits
 
-- **Windows has not yet been run end to end.** The Windows x64 CPU + Vulkan wheel build is wired in CI, not yet
-  measured on a Windows host.
+- **Windows has not yet been run end to end.** The Windows x64 CPU + Vulkan wheel is cross-built and the CI workflow
+  has not run yet.
 - **No physical 6 GB or 8 GB NVIDIA card has been measured yet.** The 6 GB and 8 GB CUDA numbers above were measured on
   an NVIDIA H100 80 GB under a process memory cap (`torch.cuda.set_per_process_memory_fraction` and `--edge-gpu-mb`).
   Real consumer cards will have different latency and bandwidth.
-- **`mini` (E4B) on a laptop CPU is slow.** Eight AVX2 cores on a Xeon Platinum 8460Y+ take `2.4–2.8 s` for one
-  256-token decision; use `nano` on laptop CPUs or run `mini` on AMX, Metal, Vulkan, or CUDA.
+- **`mini` (E4B) on a laptop CPU is slow.** On an Intel Xeon Platinum 8460Y+ forced to AVX2 (8 physical cores), one
+  256-token decision takes `2,792 ms` (`Q8_0`, `ggml`) or `2,403 ms` (`F16`, `avx2-f16`); use `nano` on laptop CPUs or
+  run `mini` on AMX, Metal, Vulkan, or CUDA.
 - **`F16` on a Mac's CPU is slower than PyTorch.** On Apple Silicon, use Metal (`--edge-device auto` or `metal`), or
   use `Q8_0` / `tier1` / `tier2` if running on CPU.
