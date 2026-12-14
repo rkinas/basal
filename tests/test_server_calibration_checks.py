@@ -232,3 +232,29 @@ def test_per_gguf_alone_in_directory_finds_calibration_in_model_dir(tmp_path):
     assert S.calibration_file(md, "edge", gguf=gguf) == expected
     data, found, why = S.load_calibration(md, "edge", None, None, 1, gguf=gguf)
     assert found == expected and why is None and data["temperature_per_prim"]["choice"] == 1.15
+
+
+def test_local_context_uses_resolved_srv_quant_for_int8_w8a16(monkeypatch, tmp_path):
+    """basal-calibrate --mode int8 --table-offload on must record engine='int8_w8a16' (from srv.quant),
+    not raw MODES['int8'][1]='int8'."""
+    from types import SimpleNamespace
+    from basal import calibrate as C
+
+    class FakeServer:
+        def __init__(self, args):
+            self.md = tmp_path
+            self.kind = "graph"
+            self.quant = "int8_w8a16"
+            self.fmt = 2
+            self.orders = 1
+            self.layout = "canonical"
+            self.backend = SimpleNamespace()
+            self.adapter = None
+
+    monkeypatch.setattr(C, "Server", FakeServer)
+    a = C.parser().parse_args(["dummy.jsonl", "--model", str(tmp_path), "--mode", "int8", "--table-offload", "on",
+                               "--no-calibration"])
+    _, c = C.local_context(a)
+    assert c.quant == "int8_w8a16"
+    assert C.engine_name(c.kind, c.quant, c.preset) == "int8_w8a16"
+    assert "--table-offload on" in c.engine

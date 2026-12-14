@@ -2662,7 +2662,8 @@ def local_context(a):
             "(omit --layout to use the model's layout)"
         )
     eff_layout = (prefix_layout or srv.layout) if dual_reading == "prefix" else srv.layout
-    c = argparse.Namespace(mode=getattr(srv, "mode_label", None) or mode, kind=srv.kind, quant=a.quant or MODES[mode][1],
+    c = argparse.Namespace(mode=getattr(srv, "mode_label", None) or mode, kind=srv.kind,
+                           quant=getattr(srv, "quant", None) or a.quant or MODES[mode][1],
                            fmt=srv.fmt, orders=srv.orders, preset=getattr(srv.backend, "preset", None),
                            llama_graph=getattr(srv, "llama_graph", False),
                            mlx_metal=getattr(srv, "mlx_metal", False),
@@ -2685,6 +2686,7 @@ def local_context(a):
     )
     c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
     c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
+        + (f" --table-offload {a.table_offload}" if getattr(a, "table_offload", "off") != "off" else "") \
         + (f" --vllm-preset {c.preset}" if c.preset not in (None, "default") else "") \
         + (" --fp8-experimental on" if c.fp8_experimental else "") \
         + (" --llama-graph on" if c.llama_graph else "") \
