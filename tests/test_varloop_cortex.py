@@ -904,7 +904,10 @@ def test_merge_off_still_quantises_gate_and_up(tmp_path, monkeypatch):
         assert type(mlp.gate_proj).__name__ == type(mlp.up_proj).__name__ == "RowFP8Linear"
     assert type(r_off.layers[0].mlp.gate_proj) is torch.nn.Linear  # (the boundary layers stay bf16)
     assert r_off.fp8 == r_on.fp8 + 6
-    assert torch.allclose(r_off.forward(ids, ro=ro), r_on.forward(ids, ro=ro), atol=1e-5, rtol=1e-5)
+    # (1e-3, not 1e-5: the activations are quantised to FP8 too, so a last-bit difference before a layer can move one
+    # activation a whole E4M3 step. macOS's Accelerate sums a merged fp32 product and its split parts in another order
+    # for some shapes, and the outputs came 7e-5 apart; gate / up left dense would be ~1 apart)
+    assert torch.allclose(r_off.forward(ids, ro=ro), r_on.forward(ids, ro=ro), atol=1e-3, rtol=1e-3)
 
 
 def test_u1_a16_packed_embedding_reads_the_tied_head_from_the_same_rows(tmp_path, monkeypatch):
