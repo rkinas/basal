@@ -48,6 +48,14 @@ two-way prompts):
   (`24.7 ms` p50, `100.00%` at margin >= 0.20, `0.00593` mean `|dp|` vs bf16; `5.86 GiB` in `--mode eager`) and
   `6.15 GiB` under an 8.0 GiB cap (12 CUDA graphs, `24.7 ms` p50, `51.4 dec/s`).
 
+## Calibration
+
+- **`--mode edge`** loads `CALIBRATION.edge.json` when the model folder contains one; otherwise it falls back to
+  `CALIBRATION.json` (fitted on bf16 readouts) and prints a start-up note. `basal-calibrate` fits a
+  `CALIBRATION.edge.json` file.
+- **`--mode int8 --table-offload` on `mini`** loads `CALIBRATION.int8.json` (or `--calibration <file>`) and refuses
+  start-up without it unless `--no-calibration` is passed; `basal-calibrate` fits one on int8 readouts.
+
 ## Four GGUF tiers and two-way reading gain
 
 Four mixed-precision GGUF tiers were built with a 460-prompt non-test two-way importance matrix (recipes in
@@ -76,7 +84,7 @@ adding `+2.0–2.5 pt` on `nano-tier1`/`nano-tier2` (within the 95% CI) and a si
 - **Windows:** the Windows x64 CPU + Vulkan wheel is cross-built and the CI workflow has not run yet.
 - **Physical 6 GB / 8 GB NVIDIA GPUs:** none were measured yet; 6 GB and 8 GB CUDA numbers were measured on an NVIDIA
   H100 80 GB under a process memory cap.
-- **`mini` on a laptop CPU:** slow (`2,403–2,792 ms` per 256-token decision on 8 Xeon Platinum 8460Y+ cores forced to
+- **`mini` on a laptop CPU:** slow (`2.4–2.8 s` per 256-token decision on 8 Xeon Platinum 8460Y+ cores forced to
   AVX2); use `nano` on laptop CPUs or run `mini` on AMX, Metal, Vulkan, or CUDA.
 - **`F16` on a Mac's CPU:** slower than PyTorch; use Metal (`--edge-device auto` or `metal`), or `Q8_0` / `tier1` /
   `tier2` on CPU.

@@ -139,6 +139,16 @@ BASAL_DEVICE=cpu BASAL_EDGE_DEVICE=cpu BASAL_EDGE_THREADS=8 \
 
 `basal-bench` honors `BASAL_EDGE_DEVICE` (`auto`, `cpu`, `vulkan`, `cuda`, `metal`) and `BASAL_EDGE_THREADS`.
 
+### Calibration
+
+- **`--mode edge`**: loads `CALIBRATION.edge.json` from the model folder when present (or `--calibration <file>`). If
+  `CALIBRATION.edge.json` is absent, the server falls back to `CALIBRATION.json` (fitted on bf16 readouts) and prints
+  a start-up note. Use `basal-calibrate` to fit a `CALIBRATION.edge.json` file for exact thresholds, or
+  `--no-calibration` to serve uncalibrated.
+- **`--mode int8 --table-offload` on `mini`**: loads `CALIBRATION.int8.json` from the model folder (or
+  `--calibration <file>`) and refuses start-up without it unless `--no-calibration` is passed. Fit a
+  `CALIBRATION.int8.json` file on int8 readouts with `basal-calibrate`.
+
 ## Exact files (F16) on the native runtime
 
 Full 2,052-decision public parity replay of the F16 GGUF files against the PyTorch FP32 reference (for comparison, the

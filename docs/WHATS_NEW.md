@@ -1,3 +1,52 @@
+# What is new in basal 3.0.7
+
+Released [[DAY]]. Native `--mode edge` serving for two-way Gemma 4 edge GGUFs on CPUs, Apple Silicon, Vulkan, and
+CUDA, plus `--table-offload` and 1×128 row-block W8A16 int8 for serving Gemma 4 nano and mini on 6–8 GB NVIDIA GPUs.
+Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7.md) and [edge guide](EDGE.md).
+
+- **Native edge serving (`--mode edge`)** (`basal-engine[edge]` installs `basal-edge`; Linux x86_64 CUDA adds
+  `basal-edge-cuda`; `BASAL_EDGE_LIB` overrides the shared library path): runs two-way Gemma 4 GGUFs (`--gguf <file>`,
+  required; tokenizer, `config.json`, `basal.json`, and calibration come from `--model`) in process with exact two-way
+  global attention up to 4,096 tokens (causal above), one forward per decision with no cross-call KV cache, readout-row
+  execution after the last KV-producing layer, and host memory-mapped token, per-layer embedding (PLE), and head
+  tables. Flags: `--edge-device auto|cpu|vulkan|cuda|metal` (`auto` picks an available GPU backend built into the
+  wheel, else `cpu`), `--edge-threads N` (`0` uses physical cores and on Linux honors cpuset affinity and prefers one
+  NUMA node), `--edge-gpu-mb N`, and `--edge-batch-tokens N` (default `8192`). Start-up refuses a missing `--gguf`,
+  missing native library, invalid `--edge-device`, looped models (`varloop.json`), `option_isolation`, `prefix_bidir`,
+  non-causal models, or a `num_hidden_layers` / `hidden_size` / `vocab_size` mismatch with `config.json`. Loads
+  `CALIBRATION.edge.json` when present, otherwise falls back to `CALIBRATION.json` (bf16 thresholds) with a start-up
+  note; `basal-calibrate` fits a `CALIBRATION.edge.json` file.
+- **CPU prefill selection (`BASAL_EDGE_PREFILL`)**: `auto` (default) selects `amx-bf16` on Linux x86_64 when the AMX
+  backend is active, OS tile permission is granted, and every transformer matrix (excluding host-mapped token, PLE, and
+  head tables) is F16 or BF16; all other files — including mixed quantized tiers — stay on `ggml`. `amx-bf16` forces
+  AMX BF16 prefill (on mixed files this expands `Q8_0` weights into BF16 panels, doubling memory, and forces prompts
+  to run one at a time). `avx2-f16` packs F16 prefill weights into 16-output tiles (6-token tiles, fp32 accumulation)
+  on x86_64 CPUs with AVX2, FMA, and F16C, keeps prompts under 32 tokens and readout layers on `ggml`, and refuses
+  non-F16 prefill weights at load. `ggml` forces ggml's own CPU kernels (x86_64 wheels build with tiled llamafile
+  matmul).
+- **GPU memory planning (`--edge-gpu-mb N`)**: on GPU backends, start-up checks transformer weights, the graph arena
+  at the largest supported prompt within capacity, and a driver reserve (`896 MiB` on CUDA, `384 MiB` otherwise)
+  against the smaller of reported free VRAM and `--edge-gpu-mb` (`0` = uncapped), and refuses to start when the plan
+  does not fit.
+- **Edge context cap**: `--mode edge` caps the server's context to `min(--edge-batch-tokens, 8192)` tokens (the
+  longest prompt the native forward takes: two-way up to 4,096 tokens, causal one-way above). Prompts longer than that
+  cap are handled by `--context-overflow` (truncated by default, refused with HTTP 422 under
+  `--context-overflow refuse`).
+- **Benchmarking (`basal-bench`)**: accepts `edge@<file.gguf>` (or `--modes edge --gguf <file.gguf>`) alongside other
+  modes, honoring `BASAL_EDGE_DEVICE` and `BASAL_EDGE_THREADS`.
+- **Host-resident tables in PyTorch (`--table-offload off|on|auto`)**: keeps Gemma 4's PLE table, token embeddings,
+  and tied output head in pinned host memory (`HostRows`, `HostCodeHead`), copying only each prompt's token rows and
+  requested option-code rows to the GPU, and drops unused vision/audio towers in text-only eager mode. `auto` enables
+  offloading on CUDA GPUs with `<= 10 GiB` effective VRAM (`set_per_process_memory_fraction` respected) and caps
+  small-GPU CUDA graph grids and scratch budgets (`MAX_BATCH_TOKENS=4096`, `SCORES=1<<24`). `--table-offload on` is
+  refused on non-Gemma-4 models or modes outside `eager`, `fast`, `fast-nocompile`, `fp8`, and `int8`.
+- **Weight-only 1×128 row-block int8 for `mini` (`--mode int8 --table-offload auto|on`)**: on Gemma 4 E4B (`2560`
+  hidden, `42` layers) with `table_offload` enabled, `--mode int8` automatically selects `Int8W8A16Linear` (1×128
+  row-block int8 weights with native BF16 activations via Triton `basal::int8_w8a16_gemm` on `sm_80+`, fp16 block
+  dequant fallback on Turing `sm_75`). `basal-omni-1.0-ultra` keeps its calibrated 128×128 W8A8 `--mode int8` path
+  unchanged. Like `ultra`, `--mode int8` on `mini` looks for `CALIBRATION.int8.json` (or `--calibration <file>`) and
+  refuses start-up without it unless `--no-calibration` is passed.
+
 # What is new in basal 3.0.6
 
 Released [[DAY]]. Two compact basal-cortex 1.0 models, and the engine changes they need. Every other model, among
