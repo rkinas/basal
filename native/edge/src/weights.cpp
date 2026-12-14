@@ -217,49 +217,76 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
         const bool automatic = opt == "auto";
         const bool amx = (automatic || opt == "amx-bf16" || opt == "amx-w8a16") &&
                          pool.isa == "AMX_INT8" && Bf16::available();
-        std::string reason = "amx-unavailable";
-        if (automatic || opt == "amx-w8a16") {
-            bool q8 = false;
-            if (amx) {
-                reason.clear();
-                // Inspect every matrix, including the readout layers. A late
-                // K-quant disqualifies a file even if prefill is entirely Q8.
-                for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {
-                    if (!transformer(t) || t->ne[1] <= 1) continue;
-                    if (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) continue;
-                    if (t->type != GGML_TYPE_Q8_0) {
-                        reason = "other-matrix-type";
-                        break;
-                    }
-                    if (!ggml_is_matrix(t) || !ggml_is_contiguous(t) || t->ne[0] % 32 || t->ne[1] % 32) {
-                        reason = "unaligned-q8";
-                        break;
-                    }
-                    q8 = true;
-                }
-                if (q8 && reason.empty() && !Bf16::w8_available()) reason = "avx512-bf16-unavailable";
+        const bool avx = (opt == "avx2-w8a16" || opt == "avx2-f16" || (automatic && !amx)) &&
+                         Avx2F16::available();
+        // Inspect the matrix operands, including the readout layers. Vocab
+        // tables, the output head and one-dimensional gains do not participate.
+        bool q8 = false;
+        std::string reason;
+        auto matrix = [&](Tensor t, bool pack) {
+            if (pack) prefill.insert(t);
+            if (t->type == GGML_TYPE_Q8_0) {
+                q8 = true;
+                if (reason != "other-matrix-type" &&
+                    (!ggml_is_matrix(t) || !ggml_is_contiguous(t) || t->ne[0] % 32 || t->ne[1] % 32))
+                    reason = "unaligned-q8";
+            } else if (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) {
+                reason = "other-matrix-type";
             }
-            if (!automatic && (!reason.empty() || !q8))
-                throw std::runtime_error("amx-w8a16 requires usable AMX, AVX512-BF16 and aligned Q8_0 "
-                                         "transformer matrices with only F16 or BF16 alongside them");
-            if (reason.empty()) {
+            if (avx && reason.empty() && !Avx2F16::valid_layout(t, pack))
+                reason = "unsupported-layout";
+        };
+        if (amx || avx) {
+            matrix(projection, true);
+            for (int i = 0; i < int(layers.size()); ++i) {
+                const auto &l = layers[i];
+                if (i <= last_kv) {
+                    matrix(l.k, true);
+                    matrix(l.v, true);
+                }
+                for (auto t : {l.q, l.output, l.gate, l.up, l.down, l.inp_gate, l.proj})
+                    matrix(t, i < last_kv);
+            }
+        } else {
+            reason = "amx-avx2-unavailable";
+        }
+        if (amx && q8 && reason.empty() && !Bf16::w8_available()) reason = "avx512-bf16-unavailable";
+        if (avx && !q8 && reason.empty()) reason = "no-q8";
+        if (automatic) {
+            if (!reason.empty()) {
+                opt = "ggml";
+            } else if (amx) {
                 opt = q8 ? "amx-w8a16" : "amx-bf16";
                 reason = q8 ? "amx+q8_0" : "amx+f16/bf16";
             } else {
-                opt = "ggml";
+                opt = "avx2-w8a16";
+                reason = "avx2+q8_0";
             }
         }
-        if (opt == "avx2-f16") {
-            if (!Avx2F16::available())
-                throw std::runtime_error("avx2-f16 requires AVX2, FMA and F16C");
-            avx2 = std::make_unique<Avx2F16>();
-            packed += " AVX2_F16";
+        if (opt == "avx2-f16" || opt == "avx2-w8a16") {
+            if (!avx) throw std::runtime_error(opt + " requires AVX2, FMA and F16C");
+            if (opt == "avx2-w8a16" && !reason.empty() && !automatic)
+                throw std::runtime_error("avx2-w8a16 requires aligned Q8_0 transformer matrices with only "
+                                         "F16 or BF16 alongside them (" + reason + ")");
+            if (opt == "avx2-f16") {
+                for (auto t : prefill) {
+                    if (t->type != GGML_TYPE_F16)
+                        throw std::runtime_error("avx2-f16 requires F16 prefill weights");
+                }
+            }
+            avx2 = std::make_unique<Avx2F16>(opt == "avx2-w8a16");
+            packed += avx2->w8 ? " AVX2_W8A16" : " AVX2_F16";
         } else if (opt == "amx-bf16" || opt == "amx-w8a16") {
+            if (!automatic && opt == "amx-w8a16" && (!reason.empty() || !q8))
+                throw std::runtime_error("amx-w8a16 requires usable AMX, AVX512-BF16 and aligned Q8_0 "
+                                         "transformer matrices with only F16 or BF16 alongside them");
             if (!amx)
                 throw std::runtime_error("amx-bf16 requires a usable AMX-BF16 CPU backend");
             bf16 = std::make_unique<Bf16>(opt == "amx-w8a16");
             packed += bf16->w8 ? " AMX_BF16 W8A16" : " AMX_BF16";
-        } else if (opt != "ggml") {
+        } else if (opt == "ggml") {
+            prefill.clear();
+        } else {
             throw std::invalid_argument("unknown BASAL_EDGE_PREFILL: " + opt);
         }
         packed += " prefill=" + opt + (automatic ? "(auto)" : "(explicit)");
@@ -267,21 +294,6 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
     } else {
         upload_tokens = exact_upload(gpu, tokens->type);
         upload_ple = tokens->type == per_layer->type ? upload_tokens : exact_upload(gpu, per_layer->type);
-    }
-    if (avx2 || bf16) {
-        prefill.insert(projection);
-        for (int i = 0; i <= last_kv; ++i) {
-            auto &l = layers[i];
-            prefill.insert({l.k, l.v});
-            if (i < last_kv)
-                prefill.insert({l.q, l.output, l.gate, l.up, l.down, l.inp_gate, l.proj});
-        }
-        if (avx2) {
-            for (auto t : prefill) {
-                if (t->type != GGML_TYPE_F16)
-                    throw std::runtime_error("avx2-f16 requires F16 prefill weights");
-            }
-        }
     }
     std::map<ggml_backend_buffer_type_t, std::vector<Tensor>> groups;
     for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {
@@ -292,7 +304,7 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
             continue;
         }
         // W8A16 uses the mapped rows directly for FP32 readout GEMVs.
-        if (bf16 && bf16->w8) continue;
+        if ((bf16 && bf16->w8) || (avx2 && avx2->w8)) continue;
         auto type = gpu ? ggml_backend_get_default_buffer_type(gpu) : pool.packed_type(t);
         if (type) groups[type].push_back(t);
     }

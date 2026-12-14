@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import os
 import platform
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-avx2", action="store_true", help="require the AVX2 backend and check W8A16 dispatch")
     parser.add_argument("--cuda", action="store_true", help="also check the Linux CUDA plugin")
     args = parser.parse_args()
     from basal_edge import lib_path
@@ -61,7 +63,12 @@ def main():
                 found.add(name)
         assert found == set(required), f"Missing CUDA dependencies: {set(required) - found}"
     print(lib, flush=True)
-    subprocess.run([sys.executable, Path(__file__).with_name("test_forward.py"), lib, "--device", "cpu"], check=True)
+    forward = [sys.executable, Path(__file__).with_name("test_forward.py"), lib, "--device", "cpu"]
+    subprocess.run(forward, check=True)
+    if args.check_avx2:
+        # Select the installed Haswell module even on hosts that can run AMX.
+        env = {**os.environ, "BASAL_EDGE_CPU_ISA": "avx2"}
+        subprocess.run([*forward, "--check-avx2"], env=env, check=True)
 
 
 if __name__ == "__main__":

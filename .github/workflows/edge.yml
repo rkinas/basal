@@ -30,6 +30,7 @@ jobs:
           - target: windows-x64-vulkan
             os: windows-2022
             tag: win_amd64
+            checks: --check-avx2
             flags: -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON
           - target: macos-arm64-metal
             os: macos-15
@@ -75,8 +76,8 @@ jobs:
       - name: Check the arm64 tag and Mach-O deployment targets
         if: runner.os == 'macOS'
         run: uv run --no-sync python -I tools/edge/check_macos.py dist/*.whl
-      - name: Check packaged backends and run the F16 and Q8_0 CPU forwards
-        run: uv run --no-sync python -I native/edge/tests/check_wheel.py
+      - name: Check packaged backends and CPU prefill selection
+        run: uv run --no-sync python -I native/edge/tests/check_wheel.py ${{ matrix.checks }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: edge-${{ matrix.target }}
@@ -102,7 +103,7 @@ jobs:
           docker run --rm -v "$PWD:/io" -w /io -v /usr:/host:ro "$MANYLINUX_X86_64" \
             bash tools/edge/build_manylinux.sh vulkan
       - name: Check the installed native wheel and engine on Ubuntu
-        run: bash tools/edge/test_linux.sh
+        run: bash tools/edge/test_linux.sh --check-avx2
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: edge-linux-x86_64-vulkan

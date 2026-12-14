@@ -41,6 +41,26 @@ The runtime gate compares 2,052 decisions against FP32 on the same inputs. Each 
 
 On eight cores, each CPU variant returned identical hidden rows when prompts ran alone, packed and in reversed order. The ggml tests covered nano F16 and Q8_0. The `avx2-f16` tests covered nano and mini F16. The six groups included short prompts, shared padded lengths, the 40/300 pair and the 480/512 packing boundary. Each ran with causal, two-way and mixed directions.
 
+## AVX2 W8A16
+
+The final tier 1 files selected `avx2-w8a16` automatically with `BASAL_EDGE_CPU_ISA=avx2` and `BASAL_EDGE_PREFILL` unset. Mini's Q6_K per-layer embeddings stayed on the host. Both tier 2 files selected ggml because they include K-quant transformer matrices. The results below come from the Xeon restricted to the AVX2 variant. Laptop performance remains unmeasured.
+
+Each replay used three independent processes on eight physical cores each. We restored the 2,052 decisions to reference order before comparing with FP32. Every choice with a reference margin of at least 0.20 matched. Mean probability error was below twice the BF16 baseline. The paired 95% intervals cover 2,045 labeled decisions from 445 groups, with 2,000 bootstrap resamples.
+
+| Tier 1 | Same top | High margin | Mean probability error | Relative to BF16 | Gold change in pp (95% CI) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nano | 2,041/2,052 | 1,890/1,890 | 0.007032 | 1.60× | 0.000 (−0.294, +0.295) |
+| mini | 2,041/2,052 | 1,883/1,883 | 0.004753 | 1.55× | −0.196 (−0.495, +0.097) |
+
+These are median times for one two-way prompt on eight physical cores after one warmup and three timed runs. A replay ran on separate cores on the same host. Peak RSS includes model loading and packing.
+
+| Tier 1 | 256 tokens (ms) | 1,024 tokens (ms) | 4,096 tokens (ms) | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: |
+| nano | 569 | 2,897 | 14,100 | 2,957 |
+| mini | 2,194 | 11,239 | 50,911 | 5,749 |
+
+The synthetic AVX2 tests compare hidden rows bit for bit when prompts run alone, batched and in reverse order. They cover mixed attention directions, short prompts and files mixing Q8_0 with F16 or BF16.
+
 ## AMX W8A16
 
 The original tier 1 files use Q8_0 and F16 transformer matrices with IQ4_XS per-layer embeddings. On eight physical Xeon Platinum 8460Y+ cores, the compressed AMX path matched every FP32 decision with margin at least 0.20. Both paired 95% intervals include zero. The upper endpoint for mini is exactly zero. The comparison covers 2,045 labeled decisions in 445 groups, with 2,000 paired bootstrap resamples.
@@ -87,6 +107,19 @@ The replay compares 2,052 public decisions with FP32. Every path agreed at a mar
 | mini tier 2 | 2,037 → 2,042 | 0.00776 → 0.00673 | −0.147 (−0.444, +0.145) |
 
 Both original tier 2 files still exceed twice the BF16 probability error. Peak device usage was sampled with `nvidia-smi` every 50 ms through the 4,352-token CUDA bucket. A separate 4,352-token causal run confirmed 6,063 MiB for mini tier 1 with cuBLAS. Its 6,139 MiB plan includes 928 MiB for the CUDA context and workspace. On a 6 GiB device, display memory alone can prevent this plan from fitting. The speed comparison remains unmeasured on consumer Turing, Ampere and Ada GPUs. MMQ may win there.
+
+### RTX 5080 preflight
+
+These runs used a 16 GB RTX 5080 on RunPod with a CUDA 12.9 build targeting SM 120a. They measure a preflight build. The model files include the revised nano tier 2 and the Q6_K per-layer embeddings for both mini tiers. Each model matched every high-margin FP32 decision in the 2,052-decision replay. Mean probability error was within twice the BF16 baseline and all paired 95% gold intervals included zero.
+
+| Model | Same top | Mean probability error | 4,096 tokens (ms) | Peak device memory (MiB) | Suggested card |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| nano tier 1 | 2,037/2,052 | 0.007726 | 100.5 | 2,866 | 4 GB+ |
+| nano tier 2 | 2,036/2,052 | 0.008489 | 101.8 | 2,604 | 4 GB+ |
+| mini tier 1 | 2,041/2,052 | 0.004995 | 247.0 | 5,634 | 8 GB+ |
+| mini tier 2 | 2,039/2,052 | 0.005817 | 246.2 | 4,942 | 6 GB+ |
+
+Times are medians of three single-prompt runs after one warmup, with four host gather threads. A separate probe sampled total device memory every 20 ms through load and a 4,096-token forward. Short peaks can be missed. The card sizes allow room for the runtime reserve and are estimates. We tested 6,144 and 8,192 MiB plan limits on the same 16 GB card. All 16 HTTP trials at four and 16 clients completed without errors and returned identical top choices for each model across settings.
 
 ## CUDA packing
 

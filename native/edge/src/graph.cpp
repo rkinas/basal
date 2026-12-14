@@ -48,8 +48,11 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     auto mm = [&](Tensor a, Tensor x) {
         // Select the kernel by per-prompt length, even when many short
         // prompts occupy the same graph.
-        if (w.avx2 && length >= 32) {
+        if (w.avx2 && (length >= 32 || w.avx2->w8)) {
             if (auto z = w.avx2->mul(c, a, x)) return z;
+            // ggml's Q8_0 fallback also quantizes the activations.
+            if (w.avx2->w8 && a->type == GGML_TYPE_Q8_0)
+                throw std::runtime_error(std::string("avx2-w8a16 unsupported Q8_0 input for ") + a->name);
         }
         if (w.bf16) {
             if (auto z = w.bf16->mul(c, a, x)) return z;

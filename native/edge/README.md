@@ -83,19 +83,23 @@ See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`
 
 `auto` tries an available GPU then CPU. Explicit `cpu`, `metal`, `vulkan` and `cuda` require that backend. CPU thread count 0 selects physical cores. The Linux pool honors process affinity and prefers one NUMA node. Set `BASAL_EDGE_CPU_ISA` before the first load to test an installed variant (`avx2`, `avx-vnni`, `avx512-vnni`, `amx-int8`). The default is automatic. Set `BASAL_EDGE_REPACK=0` to disable ggml CPU repacking.
 
-The CPU default is `BASAL_EDGE_PREFILL=auto`. On Linux x86_64, automatic AMX selection requires an active AMX backend and OS tile permission. The runtime inspects every transformer matrix, including the per-layer projection and all readout layers. It excludes the token, per-layer embedding and output head tables. The device description names the selected path and the reason for automatic selection.
+The CPU default is `BASAL_EDGE_PREFILL=auto`. The loader checks every transformer matrix, including the per-layer projection and all readout layers. Token embeddings, per-layer embeddings and the output head are separate tables. A Q6_K per-layer embedding is fine even when all transformer matrices use Q8_0. The startup line shows the selection and reason, for example `prefill=avx2-w8a16(auto) reason=avx2+q8_0`.
 
-| Transformer weights | Automatic prefill on a supported AMX CPU |
-| --- | --- |
-| F16 and BF16 only | `amx-bf16` |
-| Q8_0, optionally mixed with F16 or BF16 | `amx-w8a16` with AVX-512 BF16, FMA, F16C and Q8_0 matrix dimensions divisible by 32 |
-| Any other type, including Q5_K or Q6_K after the readout cut | `ggml` |
+| Transformer matrices | Linux with active AMX and OS tile permission | x86_64 with AVX2, FMA and F16C, without active AMX |
+| --- | --- | --- |
+| F16 and BF16 only | `amx-bf16` | `ggml` |
+| At least one Q8_0, all others Q8_0, F16 or BF16 | `amx-w8a16` | `avx2-w8a16` |
+| Any other type, including a single Q5_K or Q6_K readout | `ggml` | `ggml` |
 
-If a requirement is missing the runtime uses ggml. To require the compressed path, set `BASAL_EDGE_PREFILL=amx-w8a16`. Each Q8_0 prefill panel keeps its original half scales and signed bytes. Each worker decodes 32 KiB of BF16 tiles at a time and reuses them across prompt rows. Activations stay in BF16 with FP32 accumulation. Q8_0 readouts use mapped rows with FP32 inputs and sums. See [AMX measurements](BENCHMARKS.md#amx-w8a16).
+Both W8A16 paths require contiguous Q8_0 matrices with dimensions divisible by 32. AMX W8A16 also requires AVX-512 BF16, FMA and F16C. AVX2 prefill panels require contiguous matrices with a multiple of 16 outputs. Automatic selection falls back to ggml on other CPUs or unsupported layouts. To require one path, set `BASAL_EDGE_PREFILL=avx2-w8a16` or `BASAL_EDGE_PREFILL=amx-w8a16`. The loader rejects incompatible CPUs and weights in these modes.
+
+On AVX2 laptops, start with nano tier 1 (nano-edge-Q8). The Linux and Windows x64 kernels pack the original Q8_0 scales and signed bytes at load. Each worker decodes 16 KiB of FP32 values at a time and reuses them across prompt rows. Packed F16 and BF16 matrices retain their original bits. These kernels use FP32 inputs and accumulation even for short prompts. Q8_0 readouts use mapped rows with FP32 inputs and sums. F16 and BF16 readouts use ggml. See [AVX2 measurements](BENCHMARKS.md#avx2-w8a16).
+
+On AMX, each worker decodes 32 KiB of BF16 tiles at a time and reuses them across prompt rows. Activations stay in BF16 with FP32 accumulation. Q8_0 readouts use mapped rows with FP32 inputs and sums. See [AMX measurements](BENCHMARKS.md#amx-w8a16).
 
 Use `BASAL_EDGE_PREFILL=ggml` to force the backend's kernels. Setting `BASAL_EDGE_PREFILL=amx-bf16` explicitly also permits mixed files on supported CPUs. It packs aligned F16, BF16 and Q8_0 prefill matrices into BF16 panels at load, accumulating products in fp32. Other types such as Q5_K and Q6_K use ggml, as do short inputs and readout rows. MSVC builds omit AMX.
 
-With either AMX prefill path and memory-mapped readout weights, consecutive prompts with the same padded length (32 through 480 tokens in steps of 32) share projection and MLP matrix multiplies. Attention masks, positions and readout operations stay separate per prompt. For best throughput, group similar lengths before calling `basal_edge_forward`. The engine does this automatically.
+With automatic AVX2 W8A16 or either AMX prefill path and memory-mapped readout weights, consecutive prompts with the same padded length (32 through 480 tokens in steps of 32) share projection and MLP matrix multiplies. Attention masks, positions and readout operations stay separate per prompt. For best throughput, group similar lengths before calling `basal_edge_forward`. The engine does this automatically.
 
 CUDA cuBLAS builds can combine up to four consecutive prompts totaling at most 256 tokens. They share the transformer projections and feed-forward layers. Attention and the projection for per-layer embeddings retain each prompt's standalone shape. On load, the runtime confirms each pack fits the single-prompt plan. It then compares deterministic prompts run alone and packed in both orders, using the loaded weights. A bitwise mismatch or a recoverable packed-graph error disables packing for that model. The probe samples a few inputs and cannot cover every kernel and input combination.
 
@@ -103,7 +107,7 @@ CUDA cuBLAS builds can combine up to four consecutive prompts totaling at most 2
 
 On x86_64 CPUs with AVX2, FMA and F16C, set `BASAL_EDGE_PREFILL=avx2-f16` to pack the F16 prefill matrices at load. The kernel reorders the original half-precision values into groups of 16 outputs. It processes up to six tokens per tile with fp32 activations and accumulation. Prompts shorter than 32 tokens, unsupported shapes and the final readout layers stay on ggml. CPU load rejects non-F16 prefill weights in this mode.
 
-Packing adds two bytes per packed weight alongside the file mapping. Linux can reclaim the original file-backed pages. Short prompts can bring them back into memory. For a smaller file, use Q8_0 with the default `ggml` mode.
+F16 packing adds two bytes per packed weight alongside the file mapping. A Q8_0 panel uses 34 bytes per 32 weights. Linux can reclaim the original file-backed pages.
 
 Vulkan disables the integer dot product path by default and requires at least FP16 activations for matrix multiplies with quantized weights, including KHR cooperative matrices. The device description reports `vk_integer_dot_policy=off vk_activations=f16-or-f32`. To let ggml choose both settings, set `BASAL_EDGE_VULKAN_INTEGER_DOT=1` before the first load. This reports `vk_integer_dot_policy=allowed vk_activations=backend`. An existing `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` takes precedence. ggml checks for its presence, so even `0` disables the path. Dynamic and Vulkan builds set the process-wide policy at first backend registration, including a CPU-first load.
 
@@ -131,4 +135,6 @@ On a GPU with two available CPU cores, run `python native/edge/tests/check_gathe
 
 The parity commands use the separate quality tools and a public reference dump. Benchmark JSON reports warm median latency, throughput and process peak RSS. Measure device memory separately.
 
-On an AMX-BF16 host with AVX-512 BF16 and OS tile permission, run `python native/edge/tests/test_forward.py "$lib" --check-amx` to test automatic selection and explicit overrides with F16, BF16 and mixed files. On x86_64 Linux the optional CMake target `test_q8_panel` checks all 16,777,216 half-scale and signed-byte combinations against the ggml decoder. To check packed F16 on an AVX2 CPU, set `BASAL_EDGE_PREFILL=avx2-f16` before running the commands above. The synthetic test also exercises a final single-row tile and verifies that the loader rejects Q8_0 in this mode.
+Run `python -I native/edge/tests/check_wheel.py --check-avx2` on a supported x86_64 host to test the installed AVX2 variant. For a build with dynamic CPU variants, use `BASAL_EDGE_CPU_ISA=avx2 python native/edge/tests/test_forward.py "$lib" --check-avx2`. These checks cover automatic and forced selection, rejected matrix layouts, mixed files and bitwise agreement between single and batched prompts in both orders. To check packed F16, set `BASAL_EDGE_PREFILL=avx2-f16` before running the ordinary CPU forward test.
+
+On an AMX-BF16 host with AVX-512 BF16 and OS tile permission, run `python native/edge/tests/test_forward.py "$lib" --check-amx` to test automatic selection and explicit overrides with F16, BF16 and mixed files. On x86_64 Linux the optional CMake target `test_q8_panel` checks all 16,777,216 half-scale and signed-byte combinations against the ggml decoder.
