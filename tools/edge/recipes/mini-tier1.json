@@ -1,0 +1,59 @@
+{
+  "name": "basal-mini-2.0-edge-tier1",
+  "artifact": "mini-tier1.gguf",
+  "model": "basal-omni-2.0-mini",
+  "architecture": "gemma4 (E4B, 42 layers, D=2560, last_kv=23)",
+  "tier": "tier1-quality",
+  "default_type": "Q8_0",
+  "imatrix": {
+    "generator": "tools/edge/imatrix_twoway.py",
+    "two_way": true,
+    "calibration_prompts": 460,
+    "calibration_sources": [
+      "LocalLLaMA/typed-decisions train split (320 prompts, 80 per workflow)",
+      "basal/examples/labelled_tickets.jsonl (100 prompts)",
+      "synthetic PL/EN long-context and multi-option prompts (40 prompts)"
+    ],
+    "imatrix_tensors": 344
+  },
+  "tensor_types": [
+    ["^per_layer_token_embd\\.weight$", "iq4_xs"],
+    ["attn_(q|k|v|output)\\.weight$", "f16"]
+  ],
+  "llama_quantize_args": [
+    "--imatrix", "<mini-twoway.dat>",
+    "--tensor-type", "^per_layer_token_embd\\.weight$=iq4_xs",
+    "--tensor-type", "attn_(q|k|v|output)\\.weight$=f16",
+    "<mini-f16.gguf>", "<mini-tier1.gguf>", "Q8_0"
+  ],
+  "tensor_type_summary": {
+    "per_layer_token_embd.weight": "IQ4_XS (1 tensor, 1428.0 MiB)",
+    "token_embd.weight": "Q8_0 (1 tensor, 680.0 MiB)",
+    "blk.*.attn_{q,k,v,output}.weight + per_layer_model_proj.weight": "F16 (133 tensors, 1172.5 MiB)",
+    "blk.*.ffn_{gate,up,down}, blk.*.{inp_gate,proj}": "Q8_0 (210 tensors, 3402.7 MiB)",
+    "norms and layer_output_scale": "F32 (321 tensors, 2.1 MiB)"
+  },
+  "sizes": {
+    "disk_gib": 6.543,
+    "blocks_gib": 4.469,
+    "ple_table_gib": 1.395,
+    "token_embd_gib": 0.664
+  },
+  "verified_parity_2052_fp32_bs1": {
+    "vs_bf16": {
+      "same_top": 0.9961,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00592,
+      "acc_cand": 0.7213,
+      "acc_delta_pt": -0.05
+    },
+    "vs_fp32": {
+      "same_top": 0.9961,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00497,
+      "cos_mean": 0.99955,
+      "acc_delta_pt": -0.24,
+      "acc_ci_pt": [-0.5, 0.0]
+    }
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "name": "basal-mini-2.0-edge-tier2",
+  "artifact": "mini-tier2.gguf",
+  "model": "basal-omni-2.0-mini",
+  "architecture": "gemma4 (E4B, 42 layers, D=2560, last_kv=23)",
+  "tier": "tier2-memory",
+  "default_type": "Q8_0",
+  "imatrix": {
+    "generator": "tools/edge/imatrix_twoway.py",
+    "two_way": true,
+    "calibration_prompts": 460,
+    "calibration_sources": [
+      "LocalLLaMA/typed-decisions train split (320 prompts, 80 per workflow)",
+      "basal/examples/labelled_tickets.jsonl (100 prompts)",
+      "synthetic PL/EN long-context and multi-option prompts (40 prompts)"
+    ],
+    "imatrix_tensors": 344
+  },
+  "tensor_types": [
+    ["^per_layer_token_embd\\.weight$", "iq4_xs"],
+    ["attn_[kv]\\.weight$", "f16"],
+    ["^blk\\.(24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41)\\.ffn_(gate|up|down)\\.weight$", "q5_k"]
+  ],
+  "llama_quantize_args": [
+    "--imatrix", "<mini-twoway.dat>",
+    "--tensor-type", "^per_layer_token_embd\\.weight$=iq4_xs",
+    "--tensor-type", "attn_[kv]\\.weight$=f16",
+    "--tensor-type", "^blk\\.(24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39|40|41)\\.ffn_(gate|up|down)\\.weight$=q5_k",
+    "<mini-f16.gguf>", "<mini-tier2.gguf>", "Q8_0"
+  ],
+  "tensor_type_summary": {
+    "per_layer_token_embd.weight": "IQ4_XS (1 tensor, 1428.0 MiB)",
+    "token_embd.weight": "Q8_0 (1 tensor, 680.0 MiB)",
+    "blk.0..23.attn_{k,v}.weight + per_layer_model_proj.weight": "F16 (49 tensors, 192.5 MiB)",
+    "blk.24..41.ffn_{gate,up,down}.weight": "Q5_K (54 tensors, 928.1 MiB)",
+    "blk.0..23.ffn_{gate,up,down}, blk.*.attn_{q,output}, blk.*.{inp_gate,proj}": "Q8_0 (240 tensors, 2488.9 MiB)",
+    "norms and layer_output_scale": "F32 (321 tensors, 2.1 MiB)"
+  },
+  "sizes": {
+    "disk_gib": 5.6,
+    "blocks_gib": 3.527,
+    "ple_table_gib": 1.395,
+    "token_embd_gib": 0.664
+  },
+  "verified_parity_2052_fp32_bs1": {
+    "vs_bf16": {
+      "same_top": 0.9956,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00701,
+      "acc_cand": 0.7237,
+      "acc_delta_pt": 0.2,
+      "acc_ci_pt": [-0.05, 0.48]
+    },
+    "vs_fp32": {
+      "same_top": 0.9946,
+      "same_top_m02": 1.0,
+      "mean_dp": 0.00621,
+      "cos_mean": 0.99894,
+      "acc_delta_pt": 0.0,
+      "acc_ci_pt": [-0.3, 0.3]
+    }
+  }
+}
