@@ -33,8 +33,8 @@ The native `--mode edge` runtime is built specifically for decision scoring:
 | Intel server (AMX-BF16) | `--mode edge --edge-device cpu` (`BASAL_EDGE_PREFILL=auto`) | `nano` F16 or `mini` F16 (`auto` selects AMX-BF16; recommended on CPU) | Intel Xeon Platinum 8460Y+, 8 physical cores, 256 tokens: `nano` F16 `133 ms` (`2,050/2,052` vs fp32), `mini` F16 `346 ms` (`2,049/2,052` vs fp32); 44 bundled examples (best of 3): `7.98 dec/s` vs eager BF16 `5.44 dec/s`. |
 | Mac (Apple Silicon) | `--mode edge --edge-device metal` (`auto` selects Metal on macOS arm64) | `nano` F16 (`2,051/2,052` vs fp32) or GPU/Metal quantized tiers (`tier1` / `tier2`) | Native Metal parity verified on Apple Silicon (`nano` F16: `2,051/2,052` vs fp32). |
 | NVIDIA 6–8 GB GPU — `nano` | **Dedicated card:** PyTorch `--mode fast-nocompile --table-offload auto` (fastest, exact BF16)<br>**Shared / under 6 GB:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (~half the memory) | Standard safetensors checkpoint for PyTorch; `nano-tier1` / `nano-tier2` (or `nano` F16) for edge | NVIDIA H100 80 GB under a 6 GiB cap (matched 400×5 public `typed-decisions` HTTP traffic, 4 / 16 clients): PyTorch `fast-nocompile --table-offload auto` `146.7 / 161.0 dec/s` (peak `6,059 MiB`) vs edge `nano-tier1` `71.0 / 72.0 dec/s` (`3,191 MiB`) and `nano-tier2` `70.4 / 71.1 dec/s` (`2,835 MiB`, original tier2; recut tier2 peak `3,019 MiB` at 4,352 tok). |
-| NVIDIA 6–8 GB GPU — `mini` | **First choice:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (fastest, ~1.2 GiB headroom)<br>**Second choice:** PyTorch `--mode int8 --table-offload auto` (1×128 W8A16 int8, no GGUF needed) | **6 GB:** `mini-tier2` (recommended first)<br>**8 GB:** adds `mini-tier1` (plans `~6,234 MiB` at 4k)<br>**11 GB+:** `mini` F16 | NVIDIA H100 80 GB under a 6 GiB cap (matched 400×5 public `typed-decisions` HTTP traffic, 4 / 16 clients): edge `mini-tier2` `43.1 / 43.5 dec/s` (peak `4,969 MiB`, original tier2; recut tier2 peak `5,361 MiB` at 4,352 tok) and `mini-tier1` `43.2 / 43.7 dec/s` (`5,935 MiB`) vs PyTorch `int8` W8A16 `32.3 / 32.3 dec/s` (`5,831 MiB`). Single-prompt H100 under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tok): recut `mini-tier2` `18.3 / 65.5 / 311.5 ms`. |
-| Vulkan GPU (Linux / Windows) | `--mode edge --edge-device vulkan` (`auto` selects Vulkan when built and present) | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Uses host-mapped tables and caps device memory with `--edge-gpu-mb`. |
+| NVIDIA 6–8 GB GPU — `mini` | **First choice:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (fastest, ~1.2 GiB headroom)<br>**Second choice:** PyTorch `--mode int8 --table-offload auto` (1×128 W8A16 int8, no GGUF needed) | **6 GB:** `mini-tier2` (recommended first; `6.46 GiB` disk, `3.78 GiB` GPU blocks)<br>**8 GB:** adds `mini-tier1` (plans `~6,234 MiB` at 4k)<br>**11 GB+:** `mini` F16 | NVIDIA H100 80 GB under a 6 GiB cap (matched 400×5 public `typed-decisions` HTTP traffic, 4 / 16 clients): edge `mini-tier2` `43.1 / 43.5 dec/s` (peak `4,969 MiB`, original tier2; final `mini-tier2` peak `5,361 MiB` at 4,352 tok) and `mini-tier1` `43.2 / 43.7 dec/s` (`5,935 MiB`) vs PyTorch `int8` W8A16 `32.3 / 32.3 dec/s` (`5,831 MiB`). Single-prompt H100 under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tok): final `mini-tier2` `17.5 / 62.8 / 269.6 ms`. |
+| Vulkan GPU (Linux / Windows) | `--mode edge --edge-device vulkan` (`auto` selects Vulkan when built and present) | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Uses host-mapped tables and caps device memory with `--edge-gpu-mb`. NVIDIA H100 80 GB Vulkan (integer-dot disabled, 256 / 1,024 / 4,096 tok): `nano-tier2` `12.9 / 51.7 / 227.8 ms` (peak `2,585 MiB`), `mini-tier2` `24.5 / 79.2 / 344.6 ms` (peak `4,912 MiB`). |
 
 Laptop clock speeds, cache sizes, and memory bandwidth will differ from the Xeon Platinum 8460Y+ AVX2 rows above.
 
@@ -175,9 +175,10 @@ of `mini` decisions):
 The four quantized tiers are **GPU / Metal** files (for CUDA, Apple Silicon Metal, and Vulkan; on CPU, use the F16 files
 while a CPU W8A16 path is being built). Each tier is built from the F16 GGUF using a two-way importance matrix
 calibrated on 460 non-test prompts ([`tools/edge/imatrix_twoway.py`](../tools/edge/imatrix_twoway.py)) and per-tier
-recipes in [`tools/edge/recipes/`](../tools/edge/recipes/). The PLE lookup table compresses to `IQ4_XS` with negligible
-quality loss (`-1.16 GiB` on nano, `-1.39 GiB` on mini), while KV-producing layers and sensitive attention projections
-stay at `Q8_0` or `F16`.
+recipes in [`tools/edge/recipes/`](../tools/edge/recipes/). The host-resident PLE lookup table compresses to `IQ4_XS` on
+`nano-tier1`, `nano-tier2`, and `mini-tier1`, and stays at `Q6_K` on `mini-tier2` (`+0 MiB` VRAM, faster 4k lookup, and
+clean high-margin parity on both CUDA and Vulkan), while KV-producing layers and sensitive attention projections stay at
+`Q8_0` or `F16`.
 
 Verified in PyTorch (`fp32`, batch size 1, NVIDIA H100 80 GB) by dequantizing the real GGUF files over all 2,052 public
 parity decisions (44 bundled examples, 2,000 `LocalLLaMA/typed-decisions` test decisions, and 8 long-context /
@@ -188,7 +189,7 @@ multi-option synthetic prompts; `n=2,045` gold):
 | `nano-tier1` | `3.57 GiB` | `2.00 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{k,v,o}` `F16` | `99.37%` / **100.00%** / `0.00818` / `+0.10 pt` | `99.46%` / **100.00%** / `0.00704` / `0.99980` |
 | `nano-tier2` | `3.23 GiB` | `1.74 GiB` | `nano-tier1` + `tok` `Q6_K` + `blk.15..34` FFN `Q6_K` | `99.46%` / **100.00%** / `0.00901` / `+0.00 pt` | `99.46%` / **100.00%** / `0.00790` / `0.99970` |
 | `mini-tier1` | `6.54 GiB` | `4.47 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{q,k,v,o}` `F16` | `99.61%` / **100.00%** / `0.00592` / `-0.05 pt` | `99.61%` / **100.00%** / `0.00497` / `0.99955` |
-| `mini-tier2` | `5.71 GiB` | `3.78 GiB` | `Q8_0`, PLE `IQ4_XS`, `tok` `Q6_K`, `blk.0..23` `attn_{q,k,v,o}` `F16`, `blk.24..41` FFN `Q5_K` | `99.61%` / **100.00%** / `0.00638` / `+0.05 pt` | `99.61%` / **100.00%** / `0.00545` / `0.99897` |
+| `mini-tier2` | `6.46 GiB` | `3.78 GiB` | `Q8_0`, PLE `Q6_K`, `tok` `Q6_K`, `blk.0..23` `attn_{q,k,v,o}` `F16`, `blk.24..41` FFN `Q5_K` | `99.51%` / **100.00%** / `0.00621` / `+0.24 pt` | `99.51%` / **100.00%** / `0.00524` / `0.99908` |
 
 Every tier hits **100.00%** top-choice agreement at margin >= 0.20 against both BF16 and FP32, with gold accuracy
 within the paired 95% CI of BF16 and FP32.
@@ -199,9 +200,11 @@ gold accuracy inside the paired 95% CI:
 
 - **`nano-tier2`**: `0.00854` mean `|dp|` (`1.94×` BF16), `99.32%` (`2,038/2,052`) top, **100.00%** (`1,890/1,890`) at
   margin >= 0.20, gold `66.11%` (`+0.00 pt`, 95% CI `[-0.35, +0.35]`), `1,784 MiB` weights, peak `3,019 MiB` VRAM.
-- **`mini-tier2`** *(recommended 6 GB file for `mini`)*: `0.00599` mean `|dp|` (`1.96×` BF16), `99.46%` (`2,041/2,052`)
-  top, **100.00%** (`1,883/1,883`) at margin >= 0.20, gold `72.13%` (`-0.24 pt`, 95% CI `[-0.54, +0.05]`), `3,874 MiB`
-  weights, peak `5,361 MiB` VRAM.
+- **`mini-tier2`** *(recommended 6 GB file for `mini`)*: CUDA cuBLAS `0.00571` mean `|dp|` (`1.86×` BF16), `99.56%`
+  (`2,043/2,052`) top, **100.00%** (`1,883/1,883`) at margin >= 0.20, gold `72.27%` (`-0.10 pt`, 95% CI
+  `[-0.39, +0.15]`), `3,874 MiB` weights, peak `5,361 MiB` VRAM; Vulkan (integer-dot disabled) `0.00539` mean `|dp|`
+  (`1.76×` BF16), `99.61%` (`2,044/2,052`) top, **100.00%** (`1,883/1,883`) at margin >= 0.20, gold `72.32%`
+  (`-0.05 pt`, 95% CI `[-0.34, +0.20]`), peak `4,912 MiB` VRAM.
 
 ### Two-way vs one-way gain
 

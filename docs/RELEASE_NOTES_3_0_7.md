@@ -36,9 +36,9 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
     ~1.2 GiB headroom; `mini-tier1` `43.2 / 43.7 dec/s`, `5,935 MiB`), then PyTorch `--mode int8 --table-offload auto`
     W8A16 (`32.3 / 32.3 dec/s`, peak `5,831 MiB`) when serving directly from safetensors.
   - Single-prompt native CUDA latency on H100 under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tokens): `nano` F16
-    `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`), recut `nano-tier2` `10.9 / 40.9 / 221.4 ms` (`3,019 MiB`), recut
-    `mini-tier2` `18.3 / 65.5 / 311.5 ms` (`5,361 MiB`). `mini-tier1` plans about `6,234 MiB` at 4,096 tokens (8 GB);
-    `mini` F16 needs an 11 GiB budget. These are H100-under-cap numbers; physical 6–8 GB cards will differ.
+    `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`), `nano-tier2` `10.9 / 40.9 / 221.4 ms` (`3,019 MiB`), `mini-tier2`
+    `17.5 / 62.8 / 269.6 ms` (`5,361 MiB`). `mini-tier1` plans about `6,234 MiB` at 4,096 tokens (8 GB); `mini` F16
+    needs an 11 GiB budget. These are H100-under-cap numbers; physical 6–8 GB cards will differ.
 
 ## 6–8 GB NVIDIA GPUs in PyTorch (`--table-offload` and 1×128 W8A16)
 
@@ -78,13 +78,15 @@ while a CPU W8A16 path is being built) were built with a 460-prompt non-test two
 | `nano-tier1` | `3.57 / 2.00 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{k,v,o}` `F16` | `99.37%` / **100.00%** / `0.00818` | `99.46%` / **100.00%** / `0.00704` |
 | `nano-tier2` | `3.23 / 1.74 GiB` | `nano-tier1` + `tok` `Q6_K` + `blk.15..34` FFN `Q6_K` | `99.46%` / **100.00%** / `0.00901` | `99.46%` / **100.00%** / `0.00790` |
 | `mini-tier1` | `6.54 / 4.47 GiB` | `Q8_0`, PLE `IQ4_XS`, `attn_{q,k,v,o}` `F16` | `99.61%` / **100.00%** / `0.00592` | `99.61%` / **100.00%** / `0.00497` |
-| `mini-tier2` | `5.71 / 3.78 GiB` | `Q8_0`, PLE `IQ4_XS`, `tok` `Q6_K`, `blk.0..23` `attn_{q,k,v,o}` `F16`, `blk.24..41` FFN `Q5_K` | `99.61%` / **100.00%** / `0.00638` | `99.61%` / **100.00%** / `0.00545` |
+| `mini-tier2` | `6.46 / 3.78 GiB` | `Q8_0`, PLE `Q6_K`, `tok` `Q6_K`, `blk.0..23` `attn_{q,k,v,o}` `F16`, `blk.24..41` FFN `Q5_K` | `99.51%` / **100.00%** / `0.00621` | `99.51%` / **100.00%** / `0.00524` |
 
 On the native CUDA runtime (cuBLAS prefill, NVIDIA H100 80 GB, `--edge-gpu-mb 6144`, all 2,052 public decisions vs
 FP32), both tier2 files stay under `2×` BF16 mean `|dp|` with `100.00%` high-margin agreement and gold accuracy inside
 the paired 95% CI: `nano-tier2` `0.00854` (`1.94×` BF16, `99.32%` top, `1,890/1,890` m >= 0.20, gold `+0.00 pt`
-`[-0.35, +0.35]`, peak `3,019 MiB`) and `mini-tier2` `0.00599` (`1.96×` BF16, `99.46%` top, `1,883/1,883` m >= 0.20,
-gold `-0.24 pt` `[-0.54, +0.05]`, peak `5,361 MiB`).
+`[-0.35, +0.35]`, peak `3,019 MiB`) and `mini-tier2` `0.00571` (`1.86×` BF16, `99.56%` top, `1,883/1,883` m >= 0.20,
+gold `-0.10 pt` `[-0.39, +0.15]`, peak `5,361 MiB`). On native Vulkan (H100, integer-dot disabled), `nano-tier2` hits
+`0.00797` (`1.81×` BF16, `1,890/1,890`, peak `2,585 MiB`) and `mini-tier2` hits `0.00539` (`1.76×` BF16, `1,883/1,883`,
+peak `4,912 MiB`).
 
 **Two-way vs one-way gain:** reading these models two-way adds **+3.0 percentage points** on the 2,045-decision public
 gold set (NVIDIA H100 80 GB, FP32: `nano` `+3.08 pt` `[+1.42, +4.71]`, `mini` `+2.98 pt` `[+1.30, +4.82]`; one-way

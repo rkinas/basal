@@ -39,9 +39,10 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   (4 / 16 clients, NVIDIA H100 80 GB capped to 6 GiB), `nano` is fastest on PyTorch `--mode fast-nocompile
   --table-offload auto` (`146.7 / 161.0 dec/s`, exact BF16, peak `6,059 MiB`) when the card is free, while edge
   `nano-tier1` / `nano-tier2` (`71.0 / 72.0` and `70.4 / 71.1 dec/s`, `3,191` / `2,835 MiB`) use half the memory when
-  the card is shared or under 6 GB; `mini` is fastest with most headroom on edge `mini-tier2` (`43.1 / 43.5 dec/s`,
-  peak `4,969 MiB` on original tier2, ~1.2 GiB headroom; `mini-tier1` `43.2 / 43.7 dec/s`, `5,935 MiB`), followed by
-  PyTorch `--mode int8 --table-offload auto` W8A16 (`32.3 / 32.3 dec/s`, `5,831 MiB`).
+  the card is shared or under 6 GB; `mini` is fastest with most headroom on edge `mini-tier2` (`6.46 GiB` disk with
+  host-resident `Q6_K` PLE, `3.78 GiB` GPU blocks, peak `5,361 MiB` CUDA / `4,912 MiB` Vulkan; matched HTTP
+  `43.1 / 43.5 dec/s`, peak `4,969 MiB` on original tier2, ~1.2 GiB headroom; `mini-tier1` `43.2 / 43.7 dec/s`,
+  `5,935 MiB`), followed by PyTorch `--mode int8 --table-offload auto` W8A16 (`32.3 / 32.3 dec/s`, `5,831 MiB`).
 - **Host-resident tables in PyTorch (`--table-offload off|on|auto`)**: keeps Gemma 4's PLE table, token embeddings,
   and tied output head in pinned host memory (`HostRows`, `HostCodeHead`), copying only each prompt's token rows and
   requested option-code rows to the GPU, and drops unused vision/audio towers in text-only eager mode. `auto` enables
