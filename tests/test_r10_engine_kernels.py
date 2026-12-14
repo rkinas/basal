@@ -24,7 +24,7 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import LlamaConfig, LlamaForCausalLM, PreTrainedTokenizerFast
 
-from basal import gdn_graph, llama_graph, llama_kernels, state_disk, tpu, u1_a16_triton, varloop_kernels
+from basal import engine, gdn_graph, llama_graph, llama_kernels, state_disk, tpu, u1_a16_triton, varloop_kernels
 from basal.engine import (
     FP8Linear,
     GraphBackend,
@@ -242,12 +242,10 @@ def test_fp16_branch_attention_isolates_huge_masked_sibling_score():
     assert torch.allclose(ob[0, :, 2], torch.full((2, 16), 3.0, dtype=torch.float16), atol=1e-2)
 
 
-@pytest.mark.parametrize("device", ["cpu", "mps"])
-def test_mps_backend_fp16_run_shared_matches_run_with_huge_sibling_dot(tmp_path, device):
-    """MPSBackend(dtype='float16') run_shared matches unshared run even when a masked sibling key has dot > 100,000."""
-    if device == "mps" and not torch.backends.mps.is_available():
-        pytest.skip("MPS device unavailable")
-
+def _huge_dot_llama(tmp_path):
+    """A one-layer fp16 Llama saved to tmp_path whose token 4 queries token 3's key with a score of ~160,000 (at the
+    same RoPE position; ~150,000 one position apart), over fp16's 65,504. Token 3 writes +4, token 4 -4, read out
+    by tokens 5 (positive) and 6 (negative)."""
     cfg = LlamaConfig(
         vocab_size=16,
         hidden_size=16,
@@ -288,6 +286,13 @@ def test_mps_backend_fp16_run_shared_matches_run_with_huge_sibling_dot(tmp_path,
     m.save_pretrained(tmp_path)
     _tiny_tok(tmp_path, vocab_size=16)
 
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_mps_backend_fp16_run_shared_matches_run_with_huge_sibling_dot(tmp_path, device):
+    """MPSBackend(dtype='float16') run_shared matches unshared run even when a masked sibling key has dot > 100,000."""
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS device unavailable")
+    _huge_dot_llama(tmp_path)
     be = MPSBackend(tmp_path, dtype="float16", shared=True, device=device)
 
     p_a, p_b = "t2 t3", "t2 t4"
@@ -300,6 +305,73 @@ def test_mps_backend_fp16_run_shared_matches_run_with_huge_sibling_dot(tmp_path,
         assert max(abs(a - b) for a, b in zip(r, g)) < 1e-3, f"{device}: sibling leaked ({g} vs ref {r})"
     # Specifically verify sibling B did not flip to sibling A's preferred token 5.
     assert got[1][1] > 0.9 and ref[1][1] > 0.9, (device, got[1], ref[1])
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps"])
+def test_eager_backend_fp16_run_is_finite_with_a_huge_dot(tmp_path, device):
+    """--mode eager, --dtype float16: an unmasked score past 65,504 (the last token's query over an earlier key) gives
+    the probabilities it gives in fp32, also where the device's attention kernel keeps fp16 scores (there every
+    row with such a score was NaN, with or without a mask)."""
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS device unavailable")
+    _huge_dot_llama(tmp_path)
+    got = engine.EagerBackend(tmp_path, "float16", device).run(["t2 t3 t4"], [[5, 6]])[0]
+    assert all(math.isfinite(v) for v in got), f"{device}: non-finite probabilities {got}"
+    assert got[0] > 0.9, (device, got)  # (token 4 attends to token 3 alone: +4, token 5)
+
+
+def test_fp16_sdpa_overflows_is_measured_per_device():
+    """The probe behind the fp32 attention: never on the CPU; on MPS it says what the same attention call gives."""
+    assert engine.fp16_sdpa_overflows("cpu") is False
+    if not torch.backends.mps.is_available():
+        pytest.skip("MPS device unavailable")
+    q = torch.full((1, 1, 2, 16), 200.0, dtype=torch.float16, device="mps")
+    v = torch.tensor([[4.0] * 16, [-4.0] * 16], dtype=torch.float16, device="mps")[None, None]
+    nan = bool(F.scaled_dot_product_attention(q, q, v).isnan().any())
+    assert engine.fp16_sdpa_overflows("mps") is nan
+    assert not F.scaled_dot_product_attention(q.float(), q.float(), v.float()).isnan().any()  # (what fp32_sdpa runs)
+
+
+@pytest.mark.parametrize("mode", ["eager", "mps"])
+@pytest.mark.parametrize("dtype, device, overflows, fp32", [
+    ("float16", "mps", True, True),     # a kernel that keeps fp16 scores: attention in fp32
+    ("float16", "mps", False, False),   # a kernel that computes them in fp32 by itself: left as it is
+    ("bfloat16", "mps", True, False),   # bf16 scores do not overflow
+    ("float16", "cpu", True, False),    # the CPU is never asked
+])
+def test_fp16_attention_runs_in_fp32_where_the_mps_kernel_overflows(tmp_path, monkeypatch, mode, dtype, device,
+                                                                    overflows, fp32):
+    """An fp16 model on an MPS device whose attention kernel keeps fp16 scores (fp16_sdpa_overflows, forced here both
+    ways so that the test does not depend on the GPU): every attention of its forwards gets fp32 queries, keys, values
+    and mask, and the model stays fp16. In --mode eager and --mode mps alike; elsewhere nothing changes."""
+    if device == "mps" and not torch.backends.mps.is_available():
+        pytest.skip("MPS device unavailable")
+    cfg = LlamaConfig(vocab_size=16, hidden_size=16, intermediate_size=16, num_hidden_layers=2, num_attention_heads=2,
+                      num_key_value_heads=1, head_dim=8, max_position_embeddings=32, tie_word_embeddings=False,
+                      pad_token_id=0, eos_token_id=1)
+    torch.manual_seed(3)
+    LlamaForCausalLM(cfg).eval().to(getattr(torch, dtype)).save_pretrained(tmp_path)
+    _tiny_tok(tmp_path, vocab_size=16)
+    monkeypatch.setattr(engine, "fp16_sdpa_overflows", lambda dev: overflows)
+    be = (MPSBackend(tmp_path, dtype=dtype, shared=True, device=device) if mode == "mps"
+          else engine.EagerBackend(tmp_path, dtype, device))
+    assert be.model.config._attn_implementation == ("basal_sdpa_fp32" if fp32 else "sdpa")
+    seen, sdpa = [], F.scaled_dot_product_attention
+
+    def spy(q, k, v, attn_mask=None, **kw):
+        seen.append((q.dtype, k.dtype, v.dtype, None if attn_mask is None else attn_mask.dtype))
+        return sdpa(q, k, v, attn_mask=attn_mask, **kw)
+    monkeypatch.setattr(F, "scaled_dot_product_attention", spy)
+    prompts, lids = ["t2 t3 t5", "t2 t3 t6", "t2 t4"], [5, 6, 7]
+    ref = be.run(prompts, [lids] * 3)
+    got = be.run_shared([(prompts, [lids] * 3)])[0] if mode == "mps" else ref
+    assert seen, "no attention went through torch SDPA"
+    want = torch.float32 if fp32 else getattr(torch, dtype)
+    for q, k, v, m in seen:
+        assert q == k == v == want and m in (None, torch.bool, want), (seen, want)
+    assert be.model.dtype == getattr(torch, dtype)
+    for r, g in zip(ref, got):
+        assert all(math.isfinite(x) for x in g) and max(abs(a - b) for a, b in zip(r, g)) < 2e-2, (ref, got)
 
 
 # ---------------------------------------------------------------------------

@@ -356,6 +356,11 @@ class EagerBackend(Capable):
             print(f"basal: the per-layer embedding table ({held / 2 ** 30:.1f} GiB) stays in host memory: MPS in torch "
                   f"{torch.__version__} reads its rows from element 2**31 on as zeros", flush=True)
         self.model = self.model.to(dev).eval()
+        if (torch.device(dev).type == "mps" and self.model.dtype == torch.float16
+                and getattr(self.model.config, "_attn_implementation", None) == "sdpa" and fp16_sdpa_overflows(str(dev))):
+            # (--dtype float16 on an Apple GPU whose attention kernel keeps fp16 scores: --mode eager and --mode mps,
+            # every forward through the transformers model)
+            fp32_sdpa(self.model)
         if torch.device(dev).type == "cuda":
             # no cuDNN attention for any model (the graph engine never uses it either): it builds an execution plan for
             # every new prompt length (H100, torch 2.11: 573 ms for a new length, 20 ms for a repeated one), so
@@ -1692,6 +1697,38 @@ def _layer_call(layer, h, mask, pe, pos, kv):
     compiled code), not in an index it would have to specialise on."""
     return layer(h, attention_mask=mask, position_embeddings=pe, position_ids=pos, past_key_values=None,
                  use_cache=False, basal_layer_kv=kv)
+
+
+@functools.cache
+def fp16_sdpa_overflows(device):
+    """Whether torch SDPA on this device keeps fp16 attention scores in fp16: a score past fp16's 65,504 is then inf,
+    and its row's probabilities NaN, masked or not (measured once per process: two keys with a score of 160,000
+    each, whose attention is their values' mean). False on the CPU and on an M3 Pro's MPS, whose kernels compute the
+    scores in fp32; True on the Apple Paravirtual device of GitHub's macOS runner, for every mask form and without a
+    mask. bf16 scores are not at risk (the same call in bf16 is finite there)."""
+    q = torch.full((1, 1, 2, 16), 200.0, dtype=torch.float16, device=device)  # (16 * 200 * 200 / sqrt(16) = 160,000)
+    v = torch.tensor([[4.0] * 16, [-4.0] * 16], dtype=torch.float16, device=device)[None, None]
+    return not bool(torch.isfinite(torch.nn.functional.scaled_dot_product_attention(q, q, v)).all())
+
+
+def _sdpa_fp32(module, query, key, value, attention_mask, **kwargs):
+    """transformers' SDPA attention over fp32 queries, keys, values and mask, its output back in the queries' dtype."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    mask = attention_mask if attention_mask is None or attention_mask.dtype == torch.bool else attention_mask.float()
+    out, weights = sdpa_attention_forward(module, query.float(), key.float(), value.float(), mask, **kwargs)
+    return out.to(query.dtype), weights
+
+
+def fp32_sdpa(model):
+    """An fp16 model's SDPA attention in fp32, the rest of the model as it is (for a device whose kernel keeps fp16
+    scores, fp16_sdpa_overflows): with a shared prefix a masked sibling's score can pass 65,504, and an inf score
+    plus the mask's -inf is NaN. Same masks as "sdpa" (its mask builder)."""
+    from transformers import AttentionInterface
+    from transformers.masking_utils import AttentionMaskInterface, sdpa_mask
+    AttentionInterface.register("basal_sdpa_fp32", _sdpa_fp32)
+    AttentionMaskInterface.register("basal_sdpa_fp32", sdpa_mask)
+    model.config._attn_implementation = "basal_sdpa_fp32"
+    return model
 
 
 def causal_sdpa(model):
