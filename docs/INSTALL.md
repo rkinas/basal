@@ -22,6 +22,12 @@ basal-omni-2.0 (3.0.3):
   the models were trained and evaluated on text only.
 - Ports of nano and mini: **`-GGUF`** and **`-MLX`**, both experimental: they read the two-way model one way, and their
   cards measure the cost. max has no ports (bf16 only).
+- From 3.0.7, **edge files** of nano and mini in their `-GGUF` repositories
+  (`basal-omni-2.0-{nano,mini}-edge-*.gguf`): `--mode edge` (`pip install "basal-engine[edge]"`) reads them two-way on
+  CPUs, Apple Silicon and 6–8 GB GPUs from a native ggml runtime. On Linux without an NVIDIA GPU, install `torch` from
+  the CPU index first (`uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu`; macOS and
+  Windows PyPI wheels are CPU-only already) so PyPI does not pull the CUDA build of `torch` with its `nvidia-*` wheels.
+  Which file for which machine: [EDGE.md](EDGE.md).
 - Fine-tuned from Apache-2.0 Gemma 4 models (see [NOTICE](../NOTICE)) and released under Apache-2.0.
 
 basal-cortex 1.0 (3.0.5 and 3.0.6; [release notes](RELEASE_NOTES_3_0_5.md#looped-models-basal-cortex-10),

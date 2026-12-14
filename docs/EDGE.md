@@ -61,6 +61,13 @@ Install the engine with the `edge` extra to pull the matching `basal-edge` nativ
 pip install "basal-engine[edge]"
 ```
 
+On Linux without an NVIDIA GPU, `pip install "basal-engine[edge]"` pulls the CUDA build of `torch` from PyPI along with
+its `nvidia-*` wheels. Install `torch` from the CPU index first (macOS and Windows PyPI wheels are CPU-only already):
+
+```bash
+uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cpu
+```
+
 Supported platforms for `basal-edge` in 3.0.7:
 
 - **Linux (`x86_64` and `aarch64`):** glibc 2.28+ (`manylinux_2_28`: RHEL 8+, Debian 11+, Ubuntu 20.04+); CPU + Vulkan.
