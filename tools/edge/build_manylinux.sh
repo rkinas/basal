@@ -5,8 +5,9 @@ set -euo pipefail
 export PATH="/opt/python/cp312-cp312/bin:$PATH"
 export CC=gcc CXX=g++
 export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-2}"
-# Applies to both SHARED (the runtime) and MODULE (the ggml plugins).
-export LDFLAGS="-static-libstdc++ -static-libgcc"
+# GCC Toolset links against the system C++ ABI and supplies newer symbols
+# from libstdc++_nonshared.a. The core and plugins must share one runtime.
+unset LDFLAGS
 
 work=$(mktemp -d)
 project=native/edge

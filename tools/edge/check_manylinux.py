@@ -48,26 +48,31 @@ def inspect_library(path, name, arch):
     sonames = re.findall(r"(?:\(SONAME\)\s+Library soname:\s+\[|^\s*SONAME\s+)([^\]\s]+)", output, re.MULTILINE)
     if "nvidia" in Path(name).parts or any(EXTERNAL.fullmatch(n) for n in [Path(name).name, *sonames]):
         issues.append(f"bundled external library ({', '.join(sonames) or name})")
-    for runtime in ("libstdc++.so", "libgcc_s.so"):
-        if runtime in output:
-            issues.append(f"dynamic dependency on {runtime}")
-
-    versions = set(re.findall(r"\bGLIBC(?:XX)?_[\w.]+", output))
-    numeric = {
-        v: tuple(map(int, v.removeprefix("GLIBC_").split(".")))
-        for v in versions
-        if re.fullmatch(r"GLIBC_\d+(?:\.\d+)+", v)
-    }
-    highest = max(numeric, key=numeric.get, default=None)
-    if highest and numeric[highest] > (2, 28):
-        issues.append(f"{highest} exceeds GLIBC_2.28")
-    # Reject GLIBCXX requirements and non-public or non-numeric GLIBC versions.
-    unsupported = versions - numeric.keys()
-    if unsupported:
-        issues.append("unsupported " + ", ".join(sorted(unsupported)))
+    # auditwheel repair enforces the full architecture-specific policy first.
+    # Record the ceilings per object so a release failure names the offending DSO.
+    versions = set(re.findall(r"\b(?:GLIBC(?:XX)?|CXXABI)_[\w.]+", output))
+    versions.discard("CXXABI_TM_1")
+    if arch == "x86_64":
+        versions.discard("CXXABI_FLOAT128")
+    summary = []
+    for family, limit in (("GLIBC", (2, 28)), ("GLIBCXX", (3, 4, 24)), ("CXXABI", (1, 3, 11))):
+        numeric = {
+            v: tuple(map(int, v.split("_", 1)[1].split(".")))
+            for v in versions
+            if re.fullmatch(rf"{family}_\d+(?:\.\d+)+", v)
+        }
+        versions.difference_update(numeric)
+        if numeric:
+            highest = max(numeric, key=numeric.get)
+            summary.append(highest)
+            if numeric[highest] > limit:
+                ceiling = ".".join(map(str, limit))
+                issues.append(f"{highest} exceeds {family}_{ceiling}")
+    if versions:
+        issues.append("unsupported " + ", ".join(sorted(versions)))
     if issues:
         raise ValueError(", ".join(issues))
-    print(f"{name}  {highest or 'no GLIBC requirement'}")
+    print(f"{name}  {' '.join(summary)}")
 
 
 def check_wheel(path):
