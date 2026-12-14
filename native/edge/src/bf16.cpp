@@ -23,8 +23,8 @@ bool Bf16::available() {
 void Bf16::prepare(ggml_tensor *weight) {
     const auto k = weight->ne[0], n = weight->ne[1];
     if (!ggml_is_matrix(weight) || !ggml_is_contiguous(weight) || k % 32 || n % 32 ||
-        (weight->type != GGML_TYPE_F16 && weight->type != GGML_TYPE_Q8_0) ||
-        panels.count(weight) || !available()) return;
+        (weight->type != GGML_TYPE_F16 && weight->type != GGML_TYPE_BF16 && weight->type != GGML_TYPE_Q8_0) ||
+        panels.count(weight)) return;
 
     Panel data(static_cast<ggml_bf16_t *>(std::aligned_alloc(64, ggml_nelements(weight) * sizeof(ggml_bf16_t))),
                &std::free);

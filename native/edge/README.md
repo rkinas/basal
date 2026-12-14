@@ -73,7 +73,9 @@ See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`
 
 `auto` tries an available GPU then CPU. Explicit `cpu`, `metal`, `vulkan` and `cuda` require that backend. CPU thread count 0 selects physical cores. The Linux pool honors process affinity and prefers one NUMA node. Set `BASAL_EDGE_CPU_ISA` before the first load to test an installed variant (`avx2`, `avx-vnni`, `avx512-vnni`, `amx-int8`). The default is automatic. Set `BASAL_EDGE_REPACK=0` to disable ggml CPU repacking.
 
-On Linux x86_64 with AMX support, `BASAL_EDGE_PREFILL=amx-bf16` packs eligible F16 or Q8_0 matrices once at load, uses BF16 products with fp32 accumulation and retains ggml for short inputs and readout rows. Use the F16 file for the high-precision path. The default `ggml` uses the selected backend's kernels. MSVC builds omit AMX.
+The CPU default is `BASAL_EDGE_PREFILL=auto`. On Linux x86_64 it selects AMX-BF16 when the AMX backend is active, the OS grants tile permission and every transformer matrix is F16 or BF16. This includes the per-layer projection and all readout layers. The token, per-layer embedding and output head tables are excluded. Other configurations use ggml. The device description reports the selected path, whether it was automatic or explicit, and the reason for an automatic selection.
+
+Use `BASAL_EDGE_PREFILL=ggml` to force the backend's kernels. Setting `BASAL_EDGE_PREFILL=amx-bf16` explicitly also permits mixed files on supported CPUs. It packs aligned F16, BF16 and Q8_0 prefill matrices into BF16 panels at load, accumulating products in fp32. Other types such as Q5_K and Q6_K use ggml, as do short inputs and readout rows. MSVC builds omit AMX.
 
 With AMX-BF16 and memory-mapped readout weights, consecutive prompts with the same padded length (32 through 480 tokens in steps of 32) share projection and MLP matrix multiplies. Attention masks, positions and readout operations stay separate per prompt. For best throughput, group similar lengths before calling `basal_edge_forward`. The engine does this automatically.
 
@@ -97,4 +99,4 @@ python tools/edge/compare.py public-reference candidate --gate runtime
 
 The parity commands use the separate quality tools and a public reference dump. Benchmark JSON reports warm median latency, throughput and process peak RSS. Measure device memory separately.
 
-To check packed F16 on a supported x86_64 CPU, set `BASAL_EDGE_PREFILL=avx2-f16` before running the commands above. The synthetic test also exercises a final single-row tile and verifies that the loader rejects Q8_0 in this mode.
+On an AMX-BF16 host with OS tile permission, run `python native/edge/tests/test_forward.py "$lib" --check-amx` to test automatic selection and explicit overrides with F16, BF16 and mixed files. To check packed F16 on an AVX2 CPU, set `BASAL_EDGE_PREFILL=avx2-f16` before running the commands above. The synthetic test also exercises a final single-row tile and verifies that the loader rejects Q8_0 in this mode.

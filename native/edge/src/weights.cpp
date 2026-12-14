@@ -169,21 +169,45 @@ Weights::Weights(const char *path) : file(path) {
 // the graph's weight handles. The vocab tables never enter a device buffer.
 void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
     std::unordered_set<Tensor> prefill;
-    const char *opt = std::getenv("BASAL_EDGE_PREFILL");
-    if (!gpu && opt && *opt && std::strcmp(opt, "ggml") != 0) {
-        if (std::strcmp(opt, "avx2-f16") == 0) {
+    auto transformer = [&](Tensor t) { return t->data && t != tokens && t != per_layer && t != head; };
+    if (!gpu) {
+        const char *env = std::getenv("BASAL_EDGE_PREFILL");
+        std::string opt = env && *env ? env : "auto";
+        const bool automatic = opt == "auto";
+        const bool amx = (automatic || opt == "amx-bf16") && pool.isa == "AMX_INT8" && Bf16::available();
+        if (automatic) {
+            opt = amx ? "amx-bf16" : "ggml";
+            // Inspect the entire transformer, including the readout layers.
+            // Mixed files can start with F16 attention and end with Q8 MLPs.
+            if (amx) {
+                for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {
+                    if (transformer(t) && t->ne[1] > 1 && t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) {
+                        opt = "ggml";
+                        break;
+                    }
+                }
+            }
+        }
+        if (opt == "avx2-f16") {
             if (!Avx2F16::available())
                 throw std::runtime_error("avx2-f16 requires AVX2, FMA and F16C");
             avx2 = std::make_unique<Avx2F16>();
             packed += " AVX2_F16";
-        } else if (std::strcmp(opt, "amx-bf16") == 0) {
-            if (pool.isa != "AMX_INT8" || !Bf16::available())
+        } else if (opt == "amx-bf16") {
+            if (!amx)
                 throw std::runtime_error("amx-bf16 requires a usable AMX-BF16 CPU backend");
             bf16 = std::make_unique<Bf16>();
             packed += " AMX_BF16";
-        } else {
-            throw std::invalid_argument(std::string("unknown BASAL_EDGE_PREFILL: ") + opt);
+        } else if (opt != "ggml") {
+            throw std::invalid_argument("unknown BASAL_EDGE_PREFILL: " + opt);
         }
+        packed += " prefill=" + opt + (automatic ? "(auto)" : "(explicit)");
+        if (automatic) {
+            if (!amx) packed += " reason=amx-unavailable";
+            else packed += bf16 ? " reason=amx+f16/bf16" : " reason=other-matrix-type";
+        }
+    }
+    if (avx2 || bf16) {
         prefill.insert(projection);
         for (int i = 0; i <= last_kv; ++i) {
             auto &l = layers[i];
@@ -200,7 +224,7 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
     }
     std::map<ggml_backend_buffer_type_t, std::vector<Tensor>> groups;
     for (auto t = ggml_get_first_tensor(tensors.get()); t; t = ggml_get_next_tensor(tensors.get(), t)) {
-        if (!t->data || t == tokens || t == per_layer || t == head) continue;
+        if (!transformer(t)) continue;
         if (prefill.count(t)) {
             if (avx2) avx2->prepare(t);
             else bf16->prepare(t);

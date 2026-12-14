@@ -2,13 +2,16 @@
 
 Requires NumPy and gguf >= 0.19. The reference computes every row of each prompt
 separately in fp32, including the layers that reuse earlier keys and values.
+Pass --check-amx only on a Linux CPU with usable AMX-BF16 tile permissions.
 """
 import argparse
 import ctypes as C
 import os
+import platform
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 
@@ -23,7 +26,7 @@ FF = [256] * (LAYERS - SHARED) + [512] * SHARED
 EPS = 1e-6
 
 
-def fixture(path, dtype):
+def fixture(path, dtype, overrides=None):
     import gguf
 
     writer = gguf.GGUFWriter(str(path), arch="gemma4")
@@ -48,12 +51,16 @@ def fixture(path, dtype):
     writer.add_rope_freq_base_swa(1e4)
     rng = np.random.default_rng(42)
     weights = {}
+    overrides = overrides or {}
 
     def matrix(name, rows, cols, scale=None):
         x = rng.normal(0, scale or cols ** -0.5, (rows, cols)).astype(np.float32)
-        raw = gguf.quantize(x, dtype)
-        writer.add_tensor(name + ".weight", raw, raw_dtype=dtype)
-        weights[name] = gguf.dequantize(raw, dtype)
+        kind = overrides.get(name, dtype)
+        # BF16 is stored as raw bytes. The fp32 oracle sees the exact rounded
+        # values written to the file, including for mixed-precision weights.
+        raw = gguf.quantize(x, kind)
+        writer.add_tensor(name + ".weight", raw, raw_dtype=kind)
+        weights[name] = gguf.dequantize(raw, kind)
 
     def gain(name, size, scale=1.0):
         weights[name] = rng.uniform(0.8 * scale, 1.2 * scale, size).astype(np.float32)
@@ -87,6 +94,9 @@ def fixture(path, dtype):
         matrix(p + "proj", HIDDEN, PLE)
         gain(p + "post_norm", HIDDEN, 0.4)
         gain(p + "layer_output_scale", 1)
+    if "output" in overrides:
+        matrix("output", VOCAB, HIDDEN)
+    assert overrides.keys() <= weights.keys()
     writer.write_header_to_file()
     writer.write_kv_data_to_file()
     writer.write_tensors_to_file()
@@ -170,8 +180,8 @@ def bind(path):
     return lib
 
 
-def check(lib, path, dtype, device):
-    w = fixture(path, dtype)
+def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None):
+    w = fixture(path, dtype, overrides)
     params = Params(device.encode(), 2, 0, 1, 1024)
     err = C.create_string_buffer(512)
     if device != "cpu":
@@ -181,7 +191,7 @@ def check(lib, path, dtype, device):
         params.gpu_budget_mb = 0
     model = lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
     packed_f16 = device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "avx2-f16"
-    if packed_f16 and dtype.name == "Q8_0":
+    if packed_f16 and dtype.name != "F16":
         assert not model and b"requires F16" in err.value, err.value
         return
     assert model, err.value
@@ -194,10 +204,13 @@ def check(lib, path, dtype, device):
             assert b"AVX2_F16" in desc.value
         if device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "amx-bf16":
             assert b"AMX_BF16" in desc.value
+        if expected_prefill:
+            assert f"prefill={expected_prefill}".encode() in desc.value.split(), desc.value
+            assert (b"AMX_BF16" in desc.value) == expected_prefill.startswith("amx-bf16"), desc.value
         ids = np.array([VOCAB - 1, 0, 3, 0], np.int32)
         out = np.empty((len(ids), HIDDEN), np.float32)
         assert lib.basal_edge_head_rows(model, ids, len(ids), out) == 0
-        np.testing.assert_allclose(out, w["token_embd"][ids], atol=1e-6)
+        np.testing.assert_allclose(out, w.get("output", w["token_embd"])[ids], atol=1e-6)
         ids[-1] = VOCAB
         assert lib.basal_edge_head_rows(model, ids, len(ids), out) != 0
 
@@ -230,7 +243,10 @@ def check(lib, path, dtype, device):
         # The eight 128-token buckets exercise a full AMX prefill pack.
         cases = [(3, 3, 3), (16, 16), (17, 17), (32, 32), (40, 300), (33, 40, 53, 61),
                  (97, 99, 101, 109, 112, 117, 127, 128), (256, 256), (521, 31)]
-        if b"AMX_BF16" in desc.value and dtype.name == "F16":
+        if overrides:
+            # The full set of bucket shapes is covered by the uniform files.
+            cases = [(33, 40, 53, 61)]
+        elif b"AMX_BF16" in desc.value and dtype.name in ("F16", "BF16"):
             # Even a full tile of readout rows must keep per-prompt GEMV.
             cases.append((32,) * 32)
         for lengths in cases:
@@ -253,9 +269,11 @@ def check(lib, path, dtype, device):
         expected = np.linalg.norm(ref, axis=-1)
         np.testing.assert_allclose(norms / expected, 1, atol=0.01)
         cos = np.sum(results * ref, axis=-1) / (norms * expected)
-        print(f"{dtype.name} ({desc.value.decode()}) min cosine {np.min(cos):.8f}")
+        label = dtype.name + "".join(f" {name}={kind.name}" for name, kind in (overrides or {}).items())
+        print(f"{label} ({desc.value.decode()}) min cosine {np.min(cos):.8f}")
         # Q8_0 matmuls can quantize activations too. The fp32 oracle only dequantizes weights.
-        assert np.min(cos) >= (0.9999 if dtype.name == "F16" else 0.998), cos
+        min_cos = 0.998 if dtype.name == "Q8_0" else 0.9999
+        assert np.min(cos) >= min_cos, cos
 
         # A partial bucket large enough to exercise the optional prefill
         # kernels. The short prompts above use their ggml fallback.
@@ -264,7 +282,7 @@ def check(lib, path, dtype, device):
         expected = np.stack([reference(w, prompt, mode) for mode in (0, 1)])
         norms = np.linalg.norm(actual, axis=1) * np.linalg.norm(expected, axis=1)
         cos = np.sum(actual * expected, axis=1) / norms
-        assert np.min(cos) >= (0.9999 if dtype.name == "F16" else 0.998), cos
+        assert np.min(cos) >= min_cos, cos
         if packed_f16:
             # Cap the bucket at 57 so the kernel must handle a final single row.
             params.max_batch_tokens = len(prompt)
@@ -284,13 +302,46 @@ def check(lib, path, dtype, device):
     assert err.value
 
 
+def check_amx(lib, directory):
+    from gguf import GGMLQuantizationType as Type
+
+    def run(kind, expected, overrides=None):
+        check(lib, directory / "dispatch.gguf", kind, "cpu", overrides=overrides, expected_prefill=expected)
+
+    with patch.dict(os.environ):
+        os.environ.pop("BASAL_EDGE_PREFILL", None)
+        run(Type.F16, "amx-bf16(auto)")
+        run(Type.BF16, "amx-bf16(auto)")
+        run(Type.Q8_0, "ggml(auto)")
+        run(Type.F16, "amx-bf16(auto)", {"blk.2.ffn_up": Type.BF16})
+        # A quantized matrix after the final KV layer still disqualifies the
+        # model. Test the three host tables independently, including an untied head.
+        run(Type.F16, "ggml(auto)", {f"blk.{LAYERS - 1}.ffn_down": Type.Q8_0})
+        for table in ("token_embd", "per_layer_token_embd", "output"):
+            run(Type.F16, "amx-bf16(auto)", {table: Type.Q8_0})
+        os.environ["BASAL_EDGE_PREFILL"] = "ggml"
+        run(Type.F16, "ggml(explicit)")
+        os.environ["BASAL_EDGE_PREFILL"] = "amx-bf16"
+        run(Type.F16, "amx-bf16(explicit)")
+
+
 if __name__ == "__main__":
     from gguf import GGMLQuantizationType as Type
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
     parser.add_argument("--device", default="cpu")
+    parser.add_argument("--check-amx", action="store_true", help="require and check AMX-BF16 CPU dispatch")
     args = parser.parse_args()
+    if args.check_amx and args.device != "cpu":
+        parser.error("--check-amx requires --device cpu")
+    lib = bind(args.library)
     with TemporaryDirectory() as directory:
-        for kind in (Type.F16, Type.Q8_0):
-            check(bind(args.library), Path(directory) / (kind.name + ".gguf"), kind, args.device)
+        if args.check_amx:
+            check_amx(lib, Path(directory))
+        else:
+            kinds = [Type.F16, Type.Q8_0]
+            if args.device == "cpu" and sys.platform == "linux" and platform.machine() == "x86_64":
+                kinds.append(Type.BF16)
+            for kind in kinds:
+                check(lib, Path(directory) / (kind.name + ".gguf"), kind, args.device)
