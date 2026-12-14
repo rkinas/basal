@@ -19,7 +19,7 @@ per decision with no KV cache across calls, evaluates only the readout row after
 keeps token, per-layer embedding (PLE), and head tables memory-mapped on the host.
 
 - **CPU serving:**
-  - **Automatic AMX-BF16 and AMX-W8A16 (`BASAL_EDGE_PREFILL=auto`):** on Linux x86_64 servers with AMX tile permission,
+  - **Automatic AMX-BF16 and AMX-W8A16 (`BASAL_EDGE_PREFILL=auto`, Linux only):** on Linux x86_64 servers with AMX tile permission,
     `auto` selects `amx-bf16` for F16 / BF16 files and `amx-w8a16` for `Q8_0 + F16` files (`nano-tier1` and
     `mini-tier1`, offering a lower-memory option next to F16 without activation quantization loss). On an Intel Xeon
     Platinum 8460Y+ (8 physical cores): `nano` F16 `133 ms` @ 256 tok (`2,050/2,052` vs fp32), `mini` F16 `346 ms` @
@@ -114,7 +114,9 @@ adding `+2.0–2.5 pt` on `nano-tier1`/`nano-tier2` (within the 95% CI) and a si
   and `mini-tier1` AVX-512 VNNI dropped `-0.80 pt` `[-1.62, -0.19]` gold accuracy). On Intel AMX servers, `nano-tier1`
   and `mini-tier1` run cleanly via automatic `amx-w8a16`; on AVX2 laptops and non-AMX CPUs, use F16 files (`avx2-f16`)
   while an AVX2 W8A16 path is being built, and keep `tier2` files on GPU / Metal.
-- **Windows:** the Windows x64 CPU + Vulkan wheel is cross-built and the CI workflow has not run yet.
+- **Windows:** the Windows wheel is built with MSVC covering AVX2, AVX-VNNI (laptops), and AVX-512 on CPU, with no AMX
+  (the custom `amx-bf16` and `amx-w8a16` paths are Linux only). The Vulkan module is packaged, but CI has not run it on
+  a GPU yet.
 - **Physical 6 GB / 8 GB NVIDIA GPUs:** none were measured yet; 6 GB and 8 GB CUDA numbers were measured on an NVIDIA
   H100 80 GB under a process memory cap.
 - **`mini` on a laptop CPU:** slow (`2.4 s` per 256-token decision on 8 Xeon Platinum 8460Y+ cores forced to AVX2 with

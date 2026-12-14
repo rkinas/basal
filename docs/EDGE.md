@@ -89,9 +89,9 @@ Flags of `--mode edge`:
 
 ### CPU prefill selection (`BASAL_EDGE_PREFILL`)
 
-On Intel AMX servers, `BASAL_EDGE_PREFILL=auto` selects **`amx-bf16`** for F16 / BF16 files and **`amx-w8a16`**
-automatically for `Q8_0 + F16` files (`nano-tier1` and `mini-tier1`, keeping BF16 activations with no activation
-quantization loss). On AVX2 laptops and other non-AMX CPUs, use the **F16** files (`BASAL_EDGE_PREFILL=avx2-f16`)
+On Linux Intel AMX servers (the custom `amx-bf16` and `amx-w8a16` paths are Linux only), `BASAL_EDGE_PREFILL=auto`
+selects **`amx-bf16`** for F16 / BF16 files and **`amx-w8a16`** automatically for `Q8_0 + F16` files (`nano-tier1` and
+`mini-tier1`, keeping BF16 activations with no activation quantization loss). On AVX2 laptops and other non-AMX CPUs, use the **F16** files (`BASAL_EDGE_PREFILL=avx2-f16`)
 while an AVX2 W8A16 path is being built: ggml's CPU kernels quantize activations for `Q8_0` and K-quant matrix
 multiplications, which loses accuracy on CPU. `tier2` files (which use K-quant FFN weights) remain GPU / Metal files.
 
@@ -245,8 +245,9 @@ two-way reading adds `+2.0` to `+2.5` points on `nano-tier1` / `nano-tier2` (wit
   AVX2 and `mini-tier1` AVX-512 VNNI saw `-0.80 pt` `[-1.62, -0.19]` gold accuracy). On Intel AMX servers, `nano-tier1`
   and `mini-tier1` run cleanly via automatic `amx-w8a16`; on AVX2 laptops and non-AMX CPUs, use the F16 files
   (`avx2-f16`) while an AVX2 W8A16 path is being built, and keep `tier2` files on GPU / Metal.
-- **Windows has not yet been run end to end.** The Windows x64 CPU + Vulkan wheel is cross-built and the CI workflow
-  has not run yet.
+- **Windows:** the Windows wheel is built with MSVC with CPU backends for AVX2, AVX-VNNI (laptops), and AVX-512, and
+  no AMX (the custom `amx-bf16` and `amx-w8a16` paths are Linux only). The Vulkan module is packaged in the Windows
+  wheel, but CI has not run it on a GPU yet.
 - **No physical 6 GB or 8 GB NVIDIA card has been measured yet.** The 6 GB and 8 GB CUDA numbers above were measured on
   an NVIDIA H100 80 GB under a process memory cap (`torch.cuda.set_per_process_memory_fraction` and `--edge-gpu-mb`).
   Real consumer cards will have different latency and bandwidth.
