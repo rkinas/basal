@@ -99,9 +99,13 @@ Packing adds two bytes per packed weight alongside the file mapping. Linux can r
 
 Vulkan disables the integer dot product path by default and requires at least FP16 activations for matrix multiplies with quantized weights, including KHR cooperative matrices. The device description reports `vk_integer_dot_policy=off vk_activations=f16-or-f32`. To let ggml choose both settings, set `BASAL_EDGE_VULKAN_INTEGER_DOT=1` before the first load. This reports `vk_integer_dot_policy=allowed vk_activations=backend`. An existing `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT` takes precedence. ggml checks for its presence, so even `0` disables the path. Dynamic and Vulkan builds set the process-wide policy at first backend registration, including a CPU-first load.
 
-Token, per-layer and head tables stay memory-mapped on the host for both values of `host_tables`. Only gathered rows transfer. GPU load checks transformer weights, the graph arena at the largest supported prompt within capacity, and a reserve for the driver and kernel workspace. CUDA reserves at least 896 MiB, increasing this to 768 MiB plus the largest prefill conversion workspace rounded up to 16 MiB when needed. Other GPU backends reserve 384 MiB. Driver allocations can vary.
+Token, per-layer and head tables stay memory-mapped on the host for both values of `host_tables`. Only gathered rows transfer. For F16, Q8_0, IQ4_XS and Q6_K the runtime tests the device's `GET_ROWS` output against the host decoder at load. The sample includes signed zeros and subnormal scales. Each table that passes transfers in its original format. An unsupported operation or bit mismatch selects host decoding and FP32 transfer for that table. The device description shows the two actual transfer types in token and per-layer order, for example `upload=q8_0/iq4_xs`.
 
-The limit is the smaller of reported free memory and a nonzero `gpu_budget_mb` in MiB. Mini tier 1 on an H100 planned 6,098 MiB at 4,096 tokens and 6,139 MiB at 4,352 tokens. A display or another process can leave too little free memory on a 6 GiB card. If the requested graph exceeds the budget, load reports the largest context that fits. Lower `--edge-batch-tokens` to the suggested value or use a smaller file such as mini tier 2. At 6,000 MiB the mini tier 1 limit was 3,328 tokens.
+`--edge-threads` controls host gathering on GPU too. Zero selects up to eight available physical cores, and one runs inline. For larger transfers the default build reuses CPU workers that sleep between requests. Small transfers run inline to avoid wakeup costs. The device description reports the pool size as `gather_threads`.
+
+GPU load checks transformer weights, the graph arena at the largest supported prompt within capacity, and a reserve for the driver and kernel workspace. CUDA reserves at least 896 MiB, increasing this to 768 MiB plus the largest prefill conversion workspace rounded up to 16 MiB when needed. Other GPU backends reserve 384 MiB. Driver allocations can vary.
+
+The limit is the smaller of reported free memory and a nonzero `gpu_budget_mb` in MiB. When the compressed plan exceeds the budget, the loader also tries FP32 uploads before reducing capacity. On the H100, mini tier 1 needed a 6,095 MiB budget for 4,096 tokens and accepted 4,352 causal tokens at 6,144 MiB. A display or another process can leave too little free memory on a 6 GiB card. If the requested graph exceeds the budget, load reports the largest context that fits. Lower `--edge-batch-tokens` to the suggested value or use a smaller file such as mini tier 2. At 6,000 MiB the mini tier 1 limit was 3,584 tokens.
 
 ## Check and measure
 
@@ -114,6 +118,8 @@ python native/edge/bench.py model.gguf --lib "$lib" --threads 8 --batch-sizes 1 
 python native/edge/tests/parity_dump.py public-reference model.gguf --lib "$lib" --out candidate
 python tools/edge/compare.py public-reference candidate --gate runtime
 ```
+
+On a GPU with two available CPU cores, run `python native/edge/tests/check_gather.py "$lib" --device cuda` (or `metal` or `vulkan`). It compares raw hidden-state bits against an equivalent FP32 table fixture across thread counts, changing batch lengths and padding.
 
 The parity commands use the separate quality tools and a public reference dump. Benchmark JSON reports warm median latency, throughput and process peak RSS. Measure device memory separately.
 

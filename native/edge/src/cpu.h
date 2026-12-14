@@ -18,7 +18,7 @@ struct CpuPool {
     CpuPool &operator=(const CpuPool &) = delete;
     ~CpuPool();
 
-    void attach(ggml_backend_t cpu, int requested_threads);
+    void attach(ggml_backend_t cpu, int requested_threads, bool host_gather = false);
     ggml_backend_buffer_type_t packed_type(const ggml_tensor *weight) const;
 
     int threads = 0;

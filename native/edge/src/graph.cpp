@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
 
@@ -26,11 +28,13 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     };
     // A CUDA pack always has exactly one standalone GEMM's worth of columns.
     // Keep the row maps in one upload alongside the readout indices.
-    read = input(GGML_TYPE_I32, batch + (lanes > 1 ? padded + total : 0));
-    auto last = read;
+    const bool stage = w.upload_tokens || w.upload_ple;
+    const int maps = batch + (lanes > 1 ? padded + total : 0);
+    read = input(GGML_TYPE_I32, maps + (stage ? total : 0));
+    auto last = read->ne[0] == batch ? read : ggml_view_1d(c, read, batch, 0);
+    if (stage) local_ids = ggml_view_1d(c, read, total, maps * sizeof(int32_t));
     Tensor expand = nullptr, compact = nullptr;
     if (lanes > 1) {
-        last = ggml_view_1d(c, read, batch, 0);
         expand = ggml_view_1d(c, read, padded, batch * sizeof(int32_t));
         compact = ggml_view_1d(c, read, total, (batch + padded) * sizeof(int32_t));
         for (auto part : {last, expand, compact}) ggml_build_forward_expand(graph, part);
@@ -80,8 +84,24 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
 
     Tensor x, table;
     if (gpu) {
-        embeddings = x = input(GGML_TYPE_F32, h, total);
-        ple = table = input(GGML_TYPE_F32, layers * p, total);
+        // Local row indices select only the uploaded rows. GET_ROWS decodes
+        // directly to F32, including formats unavailable through ggml_cast.
+        auto rows = [&](Tensor src, Tensor &in, bool encoded) {
+            if (encoded) {
+                in = input(src->type, src->ne[0], total);
+                auto decoded = ggml_get_rows(c, in, local_ids);
+                if (ggml_backend_supports_op(gpu, decoded)) return decoded;
+            }
+            in = input(GGML_TYPE_F32, src->ne[0], total);
+            return in;
+        };
+        x = rows(w.tokens, embeddings, w.upload_tokens);
+        table = rows(w.per_layer, ple, w.upload_ple);
+        if (local_ids) {
+            // Decode both inputs before projection. Otherwise the compressed
+            // PLE buffer stays live and fragments mini's 6 GiB memory plan.
+            for (auto part : {last, x, table}) ggml_build_forward_expand(graph, part);
+        }
     } else {
         ids = input(GGML_TYPE_I32, total);
         x = ggml_get_rows(c, w.tokens, ids);
@@ -225,6 +245,12 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
         }
         used += lens[b];
     }
+    if (local_ids) {
+        // Reuse a single zero row for every unused slot in a length bucket.
+        auto indices = last.end() - local_ids->ne[0];
+        std::iota(indices, indices + used, 0);
+        std::fill(indices + used, last.end(), used);
+    }
     upload(read, last.data());
     upload(pos[0], positions.data());
     upload(pos[1], read_pos.data());
@@ -232,10 +258,29 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
     if (ids) {
         upload(ids, padded.data());
     } else {
-        for (auto pair : {std::make_pair(w.tokens, embeddings), std::make_pair(w.per_layer, ple)}) {
-            std::vector<float> rows(ggml_nelements(pair.second));
-            gather(pair.first, padded.data(), used, rows.data());
-            upload(pair.second, rows.data());
+        for (auto [src, dst] : {std::make_pair(w.tokens, embeddings), std::make_pair(w.per_layer, ple)}) {
+            if (dst->type == GGML_TYPE_F32) {
+                const auto count = ggml_nelements(dst);
+                std::unique_ptr<float[]> rows(new float[count]);
+                w.host_gather->run(src, padded.data(), used, rows.get(), false);
+                std::fill(rows.get() + used * src->ne[0], rows.get() + count, 0.0f);
+                upload(dst, rows.get());
+                continue;
+            }
+            const size_t stride = dst->nb[1];
+            const bool pad = used < dst->ne[1];
+            const size_t size = stride * (used + pad);
+            std::unique_ptr<uint8_t[]> rows(new uint8_t[size]);
+            w.host_gather->run(src, padded.data(), used, rows.get(), true);
+            if (pad) std::memset(rows.get() + used * stride, 0, stride);
+            if (pad && dst->type == GGML_TYPE_Q6_K) {
+                // In Q6_K a zero-filled block decodes as -0. Set the high
+                // two bits to 10 so every signed code is zero, preserving +0.
+                const size_t block = ggml_blck_size(dst->type);
+                for (size_t i = used * stride; i < size; i += ggml_type_size(dst->type))
+                    std::memset(rows.get() + i + block / 2, 0xaa, block / 4);
+            }
+            ggml_backend_tensor_set(dst, rows.get(), 0, size);
         }
     }
 

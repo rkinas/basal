@@ -16,7 +16,7 @@ extern "C" {
 typedef struct basal_edge_model basal_edge_model;
 typedef struct {
     const char *device;        /* cpu, metal, cuda, vulkan or auto */
-    int n_threads;             /* 0 selects physical cores */
+    int n_threads;             /* 0 selects physical cores, up to 8 for GPU table gathers */
     int64_t gpu_budget_mb;     /* MiB, 0 for available device memory */
     int host_tables;           /* 1 requests host tables, also the default */
     int max_batch_tokens;      /* 0 defaults to 4096 */

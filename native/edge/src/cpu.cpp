@@ -165,7 +165,7 @@ int physical_cores(int fallback) {
 
 } // namespace
 
-void CpuPool::attach(ggml_backend_t cpu, int requested_threads) {
+void CpuPool::attach(ggml_backend_t cpu, int requested_threads, bool host_gather) {
     if (!cpu || pool) throw std::runtime_error("cannot attach edge CPU thread pool");
     if (requested_threads < 0 || requested_threads > GGML_MAX_N_THREADS) {
         throw std::invalid_argument("invalid edge CPU thread count");
@@ -174,7 +174,7 @@ void CpuPool::attach(ggml_backend_t cpu, int requested_threads) {
     auto reg = ggml_backend_dev_backend_reg(device);
     isa = cpu_isa(reg);
     const char *repack = std::getenv("BASAL_EDGE_REPACK");
-    if (!repack || std::string_view(repack) != "0") {
+    if (!host_gather && (!repack || std::string_view(repack) != "0")) {
         extra = proc<ggml_backend_dev_get_extra_bufts_t>(reg, "ggml_backend_dev_get_extra_bufts")(device);
     }
 
@@ -182,6 +182,13 @@ void CpuPool::attach(ggml_backend_t cpu, int requested_threads) {
 #ifdef __linux__
     auto cpus = placement(requested_threads);
     if (!cpus.empty()) available = static_cast<int>(cpus.size());
+    if (host_gather) {
+        // OpenMP workers may serve other libraries after this gather.
+        // Only pin threads owned by the model's private pthread pool.
+        auto features = proc<ggml_backend_get_features_t>(reg, "ggml_backend_get_features")(reg);
+        for (auto f = features; f->name; ++f)
+            if (std::string_view(f->name) == "OPENMP") cpus.clear();
+    }
     if (const char *allocation = std::getenv("SLURM_CPUS_PER_TASK")) {
         long limit = std::strtol(allocation, nullptr, 10);
         if (limit > 0 && limit < available) available = static_cast<int>(limit);
@@ -195,7 +202,11 @@ void CpuPool::attach(ggml_backend_t cpu, int requested_threads) {
     if (!requested_threads) available = physical_cores(available);
 #endif
     threads = std::min(requested_threads ? requested_threads : GGML_MAX_N_THREADS, available);
+    // GPU gather is bandwidth-bound and separated by long GPU calls.
+    // Avoid waking a full server or spinning between transfers.
+    if (host_gather && !requested_threads) threads = std::min(threads, 8);
     auto params = ggml_threadpool_params_default(threads);
+    if (host_gather) params.poll = 0;
 #ifdef __linux__
     if (!cpus.empty()) {
         // ggml's pthread pool assigns the last set bit to the caller.

@@ -101,7 +101,7 @@ With eight decisions per call, the full public replay matched the standalone hid
 
 The startup probe took 333 ms for nano tier 2 and 428 ms for mini tier 1 on the first load in a fresh process. Warm medians over three reloads were 134 and 218 ms respectively. A negative control that packed mini's per-layer embedding projection changed outputs past column 128. The probe disabled packing, and both input orders then matched standalone execution exactly.
 
-### HTTP throughput
+### HTTP throughput with FP32 uploads
 
 The default enables guarded packing of up to four prompts within one 256-token tile. `BASAL_EDGE_CUDA_BATCH=1` runs each prompt alone. Both configurations use the same cuBLAS build. The tables report **decisions per second at 4 / 16 concurrent clients** on one H100 with one engine thread, one option order and calibration disabled. Each pair is a single timed pass at each client count. All timed requests succeeded. The tier 2 files use the original recipes.
 
@@ -128,3 +128,27 @@ The second workload used four host cores and the public `LocalLLaMA/typed-decisi
 The engine comparison used `--table-offload auto` at revision `31da0039`, with math attention, `fast-nocompile` on nano and `int8` (W8A16, CPU weight loading) on mini. Both runs confirmed host-resident tables. The 6,144 MiB cap applied to the Edge memory plan or the PyTorch allocator. Device usage was sampled every 50 ms.
 
 We rejected wider grouping. The experiment packed three or four prompts into two or three tiles of their original width, keeping attention and per-layer embedding projections separate. The startup check allowed 256- and 512-token tiles on mini and only 256 on nano. Both orders of the full replay were bitwise exact with that check enabled and peaked at 6,065 MiB. On typed requests, nano throughput changed by less than 1% and mini throughput fell by 6–7% versus running alone.
+
+### Compressed table uploads
+
+On the same H100, nano tier 1 transferred 1.16 MiB of IQ4_XS per-layer rows at 256 tokens, down from 8.75 MiB of FP32. Token rows fell from 1.50 MiB to 0.398 MiB. The following medians use one host thread and a single two-way prompt. Each length had four warmups and 12 distinct matched inputs. All 24 hidden-state hashes matched.
+
+| Tokens | FP32 upload, wall ms | Compressed, wall ms | Compressed, kernel ms |
+| ---: | ---: | ---: | ---: |
+| 256 | 12.907 | 8.649 | 5.734 |
+| 512 | 18.872 | 10.643 | 6.904 |
+
+Wall times come from uninstrumented runs. Kernel times are the union of active CUDA intervals from a separate Nsight Systems trace. Profiling itself slowed some forwards substantially.
+
+The same public typed HTTP workload as above gave the following decisions per second at **4 / 16 clients** with one gather thread. Peaks cover both client counts and startup. Every request succeeded.
+
+| Model | FP32 uploads, guarded packing | Compressed, guarded packing | Compressed peak MiB |
+| --- | ---: | ---: | ---: |
+| nano tier 1 | 70.98 / 71.97 | 124.34 / 126.96 | 3,163 |
+| nano tier 2 | 70.43 / 71.14 | 128.72 / 131.59 | 2,805 |
+| mini tier 1 | 43.19 / 43.65 | 62.52 / 63.30 | 5,931 |
+| mini tier 2 | 43.13 / 43.47 | 62.02 / 62.82 | 4,965 |
+
+Four gather threads on nano tier 1 produced 120.67 / 123.11 decisions per second. Table offload in the engine was faster on nano (146.66 / 161.00) and slower on mini (32.26 / 32.25). The engine used different transformer weight formats.
+
+At a 6,000 MiB budget, mini tier 1 accepted 3,584 causal tokens and rejected 3,585. At 6,144 MiB it accepted 4,352 and rejected 4,353. On M4 Pro, a 4,390 MiB budget selected host decoding for nano F16, lowering arena usage from 450 to 420 MiB. The 4,096-token output was bitwise identical to the device-decoded result.

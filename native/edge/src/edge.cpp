@@ -157,11 +157,35 @@ struct basal_edge_model {
             // Reserve enough arena space for a full pack before accepting work.
             // Account for allocator-independent driver and kernel workspace too.
             int t = bucket(std::min(capacity, edge::max_causal));
-            edge::Graph worst(w, gpu.get(), t, 1);
-            size_t scratch = 0;
-            ggml_gallocr_reserve_n_size(alloc.get(), worst.graph, nullptr, nullptr, &scratch);
-            if (cuda) margin = cuda_reserve(worst.graph);
-            size_t required = w.device_bytes + scratch + margin;
+            const auto tokens = w.upload_tokens, ple = w.upload_ple;
+            struct Plan {
+                edge::Graph graph;
+                size_t scratch = 0, reserve = gpu_reserve;
+                size_t bytes() const { return scratch + reserve; }
+            };
+            auto size_plan = [&](int length, bool encoded) {
+                w.upload_tokens = encoded && tokens;
+                w.upload_ple = encoded && ple;
+                Plan plan{edge::Graph(w, gpu.get(), length, 1)};
+                auto g = plan.graph.graph;
+                ggml_gallocr_reserve_n_size(alloc.get(), g, nullptr, nullptr, &plan.scratch);
+                if (cuda) plan.reserve = cuda_reserve(g);
+                return plan;
+            };
+            auto choose_plan = [&](int length) {
+                auto plan = size_plan(length, true);
+                // Some shapes need extra arena space to decode on device.
+                // Retry the original FP32 inputs before reducing capacity.
+                if ((tokens || ple) && w.device_bytes + plan.bytes() > limit) {
+                    auto host = size_plan(length, false);
+                    if (host.bytes() < plan.bytes()) return host;
+                    w.upload_tokens = tokens;
+                    w.upload_ple = ple;
+                }
+                return plan;
+            };
+            auto plan = choose_plan(t);
+            size_t required = w.device_bytes + plan.bytes();
             if (required > limit) {
                 // CUDA flash dispatch can change at bucket boundaries.
                 // Check smaller buckets from the top. On backends with
@@ -169,10 +193,7 @@ struct basal_edge_model {
                 int fit = 0, upper = t;
                 while (upper - fit > (cuda ? cuda_tile : 1)) {
                     int n = cuda ? upper - cuda_tile : (upper + fit) / 2;
-                    edge::Graph probe(w, gpu.get(), n, 1);
-                    size_t bytes = 0;
-                    ggml_gallocr_reserve_n_size(alloc.get(), probe.graph, nullptr, nullptr, &bytes);
-                    if (w.device_bytes + bytes + (cuda ? cuda_reserve(probe.graph) : gpu_reserve) <= limit) {
+                    if (w.device_bytes + choose_plan(n).bytes() <= limit) {
                         fit = n;
                         if (cuda) break;
                     } else {
@@ -187,6 +208,9 @@ struct basal_edge_model {
                 error << (w.hidden == 2560 ? "a smaller GGUF such as mini-tier2" : "a smaller GGUF");
                 throw std::runtime_error(error.str());
             }
+            auto &worst = plan.graph;
+            size_t scratch = plan.scratch;
+            margin = plan.reserve;
             if (!ggml_gallocr_reserve(alloc.get(), worst.graph))
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
             s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib
@@ -194,6 +218,9 @@ struct basal_edge_model {
             if (vulkan)
                 s << " vk_integer_dot_policy=" << vk_dot
                   << " vk_activations=" << (w.vk_float_activations ? "f16-or-f32" : "backend");
+            w.host_gather = std::make_unique<edge::HostGather>(p.n_threads);
+            s << " gather_threads=" << w.host_gather->threads()
+              << " upload=" << ggml_type_name(worst.embeddings->type) << "/" << ggml_type_name(worst.ple->type);
             if (cuda) {
                 auto start = std::chrono::steady_clock::now();
                 auto reason = configure_cuda_batch(scratch, margin);

@@ -165,6 +165,47 @@ Weights::Weights(const char *path) : file(path) {
     }
 }
 
+// Check the device's actual GET_ROWS arithmetic once per table format.
+// Drivers can flush half subnormals or change the sign of a decoded zero.
+// Use a small synthetic sample so cold vocabulary pages stay untouched.
+static bool exact_upload(ggml_backend_t gpu, ggml_type type) {
+    if (type != GGML_TYPE_Q8_0 && type != GGML_TYPE_Q6_K &&
+        type != GGML_TYPE_IQ4_XS && type != GGML_TYPE_F16) return false;
+    constexpr int width = 256;
+    constexpr uint16_t scales[] = {0, 0x8000, 1, 0x83ff, 0x0400, 0x3456, 0xb555, 0x7bff};
+    constexpr int rows = sizeof(scales) / sizeof(*scales);
+    ggml_context_ptr ctx(ggml_init({3 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4, false),
+                                    nullptr, true}));
+    if (!ctx) throw std::bad_alloc();
+    auto graph = ggml_new_graph_custom(ctx.get(), 4, false);
+    auto src = ggml_new_tensor_2d(ctx.get(), type, width, rows);
+    auto ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, rows);
+    auto out = ggml_get_rows(ctx.get(), src, ids);
+    if (!ggml_backend_supports_op(gpu, out)) return false;
+    ggml_build_forward_expand(graph, out);
+    ggml_gallocr_ptr alloc(ggml_gallocr_new(ggml_backend_get_default_buffer_type(gpu)));
+    if (!alloc || !ggml_gallocr_alloc_graph(alloc.get(), graph)) return false;
+
+    std::vector<uint8_t> data(ggml_nbytes(src));
+    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(137 * i + 19);
+    const auto block = ggml_type_size(type);
+    const size_t scale = type == GGML_TYPE_Q6_K ? block - 2 : 0;
+    int32_t indices[rows];
+    float reference[rows * width], decoded[rows * width];
+    for (int i = 0; i < rows; ++i) {
+        indices[i] = i;
+        auto row = data.data() + i * src->nb[1];
+        for (size_t j = scale; j < src->nb[1]; j += block)
+            std::memcpy(row + j, scales + i, sizeof(uint16_t));
+        ggml_get_type_traits(type)->to_float(row, reference + i * width, width);
+    }
+    ggml_backend_tensor_set(src, data.data(), 0, data.size());
+    ggml_backend_tensor_set(ids, indices, 0, sizeof(indices));
+    if (ggml_backend_graph_compute(gpu, graph) != GGML_STATUS_SUCCESS) return false;
+    ggml_backend_tensor_get(out, decoded, 0, sizeof(decoded));
+    return std::memcmp(reference, decoded, sizeof(decoded)) == 0;
+}
+
 // One allocation per buffer type, with the original GGUF tensors retained as
 // the graph's weight handles. The vocab tables never enter a device buffer.
 void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
@@ -223,6 +264,9 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
         }
         packed += " prefill=" + opt + (automatic ? "(auto)" : "(explicit)");
         if (automatic) packed += " reason=" + reason;
+    } else {
+        upload_tokens = exact_upload(gpu, tokens->type);
+        upload_ple = tokens->type == per_layer->type ? upload_tokens : exact_upload(gpu, per_layer->type);
     }
     if (avx2 || bf16) {
         prefill.insert(projection);
@@ -304,6 +348,46 @@ void gather(Tensor table, const int32_t *ids, int n, float *out) {
         else std::memcpy(out, row, table->ne[0] * sizeof(float));
         out += table->ne[0];
     }
+}
+
+HostGather::HostGather(int requested_threads) {
+    if (requested_threads == 1) return;
+    cpu.reset(ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr));
+    if (!cpu) return; // A GPU-only installation can still gather serially.
+    pool.attach(cpu.get(), requested_threads, true);
+    if (pool.threads == 1) return;
+    auto bytes = ggml_tensor_overhead() + GGML_MEM_ALIGN + ggml_graph_overhead_custom(1, false);
+    ctx.reset(ggml_init({bytes, nullptr, false}));
+    if (!ctx) throw std::bad_alloc();
+    graph = ggml_new_graph_custom(ctx.get(), 1, false);
+    auto op = ggml_custom_4d(ctx.get(), GGML_TYPE_F32, 1, 1, 1, 1, nullptr, 0,
+                            copy, GGML_N_TASKS_MAX, &job);
+    ggml_build_forward_expand(graph, op);
+}
+
+void HostGather::copy(Tensor, int ith, int nth, void *data) {
+    const auto &j = *static_cast<const Job *>(data);
+    int first = j.n * ith / nth, end = j.n * (ith + 1) / nth;
+    if (!j.raw) {
+        gather(j.table, j.ids + first, end - first, reinterpret_cast<float *>(j.out) + first * j.table->ne[0]);
+        return;
+    }
+    const auto stride = j.table->nb[1];
+    const auto base = static_cast<const char *>(j.table->data);
+    for (int i = first; i < end; ++i)
+        std::memcpy(j.out + i * stride, base + j.ids[i] * stride, stride);
+}
+
+void HostGather::run(Tensor table, const int32_t *ids, int n, void *out, bool raw) {
+    job = {table, ids, n, static_cast<char *>(out), raw};
+    size_t bytes = n * (raw ? table->nb[1] : table->ne[0] * sizeof(float));
+    // Copies and Q8_0 conversions need larger chunks to amortize wakeups.
+    size_t grain = (raw || table->type == GGML_TYPE_Q8_0 ? 256 : 128) * 1024;
+    if (!graph || n < pool.threads || bytes < size_t(pool.threads) * grain)
+        return copy(nullptr, 0, 1, &job);
+    CpuAffinity guard(pool);
+    auto status = ggml_backend_graph_compute(cpu.get(), graph);
+    if (status != GGML_STATUS_SUCCESS) throw std::runtime_error(ggml_status_to_string(status));
 }
 
 } // namespace edge
