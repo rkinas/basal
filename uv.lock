@@ -346,7 +346,7 @@ source = { directory = "native/edge" }
 
 [[package]]
 name = "basal-engine"
-version = "3.0.6"
+version = "3.0.7"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
@@ -471,7 +471,7 @@ provides-extras = ["edge", "fp8", "nvfp4", "vllm", "mlx", "media", "gguf", "gguf
 
 [[package]]
 name = "basal-sdk"
-version = "3.0.6"
+version = "3.0.7"
 source = { editable = "clients/python" }
 dependencies = [
     { name = "httpx" },
