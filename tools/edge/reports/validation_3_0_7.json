@@ -26,7 +26,8 @@
       "gguf_path": "edge307/runtime/nano-f16.gguf",
       "recipe": null,
       "disk_bytes": 9273528416,
-      "disk_gib": 8.637
+      "disk_gib": 8.637,
+      "release_filename": "basal-omni-2.0-nano-edge-F16.gguf"
     },
     "nano-tier1": {
       "model": "nano",
@@ -36,7 +37,8 @@
       "disk_gib": 3.573,
       "blocks_gib": 1.998,
       "ple_table_gib": 1.162,
-      "token_embd_gib": 0.398
+      "token_embd_gib": 0.398,
+      "release_filename": "basal-omni-2.0-nano-edge-Q8.gguf"
     },
     "nano-tier2": {
       "model": "nano",
@@ -46,14 +48,16 @@
       "disk_gib": 3.227,
       "blocks_gib": 1.743,
       "ple_table_gib": 1.162,
-      "token_embd_gib": 0.308
+      "token_embd_gib": 0.308,
+      "release_filename": "basal-omni-2.0-nano-edge-Q6.gguf"
     },
     "mini-f16": {
       "model": "mini",
       "gguf_path": "edge307/runtime/mini-f16.gguf",
       "recipe": null,
       "disk_bytes": 14942972416,
-      "disk_gib": 13.917
+      "disk_gib": 13.917,
+      "release_filename": "basal-omni-2.0-mini-edge-F16.gguf"
     },
     "mini-tier1": {
       "model": "mini",
@@ -63,7 +67,8 @@
       "disk_gib": 7.302,
       "blocks_gib": 4.47,
       "ple_table_gib": 2.153,
-      "token_embd_gib": 0.664
+      "token_embd_gib": 0.664,
+      "release_filename": "basal-omni-2.0-mini-edge-Q8.gguf"
     },
     "mini-tier2": {
       "model": "mini",
@@ -73,7 +78,8 @@
       "disk_gib": 6.464,
       "blocks_gib": 3.783,
       "ple_table_gib": 2.153,
-      "token_embd_gib": 0.513
+      "token_embd_gib": 0.513,
+      "release_filename": "basal-omni-2.0-mini-edge-Q5.gguf"
     }
   },
   "runtimes": [
@@ -86,6 +92,10 @@
       "label": "CUDA cuBLAS"
     },
     {
+      "id": "cuda_sm120",
+      "label": "CUDA SM120 (RTX 5080, RunPod preflight)"
+    },
+    {
       "id": "vulkan_nointdot",
       "label": "Vulkan (int-dot off)"
     },
@@ -96,6 +106,10 @@
     {
       "id": "cpu_amx_bf16",
       "label": "CPU amx-bf16"
+    },
+    {
+      "id": "cpu_avx2_w8a16",
+      "label": "CPU avx2-w8a16"
     },
     {
       "id": "cpu_avx2_f16",
@@ -372,6 +386,14 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm120": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 5080 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx2-f16 on AVX2 CPUs"
       }
     },
     "nano-tier1": {
@@ -678,6 +700,119 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007726,
+        "bf16_ratio": 1.76,
+        "p99_dp": 0.054358,
+        "max_dp": 0.100897,
+        "same_top_all": 0.99269,
+        "same_top_all_count": "2037/2052",
+        "same_top_all_matched": 2037,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.99968,
+        "hidden_cos_min": 0.995749,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.431,
+          0.297
+        ],
+        "backend": "CUDA0 weights=2045MiB arena=421MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=262 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 21.22,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/nano-tier1/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=2045MiB arena=393MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=258 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 7.779,
+              "peak_rss_mib": 607.5
+            },
+            "1024": {
+              "median_ms": 17.41,
+              "peak_rss_mib": 702.8
+            },
+            "4096": {
+              "median_ms": 100.496,
+              "peak_rss_mib": 1052.1
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier1/speed.jsonl"
+        ],
+        "peak_vram_mib": 2866,
+        "vram_source_file": "vram/nano-tier1.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007032,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.050134,
+        "max_dp": 0.084821,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999797,
+        "hidden_cos_min": 0.995176,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.294,
+          0.295
+        ],
+        "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 584.72,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/avx-w8/auto1/nano-tier1-avx2-auto/2052-67539237/check.json",
+        "job": "67539237",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 569.164,
+              "peak_rss_mib": 2129.4
+            },
+            "1024": {
+              "median_ms": 2897.096,
+              "peak_rss_mib": 2293.7
+            },
+            "4096": {
+              "median_ms": 14099.764,
+              "peak_rss_mib": 2957.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/avx-w8/auto1/nano-tier1-avx2-auto/speed-67539239/speed.jsonl"
+        ],
+        "speed_job": "67539239",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       }
     },
     "nano-tier2": {
@@ -945,6 +1080,68 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.008489,
+        "bf16_ratio": 1.93,
+        "p99_dp": 0.057416,
+        "max_dp": 0.12345,
+        "same_top_all": 0.992203,
+        "same_top_all_count": "2036/2052",
+        "same_top_all_matched": 2036,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.999584,
+        "hidden_cos_min": 0.99437,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.659169,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.576,
+          0.148
+        ],
+        "backend": "CUDA0 weights=1784MiB arena=420MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=256 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "nano-tier2-recut.gguf",
+        "elapsed_s": 20.65,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/nano-tier2-recut/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=1784MiB arena=391MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=256 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 7.539,
+              "peak_rss_mib": 606.9
+            },
+            "1024": {
+              "median_ms": 17.148,
+              "peak_rss_mib": 704.1
+            },
+            "4096": {
+              "median_ms": 101.841,
+              "peak_rss_mib": 1036.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier2-recut/speed.jsonl"
+        ],
+        "peak_vram_mib": 2604,
+        "vram_source_file": "vram/nano-tier2-recut.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "Contains K-quant FFN blocks (not eligible for Q8_0+F16 avx2-w8a16; GPU/Metal tier)"
       }
     },
     "mini-f16": {
@@ -1231,6 +1428,14 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm120": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 5080 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx2-f16 on AVX2 CPUs"
       }
     },
     "mini-tier1": {
@@ -1562,6 +1767,119 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004995,
+        "bf16_ratio": 1.63,
+        "p99_dp": 0.039981,
+        "max_dp": 0.08124,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_all_matched": 2041,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.999449,
+        "hidden_cos_min": 0.991025,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722738,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.394,
+          0.196
+        ],
+        "backend": "CUDA0 weights=4577MiB arena=600MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=403 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 59.57,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/mini-tier1-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=4577MiB arena=561MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=401 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 21.393,
+              "peak_rss_mib": 617.3
+            },
+            "1024": {
+              "median_ms": 51.698,
+              "peak_rss_mib": 720.6
+            },
+            "4096": {
+              "median_ms": 246.997,
+              "peak_rss_mib": 1112.1
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier1-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 5634,
+        "vram_source_file": "vram/mini-tier1-ple-q6k.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004753,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.038745,
+        "max_dp": 0.087373,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999666,
+        "hidden_cos_min": 0.988569,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.495,
+          0.097
+        ],
+        "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 2168.39,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/avx-w8/auto1/mini-tier1-ple-q6k-avx2-auto/2052-67539237/check.json",
+        "job": "67539237",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 2193.937,
+              "peak_rss_mib": 4677.4
+            },
+            "1024": {
+              "median_ms": 11238.927,
+              "peak_rss_mib": 4890.6
+            },
+            "4096": {
+              "median_ms": 50911.01,
+              "peak_rss_mib": 5749.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/avx-w8/auto1/mini-tier1-ple-q6k-avx2-auto/speed-67539239/speed.jsonl"
+        ],
+        "speed_job": "67539239",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
       }
     },
     "mini-tier2": {
@@ -1831,16 +2149,78 @@
         "pass_dp_le_2x_bf16": true,
         "pass_gold_ci95": true,
         "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005817,
+        "bf16_ratio": 1.9,
+        "p99_dp": 0.037194,
+        "max_dp": 0.107139,
+        "same_top_all": 0.993665,
+        "same_top_all_count": "2039/2052",
+        "same_top_all_matched": 2039,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.998827,
+        "hidden_cos_min": 0.982571,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722738,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.396,
+          0.194
+        ],
+        "backend": "CUDA0 weights=3874MiB arena=610MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=377 blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "mini-tier2-ple-q6k.gguf",
+        "elapsed_s": 57.78,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/mini-tier2-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=3874MiB arena=570MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=379 blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 20.428,
+              "peak_rss_mib": 615.9
+            },
+            "1024": {
+              "median_ms": 50.744,
+              "peak_rss_mib": 721.8
+            },
+            "4096": {
+              "median_ms": 246.158,
+              "peak_rss_mib": 1097.2
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier2-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 4942,
+        "vram_source_file": "vram/mini-tier2-ple-q6k.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "Contains K-quant FFN blocks (not eligible for Q8_0+F16 avx2-w8a16; GPU/Metal tier)"
       }
     }
   },
   "gaps": [],
   "summary": {
-    "measured_cells": 28,
-    "passed_cells": 28,
+    "measured_cells": 34,
+    "passed_cells": 34,
     "failed_cells": 0,
     "gap_cells": 0,
-    "na_cells": 14,
-    "total_cells": 42
+    "na_cells": 20,
+    "total_cells": 54
   }
 }
