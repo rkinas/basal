@@ -40,9 +40,18 @@ def main():
         assert base.files and cuda.files and set(base.files).isdisjoint(cuda.files)
         # Hosted runners lack the NVIDIA driver. All user-space dependencies
         # must still resolve from the environment, including the CUDA wheels.
-        for line in subprocess.check_output(["ldd", plugin], text=True).splitlines():
+        required = {"libcudart.so.12": "cuda_runtime", "libcublas.so.12": "cublas", "libcublasLt.so.12": "cublas"}
+        found = set()
+        for line in subprocess.check_output(["ldd", plugin], text=True, env={"PATH": "/usr/bin:/bin"}).splitlines():
             if "not found" in line:
                 assert line.split()[0] == "libcuda.so.1", line
+            name, _, resolved = line.strip().partition(" => ")
+            if name.startswith(("libcudart.so.", "libcublas.so.", "libcublasLt.so.")):
+                assert name in required, f"Unexpected CUDA dependency: {line}"
+                wheel_lib = package.parent / "nvidia" / required[name] / "lib" / name
+                assert Path(resolved.rsplit(" (", 1)[0]).samefile(wheel_lib), line
+                found.add(name)
+        assert found == set(required), f"Missing CUDA dependencies: {set(required) - found}"
     print(lib, flush=True)
     subprocess.run([sys.executable, Path(__file__).with_name("test_forward.py"), lib, "--device", "cpu"], check=True)
 

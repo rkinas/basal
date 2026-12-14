@@ -110,7 +110,10 @@ jobs:
           uv pip install base/*.whl dist/*-py3-none-linux_x86_64.whl numpy==2.3.5 gguf==0.19.0
       # Hosted runners have no GPU. Check plugin placement and the base ABI without loading a driver.
       - name: Check installed CUDA plugin
-        run: uv run --no-sync python -I native/edge/tests/check_wheel.py --cuda
+        run: |
+          export PATH="$PWD/.venv/bin:/usr/bin:/bin" LD_LIBRARY_PATH=""
+          unset CUDA_HOME CUDA_PATH CUDAToolkit_ROOT
+          python -I native/edge/tests/check_wheel.py --cuda
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: edge-linux-x86_64-cuda

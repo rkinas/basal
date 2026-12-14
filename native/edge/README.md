@@ -28,7 +28,7 @@ The benchmark uses two option orders per decision. Set `BASAL_DEVICE=cpu` for an
 
 ### Linux CUDA add-on
 
-Build with the CUDA 12.9 toolkit. The separate `basal-edge-cuda` wheel depends on the matching base wheel and CUDA 12 runtime and cuBLAS packages. It adds `libggml-cuda.so` beside the base library and has its own license directory. Install both wheels in the same environment. A compatible NVIDIA driver is required for GPU execution.
+Use the CUDA 12.9 toolkit to build the separate `basal-edge-cuda` wheel. Install it alongside the matching base wheel. It adds `libggml-cuda.so` beside the base library and has its own license directory. GPU execution requires a compatible NVIDIA driver. Pip supplies the CUDA 12 runtime and cuBLAS libraries, so the machine running the model can omit the toolkit.
 
 ```sh
 python -m pip wheel --no-deps -w dist ./native/edge/cuda
@@ -36,7 +36,7 @@ python -m pip install --find-links dist basal-edge-cuda
 python -I native/edge/tests/check_wheel.py --cuda
 ```
 
-The check verifies plugin placement, CPU execution and shared library dependencies. It runs without a GPU. To exercise CUDA on a GPU host, set `BASAL_EDGE_DEVICE=cuda` for the benchmark.
+The check verifies plugin placement, CPU execution and resolution of CUDA 12 libraries from the installed NVIDIA packages with the library search path cleared. It runs without a GPU. To exercise CUDA on a GPU host, set `BASAL_EDGE_DEVICE=cuda` for the benchmark.
 
 ## Build and stage
 

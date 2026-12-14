@@ -32,6 +32,21 @@ if(GGML_BACKEND_DL)
     endif()
 endif()
 
+if(BASAL_EDGE_CUDA_PLUGIN)
+    # FindCUDAToolkit can pick an older system cuBLAS and runtime even with
+    # CUDA 12 nvcc. Link the same SONAMEs supplied by the add-on's pip deps.
+    find_package(CUDAToolkit 12 REQUIRED)
+    if(NOT CUDAToolkit_VERSION_MAJOR EQUAL 12)
+        message(FATAL_ERROR "basal-edge-cuda requires the CUDA 12 toolkit")
+    endif()
+    foreach(lib IN ITEMS cudart cublas cublasLt)
+        find_library(edge_${lib} NAMES lib${lib}.so.12
+            PATHS "${CUDAToolkit_BIN_DIR}/../lib64" "${CUDAToolkit_BIN_DIR}/../targets/x86_64-linux/lib"
+            NO_DEFAULT_PATH NO_CACHE REQUIRED)
+        set_property(TARGET CUDA::${lib} PROPERTY IMPORTED_LOCATION "${edge_${lib}}")
+    endforeach()
+endif()
+
 # Only the ggml subdirectory is linked. For offline builds use
 # -DFETCHCONTENT_SOURCE_DIR_LLAMA_CPP=/path/to/the/pinned/checkout.
 FetchContent_Declare(llama_cpp
