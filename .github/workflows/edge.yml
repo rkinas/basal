@@ -33,8 +33,10 @@ jobs:
             flags: -DGGML_CPU_ALL_VARIANTS=ON -DGGML_BACKEND_DL=ON -DGGML_VULKAN=ON
           - target: macos-arm64-metal
             os: macos-15
-            tag: macosx_*_arm64
-            flags: -DCMAKE_OSX_ARCHITECTURES=arm64 -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON
+            tag: macosx_14_0_arm64
+            flags: >-
+              -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0
+              -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
@@ -64,9 +66,15 @@ jobs:
           CMAKE_BUILD_PARALLEL_LEVEL: "4"
           CMAKE_ARGS: ${{ matrix.flags }}
         run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export MACOSX_DEPLOYMENT_TARGET=14.0
+          fi
           uv venv --seed
           uv run --no-sync python -m pip wheel --no-deps --wheel-dir dist ./native/edge
           uv pip install dist/*-py3-none-${{ matrix.tag }}.whl numpy==2.3.5 gguf==0.19.0
+      - name: Check the arm64 tag and Mach-O deployment targets
+        if: runner.os == 'macOS'
+        run: uv run --no-sync python -I tools/edge/check_macos.py dist/*.whl
       - name: Check packaged backends and run the F16 and Q8_0 CPU forwards
         run: uv run --no-sync python -I native/edge/tests/check_wheel.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2

@@ -17,9 +17,12 @@ python -m pip wheel --no-deps -w dist ./native/edge -Ccmake.define.GGML_VULKAN=O
 # Linux aarch64 with CPU dispatch
 python -m pip wheel --no-deps -w dist ./native/edge -Ccmake.define.GGML_CPU_ALL_VARIANTS=ON -Ccmake.define.GGML_BACKEND_DL=ON
 
-# macOS arm64 with the Metal kernels embedded
-python -m pip wheel --no-deps -w dist ./native/edge
+# Apple Silicon with embedded Metal source
+MACOSX_DEPLOYMENT_TARGET=14.0 python -m pip wheel --no-deps -w dist ./native/edge \
+    -Ccmake.define.CMAKE_OSX_ARCHITECTURES=arm64 -Ccmake.define.CMAKE_OSX_DEPLOYMENT_TARGET=14.0
 ```
+
+The Apple Silicon wheel is built for macOS 14+ and tested on macOS 15.
 
 In a fresh environment on the target machine, install the engine and SDK from the checkout alongside the built wheel. Use `--find-links` to resolve the extra from the local output directory.
 
