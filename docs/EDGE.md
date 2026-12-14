@@ -33,7 +33,7 @@ The native `--mode edge` runtime is built specifically for decision scoring:
 | Intel server (AMX-BF16) | `--mode edge --edge-device cpu` (`BASAL_EDGE_PREFILL=auto`) | `nano` F16 or `mini` F16 (`auto` selects AMX-BF16; recommended on CPU) | Intel Xeon Platinum 8460Y+, 8 physical cores, 256 tokens: `nano` F16 `133 ms` (`2,050/2,052` vs fp32), `mini` F16 `346 ms` (`2,049/2,052` vs fp32); 44 bundled examples (best of 3): `7.98 dec/s` vs eager BF16 `5.44 dec/s`. |
 | Mac (Apple Silicon) | `--mode edge --edge-device metal` (`auto` selects Metal on macOS arm64) | `nano` F16 (`2,051/2,052` vs fp32) or GPU/Metal quantized tiers (`tier1` / `tier2`) | Native Metal parity verified on Apple Silicon (`nano` F16: `2,051/2,052` vs fp32). |
 | NVIDIA 6–8 GB GPU (PyTorch engine) | `nano`: `--mode fast-nocompile` or `--mode fast` with `--table-offload auto`<br>`mini`: `--mode int8 --table-offload auto` (1×128 row-block W8A16 int8, BF16 activations) | Standard safetensors checkpoint (no GGUF needed) | NVIDIA H100 80 GB capped via `set_per_process_memory_fraction` (`n=2,052` incl. 4k two-way): `nano` bf16 `fast-nocompile` @ `6.0 GiB` cap: `5.49 GiB` peak reserved, `11.4 ms` p50, `149.1 dec/s`; `mini` W8A16 `int8` @ `6.0 GiB` cap: `5.91 GiB` peak reserved (`24.7 ms` p50), @ `8.0 GiB` cap: `6.15 GiB` peak reserved (`24.7 ms` p50, `51.4 dec/s`). |
-| NVIDIA 6–8 GB GPU (native edge) | `--mode edge --edge-device cuda` with `basal-edge-cuda` and `--edge-gpu-mb` | **6 GB**: `nano` F16 / `tier1` / `tier2`, `mini-tier2`<br>**8 GB**: adds `mini-tier1` (plans `~6,234 MiB` at 4k)<br>**11 GB+**: `mini` F16 | NVIDIA H100 80 GB under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tokens): `nano` F16 `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`); `nano-tier2` `10.9 / 40.9 / 221.4 ms` (peak `3,019 MiB`); `mini-tier2` `18.3 / 65.5 / 311.5 ms` (peak `5,361 MiB`). |
+| NVIDIA 6–8 GB GPU (native edge) | `--mode edge --edge-device cuda` with `basal-edge-cuda` and `--edge-gpu-mb` | **6 GB**: `nano` F16 / `tier1` / `tier2`; **`mini-tier2` (recommended 6 GB file for `mini`, peak `5,361 MiB`)**<br>**8 GB**: adds `mini-tier1` (plans `~6,234 MiB` at 4k)<br>**11 GB+**: `mini` F16 | NVIDIA H100 80 GB under `--edge-gpu-mb 6144` (256 / 1,024 / 4,096 tokens): `nano` F16 `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`); `nano-tier2` `10.9 / 40.9 / 221.4 ms` (peak `3,019 MiB`); `mini-tier2` `18.3 / 65.5 / 311.5 ms` (peak `5,361 MiB`). |
 | Vulkan GPU (Linux / Windows) | `--mode edge --edge-device vulkan` (`auto` selects Vulkan when built and present) | `nano-tier1` / `nano-tier2` or `mini-tier1` / `mini-tier2` | Uses host-mapped tables and caps device memory with `--edge-gpu-mb`. |
 
 Laptop clock speeds, cache sizes, and memory bandwidth will differ from the Xeon Platinum 8460Y+ AVX2 rows above.
@@ -199,8 +199,9 @@ gold accuracy inside the paired 95% CI:
 
 - **`nano-tier2`**: `0.00854` mean `|dp|` (`1.94×` BF16), `99.32%` (`2,038/2,052`) top, **100.00%** (`1,890/1,890`) at
   margin >= 0.20, gold `66.11%` (`+0.00 pt`, 95% CI `[-0.35, +0.35]`), `1,784 MiB` weights, peak `3,019 MiB` VRAM.
-- **`mini-tier2`**: `0.00599` mean `|dp|` (`1.96×` BF16), `99.46%` (`2,041/2,052`) top, **100.00%** (`1,883/1,883`) at
-  margin >= 0.20, gold `72.13%` (`-0.24 pt`, 95% CI `[-0.54, +0.05]`), `3,874 MiB` weights, peak `5,361 MiB` VRAM.
+- **`mini-tier2`** *(recommended 6 GB file for `mini`)*: `0.00599` mean `|dp|` (`1.96×` BF16), `99.46%` (`2,041/2,052`)
+  top, **100.00%** (`1,883/1,883`) at margin >= 0.20, gold `72.13%` (`-0.24 pt`, 95% CI `[-0.54, +0.05]`), `3,874 MiB`
+  weights, peak `5,361 MiB` VRAM.
 
 ### Two-way vs one-way gain
 
