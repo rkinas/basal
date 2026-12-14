@@ -225,6 +225,30 @@ def test_int8_w8a16_vs_w8a8_calibration_and_signature_isolation(tmp_path, monkey
     assert entry_ok["quant"] == "int8_w8a16"
 
 
+def test_refuse_graph_options_forwards_table_offload_for_mini_int8(tmp_path, monkeypatch):
+    """refuse_graph_options must forward --table-offload to graph_options so basal-serve --model mini --mode int8
+    --table-offload on|auto is accepted (while --table-offload off is still refused)."""
+    import json
+
+    from basal import int8block
+    from basal.server import parser, refuse_graph_options
+
+    mini = tmp_path / "mini"
+    mini.mkdir()
+    (mini / "config.json").write_text(json.dumps({
+        "model_type": "gemma4",
+        "text_config": {"model_type": "gemma4_text", "hidden_size": 2560, "num_hidden_layers": 42},
+    }), encoding="utf-8")
+    monkeypatch.setattr(int8block, "int8_refused", lambda: None)
+
+    a_off = parser().parse_args(["--mode", "int8", "--model", str(mini), "--table-offload", "off"])
+    with pytest.raises(SystemExit, match="ultra"):
+        refuse_graph_options(a_off, "int8", True, "auto", mini)
+
+    a_on = parser().parse_args(["--mode", "int8", "--model", str(mini), "--table-offload", "on"])
+    refuse_graph_options(a_on, "int8", True, "auto", mini)
+
+
 def test_resolve_table_offload_modes(tmp_path, monkeypatch):
     from test_nvfp4 import _omni
 

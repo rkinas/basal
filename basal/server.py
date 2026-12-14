@@ -3080,7 +3080,8 @@ def refuse_graph_options(a, quant, comp, attn, md):
                       getattr(a, "gemma_attn", "auto"), getattr(a, "fp8_scaling", "auto"),
                       getattr(a, "fp8_bf16_layers", FP8_BF16_LAYERS), nvfp4_args(a, md, quant).get("nvfp4_amax"),
                       getattr(a, "quant_load", "gpu"), getattr(a, "global_attn", "flex"),
-                      getattr(a, "state_cache_dir", None), getattr(a, "llama_graph", "off"))
+                      getattr(a, "state_cache_dir", None), getattr(a, "llama_graph", "off"),
+                      getattr(a, "table_offload", "off"))
     except ValueError as e:
         raise SystemExit(f"{a.model}: {e}") from None
 

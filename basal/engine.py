@@ -2785,7 +2785,13 @@ class GraphBackend(EagerBackend):
             self.adapter_modules = adapter_module.merge_torch(self.model, adapter) if adapter else 0
             if self.table_offload:
                 from .gemma4 import offload_tables
+                from .varloop import is_varloop_dir as _is_vl
+                for name in ("vision_tower", "audio_tower", "embed_vision", "embed_audio"):
+                    if getattr(self.model.model, name, None) is not None:
+                        setattr(self.model.model, name, None)
                 offload_tables(self.model, torch.device("cuda", torch.cuda.current_device()))
+                if quant in ("fp8", "int8", "int8_w8a16") and gemma4_graph.is_gemma4(self.model) and not _is_vl(model_dir):
+                    quant_load = "cpu"
             if quant_load == "cpu":  # the bf16 weights stay in host memory until _gemma_init moves them, layer by layer
                 self.model = self.model.eval()
             else:
@@ -2813,7 +2819,7 @@ class GraphBackend(EagerBackend):
         else:
             causal_sdpa(self.model)
             self._llama_init(merge, quant, lean, tree, compile)
-        self.resolved_quant = getattr(self.varloop_graph, "resolved_quant", None)
+        self.resolved_quant = getattr(self, "resolved_quant", None) or getattr(self.varloop_graph, "resolved_quant", None)
         looped_exit = looped_exit_rows(self.varloop_graph, flat=self.llama is not None)  # (llama: flat rows, below)
         self._v6v7_op = bool(self.varloop_graph is not None and getattr(self.varloop_graph, "uses_v6v7_operating_point", False))
         self.shared, self.prefix, used, policy_notices = v6v7_serving_policy(
