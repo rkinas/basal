@@ -6,11 +6,16 @@ The runtime reads nano (E2B) and mini (E4B) GGUF files using the ggml revision p
 
 `basal-engine[edge]` installs the matching `basal-edge` wheel. It exposes `basal_edge.lib_path()` for the engine's ctypes binding. An explicit `BASAL_EDGE_LIB` takes precedence. The wheel contains the native libraries, LICENSE and NOTICE. It contains no model files. Keep the model directory for its tokenizer, configuration and calibration.
 
-Build a wheel directly from the repository root with Python 3.10+ and the compiler and SDK for the target. Use a separate environment per platform. The [manual workflow](../../.github/workflows/edge.yml) builds and tests wheels without publishing them.
+The [wheel workflow](../../.github/workflows/edge.yml) builds and tests wheels without publishing them. Linux release wheels target glibc 2.28 or newer. The x86_64 base includes CPU variants and a Vulkan plugin that uses the system's `libvulkan.so.1`. CPU inference works without the loader. The aarch64 base is CPU-only and selects a ggml kernel at runtime, starting with NEON and using instructions such as dot product where available. The CUDA add-on is for Linux x86_64.
+
+For a local wheel, build from the repository root with Python 3.10+ and the compiler and SDK for the target. Use a separate environment per platform. Local builds inherit the host's runtime requirements. To reproduce the release ABI, use the pinned containers and audit steps in the workflow.
 
 ```sh
 # Linux x86_64 or Windows x64 with the Vulkan SDK
 python -m pip wheel --no-deps -w dist ./native/edge -Ccmake.define.GGML_VULKAN=ON
+
+# Linux aarch64 with CPU dispatch
+python -m pip wheel --no-deps -w dist ./native/edge -Ccmake.define.GGML_CPU_ALL_VARIANTS=ON -Ccmake.define.GGML_BACKEND_DL=ON
 
 # macOS arm64 with the Metal kernels embedded
 python -m pip wheel --no-deps -w dist ./native/edge
@@ -28,7 +33,7 @@ The benchmark uses two option orders per decision. Set `BASAL_DEVICE=cpu` for an
 
 ### Linux CUDA add-on
 
-Use the CUDA 12.9 toolkit to build the separate `basal-edge-cuda` wheel. Install it alongside the matching base wheel. It adds `libggml-cuda.so` beside the base library and has its own license directory. GPU execution requires a compatible NVIDIA driver. Pip supplies the CUDA 12 runtime and cuBLAS libraries, so the machine running the model can omit the toolkit.
+Use the CUDA 12.9 toolkit, including the NVML development header (`nvml.h`), to build the separate `basal-edge-cuda` wheel. Install it alongside the matching base wheel. It adds `libggml-cuda.so` beside the base library and has its own license directory. GPU execution requires a compatible NVIDIA driver. Pip supplies the CUDA 12 runtime and cuBLAS libraries, so the machine running the model can omit the toolkit.
 
 ```sh
 python -m pip wheel --no-deps -w dist ./native/edge/cuda

@@ -2,6 +2,7 @@
 
 import argparse
 import ctypes
+import platform
 import subprocess
 import sys
 from importlib.metadata import distribution
@@ -22,12 +23,19 @@ def main():
     notice = (package / "NOTICE").read_text(encoding="utf-8")
     assert "The ggml authors" in notice and "Mozilla Foundation" in notice
 
-    if sys.platform != "darwin":
+    arm_linux = sys.platform == "linux" and platform.machine() == "aarch64"
+    if arm_linux:
+        # NEON baseline, dot product, and dot product with FP16 arithmetic.
+        for variant in ("armv8.0_1", "armv8.2_1", "armv8.2_2"):
+            assert (lib.parent / f"libggml-cpu-{variant}.so").is_file(), variant
+        assert not (lib.parent / "libggml-vulkan.so").exists()
+    elif sys.platform != "darwin":
         for module in ("vulkan", "cpu-x64", "cpu-haswell", "cpu-alderlake", "cpu-cascadelake"):
             name = f"ggml-{module}.dll" if sys.platform == "win32" else f"libggml-{module}.so"
             assert (lib.parent / name).is_file(), name
     if sys.platform == "linux":
-        assert (lib.parent / "libggml-cpu-sapphirerapids.so").is_file()
+        if not arm_linux:
+            assert (lib.parent / "libggml-cpu-sapphirerapids.so").is_file()
         # A CPU-only machine need not have the Vulkan loader.
         assert "libvulkan" not in subprocess.check_output(["ldd", lib], text=True)
     if args.cuda:
