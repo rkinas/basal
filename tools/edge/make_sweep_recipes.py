@@ -90,7 +90,6 @@ def build_stage_b(model_key):
     post_slid = [i for i in post_kv if i not in glob]
     pre_slid = [i for i in pre_kv if i not in glob]
 
-    pre_rx = _layer_rx(pre_kv)
     post_rx = _layer_rx(post_kv)
     post_slid_rx = _layer_rx(post_slid)
     pre_slid_rx = _layer_rx(pre_slid)

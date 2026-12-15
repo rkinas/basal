@@ -25,7 +25,7 @@ import torch
 
 from basal.engine import EagerBackend, resolve
 from basal.gemma4 import text_model
-from basal.prompt import letter_ids, model_format, model_layout, render
+from basal.prompt import model_format, model_layout, render
 from basal.server import to_items
 
 _CAL_PL = (

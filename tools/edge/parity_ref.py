@@ -30,7 +30,6 @@ Output directory layout (<out>/):
 import argparse
 import gc
 import json
-import math
 import sys
 import time
 from collections import Counter
@@ -42,7 +41,6 @@ import torch
 from basal.bench import DEFAULT_QUESTIONS, numbered_questions
 from basal.engine import EagerBackend, resolve
 from basal.prompt import letter_ids, model_format, model_layout, model_two_way, render
-from basal.readout import CodeReadout
 from basal.request import text_of
 from basal.server import to_items
 

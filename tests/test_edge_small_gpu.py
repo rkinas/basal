@@ -11,7 +11,6 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 
 from basal.engine import (  # noqa: E402
-    EagerBackend,
     omni_quant_refused,
     resolve_table_offload,
 )

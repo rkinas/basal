@@ -1,6 +1,5 @@
 """Unit tests for tools/edge/parity_ref.py and tools/edge/compare.py."""
 import json
-import math
 import subprocess
 import sys
 from pathlib import Path
