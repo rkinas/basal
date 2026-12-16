@@ -254,6 +254,22 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             assert b"vk_integer_dot_policy=" + policy in desc.value.split(), desc.value
             activation = b"backend" if allow else b"f16-or-f32"
             assert b"vk_activations=" + activation in desc.value.split(), desc.value
+            if b"vk_acc=f32" in desc.value:
+                # The fixture fits four lanes if coherent import succeeds.
+                if b"vk_inputs=0MiB" in desc.value:
+                    assert b"vk_rows=1 vk_pack=upload" in desc.value, desc.value
+                else:
+                    assert b"vk_rows=4 vk_pack=verified" in desc.value, desc.value
+                    # Two padded 64-token streams cannot fit in 93 tokens.
+                    probe = Params(device.encode(), 1, 0, 1, 93)
+                    smaller = lib.basal_edge_load(os.fsencode(path), C.byref(probe), err, len(err))
+                    assert smaller, err.value
+                    try:
+                        info = C.create_string_buffer(512)
+                        assert not lib.basal_edge_info(smaller, None, None, None, info, len(info))
+                        assert b"vk_rows=1 vk_pack=budget" in info.value, info.value
+                    finally:
+                        lib.basal_edge_free(smaller)
         else:
             assert b"vk_integer_dot_policy=" not in desc.value and b"vk_activations=" not in desc.value
         if desc.value.startswith(b"CUDA"):

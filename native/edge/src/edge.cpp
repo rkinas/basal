@@ -109,7 +109,7 @@ struct basal_edge_model {
     std::string description;
     int capacity;
     bool cuda = false;
-    int cuda_rows = 1;
+    int cuda_rows = 1, vk_rows = 1;
 
     int bucket(int used) const {
         // On CUDA the global 512-wide flash kernel requires a multiple
@@ -217,10 +217,13 @@ struct basal_edge_model {
                     // arena again and retain the original plan on a tight cap.
                     inputs.bind(plan.graph);
                     ggml_gallocr_reserve_n_size(alloc.get(), plan.graph.graph, nullptr, nullptr, &plan.scratch);
-                    if (w.device_bytes + inputs.size() + plan.bytes() <= limit)
+                    if (w.device_bytes + inputs.size() + plan.bytes() <= limit) {
                         w.vk_inputs = std::move(inputs);
-                    else
+                        size_t budget = limit - w.device_bytes - w.vk_inputs.size() - margin;
+                        vk_rows = w.vk_inputs.plan_batches(backend, w, alloc.get(), budget, plan.graph, plan.scratch);
+                    } else {
                         plan = choose_plan(t);
+                    }
                 }
             }
             auto &worst = plan.graph;
@@ -238,6 +241,10 @@ struct basal_edge_model {
             w.host_gather = std::make_unique<edge::HostGather>(p.n_threads);
             s << " gather_threads=" << w.host_gather->threads()
               << " upload=" << ggml_type_name(worst.embeddings->type) << "/" << ggml_type_name(worst.ple->type);
+            if (w.strix) {
+                auto reason = verify_vk_batch();
+                s << " vk_rows=" << vk_rows << " vk_pack=" << reason;
+            }
             if (cuda) {
                 auto start = std::chrono::steady_clock::now();
                 auto reason = configure_cuda_batch(scratch, margin);
@@ -251,6 +258,25 @@ struct basal_edge_model {
         s << " blocks=" << ggml_type_name(w.layers.front().q->type)
           << " mmap token=" << ggml_type_name(w.tokens->type) << " ple=" << ggml_type_name(w.per_layer->type);
         description = s.str();
+    }
+
+    const char *verify_vk_batch() {
+        if (!w.vk_inputs.size()) return "upload";
+        if (vk_rows == 1) return "budget";
+        const char *reason = "verified";
+        try {
+            // Exercise the flipped attention path and a padded row in
+            // every lane, with the actual decoder and readout weights.
+            if (!check_batch(vk_rows, {33, 40, 53, 61})) {
+                vk_rows = 1;
+                reason = "mismatch";
+            }
+        } catch (const std::runtime_error &) {
+            vk_rows = 1;
+            reason = "probe-error";
+        }
+        current.reset();
+        return reason;
     }
 
     const char *configure_cuda_batch(size_t scratch, size_t margin) {
@@ -285,34 +311,34 @@ struct basal_edge_model {
             cuda_rows = rows;
         }
         if (cuda_rows == 1) return "budget";
-        if (!check_cuda_batch()) {
+        // Check across column 128, including a full 256-token pack.
+        std::array<int32_t, 4> lengths = {165, 56, 21, 14};
+        if (cuda_rows == 2) lengths[1] = 91;
+        if (cuda_rows == 3) lengths[2] = 35;
+        if (!check_batch(cuda_rows, lengths)) {
             cuda_rows = 1;
             return "mismatch";
         }
         return "verified";
     }
 
-    bool check_cuda_batch() {
-        // cuBLAS can split a reduction differently across columns, depending
-        // on the GPU and weight shape. Cross column 128 in both pack orders
-        // and exercise every enabled readout count on the actual weights.
-        int32_t lengths[] = {165, 56, 21, 14};
-        if (cuda_rows == 2) lengths[1] = 91;
-        if (cuda_rows == 3) lengths[2] = 35;
+    bool check_batch(int rows, const std::array<int32_t, 4> &lengths) {
+        // The driver can change reductions for packed columns. Exercise
+        // every enabled readout count and both orders on the actual weights.
         constexpr uint8_t directions[] = {1, 0, 1, 0};
-        std::vector<std::vector<int32_t>> prompts(cuda_rows);
-        std::vector<float> solo(cuda_rows * w.hidden), packed(solo.size());
+        std::vector<std::vector<int32_t>> prompts(rows);
+        std::vector<float> solo(rows * w.hidden), packed(solo.size());
         uint32_t seed = 307;
-        for (int i = 0; i < cuda_rows; ++i) {
+        for (int i = 0; i < rows; ++i) {
             prompts[i].resize(lengths[i]);
             for (auto &id : prompts[i]) {
                 seed = seed * 1664525u + 1013904223u;
                 id = int32_t(seed % w.vocab);
             }
-            forward(prompts[i].data(), lengths + i, directions + i, 1, solo.data() + i * w.hidden);
+            forward(prompts[i].data(), lengths.data() + i, directions + i, 1, solo.data() + i * w.hidden);
         }
         for (float v : solo) if (!std::isfinite(v)) return false;
-        for (int n = 2; n <= cuda_rows; ++n) {
+        for (int n = 2; n <= rows; ++n) {
             for (bool reverse : {false, true}) {
                 std::vector<int32_t> tokens, lens;
                 std::vector<uint8_t> flags;
@@ -355,7 +381,7 @@ struct basal_edge_model {
             int rows = 1, used = lens[b], length = bucket(used);
             while (rows < cuda_rows && b + rows < n && used + lens[b + rows] <= cuda_tile)
                 used += lens[b + rows++];
-            while (w.vk_inputs.size() && length >= 64 && length % 32 == 0 && rows < 4 && b + rows < n &&
+            while (rows < vk_rows && length >= 64 && length % 32 == 0 && b + rows < n &&
                    (rows + 1) * length <= std::min(capacity, edge::max_prompt) &&
                    bucket(lens[b + rows]) == length)
                 used += lens[b + rows++];

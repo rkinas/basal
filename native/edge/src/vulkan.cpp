@@ -1,5 +1,6 @@
 #include "model.h"
 
+#include <algorithm>
 #include <cstring>
 #include <new>
 #include <stdexcept>
@@ -44,6 +45,28 @@ bool VulkanInputs::reserve(ggml_backend_t gpu, const Graph &worst, size_t availa
     if (!buffer) memory.reset();
     else capacity = worst.length;
     return bool(buffer);
+}
+
+int VulkanInputs::plan_batches(ggml_backend_t gpu, const Weights &w, ggml_gallocr_t alloc,
+                               size_t budget, Graph &worst, size_t &scratch) const {
+    // Independent attention lanes can fragment the arena differently. Check
+    // the largest permitted bucket for each width before reserving scratch.
+    int limit = 1;
+    for (int rows = 2; rows <= 4; ++rows) {
+        const int length = std::min(capacity, max_prompt) / rows / 32 * 32;
+        if (length < 64) break;
+        Graph pack(w, gpu, length, rows);
+        bind(pack);
+        size_t bytes = 0;
+        ggml_gallocr_reserve_n_size(alloc, pack.graph, nullptr, nullptr, &bytes);
+        if (bytes > budget) break;
+        if (bytes > scratch) {
+            worst = std::move(pack);
+            scratch = bytes;
+        }
+        limit = rows;
+    }
+    return limit;
 }
 
 void VulkanInputs::bind(Graph &graph) const {
