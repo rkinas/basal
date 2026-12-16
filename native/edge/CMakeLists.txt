@@ -62,7 +62,8 @@ FetchContent_Declare(llama_cpp
     SOURCE_SUBDIR ggml)
 FetchContent_MakeAvailable(llama_cpp)
 
-add_library(basal_edge SHARED src/edge.cpp src/weights.cpp src/graph.cpp src/cpu.cpp src/bf16.cpp src/avx2.cpp)
+add_library(basal_edge SHARED src/edge.cpp src/weights.cpp src/graph.cpp src/cpu.cpp src/bf16.cpp
+            src/avx2.cpp src/avx512.cpp)
 target_compile_features(basal_edge PRIVATE cxx_std_17)
 target_include_directories(basal_edge PUBLIC include)
 target_link_libraries(basal_edge PRIVATE ggml ${CMAKE_DL_LIBS})
@@ -78,6 +79,18 @@ if(WIN32)
 endif()
 if(MSVC)
     target_compile_options(basal_edge PRIVATE /W4 /utf-8)
+    if(variants)
+        include(CheckCXXSourceCompiles)
+        check_cxx_source_compiles("#include <immintrin.h>
+            int main() {
+                auto f = _mm512_setzero_ps();
+                auto b = _mm512_cvtne2ps_pbh(f, f);
+                return (int)_mm512_reduce_add_ps(_mm512_dpbf16_ps(f, b, b));
+            }" EDGE_MSVC_BF16)
+        if(EDGE_MSVC_BF16)
+            target_compile_definitions(basal_edge PRIVATE EDGE_MSVC_BF16)
+        endif()
+    endif()
 else()
     target_compile_options(basal_edge PRIVATE -Wall -Wextra -Wpedantic)
 endif()
