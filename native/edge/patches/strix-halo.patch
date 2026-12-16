@@ -1,0 +1,41 @@
+--- a/ggml-vulkan.cpp
++++ b/ggml-vulkan.cpp
+@@ -3120,3 +3120,22 @@
+         }
+-
++
++        // GFX1151. Keep the existing narrow-N and ID dispatches. Use four
++        // wave32 subgroups per Q8_0 tile and eight per dense F16 tile.
++        const bool strix = cm1_use_wave32 && device->uma && device->shader_core_count == 40 &&
++            std::string(device->properties.deviceName.data()).find("RADV STRIX_HALO") != std::string::npos;
++        auto strix_tiles = [&](std::vector<vk_tile_config> & tc, const vk_matmul_pipeline_key & key) {
++            if (!strix || key.mul_mat_id || key.f16acc || tc.size() != 3 ||
++                (key.type_b != GGML_TYPE_F16 && key.type_b != GGML_TYPE_F32)) {
++                return false;
++            }
++            if (key.type_a == GGML_TYPE_Q8_0) {
++                tc[2] = { { 128, 64, 64, 32, 32, 32, 2, 16, 16, 16, 32 }, { 64, 64, 1 }, 128 };
++            } else if (key.type_a == GGML_TYPE_F16) {
++                tc[2] = { { 256, 128, 128, 16, 64, 32, 2, 16, 16, 16, 32 }, { 128, 128, 1 }, 128 };
++            } else {
++                return false;
++            }
++            return true;
++        };
++
+         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
+@@ -3124,5 +3143,6 @@
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
++            const bool pin = strix_tiles(tc, key) || cm1_pin;
+             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
+             const bool aligned_k_tail = key.type_a == GGML_TYPE_F16 && !key.mul_mat_id;
+-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, cm1_pin, aligned_k_tail);
++            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, pin, aligned_k_tail);
+         };
+@@ -3132,4 +3152,5 @@
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
++            const bool pin = strix_tiles(tc, key) || cm1_pin;
+             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
+-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
++            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, pin);
+         };

@@ -1,8 +1,14 @@
 # ggml integration and patch inventory
 
-**No patches to ggml source.** Edge builds the ggml subdirectory of llama.cpp at [5e2a182d83913362371493031fe8f3a0c3aa1d82](https://github.com/ggml-org/llama.cpp/tree/5e2a182d83913362371493031fe8f3a0c3aa1d82/ggml). `CMakeLists.txt:57–63` pins the archive and SHA-256 digest. The wheel builds customize configuration and linking. All runtime workarounds live in Edge.
+Edge builds the ggml subdirectory of llama.cpp at [5e2a182d83913362371493031fe8f3a0c3aa1d82](https://github.com/ggml-org/llama.cpp/tree/5e2a182d83913362371493031fe8f3a0c3aa1d82/ggml). `CMakeLists.txt:57–63` pins the archive and SHA-256 digest. The wheel builds customize configuration and linking. Linux Vulkan builds also apply one device-specific patch to a copy in the build directory.
 
 Numbered Edge locations below refer to Edge revision `e3a1886a`, relative to `native/edge`, and the ggml revision above. The test scripts live in `tests/`. An offline `FETCHCONTENT_SOURCE_DIR_LLAMA_CPP` override bypasses the archive check. Verify the checkout and its `ggml/` working tree separately when using it.
+
+## Vulkan matrix tiles
+
+[strix-halo.patch](patches/strix-halo.patch) changes the large KHR cooperative-matrix tiles in `ggml/src/ggml-vulkan/ggml-vulkan.cpp`. It targets the 40-CU RADV Strix Halo UMA device with wave32 control. With FP32 accumulation, the dense F16 pipeline uses a 128 × 128 × 16 tile across eight wave32 subgroups. The Q8_0 pipeline dequantizes into a 64 × 64 × 32 tile across four wave32 subgroups. Narrow matrices, integer matmuls, indexed matmuls and attention retain the upstream configurations.
+
+CMake uses `patch` with zero fuzz and leaves the pinned checkout intact. Without the tool, CMake warns and retains the upstream tiles. When updating the pin, check the KHR pipeline registrations, large tile index, subgroup size and the Q8_1 precision gate. Run the Vulkan tests below and replay both standalone and grouped public prompts before accepting new tiles.
 
 ## Runtime workarounds
 
