@@ -80,6 +80,34 @@ Single-prompt timings use the same warmup and two-run median as the CPU latency 
 
 All 470 packable decisions in the 500-prompt mini sample returned bitwise-identical hidden rows in both input orders. Separate stress tests on each model matched all 116 comparisons, including mixed attention directions. The decoder reproduced ggml's Q8_0-to-FP32-to-BF16 conversion for every half-scale and signed-byte pair.
 
+## HP Z2 Mini G1a CPU prefill
+
+These are **dev file** measurements on an AMD Ryzen AI Max+ PRO 395 with 16 Zen 5 cores across two CCDs. We used the dev F16 exports and rebuilt the tier 1 Q8 files from them with the release recipes and two-way importance matrices. Release file verification is pending.
+
+The Linux 3.0.7 wheel selected `ggml` for F16 and `avx2-w8a16` for Q8. The new library used the same ggml modules and selected `avx512-bf16` and `avx512-w8a16`, respectively. Both runs left the CPU ISA and prefill overrides unset. The governor was `powersave` with the `balanced` power profile.
+
+The 16-thread replay compared each dev file with FP32 on 2,052 public decisions. Probability error is the largest absolute difference across options per decision, averaged over the replay. The paired 95% gold intervals cover 2,045 labeled decisions from 445 groups.
+
+| Model | Gate | Same top | Margin ≥ 0.20 | Mean probability error | Gold change in pp (95% CI) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| nano F16 (dev file) | runtime pass | 2048/2052 | 1890/1890 | 0.001180 | -0.049 (-0.239, +0.099) |
+| nano Q8 tier 1 (dev file) | quant pass | 2040/2052 | 1890/1890 | 0.007364 | -0.098 (-0.442, +0.242) |
+| mini F16 (dev file) | runtime pass | 2051/2052 | 1883/1883 | 0.000841 | -0.049 (-0.150, +0.000) |
+| mini Q8 tier 1 (dev file) | quant pass | 2040/2052 | 1883/1883 | 0.004919 | -0.196 (-0.496, +0.097) |
+
+Each single-prompt timing pair gives shipped auto → new auto in **milliseconds per two-way decision**, followed by the speedup. [bench.py](bench.py) used one warmup and the median of three calls, excluding load and packing. The 16-thread runs used one worker per core. The 32-thread runs used SMT.
+
+| Dev file | Threads | 256 tokens | 1,024 tokens | 4,096 tokens |
+| --- | ---: | ---: | ---: | ---: |
+| nano F16 | 16 | 158.2 → 99.2 (1.60×) | 519.7 → 292.2 (1.78×) | 2,376.3 → 1,364.6 (1.74×) |
+| nano F16 | 32 | 154.6 → 96.9 (1.59×) | 528.6 → 428.3 (1.23×) | 2,370.7 → 1,431.1 (1.66×) |
+| nano Q8 tier 1 | 16 | 171.9 → 81.6 (2.11×) | 664.1 → 279.4 (2.38×) | 3,342.9 → 1,375.6 (2.43×) |
+| nano Q8 tier 1 | 32 | 182.7 → 91.4 (2.00×) | 684.6 → 322.7 (2.12×) | 3,158.7 → 1,449.2 (2.18×) |
+| mini F16 | 16 | 552.1 → 255.2 (2.16×) | 2,144.0 → 957.0 (2.24×) | 8,935.1 → 4,314.7 (2.07×) |
+| mini F16 | 32 | 522.3 → 253.8 (2.06×) | 1,994.3 → 907.9 (2.20×) | 8,272.2 → 3,984.5 (2.08×) |
+| mini Q8 tier 1 | 16 | 628.2 → 241.5 (2.60×) | 2,530.2 → 907.2 (2.79×) | 11,578.0 → 4,060.2 (2.85×) |
+| mini Q8 tier 1 | 32 | 703.7 → 250.0 (2.82×) | 2,776.2 → 898.7 (3.09×) | 11,324.1 → 4,119.1 (2.75×) |
+
 ## Vulkan activation precision
 
 The pinned ggml Vulkan backend can select a Q8_0 × Q8_1 kernel on AMD RDNA3 and RDNA4 through KHR cooperative matrices even with integer dot products disabled. Edge also sets the activation operand's minimum precision to FP16 on quantized matrix multiplies. `BASAL_EDGE_VULKAN_INTEGER_DOT=1` restores the backend's choice when the ggml disable variable is absent.
