@@ -66,6 +66,11 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         return ggml_reshape_2d(c, ggml_mul_mat(c, a, planes), a->ne[1], x->ne[1]);
     };
     auto norm = [&](Tensor x, Tensor gain) { return ggml_mul(c, ggml_rms_norm(c, x, w.eps), gain); };
+    auto geglu = [&](Tensor gate, Tensor up) {
+        // RADV can consume both FP32 projections directly in one dispatch.
+        if (w.strix) return ggml_geglu_split(c, gate, up);
+        return ggml_mul(c, ggml_gelu(c, gate), up);
+    };
     auto row = [&](Tensor x) { return ggml_get_rows(c, x, last); };
     auto heads_first = [&](Tensor x, int streams) {
         x = ggml_reshape_4d(c, x, x->ne[0], x->ne[1], x->ne[2] / streams, streams);
@@ -197,10 +202,10 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         if (!cut && compact) o = ggml_get_rows(c, o, compact);
         x = ggml_add(c, x, norm(mm(l.output, o), l.post_attn));
         auto y = norm(x, l.ffn_norm);
-        y = ggml_mul(c, ggml_gelu(c, mm(l.gate, y)), mm(l.up, y));
+        y = geglu(mm(l.gate, y), mm(l.up, y));
         x = ggml_add(c, x, norm(mm(l.down, y), l.post_ffn));
         auto slice = ggml_view_2d(c, inp, p, n, inp->nb[1], i * p * sizeof(float));
-        auto gate = ggml_mul(c, ggml_gelu(c, mm(l.inp_gate, x)), slice);
+        auto gate = geglu(mm(l.inp_gate, x), slice);
         x = ggml_add(c, x, norm(mm(l.proj, gate), l.post_norm));
         x = ggml_mul(c, x, l.scale);
     }
