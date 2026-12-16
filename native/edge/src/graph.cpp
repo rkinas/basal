@@ -6,6 +6,7 @@
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 
 namespace edge {
 
@@ -205,8 +206,13 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     ggml_set_output(result);
     ggml_build_forward_expand(graph, result);
     if (gpu) {
+        const bool vulkan = std::string_view(ggml_backend_name(gpu)).find("Vulkan") == 0;
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             auto node = ggml_graph_node(graph, i);
+            // Vulkan can accumulate in FP16 even with floating-point activations.
+            if (vulkan && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_FLASH_ATTN_EXT) &&
+                !ggml_prec_set_acc(node, GGML_PREC_F32))
+                throw std::runtime_error("cannot set Vulkan accumulation precision");
             // Vulkan KHR cooperative matrices can still pick Q8_1 inputs
             // independently of the integer dot product extension. Require
             // at least FP16 for the activation operand of quantized weights.
