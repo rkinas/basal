@@ -195,6 +195,78 @@ def test_compact_window_block_is_each_prompts_causal_window(lens, W):
     assert torch.equal(got, true)
 
 
+def two_way_compact(g, lens, kernels):
+    """Compact rows of prompts of lens tokens (and 37 tokens of padding: one more prompt) of a two-way model, every
+    other prompt read two-way, through _compact_masks with these kernels (readouts at each prompt's last token) ->
+    (cu, T, the prompt of every token, hi, the global layers' masks of every query and of the readout rows, the
+    readout positions, the true mask [T, T]: each prompt's own keys, all of them where read two-way)."""
+    cu = torch.tensor([0] + list(torch.tensor(lens).cumsum(0)), dtype=torch.int32)
+    T = int(cu[-1]) + 37
+    cu = torch.cat([cu, torch.tensor([T], dtype=torch.int32)])
+    doc = torch.bucketize(torch.arange(T), cu[1:], right=True)
+    tw = torch.tensor([i % 2 == 0 for i in range(len(lens))] + [False])
+    ro = (cu[1: len(lens) + 1] - 1).long()[None]
+    pads = dict(ro=torch.nn.functional.pad(ro, (0, g.BLOCK)),
+                doc=torch.nn.functional.pad(doc, (0, g.BLOCK), value=-1), tw=tw)
+    m_all, m_ro = g._compact_masks(kernels, T, cu, ro, pads)
+    q, k = torch.arange(T)[:, None], torch.arange(T)[None]
+    true = (doc[:, None] == doc[None]) & ((k <= q) | tw[doc][:, None])
+    return cu, T, doc, g._compact_hi(T, cu, doc, tw), m_all[G_], m_ro[G_], ro[0], true
+
+
+def visible(bm, Lq, Lk):
+    """The mask a block mask gives [Lq, Lk]: full blocks visible, the visited ones through its mask_mod."""
+    B, out = bm.BLOCK_SIZE[0], torch.zeros(Lq, Lk, dtype=torch.bool)
+    ok = bm.mask_mod(torch.tensor(0), 0, torch.arange(Lq)[:, None], torch.arange(Lk)[None])
+    for i in range(-(-Lq // B)):
+        rows = slice(i * B, (i + 1) * B)
+        for c in range(int(bm.full_kv_num_blocks[0, 0, i]) if bm.full_kv_num_blocks is not None else 0):
+            j = int(bm.full_kv_indices[0, 0, i, c])
+            out[rows, j * B: (j + 1) * B] = True
+        for c in range(int(bm.kv_num_blocks[0, 0, i])):
+            j = int(bm.kv_indices[0, 0, i, c])
+            out[rows, j * B: (j + 1) * B] = ok[rows, j * B: (j + 1) * B]
+    return out
+
+
+@pytest.mark.parametrize("lens", [[3, 130, 1, 260, 77, 400], [700], [128, 128, 256, 5, 300]])
+def test_compact_window_block_two_way_prompts_see_their_whole_prompt(lens):
+    """A global layer over compact rows of a two-way model with flex in every layer (_compact_window_block up to
+    _compact_hi): full blocks (each entirely visible) + the mask inside the visited ones give exactly each prompt's own
+    keys, all of them for a prompt read two-way, those up to the query for one read one way; no query block visits a
+    key block before its first query's prompt or after hi; the readout rows read the same."""
+    g = Gemma4Graph(tiny("e4b"))
+    cu, T, doc, hi, bm, bm_ro, ro, true = two_way_compact(g, lens, {S_: "flex", G_: "flex"})
+    B = g.BLOCK
+    for i in range(-(-T // B)):
+        for c in range(int(bm.full_kv_num_blocks[0, 0, i])):
+            j = int(bm.full_kv_indices[0, 0, i, c])
+            assert true[i * B: (i + 1) * B, j * B: (j + 1) * B].all()
+        assert all(int(cu[doc[i * B]]) // B <= int(bm.kv_indices[0, 0, i, c]) <= int(hi[i])
+                   for c in range(int(bm.kv_num_blocks[0, 0, i])))
+    assert torch.equal(visible(bm, T, T), true)
+    assert torch.equal(visible(bm_ro, len(ro), T), true[ro])
+
+
+@pytest.mark.parametrize("lens", [[3, 130, 1, 260, 77, 400], [700], [128, 128, 256, 5, 300]])
+def test_compact_global_blocks_cover_two_way_prompts(lens):
+    """A global layer over compact rows of a two-way model with the fa3 kernels (FA3 varlen in the sliding layers):
+    each query block visits the key blocks from its first query's prompt start to _compact_hi, and with the mask inside
+    them gives exactly each prompt's own keys (all of them where read two-way). Without a two-way prompt (tw None) the
+    block lists are 3.0.3's, causal up to the query block."""
+    g = Gemma4Graph(tiny("e4b"))
+    cu, T, doc, hi, bm, _, _, true = two_way_compact(g, lens, {S_: "fa3", G_: "flex"})
+    n, B = -(-T // g.BLOCK), g.BLOCK
+    qb = torch.arange(n)
+    lo = cu[doc[qb * B]] // B
+    for i in range(n):
+        assert bm.kv_indices[0, 0, i, : int(bm.kv_num_blocks[0, 0, i])].tolist() == list(range(lo[i], hi[i] + 1))
+    assert torch.equal(visible(bm, T, T), true)
+    num, idx = g._compact_global_blocks(T, cu, doc, g._compact_hi(T, cu, doc, None))
+    assert torch.equal(idx, torch.minimum(lo[:, None] + qb[None], qb[:, None]).to(torch.int32))
+    assert torch.equal(num, (qb - lo + 1).to(torch.int32))
+
+
 def test_state_cache_second_round_equals_separate():
     """A request cut at its state (--state-cache-gb): the first call computes the state and stores its keys and values
     (own-key layers only, two head sizes), a second request over the same state runs pass 2 only over the cached
