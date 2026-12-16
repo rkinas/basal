@@ -147,6 +147,7 @@ struct basal_edge_model {
         cuda = gpu && std::string(ggml_backend_name(backend)).find("CUDA") == 0;
         const bool vulkan = gpu && vk_dot && std::string_view(ggml_backend_name(backend)).find("Vulkan") == 0;
         w.vk_float_activations = vulkan && std::string_view(vk_dot) == "off";
+        w.strix = w.vk_float_activations && edge::VulkanInputs::strix(backend);
         size_t margin = cuda ? cuda_floor : gpu_reserve;
         if (gpu && limit <= margin)
             throw std::runtime_error("GPU budget too small for device overhead (largest context is 0 tokens)");
@@ -208,9 +209,22 @@ struct basal_edge_model {
                 error << (w.hidden == 2560 ? "a smaller GGUF such as mini-tier2" : "a smaller GGUF");
                 throw std::runtime_error(error.str());
             }
+            margin = plan.reserve;
+            if (w.strix) {
+                edge::VulkanInputs inputs;
+                if (inputs.reserve(backend, plan.graph, limit - w.device_bytes - margin)) {
+                    // External inputs change in-place reuse. Size the actual
+                    // arena again and retain the original plan on a tight cap.
+                    inputs.bind(plan.graph);
+                    ggml_gallocr_reserve_n_size(alloc.get(), plan.graph.graph, nullptr, nullptr, &plan.scratch);
+                    if (w.device_bytes + inputs.size() + plan.bytes() <= limit)
+                        w.vk_inputs = std::move(inputs);
+                    else
+                        plan = choose_plan(t);
+                }
+            }
             auto &worst = plan.graph;
             size_t scratch = plan.scratch;
-            margin = plan.reserve;
             if (!ggml_gallocr_reserve(alloc.get(), worst.graph))
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
             s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib
@@ -218,6 +232,9 @@ struct basal_edge_model {
             if (vulkan)
                 s << " vk_integer_dot_policy=" << vk_dot
                   << " vk_activations=" << (w.vk_float_activations ? "f16-or-f32" : "backend");
+            if (w.strix) {
+                s << " vk_acc=f32 vk_inputs=" << (w.vk_inputs.size() + mib - 1) / mib << "MiB";
+            }
             w.host_gather = std::make_unique<edge::HostGather>(p.n_threads);
             s << " gather_threads=" << w.host_gather->threads()
               << " upload=" << ggml_type_name(worst.embeddings->type) << "/" << ggml_type_name(worst.ple->type);
@@ -331,11 +348,16 @@ struct basal_edge_model {
             if (tokens[i] < 0 || tokens[i] >= w.vocab) throw std::invalid_argument("token id outside vocabulary");
 
         edge::CpuAffinity guard(pool);
+        int prepared = -1;
         // GPU kernel selection is shape-dependent. Keep each prompt's
         // standalone attention geometry and the same prefill column count.
         for (int b = 0; b < n;) {
             int rows = 1, used = lens[b], length = bucket(used);
             while (rows < cuda_rows && b + rows < n && used + lens[b + rows] <= cuda_tile)
+                used += lens[b + rows++];
+            while (w.vk_inputs.size() && length >= 64 && length % 32 == 0 && rows < 4 && b + rows < n &&
+                   (rows + 1) * length <= std::min(capacity, edge::max_prompt) &&
+                   bucket(lens[b + rows]) == length)
                 used += lens[b + rows++];
             // ggml's AMX buffers index a distinct weight plane per stream.
             // Both AMX prefill paths multiply all input rows together.
@@ -349,11 +371,17 @@ struct basal_edge_model {
             if (!current || current->length != length || current->batch != rows) {
                 current.reset();
                 auto next = std::make_unique<edge::Graph>(w, gpu.get(), length, rows);
+                if (w.vk_inputs.size()) w.vk_inputs.bind(*next);
                 if (!ggml_gallocr_alloc_graph(alloc.get(), next->graph))
                     throw std::runtime_error("cannot allocate edge graph");
                 current = std::move(next);
             }
-            current->run(w, gpu ? gpu.get() : cpu.get(), tokens, lens + b, two_way + b, out);
+            // Only a second full group is guaranteed to have this same shape.
+            const bool prefetch = w.vk_inputs.size() && rows == 4 && b + 2 * rows <= n &&
+                current->embeddings->ne[1] == 2 * rows * length && current->ple->ne[1] == 2 * rows * length &&
+                std::all_of(lens + b + rows, lens + b + 2 * rows, [&](int len) { return bucket(len) == length; });
+            prepared = current->run(w, gpu ? gpu.get() : cpu.get(), tokens, lens + b, two_way + b, out,
+                                    prepared, prefetch);
             tokens += used;
             out += rows * w.hidden;
             b += rows;

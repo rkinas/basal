@@ -337,6 +337,10 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
                  (97, 99, 101, 109, 112, 117, 127, 128), (256, 256), (521, 31)]
         if desc.value.startswith(b"CUDA"):
             cases.extend([(1, 255), (165, 91), (165, 92), (128, 128), (1, 127, 128), (64,) * 4])
+        if b"vk_acc=f32" in desc.value:
+            # Cross the two gather slots twice, then change both shape and
+            # batch. Padded rows and misaligned K/V can change the FA kernel.
+            cases.extend([(33, 40, 53, 61) * 4, (64,) * 8 + (65, 66, 92), (225, 238, 245, 256)])
         if overrides:
             # The full set of bucket shapes is covered by the uniform files.
             cases = [(33, 40, 53, 61)]
@@ -350,7 +354,7 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             for modes in ([1] * len(lengths), [i % 2 for i in range(len(lengths))]):
                 alone = np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])
                 for packed in (forward(prompts, modes), forward(prompts[::-1], modes[::-1])[::-1]):
-                    if avx_w8:
+                    if avx_w8 or b"vk_acc=f32" in desc.value:
                         np.testing.assert_array_equal(packed.view(np.uint32), alone.view(np.uint32))
                     else:
                         np.testing.assert_array_equal(packed, alone)

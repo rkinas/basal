@@ -14,8 +14,9 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     // Attention always operates on a padded block per prompt. A CUDA
     // pack concatenates only live rows for the shared prefill matmuls.
     const int p = w.ple, h = w.hidden, padded = length * batch;
+    compact_gpu = gpu && !w.strix;
     const int lanes = gpu ? batch : 1;
-    const int total = gpu ? length : padded;
+    const int total = compact_gpu ? length : padded;
     const size_t nodes = 128 + layers * (80 + 24 * (lanes - 1));
     ctx.reset(ggml_init({ggml_graph_overhead_custom(nodes, false) + nodes * ggml_tensor_overhead(), nullptr, true}));
     auto c = ctx.get();
@@ -29,12 +30,12 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     // A CUDA pack always has exactly one standalone GEMM's worth of columns.
     // Keep the row maps in one upload alongside the readout indices.
     const bool stage = w.upload_tokens || w.upload_ple;
-    const int maps = batch + (lanes > 1 ? padded + total : 0);
+    const int maps = batch + (compact_gpu && lanes > 1 ? padded + total : 0);
     read = input(GGML_TYPE_I32, maps + (stage ? total : 0));
     auto last = read->ne[0] == batch ? read : ggml_view_1d(c, read, batch, 0);
     if (stage) local_ids = ggml_view_1d(c, read, total, maps * sizeof(int32_t));
     Tensor expand = nullptr, compact = nullptr;
-    if (lanes > 1) {
+    if (compact_gpu && lanes > 1) {
         expand = ggml_view_1d(c, read, padded, batch * sizeof(int32_t));
         compact = ggml_view_1d(c, read, total, (batch + padded) * sizeof(int32_t));
         for (auto part : {last, expand, compact}) ggml_build_forward_expand(graph, part);
@@ -59,7 +60,8 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         }
         // Preserve the GEMV path after the cut even for multiple readouts.
         // Every stream retains its own row count and quantization grouping.
-        if (batch == 1 || (gpu && x->ne[1] == total)) return ggml_mul_mat(c, a, x);
+        if (batch == 1 || (compact_gpu && x->ne[1] == total) ||
+            (w.strix && x->ne[1] == batch)) return ggml_mul_mat(c, a, x);
         auto planes = ggml_reshape_3d(c, x, x->ne[0], x->ne[1] / batch, batch);
         return ggml_reshape_2d(c, ggml_mul_mat(c, a, planes), a->ne[1], x->ne[1]);
     };
@@ -91,7 +93,7 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
         // directly to F32, including formats unavailable through ggml_cast.
         auto rows = [&](Tensor src, Tensor &in, bool encoded) {
             if (encoded) {
-                in = input(src->type, src->ne[0], total);
+                in = input(src->type, src->ne[0], w.vk_inputs.rows(total));
                 auto decoded = ggml_get_rows(c, in, local_ids);
                 if (ggml_backend_supports_op(gpu, decoded)) return decoded;
             }
@@ -112,7 +114,7 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     }
     x = ggml_scale(c, x, std::sqrt(float(h)));
     Tensor projected = nullptr;
-    if (lanes > 1) {
+    if (expand) {
         // mini's 2560 x 10752 PLE projection changes the reduction for
         // columns 128..255. Preserve each prompt's standalone columns.
         auto expanded = unpack(x);
@@ -182,6 +184,7 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
             auto k = plane(keys[sw], b), v = plane(values[sw], b), block = plane(m, b);
             // Gemma 4 has unit attention scale, including the 512-wide global heads.
             auto output = ggml_flash_attn_ext(c, q, k, v, block, 1, 0, 0);
+            if (w.strix && sw) ggml_flash_attn_ext_set_n_kv_max(output, w.window);
             if (gpu && !ggml_backend_supports_op(gpu, output)) {
                 auto scores = ggml_mul_mat(c, k, q);
                 auto probs = ggml_soft_max_ext(c, scores, block, 1, 0);
@@ -207,6 +210,9 @@ Graph::Graph(const Weights &w, ggml_backend_t gpu, int length, int batch) : leng
     if (gpu) {
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             auto node = ggml_graph_node(graph, i);
+            if (w.strix && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_FLASH_ATTN_EXT) &&
+                !ggml_prec_set_acc(node, GGML_PREC_F32))
+                throw std::runtime_error("cannot set Vulkan accumulation precision");
             // Vulkan KHR cooperative matrices can still pick Q8_1 inputs
             // independently of the integer dot product extension. Require
             // at least FP16 for the activation operand of quantized weights.
@@ -223,21 +229,24 @@ static void upload(Tensor t, const void *data) {
     ggml_backend_tensor_set(t, data, 0, ggml_nbytes(t));
 }
 
-void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens, const int32_t *lens,
-                const uint8_t *two_way, float *out) {
+int Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens, const int32_t *lens,
+               const uint8_t *two_way, float *out, int prepared, bool prefetch) {
+    const auto first_token = tokens;
+    const bool mapped = w.vk_inputs.size() != 0;
+    const int offset_rows = std::max(prepared, 0);
     std::vector<int32_t> positions(length * batch), last(read->ne[0]), read_pos(batch);
-    std::vector<int32_t> padded(ids ? length * batch : length);
+    std::vector<int32_t> padded(mapped ? 0 : (compact_gpu ? length : length * batch));
     int used = 0;
     for (int b = 0; b < batch; ++b) {
-        if (!ids && used + lens[b] > length) throw std::invalid_argument("GPU pack exceeds prefill width");
+        if (compact_gpu && used + lens[b] > length) throw std::invalid_argument("GPU pack exceeds prefill width");
         const int start = b * length;
         std::iota(positions.begin() + start, positions.begin() + start + lens[b], 0);
-        const int offset = ids ? start : used;
-        std::copy_n(tokens, lens[b], padded.begin() + offset);
+        const int offset = compact_gpu ? used : start;
+        if (!mapped) std::copy_n(tokens, lens[b], padded.begin() + offset);
         tokens += lens[b];
         last[b] = offset + lens[b] - 1;
         read_pos[b] = lens[b] - 1;
-        if (!ids && batch > 1) {
+        if (compact_gpu && batch > 1) {
             // Padded queries can see only themselves. Duplicate the prompt's
             // first row there, so they never read another prompt's values.
             auto expand = last.data() + batch + start;
@@ -248,10 +257,11 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
         }
         used += lens[b];
     }
+    if (mapped) used = length * batch;
     if (local_ids) {
-        // Reuse a single zero row for every unused slot in a length bucket.
+        // Staged uploads share a zero row. Mapped packs pad each lane.
         auto indices = last.end() - local_ids->ne[0];
-        std::iota(indices, indices + used, 0);
+        std::iota(indices, indices + used, offset_rows);
         std::fill(indices + used, last.end(), used);
     }
     upload(read, last.data());
@@ -260,6 +270,8 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
 
     if (ids) {
         upload(ids, padded.data());
+    } else if (mapped) {
+        if (prepared < 0) w.vk_inputs.gather(w, *this, first_token, lens, 0);
     } else {
         for (auto [src, dst] : {std::make_pair(w.tokens, embeddings), std::make_pair(w.per_layer, ple)}) {
             if (dst->type == GGML_TYPE_F32) {
@@ -290,11 +302,17 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
     // One dense block per prompt. Unused rows in a length bucket see only
     // themselves, avoiding an all -inf softmax. No real query can see them.
     const auto blocked = ggml_fp32_to_fp16(-INFINITY);
-    std::vector<ggml_fp16_t> full(size_t(length) * length * batch), ends(size_t(batch) * length);
+    const size_t count = size_t(length) * length * batch;
+    std::vector<ggml_fp16_t> staging(mapped ? 0 : count), ends(size_t(batch) * length);
     for (int sw : {0, 1}) {
-        std::fill(full.begin(), full.end(), blocked);
+        auto full = staging.data();
+        if (mapped) {
+            if (!mask[0][sw]) staging.resize(count);
+            full = mask[0][sw] ? static_cast<ggml_fp16_t *>(w.vk_inputs.host(mask[0][sw])) : staging.data();
+        }
+        std::fill_n(full, count, blocked);
         for (int b = 0; b < batch; ++b) {
-            auto block = full.data() + size_t(b) * length * length;
+            auto block = full + size_t(b) * length * length;
             for (int j = 0; j < lens[b]; ++j) {
                 auto r = block + size_t(j) * length;
                 int first = sw ? std::max(0, j + 1 - w.window) : 0;
@@ -304,12 +322,15 @@ void Graph::run(const Weights &w, ggml_backend_t backend, const int32_t *tokens,
             for (int j = lens[b]; j < length; ++j) block[size_t(j) * length + j] = 0;
             std::copy_n(block + size_t(read_pos[b]) * length, length, ends.data() + size_t(b) * length);
         }
-        if (mask[0][sw]) upload(mask[0][sw], full.data());
+        if (mask[0][sw] && !mapped) upload(mask[0][sw], full);
         if (mask[1][sw]) upload(mask[1][sw], ends.data());
     }
-    auto status = ggml_backend_graph_compute(backend, graph);
+    const int next = prefetch ? length * batch - offset_rows : -1;
+    auto status = prefetch ? w.vk_inputs.compute(backend, w, *this, tokens, lens + batch, next)
+                           : ggml_backend_graph_compute(backend, graph);
     if (status != GGML_STATUS_SUCCESS) throw std::runtime_error(ggml_status_to_string(status));
     ggml_backend_tensor_get(result, out, 0, ggml_nbytes(result));
+    return next;
 }
 
 } // namespace edge
