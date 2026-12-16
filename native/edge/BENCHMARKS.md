@@ -84,7 +84,7 @@ All 470 packable decisions in the 500-prompt mini sample returned bitwise-identi
 
 These are **dev file** measurements on an AMD Ryzen AI Max+ PRO 395 with 16 Zen 5 cores across two CCDs. We used the dev F16 exports and rebuilt the tier 1 Q8 files from them with the release recipes and two-way importance matrices. Release file verification is pending.
 
-The Linux 3.0.7 wheel selected `ggml` for F16 and `avx2-w8a16` for Q8. The new library used the same ggml modules and selected `avx512-bf16` and `avx512-w8a16`, respectively. Both runs left the CPU ISA and prefill overrides unset. The governor was `powersave` with the `balanced` power profile.
+The Linux 3.0.7 wheel selected `ggml` for F16 and `avx2-w8a16` for Q8. The new library used the same ggml modules and selected `avx512-bf16` and `avx512-w8a16`, respectively. Both runs left the CPU ISA and prefill overrides unset. The timed runs used the `performance` power profile, CPU governor and energy preference with `amd_pstate` active.
 
 The 16-thread replay compared each dev file with FP32 on 2,052 public decisions. Probability error is the largest absolute difference across options per decision, averaged over the replay. The paired 95% gold intervals cover 2,045 labeled decisions from 445 groups.
 
@@ -95,18 +95,55 @@ The 16-thread replay compared each dev file with FP32 on 2,052 public decisions.
 | mini F16 (dev file) | runtime pass | 2051/2052 | 1883/1883 | 0.000841 | -0.049 (-0.150, +0.000) |
 | mini Q8 tier 1 (dev file) | quant pass | 2040/2052 | 1883/1883 | 0.004919 | -0.196 (-0.496, +0.097) |
 
-Each single-prompt timing pair gives shipped auto → new auto in **milliseconds per two-way decision**, followed by the speedup. [bench.py](bench.py) used one warmup and the median of three calls, excluding load and packing. The 16-thread runs used one worker per core. The 32-thread runs used SMT.
+Each timing pair gives shipped auto → new auto in **milliseconds per two-way decision**, followed by the speedup. [bench.py](bench.py) used one warmup and the median of three calls, excluding load and packing. The 16-thread runs used one worker per core. The 32-thread runs used SMT. Peak RSS includes load and is the maximum across the nine cases for each file and thread count.
 
-| Dev file | Threads | 256 tokens | 1,024 tokens | 4,096 tokens |
-| --- | ---: | ---: | ---: | ---: |
-| nano F16 | 16 | 158.2 → 99.2 (1.60×) | 519.7 → 292.2 (1.78×) | 2,376.3 → 1,364.6 (1.74×) |
-| nano F16 | 32 | 154.6 → 96.9 (1.59×) | 528.6 → 428.3 (1.23×) | 2,370.7 → 1,431.1 (1.66×) |
-| nano Q8 tier 1 | 16 | 171.9 → 81.6 (2.11×) | 664.1 → 279.4 (2.38×) | 3,342.9 → 1,375.6 (2.43×) |
-| nano Q8 tier 1 | 32 | 182.7 → 91.4 (2.00×) | 684.6 → 322.7 (2.12×) | 3,158.7 → 1,449.2 (2.18×) |
-| mini F16 | 16 | 552.1 → 255.2 (2.16×) | 2,144.0 → 957.0 (2.24×) | 8,935.1 → 4,314.7 (2.07×) |
-| mini F16 | 32 | 522.3 → 253.8 (2.06×) | 1,994.3 → 907.9 (2.20×) | 8,272.2 → 3,984.5 (2.08×) |
-| mini Q8 tier 1 | 16 | 628.2 → 241.5 (2.60×) | 2,530.2 → 907.2 (2.79×) | 11,578.0 → 4,060.2 (2.85×) |
-| mini Q8 tier 1 | 32 | 703.7 → 250.0 (2.82×) | 2,776.2 → 898.7 (3.09×) | 11,324.1 → 4,119.1 (2.75×) |
+Batch 1 measures single-prompt latency. Larger batches measure amortized time. At 256 tokens, prompts can share projection and MLP matrix multiplies. At 1,024 and 4,096 tokens, the CPU runs prompts separately. The benchmark splits batches into calls of at most 4,096 tokens.
+
+On 16 physical cores, single-prompt speedups ranged from 1.44× to 2.18× for F16 and 2.17× to 2.85× for Q8. At 256 tokens and batch 16 the Q8 speedups were 2.94× for nano and 3.09× for mini. SMT helped mini F16 at longer lengths, while mini Q8 had lower single-prompt latency with 16 threads at all three lengths.
+
+### nano F16 (dev file)
+
+| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1 | 154.6 → 90.9 (1.70×) | 555.7 → 307.8 (1.81×) | 2,328.3 → 1,621.3 (1.44×) | 7,641.3 → 7,699.2 |
+| 16 | 4 | 133.6 → 70.0 (1.91×) | 552.3 → 307.4 (1.80×) | 2,313.1 → 1,607.4 (1.44×) | — |
+| 16 | 16 | 128.7 → 64.4 (2.00×) | 536.0 → 306.5 (1.75×) | 2,300.3 → 1,467.1 (1.57×) | — |
+| 32 | 1 | 157.9 → 94.9 (1.66×) | 544.3 → 292.2 (1.86×) | 2,374.9 → 1,372.8 (1.73×) | 7,692.0 → 7,702.9 |
+| 32 | 4 | 132.0 → 73.3 (1.80×) | 543.5 → 293.1 (1.85×) | 2,374.7 → 1,432.2 (1.66×) | — |
+| 32 | 16 | 131.3 → 61.5 (2.14×) | 539.4 → 301.9 (1.79×) | 2,452.0 → 1,384.7 (1.77×) | — |
+
+### nano Q8 tier 1 (dev file)
+
+| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1 | 180.1 → 82.8 (2.17×) | 699.7 → 293.7 (2.38×) | 3,441.8 → 1,427.5 (2.41×) | 4,090.5 → 4,065.7 |
+| 16 | 4 | 165.1 → 65.1 (2.53×) | 700.4 → 290.0 (2.42×) | 3,429.2 → 1,425.8 (2.41×) | — |
+| 16 | 16 | 185.6 → 63.2 (2.94×) | 700.0 → 289.9 (2.41×) | 3,432.6 → 1,425.0 (2.41×) | — |
+| 32 | 1 | 186.5 → 86.7 (2.15×) | 687.8 → 285.2 (2.41×) | 3,130.1 → 1,383.4 (2.26×) | 4,068.7 → 4,081.2 |
+| 32 | 4 | 164.7 → 64.3 (2.56×) | 688.0 → 285.6 (2.41×) | 3,140.2 → 1,385.6 (2.27×) | — |
+| 32 | 16 | 178.4 → 62.4 (2.86×) | 687.5 → 286.7 (2.40×) | 3,140.8 → 1,424.5 (2.20×) | — |
+
+### mini F16 (dev file)
+
+| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1 | 550.3 → 256.2 (2.15×) | 2,109.6 → 969.5 (2.18×) | 8,887.3 → 4,224.0 (2.10×) | 12,552.6 → 12,631.7 |
+| 16 | 4 | 531.4 → 228.8 (2.32×) | 2,097.7 → 958.0 (2.19×) | 9,038.3 → 4,207.6 (2.15×) | — |
+| 16 | 16 | 524.6 → 227.9 (2.30×) | 2,086.5 → 938.0 (2.22×) | 9,020.5 → 4,224.4 (2.14×) | — |
+| 32 | 1 | 520.0 → 255.7 (2.03×) | 2,002.1 → 914.0 (2.19×) | 8,389.0 → 4,063.2 (2.06×) | 12,624.6 → 12,637.6 |
+| 32 | 4 | 485.6 → 215.8 (2.25×) | 2,001.7 → 919.6 (2.18×) | 8,362.5 → 4,053.9 (2.06×) | — |
+| 32 | 16 | 499.7 → 215.4 (2.32×) | 1,996.0 → 929.5 (2.15×) | 8,361.7 → 4,057.3 (2.06×) | — |
+
+### mini Q8 tier 1 (dev file)
+
+| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 1 | 659.5 → 248.0 (2.66×) | 2,676.3 → 964.3 (2.78×) | 11,886.4 → 4,174.9 (2.85×) | 7,731.9 → 7,773.5 |
+| 16 | 4 | 655.2 → 226.9 (2.89×) | 2,673.1 → 959.6 (2.79×) | 11,908.3 → 4,169.1 (2.86×) | — |
+| 16 | 16 | 709.5 → 229.7 (3.09×) | 2,665.5 → 938.1 (2.84×) | 11,888.3 → 4,164.9 (2.85×) | — |
+| 32 | 1 | 695.0 → 267.4 (2.60×) | 2,641.9 → 989.4 (2.67×) | 11,064.3 → 4,227.7 (2.62×) | 7,754.1 → 7,773.5 |
+| 32 | 4 | 675.3 → 229.7 (2.94×) | 2,627.6 → 992.3 (2.65×) | 11,101.6 → 4,180.7 (2.66×) | — |
+| 32 | 16 | 678.7 → 234.4 (2.90×) | 2,602.8 → 958.9 (2.71×) | 11,109.5 → 4,068.2 (2.73×) | — |
 
 ## Vulkan activation precision
 
