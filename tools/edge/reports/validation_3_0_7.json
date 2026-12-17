@@ -3030,23 +3030,74 @@
         "reason": "K-quant transformer matrices use ggml on CPU."
       },
       "vulkan_strix_halo": {
-        "status": "gap",
-        "reason": "Awaiting checksum verification and Radeon replay."
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005236,
+        "bf16_ratio": 1.71,
+        "p99_dp": 0.037753,
+        "max_dp": 0.091203,
+        "same_top_all": 0.995127,
+        "same_top_all_count": "2042/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999083,
+        "hidden_cos_min": 0.987779,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.724205,
+        "acc_delta_pt": 0.049,
+        "acc_ci95_pt": [
+          -0.243,
+          0.336
+        ],
+        "backend": "Vulkan0 weights=3874MiB arena=727MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 strix=1 vk_inputs=115MiB gather_threads=4 upload=q6_K/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q5.gguf",
+        "elapsed_s": 263.51,
+        "status": "measured",
+        "source_file": "gate-vulkan-mini-Q5.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "1f3d0963060fb2136fba89bcfe45307614b22dcef34b0e2917807e6cd5f88cf0",
+        "wheel_sha256": "fb1f9a9e0f896c4e35094222967e3e4078782bdfb1e3c87079c66a1cbf50b1fc",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=3874MiB arena=712MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 strix=1 vk_inputs=107MiB gather_threads=4 upload=q6_K/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 93.358,
+              "peak_rss_mib": 385.3
+            },
+            "1024": {
+              "median_ms": 298.232,
+              "peak_rss_mib": 565.5
+            },
+            "4096": {
+              "median_ms": 1277.497,
+              "peak_rss_mib": 1111.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-mini-Q5.jsonl"
+        ],
+        "same_top_all_matched": 2042,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 5187.2,
+          "gtt": 149.1,
+          "combined": 5336.2
+        }
       }
     }
   },
-  "gaps": [
-    {
-      "file": "mini-tier2",
-      "runtime": "vulkan_strix_halo",
-      "reason": "Awaiting checksum verification and Radeon replay."
-    }
-  ],
+  "gaps": [],
   "summary": {
-    "measured_cells": 47,
-    "passed_cells": 47,
+    "measured_cells": 48,
+    "passed_cells": 48,
     "failed_cells": 0,
-    "gap_cells": 1,
+    "gap_cells": 0,
     "na_cells": 30,
     "total_cells": 78
   }

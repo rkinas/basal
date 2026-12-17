@@ -101,6 +101,7 @@ Each replay used 2,052 public decisions. Mean probability error averages the lar
 | Radeon 8060S Vulkan | nano Q6 | 2041/2052 | 1890/1890 | 0.00787477 | -0.098 [-0.395, +0.197] |
 | Radeon 8060S Vulkan | mini F16 | 2051/2052 | 1883/1883 | 0.00018300 | +0.049 [+0.000, +0.189] |
 | Radeon 8060S Vulkan | mini Q8 | 2040/2052 | 1883/1883 | 0.00475104 | -0.196 [-0.495, +0.097] |
+| Radeon 8060S Vulkan | mini Q5 | 2042/2052 | 1883/1883 | 0.00523563 | +0.049 [-0.243, +0.336] |
 
 ### Single-prompt latency
 
@@ -117,6 +118,7 @@ Each replay used 2,052 public decisions. Mean probability error averages the lar
 | Radeon 8060S Vulkan | nano Q6 | 34.0 | 96.0 | 431.1 | 991.8 | 2,783.8 / 130.4 |
 | Radeon 8060S Vulkan | mini F16 | 167.4 | 405.7 | 1,513.6 | 3,835.8 | 8,812.8 / 210.4 |
 | Radeon 8060S Vulkan | mini Q8 | 97.7 | 293.7 | 1,273.2 | 728.0 | 5,890.3 / 151.5 |
+| Radeon 8060S Vulkan | mini Q5 | 93.4 | 298.2 | 1,277.5 | 1,111.8 | 5,187.2 / 149.1 |
 
 Peak RSS includes model loading and packing. The VRAM and GTT columns show the separate maxima of system-wide amdgpu counters sampled every 50 ms over the same run. On this APU both pools use shared memory. The maxima can occur at different times.
 
