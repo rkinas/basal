@@ -1,40 +1,46 @@
 #include "bf16.h"
 
-#if defined(__linux__) && defined(__x86_64__) && (__GNUC__ >= 11 || __clang_major__ >= 14)
-
 #include "q8_panel.h"
 
+#if EDGE_Q8_512
 #include <algorithm>
-#include <cpuid.h>
-#include <immintrin.h>
+#include <new>
+#include <stdexcept>
+#include <vector>
+#ifdef __linux__
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#include <vector>
+#endif
 
 namespace edge {
 
 bool Bf16::available() {
+#ifdef __linux__
     unsigned a, b, c, d;
     constexpr unsigned features = (1u << 24) | (1u << 22); // AMX_TILE and AMX_BF16
     if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE) ||
         !__get_cpuid_count(7, 0, &a, &b, &c, &d) || (d & features) != features) return false;
     // Older Linux headers may not define ARCH_REQ_XCOMP_PERM or XTILEDATA.
     return syscall(SYS_arch_prctl, 0x1023, 18UL) == 0;
+#else
+    return false;
+#endif
 }
 
 bool Bf16::w8_available() { return q8::available(); }
+bool Bf16::avx512_available() { return q8::available(true); }
 
 void Bf16::prepare(ggml_tensor *weight) {
     const auto k = weight->ne[0], n = weight->ne[1];
-    if (!ggml_is_matrix(weight) || !ggml_is_contiguous(weight) || k % 32 || n % 32 ||
+    if (!valid_panel(weight) ||
         (weight->type != GGML_TYPE_F16 && weight->type != GGML_TYPE_BF16 && weight->type != GGML_TYPE_Q8_0) ||
         panels.count(weight)) return;
 
     const bool compressed = w8 && weight->type == GGML_TYPE_Q8_0;
     const auto bytes = compressed ? ggml_nbytes(weight) : ggml_nelements(weight) * sizeof(ggml_bf16_t);
-    Panel data(std::aligned_alloc(64, bytes), &std::free);
-    if (!data) throw std::bad_alloc();
+    Panel data(::operator new(bytes, std::align_val_t{64}),
+               [](void *p) { ::operator delete(p, std::align_val_t{64}); });
     if (compressed) {
         auto dst = static_cast<q8::Panel *>(data.get());
         auto src = static_cast<const char *>(weight->data);
@@ -58,14 +64,17 @@ void Bf16::prepare(ggml_tensor *weight) {
         }
     }
     panels.emplace(weight, std::move(data));
+#ifdef __linux__
     // Release complete pages of the original read-only GGUF mapping.
     const auto page = uintptr_t(sysconf(_SC_PAGESIZE));
     const auto src = reinterpret_cast<uintptr_t>(weight->data);
     const auto first = (src + page - 1) / page * page;
     const auto end = (src + ggml_nbytes(weight)) / page * page;
     if (end > first) madvise(reinterpret_cast<void *>(first), end - first, MADV_DONTNEED);
+#endif
 }
 
+#ifdef __linux__
 // All eight registers use 16 rows of 64 bytes. Four hold FP32 accumulators,
 // two hold BF16 activation tiles, and two hold the interleaved weight pairs.
 struct alignas(64) TileConfig {
@@ -171,9 +180,10 @@ static void w8_matmul(ggml_tensor *dst, int ith, int nth, void *userdata) {
     _tile_loadconfig(previous);
 }
 
+#endif
 // Post-cut matrices retain GGUF row order. A dot touches only one 34-byte
 // block at a time, keeping FP32 input and accumulation for every readout.
-__attribute__((target("avx512f,f16c,fma")))
+EDGE_TARGET("avx512f")
 static void w8_gemv(ggml_tensor *dst, int ith, int nth, void *userdata) {
     auto x = dst->src[0];
     const auto k = x->ne[0], n = dst->ne[0], m = dst->ne[1];
@@ -187,7 +197,7 @@ static void w8_gemv(ggml_tensor *dst, int ith, int nth, void *userdata) {
             for (int64_t p = 0; p < k; p += 32, b += 34) {
                 uint16_t scale;
                 std::memcpy(&scale, b, 2);
-                auto d = _mm512_set1_ps(_cvtsh_ss(scale));
+                auto d = _mm512_cvtph_ps(_mm256_set1_epi16(short(scale)));
                 auto q = reinterpret_cast<const __m128i *>(b + 2);
                 auto q0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(q)));
                 auto q1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(q + 1)));
@@ -200,15 +210,24 @@ static void w8_gemv(ggml_tensor *dst, int ith, int nth, void *userdata) {
 }
 
 ggml_tensor *Bf16::mul(ggml_context *c, ggml_tensor *weight, ggml_tensor *x) const {
-    if (x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || x->ne[0] != weight->ne[0]) return nullptr;
-    auto it = panels.find(weight);
     const bool compressed = w8 && weight->type == GGML_TYPE_Q8_0;
+    if (x->type != GGML_TYPE_F32 || !ggml_is_matrix(x) || x->ne[0] != weight->ne[0] || x->nb[0] != sizeof(float)) {
+        if (compressed) throw std::runtime_error("unsupported W8A16 activation layout");
+        return nullptr;
+    }
+    auto it = panels.find(weight);
     const auto n = weight->ne[1], m = x->ne[1];
     if (it == panels.end()) {
         if (!compressed) return nullptr;
         return ggml_custom_4d(c, GGML_TYPE_F32, n, m, 1, 1, &x, 1,
                               w8_gemv, GGML_N_TASKS_MAX, weight);
     }
+    if (isa == Isa::avx512) {
+        auto a = ggml_cast(c, x, GGML_TYPE_BF16);
+        return ggml_custom_4d(c, GGML_TYPE_F32, n, m, 1, 1, &a, 1,
+                              compressed ? avx512_w8a16 : avx512_bf16, GGML_N_TASKS_MAX, it->second.get());
+    }
+#ifdef __linux__
     // A tiny prompt or a non-aligned capacity must not switch Q8 weights
     // back to a kernel that also quantizes the activations.
     const int extra = int((32 - m % 32) % 32);
@@ -218,6 +237,9 @@ ggml_tensor *Bf16::mul(ggml_context *c, ggml_tensor *weight, ggml_tensor *x) con
     auto y = ggml_custom_4d(c, GGML_TYPE_F32, n, m + extra, 1, 1, &a, 1,
                             compressed ? w8_matmul : matmul, GGML_N_TASKS_MAX, it->second.get());
     return extra ? ggml_view_2d(c, y, n, m, y->nb[1], 0) : y;
+#else
+    return nullptr;
+#endif
 }
 
 } // namespace edge
@@ -226,6 +248,7 @@ namespace edge {
 
 bool Bf16::available() { return false; }
 bool Bf16::w8_available() { return false; }
+bool Bf16::avx512_available() { return false; }
 void Bf16::prepare(ggml_tensor *) {}
 ggml_tensor *Bf16::mul(ggml_context *, ggml_tensor *, ggml_tensor *) const { return nullptr; }
 
