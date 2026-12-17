@@ -2,9 +2,9 @@
 
 Requires NumPy and gguf >= 0.19. The reference computes every row of each prompt
 separately in fp32, including the layers that reuse earlier keys and values.
-Use --check-amx on Linux with usable AMX-BF16 and AVX512-BF16. Use --check-avx2
-on a backend with AVX2, FMA and F16C. On an AMX host, select the AVX2 backend
-with BASAL_EDGE_CPU_ISA=avx2 in a fresh process for the latter test.
+Use --check-amx on Linux with usable AMX-BF16 and AVX512-BF16, --check-avx512
+with AVX512-BF16, or --check-avx2 with AVX2, FMA and F16C.
+Use BASAL_EDGE_CPU_ISA=avx2 in a fresh process to restrict auto dispatch to AVX2.
 """
 import argparse
 import ctypes as C
@@ -124,6 +124,15 @@ def linear(x, weight):
     return np.einsum("ni,oi->no", x, weight)
 
 
+def bf16_linear(x, weight):
+    # Round both inputs to nearest-even before the independent FP32 dot.
+    def rounded(a):
+        bits = a.astype(np.float32, copy=False).view(np.uint32)
+        return ((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000).view(np.float32)
+
+    return linear(rounded(x), rounded(weight))
+
+
 def rotate(x, sliding):
     n, _, d = x.shape
     freq = (1e4 if sliding else 1e6) ** (-np.arange(0, d, 2, dtype=np.float32) / d)
@@ -134,10 +143,10 @@ def rotate(x, sliding):
     return x * np.tile(np.cos(angle), 2) + np.concatenate((-b, a), -1) * np.tile(np.sin(angle), 2)
 
 
-def reference(w, ids, two_way):
+def reference(w, ids, two_way, prefill=linear):
     n = len(ids)
     h = w["token_embd"][ids] * HIDDEN**0.5
-    projection = (linear(h, w["per_layer_model_proj"]) * HIDDEN**-0.5).reshape(n, LAYERS, PLE)
+    projection = (prefill(h, w["per_layer_model_proj"]) * HIDDEN**-0.5).reshape(n, LAYERS, PLE)
     table = w["per_layer_token_embd"][ids].reshape(n, LAYERS, PLE) * PLE**0.5
     inputs = (rms(projection, w["per_layer_proj_norm"]) + table) * 2**-0.5
     positions = np.arange(n)
@@ -146,10 +155,11 @@ def reference(w, ids, two_way):
     for i, sliding in enumerate(SLIDING):
         get = lambda name: w[f"blk.{i}.{name}"]
         x = rms(h, get("attn_norm"))
-        q = rotate(rms(linear(x, get("attn_q")).reshape(n, HEADS, -1), get("attn_q_norm")), sliding)
+        mm = prefill if i < LAYERS - SHARED - 1 else linear
+        q = rotate(rms(mm(x, get("attn_q")).reshape(n, HEADS, -1), get("attn_q_norm")), sliding)
         if i < LAYERS - SHARED:
-            k = rotate(rms(linear(x, get("attn_k")).reshape(n, KV, -1), get("attn_k_norm")), sliding)
-            v = rms(linear(x, get("attn_v")).reshape(n, KV, -1))
+            k = rotate(rms(prefill(x, get("attn_k")).reshape(n, KV, -1), get("attn_k_norm")), sliding)
+            v = rms(prefill(x, get("attn_v")).reshape(n, KV, -1))
             saved[sliding] = (k.repeat(HEADS // KV, 1), v.repeat(HEADS // KV, 1))
         k, v = saved[sliding]
         scores = np.einsum("qhd,khd->hqk", q, k)
@@ -160,12 +170,12 @@ def reference(w, ids, two_way):
         prob = np.exp(scores - scores.max(axis=-1, keepdims=True))
         prob /= prob.sum(axis=-1, keepdims=True)
         attn = np.einsum("hqk,khd->qhd", prob, v).reshape(n, -1)
-        h += rms(linear(attn, get("attn_output")), get("post_attention_norm"))
+        h += rms(mm(attn, get("attn_output")), get("post_attention_norm"))
         x = rms(h, get("ffn_norm"))
-        ffn = gelu(linear(x, get("ffn_gate"))) * linear(x, get("ffn_up"))
-        h += rms(linear(ffn, get("ffn_down")), get("post_ffw_norm"))
-        gate = gelu(linear(h, get("inp_gate"))) * inputs[:, i]
-        h += rms(linear(gate, get("proj")), get("post_norm"))
+        ffn = gelu(mm(x, get("ffn_gate"))) * mm(x, get("ffn_up"))
+        h += rms(mm(ffn, get("ffn_down")), get("post_ffw_norm"))
+        gate = gelu(mm(h, get("inp_gate"))) * inputs[:, i]
+        h += rms(mm(gate, get("proj")), get("post_norm"))
         h *= get("layer_output_scale")
     return rms(h[-1], w["output_norm"])
 
@@ -186,6 +196,12 @@ def bind(path):
     lib.basal_edge_free.argtypes = [model]
     lib.basal_edge_free.restype = None
     return lib
+
+
+def amd_cpu():
+    if sys.platform == "linux":
+        return bool(re.search(r"^vendor_id\s*:\s*AuthenticAMD$", Path("/proc/cpuinfo").read_text(), re.M))
+    return "AuthenticAMD" in platform.processor()
 
 
 def automatic_prefill(lib, path, params, dtype, desc):
@@ -210,6 +226,10 @@ def automatic_prefill(lib, path, params, dtype, desc):
         # AVX-512 BF16 for the W8A16 decoder.
         if q8 and supported("amx-bf16"):
             return "ggml(auto)"
+    if amd_cpu() and os.getenv("BASAL_EDGE_CPU_ISA") not in ("avx2", "avx-vnni"):
+        mode = "avx512-w8a16" if q8 else "avx512-bf16"
+        if supported(mode):
+            return mode + "(auto)"
     if q8 and platform.machine().lower() in ("x86_64", "amd64"):
         # The ggml label can be AVX512 or AVX_VNNI. Check the process's
         # usable features, including FMA and F16C, independently of that label.
@@ -222,9 +242,9 @@ def automatic_prefill(lib, path, params, dtype, desc):
     return "ggml(auto)"
 
 
-def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, expected_reason=None):
+def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, expected_reason=None, threads=2):
     w = fixture(path, dtype, overrides)
-    params = Params(device.encode(), 2, 0, 1, 1024)
+    params = Params(device.encode(), threads, 0, 1, 1024)
     err = C.create_string_buffer(512)
     if device != "cpu":
         params.gpu_budget_mb = 1
@@ -233,6 +253,12 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
         params.gpu_budget_mb = 0
     model = lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
     packed_f16 = device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "avx2-f16"
+    mode = os.getenv("BASAL_EDGE_PREFILL")
+    if device == "cpu" and mode in ("avx512-bf16", "avx512-w8a16"):
+        if not overrides and (dtype.name == "Q8_0") != (mode == "avx512-w8a16"):
+            assert not model and err.value.startswith(f"{mode} requires".encode()), err.value
+            return
+        expected_prefill = mode + "(explicit)"
     if device == "cpu" and os.getenv("BASAL_EDGE_PREFILL") == "avx2-w8a16":
         if not overrides and dtype.name != "Q8_0":
             assert not model and err.value.startswith(b"avx2-w8a16 requires"), err.value
@@ -254,8 +280,29 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             assert b"vk_integer_dot_policy=" + policy in desc.value.split(), desc.value
             activation = b"backend" if allow else b"f16-or-f32"
             assert b"vk_activations=" + activation in desc.value.split(), desc.value
+            assert b"vk_acc=f32" in desc.value.split(), desc.value
+            if b"strix=1" in desc.value.split():
+                assert not allow, desc.value
+                # The fixture fits four lanes if coherent import succeeds.
+                if b"vk_inputs=0MiB" in desc.value:
+                    assert b"vk_rows=1 vk_pack=upload" in desc.value, desc.value
+                else:
+                    assert b"vk_rows=4 vk_pack=verified" in desc.value, desc.value
+                    # Two padded 64-token streams cannot fit in 93 tokens.
+                    probe = Params(device.encode(), 1, 0, 1, 93)
+                    smaller = lib.basal_edge_load(os.fsencode(path), C.byref(probe), err, len(err))
+                    assert smaller, err.value
+                    try:
+                        info = C.create_string_buffer(512)
+                        assert not lib.basal_edge_info(smaller, None, None, None, info, len(info))
+                        assert b"vk_rows=1 vk_pack=budget" in info.value, info.value
+                    finally:
+                        lib.basal_edge_free(smaller)
+            else:
+                assert b"vk_inputs=" not in desc.value and b"vk_pack=" not in desc.value
         else:
             assert b"vk_integer_dot_policy=" not in desc.value and b"vk_activations=" not in desc.value
+            assert b"vk_acc=" not in desc.value and b"strix=" not in desc.value
         if desc.value.startswith(b"CUDA"):
             assert b"cuda_rows=" in desc.value and b"cuda_check_ms=" in desc.value
             if os.environ.get("BASAL_EDGE_CUDA_BATCH") == "1":
@@ -289,12 +336,17 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
         if (not expected_prefill and not overrides and device == "cpu"
                 and os.getenv("BASAL_EDGE_PREFILL", "") in ("", "auto")):
             expected_prefill = automatic_prefill(lib, path, params, dtype, desc.value)
-        avx_w8 = b"AVX2_W8A16" in desc.value.split()
+        avx512 = b"AVX512_BF16" in desc.value.split() or b"AVX512_W8A16" in desc.value.split()
+        avx_w8 = b"AVX2_W8A16" in desc.value.split() or b"AVX512_W8A16" in desc.value.split()
         if expected_prefill:
             assert f"prefill={expected_prefill}".encode() in desc.value.split(), desc.value
             assert (b"AMX_BF16" in desc.value) == expected_prefill.startswith("amx-"), desc.value
             assert (b"W8A16" in desc.value.split()) == expected_prefill.startswith("amx-w8a16"), desc.value
-            assert avx_w8 == expected_prefill.startswith("avx2-w8a16"), desc.value
+            assert avx512 == expected_prefill.startswith("avx512-"), desc.value
+            assert (b"AVX2_F16" in desc.value.split()) == expected_prefill.startswith("avx2-f16"), desc.value
+            assert avx_w8 == expected_prefill.startswith(("avx2-w8a16", "avx512-w8a16")), desc.value
+            if expected_prefill.startswith("avx512-") and expected_prefill.endswith("(auto)"):
+                expected_reason = "avx512+q8_0" if avx_w8 else "avx512+f16/bf16"
             if expected_prefill == "avx2-w8a16(auto)":
                 expected_reason = "avx2+q8_0"
             if expected_reason:
@@ -337,20 +389,26 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
                  (97, 99, 101, 109, 112, 117, 127, 128), (256, 256), (521, 31)]
         if desc.value.startswith(b"CUDA"):
             cases.extend([(1, 255), (165, 91), (165, 92), (128, 128), (1, 127, 128), (64,) * 4])
+        if b"strix=1" in desc.value.split():
+            # Cross the two gather slots twice, then change both shape and
+            # batch. Padded rows and misaligned K/V can change the FA kernel.
+            cases.extend([(33, 40, 53, 61) * 4, (64,) * 8 + (65, 66, 92), (225, 238, 245, 256)])
         if overrides:
             # The full set of bucket shapes is covered by the uniform files.
             cases = [(33, 40, 53, 61)]
-            if avx_w8:
+            if avx_w8 or avx512:
                 cases += [(1, 1, 1), (17, 17), (32,) * 32]
-        elif b"W8A16" in desc.value or (b"AMX_BF16" in desc.value and dtype.name in ("F16", "BF16")):
+        elif avx512 or b"W8A16" in desc.value or (b"AMX_BF16" in desc.value and dtype.name in ("F16", "BF16")):
             # Even a full tile of readout rows must keep per-prompt GEMV.
             cases.append((32,) * 32)
+        if avx512 and not overrides:
+            cases.extend([(7, 7, 7), (480, 479), (512, 512)])
         for lengths in cases:
             prompts = [rng.integers(0, VOCAB, n, dtype=np.int32) for n in lengths]
             for modes in ([1] * len(lengths), [i % 2 for i in range(len(lengths))]):
                 alone = np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])
                 for packed in (forward(prompts, modes), forward(prompts[::-1], modes[::-1])[::-1]):
-                    if avx_w8:
+                    if avx_w8 or avx512 or b"strix=1" in desc.value.split():
                         np.testing.assert_array_equal(packed.view(np.uint32), alone.view(np.uint32))
                     else:
                         np.testing.assert_array_equal(packed, alone)
@@ -360,11 +418,12 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
         long = list(range(17))
         prompts = [long, [63], list(range(WINDOW)), list(range(WINDOW + 1)), long]
         modes = [1, 1, 0, 1, 0]
-        ref = np.stack([reference(w, p, m) for p, m in zip(prompts, modes)])
+        prefill = bf16_linear if avx512 else linear
+        ref = np.stack([reference(w, p, m, prefill) for p, m in zip(prompts, modes)])
         assert np.linalg.norm(ref[0] - ref[-1]) > 0.5
         results = [forward(prompts, modes), forward(prompts[::-1], modes[::-1])[::-1],
                    np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])]
-        if avx_w8:
+        if avx_w8 or avx512:
             for packed in results[:2]:
                 np.testing.assert_array_equal(packed.view(np.uint32), results[2].view(np.uint32))
         norms = np.linalg.norm(results, axis=-1)
@@ -380,11 +439,11 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
         # A partial bucket large enough to exercise the optional prefill kernels.
         prompt = rng.integers(0, VOCAB, 57, dtype=np.int32)
         actual = forward([prompt, prompt], [0, 1])
-        expected = np.stack([reference(w, prompt, mode) for mode in (0, 1)])
+        expected = np.stack([reference(w, prompt, mode, prefill) for mode in (0, 1)])
         norms = np.linalg.norm(actual, axis=1) * np.linalg.norm(expected, axis=1)
         cos = np.sum(actual * expected, axis=1) / norms
         assert np.min(cos) >= min_cos, cos
-        if packed_f16 or avx_w8:
+        if packed_f16 or avx_w8 or avx512:
             # Cap the bucket at 57 so the kernel must handle a final single row.
             params.max_batch_tokens = len(prompt)
             limited = lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
@@ -408,14 +467,15 @@ def check_dispatch(lib, directory, isa):
 
     path = directory / "dispatch.gguf"
     w8 = isa + "-w8a16"
-    plain = "amx-bf16(auto)" if isa == "amx" else "ggml(auto)"
+    plain = "ggml(auto)" if isa == "avx2" else isa + "-bf16(auto)"
 
     def run(kind, expected, overrides=None, reason=None):
         check(lib, path, kind, "cpu", overrides=overrides, expected_prefill=expected, expected_reason=reason)
 
     def fallback(kind, overrides=None, reason="no-q8"):
-        run(kind, plain if reason == "no-q8" else "ggml(auto)", overrides, reason if isa == "avx2" else None)
-        if isa == "avx2":
+        run(kind, plain if reason == "no-q8" else "ggml(auto)", overrides,
+            reason if isa == "avx2" or reason != "no-q8" else None)
+        if isa in ("avx2", "avx512"):
             # The same file must fail when the user explicitly requires W8A16.
             fixture(path, kind, overrides)
             params = Params(b"cpu", 2, 0, 1, 1024)
@@ -425,10 +485,17 @@ def check_dispatch(lib, directory, isa):
             if model:
                 lib.basal_edge_free(model)
                 raise AssertionError(f"unexpected {w8} acceptance for {kind.name}, {overrides}")
-            assert err.value.startswith(b"avx2-w8a16 requires"), err.value
+            assert err.value.startswith(f"{w8} requires".encode()), err.value
 
     with patch.dict(os.environ):
         os.environ.pop("BASAL_EDGE_PREFILL", None)
+        if isa == "avx512" and not amd_cpu():
+            # Auto must retain the platform's AMX, AVX2 or ggml choice.
+            for kind, mode in ((Type.F16, "avx512-bf16"), (Type.Q8_0, w8)):
+                check(lib, path, kind, "cpu")
+                with patch.dict(os.environ, BASAL_EDGE_PREFILL=mode):
+                    run(kind, mode + "(explicit)")
+            return
         fallback(Type.F16)
         fallback(Type.BF16)
         fallback(Type.F16, {"blk.2.ffn_up": Type.BF16})
@@ -444,7 +511,7 @@ def check_dispatch(lib, directory, isa):
         tables = ("token_embd", "per_layer_token_embd", "output")
         for table in tables:
             fallback(Type.F16, {table: Type.Q8_0})
-        if isa == "avx2":
+        if isa in ("avx2", "avx512"):
             # A type ineligible for transformer matrices is fine in host tables.
             run(Type.Q8_0, w8 + "(auto)", {table: Type.F32 for table in tables})
             # K is already a multiple of 32 for any valid Q8_0 GGUF row.
@@ -457,19 +524,40 @@ def check_dispatch(lib, directory, isa):
             # The same F16 width in a readout needs no packed panel.
             with patch.object(sys.modules[__name__], "FF", [*FF[:-1], 248]):
                 run(Type.F16, w8 + "(auto)", {"blk.0.ffn_gate": Type.Q8_0})
+        if isa == "avx512":
+            # A 240-wide F16 prefill layer permits AVX2 but not AVX-512.
+            # A Q8 readout selects W8A16 without changing that layer.
+            with patch.object(sys.modules[__name__], "FF", [240, *FF[1:]]):
+                run(Type.F16, "avx2-f16(auto)", reason="avx2+f16")
+                run(Type.F16, "avx2-w8a16(auto)", {readout: Type.Q8_0})
+                fallback(Type.BF16, reason="unsupported-layout")
+                fixture(path, Type.F16)
+                err = C.create_string_buffer(512)
+                params = Params(b"cpu", 2, 0, 1, 1024)
+                with patch.dict(os.environ, BASAL_EDGE_PREFILL="avx512-bf16"):
+                    assert not lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+                assert err.value.startswith(b"avx512-bf16 requires"), err.value
+            # Cross a K strip with a final Q8 block, partial M tiles and
+            # more workers than 32-column panels on the narrow projections.
+            with patch.object(sys.modules[__name__], "FF", [544, *FF[1:]]):
+                check(lib, path, Type.Q8_0, "cpu", expected_prefill=w8 + "(auto)", threads=3)
+                check(lib, path, Type.F16, "cpu", expected_prefill=plain, threads=3)
         os.environ["BASAL_EDGE_PREFILL"] = "ggml"
         run(Type.F16, "ggml(explicit)")
         run(Type.Q8_0, "ggml(explicit)")
         os.environ["BASAL_EDGE_PREFILL"] = w8
         run(Type.Q8_0, w8 + "(explicit)")
-        if isa == "amx":
-            os.environ["BASAL_EDGE_PREFILL"] = "amx-bf16"
-            run(Type.F16, "amx-bf16(explicit)")
-        else:
+        if isa in ("avx2", "avx512"):
             run(Type.Q8_0, w8 + "(explicit)", {"per_layer_model_proj": Type.F16,
                                                f"blk.{LAYERS - SHARED - 1}.attn_k": Type.BF16,
                                                f"blk.{LAYERS - 1}.attn_output": Type.F16})
             run(Type.F16, w8 + "(explicit)", {readout: Type.Q8_0})
+        if isa in ("amx", "avx512"):
+            os.environ["BASAL_EDGE_PREFILL"] = isa + "-bf16"
+            run(Type.F16, isa + "-bf16(explicit)")
+        if isa == "avx512":
+            run(Type.BF16, "avx512-bf16(explicit)")
+            check(lib, path, Type.Q8_0, "cpu")  # forcing the exact path must reject Q8_0
 
 
 if __name__ == "__main__":
@@ -480,14 +568,16 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cpu")
     dispatch = parser.add_mutually_exclusive_group()
     dispatch.add_argument("--check-amx", action="store_true", help="require and check AMX-BF16 and W8A16 dispatch")
+    dispatch.add_argument("--check-avx512", action="store_true", help="require AVX-512 BF16 and W8A16 dispatch")
     dispatch.add_argument("--check-avx2", action="store_true", help="require and check AVX2 W8A16 dispatch")
     args = parser.parse_args()
-    if (args.check_amx or args.check_avx2) and args.device != "cpu":
+    isa = "amx" if args.check_amx else "avx512" if args.check_avx512 else "avx2" if args.check_avx2 else None
+    if isa and args.device != "cpu":
         parser.error("dispatch checks require --device cpu")
     lib = bind(args.library)
     with TemporaryDirectory() as directory:
-        if args.check_amx or args.check_avx2:
-            check_dispatch(lib, Path(directory), "amx" if args.check_amx else "avx2")
+        if isa:
+            check_dispatch(lib, Path(directory), isa)
         else:
             kinds = [Type.F16, Type.Q8_0]
             if args.device == "cpu" and sys.platform == "linux" and platform.machine() == "x86_64":

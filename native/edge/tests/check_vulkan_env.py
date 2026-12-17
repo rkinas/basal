@@ -57,6 +57,9 @@ def trial(lib, path, expected, vulkan):
         assert b"vk_integer_dot_policy=" + policy in label.split(), label
         activation = b"backend" if expected is None else b"f16-or-f32"
         assert b"vk_activations=" + activation in label.split(), label
+        assert b"vk_acc=f32" in label.split(), label
+        if expected is None:
+            assert b"strix=" not in label, label
         assert native_env() == expected
 
 

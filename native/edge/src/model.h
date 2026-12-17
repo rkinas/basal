@@ -4,6 +4,7 @@
 #include "bf16.h"
 #include "cpu.h"
 #include "ggml-cpp.h"
+#include "vulkan.h"
 
 #include <array>
 #include <string>
@@ -73,6 +74,8 @@ struct Weights {
     size_t device_bytes = 0;
     bool upload_tokens = false, upload_ple = false;
     bool vk_float_activations = false;
+    bool strix = false;
+    VulkanInputs vk_inputs;
     std::string packed;
 };
 
@@ -82,10 +85,11 @@ void gather(Tensor table, const int32_t *ids, int n, float *out);
 // the last KV projection have a second, smaller set of positions and masks.
 struct Graph {
     Graph(const Weights &w, ggml_backend_t gpu, int length, int batch);
-    void run(const Weights &w, ggml_backend_t backend, const int32_t *tokens, const int32_t *lens,
-             const uint8_t *two_way, float *out);
+    int run(const Weights &w, ggml_backend_t backend, const int32_t *tokens, const int32_t *lens,
+            const uint8_t *two_way, float *out, int prepared, bool prefetch);
 
     int length, batch;
+    bool compact_gpu;
     ggml_context_ptr ctx;
     ggml_cgraph *graph;
     Tensor ids = nullptr, embeddings = nullptr, ple = nullptr, local_ids = nullptr;

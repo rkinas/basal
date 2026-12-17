@@ -80,11 +80,59 @@ Single-prompt timings use the same warmup and two-run median as the CPU latency 
 
 All 470 packable decisions in the 500-prompt mini sample returned bitwise-identical hidden rows in both input orders. Separate stress tests on each model matched all 116 comparisons, including mixed attention directions. The decoder reproduced ggml's Q8_0-to-FP32-to-BF16 conversion for every half-scale and signed-byte pair.
 
+## HP Z2 Mini G1a
+
+The HP Z2 Mini G1a has an AMD Ryzen AI Max+ PRO 395 (16 Zen 5 cores), Radeon 8060S integrated graphics and 64 GB of shared memory. We ran the Linux x86_64 manylinux wheel with Mesa RADV 26.0.8. The power profile, CPU governor and energy preference were all set to `performance`. Each replay and benchmark ran separately on the same machine. We checked each release GGUF against its published SHA-256 digest before running it.
+
+CPU tests used 16 threads with both prefill and CPU ISA overrides unset. The runtime selected `avx512-bf16` for F16 and `avx512-w8a16` for Q8. Vulkan used four host threads, floating-point activations and FP32 accumulation. The GPU ran the transformer while the host supplied the requested embedding rows.
+
+### Agreement with FP32
+
+Each replay used 2,052 public decisions. Mean probability error averages the largest absolute probability difference across options for each decision. The paired 95% confidence intervals cover 2,045 labeled decisions from 445 groups.
+
+| Path | File | Same top | Margin ≥ 0.20 | Mean probability error | Gold change in pp [95% CI] |
+| --- | --- | --- | --- | --- | --- |
+| CPU `avx512-bf16` | nano F16 | 2048/2052 | 1890/1890 | 0.00117980 | -0.049 [-0.239, +0.099] |
+| CPU `avx512-w8a16` | nano Q8 | 2040/2052 | 1890/1890 | 0.00736364 | -0.098 [-0.442, +0.242] |
+| CPU `avx512-bf16` | mini F16 | 2051/2052 | 1883/1883 | 0.00084125 | -0.049 [-0.150, +0.000] |
+| CPU `avx512-w8a16` | mini Q8 | 2040/2052 | 1883/1883 | 0.00491887 | -0.196 [-0.496, +0.097] |
+| Radeon 8060S Vulkan | nano F16 | 2052/2052 | 1890/1890 | 0.00029371 | +0.000 [+0.000, +0.000] |
+| Radeon 8060S Vulkan | nano Q8 | 2041/2052 | 1890/1890 | 0.00701747 | +0.000 [-0.294, +0.295] |
+| Radeon 8060S Vulkan | nano Q6 | 2041/2052 | 1890/1890 | 0.00787477 | -0.098 [-0.395, +0.197] |
+| Radeon 8060S Vulkan | mini F16 | 2051/2052 | 1883/1883 | 0.00018300 | +0.049 [+0.000, +0.189] |
+| Radeon 8060S Vulkan | mini Q8 | 2040/2052 | 1883/1883 | 0.00475104 | -0.196 [-0.495, +0.097] |
+| Radeon 8060S Vulkan | mini Q5 | 2042/2052 | 1883/1883 | 0.00523563 | +0.049 [-0.243, +0.336] |
+
+### Single-prompt latency
+
+[bench.py](bench.py) measured milliseconds per two-way decision at batch size one with a 4,096-token capacity. Results are medians of three timed calls after one warmup, excluding load and packing.
+
+| Path | File | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) | Peak VRAM / GTT (MiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| CPU `avx512-bf16` | nano F16 | 89.8 | 297.5 | 1,415.3 | 4,638.4 | — |
+| CPU `avx512-w8a16` | nano Q8 | 83.0 | 283.2 | 1,385.0 | 3,044.5 | — |
+| CPU `avx512-bf16` | mini F16 | 249.6 | 930.9 | 4,166.7 | 11,030.8 | — |
+| CPU `avx512-w8a16` | mini Q8 | 246.5 | 917.1 | 4,098.0 | 5,807.6 | — |
+| Radeon 8060S Vulkan | nano F16 | 61.0 | 142.9 | 469.6 | 819.4 | 4,532.4 / 188.9 |
+| Radeon 8060S Vulkan | nano Q8 | 34.9 | 96.4 | 413.7 | 643.5 | 3,045.3 / 131.8 |
+| Radeon 8060S Vulkan | nano Q6 | 34.0 | 96.0 | 431.1 | 991.8 | 2,783.8 / 130.4 |
+| Radeon 8060S Vulkan | mini F16 | 167.4 | 405.7 | 1,513.6 | 3,835.8 | 8,812.8 / 210.4 |
+| Radeon 8060S Vulkan | mini Q8 | 97.7 | 293.7 | 1,273.2 | 728.0 | 5,890.3 / 151.5 |
+| Radeon 8060S Vulkan | mini Q5 | 93.4 | 298.2 | 1,277.5 | 1,111.8 | 5,187.2 / 149.1 |
+
+Peak RSS includes model loading and packing. The VRAM and GTT columns show the separate maxima of system-wide amdgpu counters sampled every 50 ms over the same run. On this APU both pools use shared memory. The maxima can occur at different times.
+
 ## Vulkan activation precision
+
+Edge requests FP32 accumulation for all Vulkan matrix products and Flash Attention. The integer dot override controls activation precision independently.
 
 The pinned ggml Vulkan backend can select a Q8_0 × Q8_1 kernel on AMD RDNA3 and RDNA4 through KHR cooperative matrices even with integer dot products disabled. Edge also sets the activation operand's minimum precision to FP16 on quantized matrix multiplies. `BASAL_EDGE_VULKAN_INTEGER_DOT=1` restores the backend's choice when the ggml disable variable is absent.
 
+<!-- H100 Vulkan results are being re-measured with FP32 accumulation. -->
+
 On one H100 with `GGML_VK_DISABLE_COOPMAT2=1`, the device log confirmed `KHR_coopmat`. Both default and override runs produced identical hidden states and probabilities on the same 500 public decisions for each original tier 1 file. Nano agreed with FP32 on 496/500 decisions (454/454 high margin, mean probability error 0.00745). Mini agreed on 499/500 (444/444 high margin, 0.00496). The H100 exercises the KHR path. The RDNA-specific kernels still need testing on AMD hardware.
+
+For the subsequent RADV run with FP32 accumulation, see the [Radeon 8060S results](#hp-z2-mini-g1a).
 
 ## CUDA prefill
 
@@ -147,7 +195,7 @@ Short requests benefited from packing. Each pass below sent 88 single-decision r
 | mini tier 1 | 52.27 / 44.40 | 57.75 / 61.69 |
 | mini tier 2 | 52.17 / 52.01 | 57.67 / 61.43 |
 
-The second workload used four host cores and the public `LocalLLaMA/typed-decisions` test split at revision `1d1b0308`. Each pass sent the same 400 requests in seed-0 order after warmup. Each request contained five decisions, for 2,000 decisions and 691,110 input tokens. No pair fit one 256-token tile. The last column gives the highest device memory sample across both client counts for the default or table-offload run.
+The second workload used four host cores and public prompts. Each pass sent the same 400 requests in seed-0 order after warmup. Each request contained five decisions, for 2,000 decisions and 691,110 input tokens. No pair fit one 256-token tile. The last column gives the highest device memory sample across both client counts for the default or table-offload run.
 
 | Model | Alone | Default | Wider experiment | Table offload | Peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
