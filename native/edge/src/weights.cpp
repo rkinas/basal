@@ -222,7 +222,7 @@ void Weights::place(ggml_backend_t gpu, const CpuPool &pool, size_t limit) {
         const char *isa = std::getenv("BASAL_EDGE_CPU_ISA");
         const bool reduced = isa && (std::strcmp(isa, "avx2") == 0 || std::strcmp(isa, "avx-vnni") == 0);
         const bool avx512 = (opt == "avx512-bf16" || opt == "avx512-w8a16" ||
-                             (automatic && !amx && !reduced)) && Bf16::avx512_available();
+                             (automatic && !amx && !reduced)) && Bf16::avx512_available(automatic);
         const bool avx = (opt == "avx2-w8a16" || opt == "avx2-f16" || (automatic && !amx && !avx512)) &&
                          Avx2F16::available();
         // Inspect the matrix operands, including the readout layers. Vocab

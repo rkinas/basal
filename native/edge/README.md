@@ -86,9 +86,9 @@ See [basal_edge.h](include/basal_edge.h). Pass a UTF-8 path to `basal_edge_load`
 
 The CPU default is `BASAL_EDGE_PREFILL=auto`. The loader checks every transformer matrix, including the per-layer projection and all readout layers. Token embeddings, per-layer embeddings and the output head are separate tables. A Q6_K per-layer embedding is fine even when all transformer matrices use Q8_0. The startup line shows the selection and reason, for example `prefill=avx2-w8a16(auto) reason=avx2+q8_0`.
 
-The first usable column wins. An explicit `BASAL_EDGE_CPU_ISA=avx2` or `avx-vnni` keeps automatic prefill on the AVX2 column.
+The first usable column wins. Only AMD CPUs (CPUID vendor `AuthenticAMD`) select the AVX-512 prefill kernels automatically. Intel CPUs retain AMX, AVX2 or ggml dispatch. On any compatible CPU, `BASAL_EDGE_PREFILL=avx512-bf16` or `avx512-w8a16` explicitly requests that kernel. An explicit `BASAL_EDGE_CPU_ISA=avx2` or `avx-vnni` keeps automatic prefill on the AVX2 column.
 
-| Transformer matrices | Linux with active AMX and OS tile permission | x86_64 with AVX-512 F, BW, VL and BF16 | x86_64 with AVX2, FMA and F16C |
+| Transformer matrices | Linux with active AMX and OS tile permission | AMD x86_64 with AVX-512 F, BW, VL and BF16 | x86_64 with AVX2, FMA and F16C |
 | --- | --- | --- | --- |
 | F16 and BF16 only | `amx-bf16` | `avx512-bf16` | `ggml` |
 | At least one Q8_0, all others Q8_0, F16 or BF16 | `amx-w8a16` | `avx512-w8a16` | `avx2-w8a16` |
@@ -96,7 +96,7 @@ The first usable column wins. An explicit `BASAL_EDGE_CPU_ISA=avx2` or `avx-vnni
 
 All W8A16 paths require contiguous Q8_0 matrices with dimensions divisible by 32. AMX W8A16 also requires AVX-512 BF16, FMA and F16C. AVX2 prefill panels require contiguous matrices with a multiple of 16 outputs. AVX-512 prefill requires contiguous panels with both dimensions divisible by 32, compiler support for BF16 intrinsics and OS support for XMM, YMM, opmask and ZMM state. Automatic selection falls back to ggml on other CPUs or unsupported layouts. Set `BASAL_EDGE_PREFILL` to a path in the table to require it. The AVX-512 and W8A16 modes reject incompatible CPUs and weights.
 
-On AVX-512 BF16, the loader converts F16 and BF16 prefill weights into pairs of BF16 values for 16 adjacent output channels. Q8_0 panels keep the original scales and bytes. Workers decode two panels at a time into 32 KiB of BF16 scratch and reuse them across up to 256 prompt rows. The kernel applies `vdpbf16ps` to BF16 weights and activations, accumulating in FP32. Q8_0 readouts use mapped rows with FP32 inputs and sums. F16 and BF16 readouts use ggml. See [Z2 dev file measurements](BENCHMARKS.md#hp-z2-mini-g1a-cpu-prefill).
+On AVX-512 BF16, the loader converts F16 and BF16 prefill weights into pairs of BF16 values for 16 adjacent output channels. Q8_0 panels keep the original scales and bytes. Workers decode two panels at a time into 32 KiB of BF16 scratch and reuse them across up to 256 prompt rows. The kernel applies `vdpbf16ps` to BF16 weights and activations, accumulating in FP32. Q8_0 readouts use mapped rows with FP32 inputs and sums. F16 and BF16 readouts use ggml. See [Ryzen AI Max+ measurements](BENCHMARKS.md#hp-z2-mini-g1a).
 
 On AVX2 laptops, start with nano tier 1 (nano-edge-Q8). The Linux and Windows x64 kernels pack the original Q8_0 scales and signed bytes at load. Each worker decodes 16 KiB of FP32 values at a time and reuses them across prompt rows. Packed F16 and BF16 matrices retain their original bits. These kernels use FP32 inputs and accumulation even for short prompts. Q8_0 readouts use mapped rows with FP32 inputs and sums. F16 and BF16 readouts use ggml. See [AVX2 measurements](BENCHMARKS.md#avx2-w8a16).
 
@@ -148,4 +148,4 @@ The parity commands use the separate quality tools and a public reference dump. 
 
 Run `python -I native/edge/tests/check_wheel.py --check-avx2` on a supported x86_64 host to test the installed AVX2 variant. For a build with dynamic CPU variants, use `BASAL_EDGE_CPU_ISA=avx2 python native/edge/tests/test_forward.py "$lib" --check-avx2`. These checks cover automatic and forced selection, rejected matrix layouts, mixed files and bitwise agreement between single and batched prompts in both orders. To check packed F16, set `BASAL_EDGE_PREFILL=avx2-f16` before running the ordinary CPU forward test.
 
-On an AVX-512 BF16 host without usable AMX, run `python native/edge/tests/test_forward.py "$lib" --check-avx512` to test automatic selection, explicit overrides and bitwise packing with F16, BF16 and mixed files. Use `--check-amx` on an AMX-BF16 host with AVX-512 BF16 and OS tile permission. On x86_64 Linux the optional CMake target `test_q8_panel` checks all 16,777,216 half-scale and signed-byte combinations against the ggml decoder.
+On an AVX-512 BF16 host, run `python native/edge/tests/test_forward.py "$lib" --check-avx512` to test automatic selection, explicit overrides and bitwise packing with F16, BF16 and mixed files. Use `--check-amx` on an AMX-BF16 host with AVX-512 BF16 and OS tile permission. On x86_64 Linux the optional CMake target `test_q8_panel` checks all 16,777,216 half-scale and signed-byte combinations against the ggml decoder.

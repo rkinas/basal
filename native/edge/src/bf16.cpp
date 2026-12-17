@@ -29,7 +29,22 @@ bool Bf16::available() {
 }
 
 bool Bf16::w8_available() { return q8::available(); }
-bool Bf16::avx512_available() { return q8::available(true); }
+bool Bf16::avx512_available(bool automatic) {
+    if (!q8::available(true)) return false;
+    // CPUID leaf 0 returns the vendor in EBX, EDX, ECX order.
+    unsigned vendor[3];
+#ifdef _MSC_VER
+    int regs[4];
+    __cpuid(regs, 0);
+    vendor[0] = regs[1];
+    vendor[1] = regs[3];
+    vendor[2] = regs[2];
+#else
+    unsigned max_leaf;
+    __cpuid(0, max_leaf, vendor[0], vendor[2], vendor[1]);
+#endif
+    return allow_avx512(automatic, {reinterpret_cast<const char *>(vendor), sizeof(vendor)});
+}
 
 void Bf16::prepare(ggml_tensor *weight) {
     const auto k = weight->ne[0], n = weight->ne[1];
@@ -248,7 +263,7 @@ namespace edge {
 
 bool Bf16::available() { return false; }
 bool Bf16::w8_available() { return false; }
-bool Bf16::avx512_available() { return false; }
+bool Bf16::avx512_available(bool) { return false; }
 void Bf16::prepare(ggml_tensor *) {}
 ggml_tensor *Bf16::mul(ggml_context *, ggml_tensor *, ggml_tensor *) const { return nullptr; }
 

@@ -3,7 +3,7 @@
 Requires NumPy and gguf >= 0.19. The reference computes every row of each prompt
 separately in fp32, including the layers that reuse earlier keys and values.
 Use --check-amx on Linux with usable AMX-BF16 and AVX512-BF16, --check-avx512
-with AVX512-BF16 and no active AMX, or --check-avx2 with AVX2, FMA and F16C.
+with AVX512-BF16, or --check-avx2 with AVX2, FMA and F16C.
 Use BASAL_EDGE_CPU_ISA=avx2 in a fresh process to restrict auto dispatch to AVX2.
 """
 import argparse
@@ -198,6 +198,12 @@ def bind(path):
     return lib
 
 
+def amd_cpu():
+    if sys.platform == "linux":
+        return bool(re.search(r"^vendor_id\s*:\s*AuthenticAMD$", Path("/proc/cpuinfo").read_text(), re.M))
+    return "AuthenticAMD" in platform.processor()
+
+
 def automatic_prefill(lib, path, params, dtype, desc):
     """Predict dispatch for a uniform fixture without assuming OS permission for AMX."""
     q8 = dtype.name == "Q8_0"
@@ -220,7 +226,7 @@ def automatic_prefill(lib, path, params, dtype, desc):
         # AVX-512 BF16 for the W8A16 decoder.
         if q8 and supported("amx-bf16"):
             return "ggml(auto)"
-    if os.getenv("BASAL_EDGE_CPU_ISA") not in ("avx2", "avx-vnni"):
+    if amd_cpu() and os.getenv("BASAL_EDGE_CPU_ISA") not in ("avx2", "avx-vnni"):
         mode = "avx512-w8a16" if q8 else "avx512-bf16"
         if supported(mode):
             return mode + "(auto)"
@@ -477,6 +483,13 @@ def check_dispatch(lib, directory, isa):
 
     with patch.dict(os.environ):
         os.environ.pop("BASAL_EDGE_PREFILL", None)
+        if isa == "avx512" and not amd_cpu():
+            # Auto must retain the platform's AMX, AVX2 or ggml choice.
+            for kind, mode in ((Type.F16, "avx512-bf16"), (Type.Q8_0, w8)):
+                check(lib, path, kind, "cpu")
+                with patch.dict(os.environ, BASAL_EDGE_PREFILL=mode):
+                    run(kind, mode + "(explicit)")
+            return
         fallback(Type.F16)
         fallback(Type.BF16)
         fallback(Type.F16, {"blk.2.ffn_up": Type.BF16})
