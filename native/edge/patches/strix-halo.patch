@@ -1,0 +1,86 @@
+--- a/ggml-vulkan.cpp
++++ b/ggml-vulkan.cpp
+@@ -3119,11 +3119,31 @@
+             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
+         }
++
++        // GFX1151. Keep the existing narrow-N and ID dispatches. Use four
++        // wave32 subgroups per Q8_0 tile and eight per dense F16 tile.
++        const bool strix = cm1_use_wave32 && device->uma && device->shader_core_count == 40 &&
++            std::string(device->properties.deviceName.data()).find("RADV STRIX_HALO") != std::string::npos;
++        auto strix_tiles = [&](std::vector<vk_tile_config> & tc, const vk_matmul_pipeline_key & key) {
++            if (!strix || key.mul_mat_id || key.f16acc || tc.size() != 3 ||
++                (key.type_b != GGML_TYPE_F16 && key.type_b != GGML_TYPE_F32)) {
++                return false;
++            }
++            if (key.type_a == GGML_TYPE_Q8_0) {
++                tc[2] = { { 128, 64, 64, 32, 32, 32, 2, 16, 16, 16, 32 }, { 64, 64, 1 }, 128 };
++            } else if (key.type_a == GGML_TYPE_F16) {
++                tc[2] = { { 256, 128, 128, 16, 64, 32, 2, 16, 16, 16, 32 }, { 128, 128, 1 }, 128 };
++            } else {
++                return false;
++            }
++            return true;
++        };
+
+         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
+                               const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc) {
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
++            const bool pin = strix_tiles(tc, key) || cm1_pin;
+             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
+             const bool aligned_k_tail = key.type_a == GGML_TYPE_F16 && !key.mul_mat_id;
+-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, cm1_pin, aligned_k_tail);
++            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, cm1_spec, false, true, 0, true, pin, aligned_k_tail);
+         };
+         auto cm1_create_quant = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
+@@ -3131,6 +3151,7 @@
+             spec_fn_t qs = [&, type_a=key.type_a](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_spec_quant(wt, a, (uint32_t)type_a); };
+             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id);
++            const bool pin = strix_tiles(tc, key) || cm1_pin;
+             add_narrow_n_cm1(tc, key.type_a, key.mul_mat_id);
+-            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, cm1_pin);
++            if (!tc.empty()) create_mm_pipelines(key, tc, name, len, data, pc_size, pc, qs, false, true, 0, true, pin);
+         };
+         // int8 MMQ helper: per-type cm1 shader, warptile passed as-is (carries DEVICE_ARCH in
+@@ -7072,5 +7093,5 @@
+ }
+
+-static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const vk_pipeline& pipeline, bool narrow_n) {
++static uint32_t ggml_vk_guess_split_k(ggml_backend_vk_context * ctx, uint32_t m, uint32_t n, uint32_t k, bool disable_split_k, const std::array<uint32_t, 3>& grid, bool narrow_n) {
+     VK_LOG_DEBUG("ggml_vk_guess_split_k(" << m << ", " << n << ", " << k << ", " << disable_split_k << ")");
+
+@@ -7083,5 +7104,5 @@
+     if ((narrow_n || rdna) && ctx->device->shader_core_count != 0 && k >= 2048 && n <= 32) {
+         // Small n gives too few workgroups to hide latency, aim for 8 per CU.
+-        const uint32_t tiles = CEIL_DIV(m, pipeline->wg_denoms[0]) * CEIL_DIV(n, pipeline->wg_denoms[1]);
++        const uint32_t tiles = CEIL_DIV(m, grid[0]) * CEIL_DIV(n, grid[1]);
+         if (tiles < 4 * ctx->device->shader_core_count) {
+             split_k = std::min(8u, CEIL_DIV(8 * ctx->device->shader_core_count, tiles));
+@@ -7090,8 +7111,8 @@
+
+     // On RDNA, also split when n <= 64 only partly fills one tile column.
+-    if (!narrow_n && split_k == 1 && ctx->device->shader_core_count != 0 && (n >= pipeline->wg_denoms[1] || (rdna && n <= 64))) {
++    if (!narrow_n && split_k == 1 && ctx->device->shader_core_count != 0 && (n >= grid[1] || (rdna && n <= 64))) {
+         // If k is 'large' and the SMs will fill less than halfway, use split_k.
+-        uint32_t m_tiles = CEIL_DIV(m, pipeline->wg_denoms[0]);
+-        uint32_t n_tiles = CEIL_DIV(n, pipeline->wg_denoms[1]);
++        uint32_t m_tiles = CEIL_DIV(m, grid[0]);
++        uint32_t n_tiles = CEIL_DIV(n, grid[1]);
+
+         if (k >= 2048) {
+@@ -7772,5 +7793,14 @@
+
+     const bool narrow_n = mmp_map->back().narrow_n_max != 0 && ne11 <= mmp_map->back().narrow_n_max;
+-    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, pipeline, narrow_n);
++    // Keep split-K reduction order when a smaller Q8 workgroup replaces
++    // a large 128 x 128 cooperative tile on the 8060S.
++    auto grid = pipeline->wg_denoms;
++    if (mmp_type_a == GGML_TYPE_Q8_0 && ctx->device->uma && ctx->device->shader_core_count == 40 &&
++        mmp_map->size() >= 3 && ((*mmp_map)[2].aligned == pipeline || (*mmp_map)[2].unaligned == pipeline) &&
++        grid[0] == 64 && grid[1] == 64 && (*mmp_map)[2].align == 128 &&
++        std::string(ctx->device->properties.deviceName.data()).find("RADV STRIX_HALO") != std::string::npos) {
++        grid[0] = grid[1] = 128;
++    }
++    const uint32_t split_k = ggml_vk_guess_split_k(ctx, ne01, ne11, ne10, disable_split_k, grid, narrow_n);
+     const uint32_t stream_k_groups = use_stream_k ? ggml_vk_guess_stream_k_groups(ctx, pipeline, ne01, ne11, ne10, stride_d, ne12 * ne13, split_k, disable_split_k) : 0;
+     if (use_stream_k && stream_k_groups == 0) {

@@ -62,7 +62,29 @@ FetchContent_Declare(llama_cpp
     SOURCE_SUBDIR ggml)
 FetchContent_MakeAvailable(llama_cpp)
 
-add_library(basal_edge SHARED src/edge.cpp src/weights.cpp src/graph.cpp src/cpu.cpp src/bf16.cpp src/avx2.cpp)
+# Apply the RADV tile choices to a build-tree copy. Keep external/offline
+# checkouts clean and allow Linux builds without patch to use upstream tiles.
+if(TARGET ggml-vulkan AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(EDGE_PATCH patch)
+    if(EDGE_PATCH)
+        get_target_property(vk_src ggml-vulkan SOURCE_DIR)
+        set(original "${vk_src}/ggml-vulkan.cpp")
+        set(tuned "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-strix.cpp")
+        set(diff "${CMAKE_CURRENT_SOURCE_DIR}/patches/strix-halo.patch")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original}" "${diff}")
+        execute_process(COMMAND "${EDGE_PATCH}" -f -F 0 -s -o "${tuned}.tmp" "${original}" "${diff}"
+                        COMMAND_ERROR_IS_FATAL ANY)
+        file(COPY_FILE "${tuned}.tmp" "${tuned}" ONLY_IF_DIFFERENT)
+        file(REMOVE "${tuned}.tmp")
+        set_property(SOURCE "${original}" TARGET_DIRECTORY ggml-vulkan PROPERTY HEADER_FILE_ONLY TRUE)
+        target_sources(ggml-vulkan PRIVATE "${tuned}")
+        target_include_directories(ggml-vulkan PRIVATE "${vk_src}")
+    else()
+        message(WARNING "Install patch for Radeon 8060S Vulkan tile tuning. Using upstream tiles.")
+    endif()
+endif()
+
+add_library(basal_edge SHARED src/edge.cpp src/weights.cpp src/graph.cpp src/cpu.cpp src/bf16.cpp src/avx2.cpp src/vulkan.cpp)
 target_compile_features(basal_edge PRIVATE cxx_std_17)
 target_include_directories(basal_edge PUBLIC include)
 target_link_libraries(basal_edge PRIVATE ggml ${CMAKE_DL_LIBS})

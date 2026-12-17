@@ -254,6 +254,22 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             assert b"vk_integer_dot_policy=" + policy in desc.value.split(), desc.value
             activation = b"backend" if allow else b"f16-or-f32"
             assert b"vk_activations=" + activation in desc.value.split(), desc.value
+            if b"vk_acc=f32" in desc.value:
+                # The fixture fits four lanes if coherent import succeeds.
+                if b"vk_inputs=0MiB" in desc.value:
+                    assert b"vk_rows=1 vk_pack=upload" in desc.value, desc.value
+                else:
+                    assert b"vk_rows=4 vk_pack=verified" in desc.value, desc.value
+                    # Two padded 64-token streams cannot fit in 93 tokens.
+                    probe = Params(device.encode(), 1, 0, 1, 93)
+                    smaller = lib.basal_edge_load(os.fsencode(path), C.byref(probe), err, len(err))
+                    assert smaller, err.value
+                    try:
+                        info = C.create_string_buffer(512)
+                        assert not lib.basal_edge_info(smaller, None, None, None, info, len(info))
+                        assert b"vk_rows=1 vk_pack=budget" in info.value, info.value
+                    finally:
+                        lib.basal_edge_free(smaller)
         else:
             assert b"vk_integer_dot_policy=" not in desc.value and b"vk_activations=" not in desc.value
         if desc.value.startswith(b"CUDA"):
@@ -337,6 +353,10 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
                  (97, 99, 101, 109, 112, 117, 127, 128), (256, 256), (521, 31)]
         if desc.value.startswith(b"CUDA"):
             cases.extend([(1, 255), (165, 91), (165, 92), (128, 128), (1, 127, 128), (64,) * 4])
+        if b"vk_acc=f32" in desc.value:
+            # Cross the two gather slots twice, then change both shape and
+            # batch. Padded rows and misaligned K/V can change the FA kernel.
+            cases.extend([(33, 40, 53, 61) * 4, (64,) * 8 + (65, 66, 92), (225, 238, 245, 256)])
         if overrides:
             # The full set of bucket shapes is covered by the uniform files.
             cases = [(33, 40, 53, 61)]
@@ -350,7 +370,7 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             for modes in ([1] * len(lengths), [i % 2 for i in range(len(lengths))]):
                 alone = np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])
                 for packed in (forward(prompts, modes), forward(prompts[::-1], modes[::-1])[::-1]):
-                    if avx_w8:
+                    if avx_w8 or b"vk_acc=f32" in desc.value:
                         np.testing.assert_array_equal(packed.view(np.uint32), alone.view(np.uint32))
                     else:
                         np.testing.assert_array_equal(packed, alone)
