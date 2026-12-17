@@ -4,7 +4,6 @@
 #include <cstring>
 #include <new>
 #include <stdexcept>
-#include <string_view>
 
 namespace edge {
 
@@ -19,9 +18,12 @@ auto inputs(const Graph &g) {
 } // namespace
 
 bool VulkanInputs::strix(ggml_backend_t gpu) {
-    auto dev = ggml_backend_get_device(gpu);
-    return ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_IGPU &&
-           std::string_view(ggml_backend_dev_description(dev)).find("RADV STRIX_HALO") != std::string_view::npos;
+    // The device name alone cannot distinguish the 16, 32 and 40 CU chips.
+    // Ask the active Vulkan plugin for the same check it uses to select tiles.
+    auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(gpu));
+    auto is_8060s = reinterpret_cast<bool (*)(ggml_backend_t)>(
+        ggml_backend_reg_get_proc_address(reg, "basal_edge_vk_is_8060s"));
+    return is_8060s && is_8060s(gpu);
 }
 
 void VulkanInputs::Release::operator()(char *ptr) const {

@@ -5,16 +5,11 @@
 #include <cstdint>
 #include <cstring>
 
-#if (defined(__x86_64__) && !defined(_MSC_VER) && (__GNUC__ >= 11 || __clang_major__ >= 14)) || defined(EDGE_MSVC_BF16)
+#if defined(__linux__) && defined(__x86_64__) && !defined(_MSC_VER) && (__GNUC__ >= 11 || __clang_major__ >= 14)
+#include <cpuid.h>
 #include <immintrin.h>
 #define EDGE_Q8_512 1
-#ifdef _MSC_VER
-#include <intrin.h>
-#define EDGE_TARGET(features)
-#else
-#include <cpuid.h>
 #define EDGE_TARGET(features) __attribute__((target(features)))
-#endif
 #endif
 
 namespace edge::q8 {
@@ -59,22 +54,10 @@ inline bool available(bool vector_gemm = false) {
     constexpr unsigned os = (1u << 27) | (1u << 28);
     const unsigned mask = os | (vector_gemm ? 0 : (1u << 29) | (1u << 12));
     const unsigned features = (1u << 16) | (vector_gemm ? (1u << 30) | (1u << 31) : 0);
-#ifdef _MSC_VER
-    int regs[4];
-    __cpuid(regs, 0);
-    if (regs[0] < 7) return false;
-    __cpuid(regs, 1);
-    if ((regs[2] & mask) != mask || (_xgetbv(0) & 0xe6) != 0xe6) return false;
-    __cpuidex(regs, 7, 0);
-    if (regs[0] < 1 || (regs[1] & features) != features) return false;
-    __cpuidex(regs, 7, 1);
-    return (regs[0] & (1u << 5)) != 0;
-#else
     unsigned a, b, c, d;
     return __get_cpuid(1, &a, &b, &c, &d) && (c & mask) == mask && (_xgetbv(0) & 0xe6) == 0xe6 &&
            __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & features) == features && a >= 1 &&
            __get_cpuid_count(7, 1, &a, &b, &c, &d) && (a & (1u << 5));
-#endif
 }
 
 // All finite half scales times int8 are exactly representable in FP32.
@@ -93,9 +76,7 @@ inline void decode512(Tile *__restrict dst, const Panel *__restrict src, size_t 
         }
         auto dl = _mm512_permutexvar_ps(lo, d);
         auto dh = _mm512_permutexvar_ps(hi, d);
-#ifndef _MSC_VER
 #pragma GCC unroll 4
-#endif
         for (int p = 0; p < 16; ++p) {
             const auto *q = reinterpret_cast<const __m128i *>(src[t].qs[p]);
             auto a = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_load_si128(q)));

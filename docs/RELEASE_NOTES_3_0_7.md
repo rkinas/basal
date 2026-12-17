@@ -29,8 +29,9 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
     of 3): `7.98 dec/s` vs `5.44 dec/s` for eager BF16; automatic `amx-w8a16` (256 / 1,024 / 4,096 tok): `nano-edge-Q8`
     `144 / 749 / 4,105 ms` (`1.66×` BF16 `|dp|`), `mini-edge-Q8` `380.8 / 1,814.1 / 9,207.5 ms` (`1.62×` BF16 `|dp|`,
     `1,883/1,883` m >= 0.20).
-  - **AMD Zen 4 and Zen 5** CPUs with AVX-512 BF16 automatically select `avx512-bf16` for F16 / BF16 files and
-    `avx512-w8a16` for Q8 files. We measured both paths on the Zen 5 Ryzen AI Max+ PRO 395. Intel dispatch is unchanged.
+  - **AMD Zen 4 and Zen 5 on Linux** use AVX-512 BF16 by default when available, selecting `avx512-bf16` for F16 / BF16 and
+    `avx512-w8a16` for Q8 files. We measured both paths on the Zen 5 Ryzen AI Max+ PRO 395.
+    Intel and Windows keep their previous CPU choices.
   - **Automatic AVX2 W8A16 (`BASAL_EDGE_PREFILL=auto`) and packed AVX2 F16 (`avx2-f16`)** remain available. On other
     AVX2 CPUs, `auto` selects `avx2-w8a16` for `Q8_0 + F16` files. We recommend **`basal-omni-2.0-nano-edge-Q8.gguf`**
     (`2,957 MiB` peak RSS, `569 / 2,897 / 14,100 ms` at 256 / 1,024 / 4,096 tok on 8 Xeon Platinum 8460Y+ cores
@@ -136,7 +137,7 @@ quantized files; full breakdown in [EDGE.md](EDGE.md#two-way-vs-one-way-gain)).
 - **K-quant files (`Q6` / `Q5`) on non-AMX CPUs:** ggml's generic CPU kernels quantize activations for K-quant matmuls
   (for example, original `mini` tier 2 on Xeon Platinum 8460Y+ default ggml reached `2.63×` BF16 mean `|dp|` with a
   high-margin miss). On x86_64 CPUs, use `basal-omni-2.0-nano-edge-Q8.gguf` / `basal-omni-2.0-mini-edge-Q8.gguf`
-  (automatic W8A16 on Linux AMX, AMD AVX-512 BF16 and AVX2) or `F16` files. Keep `Q6` / `Q5` files on GPU / Metal.
+  (automatic W8A16 on Linux AMX, Linux AMD AVX-512 BF16 and AVX2) or `F16` files. Keep `Q6` / `Q5` files on GPU / Metal.
 - **ARM (`aarch64`) CPUs:** W8A16 kernels are x86_64 only. `-edge-F16`
   is exact there, and the quantized files are not yet checked on ARM CPUs (Raspberry Pi run pending).
 - **macOS:** Built for macOS 14 or later on Apple Silicon. The CPU path is tested on macOS 14 (in a virtual machine)

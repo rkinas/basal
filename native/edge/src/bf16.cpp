@@ -1,5 +1,6 @@
 #include "bf16.h"
 
+#include "edge_dispatch.h"
 #include "q8_panel.h"
 
 #if EDGE_Q8_512
@@ -7,43 +8,28 @@
 #include <new>
 #include <stdexcept>
 #include <vector>
-#ifdef __linux__
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#endif
 
 namespace edge {
 
 bool Bf16::available() {
-#ifdef __linux__
     unsigned a, b, c, d;
     constexpr unsigned features = (1u << 24) | (1u << 22); // AMX_TILE and AMX_BF16
     if (!__get_cpuid(1, &a, &b, &c, &d) || !(c & bit_OSXSAVE) ||
         !__get_cpuid_count(7, 0, &a, &b, &c, &d) || (d & features) != features) return false;
     // Older Linux headers may not define ARCH_REQ_XCOMP_PERM or XTILEDATA.
     return syscall(SYS_arch_prctl, 0x1023, 18UL) == 0;
-#else
-    return false;
-#endif
 }
 
 bool Bf16::w8_available() { return q8::available(); }
 bool Bf16::avx512_available(bool automatic) {
-    if (!q8::available(true)) return false;
     // CPUID leaf 0 returns the vendor in EBX, EDX, ECX order.
     unsigned vendor[3];
-#ifdef _MSC_VER
-    int regs[4];
-    __cpuid(regs, 0);
-    vendor[0] = regs[1];
-    vendor[1] = regs[3];
-    vendor[2] = regs[2];
-#else
     unsigned max_leaf;
     __cpuid(0, max_leaf, vendor[0], vendor[2], vendor[1]);
-#endif
-    return allow_avx512(automatic, {reinterpret_cast<const char *>(vendor), sizeof(vendor)});
+    return avx512_allowed(automatic, {reinterpret_cast<const char *>(vendor), sizeof(vendor)}, q8::available(true));
 }
 
 void Bf16::prepare(ggml_tensor *weight) {
@@ -79,17 +65,14 @@ void Bf16::prepare(ggml_tensor *weight) {
         }
     }
     panels.emplace(weight, std::move(data));
-#ifdef __linux__
     // Release complete pages of the original read-only GGUF mapping.
     const auto page = uintptr_t(sysconf(_SC_PAGESIZE));
     const auto src = reinterpret_cast<uintptr_t>(weight->data);
     const auto first = (src + page - 1) / page * page;
     const auto end = (src + ggml_nbytes(weight)) / page * page;
     if (end > first) madvise(reinterpret_cast<void *>(first), end - first, MADV_DONTNEED);
-#endif
 }
 
-#ifdef __linux__
 // All eight registers use 16 rows of 64 bytes. Four hold FP32 accumulators,
 // two hold BF16 activation tiles, and two hold the interleaved weight pairs.
 struct alignas(64) TileConfig {
@@ -195,7 +178,6 @@ static void w8_matmul(ggml_tensor *dst, int ith, int nth, void *userdata) {
     _tile_loadconfig(previous);
 }
 
-#endif
 // Post-cut matrices retain GGUF row order. A dot touches only one 34-byte
 // block at a time, keeping FP32 input and accumulation for every readout.
 EDGE_TARGET("avx512f")
@@ -242,7 +224,6 @@ ggml_tensor *Bf16::mul(ggml_context *c, ggml_tensor *weight, ggml_tensor *x) con
         return ggml_custom_4d(c, GGML_TYPE_F32, n, m, 1, 1, &a, 1,
                               compressed ? avx512_w8a16 : avx512_bf16, GGML_N_TASKS_MAX, it->second.get());
     }
-#ifdef __linux__
     // A tiny prompt or a non-aligned capacity must not switch Q8 weights
     // back to a kernel that also quantizes the activations.
     const int extra = int((32 - m % 32) % 32);
@@ -252,9 +233,6 @@ ggml_tensor *Bf16::mul(ggml_context *c, ggml_tensor *weight, ggml_tensor *x) con
     auto y = ggml_custom_4d(c, GGML_TYPE_F32, n, m + extra, 1, 1, &a, 1,
                             compressed ? w8_matmul : matmul, GGML_N_TASKS_MAX, it->second.get());
     return extra ? ggml_view_2d(c, y, n, m, y->nb[1], 0) : y;
-#else
-    return nullptr;
-#endif
 }
 
 } // namespace edge

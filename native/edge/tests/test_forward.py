@@ -280,7 +280,9 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             assert b"vk_integer_dot_policy=" + policy in desc.value.split(), desc.value
             activation = b"backend" if allow else b"f16-or-f32"
             assert b"vk_activations=" + activation in desc.value.split(), desc.value
-            if b"vk_acc=f32" in desc.value:
+            assert b"vk_acc=f32" in desc.value.split(), desc.value
+            if b"strix=1" in desc.value.split():
+                assert not allow, desc.value
                 # The fixture fits four lanes if coherent import succeeds.
                 if b"vk_inputs=0MiB" in desc.value:
                     assert b"vk_rows=1 vk_pack=upload" in desc.value, desc.value
@@ -296,8 +298,11 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
                         assert b"vk_rows=1 vk_pack=budget" in info.value, info.value
                     finally:
                         lib.basal_edge_free(smaller)
+            else:
+                assert b"vk_inputs=" not in desc.value and b"vk_pack=" not in desc.value
         else:
             assert b"vk_integer_dot_policy=" not in desc.value and b"vk_activations=" not in desc.value
+            assert b"vk_acc=" not in desc.value and b"strix=" not in desc.value
         if desc.value.startswith(b"CUDA"):
             assert b"cuda_rows=" in desc.value and b"cuda_check_ms=" in desc.value
             if os.environ.get("BASAL_EDGE_CUDA_BATCH") == "1":
@@ -338,6 +343,7 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             assert (b"AMX_BF16" in desc.value) == expected_prefill.startswith("amx-"), desc.value
             assert (b"W8A16" in desc.value.split()) == expected_prefill.startswith("amx-w8a16"), desc.value
             assert avx512 == expected_prefill.startswith("avx512-"), desc.value
+            assert (b"AVX2_F16" in desc.value.split()) == expected_prefill.startswith("avx2-f16"), desc.value
             assert avx_w8 == expected_prefill.startswith(("avx2-w8a16", "avx512-w8a16")), desc.value
             if expected_prefill.startswith("avx512-") and expected_prefill.endswith("(auto)"):
                 expected_reason = "avx512+q8_0" if avx_w8 else "avx512+f16/bf16"
@@ -383,7 +389,7 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
                  (97, 99, 101, 109, 112, 117, 127, 128), (256, 256), (521, 31)]
         if desc.value.startswith(b"CUDA"):
             cases.extend([(1, 255), (165, 91), (165, 92), (128, 128), (1, 127, 128), (64,) * 4])
-        if b"vk_acc=f32" in desc.value:
+        if b"strix=1" in desc.value.split():
             # Cross the two gather slots twice, then change both shape and
             # batch. Padded rows and misaligned K/V can change the FA kernel.
             cases.extend([(33, 40, 53, 61) * 4, (64,) * 8 + (65, 66, 92), (225, 238, 245, 256)])
@@ -402,7 +408,7 @@ def check(lib, path, dtype, device, *, overrides=None, expected_prefill=None, ex
             for modes in ([1] * len(lengths), [i % 2 for i in range(len(lengths))]):
                 alone = np.vstack([forward([p], [m]) for p, m in zip(prompts, modes)])
                 for packed in (forward(prompts, modes), forward(prompts[::-1], modes[::-1])[::-1]):
-                    if avx_w8 or avx512 or b"vk_acc=f32" in desc.value:
+                    if avx_w8 or avx512 or b"strix=1" in desc.value.split():
                         np.testing.assert_array_equal(packed.view(np.uint32), alone.view(np.uint32))
                     else:
                         np.testing.assert_array_equal(packed, alone)
@@ -519,6 +525,18 @@ def check_dispatch(lib, directory, isa):
             with patch.object(sys.modules[__name__], "FF", [*FF[:-1], 248]):
                 run(Type.F16, w8 + "(auto)", {"blk.0.ffn_gate": Type.Q8_0})
         if isa == "avx512":
+            # A 240-wide F16 prefill layer permits AVX2 but not AVX-512.
+            # A Q8 readout selects W8A16 without changing that layer.
+            with patch.object(sys.modules[__name__], "FF", [240, *FF[1:]]):
+                run(Type.F16, "avx2-f16(auto)", reason="avx2+f16")
+                run(Type.F16, "avx2-w8a16(auto)", {readout: Type.Q8_0})
+                fallback(Type.BF16, reason="unsupported-layout")
+                fixture(path, Type.F16)
+                err = C.create_string_buffer(512)
+                params = Params(b"cpu", 2, 0, 1, 1024)
+                with patch.dict(os.environ, BASAL_EDGE_PREFILL="avx512-bf16"):
+                    assert not lib.basal_edge_load(os.fsencode(path), C.byref(params), err, len(err))
+                assert err.value.startswith(b"avx512-bf16 requires"), err.value
             # Cross a K strip with a final Q8 block, partial M tiles and
             # more workers than 32-column panels on the narrow projections.
             with patch.object(sys.modules[__name__], "FF", [544, *FF[1:]]):

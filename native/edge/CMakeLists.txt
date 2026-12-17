@@ -62,33 +62,40 @@ FetchContent_Declare(llama_cpp
     SOURCE_SUBDIR ggml)
 FetchContent_MakeAvailable(llama_cpp)
 
-# Apply the RADV tile choices to a build-tree copy. Keep external/offline
-# checkouts clean and allow Linux builds without patch to use upstream tiles.
+# The runtime and tiles use the same device check in the Vulkan plugin.
+# Apply to a build-tree copy so external/offline checkouts stay clean.
 if(TARGET ggml-vulkan AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_program(EDGE_PATCH patch)
-    if(EDGE_PATCH)
-        get_target_property(vk_src ggml-vulkan SOURCE_DIR)
-        set(original "${vk_src}/ggml-vulkan.cpp")
-        set(tuned "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-strix.cpp")
-        set(diff "${CMAKE_CURRENT_SOURCE_DIR}/patches/strix-halo.patch")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original}" "${diff}")
-        execute_process(COMMAND "${EDGE_PATCH}" -f -F 0 -s -o "${tuned}.tmp" "${original}" "${diff}"
-                        COMMAND_ERROR_IS_FATAL ANY)
-        file(COPY_FILE "${tuned}.tmp" "${tuned}" ONLY_IF_DIFFERENT)
-        file(REMOVE "${tuned}.tmp")
-        set_property(SOURCE "${original}" TARGET_DIRECTORY ggml-vulkan PROPERTY HEADER_FILE_ONLY TRUE)
-        target_sources(ggml-vulkan PRIVATE "${tuned}")
-        target_include_directories(ggml-vulkan PRIVATE "${vk_src}")
-    else()
-        message(WARNING "Install patch for Radeon 8060S Vulkan tile tuning. Using upstream tiles.")
+    if(NOT EDGE_PATCH)
+        message(FATAL_ERROR "Linux Vulkan builds require patch to apply patches/strix-halo.patch")
     endif()
+    get_target_property(vk_src ggml-vulkan SOURCE_DIR)
+    set(original "${vk_src}/ggml-vulkan.cpp")
+    set(tuned "${CMAKE_CURRENT_BINARY_DIR}/ggml-vulkan-strix.cpp")
+    set(diff "${CMAKE_CURRENT_SOURCE_DIR}/patches/strix-halo.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${original}" "${diff}")
+    execute_process(COMMAND "${EDGE_PATCH}" -f -F 0 -s -o "${tuned}.tmp" "${original}" "${diff}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+    file(COPY_FILE "${tuned}.tmp" "${tuned}" ONLY_IF_DIFFERENT)
+    file(REMOVE "${tuned}.tmp")
+    set_property(SOURCE "${original}" TARGET_DIRECTORY ggml-vulkan PROPERTY HEADER_FILE_ONLY TRUE)
+    target_sources(ggml-vulkan PRIVATE "${tuned}")
+    target_include_directories(ggml-vulkan PRIVATE "${vk_src}" "${CMAKE_CURRENT_SOURCE_DIR}/src")
 endif()
 
 add_library(basal_edge SHARED src/edge.cpp src/weights.cpp src/graph.cpp src/cpu.cpp src/bf16.cpp
-            src/avx2.cpp src/avx512.cpp src/vulkan.cpp)
+            src/avx2.cpp src/vulkan.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MSVC)
+    target_sources(basal_edge PRIVATE src/avx512.cpp)
+endif()
 target_compile_features(basal_edge PRIVATE cxx_std_17)
 target_include_directories(basal_edge PUBLIC include)
 target_link_libraries(basal_edge PRIVATE ggml ${CMAKE_DL_LIBS})
+if(NOT SKBUILD)
+    add_executable(test_dispatch EXCLUDE_FROM_ALL tests/test_dispatch.cpp)
+    target_compile_features(test_dispatch PRIVATE cxx_std_17)
+    target_include_directories(test_dispatch PRIVATE src)
+endif()
 if(NOT SKBUILD AND variants AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(test_q8_panel EXCLUDE_FROM_ALL tests/test_q8_panel.cpp)
     target_compile_features(test_q8_panel PRIVATE cxx_std_17)
@@ -101,18 +108,6 @@ if(WIN32)
 endif()
 if(MSVC)
     target_compile_options(basal_edge PRIVATE /W4 /utf-8)
-    if(variants)
-        include(CheckCXXSourceCompiles)
-        check_cxx_source_compiles("#include <immintrin.h>
-            int main() {
-                auto f = _mm512_setzero_ps();
-                auto b = _mm512_cvtne2ps_pbh(f, f);
-                return (int)_mm512_reduce_add_ps(_mm512_dpbf16_ps(f, b, b));
-            }" EDGE_MSVC_BF16)
-        if(EDGE_MSVC_BF16)
-            target_compile_definitions(basal_edge PRIVATE EDGE_MSVC_BF16)
-        endif()
-    endif()
 else()
     target_compile_options(basal_edge PRIVATE -Wall -Wextra -Wpedantic)
 endif()

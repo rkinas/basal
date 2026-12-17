@@ -17,6 +17,8 @@ The HP Z2 Mini G1a results use a Ryzen AI Max+ PRO 395 with 16 CPU threads or a 
 | `mini-tier1` | `basal-omni-2.0-mini-edge-Q8.gguf` | `mini` | `edge307/quality/gguf/mini-tier1-ple-q6k.gguf` | `tools/edge/recipes/mini-tier1.json` | `7.302 GiB` | `4.470 GiB` | `2.153 / 0.664 GiB` |
 | `mini-tier2` | `basal-omni-2.0-mini-edge-Q5.gguf` | `mini` | `edge307/quality/gguf/mini-tier2-ple-q6k.gguf` | `tools/edge/recipes/mini-tier2.json` | `6.464 GiB` | `3.783 GiB` | `2.153 / 0.513 GiB` |
 
+The six H100 cells labeled “Vulkan (int-dot off)” predate the FP32 accumulation fix and are being re-measured on the final wheel.
+
 ## 2. Coverage Matrix (2,052 Public Decisions vs FP32)
 
 | File | PyTorch FP32 bs=1 | CUDA cuBLAS | CUDA SM120 (RTX 5080, RunPod preflight) | CUDA SM86 (RTX 3090, RunPod preflight) | Vulkan (int-dot off) | CPU amx-w8a16 | CPU amx-bf16 | CPU avx2-w8a16 | CPU avx2-f16 | Metal (Apple Silicon) | CPU avx512-w8a16 | CPU avx512-bf16 | Vulkan (Radeon 8060S, RADV) |

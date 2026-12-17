@@ -16,9 +16,7 @@ template<int rows>
 EDGE_BF16 static inline void tile(const ggml_bf16_t *x, const void *left, const void *right,
                                   float *out, int64_t k, int64_t n, int count, bool first) {
     __m512 acc[rows][2];
-#ifndef _MSC_VER
 #pragma GCC unroll 8
-#endif
     for (int r = 0; r < rows; ++r) {
         acc[r][0] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(out + r * n);
         acc[r][1] = first ? _mm512_setzero_ps() : _mm512_loadu_ps(out + r * n + 16);
@@ -26,9 +24,7 @@ EDGE_BF16 static inline void tile(const ggml_bf16_t *x, const void *left, const 
     for (int p = 0; p < count; p += 2) {
         auto a = (__m512bh)_mm512_load_si512(static_cast<const char *>(left) + 32 * p);
         auto b = (__m512bh)_mm512_load_si512(static_cast<const char *>(right) + 32 * p);
-#ifndef _MSC_VER
 #pragma GCC unroll 8
-#endif
         for (int r = 0; r < rows; ++r) {
             int pair;
             std::memcpy(&pair, x + r * k + p, sizeof(pair));
@@ -37,9 +33,7 @@ EDGE_BF16 static inline void tile(const ggml_bf16_t *x, const void *left, const 
             acc[r][1] = _mm512_dpbf16_ps(acc[r][1], v, b);
         }
     }
-#ifndef _MSC_VER
 #pragma GCC unroll 8
-#endif
     for (int r = 0; r < rows; ++r) {
         _mm512_storeu_ps(out + r * n, acc[r][0]);
         _mm512_storeu_ps(out + r * n + 16, acc[r][1]);

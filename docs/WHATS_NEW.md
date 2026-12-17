@@ -21,8 +21,8 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   when every transformer matrix (excluding host-mapped token, PLE, and head tables) is F16 or BF16, and selects
   `amx-w8a16` automatically for `Q8_0 + F16` files (`basal-omni-2.0-nano-edge-Q8.gguf` and
   `basal-omni-2.0-mini-edge-Q8.gguf`, offering a lower-memory server option without activation quantization loss). On
-  AMD Zen 4 and Zen 5 with AVX-512 BF16, `auto` selects `avx512-bf16` for F16 / BF16 and `avx512-w8a16` for Q8.
-  We measured both on the Zen 5 Ryzen AI Max+ PRO 395. Intel dispatch stays unchanged.
+  Linux with AMD Zen 4 or Zen 5 and AVX-512 BF16, `auto` selects `avx512-bf16` for F16 / BF16 and `avx512-w8a16` for Q8.
+  We measured both on the Zen 5 Ryzen AI Max+ PRO 395. Intel and Windows keep their previous CPU choices.
   On other AVX2 CPUs, `auto` selects **`avx2-w8a16`** for `Q8_0 + F16` files. We recommend
   `basal-omni-2.0-nano-edge-Q8.gguf` (~3 GB RAM, full quality), with `basal-omni-2.0-nano-edge-F16.gguf` (`avx2-f16`,
   packing F16 prefill weights into 16-output tiles with fp32 accumulation, keeping prompts under 32 tokens and readout

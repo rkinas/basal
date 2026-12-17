@@ -1,15 +1,7 @@
-#include "bf16.h"
 #include "q8_panel.h"
 #include <cstdio>
 
 namespace q8 = edge::q8;
-
-// Keep Intel's existing auto path even on machines with AVX-512 BF16.
-static_assert(edge::Bf16::allow_avx512(true, "AuthenticAMD"));
-static_assert(!edge::Bf16::allow_avx512(true, "GenuineIntel"));
-static_assert(!edge::Bf16::allow_avx512(true, ""));
-static_assert(edge::Bf16::allow_avx512(false, "GenuineIntel"));
-static_assert(edge::Bf16::allow_avx512(false, "AuthenticAMD"));
 
 struct Block {
     uint16_t scale;

@@ -145,8 +145,8 @@ struct basal_edge_model {
             if (p.gpu_budget_mb) limit = std::min(limit, size_t(p.gpu_budget_mb) * mib);
         }
         cuda = gpu && std::string(ggml_backend_name(backend)).find("CUDA") == 0;
-        const bool vulkan = gpu && vk_dot && std::string_view(ggml_backend_name(backend)).find("Vulkan") == 0;
-        w.vk_float_activations = vulkan && std::string_view(vk_dot) == "off";
+        const bool vulkan = gpu && std::string_view(ggml_backend_name(backend)).find("Vulkan") == 0;
+        w.vk_float_activations = vulkan && vk_dot && std::string_view(vk_dot) == "off";
         w.strix = w.vk_float_activations && edge::VulkanInputs::strix(backend);
         size_t margin = cuda ? cuda_floor : gpu_reserve;
         if (gpu && limit <= margin)
@@ -232,11 +232,12 @@ struct basal_edge_model {
                 throw std::runtime_error("cannot reserve edge GPU compute buffer");
             s << " weights=" << w.device_bytes / mib << "MiB arena=" << scratch / mib
               << "MiB reserve=" << margin / mib << "MiB";
-            if (vulkan)
+            if (vulkan && vk_dot)
                 s << " vk_integer_dot_policy=" << vk_dot
                   << " vk_activations=" << (w.vk_float_activations ? "f16-or-f32" : "backend");
+            if (vulkan) s << " vk_acc=f32";
             if (w.strix) {
-                s << " vk_acc=f32 vk_inputs=" << (w.vk_inputs.size() + mib - 1) / mib << "MiB";
+                s << " strix=1 vk_inputs=" << (w.vk_inputs.size() + mib - 1) / mib << "MiB";
             }
             w.host_gather = std::make_unique<edge::HostGather>(p.n_threads);
             s << " gather_threads=" << w.host_gather->threads()

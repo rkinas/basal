@@ -23,7 +23,7 @@ The native `--mode edge` runtime is built specifically for decision scoring:
 - **Exact two-way reading.** Global layers attend bidirectionally up to 4,096 tokens and switch to causal one-way
   attention above 4,096 tokens (up to 8,192), matching `basal-serve --mode eager`. Sliding-window layers stay causal.
 - **One forward per decision.** Decisions have no autoregressive decode loop and keep no KV cache across requests.
-  Compatible short prompts can share a graph on CPU, CUDA and RADV Strix Halo within `--edge-batch-tokens`.
+  Compatible short prompts can share a graph on CPU, CUDA and Radeon 8060S (RADV) within `--edge-batch-tokens`.
 - **Answer row only after the last KV-producing layer.** Gemma 4 E2B shares keys and values across its last 20 of 35
   layers; E4B shares them across its last 18 of 42 layers. Only the final readout row runs through those shared layers.
 - **Host-resident tables.** The token embedding, per-layer embedding (PLE), and output head tables stay memory-mapped
@@ -37,7 +37,7 @@ The native `--mode edge` runtime is built specifically for decision scoring:
 |---|---|---|---|
 | AVX2 laptop without AMX or AMD AVX-512 BF16 | `--mode edge --edge-device cpu` (`auto` selects `avx2-w8a16` for Q8 and `ggml` for F16, with `avx2-f16` available explicitly) | `basal-omni-2.0-nano-edge-Q8.gguf` (recommended: ~3 GB RAM, full quality); `basal-omni-2.0-nano-edge-F16.gguf` as the exact alternative. Keep `Q6` / `Q5` K-quant files on GPU / Metal. | Intel Xeon Platinum 8460Y+ restricted to AVX2, 8 physical cores (256 / 1,024 / 4,096 tok): `basal-omni-2.0-nano-edge-Q8.gguf` (`avx2-w8a16`) `569 / 2,897 / 14,100 ms`, `2,957 MiB` peak RSS (`2,041/2,052`, `1,890/1,890`, `1.60×` BF16 `\|dp\|`); `basal-omni-2.0-nano-edge-F16.gguf` (`avx2-f16`) `641 ms` @ 256 tok, `4.6 GiB` RSS (`2,052/2,052`). Hardware laptop latency remains unmeasured. |
 | Intel server (AMX) | `--mode edge --edge-device cpu` (`BASAL_EDGE_PREFILL=auto`) | `basal-omni-2.0-nano-edge-F16.gguf` or `basal-omni-2.0-mini-edge-F16.gguf` (`auto` selects `amx-bf16`); `basal-omni-2.0-nano-edge-Q8.gguf` or `basal-omni-2.0-mini-edge-Q8.gguf` as a lower-memory option (`auto` selects `amx-w8a16`) | Intel Xeon Platinum 8460Y+, 8 physical cores (256 / 1,024 / 4,096 tok): `nano` F16 `133 ms` @ 256 tok (`2,050/2,052`), `mini` F16 `346 ms` @ 256 tok (`2,049/2,052`), 44 bundled examples (best of 3): `7.98 dec/s` vs eager BF16 `5.44 dec/s`; `amx-w8a16`: `nano-edge-Q8` `144 / 749 / 4,105 ms` (`1.66×` BF16 `\|dp\|`), `mini-edge-Q8` `380.8 / 1,814.1 / 9,207.5 ms` (`1.62×` BF16 `\|dp\|`, `1,883/1,883`). |
-| AMD Ryzen AI Max+ PRO 395 (Zen 5) | `--edge-device cpu --edge-threads 16` with automatic AVX-512 prefill | `nano` or `mini` in F16 or Q8 | Single-prompt Q8 latency at 256 / 1,024 / 4,096 tokens for `nano` was `83.0 / 283.2 / 1,385.0 ms` and for `mini` was `246.5 / 917.1 / 4,098.0 ms`. |
+| AMD Ryzen AI Max+ PRO 395 (Linux, Zen 5) | `--edge-device cpu --edge-threads 16` with automatic AVX-512 prefill | `nano` or `mini` in F16 or Q8 | Single-prompt Q8 latency at 256 / 1,024 / 4,096 tokens for `nano` was `83.0 / 283.2 / 1,385.0 ms` and for `mini` was `246.5 / 917.1 / 4,098.0 ms`. |
 | AMD Radeon 8060S (Strix Halo, Linux RADV) | `--edge-device vulkan --edge-threads 4` | `nano` in F16, Q8 or Q6 and `mini` in F16 or Q8 | Single-prompt Q8 latency at 256 / 1,024 / 4,096 tokens for `nano` was `34.9 / 96.4 / 413.7 ms` and for `mini` was `97.7 / 293.7 / 1,273.2 ms`. [Latency and memory by file](../native/edge/BENCHMARKS.md#hp-z2-mini-g1a). |
 | Mac (Apple Silicon) | `--mode edge --edge-device metal` (`auto` selects Metal on macOS arm64) | `basal-omni-2.0-nano-edge-F16.gguf` / `basal-omni-2.0-mini-edge-F16.gguf` or quantized GPU/Metal tiers (`Q8` / `Q6` / `Q5`) | Apple M4 Pro (Metal, tested on macOS 15; 2,052 decisions vs fp32): `nano` F16 `2,051/2,052`, `mini` F16 `2,052/2,052`, `nano-edge-Q8` `2,040/2,052` (`58 / 208 / 911 ms`), `nano-edge-Q6` `2,041/2,052` (`57 / 213 / 901 ms`), `mini-edge-Q8` `2,040/2,052`, `mini-edge-Q5` `2,041/2,052` (all `100%` high-margin). |
 | NVIDIA 4–8 GB GPU — `nano` | **Dedicated 6+ GB card:** PyTorch `--mode fast-nocompile --table-offload auto` (fastest, exact BF16)<br>**4 GB+ / shared card:** `--mode edge --edge-device cuda` with `basal-edge-cuda` (~half the memory) | Standard safetensors checkpoint for PyTorch; **4 GB+ cards:** `basal-omni-2.0-nano-edge-Q8.gguf` (`2,866 MiB` peak @ 4k) or `basal-omni-2.0-nano-edge-Q6.gguf` (`2,604 MiB` peak @ 4k) | RTX 5080 (tested on RunPod, preflight CUDA build; 256 / 1,024 / 4,096 tok): `nano-edge-Q8` `7.8 / 17.4 / 100.5 ms` (`2,866 MiB` peak, HTTP 4/16c `96.4 / 98.0 dec/s`), `nano-edge-Q6` `7.5 / 17.1 / 101.8 ms` (`2,604 MiB` peak, HTTP 4/16c `99.0 / 100.7 dec/s`). RTX 3090 (tested on RunPod, preflight CUDA build; 16/16 HTTP trials, 0 errors): `nano-edge-Q8` `13.0 / 30.0 / 144.0 ms` (`2,834 MiB` peak, HTTP 4/16c `56.4 / 56.3 dec/s`), `nano-edge-Q6` `12.6 / 30.4 / 145.4 ms` (`2,572 MiB` peak, HTTP 4/16c `57.6 / 57.4 dec/s`). H100 80 GB under 6 GiB cap (matched HTTP 4/16c): PyTorch `fast-nocompile --table-offload auto` `146.7 / 161.0 dec/s` (`~6.06 GiB`) vs edge `nano-edge-Q8` `124.3 / 127.0 dec/s` and `nano-edge-Q6` `128.7 / 131.6 dec/s`. |
@@ -124,19 +124,21 @@ Flags of `--mode edge`:
 Select `--edge-device vulkan` to run the transformer on the Radeon 8060S. With Linux and RADV, the default path
 uses tuned matrix tiles and fused GEGLU. When the driver can import coherent host memory, the GPU reads gathered
 embedding rows and attention masks directly. The runtime compares grouped and individual outputs at load before
-packing up to four compatible prompts. Look for `vk_pack=verified` in the startup line. If memory import or the
+packing up to four compatible prompts. Look for `strix=1`
+and `vk_pack=verified` in the startup line. If memory import or the
 check fails, prompts run individually.
 
-On every Vulkan device the runtime requests FP32 accumulation for matrix products and Flash Attention. This
-also applies when `BASAL_EDGE_VULKAN_INTEGER_DOT=1` lets the backend choose activation precision.
+On every Vulkan device the runtime reports `vk_acc=f32` and requests FP32 accumulation for matrix products
+and Flash Attention. This also applies when `BASAL_EDGE_VULKAN_INTEGER_DOT=1` lets the backend choose activation precision.
 
 ### CPU prefill selection (`BASAL_EDGE_PREFILL`)
 
 On Linux Intel AMX servers (the custom `amx-bf16` and `amx-w8a16` paths are Linux only), `BASAL_EDGE_PREFILL=auto`
 selects **`amx-bf16`** for F16 / BF16 files and **`amx-w8a16`** automatically for `Q8_0 + F16` files
 (`basal-omni-2.0-nano-edge-Q8.gguf` and `basal-omni-2.0-mini-edge-Q8.gguf`, keeping BF16 activations with no activation
-quantization loss). On AMD Zen 4 and Zen 5 CPUs with AVX-512 BF16, `auto` selects **`avx512-bf16`** for F16 / BF16
+quantization loss). On Linux with AMD Zen 4 or Zen 5 and AVX-512 BF16, `auto` selects **`avx512-bf16`** for F16 / BF16
 and **`avx512-w8a16`** for Q8. We measured both on Zen 5. Intel retains AMX, AVX2 and ggml dispatch.
+The Windows wheel keeps its existing AVX2 or ggml prefill selection.
 On other AVX2 CPUs, `auto` selects **`avx2-w8a16`** for `Q8_0 + F16` files. We recommend **`basal-omni-2.0-nano-edge-Q8.gguf`**
 (~3 GB RAM, full quality), with `basal-omni-2.0-nano-edge-F16.gguf` (`avx2-f16`) as the exact alternative. The `Q6` /
 `Q5` K-quant files (`basal-omni-2.0-nano-edge-Q6.gguf` and `basal-omni-2.0-mini-edge-Q5.gguf`) are GPU / Metal files and
@@ -147,13 +149,14 @@ Set `BASAL_EDGE_PREFILL` before start-up to control CPU prefill kernels:
 - `auto` *(default)*:
   - on Linux x86_64 with AMX active and OS tile permission granted, selects `amx-bf16` for F16 / BF16 transformer files
     and `amx-w8a16` for `Q8_0 + F16` files (`nano-edge-Q8` / `mini-edge-Q8`);
-  - on AMD CPUs with AVX-512 BF16, selects `avx512-bf16` for F16 / BF16 and `avx512-w8a16` for `Q8_0 + F16`.
-    Setting `BASAL_EDGE_CPU_ISA=avx2` or `avx-vnni` skips this step.
+  - on Linux with AMD CPUs that support AVX-512 BF16, selects `avx512-bf16` for F16 / BF16 and `avx512-w8a16` for `Q8_0 + F16`.
+    If the weights fit the narrower AVX2 panels only, it tries `avx2-w8a16` for Q8 or `avx2-f16` for F16.
+    Setting `BASAL_EDGE_CPU_ISA=avx2` or `avx-vnni` skips the AVX-512 step.
   - on other x86_64 CPUs with AVX2, selects `avx2-w8a16` for `Q8_0 + F16` files (`nano-edge-Q8` /
     `mini-edge-Q8`);
   - all other configurations fall back to `ggml`.
-- `avx512-bf16` and `avx512-w8a16` request BF16 prefill with FP32 accumulation on any compatible CPU, including
-  Intel. The W8A16 path decodes Q8_0 weights into BF16 panels during prefill.
+- `avx512-bf16` and `avx512-w8a16` request BF16 prefill with FP32 accumulation on compatible Linux CPUs,
+  including Intel. The W8A16 path decodes Q8_0 weights into BF16 panels during prefill.
 - `amx-w8a16`: forces AMX W8A16 prefill (on-the-fly `Q8_0` weight dequantization with BF16 activations) on Linux AMX
   CPUs for `Q8_0 + F16` files.
 - `avx2-w8a16`: forces AVX2 W8A16 prefill (on-the-fly `Q8_0` weight dequantization with fp32 activations and
@@ -240,7 +243,7 @@ of `mini` decisions):
 The four quantized tiers target **GPU / Metal** backends (CUDA with cuBLAS prefill, Apple Silicon Metal, and Vulkan
 with FP16/FP32 activations enabled by default); the two `Q8_0 + F16` files (`basal-omni-2.0-nano-edge-Q8.gguf` and
 `basal-omni-2.0-mini-edge-Q8.gguf`) also run cleanly on x86_64 CPUs via automatic `amx-w8a16` on Linux Intel AMX
-servers, `avx512-w8a16` on AMD with AVX-512 BF16 and `avx2-w8a16` on other AVX2 CPUs. Keep the `Q6` / `Q5` K-quant files
+servers, `avx512-w8a16` on Linux with AMD AVX-512 BF16 and `avx2-w8a16` on other AVX2 CPUs. Keep the `Q6` / `Q5` K-quant files
 (`basal-omni-2.0-nano-edge-Q6.gguf`, `basal-omni-2.0-mini-edge-Q5.gguf`) on GPU / Metal. Each tier is built from the
 F16 GGUF using a two-way importance matrix calibrated on 460 prompts
 ([`tools/edge/imatrix_twoway.py`](../tools/edge/imatrix_twoway.py)) and per-tier recipes in
@@ -344,7 +347,7 @@ quantization error:
   K-quant matmuls (for example, on Intel Xeon Platinum 8460Y+ default CPU ggml, original `mini` tier 2 reached `2.63×`
   BF16 mean `|dp|` with a high-margin mismatch). On x86_64 CPUs, use the `Q8_0 + F16` files
   (`basal-omni-2.0-nano-edge-Q8.gguf` / `basal-omni-2.0-mini-edge-Q8.gguf`, with automatic W8A16 on Linux AMX,
-  AMD AVX-512 BF16 and AVX2) or the `F16` files. Keep `basal-omni-2.0-nano-edge-Q6.gguf` and
+  Linux AMD AVX-512 BF16 and AVX2) or the `F16` files. Keep `basal-omni-2.0-nano-edge-Q6.gguf` and
   `basal-omni-2.0-mini-edge-Q5.gguf` on GPU / Metal.
 - **ARM (`aarch64`) CPUs:** W8A16 kernels are x86_64 only.
   `-edge-F16` (`basal-omni-2.0-nano-edge-F16.gguf` / `basal-omni-2.0-mini-edge-F16.gguf`) is exact there. The
