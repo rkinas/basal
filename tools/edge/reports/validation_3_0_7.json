@@ -122,6 +122,18 @@
     {
       "id": "metal",
       "label": "Metal (Apple Silicon)"
+    },
+    {
+      "id": "cpu_avx512_w8a16",
+      "label": "CPU avx512-w8a16"
+    },
+    {
+      "id": "cpu_avx512_bf16",
+      "label": "CPU avx512-bf16"
+    },
+    {
+      "id": "vulkan_strix_halo",
+      "label": "Vulkan (Radeon 8060S, RADV)"
     }
   ],
   "matrix": {
@@ -402,6 +414,127 @@
       "cuda_sm86": {
         "status": "not_applicable",
         "reason": "Preflight RTX 3090 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx512-bf16."
+      },
+      "cpu_avx512_bf16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.00118,
+        "bf16_ratio": 0.27,
+        "p99_dp": 0.009264,
+        "max_dp": 0.021896,
+        "same_top_all": 0.998051,
+        "same_top_all_count": "2048/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999997,
+        "hidden_cos_min": 0.999783,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.239,
+          0.099
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-nano-edge-F16.gguf",
+        "elapsed_s": 255.43,
+        "status": "measured",
+        "source_file": "gate-cpu-nano-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "4a03e26fbdc489bceb4330811b7ab7ca4e1eb9a7f5a88a076c3824f3253b9256",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 89.751,
+              "peak_rss_mib": 3706.2
+            },
+            "1024": {
+              "median_ms": 297.464,
+              "peak_rss_mib": 3885.4
+            },
+            "4096": {
+              "median_ms": 1415.27,
+              "peak_rss_mib": 4638.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-nano-F16.jsonl"
+        ],
+        "same_top_all_matched": 2048,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.000294,
+        "bf16_ratio": 0.07,
+        "p99_dp": 0.002366,
+        "max_dp": 0.010225,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999976,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "Vulkan0 weights=3580MiB arena=449MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=156MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-nano-edge-F16.gguf",
+        "elapsed_s": 152.18,
+        "status": "measured",
+        "source_file": "gate-vulkan-nano-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "4a03e26fbdc489bceb4330811b7ab7ca4e1eb9a7f5a88a076c3824f3253b9256",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=3580MiB arena=446MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=147MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 61.004,
+              "peak_rss_mib": 357.6
+            },
+            "1024": {
+              "median_ms": 142.908,
+              "peak_rss_mib": 457.0
+            },
+            "4096": {
+              "median_ms": 469.568,
+              "peak_rss_mib": 819.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-nano-F16.jsonl"
+        ],
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 4532.4,
+          "gtt": 188.9,
+          "combined": 4721.2
+        }
       }
     },
     "nano-tier1": {
@@ -879,6 +1012,127 @@
         "job": "RTX 3090, RunPod (preflight CUDA build)",
         "preflight": true,
         "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007364,
+        "bf16_ratio": 1.67,
+        "p99_dp": 0.053264,
+        "max_dp": 0.087924,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999788,
+        "hidden_cos_min": 0.994953,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660147,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.442,
+          0.242
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q8.gguf",
+        "elapsed_s": 229.52,
+        "status": "measured",
+        "source_file": "gate-cpu-nano-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "408ba71cd5f2753e4c6340e446c6908c6c7d0c18e740a19563b3118d0fce1d6c",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 83.026,
+              "peak_rss_mib": 2172.5
+            },
+            "1024": {
+              "median_ms": 283.156,
+              "peak_rss_mib": 2344.6
+            },
+            "4096": {
+              "median_ms": 1384.976,
+              "peak_rss_mib": 3044.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-nano-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "Q8 files use avx512-w8a16."
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007017,
+        "bf16_ratio": 1.59,
+        "p99_dp": 0.049719,
+        "max_dp": 0.086086,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999798,
+        "hidden_cos_min": 0.995638,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.294,
+          0.295
+        ],
+        "backend": "Vulkan0 weights=2045MiB arena=449MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=97MiB gather_threads=4 upload=q8_0/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q8.gguf",
+        "elapsed_s": 96.23,
+        "status": "measured",
+        "source_file": "gate-vulkan-nano-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "408ba71cd5f2753e4c6340e446c6908c6c7d0c18e740a19563b3118d0fce1d6c",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=2045MiB arena=446MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=90MiB gather_threads=4 upload=q8_0/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 34.863,
+              "peak_rss_mib": 272.7
+            },
+            "1024": {
+              "median_ms": 96.402,
+              "peak_rss_mib": 358.6
+            },
+            "4096": {
+              "median_ms": 413.661,
+              "peak_rss_mib": 643.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-nano-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 3045.3,
+          "gtt": 131.8,
+          "combined": 3177.2
+        }
       }
     },
     "nano-tier2": {
@@ -1266,6 +1520,75 @@
         "job": "RTX 3090, RunPod (preflight CUDA build)",
         "preflight": true,
         "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007875,
+        "bf16_ratio": 1.79,
+        "p99_dp": 0.05234,
+        "max_dp": 0.102815,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999704,
+        "hidden_cos_min": 0.994339,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660147,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.395,
+          0.197
+        ],
+        "backend": "Vulkan0 weights=1784MiB arena=449MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=95MiB gather_threads=4 upload=q6_K/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q6.gguf",
+        "elapsed_s": 91.36,
+        "status": "measured",
+        "source_file": "gate-vulkan-nano-Q6.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "4f09ffc85df7c0f678d71fd6d2bcc71413b79205dd688cb1475ac880fcb9ca70",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=1784MiB arena=446MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=88MiB gather_threads=4 upload=q6_K/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 33.999,
+              "peak_rss_mib": 437.2
+            },
+            "1024": {
+              "median_ms": 95.998,
+              "peak_rss_mib": 607.0
+            },
+            "4096": {
+              "median_ms": 431.079,
+              "peak_rss_mib": 991.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-nano-Q6.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 2783.8,
+          "gtt": 130.4,
+          "combined": 2914.1
+        }
       }
     },
     "mini-f16": {
@@ -1564,6 +1887,127 @@
       "cuda_sm86": {
         "status": "not_applicable",
         "reason": "Preflight RTX 3090 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx512-bf16."
+      },
+      "cpu_avx512_bf16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000841,
+        "bf16_ratio": 0.27,
+        "p99_dp": 0.007245,
+        "max_dp": 0.021959,
+        "same_top_all": 0.999513,
+        "same_top_all_count": "2051/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999995,
+        "hidden_cos_min": 0.999706,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723227,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.15,
+          0.0
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-mini-edge-F16.gguf",
+        "elapsed_s": 746.23,
+        "status": "measured",
+        "source_file": "gate-cpu-mini-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "5bb7b20e1cf00b56667c59dc5afe1225cd9d853a60024c1b6609a14f83d28370",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 249.584,
+              "peak_rss_mib": 8042.3
+            },
+            "1024": {
+              "median_ms": 930.942,
+              "peak_rss_mib": 8920.4
+            },
+            "4096": {
+              "median_ms": 4166.666,
+              "peak_rss_mib": 11030.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-mini-F16.jsonl"
+        ],
+        "same_top_all_matched": 2051,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000183,
+        "bf16_ratio": 0.06,
+        "p99_dp": 0.001496,
+        "max_dp": 0.003835,
+        "same_top_all": 0.999513,
+        "same_top_all_count": "2051/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999987,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.724205,
+        "acc_delta_pt": 0.049,
+        "acc_ci95_pt": [
+          0.0,
+          0.189
+        ],
+        "backend": "Vulkan0 weights=7579MiB arena=727MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=179MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-mini-edge-F16.gguf",
+        "elapsed_s": 405.5,
+        "status": "measured",
+        "source_file": "gate-vulkan-mini-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "5bb7b20e1cf00b56667c59dc5afe1225cd9d853a60024c1b6609a14f83d28370",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=7579MiB arena=712MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=169MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 167.399,
+              "peak_rss_mib": 914.2
+            },
+            "1024": {
+              "median_ms": 405.688,
+              "peak_rss_mib": 1832.8
+            },
+            "4096": {
+              "median_ms": 1513.645,
+              "peak_rss_mib": 3835.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-mini-F16.jsonl"
+        ],
+        "same_top_all_matched": 2051,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 8812.8,
+          "gtt": 210.4,
+          "combined": 9023.2
+        }
       }
     },
     "mini-tier1": {
@@ -2066,6 +2510,127 @@
         "job": "RTX 3090, RunPod (preflight CUDA build)",
         "preflight": true,
         "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004919,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.041042,
+        "max_dp": 0.095915,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999656,
+        "hidden_cos_min": 0.986302,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.496,
+          0.097
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q8.gguf",
+        "elapsed_s": 719.71,
+        "status": "measured",
+        "source_file": "gate-cpu-mini-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "6b1c4af46f964ef1a5f5fd80ed64b9ac2fdb6307fd247b684e0ecd0783261d81",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 246.51,
+              "peak_rss_mib": 4731.8
+            },
+            "1024": {
+              "median_ms": 917.066,
+              "peak_rss_mib": 4940.8
+            },
+            "4096": {
+              "median_ms": 4098.028,
+              "peak_rss_mib": 5807.6
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-mini-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "Q8 files use avx512-w8a16."
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004751,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.038248,
+        "max_dp": 0.087005,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999665,
+        "hidden_cos_min": 0.988652,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.495,
+          0.097
+        ],
+        "backend": "Vulkan0 weights=4577MiB arena=727MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=118MiB gather_threads=4 upload=q8_0/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q8.gguf",
+        "elapsed_s": 274.63,
+        "status": "measured",
+        "source_file": "gate-vulkan-mini-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "6b1c4af46f964ef1a5f5fd80ed64b9ac2fdb6307fd247b684e0ecd0783261d81",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=4577MiB arena=712MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=110MiB gather_threads=4 upload=q8_0/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 97.737,
+              "peak_rss_mib": 307.6
+            },
+            "1024": {
+              "median_ms": 293.675,
+              "peak_rss_mib": 400.8
+            },
+            "4096": {
+              "median_ms": 1273.228,
+              "peak_rss_mib": 728.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-mini-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 5890.3,
+          "gtt": 151.5,
+          "combined": 6041.8
+        }
       }
     },
     "mini-tier2": {
@@ -2455,16 +3020,34 @@
         "job": "RTX 3090, RunPod (preflight CUDA build)",
         "preflight": true,
         "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "vulkan_strix_halo": {
+        "status": "gap",
+        "reason": "Awaiting checksum verification and Radeon replay."
       }
     }
   },
-  "gaps": [],
+  "gaps": [
+    {
+      "file": "mini-tier2",
+      "runtime": "vulkan_strix_halo",
+      "reason": "Awaiting checksum verification and Radeon replay."
+    }
+  ],
   "summary": {
-    "measured_cells": 38,
-    "passed_cells": 38,
+    "measured_cells": 47,
+    "passed_cells": 47,
     "failed_cells": 0,
-    "gap_cells": 0,
-    "na_cells": 22,
-    "total_cells": 60
+    "gap_cells": 1,
+    "na_cells": 30,
+    "total_cells": 78
   }
 }

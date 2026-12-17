@@ -29,8 +29,10 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
     of 3): `7.98 dec/s` vs `5.44 dec/s` for eager BF16; automatic `amx-w8a16` (256 / 1,024 / 4,096 tok): `nano-edge-Q8`
     `144 / 749 / 4,105 ms` (`1.66×` BF16 `|dp|`), `mini-edge-Q8` `380.8 / 1,814.1 / 9,207.5 ms` (`1.62×` BF16 `|dp|`,
     `1,883/1,883` m >= 0.20).
-  - **Automatic AVX2 W8A16 (`BASAL_EDGE_PREFILL=auto`) and packed AVX2 F16 (`avx2-f16`):** on x86_64 CPUs with AVX2
-    and no AMX, `auto` selects `avx2-w8a16` for `Q8_0 + F16` files — recommend **`basal-omni-2.0-nano-edge-Q8.gguf`**
+  - **AMD Zen 4 and Zen 5** CPUs with AVX-512 BF16 automatically select `avx512-bf16` for F16 / BF16 files and
+    `avx512-w8a16` for Q8 files. We measured both paths on the Zen 5 Ryzen AI Max+ PRO 395. Intel dispatch is unchanged.
+  - **Automatic AVX2 W8A16 (`BASAL_EDGE_PREFILL=auto`) and packed AVX2 F16 (`avx2-f16`)** remain available. On other
+    AVX2 CPUs, `auto` selects `avx2-w8a16` for `Q8_0 + F16` files. We recommend **`basal-omni-2.0-nano-edge-Q8.gguf`**
     (`2,957 MiB` peak RSS, `569 / 2,897 / 14,100 ms` at 256 / 1,024 / 4,096 tok on 8 Xeon Platinum 8460Y+ cores
     restricted to AVX2, `2,041/2,052`, `1,890/1,890`, `1.60×` BF16 `|dp|`), with `basal-omni-2.0-nano-edge-F16.gguf`
     (`avx2-f16`: `641 ms` @ 256 tok, `4.6 GiB` RSS, `2,052/2,052`) as the exact alternative.
@@ -51,7 +53,7 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
   on RTX 3090 (`11/11` engine tests pass, `176/176` rows bit-for-bit identical vs preflight). A physical 6 GB or 8 GB
   card run is still pending.
 - **Native CUDA (`--edge-device cuda`) vs PyTorch `--table-offload` (H100 under a 6 GiB cap):** with compressed PLE /
-  token uploads on matched 400×5 public `LocalLLaMA/typed-decisions` HTTP traffic (4 / 16 concurrent clients, NVIDIA
+  token uploads on matched 400×5 public HTTP traffic (4 / 16 concurrent clients, NVIDIA
   H100 80 GB capped to 6 GiB):
   - **`nano`:** use PyTorch `--mode fast-nocompile --table-offload auto` when the card is free (**`146.7 / 161.0 dec/s`**,
     exact BF16, peak `~6.06 GiB`), or native edge `basal-omni-2.0-nano-edge-Q8.gguf` (**`124.3 / 127.0 dec/s`**) /
@@ -65,9 +67,9 @@ keeps token, per-layer embedding (PLE), and head tables memory-mapped on the hos
     F16 `10.9 / 43.1 / 202.2 ms` (peak `4,823 MiB`), `nano-edge-Q6` `10.9 / 40.9 / 221.4 ms` (`3,019 MiB`),
     `mini-edge-Q8` `17.4 / 67.6 / 314.0 ms` (`6,063 MiB`), `mini-edge-Q5` `17.5 / 62.8 / 269.6 ms` (`5,361 MiB`).
     `mini` F16 needs an 11 GiB budget. These are H100-under-cap numbers; physical 6–8 GB cards will differ.
-- **Native Vulkan (`--edge-device vulkan`):** keeps FP16 / FP32 activations by default (disabling integer-dot `Q8_1`
-  activation quantization) so all four tiers keep full parity across both cooperative-matrix and non-cooperative-matrix
-  Vulkan GPUs.
+- **Vulkan** requests FP32 accumulation for matrix products and Flash Attention on every device. Activations stay
+  in FP16 or FP32 by default. On Linux with RADV, the Radeon 8060S (Strix Halo) path uses tuned matrix tiles,
+  reads inputs from shared memory and checks packed prompts against individual outputs at load.
 
 ## 6–8 GB NVIDIA GPUs in PyTorch (`--table-offload` and 1×128 W8A16)
 
@@ -100,8 +102,7 @@ two-way prompts):
 ## Four quantized GGUF tiers and two-way reading gain
 
 Four mixed-precision GGUF tiers for GPU and Metal backends (CUDA, Apple Silicon Metal, Vulkan with FP16/FP32
-activations by default; the `Q8` files also run on Intel AMX servers via automatic `amx-w8a16` and on AVX2 CPUs without
-AMX via automatic `avx2-w8a16`) were built with a 460-prompt non-test two-way importance matrix (recipes in
+activations by default) were built with a 460-prompt two-way importance matrix (recipes in
 [`tools/edge/recipes/`](../tools/edge/recipes/)). Verified on an NVIDIA H100 80 GB (`fp32`, batch size 1, `n=2,052`):
 
 | Release file *(tier)* | Disk / Blocks | Recipe | vs BF16: top / m >= 0.20 / mean \|dp\| | vs FP32: top / m >= 0.20 / mean \|dp\| |
@@ -111,6 +112,7 @@ AMX via automatic `avx2-w8a16`) were built with a 460-prompt non-test two-way im
 | `basal-omni-2.0-mini-edge-Q8.gguf` *(tier 1)* | `7.30 / 4.47 GiB` | `Q8_0`, PLE `Q6_K`, `attn_{q,k,v,o}` `F16` | `99.56%` / **100.00%** / `0.00576` | `99.46%` / **100.00%** / `0.00475` |
 | `basal-omni-2.0-mini-edge-Q5.gguf` *(tier 2)* | `6.46 / 3.78 GiB` | `Q8_0`, PLE `Q6_K`, `tok` `Q6_K`, `blk.0..23` `attn_{q,k,v,o}` `F16`, `blk.24..41` FFN `Q5_K` | `99.51%` / **100.00%** / `0.00621` | `99.51%` / **100.00%** / `0.00524` |
 
+<!-- H100 Vulkan results are being re-measured with FP32 accumulation. -->
 On the native runtime (all 2,052 public decisions vs FP32; NVIDIA H100 80 GB for CUDA cuBLAS and Vulkan with FP16/FP32
 activations, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16`), all four tiers stay under `2×` BF16 mean `|dp|` with
 `100.00%` high-margin agreement and gold accuracy inside the paired 95% CI: `nano-edge-Q8` `0.00781` CUDA (`1.78×`),
@@ -134,9 +136,8 @@ quantized files; full breakdown in [EDGE.md](EDGE.md#two-way-vs-one-way-gain)).
 - **K-quant files (`Q6` / `Q5`) on non-AMX CPUs:** ggml's generic CPU kernels quantize activations for K-quant matmuls
   (for example, original `mini` tier 2 on Xeon Platinum 8460Y+ default ggml reached `2.63×` BF16 mean `|dp|` with a
   high-margin miss). On x86_64 CPUs, use `basal-omni-2.0-nano-edge-Q8.gguf` / `basal-omni-2.0-mini-edge-Q8.gguf`
-  (automatic `amx-w8a16` on Linux AMX, automatic `avx2-w8a16` on AVX2 without AMX) or `F16` files; keep `Q6` / `Q5`
-  files on GPU / Metal.
-- **ARM (`aarch64`) CPUs:** no W8A16 kernels on `aarch64` (`amx-w8a16` and `avx2-w8a16` are x86_64 only); `-edge-F16`
+  (automatic W8A16 on Linux AMX, AMD AVX-512 BF16 and AVX2) or `F16` files. Keep `Q6` / `Q5` files on GPU / Metal.
+- **ARM (`aarch64`) CPUs:** W8A16 kernels are x86_64 only. `-edge-F16`
   is exact there, and the quantized files are not yet checked on ARM CPUs (Raspberry Pi run pending).
 - **macOS:** Built for macOS 14 or later on Apple Silicon. The CPU path is tested on macOS 14 (in a virtual machine)
   and on macOS 15; Metal is tested on macOS 15. Intel Macs are not supported in 3.0.7.

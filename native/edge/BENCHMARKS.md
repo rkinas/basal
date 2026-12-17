@@ -80,76 +80,57 @@ Single-prompt timings use the same warmup and two-run median as the CPU latency 
 
 All 470 packable decisions in the 500-prompt mini sample returned bitwise-identical hidden rows in both input orders. Separate stress tests on each model matched all 116 comparisons, including mixed attention directions. The decoder reproduced ggml's Q8_0-to-FP32-to-BF16 conversion for every half-scale and signed-byte pair.
 
-## HP Z2 Mini G1a CPU prefill
+## HP Z2 Mini G1a
 
-These are **dev file** measurements on an AMD Ryzen AI Max+ PRO 395 with 16 Zen 5 cores across two CCDs. We used the dev F16 exports and rebuilt the tier 1 Q8 files from them with the release recipes and two-way importance matrices. Release file verification is pending.
+The HP Z2 Mini G1a has an AMD Ryzen AI Max+ PRO 395 (16 Zen 5 cores), Radeon 8060S integrated graphics and 64 GB of shared memory. We ran the Linux x86_64 manylinux wheel with Mesa RADV 26.0.8. The power profile, CPU governor and energy preference were all set to `performance`. Each replay and benchmark ran separately on the same machine. We checked each release GGUF against its published SHA-256 digest before running it.
 
-The Linux 3.0.7 wheel selected `ggml` for F16 and `avx2-w8a16` for Q8. The new library used the same ggml modules and selected `avx512-bf16` and `avx512-w8a16`, respectively. Both runs left the CPU ISA and prefill overrides unset. The timed runs used the `performance` power profile, CPU governor and energy preference with `amd_pstate` active.
+CPU tests used 16 threads with both prefill and CPU ISA overrides unset. The runtime selected `avx512-bf16` for F16 and `avx512-w8a16` for Q8. Vulkan used four host threads, floating-point activations and FP32 accumulation. The GPU ran the transformer while the host supplied the requested embedding rows.
 
-The 16-thread replay compared each dev file with FP32 on 2,052 public decisions. Probability error is the largest absolute difference across options per decision, averaged over the replay. The paired 95% gold intervals cover 2,045 labeled decisions from 445 groups.
+### Agreement with FP32
 
-| Model | Gate | Same top | Margin ≥ 0.20 | Mean probability error | Gold change in pp (95% CI) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| nano F16 (dev file) | runtime pass | 2048/2052 | 1890/1890 | 0.001180 | -0.049 (-0.239, +0.099) |
-| nano Q8 tier 1 (dev file) | quant pass | 2040/2052 | 1890/1890 | 0.007364 | -0.098 (-0.442, +0.242) |
-| mini F16 (dev file) | runtime pass | 2051/2052 | 1883/1883 | 0.000841 | -0.049 (-0.150, +0.000) |
-| mini Q8 tier 1 (dev file) | quant pass | 2040/2052 | 1883/1883 | 0.004919 | -0.196 (-0.496, +0.097) |
+Each replay used 2,052 public decisions. Mean probability error averages the largest absolute probability difference across options for each decision. The paired 95% confidence intervals cover 2,045 labeled decisions from 445 groups.
 
-Each timing pair gives shipped auto → new auto in **milliseconds per two-way decision**, followed by the speedup. [bench.py](bench.py) used one warmup and the median of three calls, excluding load and packing. The 16-thread runs used one worker per core. The 32-thread runs used SMT. Peak RSS includes load and is the maximum across the nine cases for each file and thread count.
+| Path | File | Same top | Margin ≥ 0.20 | Mean probability error | Gold change in pp [95% CI] |
+| --- | --- | --- | --- | --- | --- |
+| CPU `avx512-bf16` | nano F16 | 2048/2052 | 1890/1890 | 0.00117980 | -0.049 [-0.239, +0.099] |
+| CPU `avx512-w8a16` | nano Q8 | 2040/2052 | 1890/1890 | 0.00736364 | -0.098 [-0.442, +0.242] |
+| CPU `avx512-bf16` | mini F16 | 2051/2052 | 1883/1883 | 0.00084125 | -0.049 [-0.150, +0.000] |
+| CPU `avx512-w8a16` | mini Q8 | 2040/2052 | 1883/1883 | 0.00491887 | -0.196 [-0.496, +0.097] |
+| Radeon 8060S Vulkan | nano F16 | 2052/2052 | 1890/1890 | 0.00029371 | +0.000 [+0.000, +0.000] |
+| Radeon 8060S Vulkan | nano Q8 | 2041/2052 | 1890/1890 | 0.00701747 | +0.000 [-0.294, +0.295] |
+| Radeon 8060S Vulkan | nano Q6 | 2041/2052 | 1890/1890 | 0.00787477 | -0.098 [-0.395, +0.197] |
+| Radeon 8060S Vulkan | mini F16 | 2051/2052 | 1883/1883 | 0.00018300 | +0.049 [+0.000, +0.189] |
+| Radeon 8060S Vulkan | mini Q8 | 2040/2052 | 1883/1883 | 0.00475104 | -0.196 [-0.495, +0.097] |
 
-Batch 1 measures single-prompt latency. Larger batches measure amortized time. At 256 tokens, prompts can share projection and MLP matrix multiplies. At 1,024 and 4,096 tokens, the CPU runs prompts separately. The benchmark splits batches into calls of at most 4,096 tokens.
+### Single-prompt latency
 
-On 16 physical cores, single-prompt speedups ranged from 1.44× to 2.18× for F16 and 2.17× to 2.85× for Q8. At 256 tokens and batch 16 the Q8 speedups were 2.94× for nano and 3.09× for mini. SMT helped mini F16 at longer lengths, while mini Q8 had lower single-prompt latency with 16 threads at all three lengths.
+[bench.py](bench.py) measured milliseconds per two-way decision at batch size one with a 4,096-token capacity. Results are medians of three timed calls after one warmup, excluding load and packing.
 
-### nano F16 (dev file)
+| Path | File | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) | Peak VRAM / GTT (MiB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| CPU `avx512-bf16` | nano F16 | 89.8 | 297.5 | 1,415.3 | 4,638.4 | — |
+| CPU `avx512-w8a16` | nano Q8 | 83.0 | 283.2 | 1,385.0 | 3,044.5 | — |
+| CPU `avx512-bf16` | mini F16 | 249.6 | 930.9 | 4,166.7 | 11,030.8 | — |
+| CPU `avx512-w8a16` | mini Q8 | 246.5 | 917.1 | 4,098.0 | 5,807.6 | — |
+| Radeon 8060S Vulkan | nano F16 | 61.0 | 142.9 | 469.6 | 819.4 | 4,532.4 / 188.9 |
+| Radeon 8060S Vulkan | nano Q8 | 34.9 | 96.4 | 413.7 | 643.5 | 3,045.3 / 131.8 |
+| Radeon 8060S Vulkan | nano Q6 | 34.0 | 96.0 | 431.1 | 991.8 | 2,783.8 / 130.4 |
+| Radeon 8060S Vulkan | mini F16 | 167.4 | 405.7 | 1,513.6 | 3,835.8 | 8,812.8 / 210.4 |
+| Radeon 8060S Vulkan | mini Q8 | 97.7 | 293.7 | 1,273.2 | 728.0 | 5,890.3 / 151.5 |
 
-| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1 | 154.6 → 90.9 (1.70×) | 555.7 → 307.8 (1.81×) | 2,328.3 → 1,621.3 (1.44×) | 7,641.3 → 7,699.2 |
-| 16 | 4 | 133.6 → 70.0 (1.91×) | 552.3 → 307.4 (1.80×) | 2,313.1 → 1,607.4 (1.44×) | — |
-| 16 | 16 | 128.7 → 64.4 (2.00×) | 536.0 → 306.5 (1.75×) | 2,300.3 → 1,467.1 (1.57×) | — |
-| 32 | 1 | 157.9 → 94.9 (1.66×) | 544.3 → 292.2 (1.86×) | 2,374.9 → 1,372.8 (1.73×) | 7,692.0 → 7,702.9 |
-| 32 | 4 | 132.0 → 73.3 (1.80×) | 543.5 → 293.1 (1.85×) | 2,374.7 → 1,432.2 (1.66×) | — |
-| 32 | 16 | 131.3 → 61.5 (2.14×) | 539.4 → 301.9 (1.79×) | 2,452.0 → 1,384.7 (1.77×) | — |
-
-### nano Q8 tier 1 (dev file)
-
-| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1 | 180.1 → 82.8 (2.17×) | 699.7 → 293.7 (2.38×) | 3,441.8 → 1,427.5 (2.41×) | 4,090.5 → 4,065.7 |
-| 16 | 4 | 165.1 → 65.1 (2.53×) | 700.4 → 290.0 (2.42×) | 3,429.2 → 1,425.8 (2.41×) | — |
-| 16 | 16 | 185.6 → 63.2 (2.94×) | 700.0 → 289.9 (2.41×) | 3,432.6 → 1,425.0 (2.41×) | — |
-| 32 | 1 | 186.5 → 86.7 (2.15×) | 687.8 → 285.2 (2.41×) | 3,130.1 → 1,383.4 (2.26×) | 4,068.7 → 4,081.2 |
-| 32 | 4 | 164.7 → 64.3 (2.56×) | 688.0 → 285.6 (2.41×) | 3,140.2 → 1,385.6 (2.27×) | — |
-| 32 | 16 | 178.4 → 62.4 (2.86×) | 687.5 → 286.7 (2.40×) | 3,140.8 → 1,424.5 (2.20×) | — |
-
-### mini F16 (dev file)
-
-| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1 | 550.3 → 256.2 (2.15×) | 2,109.6 → 969.5 (2.18×) | 8,887.3 → 4,224.0 (2.10×) | 12,552.6 → 12,631.7 |
-| 16 | 4 | 531.4 → 228.8 (2.32×) | 2,097.7 → 958.0 (2.19×) | 9,038.3 → 4,207.6 (2.15×) | — |
-| 16 | 16 | 524.6 → 227.9 (2.30×) | 2,086.5 → 938.0 (2.22×) | 9,020.5 → 4,224.4 (2.14×) | — |
-| 32 | 1 | 520.0 → 255.7 (2.03×) | 2,002.1 → 914.0 (2.19×) | 8,389.0 → 4,063.2 (2.06×) | 12,624.6 → 12,637.6 |
-| 32 | 4 | 485.6 → 215.8 (2.25×) | 2,001.7 → 919.6 (2.18×) | 8,362.5 → 4,053.9 (2.06×) | — |
-| 32 | 16 | 499.7 → 215.4 (2.32×) | 1,996.0 → 929.5 (2.15×) | 8,361.7 → 4,057.3 (2.06×) | — |
-
-### mini Q8 tier 1 (dev file)
-
-| Threads | Batch | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
-| ---: | ---: | ---: | ---: | ---: | ---: |
-| 16 | 1 | 659.5 → 248.0 (2.66×) | 2,676.3 → 964.3 (2.78×) | 11,886.4 → 4,174.9 (2.85×) | 7,731.9 → 7,773.5 |
-| 16 | 4 | 655.2 → 226.9 (2.89×) | 2,673.1 → 959.6 (2.79×) | 11,908.3 → 4,169.1 (2.86×) | — |
-| 16 | 16 | 709.5 → 229.7 (3.09×) | 2,665.5 → 938.1 (2.84×) | 11,888.3 → 4,164.9 (2.85×) | — |
-| 32 | 1 | 695.0 → 267.4 (2.60×) | 2,641.9 → 989.4 (2.67×) | 11,064.3 → 4,227.7 (2.62×) | 7,754.1 → 7,773.5 |
-| 32 | 4 | 675.3 → 229.7 (2.94×) | 2,627.6 → 992.3 (2.65×) | 11,101.6 → 4,180.7 (2.66×) | — |
-| 32 | 16 | 678.7 → 234.4 (2.90×) | 2,602.8 → 958.9 (2.71×) | 11,109.5 → 4,068.2 (2.73×) | — |
+Peak RSS includes model loading and packing. The VRAM and GTT columns show the separate maxima of system-wide amdgpu counters sampled every 50 ms over the same run. On this APU both pools use shared memory. The maxima can occur at different times.
 
 ## Vulkan activation precision
 
+Edge requests FP32 accumulation for all Vulkan matrix products and Flash Attention. The integer dot override controls activation precision independently.
+
 The pinned ggml Vulkan backend can select a Q8_0 × Q8_1 kernel on AMD RDNA3 and RDNA4 through KHR cooperative matrices even with integer dot products disabled. Edge also sets the activation operand's minimum precision to FP16 on quantized matrix multiplies. `BASAL_EDGE_VULKAN_INTEGER_DOT=1` restores the backend's choice when the ggml disable variable is absent.
 
+<!-- H100 Vulkan results are being re-measured with FP32 accumulation. -->
+
 On one H100 with `GGML_VK_DISABLE_COOPMAT2=1`, the device log confirmed `KHR_coopmat`. Both default and override runs produced identical hidden states and probabilities on the same 500 public decisions for each original tier 1 file. Nano agreed with FP32 on 496/500 decisions (454/454 high margin, mean probability error 0.00745). Mini agreed on 499/500 (444/444 high margin, 0.00496). The H100 exercises the KHR path. The RDNA-specific kernels still need testing on AMD hardware.
+
+For the subsequent RADV run with FP32 accumulation, see the [Radeon 8060S results](#hp-z2-mini-g1a).
 
 ## CUDA prefill
 
@@ -212,7 +193,7 @@ Short requests benefited from packing. Each pass below sent 88 single-decision r
 | mini tier 1 | 52.27 / 44.40 | 57.75 / 61.69 |
 | mini tier 2 | 52.17 / 52.01 | 57.67 / 61.43 |
 
-The second workload used four host cores and the public `LocalLLaMA/typed-decisions` test split at revision `1d1b0308`. Each pass sent the same 400 requests in seed-0 order after warmup. Each request contained five decisions, for 2,000 decisions and 691,110 input tokens. No pair fit one 256-token tile. The last column gives the highest device memory sample across both client counts for the default or table-offload run.
+The second workload used four host cores and public prompts. Each pass sent the same 400 requests in seed-0 order after warmup. Each request contained five decisions, for 2,000 decisions and 691,110 input tokens. No pair fit one 256-token tile. The last column gives the highest device memory sample across both client counts for the default or table-offload run.
 
 | Model | Alone | Default | Wider experiment | Table offload | Peak MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |

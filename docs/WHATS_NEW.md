@@ -21,17 +21,19 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   when every transformer matrix (excluding host-mapped token, PLE, and head tables) is F16 or BF16, and selects
   `amx-w8a16` automatically for `Q8_0 + F16` files (`basal-omni-2.0-nano-edge-Q8.gguf` and
   `basal-omni-2.0-mini-edge-Q8.gguf`, offering a lower-memory server option without activation quantization loss). On
-  AVX2 laptops and non-AMX CPUs, `auto` selects **`avx2-w8a16`** automatically for `Q8_0 + F16` files — recommend
+  AMD Zen 4 and Zen 5 with AVX-512 BF16, `auto` selects `avx512-bf16` for F16 / BF16 and `avx512-w8a16` for Q8.
+  We measured both on the Zen 5 Ryzen AI Max+ PRO 395. Intel dispatch stays unchanged.
+  On other AVX2 CPUs, `auto` selects **`avx2-w8a16`** for `Q8_0 + F16` files. We recommend
   `basal-omni-2.0-nano-edge-Q8.gguf` (~3 GB RAM, full quality), with `basal-omni-2.0-nano-edge-F16.gguf` (`avx2-f16`,
   packing F16 prefill weights into 16-output tiles with fp32 accumulation, keeping prompts under 32 tokens and readout
   layers on `ggml`, and refusing non-F16 prefill weights at load) as the exact alternative. Keep the `Q6` / `Q5`
   K-quant files (`basal-omni-2.0-nano-edge-Q6.gguf`, `basal-omni-2.0-mini-edge-Q5.gguf`) on GPU and Metal backends
-  because ggml's generic CPU kernels quantize activations for K-quant matmuls. `amx-w8a16`, `avx2-w8a16`, `avx2-f16`,
-  `amx-bf16`, and `ggml` remain explicitly selectable.
-- **Vulkan activation precision and GPU compressed table uploads**: the Vulkan backend keeps FP16 / FP32 activations by
-  default (disabling integer-dot `Q8_1` activation quantization) so quantized tiers preserve parity across both
-  cooperative-matrix and non-cooperative-matrix Vulkan GPUs. On CUDA, host-resident PLE and token rows upload
-  compressed and decode on the device.
+  because ggml's generic CPU kernels quantize activations for K-quant matmuls. All prefill kernels remain explicitly
+  selectable on compatible CPUs.
+- **Vulkan** requests FP32 accumulation for matrix products and Flash Attention on all devices and keeps FP16 / FP32
+  activations by default. On Linux with RADV, the Radeon 8060S (Strix Halo) path uses tuned matrix tiles, reads
+  inputs from shared memory and packs compatible prompts after a startup check.
+- **CUDA** uploads compressed PLE and token rows and decodes them on the device.
 - **GPU memory planning (`--edge-gpu-mb N`)**: on GPU backends, start-up checks transformer weights, the graph arena
   at the largest supported prompt within capacity, and a driver reserve (`896 MiB` on CUDA, `384 MiB` otherwise)
   against the smaller of reported free VRAM and `--edge-gpu-mb` (`0` = uncapped), and refuses to start when the plan
@@ -43,7 +45,7 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
 - **Benchmarking (`basal-bench`)**: accepts `edge@<file.gguf>` (or `--modes edge --gguf <file.gguf>`) alongside other
   modes, honoring `BASAL_EDGE_DEVICE` and `BASAL_EDGE_THREADS`.
 - **6–8 GB NVIDIA path selection (H100 under a 6 GiB cap, plus RTX 5080 and RTX 3090 preflight)**: with compressed
-  PLE / token uploads on matched 400×5 public `typed-decisions` HTTP traffic (4 / 16 clients, NVIDIA H100 80 GB capped
+  PLE / token uploads on matched 400×5 public HTTP traffic (4 / 16 clients, NVIDIA H100 80 GB capped
   to 6 GiB), `nano` is fastest on PyTorch `--mode fast-nocompile --table-offload auto` (`146.7 / 161.0 dec/s`, exact
   BF16, peak `~6.06 GiB`) when the card is free, while edge `basal-omni-2.0-nano-edge-Q8.gguf` (`124.3 / 127.0 dec/s`)
   and `basal-omni-2.0-nano-edge-Q6.gguf` (`128.7 / 131.6 dec/s`, peak `3,019 MiB` at 4,352 tok) use half the memory
@@ -57,6 +59,7 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   RTX 3090 (`nano-edge-Q8` `56.4 / 56.3 dec/s`, `nano-edge-Q6` `57.6 / 57.4 dec/s`, `mini-edge-Q5` `22.9 / 22.9 dec/s`,
   `mini-edge-Q8` `22.4 / 22.6 dec/s`); the all-arch CUDA CI wheel also passed `11/11` engine tests on RTX 3090 with
   `176/176` rows bit-for-bit identical vs preflight. A physical 6 GB or 8 GB card run is still pending.
+  <!-- H100 Vulkan results are being re-measured with FP32 accumulation. -->
 - **Host-resident tables in PyTorch (`--table-offload off|on|auto`)**: keeps Gemma 4's PLE table, token embeddings,
   and tied output head in pinned host memory (`HostRows`, `HostCodeHead`), copying only each prompt's token rows and
   requested option-code rows to the GPU, and drops unused vision/audio towers in text-only eager mode. `auto` enables
