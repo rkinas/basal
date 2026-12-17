@@ -32,7 +32,9 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   selectable on compatible CPUs.
 - **Vulkan** requests FP32 accumulation for matrix products and Flash Attention on all devices and keeps FP16 / FP32
   activations by default. On Linux with RADV, the Radeon 8060S (Strix Halo) path uses tuned matrix tiles, reads
-  inputs from shared memory and packs compatible prompts after a startup check.
+  inputs from shared memory and packs compatible prompts after a startup check. In [RunPod tests on an NVIDIA
+  H100](../native/edge/BENCHMARKS.md#vulkan-on-nvidia-h100), all six files passed the release accuracy checks
+  with the final Linux wheel.
 - **CUDA** uploads compressed PLE and token rows and decodes them on the device.
 - **GPU memory planning (`--edge-gpu-mb N`)**: on GPU backends, start-up checks transformer weights, the graph arena
   at the largest supported prompt within capacity, and a driver reserve (`896 MiB` on CUDA, `384 MiB` otherwise)
@@ -51,15 +53,14 @@ Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7
   and `basal-omni-2.0-nano-edge-Q6.gguf` (`128.7 / 131.6 dec/s`, peak `3,019 MiB` at 4,352 tok) use half the memory
   when the card is shared or under 6 GB; `mini` is fastest with most headroom on edge
   `basal-omni-2.0-mini-edge-Q5.gguf` (`62.0 / 62.8 dec/s`, `6.46 GiB` disk with host-resident `Q6_K` PLE, `3.78 GiB`
-  GPU blocks, peak `5,361 MiB` CUDA / `4,912 MiB` Vulkan; `basal-omni-2.0-mini-edge-Q8.gguf` `62.5 / 63.3 dec/s`,
-  `7.30 GiB` disk with `Q6_K` PLE, `4.47 GiB` GPU blocks, peak `6,063 MiB` CUDA / `5,615 MiB` Vulkan), nearly 2× faster
+  GPU blocks, CUDA peak `5,361 MiB`) and `basal-omni-2.0-mini-edge-Q8.gguf` (`62.5 / 63.3 dec/s`,
+  `7.30 GiB` disk with `Q6_K` PLE, `4.47 GiB` GPU blocks, CUDA peak `6,063 MiB`), nearly 2× faster
   than PyTorch `--mode int8 --table-offload auto` W8A16 (`32.3 / 32.3 dec/s`, `5,831 MiB`). On consumer NVIDIA cards
   (tested on RunPod, preflight CUDA builds, 16/16 HTTP trials, 0 errors): RTX 5080 (`nano-edge-Q8` `96.4 / 98.0 dec/s`,
   `nano-edge-Q6` `99.0 / 100.7 dec/s`, `mini-edge-Q5` `35.5 / 35.8 dec/s`, `mini-edge-Q8` `34.5 / 34.7 dec/s`) and
   RTX 3090 (`nano-edge-Q8` `56.4 / 56.3 dec/s`, `nano-edge-Q6` `57.6 / 57.4 dec/s`, `mini-edge-Q5` `22.9 / 22.9 dec/s`,
   `mini-edge-Q8` `22.4 / 22.6 dec/s`); the all-arch CUDA CI wheel also passed `11/11` engine tests on RTX 3090 with
   `176/176` rows bit-for-bit identical vs preflight. A physical 6 GB or 8 GB card run is still pending.
-  <!-- H100 Vulkan results are being re-measured with FP32 accumulation. -->
 - **Host-resident tables in PyTorch (`--table-offload off|on|auto`)**: keeps Gemma 4's PLE table, token embeddings,
   and tied output head in pinned host memory (`HostRows`, `HostCodeHead`), copying only each prompt's token rows and
   requested option-code rows to the GPU, and drops unused vision/audio towers in text-only eager mode. `auto` enables

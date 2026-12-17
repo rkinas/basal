@@ -12,10 +12,11 @@ Release GGUF filenames: `basal-omni-2.0-nano-edge-{F16,Q8,Q6}.gguf` and `basal-o
 ## Native edge serving (`--mode edge`)
 
 `basal-engine[edge]` installs the matching `basal-edge` native wheel for supported 3.0.7 platforms: Linux `x86_64` and
-`aarch64` with glibc 2.28+ (`manylinux_2_28`: RHEL 8+, Debian 11+, Ubuntu 20.04+; CPU + Vulkan), Apple Silicon macOS
+`aarch64` with glibc 2.28+ (`manylinux_2_28`, RHEL 8+, Debian 11+, Ubuntu 20.04+), Apple Silicon macOS
 (Built for macOS 14 or later on Apple Silicon. The CPU path is tested on macOS 14 (in a virtual machine) and on macOS
 15; Metal is tested on macOS 15. No Intel Mac support in 3.0.7.), and Windows `x64` (MSVC build; CPU + Vulkan). On Linux
-`x86_64`, `basal-edge-cuda` adds the CUDA 12 backend beside the base library.
+`x86_64`, the base wheel includes CPU and Vulkan backends and `basal-edge-cuda` adds CUDA 12. The Linux `aarch64`
+wheel is CPU-only.
 The runtime computes exact two-way global attention (up to 4,096 tokens, causal above up to 8,192), runs one forward
 per decision with no KV cache across calls, evaluates only the readout row after the last KV-producing layer, and
 keeps token, per-layer embedding (PLE), and head tables memory-mapped on the host.
@@ -113,16 +114,21 @@ activations by default) were built with a 460-prompt two-way importance matrix (
 | `basal-omni-2.0-mini-edge-Q8.gguf` *(tier 1)* | `7.30 / 4.47 GiB` | `Q8_0`, PLE `Q6_K`, `attn_{q,k,v,o}` `F16` | `99.56%` / **100.00%** / `0.00576` | `99.46%` / **100.00%** / `0.00475` |
 | `basal-omni-2.0-mini-edge-Q5.gguf` *(tier 2)* | `6.46 / 3.78 GiB` | `Q8_0`, PLE `Q6_K`, `tok` `Q6_K`, `blk.0..23` `attn_{q,k,v,o}` `F16`, `blk.24..41` FFN `Q5_K` | `99.51%` / **100.00%** / `0.00621` | `99.51%` / **100.00%** / `0.00524` |
 
-<!-- H100 Vulkan results are being re-measured with FP32 accumulation. -->
-On the native runtime (all 2,052 public decisions vs FP32; NVIDIA H100 80 GB for CUDA cuBLAS and Vulkan with FP16/FP32
-activations, Intel Xeon Platinum 8460Y+ for CPU `amx-w8a16`), all four tiers stay under `2×` BF16 mean `|dp|` with
-`100.00%` high-margin agreement and gold accuracy inside the paired 95% CI: `nano-edge-Q8` `0.00781` CUDA (`1.78×`),
-`0.00723` Vulkan (`1.64×`), `1.66×` AMX W8A16; `nano-edge-Q6` `0.00854` CUDA (`1.94×`, `1,890/1,890`, gold `+0.00 pt`
-`[-0.35, +0.35]`, peak `3,019 MiB`), `0.00797` Vulkan (`1.81×`, peak `2,585 MiB`); `mini-edge-Q8` `0.00505` CUDA (`1.65×`,
-`1,883/1,883`, gold `-0.15 pt` `[-0.44, +0.15]`, peak `6,063 MiB`), `0.00491` Vulkan (`1.60×`, gold `-0.20 pt`
-`[-0.50, +0.10]`, peak `5,615 MiB`), `0.00497` AMX W8A16 (`1.62×`, gold `-0.24 pt` `[-0.58, +0.05]`); `mini-edge-Q5`
-`0.00571` CUDA (`1.86×`, `1,883/1,883`, gold `-0.10 pt` `[-0.39, +0.15]`, peak `5,361 MiB`), `0.00539` Vulkan (`1.76×`,
-`1,883/1,883`, gold `-0.05 pt` `[-0.34, +0.20]`, peak `4,912 MiB`).
+On the NVIDIA H100 80 GB, all four quantized files passed the native CUDA cuBLAS and Vulkan checks against FP32
+on 2,052 public decisions. Each matched every high-margin answer, stayed below twice the BF16 mean probability
+error and had a paired 95% confidence interval for the change in gold accuracy that included zero.
+The [Vulkan measurements](../native/edge/BENCHMARKS.md#vulkan-on-nvidia-h100) used the final Linux wheel on
+RunPod with FP32 accumulation and integer dot products off.
+
+| File | CUDA mean `\|dp\|` (× BF16) | Vulkan mean `\|dp\|` (× BF16) | CUDA gold change in pp [95% CI] | Vulkan gold change in pp [95% CI] | CUDA peak VRAM |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `nano-edge-Q8` | 0.00781 (1.78×) | 0.00704 (1.60×) | +0.00 [-0.38, +0.35] | +0.00 [-0.29, +0.29] | 3,279 MiB |
+| `nano-edge-Q6` | 0.00854 (1.94×) | 0.00789 (1.79×) | +0.00 [-0.35, +0.35] | -0.05 [-0.35, +0.25] | 3,019 MiB |
+| `mini-edge-Q8` | 0.00505 (1.65×) | 0.00477 (1.55×) | -0.15 [-0.44, +0.15] | -0.20 [-0.49, +0.10] | 6,063 MiB |
+| `mini-edge-Q5` | 0.00571 (1.86×) | 0.00525 (1.71×) | -0.10 [-0.39, +0.15] | +0.00 [-0.29, +0.25] | 5,361 MiB |
+
+On the Intel Xeon Platinum 8460Y+, CPU `amx-w8a16` measured `1.66×` the BF16 error for `nano` Q8 and `1.62×` for
+`mini` Q8 (mean `|dp|` `0.00497`, gold change `-0.24 pt`, 95% CI `[-0.58, +0.05]`).
 
 **Two-way vs one-way gain:** reading these models two-way adds **+3.0 percentage points** on the 2,045-decision public
 gold set (NVIDIA H100 80 GB, FP32: `nano` `+3.08 pt` `[+1.42, +4.71]`, `mini` `+2.98 pt` `[+1.30, +4.82]`; one-way
@@ -138,8 +144,8 @@ quantized files; full breakdown in [EDGE.md](EDGE.md#two-way-vs-one-way-gain)).
   (for example, original `mini` tier 2 on Xeon Platinum 8460Y+ default ggml reached `2.63×` BF16 mean `|dp|` with a
   high-margin miss). On x86_64 CPUs, use `basal-omni-2.0-nano-edge-Q8.gguf` / `basal-omni-2.0-mini-edge-Q8.gguf`
   (automatic W8A16 on Linux AMX, Linux AMD AVX-512 BF16 and AVX2) or `F16` files. Keep `Q6` / `Q5` files on GPU / Metal.
-- **ARM (`aarch64`) CPUs:** W8A16 kernels are x86_64 only. `-edge-F16`
-  is exact there, and the quantized files are not yet checked on ARM CPUs (Raspberry Pi run pending).
+- **Raspberry Pi 5 (`aarch64`)** ran `nano` Q6 and Q8 in about 3.7 seconds per 256-token decision on four cores
+  with a pre-release ARM wheel. Neither met the release accuracy rule. We observed no throttling.
 - **macOS:** Built for macOS 14 or later on Apple Silicon. The CPU path is tested on macOS 14 (in a virtual machine)
   and on macOS 15; Metal is tested on macOS 15. Intel Macs are not supported in 3.0.7.
 - **Windows:** the Windows wheel is built with MSVC covering AVX2, AVX-VNNI (laptops), and AVX-512 on CPU, with no AMX

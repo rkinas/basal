@@ -128,11 +128,22 @@ Edge requests FP32 accumulation for all Vulkan matrix products and Flash Attenti
 
 The pinned ggml Vulkan backend can select a Q8_0 × Q8_1 kernel on AMD RDNA3 and RDNA4 through KHR cooperative matrices even with integer dot products disabled. Edge also sets the activation operand's minimum precision to FP16 on quantized matrix multiplies. `BASAL_EDGE_VULKAN_INTEGER_DOT=1` restores the backend's choice when the ggml disable variable is absent.
 
-<!-- H100 Vulkan results are being re-measured with FP32 accumulation. -->
+In a separate H100 test, `GGML_VK_DISABLE_COOPMAT2=1` selected `KHR_coopmat`. With the original tier 1 files, the default and override produced identical hidden states and probabilities. For AMD measurements with RADV, see the [Radeon 8060S results](#hp-z2-mini-g1a).
 
-On one H100 with `GGML_VK_DISABLE_COOPMAT2=1`, the device log confirmed `KHR_coopmat`. Both default and override runs produced identical hidden states and probabilities on the same 500 public decisions for each original tier 1 file. Nano agreed with FP32 on 496/500 decisions (454/454 high margin, mean probability error 0.00745). Mini agreed on 499/500 (444/444 high margin, 0.00496). The H100 exercises the KHR path. The RDNA-specific kernels still need testing on AMD hardware.
+## Vulkan on NVIDIA H100
 
-For the subsequent RADV run with FP32 accumulation, see the [Radeon 8060S results](#hp-z2-mini-g1a).
+We tested the final Linux x86_64 wheel on an NVIDIA H100 80 GB HBM3 on RunPod with driver 595.112.07 and Vulkan 1.4.329 (EGL ICD). We used one host thread, the default integer dot policy (off) and FP32 accumulation. All six files passed the release rule on the 2,052 public decisions against FP32. Every high-margin answer matched.
+
+The latency columns show median milliseconds for one two-way prompt over five timed calls after two warmups. The GPU budget is the configured `--edge-gpu-mb` limit. Peak RSS measures host memory. These runs did not record peak VRAM.
+
+| File | Same top | Mean probability error | GPU budget (MiB) | 256 tokens | 1,024 tokens | 4,096 tokens | Peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| nano F16 | 2050/2052 | 0.00030 | 6,144 | 13.5 | 29.2 | 218.1 | 366.3 |
+| nano Q8 | 2041/2052 | 0.00704 | 6,144 | 13.0 | 27.7 | 176.3 | 250.0 |
+| nano Q6 | 2040/2052 | 0.00789 | 6,144 | 13.0 | 26.1 | 186.4 | 251.1 |
+| mini F16 | 2052/2052 | 0.00020 | 12,288 | 24.5 | 67.5 | 415.5 | 340.0 |
+| mini Q8 | 2040/2052 | 0.00477 | 8,192 | 21.9 | 81.3 | 400.2 | 277.8 |
+| mini Q5 | 2043/2052 | 0.00525 | 6,144 | 21.9 | 80.5 | 377.7 | 277.8 |
 
 ## CUDA prefill
 

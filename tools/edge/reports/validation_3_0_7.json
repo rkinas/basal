@@ -202,54 +202,54 @@
       "vulkan_nointdot": {
         "n": 2052,
         "n_margin": 1890,
-        "mean_dp": 0.001557,
-        "bf16_ratio": 0.35,
-        "p99_dp": 0.01222,
-        "max_dp": 0.034556,
-        "same_top_all": 0.997076,
-        "same_top_all_count": "2046/2052",
+        "mean_dp": 0.0003,
+        "bf16_ratio": 0.07,
+        "p99_dp": 0.0026,
+        "max_dp": 0.012392,
+        "same_top_all": 0.999025,
+        "same_top_all_count": "2050/2052",
         "same_top_margin": 1.0,
         "same_top_margin_count": "1890/1890",
-        "hidden_cos_mean": 0.999995,
-        "hidden_cos_min": 0.999551,
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.99997,
         "acc_ref": 0.661125,
-        "acc_cand": 0.659658,
-        "acc_delta_pt": -0.147,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
         "acc_ci95_pt": [
-          -0.344,
+          -0.149,
           0.0
         ],
-        "backend": "Vulkan0 weights=3580MiB arena=473MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
-        "model_field": "nano-f16.gguf",
-        "elapsed_s": 31.17,
+        "backend": "Vulkan0 weights=3580MiB arena=473MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-nano-edge-F16.gguf",
+        "elapsed_s": 43.67,
         "status": "measured",
-        "source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/nano-f16-vulkan/check-2052.json",
-        "job": "67539137",
+        "source_file": "h100-vulkan-final/out/nano-f16-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
         "speed": {
           "threads": 1,
-          "backend": "Vulkan0 weights=3580MiB arena=450MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "backend": "Vulkan0 weights=3580MiB arena=450MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
           "lengths": {
             "256": {
-              "median_ms": 10.379,
-              "peak_rss_mib": 237.3
+              "median_ms": 13.547,
+              "peak_rss_mib": 177.7
             },
             "1024": {
-              "median_ms": 23.066,
-              "peak_rss_mib": 361.2
+              "median_ms": 29.204,
+              "peak_rss_mib": 216.2
             },
             "4096": {
-              "median_ms": 125.431,
-              "peak_rss_mib": 816.5
+              "median_ms": 218.063,
+              "peak_rss_mib": 366.3
             }
           }
         },
         "speed_source_files": [
-          "edge307/runtime/pkg/gaps-f98c9b7af337/validation/nano-f16-vulkan/speed.jsonl"
+          "h100-vulkan-final/out/nano-f16.bench.jsonl"
         ],
-        "speed_job": "67539137",
-        "peak_vram_mib": 4410,
-        "vram_source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/nano-f16-vulkan/vram",
-        "same_top_all_matched": 2046,
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2050,
         "same_top_margin_matched": 1890,
         "pass_margin_100": true,
         "pass_dp_le_2x_bf16": true,
@@ -662,63 +662,63 @@
       "vulkan_nointdot": {
         "n": 2052,
         "n_margin": 1890,
-        "mean_dp": 0.007234,
-        "bf16_ratio": 1.64,
-        "p99_dp": 0.054791,
-        "max_dp": 0.087082,
-        "same_top_all": 0.993177,
-        "same_top_all_count": "2038/2052",
+        "mean_dp": 0.007036,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.049761,
+        "max_dp": 0.086249,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
         "same_top_margin": 1.0,
         "same_top_margin_count": "1890/1890",
-        "hidden_cos_mean": 0.999791,
-        "hidden_cos_min": 0.995069,
+        "hidden_cos_mean": 0.999797,
+        "hidden_cos_min": 0.995339,
         "acc_ref": 0.661125,
-        "acc_cand": 0.660636,
-        "acc_delta_pt": -0.049,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
         "acc_ci95_pt": [
-          -0.394,
+          -0.294,
           0.295
         ],
-        "backend": "Vulkan0 weights=2045MiB arena=442MiB reserve=384MiB blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
-        "model_field": "nano-tier1.gguf",
-        "elapsed_s": 35.99,
+        "backend": "Vulkan0 weights=2045MiB arena=414MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q8.gguf",
+        "elapsed_s": 48.42,
         "vs_bf16": {
-          "source_file": "edge307/quality/vulkan/out/nano-tier1-nointdot-vs-bf16.json",
-          "mean_dp": 0.008434,
-          "same_top_all": 0.993177,
+          "source_file": "h100-vulkan-final/out/nano-tier1-vs-bf16.json",
+          "mean_dp": 0.008188,
+          "same_top_all": 0.993665,
           "same_top_margin": 1.0,
-          "acc_delta_pt": 0.049,
+          "acc_delta_pt": 0.098,
           "acc_ci95_pt": [
-            -0.293,
-            0.384
+            -0.2,
+            0.437
           ]
         },
         "status": "measured",
-        "source_file": "edge307/quality/vulkan/out/nano-tier1-nointdot-vs-fp32.json",
-        "job": "67539071",
+        "source_file": "h100-vulkan-final/out/nano-tier1-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
         "speed": {
           "threads": 1,
-          "backend": "Vulkan0 weights=2045MiB arena=420MiB reserve=384MiB blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "backend": "Vulkan0 weights=2045MiB arena=393MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
           "lengths": {
             "256": {
-              "median_ms": 12.636,
-              "peak_rss_mib": 368.6
+              "median_ms": 12.977,
+              "peak_rss_mib": 144.8
             },
             "1024": {
-              "median_ms": 50.527,
-              "peak_rss_mib": 498.1
+              "median_ms": 27.66,
+              "peak_rss_mib": 162.3
             },
             "4096": {
-              "median_ms": 230.516,
-              "peak_rss_mib": 910.6
+              "median_ms": 176.337,
+              "peak_rss_mib": 250.0
             }
           }
         },
         "speed_source_files": [
-          "edge307/quality/vulkan/out/nano-tier1-nointdot.bench.jsonl"
+          "h100-vulkan-final/out/nano-tier1.bench.jsonl"
         ],
-        "speed_job": "67539071",
-        "same_top_all_matched": 2038,
+        "speed_job": "RunPod H100 (final wheel)",
+        "same_top_all_matched": 2041,
         "same_top_margin_matched": 1890,
         "pass_margin_100": true,
         "pass_dp_le_2x_bf16": true,
@@ -1272,62 +1272,62 @@
       "vulkan_nointdot": {
         "n": 2052,
         "n_margin": 1890,
-        "mean_dp": 0.007966,
-        "bf16_ratio": 1.81,
-        "p99_dp": 0.052364,
-        "max_dp": 0.104128,
+        "mean_dp": 0.007888,
+        "bf16_ratio": 1.79,
+        "p99_dp": 0.052619,
+        "max_dp": 0.103741,
         "same_top_all": 0.994152,
         "same_top_all_count": "2040/2052",
         "same_top_margin": 1.0,
         "same_top_margin_count": "1890/1890",
-        "hidden_cos_mean": 0.999701,
-        "hidden_cos_min": 0.994788,
+        "hidden_cos_mean": 0.999703,
+        "hidden_cos_min": 0.993406,
         "acc_ref": 0.661125,
-        "acc_cand": 0.659658,
-        "acc_delta_pt": -0.147,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
         "acc_ci95_pt": [
-          -0.452,
-          0.15
+          -0.348,
+          0.248
         ],
-        "backend": "Vulkan0 weights=1784MiB arena=442MiB reserve=384MiB blocks=q8_0 mmap token=q6_K ple=iq4_xs",
-        "model_field": "nano-tier2-recut.gguf",
-        "elapsed_s": 37.25,
+        "backend": "Vulkan0 weights=1784MiB arena=412MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q6.gguf",
+        "elapsed_s": 41.27,
         "vs_bf16": {
-          "source_file": "edge307/quality/vulkan/out/nano-tier2-nointdot-vs-bf16.json",
-          "mean_dp": 0.009092,
-          "same_top_all": 0.995127,
+          "source_file": "h100-vulkan-final/out/nano-tier2-vs-bf16.json",
+          "mean_dp": 0.008995,
+          "same_top_all": 0.994152,
           "same_top_margin": 1.0,
-          "acc_delta_pt": -0.049,
+          "acc_delta_pt": 0.049,
           "acc_ci95_pt": [
-            -0.344,
-            0.245
+            -0.248,
+            0.351
           ]
         },
         "status": "measured",
-        "source_file": "edge307/quality/vulkan/out/nano-tier2-nointdot-vs-fp32.json",
-        "job": "67539072",
+        "source_file": "h100-vulkan-final/out/nano-tier2-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
         "speed": {
           "threads": 1,
-          "backend": "Vulkan0 weights=1784MiB arena=420MiB reserve=384MiB blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "backend": "Vulkan0 weights=1784MiB arena=391MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
           "lengths": {
             "256": {
-              "median_ms": 12.904,
-              "peak_rss_mib": 368.9
+              "median_ms": 12.976,
+              "peak_rss_mib": 146.3
             },
             "1024": {
-              "median_ms": 51.664,
-              "peak_rss_mib": 499.4
+              "median_ms": 26.139,
+              "peak_rss_mib": 162.1
             },
             "4096": {
-              "median_ms": 227.79,
-              "peak_rss_mib": 898.8
+              "median_ms": 186.432,
+              "peak_rss_mib": 251.1
             }
           }
         },
         "speed_source_files": [
-          "edge307/quality/vulkan/out/nano-tier2-nointdot.bench.jsonl"
+          "h100-vulkan-final/out/nano-tier2.bench.jsonl"
         ],
-        "speed_job": "67539072",
+        "speed_job": "RunPod H100 (final wheel)",
         "same_top_all_matched": 2040,
         "same_top_margin_matched": 1890,
         "pass_margin_100": true,
@@ -1656,54 +1656,54 @@
       "vulkan_nointdot": {
         "n": 2052,
         "n_margin": 1883,
-        "mean_dp": 0.001196,
-        "bf16_ratio": 0.39,
-        "p99_dp": 0.009334,
-        "max_dp": 0.034666,
-        "same_top_all": 0.999025,
-        "same_top_all_count": "2050/2052",
+        "mean_dp": 0.000202,
+        "bf16_ratio": 0.07,
+        "p99_dp": 0.001758,
+        "max_dp": 0.005675,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
         "same_top_margin": 1.0,
         "same_top_margin_count": "1883/1883",
-        "hidden_cos_mean": 0.999989,
-        "hidden_cos_min": 0.999226,
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999978,
         "acc_ref": 0.723716,
-        "acc_cand": 0.724694,
-        "acc_delta_pt": 0.098,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
         "acc_ci95_pt": [
           0.0,
-          0.249
+          0.0
         ],
-        "backend": "Vulkan0 weights=7579MiB arena=601MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
-        "model_field": "mini-f16.gguf",
-        "elapsed_s": 44.79,
+        "backend": "Vulkan0 weights=7579MiB arena=601MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-mini-edge-F16.gguf",
+        "elapsed_s": 84.59,
         "status": "measured",
-        "source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-vulkan/check-2052.json",
-        "job": "67539137",
+        "source_file": "h100-vulkan-final/out/mini-f16-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
         "speed": {
           "threads": 1,
-          "backend": "Vulkan0 weights=7579MiB arena=572MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "backend": "Vulkan0 weights=7579MiB arena=572MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
           "lengths": {
             "256": {
-              "median_ms": 19.075,
-              "peak_rss_mib": 173.1
+              "median_ms": 24.483,
+              "peak_rss_mib": 131.7
             },
             "1024": {
-              "median_ms": 45.386,
-              "peak_rss_mib": 308.4
+              "median_ms": 67.524,
+              "peak_rss_mib": 157.2
             },
             "4096": {
-              "median_ms": 213.182,
-              "peak_rss_mib": 808.5
+              "median_ms": 415.501,
+              "peak_rss_mib": 340.0
             }
           }
         },
         "speed_source_files": [
-          "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-vulkan/speed.jsonl"
+          "h100-vulkan-final/out/mini-f16.bench.jsonl"
         ],
-        "speed_job": "67539137",
-        "peak_vram_mib": 8594,
-        "vram_source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-vulkan/vram",
-        "same_top_all_matched": 2050,
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2052,
         "same_top_margin_matched": 1883,
         "pass_margin_100": true,
         "pass_dp_le_2x_bf16": true,
@@ -2146,65 +2146,65 @@
       "vulkan_nointdot": {
         "n": 2052,
         "n_margin": 1883,
-        "mean_dp": 0.00491,
-        "bf16_ratio": 1.6,
-        "p99_dp": 0.040504,
-        "max_dp": 0.088349,
-        "same_top_all": 0.994639,
-        "same_top_all_count": "2041/2052",
+        "mean_dp": 0.004765,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.039539,
+        "max_dp": 0.089768,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
         "same_top_margin": 1.0,
         "same_top_margin_count": "1883/1883",
-        "hidden_cos_mean": 0.999657,
-        "hidden_cos_min": 0.988348,
+        "hidden_cos_mean": 0.999665,
+        "hidden_cos_min": 0.987948,
         "acc_ref": 0.723716,
         "acc_cand": 0.72176,
         "acc_delta_pt": -0.196,
         "acc_ci95_pt": [
-          -0.496,
+          -0.495,
           0.097
         ],
-        "backend": "Vulkan0 weights=4577MiB arena=622MiB reserve=384MiB blocks=f16 mmap token=q8_0 ple=q6_K",
-        "model_field": "mini-tier1-ple-q6k.gguf",
-        "elapsed_s": 68.33,
+        "backend": "Vulkan0 weights=4577MiB arena=589MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/q6_K blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q8.gguf",
+        "elapsed_s": 84.77,
         "vs_bf16": {
-          "source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-vk-vs-bf16.json",
-          "mean_dp": 0.00586,
-          "same_top_all": 0.995614,
+          "source_file": "h100-vulkan-final/out/mini-tier1-vs-bf16.json",
+          "mean_dp": 0.005772,
+          "same_top_all": 0.995127,
           "same_top_margin": 1.0,
           "acc_delta_pt": 0.0,
           "acc_ci95_pt": [
             -0.25,
-            0.287
+            0.248
           ]
         },
         "status": "measured",
-        "source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-vk-vs-fp32.json",
-        "job": "67539097",
+        "source_file": "h100-vulkan-final/out/mini-tier1-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
         "speed": {
           "threads": 1,
-          "backend": "Vulkan0 weights=4577MiB arena=592MiB reserve=384MiB blocks=f16 mmap token=q8_0 ple=q6_K",
+          "backend": "Vulkan0 weights=4577MiB arena=561MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/q6_K blocks=f16 mmap token=q8_0 ple=q6_K",
           "lengths": {
             "256": {
-              "median_ms": 24.58,
-              "peak_rss_mib": 388.8
+              "median_ms": 21.936,
+              "peak_rss_mib": 158.8
             },
             "1024": {
-              "median_ms": 87.214,
-              "peak_rss_mib": 531.1
+              "median_ms": 81.284,
+              "peak_rss_mib": 183.3
             },
             "4096": {
-              "median_ms": 371.708,
-              "peak_rss_mib": 993.2
+              "median_ms": 400.184,
+              "peak_rss_mib": 277.8
             }
           }
         },
         "speed_source_files": [
-          "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-vk.bench.jsonl"
+          "h100-vulkan-final/out/mini-tier1.bench.jsonl"
         ],
-        "speed_job": "67539097",
-        "peak_vram_mib": 5615,
-        "vram_source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-vk.vram_peak",
-        "same_top_all_matched": 2041,
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2040,
         "same_top_margin_matched": 1883,
         "pass_margin_100": true,
         "pass_dp_le_2x_bf16": true,
@@ -2770,65 +2770,65 @@
       "vulkan_nointdot": {
         "n": 2052,
         "n_margin": 1883,
-        "mean_dp": 0.005391,
-        "bf16_ratio": 1.76,
-        "p99_dp": 0.038643,
-        "max_dp": 0.093868,
-        "same_top_all": 0.996101,
-        "same_top_all_count": "2044/2052",
+        "mean_dp": 0.005247,
+        "bf16_ratio": 1.71,
+        "p99_dp": 0.037941,
+        "max_dp": 0.092951,
+        "same_top_all": 0.995614,
+        "same_top_all_count": "2043/2052",
         "same_top_margin": 1.0,
         "same_top_margin_count": "1883/1883",
-        "hidden_cos_mean": 0.999074,
-        "hidden_cos_min": 0.988065,
+        "hidden_cos_mean": 0.999082,
+        "hidden_cos_min": 0.987348,
         "acc_ref": 0.723716,
-        "acc_cand": 0.723227,
-        "acc_delta_pt": -0.049,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
         "acc_ci95_pt": [
-          -0.335,
-          0.195
+          -0.288,
+          0.247
         ],
-        "backend": "Vulkan0 weights=3874MiB arena=622MiB reserve=384MiB blocks=f16 mmap token=q6_K ple=q6_K",
-        "model_field": "mini-ple-q6_k.gguf",
-        "elapsed_s": 68.28,
+        "backend": "Vulkan0 weights=3874MiB arena=599MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/q6_K blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q5.gguf",
+        "elapsed_s": 84.38,
         "vs_bf16": {
-          "source_file": "edge307/quality/ple_sweep/out/mini-ple-q6_k-vk-vs-bf16.json",
-          "mean_dp": 0.006349,
-          "same_top_all": 0.997076,
+          "source_file": "h100-vulkan-final/out/mini-tier2-vs-bf16.json",
+          "mean_dp": 0.006218,
+          "same_top_all": 0.995614,
           "same_top_margin": 1.0,
-          "acc_delta_pt": 0.147,
+          "acc_delta_pt": 0.196,
           "acc_ci95_pt": [
             -0.049,
-            0.387
+            0.476
           ]
         },
         "status": "measured",
-        "source_file": "edge307/quality/ple_sweep/out/mini-ple-q6_k-vk-vs-fp32.json",
-        "job": "67539083",
+        "source_file": "h100-vulkan-final/out/mini-tier2-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
         "speed": {
           "threads": 1,
-          "backend": "Vulkan0 weights=3874MiB arena=592MiB reserve=384MiB blocks=f16 mmap token=q6_K ple=q6_K",
+          "backend": "Vulkan0 weights=3874MiB arena=570MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/q6_K blocks=f16 mmap token=q6_K ple=q6_K",
           "lengths": {
             "256": {
-              "median_ms": 24.53,
-              "peak_rss_mib": 388.7
+              "median_ms": 21.859,
+              "peak_rss_mib": 164.0
             },
             "1024": {
-              "median_ms": 79.18,
-              "peak_rss_mib": 528.4
+              "median_ms": 80.468,
+              "peak_rss_mib": 188.5
             },
             "4096": {
-              "median_ms": 344.633,
-              "peak_rss_mib": 976.6
+              "median_ms": 377.671,
+              "peak_rss_mib": 277.8
             }
           }
         },
         "speed_source_files": [
-          "edge307/quality/ple_sweep/out/mini-ple-q6_k-vk.bench.jsonl"
+          "h100-vulkan-final/out/mini-tier2.bench.jsonl"
         ],
-        "speed_job": "67539083",
-        "peak_vram_mib": 4912,
-        "vram_source_file": "edge307/quality/ple_sweep/out/mini-ple-q6_k-vk.vram_peak",
-        "same_top_all_matched": 2044,
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2043,
         "same_top_margin_matched": 1883,
         "pass_margin_100": true,
         "pass_dp_le_2x_bf16": true,
