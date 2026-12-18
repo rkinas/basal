@@ -105,7 +105,7 @@ The answers look like this (example numbers):
 
 ## What is new in basal 3.0.7
 
-Released as 3.0.7 on [[DAY]]. **basal-omni-2.0 nano and mini on CPUs and 6–8 GB GPUs.** `--mode edge` serves new
+Released as 3.0.7 on 18 December 2026. **basal-omni-2.0 nano and mini on CPUs and 6–8 GB GPUs.** `--mode edge` serves new
 edge GGUF files of the two models from a native ggml runtime (`pip install "basal-engine[edge]"`: Linux x86_64 and
 aarch64, macOS 14 or later on Apple Silicon, Windows x64; `basal-edge-cuda` adds CUDA on Linux x86_64). Unlike the
 experimental one-way ports, the edge files read two-way like the bf16 models, and each one passes the release gate

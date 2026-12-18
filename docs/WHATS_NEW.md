@@ -1,6 +1,6 @@
 # What is new in basal 3.0.7
 
-Released [[DAY]]. Native `--mode edge` serving for two-way Gemma 4 edge GGUFs on CPUs, Apple Silicon, Vulkan, and
+Released 18 December 2026. Native `--mode edge` serving for two-way Gemma 4 edge GGUFs on CPUs, Apple Silicon, Vulkan, and
 CUDA, plus `--table-offload` and 1×128 row-block W8A16 int8 for serving Gemma 4 nano and mini on 6–8 GB NVIDIA GPUs.
 Every other model is served as in 3.0.6. The [release notes](RELEASE_NOTES_3_0_7.md) and [edge guide](EDGE.md).
 

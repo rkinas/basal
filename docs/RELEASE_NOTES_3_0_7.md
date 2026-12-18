@@ -2,7 +2,7 @@
 
 basal 3.0.7 follows 3.0.6. It adds `--mode edge` (a native ggml runtime for exact two-way Gemma 4 edge GGUF models
 on CPUs, Apple Silicon, Vulkan, and CUDA) and `--table-offload` with weight-only 1×128 W8A16 int8 for serving
-Gemma 4 nano and mini on 6–8 GB NVIDIA GPUs. Every other model is served as in 3.0.6. Released [[DAY]].
+Gemma 4 nano and mini on 6–8 GB NVIDIA GPUs. Every other model is served as in 3.0.6. Released 18 December 2026.
 [WHATS_NEW](WHATS_NEW.md#what-is-new-in-basal-307) lists every change, and [EDGE.md](EDGE.md) is the full guide. To
 upgrade from 3.0.6: `pip install -U "basal-engine[edge]"` (plus `pip install basal-edge-cuda` for native CUDA on
 Linux x86_64).
