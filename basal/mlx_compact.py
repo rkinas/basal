@@ -18,11 +18,17 @@ def supported(model, quant):
     if shape != (32, 1536, 8960, 12, 2) and not (quant and shape == (60, 2048, 11008, 16, 2)):
         return False
     # --quant q8 records no mode: nn.quantize's default, affine
-    if a.head_dim != 128 or (quant and {"mode": "affine", **quant} != {"bits": 8, "group_size": 64, "mode": "affine"}):
+    if ((a.head_dim or a.hidden_size // a.num_attention_heads) != 128
+            or (quant and (not isinstance(quant, dict)
+                           or {"mode": "affine", **quant} != {"bits": 8, "group_size": 64, "mode": "affine"}))):
+        return False
+    if (type(model.model.embed_tokens) is not nn.Embedding or model.model.embed_tokens.weight.dtype != mx.bfloat16
+            or model.model.norm.weight.dtype != mx.bfloat16):
         return False
     for layer in model.model.layers:
         attn, mlp = layer.self_attn, layer.mlp
-        if type(attn.rope) is not nn.RoPE or layer.input_layernorm.weight.dtype != mx.bfloat16:
+        if (type(attn.rope) is not nn.RoPE or layer.input_layernorm.weight.dtype != mx.bfloat16
+                or layer.post_attention_layernorm.weight.dtype != mx.bfloat16):
             return False
         for p in (attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj, mlp.gate_proj, mlp.up_proj, mlp.down_proj):
             if quant:
@@ -52,9 +58,10 @@ def _splits(rows, k, n, group):
     return 1
 
 
-def hidden(model, rows, prefix):
+def hidden(model, rows, prefix, length=None):
     """Last hidden state of each row, or None when compaction saves no work or needs a vector kernel."""
-    batch, length = len(rows), max(map(len, rows))
+    batch = len(rows)
+    length = max(map(len, rows)) if length is None else max(length, max(map(len, rows)))
     ref = batch * length
     ids, at, own, last, nodes = [], [], [], [], {}
     for b, row in enumerate(rows):
