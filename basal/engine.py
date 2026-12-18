@@ -6783,7 +6783,7 @@ class MLXBackend(Capable):
         # asked Metal for an 18.7 GB buffer (the attention scores)
         self.alone = bool(what)
         self.compact = False
-        if forward == "mlx-lm" and not (packed or what or adapter or self.state_cache is not None):
+        if forward == "mlx-lm" and not (packed or what or adapter or self.two_way or self.state_cache is not None):
             from .mlx_compact import supported
             self.compact = supported(self.lm, self.quantization)
             if self.compact:
@@ -6958,22 +6958,27 @@ class MLXBackend(Capable):
         return arr
 
     def _forward(self, rows, prefix=None):
-        if getattr(self, "compact", False) and len(rows) > 1 and len(rows) * max(map(len, rows)) <= self.TOKEN_BUDGET:
+        S = max(map(len, rows))
+        if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
+            S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
+        if getattr(self, "compact", False) and len(rows) > 1 and len(rows) * S <= self.TOKEN_BUDGET:
             from .mlx_compact import hidden
-            h = hidden(self.lm.model, rows, prefix)
+            h = hidden(self.lm.model, rows, prefix, S)
             if h is not None:
                 return h
-        return self._padded(rows, prefix)
+        return self._padded(rows, prefix, S)
 
-    def _padded(self, rows, prefix=None):
+    def _padded(self, rows, prefix=None, S=None):
         """Token rows (right-padded into one batch) -> hidden state at each row's last token. `prefix`: per-layer
         (keys, values) of a shared prefix that every row continues (positions start after it), or the ArraysCache of a
         recurrent layer (Qwen3.5's Gated DeltaNet: convolution and recurrent states), copied for each row."""
         mx = self.mx
         from mlx_lm.models.cache import ArraysCache, KVCache
-        B, S = len(rows), max(map(len, rows))
-        if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
-            S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
+        B = len(rows)
+        if S is None:
+            S = max(map(len, rows))
+            if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
+                S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
         pad = self.tok.pad_token_id
         ids = mx.array([list(r) + [pad] * (S - len(r)) for r in rows])
         if self.fwd is not None:

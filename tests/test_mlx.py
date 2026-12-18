@@ -68,8 +68,8 @@ def test_compact_keeps_distinct_histories_and_original_order(tmp_path, monkeypat
         pytest.skip("split-K comparison requires the target Metal kernels")
     hidden, calls = mlx_compact.hidden, []
 
-    def spy(model, rows, past):
-        h = hidden(model, rows, past)
+    def spy(model, rows, past, length=None):
+        h = hidden(model, rows, past, length)
         calls.append(h is not None)
         return h
     monkeypatch.setattr(mlx_compact, "hidden", spy)
@@ -89,13 +89,65 @@ def test_compact_keeps_distinct_histories_and_original_order(tmp_path, monkeypat
     be.pool.submit(compare).result()
 
 
+@pytest.mark.parametrize("quant", [None, "q8"])
+def test_compact_pads_short_rows_to_full_kernel(tmp_path, monkeypatch, quant):
+    """When _pads_to_full_kernel pads S <= 8 to 9, the compact path pads attention and ref to 9 too."""
+    mx = pytest.importorskip("mlx.core")
+    from basal import mlx_compact
+    torch.manual_seed(0)
+    cfg = LlamaConfig(vocab_size=64, hidden_size=12 * 64, intermediate_size=12 * 128, num_hidden_layers=2,
+                      num_attention_heads=12, num_key_value_heads=2, head_dim=64, max_position_embeddings=256,
+                      attention_bias=True, mlp_bias=True, tie_word_embeddings=False,
+                      rope_parameters={"rope_type": "default", "rope_theta": 1000000.0})
+    m = LlamaForCausalLM(cfg).eval()
+    with torch.no_grad():
+        for n, p in m.named_parameters():
+            if n.endswith("bias"):
+                p.normal_(0, 0.1)
+            elif n.endswith(("q_proj.weight", "k_proj.weight")):
+                p.mul_(6.0)
+    m.to(torch.bfloat16).save_pretrained(tmp_path)
+    be = mlx_stub(tmp_path, quant)
+    be.compact = True
+    hidden, calls = mlx_compact.hidden, []
+
+    def spy(model, rows, past, length=None):
+        h = hidden(model, rows, past, length)
+        calls.append((h is not None, length))
+        return h
+    monkeypatch.setattr(mlx_compact, "hidden", spy)
+    orig_sdpa, q_lens = mx.fast.scaled_dot_product_attention, []
+
+    def sdpa_spy(q, k, v, *a, **kw):
+        q_lens.append(q.shape[2])
+        return orig_sdpa(q, k, v, *a, **kw)
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", sdpa_spy)
+    rows = [[1, 2, (3 + b * 5) % 60 + 2, (7 + b * 3) % 60 + 2, (11 + b) % 60 + 2, (13 + b) % 60 + 2]
+            for b in range(12)]
+    m4 = mx.device_info().get("device_name") == "Apple M4 Pro" and mx.__version__ == "0.32.3"
+
+    def compare():
+        for past in (None, be._prefix([10, 11, 12, 13, 14, 15, 16, 17])):
+            assert be._pads_to_full_kernel(past, 6)
+            calls.clear()
+            q_lens.clear()
+            got = be._forward(rows, past)
+            mx.eval(got)
+            assert calls == [(True, 9)]
+            assert q_lens and all(q == 9 for q in q_lens)
+            assert got.shape == (len(rows), 12 * 64)
+            if m4:
+                assert mx.array_equal(got, be._padded(rows, past)).item()
+    be.pool.submit(compare).result()
+
+
 def test_compact_mismatch_falls_back_at_load(tmp_path, monkeypatch):
     mx = pytest.importorskip("mlx.core")
     from basal import mlx_compact
     tiny_llama(tmp_path)
     calls = []
 
-    def wrong(model, rows, past):
+    def wrong(model, rows, past, length=None):
         calls.append(len(rows))
         return mx.zeros((len(rows), 64))
     monkeypatch.setattr(mlx_compact, "supported", lambda *args: True)
