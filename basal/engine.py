@@ -6782,6 +6782,17 @@ class MLXBackend(Capable):
         # length in batches of at most TOKEN_BUDGET padded tokens: ten suffixes of ~7k tokens in one float32 forward
         # asked Metal for an 18.7 GB buffer (the attention scores)
         self.alone = bool(what)
+        self.compact = False
+        if forward == "mlx-lm" and not (packed or what or adapter or self.two_way or self.state_cache is not None):
+            from .mlx_compact import supported
+            self.compact = supported(self.lm, self.quantization)
+            if self.compact:
+                # This unequal pair crosses the 128-row kernel boundary (118 compact, 154 padded).
+                rows = [[(13 + i * 7919 + j) % self.lm.args.vocab_size for i in range(n)]
+                        for j, n in enumerate((77, 41))]
+                prefix = self._prefix(rows[0][:16])
+                ref = self._padded(rows, prefix)
+                self.compact = bool(mx.array_equal(self._forward(rows, prefix), ref).item())
 
     def _exact_norms(self, md):
         """Qwen3.5: the (1 + w) RMSNorms as transformers computes them, (1 + w) in float32 and the product rounded to
@@ -6947,14 +6958,27 @@ class MLXBackend(Capable):
         return arr
 
     def _forward(self, rows, prefix=None):
+        S = max(map(len, rows))
+        if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
+            S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
+        if getattr(self, "compact", False) and len(rows) > 1 and len(rows) * S <= self.TOKEN_BUDGET:
+            from .mlx_compact import hidden
+            h = hidden(self.lm.model, rows, prefix, S)
+            if h is not None:
+                return h
+        return self._padded(rows, prefix, S)
+
+    def _padded(self, rows, prefix=None, S=None):
         """Token rows (right-padded into one batch) -> hidden state at each row's last token. `prefix`: per-layer
         (keys, values) of a shared prefix that every row continues (positions start after it), or the ArraysCache of a
         recurrent layer (Qwen3.5's Gated DeltaNet: convolution and recurrent states), copied for each row."""
         mx = self.mx
         from mlx_lm.models.cache import ArraysCache, KVCache
-        B, S = len(rows), max(map(len, rows))
-        if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
-            S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
+        B = len(rows)
+        if S is None:
+            S = max(map(len, rows))
+            if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
+                S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
         pad = self.tok.pad_token_id
         ids = mx.array([list(r) + [pad] * (S - len(r)) for r in rows])
         if self.fwd is not None:
