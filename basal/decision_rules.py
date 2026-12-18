@@ -71,7 +71,7 @@ SIGNATURE_FIELDS = (
     # GGUF file, Ollama model
     "model_content", "model_weights", "revision", "model_files", "adapter", "gguf", "ollama_model",
     # the engine and its numerics
-    "mode", "quant", "dtype", "device", "vllm_preset", "vllm_fast_prefill",
+    "mode", "quant", "dtype", "device", "edge_threads", "vllm_preset", "vllm_fast_prefill",
     "eager_forward", "eager_attn", "mlx_packed", "mlx_forward", "mlx_compute",
     "attn", "gemma_attn", "global_attn", "merge", "lean", "llama_graph", "compile_scope", "tree", "batches", "readout_layer",
     "template_prefix", "prefix_cache", "state_cache_bits", "state_cache_match", "long_lane",
@@ -108,6 +108,7 @@ SERVE_OPTIONS = {
     "calibration": "calibration_sha256", "no_calibration": "calibration_sha256",
     "varloop_passes": "varloop_passes", "varloop_exit_tau": "varloop_exit_tau",
     "varloop_contrast_omega": "varloop_contrast_omega", "varloop_auto": "varloop_options",
+    "table_offload": "quant", "edge_device": "device", "edge_batch_tokens": "context", "edge_threads": "edge_threads",
 }
 _LOAD = "load: which requests share a forward or when they run (the noise --deterministic removes)"
 _CACHED = "load: whether a state was cached by an earlier request"
@@ -130,6 +131,10 @@ NOT_IN_SIGNATURE = {
                        "they differ",
     "prepared": "the compiled kernels of an earlier start",
     "fp8_experimental": "allows --mode fp8 for a model shape; the computation is the mode's",
+    "edge_gpu_mb": "--mode edge's GPU budget: refuses a plan that does not fit and can pick the table upload "
+                   "(compressed rows decoded on the GPU or on the host, both checked bit-exact at start) and the CUDA "
+                   "pack (load); it never shortens the context; the provenance records the resolved upload and pack "
+                   "(serving_numerics)",
     "strict_calibration": "refuses a calibration at start; the temperatures served are in the signature",
     "decision_rules": "the rules a question may select; every probability is served as without them",
     "ollama_url": _ADDRESS, "llamacpp_url": _ADDRESS, "think_url": _ADDRESS, "think_python": _ADDRESS,
@@ -187,7 +192,8 @@ def schema_hash(item):
 
 # signature fields added after files were written: a file without one was written by a server where it was this value
 # (llama_graph: "off" on graph modes before 3.0.1, else null; state_cache_match: incremental state matching;
-# varloop_passes / varloop_exit_tau: null before 3.0.3; varloop_contrast_omega / varloop_options / prefix_layout: null before 3.0.5)
+# varloop_passes / varloop_exit_tau: null before 3.0.3; varloop_contrast_omega / varloop_options / prefix_layout: null before 3.0.5;
+# edge_threads: null before 3.0.7, which brought --mode edge)
 _GRAPH_MODES = frozenset({"fast", "fast-nocompile", "fp8", "fp8 (experimental)", "nvfp4", "int8"})
 ADDED_FIELDS = {
     "state_cache_match": None,
@@ -197,6 +203,7 @@ ADDED_FIELDS = {
     "varloop_contrast_omega": None,
     "varloop_options": None,
     "prefix_layout": None,
+    "edge_threads": None,
 }
 
 

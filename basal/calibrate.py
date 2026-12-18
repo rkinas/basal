@@ -1761,7 +1761,7 @@ def as_served(data, path, fmt=None):
     return out
 
 
-EXTERNAL_ENGINES = ("gguf", "llamacpp", "ollama")
+EXTERNAL_ENGINES = ("gguf", "edge", "llamacpp", "ollama")
 
 
 def content_for_file(kind, data, path, content):
@@ -1778,7 +1778,7 @@ def content_for_file(kind, data, path, content):
 
 def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical", adapter=None, identity=None,
              fmt=None, served=None, llama_graph=False, mlx_metal=False, content=None, weights=None, remote=None,
-             varloop=None):
+             varloop=None, gguf=None):
     """The calibration to compare with and keep, as basal-serve would apply it with these option orders
     (server.load_calibration: the model's file for those orders when it ships one; a file fitted on other orders
     without its thresholds; with --adapter the adapter's file, else the model's without its thresholds) and, with
@@ -1794,11 +1794,12 @@ def compared(md, kind, path, quant, orders, off, preset=None, layout="canonical"
     if off or (md is None and not path):
         return {}, None, None
     if orders is None:  # a server that does not report its orders: the file as it is
-        f = calibration_file(md, kind, path, quant, preset, layout, llama_graph=llama_graph, mlx_metal=mlx_metal)
+        f = calibration_file(md, kind, path, quant, preset, layout, llama_graph=llama_graph, mlx_metal=mlx_metal,
+                             gguf=gguf)
         data, why = (json.loads(read_text(f)) if f.exists() else {}), None
     else:
         data, f, why = load_calibration(md, kind, path, quant, orders, preset=preset, layout=layout, adapter=adapter,
-                                        llama_graph=llama_graph, mlx_metal=mlx_metal)
+                                        llama_graph=llama_graph, mlx_metal=mlx_metal, gguf=gguf)
     cmp_content = content_for_file(kind, data, f, content) if data else content
     if why is None and identity is not None and data:
         imd, files = served if served is not None else (md, None)
@@ -2364,13 +2365,13 @@ def server_identity(c, entry, a):
               f"cache's (--revision {c.revision} compares with the server's own)", file=sys.stderr)
 
 
-QUANTS = ("fp8", "nvfp4", "int8", "q8")  # basal-serve --quant's choices
+QUANTS = ("fp8", "nvfp4", "int8", "int8_w8a16", "q8")  # basal-serve --quant's choices (and resolved int8 W8A16)
 
 
 def external_content_id(md, kind, gguf=None):
     """Content digest for gguf when a local weights file is known (so stale calibrations on a replaced GGUF are
     detected)."""
-    if kind != "gguf":
+    if kind not in ("gguf", "edge"):
         return None
     if gguf and Path(gguf).is_file():
         return path_digest(gguf)
@@ -2584,7 +2585,7 @@ def http_context(a):
         identity=identity, served=c.served, llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
         content=entry.get("model_content"), weights=entry.get("model_weights"),
         remote=(c.model, c.adapter, entry.get("revision"), entry.get("model_files")) if md is None else None,
-        varloop=c.varloop,
+        varloop=c.varloop, gguf=getattr(a, "gguf", None),
     )
     c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
     c.models_entry = entry
@@ -2661,7 +2662,8 @@ def local_context(a):
             "(omit --layout to use the model's layout)"
         )
     eff_layout = (prefix_layout or srv.layout) if dual_reading == "prefix" else srv.layout
-    c = argparse.Namespace(mode=getattr(srv, "mode_label", None) or mode, kind=srv.kind, quant=a.quant or MODES[mode][1],
+    c = argparse.Namespace(mode=getattr(srv, "mode_label", None) or mode, kind=srv.kind,
+                           quant=getattr(srv, "quant", None) or a.quant or MODES[mode][1],
                            fmt=srv.fmt, orders=srv.orders, preset=getattr(srv.backend, "preset", None),
                            llama_graph=getattr(srv, "llama_graph", False),
                            mlx_metal=getattr(srv, "mlx_metal", False),
@@ -2680,10 +2682,11 @@ def local_context(a):
     c._recompare = lambda layout: compared(
         srv.md, srv.kind, a.calibration, c.quant, c.orders, a.no_calibration, c.preset, layout, srv.adapter,
         identity=(c.model, c.revision, c.adapter), fmt=c.fmt, llama_graph=c.llama_graph, mlx_metal=c.mlx_metal,
-        content=c.content, varloop=c.varloop,
+        content=c.content, varloop=c.varloop, gguf=getattr(a, "gguf", None),
     )
     c.baseline, c.base_file, c.base_why = c._recompare(a.layout)
     c.engine = mode + (f" --quant {a.quant}" if a.quant else "") + (f" --gguf {Path(a.gguf).name}" if a.gguf else "") \
+        + (f" --table-offload {a.table_offload}" if getattr(a, "table_offload", "off") != "off" else "") \
         + (f" --vllm-preset {c.preset}" if c.preset not in (None, "default") else "") \
         + (" --fp8-experimental on" if c.fp8_experimental else "") \
         + (" --llama-graph on" if c.llama_graph else "") \

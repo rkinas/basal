@@ -340,8 +340,13 @@ wheels = [
 ]
 
 [[package]]
+name = "basal-edge"
+version = "0.1.0"
+source = { directory = "native/edge" }
+
+[[package]]
 name = "basal-engine"
-version = "3.0.6"
+version = "3.0.7"
 source = { editable = "." }
 dependencies = [
     { name = "accelerate" },
@@ -359,6 +364,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+edge = [
+    { name = "basal-edge" },
+]
 finetune = [
     { name = "peft" },
 ]
@@ -421,6 +429,7 @@ vllm = [
 [package.metadata]
 requires-dist = [
     { name = "accelerate", specifier = ">=1.10" },
+    { name = "basal-edge", marker = "extra == 'edge'", directory = "native/edge" },
     { name = "basal-sdk", editable = "clients/python" },
     { name = "gguf", marker = "extra == 'gguf-export'", specifier = ">=0.19" },
     { name = "gguf", marker = "extra == 'test'", specifier = ">=0.19" },
@@ -458,11 +467,11 @@ requires-dist = [
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.35" },
     { name = "vllm", marker = "extra == 'vllm'", specifier = ">=0.11" },
 ]
-provides-extras = ["fp8", "nvfp4", "vllm", "mlx", "media", "gguf", "gguf-export", "mcp", "finetune", "navigate", "pdf", "tpu", "test"]
+provides-extras = ["edge", "fp8", "nvfp4", "vllm", "mlx", "media", "gguf", "gguf-export", "mcp", "finetune", "navigate", "pdf", "tpu", "test"]
 
 [[package]]
 name = "basal-sdk"
-version = "3.0.6"
+version = "3.0.7"
 source = { editable = "clients/python" }
 dependencies = [
     { name = "httpx" },

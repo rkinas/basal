@@ -1,4 +1,4 @@
-# basal 3.0.6
+# basal 3.0.7
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--cortex--1.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-cortex-10-6b1d31d472765c22db532865)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-basal--3.0%20models-yellow)](https://huggingface.co/collections/Remek/basal-30-6b043088e52f449b99649734)
@@ -48,7 +48,7 @@ basal-serve --model Remek/basal-3.0-mini --mode fast --llama-graph on --template
 **Docker** (NVIDIA GPU and the NVIDIA Container Toolkit; the image holds the install above):
 
 ```bash
-docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.6 \
+docker run --gpus all -p 8000:8000 -v basal-cache:/home/basal/.cache ghcr.io/rkinas/basal-serve:3.0.7 \
     --model Remek/basal-3.0-mini --mode fast --llama-graph on --template-prefix off
 ```
 
@@ -99,9 +99,21 @@ The answers look like this (example numbers):
 
 ## Contents
 
-- [Quick start](#quick-start) · [What is new in basal 3.0.5](#what-is-new-in-basal-305) · [Upgrading from 2.x](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Install and run](#install-and-run) · [API](#api)
+- [Quick start](#quick-start) · [What is new in basal 3.0.7](#what-is-new-in-basal-307) · [Upgrading from 2.x](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) · [Models](#models) · [Results](#results) · [Install and run](#install-and-run) · [API](#api)
 - [Images and audio: basal-omni](#images-and-audio-basal-omni-experimental) · [MCP for agents](#mcp-basal-as-a-tool-for-agents) · [Documentation](#documentation)
 - [Limitations](#limitations) · [Previous releases](#previous-releases) · [Citation](#citation) · [Contributors](#contributors) · [License](#license)
+
+## What is new in basal 3.0.7
+
+Released as 3.0.7 on 18 December 2026. **basal-omni-2.0 nano and mini on CPUs and 6–8 GB GPUs.** `--mode edge` serves new
+edge GGUF files of the two models from a native ggml runtime (`pip install "basal-engine[edge]"`: Linux x86_64 and
+aarch64, macOS 14 or later on Apple Silicon, Windows x64; `basal-edge-cuda` adds CUDA on Linux x86_64). Unlike the
+experimental one-way ports, the edge files read two-way like the bf16 models, and each one passes the release gate
+against the fp32 model: every high-margin answer kept, at most twice the bf16 model's probability error, and no
+significant change in accuracy. nano is the model for laptops and CPUs (`basal-omni-2.0-nano-edge-Q8.gguf`, about
+3 GB of memory), mini for Intel AMX servers and GPUs (`basal-omni-2.0-mini-edge-Q5.gguf` on 6 GB cards, `-Q8` on
+8 GB). Every other model is served as in 3.0.6. The
+[basal 3.0.7 release notes](https://github.com/rkinas/basal/blob/main/docs/RELEASE_NOTES_3_0_7.md) and the [edge guide](https://github.com/rkinas/basal/blob/main/docs/EDGE.md).
 
 ## What is new in basal 3.0.6
 
@@ -200,8 +212,8 @@ encoders are included, but these models were trained and evaluated on text only)
 
 | model | params | use | Hugging Face |
 |---|---|---|---|
-| **basal-omni-2.0-nano** | 2B (Gemma 4 E2B) | text decisions (Werdykt 2.0 0.756); about 14 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-nano`](https://huggingface.co/Remek/basal-omni-2.0-nano) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) (both experimental, one-way) |
-| **basal-omni-2.0-mini** | 4B (Gemma 4 E4B) | text decisions (Werdykt 2.0 0.822); about 20 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-mini`](https://huggingface.co/Remek/basal-omni-2.0-mini) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) (both experimental, one-way) |
+| **basal-omni-2.0-nano** | 2B (Gemma 4 E2B) | text decisions (Werdykt 2.0 0.756); about 14 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-nano`](https://huggingface.co/Remek/basal-omni-2.0-nano) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-nano-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-nano-MLX) (both experimental, one-way; from 3.0.7 `-GGUF` also holds the two-way edge files for `--mode edge`) |
+| **basal-omni-2.0-mini** | 4B (Gemma 4 E4B) | text decisions (Werdykt 2.0 0.822); about 20 GiB of GPU memory (`--mode fast`, H100) | [`Remek/basal-omni-2.0-mini`](https://huggingface.co/Remek/basal-omni-2.0-mini) · [`-GGUF`](https://huggingface.co/Remek/basal-omni-2.0-mini-GGUF) · [`-MLX`](https://huggingface.co/Remek/basal-omni-2.0-mini-MLX) (both experimental, one-way; from 3.0.7 `-GGUF` also holds the two-way edge files for `--mode edge`) |
 | **basal-omni-2.0-max** | 12B (Gemma 4 12B) | text decisions (Werdykt 2.0 0.843); about 32 GiB of GPU memory (`--mode fast`, H100); bf16 only | [`Remek/basal-omni-2.0-max`](https://huggingface.co/Remek/basal-omni-2.0-max) |
 
 Each repository ships its prompt format (`basal.json`) and calibration files, and every port is checked against its
@@ -209,7 +221,9 @@ bf16 model ([files in detail](https://github.com/rkinas/basal/blob/main/docs/INS
 `-GGUF` for Ollama and llama.cpp, `-MLX` for Apple Silicon. llama.cpp and Ollama read one way: a basal-3.0 `-GGUF`
 file reads its two-way model causally, at a cost its card measures, and `-one-way-GGUF` is a separately trained
 one-way model of the same size with its own scores. The basal-omni-2.0 models also read two-way, and their `-GGUF` and
-`-MLX` ports read them one way: their cards mark them experimental and not recommended, and measure the cost. All
+`-MLX` ports read them one way: their cards mark them experimental and not recommended, and measure the cost.
+From 3.0.7 the nano and mini `-GGUF` repositories also hold edge files that `--mode edge` reads two-way on CPUs and
+6–8 GB GPUs ([edge guide](https://github.com/rkinas/basal/blob/main/docs/EDGE.md)). All
 models are fine-tuned from Apache-2.0 base models (Bielik v3 for basal-3.0 and basal-2.0, Gemma 4 for basal-omni and basal-cortex; see
 [NOTICE](https://github.com/rkinas/basal/blob/main/NOTICE)) and released under Apache-2.0. Choose a size from the basal-3.0 and basal-omni-2.0 tables above;
 each model card gives its results, calibration and speed. For requests with images or audio, use basal-omni-1.0
@@ -405,7 +419,7 @@ claude mcp add --transport http basal http://127.0.0.1:8000/mcp     # Claude Cod
 | [RESULTS](https://github.com/rkinas/basal/blob/main/docs/RESULTS.md) · [THINKING](https://github.com/rkinas/basal/blob/main/docs/THINKING.md) | results against basal-1.5: Werdykt, other benchmarks, speed; the experimental thinking mode |
 | [OMNI](https://github.com/rkinas/basal/blob/main/docs/OMNI.md) · [HARDWARE](https://github.com/rkinas/basal/blob/main/docs/HARDWARE.md) · [OLD_GPUS](https://github.com/rkinas/basal/blob/main/docs/OLD_GPUS.md) | basal-omni on the engine; which mode on which GPU; GTX 10xx, RX 480 / 580, Iris Xe with llama.cpp's Vulkan backend |
 | [FORMATS](https://github.com/rkinas/basal/blob/main/docs/FORMATS.md) · [FORMAT2](https://github.com/rkinas/basal/blob/main/docs/FORMAT2.md) · [SOAM](https://github.com/rkinas/basal/blob/main/docs/SOAM.md) | prompt formats, option orders and calibration files; the runtime contract; shared-state packing |
-| [PORTS](https://github.com/rkinas/basal/blob/main/docs/PORTS.md) · [GGUF](https://github.com/rkinas/basal/blob/main/docs/GGUF.md) · [QUANTIZATION](https://github.com/rkinas/basal/blob/main/docs/QUANTIZATION.md) | MLX and GGUF ports; FP8 and other low precision |
+| [PORTS](https://github.com/rkinas/basal/blob/main/docs/PORTS.md) · [GGUF](https://github.com/rkinas/basal/blob/main/docs/GGUF.md) · [EDGE](https://github.com/rkinas/basal/blob/main/docs/EDGE.md) · [QUANTIZATION](https://github.com/rkinas/basal/blob/main/docs/QUANTIZATION.md) | MLX and GGUF ports; the two-way edge files on CPUs and 6–8 GB GPUs (`--mode edge`); FP8 and other low precision |
 | [WHATS_NEW](https://github.com/rkinas/basal/blob/main/docs/WHATS_NEW.md) · [UPGRADING](https://github.com/rkinas/basal/blob/main/docs/UPGRADING.md) · [CONTRIBUTING](https://github.com/rkinas/basal/blob/main/CONTRIBUTING.md) · [basal-1.0 report](https://github.com/rkinas/basal/blob/main/docs/basal-1.pdf) | every release's changes; upgrading from 2.x to 3.0; development commands, checks and release-note fragments; the basal-1.0 technical report |
 
 **Community projects:** [basal-lite](https://github.com/lukaszpodgorski-pl/basal-lite) by @lukaszpodgorski-pl serves basal

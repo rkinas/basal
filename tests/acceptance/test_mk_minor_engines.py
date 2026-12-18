@@ -71,7 +71,7 @@ def _graph_backend(**kw):
 def test_mk_l15__looped_gemma4_kv_buffer_holds_the_gemma4_token_count_on_the_default_grid():
     """_fit_grid sizes a looped Gemma 4 model's grid by the Gemma 4 rule; its K/V buffer must follow the same rule:
     max(TOKEN_BUDGET, PLAIN_LENS[-1]) = 12,288 tokens on the default grid, not the Llama rule's 16,384."""
-    gemma = SimpleNamespace(kv_shapes=[(1, 1)], lm=SimpleNamespace(
+    gemma = SimpleNamespace(kv_shapes=[(1, 1)], host_tables=False, lm=SimpleNamespace(
         embed_tokens=SimpleNamespace(weight=torch.zeros(1, dtype=torch.float32))))
     plain = _graph_backend(gemma=gemma)
     plain._alloc_kv()

@@ -251,7 +251,8 @@ class Gemma4Graph:
     global_attn = "flex"  # the kernel of the global layers' plain rows (--global-attn)
 
     def __init__(self, model, kernels="math", compile=False, merge=False, fp8=None, fp8_bf16_layers=0, nvfp4_amax=None,
-                 nvfp4_scope="all", stream=None, global_attn="flex"):
+                 nvfp4_scope="all", stream=None, global_attn="flex", scores_cap=None):
+        from .gemma4 import HostRows, decoder_device, decoder_dtype
         lm = self.lm = text_model(model)
         cfg = self.cfg = lm.config
         uba_c = getattr(cfg, "use_bidirectional_attention", None)
@@ -267,7 +268,10 @@ class Gemma4Graph:
         self.types = list(cfg.layer_types[:n])
         self.window = cfg.sliding_window
         self.softcap = getattr(cfg, "final_logit_softcapping", None)
-        dev = lm.embed_tokens.weight.device
+        self.scores_cap = int(scores_cap) if scores_cap else self.SCORES
+        self.host_tables = (isinstance(getattr(lm, "embed_tokens", None), HostRows)
+                            or isinstance(getattr(lm, "embed_tokens_per_layer", None), HostRows))
+        dev = stream if stream is not None else decoder_device(lm)
         if dev.type == "cuda":
             _smem(dev.index if dev.index is not None else torch.cuda.current_device())
         self.own = [not layer.self_attn.is_kv_shared_layer for layer in self.layers]
@@ -301,7 +305,7 @@ class Gemma4Graph:
         if global_attn == "triton":
             dims = {layer.self_attn.head_dim for t, layer in zip(self.types, self.layers) if t == "full_attention"}
             why = attn512.available(dev)
-            dt = lm.embed_tokens.weight.dtype
+            dt = decoder_dtype(lm)
             if not why and dt not in (torch.bfloat16, torch.float16):  # (fp32 tiles of 512-wide heads: past the
                 # shared memory of a block on Hopper, an out-of-resources error at the first forward)
                 why = f"its tiles take bf16 or fp16 heads, not {str(dt).removeprefix('torch.')} (--dtype bfloat16)"
@@ -320,6 +324,8 @@ class Gemma4Graph:
             self.fp8 = self._fp8_block(fp8_bf16_layers) if fp8 == "block" else 0
             if fp8 == "int8":
                 self.fp8 = self._fp8_block(fp8_bf16_layers, int8=True)
+            if fp8 == "int8_w8a16":
+                self.fp8 = self._fp8_block(fp8_bf16_layers, int8=True, w8a16=True)
             if fp8 == "nvfp4":
                 self.fp8 = self._nvfp4(nvfp4_amax, fp8_bf16_layers, nvfp4_scope)
         else:  # the decoder layers come from host memory (--quant-load cpu): each one to `stream` (the GPU), merged and
@@ -330,8 +336,9 @@ class Gemma4Graph:
             for i, layer in enumerate(self.layers):
                 layer.to(stream)
                 self.merged += self._merge([i]) if merge else 0
-                if fp8 in ("block", "int8"):
-                    self.fp8 += self._fp8_block(fp8_bf16_layers, [i], int8=fp8 == "int8")
+                if fp8 in ("block", "int8", "int8_w8a16"):
+                    self.fp8 += self._fp8_block(fp8_bf16_layers, [i], int8=fp8 in ("int8", "int8_w8a16"),
+                                                w8a16=fp8 == "int8_w8a16")
                 elif fp8 == "nvfp4":
                     self.fp8 += self._nvfp4(nvfp4_amax, fp8_bf16_layers, nvfp4_scope, [i])
         if compile or self.flex:  # flex: uncompiled code calls one compiled flex_attention (_flex_attention), an
@@ -340,12 +347,29 @@ class Gemma4Graph:
             from .engine import compile_set
             compile_set("dynamo", cache_size_limit=64)
         self.args = self._layer_args()
+        if self.host_tables:
+            # Pre-stage the 1-element embedding scales on the compute device so CUDA graph capture never touches CPU.
+            from .gemma4 import decoder_device, decoder_dtype
+            dev, dt = decoder_device(self.lm), decoder_dtype(self.lm)
+            emb = self.lm.embed_tokens
+            s = getattr(emb, "scale", getattr(emb, "embed_scale", getattr(emb, "scalar_embed_scale", 1.0)))
+            self._host_emb_scale = (s.detach() if isinstance(s, torch.Tensor) else torch.tensor(s)).to(device=dev, dtype=dt)
+            if self.ple:
+                pe = self.lm.embed_tokens_per_layer
+                ps = getattr(pe, "scale", getattr(pe, "embed_scale", getattr(pe, "scalar_embed_scale", 1.0)))
+                self._host_ple_scale = (ps.detach() if isinstance(ps, torch.Tensor) else torch.tensor(ps)).to(device=dev, dtype=dt)
+            else:
+                self._host_ple_scale = None
         # one compiled function per layer part, with automatic dynamic shapes (a static compile, then the dimensions
         # that change: rows and tokens). The whole forward compiled as one graph took 15+ minutes of start-up on mini
         # (each recompile of 42 layers; and with dynamic=True every dimension went symbolic and tracing did not end)
         self.compiled = compile
         if compile:
-            self.pre, self.post, self.embed = _compile(_pre), _compile(_post), _compile(self._embed)
+            self.pre, self.post = _compile(_pre), _compile(_post)
+            if self.host_tables:
+                self.embed_from_host = _compile(self._embed_from_host)
+            else:
+                self.embed = _compile(self._embed)
 
     @staticmethod
     def _fuse(mods):
@@ -381,20 +405,27 @@ class Gemma4Graph:
         return n
 
     @torch.no_grad()
-    def _fp8_block(self, keep=0, layers=None, int8=False):
+    def _fp8_block(self, keep=0, layers=None, int8=False, w8a16=False):
         """Block-scaled FP8 weights (basal/fp8block.py: 128 x 128 blocks, activations in 1 x 128 tiles) for the
         projections the layers run: q / k / v / o and gate / up / down, merged or not (every size is a multiple of 128,
         so a merged weight's blocks are its parts' blocks; the parts become views of it and transformers' forward of
         the model still runs). The per-layer input projections (E2B / E4B), the embeddings and the head stay as loaded.
         Layer by layer, so the bf16 weights are freed as it goes (31B: 59 GB -> 31 GB). The first `keep` and the last
         `keep` layers stay bf16 (--fp8-bf16-layers). layers: their indices (default every layer). int8: block-scaled
-        int8 instead (basal/int8block.py, --mode int8; the same blocks). -> the number of GEMMs."""
+        int8 instead (basal/int8block.py, --mode int8; the same blocks); w8a16: weight-only int8 with bf16 activations.
+        -> the number of GEMMs."""
         from .fp8block import BLOCK, BlockFP8Linear, fits, sm90
         idxs = range(len(self.layers)) if layers is None else layers
-        dev = next((p.device for i in idxs for p in self.layers[i].parameters()), self.lm.embed_tokens.weight.device)
-        if int8:
+        from .gemma4 import decoder_device
+        dev = next((p.device for i in idxs for p in self.layers[i].parameters()), decoder_device(self.lm))
+        if int8 and w8a16:
+            from .int8block import Int8W8A16Linear as BlockFP8Linear, w8a16_build
+            if torch.cuda.is_available() and dev.type == "cuda" and torch.cuda.get_device_capability(dev) >= (8, 0):
+                w8a16_build()
+        elif int8:
             from .int8block import Int8BlockLinear as BlockFP8Linear, build
-            build()  # the Triton kernel, before any layer is compiled
+            if torch.cuda.is_available() and dev.type == "cuda" and torch.cuda.get_device_capability(dev) >= (8, 0):
+                build()  # the Triton kernel, before any layer is compiled
         else:
             sm90(dev)  # which GEMM the layers run, decided before they are compiled
         n = 0
@@ -546,6 +577,41 @@ class Gemma4Graph:
         """Token embeddings (scaled) and, on E2B / E4B, the per-layer inputs [b, L, layers, 256]."""
         h = self.lm.embed_tokens(ids)
         return h, self.lm.project_per_layer_inputs(h, self.lm.get_per_layer_inputs(ids, None)) if self.ple else None
+
+    def _embed_from_host(self, h_raw, ple_raw=None):
+        """Pure-GPU completion of host-gathered embeddings (CUDA-graph capturable): scales raw token embeddings and
+        (on E2B / E4B) scales + projects raw per-layer embeddings."""
+        h = h_raw * self._host_emb_scale
+        if not self.ple:
+            return h, None
+        ple = (ple_raw * self._host_ple_scale).reshape(
+            *h.shape[:2], self.cfg.num_hidden_layers, self.cfg.hidden_size_per_layer_input
+        )
+        return h, self.lm.project_per_layer_inputs(h, ple)
+
+    def gather_host_inputs(self, ids_cpu):
+        """Gather unscaled token embeddings (and PLE rows if present) on CPU from HostRows into pinned CPU tensors."""
+        from .gemma4 import HostRows
+        emb = self.lm.embed_tokens
+        if isinstance(emb, HostRows):
+            h_cpu = emb.gather_host(ids_cpu)
+        else:
+            h_cpu = torch.index_select(emb.weight.data.cpu(), 0, ids_cpu.reshape(-1).cpu()).view(*ids_cpu.shape, -1)
+        ple_cpu = None
+        if self.ple:
+            ple_emb = self.lm.embed_tokens_per_layer
+            if isinstance(ple_emb, HostRows):
+                ple_cpu = ple_emb.gather_host(ids_cpu)
+            else:
+                ple_cpu = torch.index_select(ple_emb.weight.data.cpu(), 0, ids_cpu.reshape(-1).cpu()).view(*ids_cpu.shape, -1)
+        return h_cpu, ple_cpu
+
+    def fill_host_inputs(self, ids_cpu, h_dst, ple_dst=None):
+        """Gather host tables for CPU token ids and copy asynchronously into static GPU buffers (before graph.replay)."""
+        h_cpu, ple_cpu = self.gather_host_inputs(ids_cpu)
+        h_dst.copy_(h_cpu, non_blocking=True)
+        if ple_dst is not None and ple_cpu is not None:
+            ple_dst.copy_(ple_cpu, non_blocking=True)
 
     # -- attention ----------------------------------------------------------------------------------------------------
     @staticmethod
@@ -870,51 +936,60 @@ class Gemma4Graph:
         return m_all, m_ro
 
     def _run(self, kernels, ids, pos, kv=None, prefix=None, mask=None, ro=None, between=None, pads=None,
-             compiled=False, cu=None, twl=None):
+             compiled=False, cu=None, twl=None, pre_emb=None):
         """kernels: per layer type; ids / pos [b, L]; kv: per own layer (K, V) buffers [b, kv heads, L, d] that receive
         this pass's keys and values (pass 1; a shorter buffer receives the last ones: kv_lens); prefix: per own layer
         (K, V) [b, kv heads, P, d] (sliding layers: the last kv_lens of the root may be all there is) the rows continue
         (pass 2) with mask (the trie: additive, or a TreeMask for flex); ro [b, R]: readout positions -> final hidden states
         [b, R, D] (None: every position, [b, L, D]); between(i) is called before layer i (the long lane); pads: the
-        padded index tensors of the flex masks (_pads); compiled: the compiled layer functions; twl: two-way rows (_plain_masks). The masks of every
-        query and of the readout rows are built here (_masks; the kernel follows the mask). A layer is two functions
-        (_pre, _post), so the rows-only layers can split after the keys and values; a shared layer's keys and values
-        are those its source layer kept."""
+        padded index tensors of the flex masks (_pads); compiled: the compiled layer functions; twl: two-way rows (_plain_masks);
+        pre_emb: optional (h_raw, ple_raw) GPU tensors already gathered from host tables (CUDA-graph capturable)."""
+        seq_len = pre_emb[0].shape[1] if pre_emb is not None else ids.shape[1]
         if cu is not None:  # compact rows (forward_compact)
-            m_all, m_ro = self._compact_masks(kernels, ids.shape[1], cu, ro, pads)
+            m_all, m_ro = self._compact_masks(kernels, seq_len, cu, ro, pads)
         else:
-            m_all, m_ro = self._masks(kernels, ids.shape[1], pos, prefix, mask, ro, pads or {}, twl)
-        pre, post, embed = (self.pre, self.post, self.embed) if compiled else (_pre, _post, self._embed)
-        h, pli = embed(ids)
+            m_all, m_ro = self._masks(kernels, seq_len, pos, prefix, mask, ro, pads or {}, twl)
+        pre, post = (self.pre, self.post) if compiled else (_pre, _post)
+        if pre_emb is not None:
+            efh = self.embed_from_host if compiled else self._embed_from_host
+            h, pli = efh(*pre_emb)
+        else:
+            embed = self.embed if compiled else self._embed
+            h, pli = embed(ids)
         types = set(self.types)
         cs = {t: self._rope(pos, t, h.dtype) for t in types}
         masks, kept = m_all, {}
-        for i, (P, C) in enumerate(self.args):
-            if between is not None:
-                between(i)
-            t = self.types[i]
-            buf = kv[i] if kv is not None and self.own[i] else (None, None)
-            tail = buf[0] is not None and buf[0].shape[2] < ids.shape[1]  # a sliding layer's window (kv_lens)
-            pre_kv = prefix[i] if prefix is not None and self.own[i] else (None, None)
-            q, k, v = pre(h, P, C, *cs[t], *((None, None) if tail else buf), *pre_kv)
-            if tail:
-                n = buf[0].shape[2]
-                buf[0].copy_(k[:, :, -n:])
-                buf[1].copy_(v[:, :, -n:])
-            if self.own[i]:
-                if i in self.store:
-                    kept[t] = (k, v)
-            else:
-                k, v = kept[t]
-            if ro is not None and i == self.last_kv:  # from here on, the readout rows only
-                g = ro[:, :, None]
-                h, q = h.gather(1, g.expand(-1, -1, h.shape[-1])), q.gather(1, g.expand(-1, -1, q.shape[-1]))
-                if pli is not None:
-                    pli = pli.gather(1, ro[:, :, None, None].expand(-1, -1, *pli.shape[2:]))
-                cs = {u: tuple(c.gather(1, g.expand(-1, -1, c.shape[-1])) for c in cs[u]) for u in types}
-                masks = m_ro
-            h = post(h, q, k, v, P, C, *cs[t], masks[t], pli[:, :, i] if pli is not None else None)
-        return _rms(h, self.lm.norm.weight, self.cfg.rms_norm_eps)
+        prev_scores = Gemma4Graph.SCORES
+        Gemma4Graph.SCORES = self.scores_cap
+        try:
+            for i, (P, C) in enumerate(self.args):
+                if between is not None:
+                    between(i)
+                t = self.types[i]
+                buf = kv[i] if kv is not None and self.own[i] else (None, None)
+                tail = buf[0] is not None and buf[0].shape[2] < seq_len  # a sliding layer's window (kv_lens)
+                pre_kv = prefix[i] if prefix is not None and self.own[i] else (None, None)
+                q, k, v = pre(h, P, C, *cs[t], *((None, None) if tail else buf), *pre_kv)
+                if tail:
+                    n = buf[0].shape[2]
+                    buf[0].copy_(k[:, :, -n:])
+                    buf[1].copy_(v[:, :, -n:])
+                if self.own[i]:
+                    if i in self.store:
+                        kept[t] = (k, v)
+                else:
+                    k, v = kept[t]
+                if ro is not None and i == self.last_kv:  # from here on, the readout rows only
+                    g = ro[:, :, None]
+                    h, q = h.gather(1, g.expand(-1, -1, h.shape[-1])), q.gather(1, g.expand(-1, -1, q.shape[-1]))
+                    if pli is not None:
+                        pli = pli.gather(1, ro[:, :, None, None].expand(-1, -1, *pli.shape[2:]))
+                    cs = {u: tuple(c.gather(1, g.expand(-1, -1, c.shape[-1])) for c in cs[u]) for u in types}
+                    masks = m_ro
+                h = post(h, q, k, v, P, C, *cs[t], masks[t], pli[:, :, i] if pli is not None else None)
+            return _rms(h, self.lm.norm.weight, self.cfg.rms_norm_eps)
+        finally:
+            Gemma4Graph.SCORES = prev_scores
 
     def _kernels(self, dense=False):
         """The kernels of a call: the configured ones, or the math kernel for pass 2 with a dense mask (flex takes the
@@ -924,19 +999,20 @@ class Gemma4Graph:
         return {t: "math" for t in self.kernels}
 
     @torch.no_grad()
-    def forward(self, ids, kv=None, ro=None, between=None, compiled=True, twl=None):
+    def forward(self, ids, kv=None, ro=None, between=None, compiled=True, twl=None, pre_emb=None):
         """Plain causal rows [b, L] from position 0 (right padding cannot reach a real token); kv: per own layer
         (K, V) buffers [b, kv heads, L, d] that receive the keys and values (pass 1); ro [b, R]: readout positions ->
         [b, R, D] (None: [b, L, D]); between(i) before layer i (the long lane: uncompiled, one layer at a time).
         compiled: through the compiled forward (when the engine compiles; shapes without a graph run uncompiled).
         twl [b]: per row the last token its global layers read both ways (a two-way row: its last real token; a
         prefix-bidirectional model: the last token of the state prefix), else -1; the global layers' kernel is then
-        math or flex (_twoway_block)."""
-        L = ids.shape[1]
-        pos = torch.arange(L, device=ids.device)[None].expand(ids.shape[0], L)
+        math or flex (_twoway_block). pre_emb: optional (h_raw, ple_raw) already gathered from host tables."""
+        b, L = (pre_emb[0].shape[:2] if pre_emb is not None else ids.shape[:2])
+        dev = pre_emb[0].device if pre_emb is not None else ids.device
+        pos = torch.arange(L, device=dev)[None].expand(b, L)
         compiled = compiled and between is None
         return self._run(self.kernels, ids, pos, kv=kv, ro=ro, between=between, pads=self._pads(pos, None, ro),
-                         compiled=compiled and self.compiled, twl=twl)
+                         compiled=compiled and self.compiled, twl=twl, pre_emb=pre_emb)
 
     @torch.no_grad()
     def forward_compact(self, ids, pos, cu, ro, compiled=True):

@@ -26,7 +26,7 @@ help:
 	  'make loadtest Load-test URL; optional INPUT contains simple JSONL questions' \
 	  'Variables: PYTHON UV EXTRAS MODEL MODE HOST PORT URL INPUT OUTPUT GGUF OLLAMA_MODEL ARGS' \
 	  'MODEL empty: basal-serve loads Remek/basal-3.0-mini, basal-bench needs MODEL; HOST=0.0.0.0 listens on every interface' \
-	  'MODE: eager fast fast-nocompile fast-exit fp8 nvfp4 int8 vllm sglang mlx mlx-q8 mps gguf strix ollama llamacpp tpu' \
+	  'MODE: eager fast fast-nocompile fast-exit fp8 nvfp4 int8 vllm sglang mlx mlx-q8 mps gguf edge strix ollama llamacpp tpu' \
 	  'GGUF mode requires GGUF=<file>; Ollama mode requires OLLAMA_MODEL=<import name>' \
 	  'ARGS appends CLI options (shell quoting applies); see CONTRIBUTING.md for setup and examples.'
 
@@ -40,7 +40,7 @@ test:
 	"$$PYTHON" -m pytest $(ARGS)
 
 check-backend:
-	@if [ "$$MODE" = gguf ] && [ -z "$$GGUF" ]; then echo 'MODE=gguf requires GGUF=<file>' >&2; exit 1; fi
+	@if { [ "$$MODE" = gguf ] || [ "$$MODE" = edge ]; } && [ -z "$$GGUF" ]; then echo "MODE=$$MODE requires GGUF=<file>" >&2; exit 1; fi
 	@if [ -n "$$GGUF" ] && { [ ! -f "$$GGUF" ] || [ ! -r "$$GGUF" ]; }; then echo 'GGUF must be a readable file' >&2; exit 1; fi
 	@if [ "$$MODE" = ollama ] && [ -z "$$OLLAMA_MODEL" ]; then echo 'MODE=ollama requires OLLAMA_MODEL=<import name>' >&2; exit 1; fi
 

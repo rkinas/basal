@@ -1,0 +1,3104 @@
+{
+  "release": "3.0.7",
+  "public_parity_set": {
+    "num_decisions": 2052,
+    "num_gold": 2045,
+    "num_groups": 445,
+    "margin_threshold": 0.2,
+    "nano_margin_count": 1890,
+    "mini_margin_count": 1883,
+    "reference_fp32_paths": {
+      "nano": "edge307/quality/parity/nano-fp32",
+      "mini": "edge307/quality/parity/mini-fp32"
+    },
+    "bf16_baseline_mean_dp_vs_fp32": {
+      "nano": 0.004402,
+      "mini": 0.003065
+    },
+    "tier2_gate_max_mean_dp_vs_fp32": {
+      "nano": 0.008804,
+      "mini": 0.00613
+    }
+  },
+  "files": {
+    "nano-f16": {
+      "model": "nano",
+      "gguf_path": "edge307/runtime/nano-f16.gguf",
+      "recipe": null,
+      "disk_bytes": 9273528416,
+      "disk_gib": 8.637,
+      "release_filename": "basal-omni-2.0-nano-edge-F16.gguf"
+    },
+    "nano-tier1": {
+      "model": "nano",
+      "gguf_path": "edge307/quality/gguf/nano-tier1.gguf",
+      "recipe": "tools/edge/recipes/nano-tier1.json",
+      "disk_bytes": 3836744000,
+      "disk_gib": 3.573,
+      "blocks_gib": 1.998,
+      "ple_table_gib": 1.162,
+      "token_embd_gib": 0.398,
+      "release_filename": "basal-omni-2.0-nano-edge-Q8.gguf"
+    },
+    "nano-tier2": {
+      "model": "nano",
+      "gguf_path": "edge307/quality/gguf/nano-tier2-recut.gguf",
+      "recipe": "tools/edge/recipes/nano-tier2.json",
+      "disk_bytes": 3464958272,
+      "disk_gib": 3.227,
+      "blocks_gib": 1.743,
+      "ple_table_gib": 1.162,
+      "token_embd_gib": 0.308,
+      "release_filename": "basal-omni-2.0-nano-edge-Q6.gguf"
+    },
+    "mini-f16": {
+      "model": "mini",
+      "gguf_path": "edge307/runtime/mini-f16.gguf",
+      "recipe": null,
+      "disk_bytes": 14942972416,
+      "disk_gib": 13.917,
+      "release_filename": "basal-omni-2.0-mini-edge-F16.gguf"
+    },
+    "mini-tier1": {
+      "model": "mini",
+      "gguf_path": "edge307/quality/gguf/mini-tier1-ple-q6k.gguf",
+      "recipe": "tools/edge/recipes/mini-tier1.json",
+      "disk_bytes": 7840606944,
+      "disk_gib": 7.302,
+      "blocks_gib": 4.47,
+      "ple_table_gib": 2.153,
+      "token_embd_gib": 0.664,
+      "release_filename": "basal-omni-2.0-mini-edge-Q8.gguf"
+    },
+    "mini-tier2": {
+      "model": "mini",
+      "gguf_path": "edge307/quality/gguf/mini-tier2-ple-q6k.gguf",
+      "recipe": "tools/edge/recipes/mini-tier2.json",
+      "disk_bytes": 6940797664,
+      "disk_gib": 6.464,
+      "blocks_gib": 3.783,
+      "ple_table_gib": 2.153,
+      "token_embd_gib": 0.513,
+      "release_filename": "basal-omni-2.0-mini-edge-Q5.gguf"
+    }
+  },
+  "runtimes": [
+    {
+      "id": "pytorch_fp32_dequant",
+      "label": "PyTorch FP32 bs=1"
+    },
+    {
+      "id": "cuda_cublas",
+      "label": "CUDA cuBLAS"
+    },
+    {
+      "id": "cuda_sm120",
+      "label": "CUDA SM120 (RTX 5080, RunPod preflight)"
+    },
+    {
+      "id": "cuda_sm86",
+      "label": "CUDA SM86 (RTX 3090, RunPod preflight)"
+    },
+    {
+      "id": "vulkan_nointdot",
+      "label": "Vulkan (int-dot off)"
+    },
+    {
+      "id": "cpu_amx_w8a16",
+      "label": "CPU amx-w8a16"
+    },
+    {
+      "id": "cpu_amx_bf16",
+      "label": "CPU amx-bf16"
+    },
+    {
+      "id": "cpu_avx2_w8a16",
+      "label": "CPU avx2-w8a16"
+    },
+    {
+      "id": "cpu_avx2_f16",
+      "label": "CPU avx2-f16"
+    },
+    {
+      "id": "metal",
+      "label": "Metal (Apple Silicon)"
+    },
+    {
+      "id": "cpu_avx512_w8a16",
+      "label": "CPU avx512-w8a16"
+    },
+    {
+      "id": "cpu_avx512_bf16",
+      "label": "CPU avx512-bf16"
+    },
+    {
+      "id": "vulkan_strix_halo",
+      "label": "Vulkan (Radeon 8060S, RADV)"
+    }
+  ],
+  "matrix": {
+    "nano-f16": {
+      "pytorch_fp32_dequant": {
+        "status": "not_applicable",
+        "reason": "F16 base file (unquantized reference)"
+      },
+      "cuda_cublas": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.001514,
+        "bf16_ratio": 0.34,
+        "p99_dp": 0.012023,
+        "max_dp": 0.028044,
+        "same_top_all": 0.999025,
+        "same_top_all_count": "2050/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999995,
+        "hidden_cos_min": 0.999478,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.146,
+          0.146
+        ],
+        "backend": "CUDA0 weights=3580MiB arena=497MiB reserve=384MiB blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "nano-f16.gguf",
+        "elapsed_s": 29.67,
+        "status": "measured",
+        "source_file": "edge307/runtime/nano-cuda-f16-report.json",
+        "job": "67538892",
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=3580MiB arena=464MiB reserve=896MiB blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 10.94,
+              "peak_rss_mib": 637.3
+            },
+            "1024": {
+              "median_ms": 43.102,
+              "peak_rss_mib": 778.6
+            },
+            "4096": {
+              "median_ms": 202.242,
+              "peak_rss_mib": 1294.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/confirmed-nano-cuda-F16.jsonl"
+        ],
+        "speed_job": "67538897",
+        "peak_vram_mib": 4823,
+        "vram_source_file": "edge307/runtime/confirmed-nano-cuda-F16.vram",
+        "same_top_all_matched": 2050,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_nointdot": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.0003,
+        "bf16_ratio": 0.07,
+        "p99_dp": 0.0026,
+        "max_dp": 0.012392,
+        "same_top_all": 0.999025,
+        "same_top_all_count": "2050/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.99997,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.149,
+          0.0
+        ],
+        "backend": "Vulkan0 weights=3580MiB arena=473MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-nano-edge-F16.gguf",
+        "elapsed_s": 43.67,
+        "status": "measured",
+        "source_file": "h100-vulkan-final/out/nano-f16-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=3580MiB arena=450MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 13.547,
+              "peak_rss_mib": 177.7
+            },
+            "1024": {
+              "median_ms": 29.204,
+              "peak_rss_mib": 216.2
+            },
+            "4096": {
+              "median_ms": 218.063,
+              "peak_rss_mib": 366.3
+            }
+          }
+        },
+        "speed_source_files": [
+          "h100-vulkan-final/out/nano-f16.bench.jsonl"
+        ],
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2050,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 file uses amx-bf16 on AMX servers"
+      },
+      "cpu_amx_bf16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.001314,
+        "bf16_ratio": 0.3,
+        "p99_dp": 0.010798,
+        "max_dp": 0.027968,
+        "same_top_all": 0.999025,
+        "same_top_all_count": "2050/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999997,
+        "hidden_cos_min": 0.999729,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "CPU AMX_INT8 threads=8 AMX_BF16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "nano-f16.gguf",
+        "elapsed_s": 459.23,
+        "status": "measured",
+        "source_file": "edge307/runtime/nano-amx-bf16-report.json",
+        "job": "67538886",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AMX_INT8 threads=8 AMX_BF16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 133.352,
+              "peak_rss_mib": 3650.8
+            },
+            "1024": {
+              "median_ms": 627.536,
+              "peak_rss_mib": 3848.2
+            },
+            "4096": {
+              "median_ms": 3594.898,
+              "peak_rss_mib": 4597.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/dev-nano-f16.gguf-bf16-8.jsonl"
+        ],
+        "same_top_all_matched": 2050,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_avx2_f16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.000136,
+        "bf16_ratio": 0.03,
+        "p99_dp": 0.000995,
+        "max_dp": 0.002859,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999991,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "CPU AVX2 threads=16 AVX2_F16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "nano-f16.gguf",
+        "elapsed_s": 920.45,
+        "status": "measured",
+        "source_file": "edge307/runtime/nano-avx2-tuned-f16-report.json",
+        "job": "67538927",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AVX2 threads=8 AVX2_F16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 641.419,
+              "peak_rss_mib": 3670.8
+            },
+            "1024": {
+              "median_ms": 2481.762,
+              "peak_rss_mib": 3852.1
+            },
+            "4096": {
+              "median_ms": 10964.057,
+              "peak_rss_mib": 4621.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/lp-nano-tuned-avx2-f16.jsonl",
+          "edge307/runtime/lp-nano-tuned-avx2-f16-long.jsonl"
+        ],
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "metal": {
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/metal-report.json",
+        "job": "local-mac-m4pro (bitwise re-verified in final-f98c9b7af337/metal-full)",
+        "backend": "MTL0 weights=3580MiB arena=473MiB reserve=384MiB gather_threads=8 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "nano-f16.gguf",
+        "elapsed_s": 172.32,
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.000226,
+        "bf16_ratio": 0.05,
+        "p99_dp": 0.00184,
+        "max_dp": 0.008097,
+        "same_top_all": 0.999513,
+        "same_top_all_count": "2051/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999969,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "notes": "Apple M4 Pro Metal; compressed-upload wheel metal-compare.log: (2052, 1536) 2052 0.0",
+        "same_top_all_matched": 2051,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm120": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 5080 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx2-f16 on AVX2 CPUs"
+      },
+      "cuda_sm86": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 3090 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx512-bf16."
+      },
+      "cpu_avx512_bf16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.00118,
+        "bf16_ratio": 0.27,
+        "p99_dp": 0.009264,
+        "max_dp": 0.021896,
+        "same_top_all": 0.998051,
+        "same_top_all_count": "2048/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999997,
+        "hidden_cos_min": 0.999783,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.239,
+          0.099
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-nano-edge-F16.gguf",
+        "elapsed_s": 255.43,
+        "status": "measured",
+        "source_file": "gate-cpu-nano-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "4a03e26fbdc489bceb4330811b7ab7ca4e1eb9a7f5a88a076c3824f3253b9256",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 89.751,
+              "peak_rss_mib": 3706.2
+            },
+            "1024": {
+              "median_ms": 297.464,
+              "peak_rss_mib": 3885.4
+            },
+            "4096": {
+              "median_ms": 1415.27,
+              "peak_rss_mib": 4638.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-nano-F16.jsonl"
+        ],
+        "same_top_all_matched": 2048,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.000294,
+        "bf16_ratio": 0.07,
+        "p99_dp": 0.002366,
+        "max_dp": 0.010225,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999976,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "Vulkan0 weights=3580MiB arena=449MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=156MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-nano-edge-F16.gguf",
+        "elapsed_s": 152.18,
+        "status": "measured",
+        "source_file": "gate-vulkan-nano-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "4a03e26fbdc489bceb4330811b7ab7ca4e1eb9a7f5a88a076c3824f3253b9256",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=3580MiB arena=446MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=147MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 61.004,
+              "peak_rss_mib": 357.6
+            },
+            "1024": {
+              "median_ms": 142.908,
+              "peak_rss_mib": 457.0
+            },
+            "4096": {
+              "median_ms": 469.568,
+              "peak_rss_mib": 819.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-nano-F16.jsonl"
+        ],
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 4532.4,
+          "gtt": 188.9,
+          "combined": 4721.2
+        }
+      }
+    },
+    "nano-tier1": {
+      "pytorch_fp32_dequant": {
+        "sizes": {
+          "disk_bytes": 3836744000,
+          "disk_gib": 3.573,
+          "total_tensor_bytes": 3820927116,
+          "blocks_bytes": 2145302668,
+          "blocks_gib": 1.998,
+          "token_embd_gib": 0.398,
+          "ple_table_gib": 1.162,
+          "categories_mb": {
+            "token_embd": 408.0,
+            "ple_table": 1190.0,
+            "ple_proj": 54.35,
+            "attn": 413.14,
+            "mlp": 1578.02,
+            "norms_other": 0.42
+          },
+          "types_mb": {
+            "F16": 305.25,
+            "F32": 1.09,
+            "IQ4_XS": 1190.0,
+            "Q8_0": 2147.58
+          }
+        },
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007044,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.050493,
+        "max_dp": 0.084946,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999797,
+        "hidden_cos_min": 0.995279,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.291,
+          0.297
+        ],
+        "vs_bf16": {
+          "mean_dp": 0.00818,
+          "same_top_all": 0.993665,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.098,
+          "acc_ci95_pt": [
+            -0.196,
+            0.442
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/gguf/nano-tier1.eval.json",
+        "job": "67538926",
+        "backend": "PyTorch FP32 bs=1 GGUF dequant (NVIDIA H100 80GB)",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_cublas": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007814,
+        "bf16_ratio": 1.78,
+        "p99_dp": 0.052188,
+        "max_dp": 0.112843,
+        "same_top_all": 0.99269,
+        "same_top_all_count": "2037/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999679,
+        "hidden_cos_min": 0.994585,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.384,
+          0.346
+        ],
+        "backend": "CUDA0 weights=2045MiB arena=450MiB reserve=896MiB blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 29.55,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/matrix/nano-tier1-cuda-fc/check-2052.json",
+        "job": "67539023",
+        "speed": {
+          "threads": 1,
+          "backend": "CUDA0 weights=2045MiB arena=420MiB reserve=896MiB blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 10.85,
+              "peak_rss_mib": 620.9
+            },
+            "1024": {
+              "median_ms": 40.917,
+              "peak_rss_mib": 748.0
+            },
+            "4096": {
+              "median_ms": 204.794,
+              "peak_rss_mib": 1157.9
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/matrix/nano-tier1-cuda-fc/speed.jsonl"
+        ],
+        "speed_job": "67539023",
+        "peak_vram_mib": 3279,
+        "vram_source_file": "edge307/runtime/pkg/matrix/nano-tier1-cuda-fc/memory-67539023",
+        "same_top_all_matched": 2037,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_nointdot": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007036,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.049761,
+        "max_dp": 0.086249,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999797,
+        "hidden_cos_min": 0.995339,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.294,
+          0.295
+        ],
+        "backend": "Vulkan0 weights=2045MiB arena=414MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q8.gguf",
+        "elapsed_s": 48.42,
+        "vs_bf16": {
+          "source_file": "h100-vulkan-final/out/nano-tier1-vs-bf16.json",
+          "mean_dp": 0.008188,
+          "same_top_all": 0.993665,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.098,
+          "acc_ci95_pt": [
+            -0.2,
+            0.437
+          ]
+        },
+        "status": "measured",
+        "source_file": "h100-vulkan-final/out/nano-tier1-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=2045MiB arena=393MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 12.977,
+              "peak_rss_mib": 144.8
+            },
+            "1024": {
+              "median_ms": 27.66,
+              "peak_rss_mib": 162.3
+            },
+            "4096": {
+              "median_ms": 176.337,
+              "peak_rss_mib": 250.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "h100-vulkan-final/out/nano-tier1.bench.jsonl"
+        ],
+        "speed_job": "RunPod H100 (final wheel)",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_w8a16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007296,
+        "bf16_ratio": 1.66,
+        "p99_dp": 0.055836,
+        "max_dp": 0.081467,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999791,
+        "hidden_cos_min": 0.993375,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.659658,
+        "acc_delta_pt": -0.147,
+        "acc_ci95_pt": [
+          -0.481,
+          0.191
+        ],
+        "backend": "CPU AMX_INT8 threads=8 AMX_BF16 W8A16 prefill=amx-w8a16(explicit) blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 449.8,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/matrix/nano-tier1-w8a16/check-2052.json",
+        "job": "67539081",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AMX_INT8 threads=8 AMX_BF16 W8A16 prefill=amx-w8a16(explicit) blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 144.311,
+              "peak_rss_mib": 2129.8
+            },
+            "1024": {
+              "median_ms": 748.515,
+              "peak_rss_mib": 2308.0
+            },
+            "4096": {
+              "median_ms": 4104.832,
+              "peak_rss_mib": 3003.6
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/matrix/nano-tier1-w8a16/speed.jsonl"
+        ],
+        "speed_job": "67539081",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_bf16": {
+        "status": "not_applicable",
+        "reason": "amx-bf16 is for F16/BF16 transformer files (tier1 uses amx-w8a16; tier2 targets GPU/Metal)"
+      },
+      "cpu_avx2_f16": {
+        "status": "not_applicable",
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
+      },
+      "metal": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007042,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.049763,
+        "max_dp": 0.085899,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999797,
+        "hidden_cos_min": 0.99513,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.348,
+          0.248
+        ],
+        "backend": "MTL0 weights=2045MiB arena=414MiB reserve=384MiB gather_threads=4 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 169.95,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/nano-tier1-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=2045MiB arena=393MiB reserve=384MiB gather_threads=4 upload=q8_0/iq4_xs blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 58.146,
+              "peak_rss_mib": 4261.7
+            },
+            "1024": {
+              "median_ms": 208.14,
+              "peak_rss_mib": 4321.0
+            },
+            "4096": {
+              "median_ms": 911.278,
+              "peak_rss_mib": 4582.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/nano-tier1-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007726,
+        "bf16_ratio": 1.76,
+        "p99_dp": 0.054358,
+        "max_dp": 0.100897,
+        "same_top_all": 0.99269,
+        "same_top_all_count": "2037/2052",
+        "same_top_all_matched": 2037,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.99968,
+        "hidden_cos_min": 0.995749,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.431,
+          0.297
+        ],
+        "backend": "CUDA0 weights=2045MiB arena=421MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=262 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 21.22,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/nano-tier1/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=2045MiB arena=393MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=258 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 7.779,
+              "peak_rss_mib": 607.5
+            },
+            "1024": {
+              "median_ms": 17.41,
+              "peak_rss_mib": 702.8
+            },
+            "4096": {
+              "median_ms": 100.496,
+              "peak_rss_mib": 1052.1
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier1/speed.jsonl"
+        ],
+        "peak_vram_mib": 2866,
+        "vram_source_file": "vram/nano-tier1.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007032,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.050134,
+        "max_dp": 0.084821,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999797,
+        "hidden_cos_min": 0.995176,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.294,
+          0.295
+        ],
+        "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 584.72,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/avx-w8/auto1/nano-tier1-avx2-auto/2052-67539237/check.json",
+        "job": "67539237",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 569.164,
+              "peak_rss_mib": 2129.4
+            },
+            "1024": {
+              "median_ms": 2897.096,
+              "peak_rss_mib": 2293.7
+            },
+            "4096": {
+              "median_ms": 14099.764,
+              "peak_rss_mib": 2957.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/avx-w8/auto1/nano-tier1-avx2-auto/speed-67539239/speed.jsonl"
+        ],
+        "speed_job": "67539239",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007656,
+        "bf16_ratio": 1.74,
+        "p99_dp": 0.050461,
+        "max_dp": 0.078927,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_all_matched": 2041,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.999684,
+        "hidden_cos_min": 0.996458,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661614,
+        "acc_delta_pt": 0.049,
+        "acc_ci95_pt": [
+          -0.248,
+          0.347
+        ],
+        "backend": "CUDA0 weights=2045MiB arena=421MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=415 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "nano-tier1.gguf",
+        "elapsed_s": 36.64,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/nano-tier1/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=2045MiB arena=393MiB reserve=896MiB gather_threads=4 upload=q8_0/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=388 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 13.01,
+              "peak_rss_mib": 582.8
+            },
+            "1024": {
+              "median_ms": 29.982,
+              "peak_rss_mib": 598.8
+            },
+            "4096": {
+              "median_ms": 144.042,
+              "peak_rss_mib": 682.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier1/speed.jsonl"
+        ],
+        "peak_vram_mib": 2834,
+        "vram_source_file": "vram/nano-tier1.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007364,
+        "bf16_ratio": 1.67,
+        "p99_dp": 0.053264,
+        "max_dp": 0.087924,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999788,
+        "hidden_cos_min": 0.994953,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660147,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.442,
+          0.242
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q8.gguf",
+        "elapsed_s": 229.52,
+        "status": "measured",
+        "source_file": "gate-cpu-nano-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "408ba71cd5f2753e4c6340e446c6908c6c7d0c18e740a19563b3118d0fce1d6c",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 83.026,
+              "peak_rss_mib": 2172.5
+            },
+            "1024": {
+              "median_ms": 283.156,
+              "peak_rss_mib": 2344.6
+            },
+            "4096": {
+              "median_ms": 1384.976,
+              "peak_rss_mib": 3044.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-nano-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "Q8 files use avx512-w8a16."
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007017,
+        "bf16_ratio": 1.59,
+        "p99_dp": 0.049719,
+        "max_dp": 0.086086,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999798,
+        "hidden_cos_min": 0.995638,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.294,
+          0.295
+        ],
+        "backend": "Vulkan0 weights=2045MiB arena=449MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=97MiB gather_threads=4 upload=q8_0/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q8.gguf",
+        "elapsed_s": 96.23,
+        "status": "measured",
+        "source_file": "gate-vulkan-nano-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "408ba71cd5f2753e4c6340e446c6908c6c7d0c18e740a19563b3118d0fce1d6c",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=2045MiB arena=446MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=90MiB gather_threads=4 upload=q8_0/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q8_0 ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 34.863,
+              "peak_rss_mib": 272.7
+            },
+            "1024": {
+              "median_ms": 96.402,
+              "peak_rss_mib": 358.6
+            },
+            "4096": {
+              "median_ms": 413.661,
+              "peak_rss_mib": 643.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-nano-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 3045.3,
+          "gtt": 131.8,
+          "combined": 3177.2
+        }
+      }
+    },
+    "nano-tier2": {
+      "pytorch_fp32_dequant": {
+        "sizes": {
+          "disk_bytes": 3464958272,
+          "disk_gib": 3.227,
+          "total_tensor_bytes": 3449141388,
+          "blocks_bytes": 1871034508,
+          "blocks_gib": 1.743,
+          "token_embd_gib": 0.308,
+          "ple_table_gib": 1.162,
+          "categories_mb": {
+            "token_embd": 315.0,
+            "ple_table": 1190.0,
+            "ple_proj": 54.35,
+            "attn": 413.14,
+            "mlp": 1316.46,
+            "norms_other": 0.42
+          },
+          "types_mb": {
+            "F16": 305.25,
+            "F32": 1.09,
+            "IQ4_XS": 1190.0,
+            "Q6_K": 1200.94,
+            "Q8_0": 592.08
+          }
+        },
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007903,
+        "bf16_ratio": 1.8,
+        "p99_dp": 0.051808,
+        "max_dp": 0.102973,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999703,
+        "hidden_cos_min": 0.994001,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660147,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.391,
+          0.196
+        ],
+        "vs_bf16": {
+          "mean_dp": 0.009013,
+          "same_top_all": 0.994639,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.0,
+          "acc_ci95_pt": [
+            -0.295,
+            0.298
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/gguf/nano-tier2-recut.eval.json",
+        "job": "67539058",
+        "backend": "PyTorch FP32 bs=1 GGUF dequant (NVIDIA H100 80GB)",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_cublas": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.008537,
+        "bf16_ratio": 1.94,
+        "p99_dp": 0.056536,
+        "max_dp": 0.106962,
+        "same_top_all": 0.993177,
+        "same_top_all_count": "2038/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999582,
+        "hidden_cos_min": 0.995899,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.661125,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.346,
+          0.349
+        ],
+        "backend": "CUDA0 weights=1784MiB arena=450MiB reserve=896MiB blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "nano-c1.gguf",
+        "elapsed_s": 30.98,
+        "vs_bf16": {
+          "source_file": "edge307/quality/recut/out/nano-c1-vs-bf16.json",
+          "mean_dp": 0.00964,
+          "same_top_all": 0.991228,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.098,
+          "acc_ci95_pt": [
+            -0.293,
+            0.494
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/recut/out/nano-c1-vs-fp32.json",
+        "job": "67539038",
+        "speed": {
+          "threads": 1,
+          "backend": "CUDA0 weights=1784MiB arena=420MiB reserve=896MiB blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 10.885,
+              "peak_rss_mib": 624.8
+            },
+            "1024": {
+              "median_ms": 40.925,
+              "peak_rss_mib": 747.9
+            },
+            "4096": {
+              "median_ms": 221.418,
+              "peak_rss_mib": 1143.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/quality/gguf/nano-tier2-recut.bench.jsonl"
+        ],
+        "speed_job": "67539058",
+        "peak_vram_mib": 3019,
+        "vram_source_file": "edge307/quality/recut/out/nano-c1.vram_peak",
+        "same_top_all_matched": 2038,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_nointdot": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007888,
+        "bf16_ratio": 1.79,
+        "p99_dp": 0.052619,
+        "max_dp": 0.103741,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999703,
+        "hidden_cos_min": 0.993406,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.348,
+          0.248
+        ],
+        "backend": "Vulkan0 weights=1784MiB arena=412MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q6.gguf",
+        "elapsed_s": 41.27,
+        "vs_bf16": {
+          "source_file": "h100-vulkan-final/out/nano-tier2-vs-bf16.json",
+          "mean_dp": 0.008995,
+          "same_top_all": 0.994152,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.049,
+          "acc_ci95_pt": [
+            -0.248,
+            0.351
+          ]
+        },
+        "status": "measured",
+        "source_file": "h100-vulkan-final/out/nano-tier2-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=1784MiB arena=391MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 12.976,
+              "peak_rss_mib": 146.3
+            },
+            "1024": {
+              "median_ms": 26.139,
+              "peak_rss_mib": 162.1
+            },
+            "4096": {
+              "median_ms": 186.432,
+              "peak_rss_mib": 251.1
+            }
+          }
+        },
+        "speed_source_files": [
+          "h100-vulkan-final/out/nano-tier2.bench.jsonl"
+        ],
+        "speed_job": "RunPod H100 (final wheel)",
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_w8a16": {
+        "status": "not_applicable",
+        "reason": "Contains Q6_K FFN blocks (not eligible for Q8_0+F16 amx-w8a16; GPU/Metal tier)"
+      },
+      "cpu_amx_bf16": {
+        "status": "not_applicable",
+        "reason": "amx-bf16 is for F16/BF16 transformer files (tier1 uses amx-w8a16; tier2 targets GPU/Metal)"
+      },
+      "cpu_avx2_f16": {
+        "status": "not_applicable",
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
+      },
+      "metal": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007891,
+        "bf16_ratio": 1.79,
+        "p99_dp": 0.051525,
+        "max_dp": 0.104485,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999703,
+        "hidden_cos_min": 0.993696,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660147,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.395,
+          0.197
+        ],
+        "backend": "MTL0 weights=1784MiB arena=407MiB reserve=384MiB gather_threads=4 upload=f32/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "nano-tier2.gguf",
+        "elapsed_s": 164.98,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/nano-tier2-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=1784MiB arena=386MiB reserve=384MiB gather_threads=4 upload=f32/iq4_xs blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 57.159,
+              "peak_rss_mib": 3733.3
+            },
+            "1024": {
+              "median_ms": 213.328,
+              "peak_rss_mib": 3814.8
+            },
+            "4096": {
+              "median_ms": 901.128,
+              "peak_rss_mib": 4068.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/nano-tier2-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.008489,
+        "bf16_ratio": 1.93,
+        "p99_dp": 0.057416,
+        "max_dp": 0.12345,
+        "same_top_all": 0.992203,
+        "same_top_all_count": "2036/2052",
+        "same_top_all_matched": 2036,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.999584,
+        "hidden_cos_min": 0.99437,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.659169,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.576,
+          0.148
+        ],
+        "backend": "CUDA0 weights=1784MiB arena=420MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=256 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "nano-tier2-recut.gguf",
+        "elapsed_s": 20.65,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/nano-tier2-recut/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=1784MiB arena=391MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=256 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 7.539,
+              "peak_rss_mib": 606.9
+            },
+            "1024": {
+              "median_ms": 17.148,
+              "peak_rss_mib": 704.1
+            },
+            "4096": {
+              "median_ms": 101.841,
+              "peak_rss_mib": 1036.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier2-recut/speed.jsonl"
+        ],
+        "peak_vram_mib": 2604,
+        "vram_source_file": "vram/nano-tier2-recut.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "Contains K-quant FFN blocks (not eligible for Q8_0+F16 avx2-w8a16; GPU/Metal tier)"
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.008603,
+        "bf16_ratio": 1.95,
+        "p99_dp": 0.055917,
+        "max_dp": 0.11015,
+        "same_top_all": 0.993177,
+        "same_top_all_count": "2038/2052",
+        "same_top_all_matched": 2038,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "same_top_margin_matched": 1890,
+        "hidden_cos_mean": 0.999583,
+        "hidden_cos_min": 0.993582,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660636,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.39,
+          0.294
+        ],
+        "backend": "CUDA0 weights=1784MiB arena=420MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=421 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "nano-tier2-recut.gguf",
+        "elapsed_s": 36.2,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/nano-tier2-recut/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=1784MiB arena=391MiB reserve=896MiB gather_threads=4 upload=q6_K/iq4_xs cuda_rows=4 cuda_pack=verified cuda_check_ms=415 blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 12.631,
+              "peak_rss_mib": 580.1
+            },
+            "1024": {
+              "median_ms": 30.43,
+              "peak_rss_mib": 594.1
+            },
+            "4096": {
+              "median_ms": 145.379,
+              "peak_rss_mib": 683.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/nano-tier2-recut/speed.jsonl"
+        ],
+        "peak_vram_mib": 2572,
+        "vram_source_file": "vram/nano-tier2-recut.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1890,
+        "mean_dp": 0.007875,
+        "bf16_ratio": 1.79,
+        "p99_dp": 0.05234,
+        "max_dp": 0.102815,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1890/1890",
+        "hidden_cos_mean": 0.999704,
+        "hidden_cos_min": 0.994339,
+        "acc_ref": 0.661125,
+        "acc_cand": 0.660147,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.395,
+          0.197
+        ],
+        "backend": "Vulkan0 weights=1784MiB arena=449MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=95MiB gather_threads=4 upload=q6_K/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+        "model_field": "basal-omni-2.0-nano-edge-Q6.gguf",
+        "elapsed_s": 91.36,
+        "status": "measured",
+        "source_file": "gate-vulkan-nano-Q6.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "4f09ffc85df7c0f678d71fd6d2bcc71413b79205dd688cb1475ac880fcb9ca70",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=1784MiB arena=446MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=88MiB gather_threads=4 upload=q6_K/iq4_xs vk_rows=4 vk_pack=verified blocks=q8_0 mmap token=q6_K ple=iq4_xs",
+          "lengths": {
+            "256": {
+              "median_ms": 33.999,
+              "peak_rss_mib": 437.2
+            },
+            "1024": {
+              "median_ms": 95.998,
+              "peak_rss_mib": 607.0
+            },
+            "4096": {
+              "median_ms": 431.079,
+              "peak_rss_mib": 991.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-nano-Q6.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1890,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 2783.8,
+          "gtt": 130.4,
+          "combined": 2914.1
+        }
+      }
+    },
+    "mini-f16": {
+      "pytorch_fp32_dequant": {
+        "status": "not_applicable",
+        "reason": "F16 base file (unquantized reference)"
+      },
+      "cuda_cublas": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.001252,
+        "bf16_ratio": 0.41,
+        "p99_dp": 0.010215,
+        "max_dp": 0.035325,
+        "same_top_all": 0.999025,
+        "same_top_all_count": "2050/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999988,
+        "hidden_cos_min": 0.99918,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.724694,
+        "acc_delta_pt": 0.098,
+        "acc_ci95_pt": [
+          0.0,
+          0.248
+        ],
+        "backend": "CUDA0 weights=7579MiB arena=811MiB reserve=384MiB blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "mini-f16.gguf",
+        "elapsed_s": 45.54,
+        "status": "measured",
+        "source_file": "edge307/runtime/mini-cuda-f16-report.json",
+        "job": "67538885",
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=7579MiB arena=760MiB reserve=896MiB blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 16.893,
+              "peak_rss_mib": 605.8
+            },
+            "1024": {
+              "median_ms": 63.274,
+              "peak_rss_mib": 801.0
+            },
+            "4096": {
+              "median_ms": 292.169,
+              "peak_rss_mib": 1354.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/confirmed-mini-cuda-F16.jsonl"
+        ],
+        "speed_job": "67538897",
+        "peak_vram_mib": 9139,
+        "vram_source_file": "edge307/runtime/confirmed-mini-cuda-F16.vram",
+        "same_top_all_matched": 2050,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_nointdot": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000202,
+        "bf16_ratio": 0.07,
+        "p99_dp": 0.001758,
+        "max_dp": 0.005675,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999978,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "Vulkan0 weights=7579MiB arena=601MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-mini-edge-F16.gguf",
+        "elapsed_s": 84.59,
+        "status": "measured",
+        "source_file": "h100-vulkan-final/out/mini-f16-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=7579MiB arena=572MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 24.483,
+              "peak_rss_mib": 131.7
+            },
+            "1024": {
+              "median_ms": 67.524,
+              "peak_rss_mib": 157.2
+            },
+            "4096": {
+              "median_ms": 415.501,
+              "peak_rss_mib": 340.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "h100-vulkan-final/out/mini-f16.bench.jsonl"
+        ],
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 file uses amx-bf16 on AMX servers"
+      },
+      "cpu_amx_bf16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000858,
+        "bf16_ratio": 0.28,
+        "p99_dp": 0.006953,
+        "max_dp": 0.018906,
+        "same_top_all": 0.998538,
+        "same_top_all_count": "2049/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999995,
+        "hidden_cos_min": 0.999735,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.146,
+          0.146
+        ],
+        "backend": "CPU AMX_INT8 threads=8 AMX_BF16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "mini-f16.gguf",
+        "elapsed_s": 1195.25,
+        "status": "measured",
+        "source_file": "edge307/runtime/mini-amx-bf16-report.json",
+        "job": "67538887",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AMX_INT8 threads=8 AMX_BF16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 345.872,
+              "peak_rss_mib": 7664.1
+            },
+            "1024": {
+              "median_ms": 1609.945,
+              "peak_rss_mib": 7904.1
+            },
+            "4096": {
+              "median_ms": 8666.99,
+              "peak_rss_mib": 8834.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/dev-mini-f16.gguf-bf16-8.jsonl"
+        ],
+        "same_top_all_matched": 2049,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_avx2_f16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 9.1e-05,
+        "bf16_ratio": 0.03,
+        "p99_dp": 0.000804,
+        "max_dp": 0.002432,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999997,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "CPU AVX2 threads=8 AVX2_F16 prefill=avx2-f16(explicit) blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "mini-f16.gguf",
+        "elapsed_s": 2254.45,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-avx2-f16/check-2052.json",
+        "job": "67539135",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AVX2 threads=8 AVX2_F16 prefill=avx2-f16(explicit) blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 2338.481,
+              "peak_rss_mib": 7684.6
+            },
+            "1024": {
+              "median_ms": 8919.232,
+              "peak_rss_mib": 7918.0
+            },
+            "4096": {
+              "median_ms": 37145.141,
+              "peak_rss_mib": 8863.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/gaps-f98c9b7af337/validation/mini-f16-avx2-f16/speed.jsonl"
+        ],
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "metal": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000135,
+        "bf16_ratio": 0.04,
+        "p99_dp": 0.001144,
+        "max_dp": 0.002972,
+        "same_top_all": 1.0,
+        "same_top_all_count": "2052/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999985,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          0.0,
+          0.0
+        ],
+        "backend": "MTL0 weights=7579MiB arena=601MiB reserve=384MiB gather_threads=4 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "mini-f16.gguf",
+        "elapsed_s": 634.83,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/mini-f16-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=7579MiB arena=572MiB reserve=384MiB gather_threads=4 upload=f16/f16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 197.145,
+              "peak_rss_mib": 10779.5
+            },
+            "1024": {
+              "median_ms": 729.719,
+              "peak_rss_mib": 10779.5
+            },
+            "4096": {
+              "median_ms": 3032.208,
+              "peak_rss_mib": 10779.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/mini-f16-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2052,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm120": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 5080 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx2-f16 on AVX2 CPUs"
+      },
+      "cuda_sm86": {
+        "status": "not_applicable",
+        "reason": "Preflight RTX 3090 (RunPod) run covered the four quantized GPU tiers only"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "F16 files use avx512-bf16."
+      },
+      "cpu_avx512_bf16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000841,
+        "bf16_ratio": 0.27,
+        "p99_dp": 0.007245,
+        "max_dp": 0.021959,
+        "same_top_all": 0.999513,
+        "same_top_all_count": "2051/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999995,
+        "hidden_cos_min": 0.999706,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723227,
+        "acc_delta_pt": -0.049,
+        "acc_ci95_pt": [
+          -0.15,
+          0.0
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-mini-edge-F16.gguf",
+        "elapsed_s": 746.23,
+        "status": "measured",
+        "source_file": "gate-cpu-mini-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "5bb7b20e1cf00b56667c59dc5afe1225cd9d853a60024c1b6609a14f83d28370",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_BF16 prefill=avx512-bf16(auto) reason=avx512+f16/bf16 blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 249.584,
+              "peak_rss_mib": 8042.3
+            },
+            "1024": {
+              "median_ms": 930.942,
+              "peak_rss_mib": 8920.4
+            },
+            "4096": {
+              "median_ms": 4166.666,
+              "peak_rss_mib": 11030.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-mini-F16.jsonl"
+        ],
+        "same_top_all_matched": 2051,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.000183,
+        "bf16_ratio": 0.06,
+        "p99_dp": 0.001496,
+        "max_dp": 0.003835,
+        "same_top_all": 0.999513,
+        "same_top_all_count": "2051/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 1.0,
+        "hidden_cos_min": 0.999987,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.724205,
+        "acc_delta_pt": 0.049,
+        "acc_ci95_pt": [
+          0.0,
+          0.189
+        ],
+        "backend": "Vulkan0 weights=7579MiB arena=727MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=179MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+        "model_field": "basal-omni-2.0-mini-edge-F16.gguf",
+        "elapsed_s": 405.5,
+        "status": "measured",
+        "source_file": "gate-vulkan-mini-F16.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "5bb7b20e1cf00b56667c59dc5afe1225cd9d853a60024c1b6609a14f83d28370",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=7579MiB arena=712MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=169MiB gather_threads=4 upload=f16/f16 vk_rows=4 vk_pack=verified blocks=f16 mmap token=f16 ple=f16",
+          "lengths": {
+            "256": {
+              "median_ms": 167.399,
+              "peak_rss_mib": 914.2
+            },
+            "1024": {
+              "median_ms": 405.688,
+              "peak_rss_mib": 1832.8
+            },
+            "4096": {
+              "median_ms": 1513.645,
+              "peak_rss_mib": 3835.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-mini-F16.jsonl"
+        ],
+        "same_top_all_matched": 2051,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 8812.8,
+          "gtt": 210.4,
+          "combined": 9023.2
+        }
+      }
+    },
+    "mini-tier1": {
+      "pytorch_fp32_dequant": {
+        "sizes": {
+          "disk_bytes": 7840606944,
+          "disk_gib": 7.302,
+          "total_tensor_bytes": 7824782504,
+          "blocks_bytes": 4799640744,
+          "blocks_gib": 4.47,
+          "token_embd_gib": 0.664,
+          "ple_table_gib": 2.153,
+          "categories_mb": {
+            "token_embd": 680.0,
+            "ple_table": 2205.0,
+            "ple_proj": 108.69,
+            "attn": 1120.49,
+            "mlp": 3347.29,
+            "norms_other": 0.83
+          },
+          "types_mb": {
+            "F16": 1172.5,
+            "F32": 2.14,
+            "Q6_K": 2205.0,
+            "Q8_0": 4082.66
+          }
+        },
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004752,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.038418,
+        "max_dp": 0.087248,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999666,
+        "hidden_cos_min": 0.988599,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.501,
+          0.097
+        ],
+        "vs_bf16": {
+          "mean_dp": 0.005763,
+          "same_top_all": 0.995614,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.0,
+          "acc_ci95_pt": [
+            -0.248,
+            0.245
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/gguf/mini-tier1-ple-q6k.eval.json",
+        "job": "67539122",
+        "backend": "PyTorch FP32 bs=1 GGUF dequant (NVIDIA H100 80GB)",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_cublas": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005052,
+        "bf16_ratio": 1.65,
+        "p99_dp": 0.039562,
+        "max_dp": 0.09876,
+        "same_top_all": 0.995127,
+        "same_top_all_count": "2042/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999446,
+        "hidden_cos_min": 0.985696,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722249,
+        "acc_delta_pt": -0.147,
+        "acc_ci95_pt": [
+          -0.442,
+          0.145
+        ],
+        "backend": "CUDA0 weights=4577MiB arena=633MiB reserve=896MiB blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 49.94,
+        "vs_bf16": {
+          "source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-cuda-vs-bf16.json",
+          "mean_dp": 0.006006,
+          "same_top_all": 0.996101,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.049,
+          "acc_ci95_pt": [
+            -0.197,
+            0.299
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-cuda-vs-fp32.json",
+        "job": "67539097",
+        "speed": {
+          "threads": 1,
+          "backend": "CUDA0 weights=4577MiB arena=592MiB reserve=896MiB blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 17.401,
+              "peak_rss_mib": 671.0
+            },
+            "1024": {
+              "median_ms": 67.635,
+              "peak_rss_mib": 848.0
+            },
+            "4096": {
+              "median_ms": 314.035,
+              "peak_rss_mib": 1305.7
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-cuda.bench.jsonl"
+        ],
+        "speed_job": "67539097",
+        "peak_vram_mib": 6063,
+        "vram_source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-cuda.vram_peak",
+        "same_top_all_matched": 2042,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_nointdot": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004765,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.039539,
+        "max_dp": 0.089768,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999665,
+        "hidden_cos_min": 0.987948,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.495,
+          0.097
+        ],
+        "backend": "Vulkan0 weights=4577MiB arena=589MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/q6_K blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q8.gguf",
+        "elapsed_s": 84.77,
+        "vs_bf16": {
+          "source_file": "h100-vulkan-final/out/mini-tier1-vs-bf16.json",
+          "mean_dp": 0.005772,
+          "same_top_all": 0.995127,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.0,
+          "acc_ci95_pt": [
+            -0.25,
+            0.248
+          ]
+        },
+        "status": "measured",
+        "source_file": "h100-vulkan-final/out/mini-tier1-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=4577MiB arena=561MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q8_0/q6_K blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 21.936,
+              "peak_rss_mib": 158.8
+            },
+            "1024": {
+              "median_ms": 81.284,
+              "peak_rss_mib": 183.3
+            },
+            "4096": {
+              "median_ms": 400.184,
+              "peak_rss_mib": 277.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "h100-vulkan-final/out/mini-tier1.bench.jsonl"
+        ],
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_w8a16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004965,
+        "bf16_ratio": 1.62,
+        "p99_dp": 0.041312,
+        "max_dp": 0.07891,
+        "same_top_all": 0.993665,
+        "same_top_all_count": "2039/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999656,
+        "hidden_cos_min": 0.991299,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.721271,
+        "acc_delta_pt": -0.244,
+        "acc_ci95_pt": [
+          -0.579,
+          0.049
+        ],
+        "backend": "CPU AMX_INT8 threads=16 AMX_BF16 W8A16 prefill=amx-w8a16(explicit) blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 1240.38,
+        "vs_bf16": {
+          "source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-amx-w8a16-vs-bf16.json",
+          "mean_dp": 0.005917,
+          "same_top_all": 0.994639,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": -0.049,
+          "acc_ci95_pt": [
+            -0.342,
+            0.242
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-amx-w8a16-vs-fp32.json",
+        "job": "67539098",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AMX_INT8 threads=8 AMX_BF16 W8A16 prefill=amx-w8a16(explicit) blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 380.804,
+              "peak_rss_mib": 4677.8
+            },
+            "1024": {
+              "median_ms": 1814.111,
+              "peak_rss_mib": 4888.7
+            },
+            "4096": {
+              "median_ms": 9207.489,
+              "peak_rss_mib": 5760.3
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/quality/ple_sweep/out/mini-tier1-ple-q6k-amx-w8a16-t8.bench.jsonl"
+        ],
+        "speed_job": "67539098",
+        "notes": "2,052 parity ran at 16 threads; 8-core speed from mini-tier1-ple-q6k-amx-w8a16-t8.bench.jsonl (16t speed also recorded)",
+        "same_top_all_matched": 2039,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_bf16": {
+        "status": "not_applicable",
+        "reason": "amx-bf16 is for F16/BF16 transformer files (tier1 uses amx-w8a16; tier2 targets GPU/Metal)"
+      },
+      "cpu_avx2_f16": {
+        "status": "not_applicable",
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
+      },
+      "metal": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.00475,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.038107,
+        "max_dp": 0.086908,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999666,
+        "hidden_cos_min": 0.98866,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.495,
+          0.097
+        ],
+        "backend": "MTL0 weights=4577MiB arena=633MiB reserve=384MiB gather_threads=4 upload=q8_0/f32 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1.gguf",
+        "elapsed_s": 645.84,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/mini-tier1-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=4577MiB arena=602MiB reserve=384MiB gather_threads=4 upload=q8_0/f32 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 199.537,
+              "peak_rss_mib": 9323.1
+            },
+            "1024": {
+              "median_ms": 909.6,
+              "peak_rss_mib": 9434.2
+            },
+            "4096": {
+              "median_ms": 3580.053,
+              "peak_rss_mib": 9878.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/mini-tier1-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004995,
+        "bf16_ratio": 1.63,
+        "p99_dp": 0.039981,
+        "max_dp": 0.08124,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_all_matched": 2041,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.999449,
+        "hidden_cos_min": 0.991025,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722738,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.394,
+          0.196
+        ],
+        "backend": "CUDA0 weights=4577MiB arena=600MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=403 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 59.57,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/mini-tier1-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=4577MiB arena=561MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=401 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 21.393,
+              "peak_rss_mib": 617.3
+            },
+            "1024": {
+              "median_ms": 51.698,
+              "peak_rss_mib": 720.6
+            },
+            "4096": {
+              "median_ms": 246.997,
+              "peak_rss_mib": 1112.1
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier1-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 5634,
+        "vram_source_file": "vram/mini-tier1-ple-q6k.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004753,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.038745,
+        "max_dp": 0.087373,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999666,
+        "hidden_cos_min": 0.988569,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.495,
+          0.097
+        ],
+        "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 2168.39,
+        "status": "measured",
+        "source_file": "edge307/runtime/pkg/avx-w8/auto1/mini-tier1-ple-q6k-avx2-auto/2052-67539237/check.json",
+        "job": "67539237",
+        "speed": {
+          "threads": 8,
+          "backend": "CPU AVX2 threads=8 AVX2_W8A16 prefill=avx2-w8a16(auto) reason=avx2+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 2193.937,
+              "peak_rss_mib": 4677.4
+            },
+            "1024": {
+              "median_ms": 11238.927,
+              "peak_rss_mib": 4890.6
+            },
+            "4096": {
+              "median_ms": 50911.01,
+              "peak_rss_mib": 5749.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/runtime/pkg/avx-w8/auto1/mini-tier1-ple-q6k-avx2-auto/speed-67539239/speed.jsonl"
+        ],
+        "speed_job": "67539239",
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005083,
+        "bf16_ratio": 1.66,
+        "p99_dp": 0.040652,
+        "max_dp": 0.081891,
+        "same_top_all": 0.993177,
+        "same_top_all_count": "2038/2052",
+        "same_top_all_matched": 2038,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.999449,
+        "hidden_cos_min": 0.989923,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.537,
+          0.099
+        ],
+        "backend": "CUDA0 weights=4577MiB arena=600MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=609 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "mini-tier1-ple-q6k.gguf",
+        "elapsed_s": 92.56,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/mini-tier1-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=4577MiB arena=561MiB reserve=928MiB gather_threads=4 upload=q8_0/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=567 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 31.247,
+              "peak_rss_mib": 596.5
+            },
+            "1024": {
+              "median_ms": 83.259,
+              "peak_rss_mib": 620.5
+            },
+            "4096": {
+              "median_ms": 350.854,
+              "peak_rss_mib": 714.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier1-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 5602,
+        "vram_source_file": "vram/mini-tier1-ple-q6k.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004919,
+        "bf16_ratio": 1.6,
+        "p99_dp": 0.041042,
+        "max_dp": 0.095915,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999656,
+        "hidden_cos_min": 0.986302,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.496,
+          0.097
+        ],
+        "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q8.gguf",
+        "elapsed_s": 719.71,
+        "status": "measured",
+        "source_file": "gate-cpu-mini-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "6b1c4af46f964ef1a5f5fd80ed64b9ac2fdb6307fd247b684e0ecd0783261d81",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 16,
+          "backend": "CPU AVX512_VNNI threads=16 AVX512_W8A16 prefill=avx512-w8a16(auto) reason=avx512+q8_0 blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 246.51,
+              "peak_rss_mib": 4731.8
+            },
+            "1024": {
+              "median_ms": 917.066,
+              "peak_rss_mib": 4940.8
+            },
+            "4096": {
+              "median_ms": 4098.028,
+              "peak_rss_mib": 5807.6
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-cpu-mini-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "Q8 files use avx512-w8a16."
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.004751,
+        "bf16_ratio": 1.55,
+        "p99_dp": 0.038248,
+        "max_dp": 0.087005,
+        "same_top_all": 0.994152,
+        "same_top_all_count": "2040/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999665,
+        "hidden_cos_min": 0.988652,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.72176,
+        "acc_delta_pt": -0.196,
+        "acc_ci95_pt": [
+          -0.495,
+          0.097
+        ],
+        "backend": "Vulkan0 weights=4577MiB arena=727MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=118MiB gather_threads=4 upload=q8_0/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q8_0 ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q8.gguf",
+        "elapsed_s": 274.63,
+        "status": "measured",
+        "source_file": "gate-vulkan-mini-Q8.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "6b1c4af46f964ef1a5f5fd80ed64b9ac2fdb6307fd247b684e0ecd0783261d81",
+        "wheel_sha256": "b2aa5d1bfccc8856205e3c4833437915b46a82a53e844365cd80326dfc08197d",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=4577MiB arena=712MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 vk_inputs=110MiB gather_threads=4 upload=q8_0/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q8_0 ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 97.737,
+              "peak_rss_mib": 307.6
+            },
+            "1024": {
+              "median_ms": 293.675,
+              "peak_rss_mib": 400.8
+            },
+            "4096": {
+              "median_ms": 1273.228,
+              "peak_rss_mib": 728.0
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-mini-Q8.jsonl"
+        ],
+        "same_top_all_matched": 2040,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 5890.3,
+          "gtt": 151.5,
+          "combined": 6041.8
+        }
+      }
+    },
+    "mini-tier2": {
+      "pytorch_fp32_dequant": {
+        "sizes": {
+          "disk_bytes": 6940797664,
+          "disk_gib": 6.464,
+          "total_tensor_bytes": 6924973224,
+          "blocks_bytes": 4062360744,
+          "blocks_gib": 3.783,
+          "token_embd_gib": 0.513,
+          "ple_table_gib": 2.153,
+          "categories_mb": {
+            "token_embd": 525.0,
+            "ple_table": 2205.0,
+            "ple_proj": 108.69,
+            "attn": 923.61,
+            "mlp": 2841.04,
+            "norms_other": 0.83
+          },
+          "types_mb": {
+            "F16": 752.5,
+            "F32": 2.14,
+            "Q5_K": 928.12,
+            "Q6_K": 2730.0,
+            "Q8_0": 2191.41
+          }
+        },
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005245,
+        "bf16_ratio": 1.71,
+        "p99_dp": 0.03718,
+        "max_dp": 0.091066,
+        "same_top_all": 0.995127,
+        "same_top_all_count": "2042/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999083,
+        "hidden_cos_min": 0.987807,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.724205,
+        "acc_delta_pt": 0.049,
+        "acc_ci95_pt": [
+          -0.242,
+          0.336
+        ],
+        "vs_bf16": {
+          "mean_dp": 0.00621,
+          "same_top_all": 0.995127,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.244,
+          "acc_ci95_pt": [
+            0.0,
+            0.528
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/gguf/mini-tier2-ple-q6k.eval.json",
+        "job": "67539090",
+        "backend": "PyTorch FP32 bs=1 GGUF dequant (NVIDIA H100 80GB)",
+        "same_top_all_matched": 2042,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_cublas": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005712,
+        "bf16_ratio": 1.86,
+        "p99_dp": 0.039599,
+        "max_dp": 0.113711,
+        "same_top_all": 0.995614,
+        "same_top_all_count": "2043/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.998831,
+        "hidden_cos_min": 0.989065,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722738,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.389,
+          0.149
+        ],
+        "backend": "CUDA0 weights=3874MiB arena=633MiB reserve=896MiB blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "mini-ple-q6_k.gguf",
+        "elapsed_s": 49.87,
+        "vs_bf16": {
+          "source_file": "edge307/quality/ple_sweep/out/mini-ple-q6_k-cuda-vs-bf16.json",
+          "mean_dp": 0.006602,
+          "same_top_all": 0.996589,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.098,
+          "acc_ci95_pt": [
+            -0.145,
+            0.342
+          ]
+        },
+        "status": "measured",
+        "source_file": "edge307/quality/ple_sweep/out/mini-ple-q6_k-cuda-vs-fp32.json",
+        "job": "67539083",
+        "speed": {
+          "threads": 1,
+          "backend": "CUDA0 weights=3874MiB arena=592MiB reserve=896MiB blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 17.51,
+              "peak_rss_mib": 671.3
+            },
+            "1024": {
+              "median_ms": 62.804,
+              "peak_rss_mib": 846.3
+            },
+            "4096": {
+              "median_ms": 269.582,
+              "peak_rss_mib": 1293.4
+            }
+          }
+        },
+        "speed_source_files": [
+          "edge307/quality/ple_sweep/out/mini-ple-q6_k-cuda.bench.jsonl"
+        ],
+        "speed_job": "67539083",
+        "peak_vram_mib": 5361,
+        "vram_source_file": "edge307/quality/ple_sweep/out/mini-ple-q6_k-cuda.vram_peak",
+        "same_top_all_matched": 2043,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "vulkan_nointdot": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005247,
+        "bf16_ratio": 1.71,
+        "p99_dp": 0.037941,
+        "max_dp": 0.092951,
+        "same_top_all": 0.995614,
+        "same_top_all_count": "2043/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999082,
+        "hidden_cos_min": 0.987348,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.288,
+          0.247
+        ],
+        "backend": "Vulkan0 weights=3874MiB arena=599MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/q6_K blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q5.gguf",
+        "elapsed_s": 84.38,
+        "vs_bf16": {
+          "source_file": "h100-vulkan-final/out/mini-tier2-vs-bf16.json",
+          "mean_dp": 0.006218,
+          "same_top_all": 0.995614,
+          "same_top_margin": 1.0,
+          "acc_delta_pt": 0.196,
+          "acc_ci95_pt": [
+            -0.049,
+            0.476
+          ]
+        },
+        "status": "measured",
+        "source_file": "h100-vulkan-final/out/mini-tier2-vs-fp32.json",
+        "job": "RunPod H100 (final wheel)",
+        "speed": {
+          "threads": 1,
+          "backend": "Vulkan0 weights=3874MiB arena=570MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 gather_threads=1 upload=q6_K/q6_K blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 21.859,
+              "peak_rss_mib": 164.0
+            },
+            "1024": {
+              "median_ms": 80.468,
+              "peak_rss_mib": 188.5
+            },
+            "4096": {
+              "median_ms": 377.671,
+              "peak_rss_mib": 277.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "h100-vulkan-final/out/mini-tier2.bench.jsonl"
+        ],
+        "speed_job": "RunPod H100 (final wheel)",
+        "peak_vram_mib": null,
+        "vram_source_file": null,
+        "same_top_all_matched": 2043,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cpu_amx_w8a16": {
+        "status": "not_applicable",
+        "reason": "Contains Q5_K FFN blocks (not eligible for Q8_0+F16 amx-w8a16; GPU/Metal tier)"
+      },
+      "cpu_amx_bf16": {
+        "status": "not_applicable",
+        "reason": "amx-bf16 is for F16/BF16 transformer files (tier1 uses amx-w8a16; tier2 targets GPU/Metal)"
+      },
+      "cpu_avx2_f16": {
+        "status": "not_applicable",
+        "reason": "avx2-f16 rejects non-F16 prefill weights (tier1 uses avx2-w8a16; tier2 targets GPU/Metal)"
+      },
+      "metal": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.00524,
+        "bf16_ratio": 1.71,
+        "p99_dp": 0.038497,
+        "max_dp": 0.092477,
+        "same_top_all": 0.994639,
+        "same_top_all_count": "2041/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999083,
+        "hidden_cos_min": 0.987441,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.723716,
+        "acc_delta_pt": 0.0,
+        "acc_ci95_pt": [
+          -0.295,
+          0.294
+        ],
+        "backend": "MTL0 weights=3874MiB arena=622MiB reserve=384MiB gather_threads=4 upload=f32/f32 blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "mini-tier2.gguf",
+        "elapsed_s": 680.09,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/gaps/validation/mini-tier2-metal/check-2052.json",
+        "job": "local-mac-m4pro",
+        "speed": {
+          "threads": 4,
+          "backend": "MTL0 weights=3874MiB arena=592MiB reserve=384MiB gather_threads=4 upload=f32/f32 blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 196.08,
+              "peak_rss_mib": 7938.2
+            },
+            "1024": {
+              "median_ms": 748.817,
+              "peak_rss_mib": 8054.4
+            },
+            "4096": {
+              "median_ms": 3146.617,
+              "peak_rss_mib": 8552.5
+            }
+          }
+        },
+        "speed_source_files": [
+          "local:307-edge-runtime/build/gaps/validation/mini-tier2-metal/speed.jsonl"
+        ],
+        "same_top_all_matched": 2041,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true
+      },
+      "cuda_sm120": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005817,
+        "bf16_ratio": 1.9,
+        "p99_dp": 0.037194,
+        "max_dp": 0.107139,
+        "same_top_all": 0.993665,
+        "same_top_all_count": "2039/2052",
+        "same_top_all_matched": 2039,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.998827,
+        "hidden_cos_min": 0.982571,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722738,
+        "acc_delta_pt": -0.098,
+        "acc_ci95_pt": [
+          -0.396,
+          0.194
+        ],
+        "backend": "CUDA0 weights=3874MiB arena=610MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=377 blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "mini-tier2-ple-q6k.gguf",
+        "elapsed_s": 57.78,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod/report/rows.json (preflight/mini-tier2-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=3874MiB arena=570MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=379 blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 20.428,
+              "peak_rss_mib": 615.9
+            },
+            "1024": {
+              "median_ms": 50.744,
+              "peak_rss_mib": 721.8
+            },
+            "4096": {
+              "median_ms": 246.158,
+              "peak_rss_mib": 1097.2
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier2-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 4942,
+        "vram_source_file": "vram/mini-tier2-ple-q6k.json",
+        "job": "RTX 5080, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 5080, tested on RunPod"
+      },
+      "cpu_avx2_w8a16": {
+        "status": "not_applicable",
+        "reason": "Contains K-quant FFN blocks (not eligible for Q8_0+F16 avx2-w8a16; GPU/Metal tier)"
+      },
+      "cuda_sm86": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005806,
+        "bf16_ratio": 1.89,
+        "p99_dp": 0.043079,
+        "max_dp": 0.101898,
+        "same_top_all": 0.993665,
+        "same_top_all_count": "2039/2052",
+        "same_top_all_matched": 2039,
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "same_top_margin_matched": 1883,
+        "hidden_cos_mean": 0.998825,
+        "hidden_cos_min": 0.984306,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.722249,
+        "acc_delta_pt": -0.147,
+        "acc_ci95_pt": [
+          -0.447,
+          0.149
+        ],
+        "backend": "CUDA0 weights=3874MiB arena=610MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=552 blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "mini-tier2-ple-q6k.gguf",
+        "elapsed_s": 90.14,
+        "status": "measured",
+        "source_file": "local:307-edge-runtime/build/pod3090/report/rows.json (preflight/mini-tier2-ple-q6k/check.json)",
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "speed": {
+          "threads": 4,
+          "backend": "CUDA0 weights=3874MiB arena=570MiB reserve=928MiB gather_threads=4 upload=q6_K/q6_K cuda_rows=4 cuda_pack=verified cuda_check_ms=571 blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 31.518,
+              "peak_rss_mib": 596.7
+            },
+            "1024": {
+              "median_ms": 81.98,
+              "peak_rss_mib": 614.7
+            },
+            "4096": {
+              "median_ms": 347.818,
+              "peak_rss_mib": 709.2
+            }
+          }
+        },
+        "speed_source_files": [
+          "preflight/mini-tier2-ple-q6k/speed.jsonl"
+        ],
+        "peak_vram_mib": 4910,
+        "vram_source_file": "vram/mini-tier2-ple-q6k.json",
+        "job": "RTX 3090, RunPod (preflight CUDA build)",
+        "preflight": true,
+        "hardware": "RTX 3090, tested on RunPod"
+      },
+      "cpu_avx512_w8a16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "cpu_avx512_bf16": {
+        "status": "not_applicable",
+        "reason": "K-quant transformer matrices use ggml on CPU."
+      },
+      "vulkan_strix_halo": {
+        "n": 2052,
+        "n_margin": 1883,
+        "mean_dp": 0.005236,
+        "bf16_ratio": 1.71,
+        "p99_dp": 0.037753,
+        "max_dp": 0.091203,
+        "same_top_all": 0.995127,
+        "same_top_all_count": "2042/2052",
+        "same_top_margin": 1.0,
+        "same_top_margin_count": "1883/1883",
+        "hidden_cos_mean": 0.999083,
+        "hidden_cos_min": 0.987779,
+        "acc_ref": 0.723716,
+        "acc_cand": 0.724205,
+        "acc_delta_pt": 0.049,
+        "acc_ci95_pt": [
+          -0.243,
+          0.336
+        ],
+        "backend": "Vulkan0 weights=3874MiB arena=727MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 strix=1 vk_inputs=115MiB gather_threads=4 upload=q6_K/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q6_K ple=q6_K",
+        "model_field": "basal-omni-2.0-mini-edge-Q5.gguf",
+        "elapsed_s": 263.51,
+        "status": "measured",
+        "source_file": "gate-vulkan-mini-Q5.json",
+        "job": "HP Z2 Mini G1a",
+        "model_sha256": "1f3d0963060fb2136fba89bcfe45307614b22dcef34b0e2917807e6cd5f88cf0",
+        "wheel_sha256": "fb1f9a9e0f896c4e35094222967e3e4078782bdfb1e3c87079c66a1cbf50b1fc",
+        "speed": {
+          "threads": 4,
+          "backend": "Vulkan0 weights=3874MiB arena=712MiB reserve=384MiB vk_integer_dot_policy=off vk_activations=f16-or-f32 vk_acc=f32 strix=1 vk_inputs=107MiB gather_threads=4 upload=q6_K/q6_K vk_rows=4 vk_pack=verified blocks=f16 mmap token=q6_K ple=q6_K",
+          "lengths": {
+            "256": {
+              "median_ms": 93.358,
+              "peak_rss_mib": 385.3
+            },
+            "1024": {
+              "median_ms": 298.232,
+              "peak_rss_mib": 565.5
+            },
+            "4096": {
+              "median_ms": 1277.497,
+              "peak_rss_mib": 1111.8
+            }
+          }
+        },
+        "speed_source_files": [
+          "bench-vulkan-mini-Q5.jsonl"
+        ],
+        "same_top_all_matched": 2042,
+        "same_top_margin_matched": 1883,
+        "pass_margin_100": true,
+        "pass_dp_le_2x_bf16": true,
+        "pass_gold_ci95": true,
+        "passed": true,
+        "amdgpu_system_peak_mib": {
+          "vram": 5187.2,
+          "gtt": 149.1,
+          "combined": 5336.2
+        }
+      }
+    }
+  },
+  "gaps": [],
+  "summary": {
+    "measured_cells": 48,
+    "passed_cells": 48,
+    "failed_cells": 0,
+    "gap_cells": 0,
+    "na_cells": 30,
+    "total_cells": 78
+  }
+}
