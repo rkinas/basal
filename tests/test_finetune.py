@@ -135,6 +135,163 @@ def test_code_logits_are_the_served_readout_capped_once(kind):
     g2 = torch.autograd.grad(torch.nn.functional.cross_entropy(ref[None], torch.tensor([1])), w)[0]
     assert torch.allclose(g1, g2, rtol=1e-4, atol=1e-5)
 
+
+# prompts of four lengths with 2, 3 and 4 options (ids, codes, gold), for --forward-batch
+GROUP = [([3, 9, 4, 17, 22, 5, 30, 8, 11, 12, 13, 2, 6], [7, 11, 2], 1), ([5, 6, 7], [7, 11], 0),
+         ([9, 8, 7, 6, 5, 4, 3], [4, 2, 9, 11], 3), (list(range(1, 21)), [3, 4], 1), ([8, 2, 31, 6, 14], [11, 7, 2], 2)]
+
+
+def tiny_model(kind, tmp_path):
+    """(a tiny model of the family, its final logit soft cap): Llama, Gemma 4 (sliding-window layers, per-layer
+    inputs) or Qwen3.5 (Gated DeltaNet layers, which carry a state from token to token)."""
+    from test_engine import tiny as tiny_llama
+    from test_gemma4_graph import tiny as tiny_gemma
+    from test_recurrent import tiny_qwen35
+    m = {"llama": tiny_llama, "gemma": lambda: tiny_gemma("e4b", torch.float32),
+         "qwen35": lambda: tiny_qwen35(tmp_path)}[kind]()
+    cfg = m.config.get_text_config() if hasattr(m.config, "get_text_config") else m.config
+    return m, getattr(cfg, "final_logit_softcapping", None)
+
+
+def test_batch_code_logits_pad_on_the_left_mask_the_padding_and_keep_each_prompts_positions():
+    seen = {}
+
+    class Toy(torch.nn.Module):  # the head's input at the last position: the last token id in column 0
+        def __init__(self):
+            super().__init__()
+            self.head = torch.nn.Linear(4, 8, bias=False)
+            with torch.no_grad():
+                self.head.weight.zero_()
+                self.head.weight[3, 0], self.head.weight[5, 0] = 4.0, 8.0
+
+        def get_output_embeddings(self):
+            return self.head
+
+        def forward(self, input_ids, attention_mask=None, position_ids=None, logits_to_keep=None):
+            assert logits_to_keep == 1
+            seen.update(ids=input_ids.tolist(), mask=attention_mask.tolist(), pos=position_ids.tolist())
+            h = torch.zeros(input_ids.shape[0], 1, 4)
+            h[:, 0, 0] = input_ids[:, -1].float()
+            return SimpleNamespace(logits=self.head(h))
+    got = finetune.batch_code_logits(Toy(), [([7, 7, 1], [5, 3, 0], 0), ([2], [3, 5], 1)], None, "cpu")
+    assert seen == {"ids": [[7, 7, 1], [0, 0, 2]], "mask": [[1, 1, 1], [0, 0, 1]], "pos": [[0, 1, 2], [0, 0, 0]]}
+    assert got.tolist() == [[8.0, 4.0, 0.0], [8.0, 16.0, float("-inf")]]     # each in its own code order
+    capped = finetune.batch_code_logits(Toy(), [([1], [5, 3], 0), ([1, 1], [3], 0)], 2.0, "cpu")
+    assert capped[0].tolist() == pytest.approx([2 * torch.tanh(torch.tensor(4.0)).item(), 2 * torch.tanh(torch.tensor(2.0)).item()])
+    with torch.autocast("cpu", dtype=torch.bfloat16):                        # fp32 under the training autocast too
+        assert finetune.batch_code_logits(Toy(), [([1], [5, 3], 0), ([1, 1], [3], 0)], None, "cpu").dtype == torch.float32
+
+
+@pytest.mark.parametrize("kind", ["llama", "gemma", "qwen35"])
+def test_batch_code_logits_are_the_code_logits_of_each_example(kind, tmp_path):
+    """On real model classes: one forward of prompts of different lengths and numbers of options gives each example's
+    code_logits. The padding on the left changes no answer: not through attention (masked), nor through the positions
+    (each prompt keeps its own), nor through Qwen3.5's recurrent state (the forward zeroes the padding before its
+    Gated DeltaNet layers)."""
+    m, cap = tiny_model(kind, tmp_path)
+    with torch.no_grad():
+        z = finetune.batch_code_logits(m, GROUP, cap, "cpu")
+        assert z.shape == (len(GROUP), 4)
+        for row, (ids, codes, _) in zip(z, GROUP):
+            assert torch.allclose(row[:len(codes)], finetune.code_logits(m, ids, codes, cap, "cpu"), rtol=0, atol=1e-5)
+            assert torch.isinf(row[len(codes):]).all()
+
+
+@pytest.mark.parametrize("kind, grad_ckpt", [("llama", False), ("llama", True), ("gemma", False), ("qwen35", False)])
+def test_a_step_in_groups_has_the_gradient_of_the_step_one_by_one(kind, grad_ckpt, tmp_path):
+    """--forward-batch: a step's gradient is the mean over its examples whatever the group size (2: the last group is
+    one example; 8: one group for the step), the padded option columns add nothing, and the losses are each
+    example's. With --grad-checkpointing too. (A float64 model, so only the fp32 readout rounds: in float32 the two
+    gradients differ by 1e-5 of their largest entry.)"""
+    m, cap = tiny_model(kind, tmp_path)
+    m = m.double()
+    if grad_ckpt:
+        m.gradient_checkpointing_enable()
+        m.train()
+
+    def step(forward_batch):
+        m.zero_grad(set_to_none=True)
+        losses = finetune.accumulate(m, GROUP, forward_batch, cap, "cpu")
+        return sorted(losses), {n: p.grad.clone() for n, p in m.named_parameters() if p.grad is not None}
+    want_losses, want = step(1)
+    assert len(want_losses) == len(GROUP) and want and any(g.abs().max() > 1e-4 for g in want.values())
+    for forward_batch in (2, 8):
+        losses, got = step(forward_batch)
+        assert losses == pytest.approx(want_losses, abs=1e-5)
+        assert got.keys() == want.keys()
+        for n in want:
+            assert torch.allclose(got[n], want[n], rtol=1e-4, atol=1e-6), n
+
+
+def test_forward_batch_is_for_the_decoders_it_was_checked_on(tmp_path):
+    """Grouping reads a prompt as it is read alone for Llama, Gemma 4 and Qwen3.5 decoders (above). Elsewhere a forward
+    can depend on the padded tensor: a recurrent layer reads the padding (Mamba), Llama 4 scales its attention by a
+    token's place in the tensor. Every other model type is refused, by the config as transformers builds it: a Zaya
+    config.json without "layer_types" still builds hybrid layers, a Phi-3 one without the longrope limit switches its
+    rotary factors at the default one."""
+    from test_gemma4_graph import tiny as tiny_gemma
+    from test_recurrent import tiny_qwen35
+    from transformers import ZayaConfig
+    tiny_qwen35(tmp_path / "qwen")
+    tiny_gemma("e4b").save_pretrained(tmp_path / "gemma")
+    assert finetune.forward_batch_refused(tmp_path / "qwen") is None
+    assert finetune.forward_batch_refused(tmp_path / "gemma") is None
+    assert finetune.forward_batch_refused(tmp_path / "missing") is None        # (the model load reports it)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "llama"}))
+    assert finetune.forward_batch_refused(tmp_path) is None
+    for kind in ("mamba2", "llama4_text", "qwen3"):
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": kind}))
+        why = finetune.forward_batch_refused(tmp_path)
+        assert f"model_type {kind}" in why and "--forward-batch 1" in why
+    ZayaConfig().save_pretrained(tmp_path)
+    raw = json.loads((tmp_path / "config.json").read_text())
+    raw.pop("layer_types")
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    assert "model_type zaya" in finetune.forward_batch_refused(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "phi3", "rope_scaling": {
+        "type": "longrope", "short_factor": [1.0] * 48, "long_factor": [1.0] * 48}}))
+    assert "model_type phi3" in finetune.forward_batch_refused(tmp_path)
+
+
+def test_forward_batch_is_refused_for_rotary_factors_that_depend_on_the_length(tmp_path):
+    """transformers chooses longrope's short or long factors, and dynamic NTK's base, by a forward's last position: a
+    short prompt grouped with one past the limit is read with the factors of the longer one (its logits move), so
+    such a model is refused. Also one that switches only past its declared context: --max-len may be longer."""
+    from test_longrope import DYNAMIC, LONGROPE, longrope_llama
+    m = longrope_llama(tmp_path)
+    assert "longrope" in finetune.forward_batch_refused(tmp_path)
+    short, long = ([5, 6, 7, 8, 9], [7, 11], 0), (list(range(1, 21)), [3, 4], 1)   # the original limit is 8 tokens
+    with torch.no_grad():
+        z = finetune.batch_code_logits(m, [short, long], None, "cpu")
+        assert not torch.allclose(z[0, :2], finetune.code_logits(m, short[0], short[1], None, "cpu"), atol=1e-3)
+    longrope_llama(tmp_path / "never", dict(LONGROPE, original_max_position_embeddings=64))
+    assert "longrope" in finetune.forward_batch_refused(tmp_path / "never")
+    longrope_llama(tmp_path / "dynamic", DYNAMIC)
+    assert "dynamic" in finetune.forward_batch_refused(tmp_path / "dynamic")
+
+
+def test_a_default_step_logs_the_loss_as_before_forward_batch():
+    """--forward-batch 1 (the default) logs each example's loss as before the option: divided by the step's examples
+    in fp32 and multiplied back (with --batch 3 the progress line read 0.1025; the undivided loss rounds to 0.1024)."""
+    class Toy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.head = torch.nn.Linear(1, 2, bias=False)
+            with torch.no_grad():
+                self.head.weight.copy_(torch.tensor([[0.0], [-2.2267182]]))
+
+        def get_output_embeddings(self):
+            return self.head
+
+        def forward(self, input_ids, logits_to_keep=None):
+            return SimpleNamespace(logits=self.head(torch.ones(1, 1, 1)))
+    m = Toy()
+    picks = [([1], [0, 1], 0)] * 3
+    want = (torch.nn.functional.cross_entropy(finetune.code_logits(m, [1], [0, 1], None, "cpu")[None],
+                                              torch.tensor([0])) / 3).item() * 3
+    assert finetune.accumulate(m, picks, 1, None, "cpu") == [want] * 3
+
+
 def test_refuses_models_read_with_other_masks(tmp_path):
     (tmp_path / "basal.json").write_text(json.dumps({"prompt": 2}))
     assert finetune.refused(tmp_path) is None
@@ -203,7 +360,8 @@ def test_a_header_layout_model_is_refused(tmp_path):
 
 
 @pytest.mark.parametrize("flag, value", [("--batch", "0"), ("--epochs", "0"), ("--epochs", "-1"), ("--epochs", "nan"),
-                                         ("--max-steps", "0"), ("--lr", "0"), ("--rank", "0"), ("--max-len", "0")])
+                                         ("--max-steps", "0"), ("--lr", "0"), ("--rank", "0"), ("--max-len", "0"),
+                                         ("--forward-batch", "0")])
 def test_counts_and_rates_below_one_step_are_refused_before_anything_loads(monkeypatch, capsys, flag, value):
     """--batch 0 was a ZeroDivisionError after the model loaded; --epochs 0 wrote an untrained merged model as a
     fine-tuned one; --max-len 0 skipped every example, after the download."""
