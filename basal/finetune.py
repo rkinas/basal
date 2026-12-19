@@ -12,6 +12,8 @@ is over-confident). Training uses the prompt basal-serve builds, in the model's 
 readout: the softmax over the option codes at the answer position. Each example is shown in the given option order or
 the reversed one, the two orders basal-serve averages. choice, noul, score and act questions are trained; multi
 questions are not (counted under "skipped"), nor a question with more options than the model's prompt format shows.
+One example is run per forward; --forward-batch N runs up to N (Llama, Gemma 4 and Qwen3.5 models), which uses more
+of a GPU with short prompts and takes more memory with every example (docs/FINETUNE.md, "Memory and time").
 
 The base is a basal model (a directory with basal.json) or a chat model attached with basal-attach. It is not
 changed: --out gets a full merged model (and the adapter in --out/lora)."""
@@ -142,6 +144,49 @@ def refused(src, given=None):
     return None
 
 
+# decoders whose grouped forward (left padding, mask, each prompt's own positions) was checked against one prompt per
+# forward: the model types of the text config, by prefix (gemma4_text, qwen3_5_text)
+GROUPED_MODEL_TYPES = ("llama", "gemma4", "qwen3_5")
+
+
+def forward_batch_refused(src):
+    """Why --forward-batch above 1 cannot train model src, or None. A grouped forward pads the shorter prompts on the
+    left, masks the padding and gives every prompt its own positions. That reads a prompt as it is read alone only
+    where the model's forward depends on nothing else of the padded tensor: checked for Llama, Gemma 4 and Qwen3.5
+    decoders (a Qwen3.5 forward zeroes the padding before its Gated DeltaNet layers), so every other model type is
+    refused. Known to differ: recurrent and hybrid layers that read the padding (Mamba, Zaya), Llama 4's attention
+    temperature, which is scaled by a token's place in the padded tensor. A model with longrope or dynamic rotary
+    embeddings is refused too: transformers chooses their factors by the forward's last position, so a prompt grouped
+    with a longer one would be read with the factors of another length (the eager engine runs a switching longrope
+    model one prompt per call). Also one that switches only past its declared context: --max-len may be longer. The
+    model type and the rotary settings are those of the config as transformers builds it (a Phi-3 config.json may
+    leave the longrope limit to the default). None without a readable config.json: the model load
+    reports what is wrong."""
+    if not (Path(src) / "config.json").is_file():
+        return None
+    from transformers import AutoConfig
+    try:
+        cfg = AutoConfig.from_pretrained(src)
+    except (OSError, ValueError, KeyError):
+        return None
+    cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
+    kind = str(getattr(cfg, "model_type", None) or "")
+    if kind != "llama" and not kind.startswith(GROUPED_MODEL_TYPES[1:]):
+        return (f"{src}: --forward-batch above 1 pads the shorter prompts of a forward on the left, which was checked "
+                f"to read a prompt as it is read alone for Llama, Gemma 4 and Qwen3.5 decoders only (this one: "
+                f"model_type {kind or 'unknown'}); train it with --forward-batch 1")
+    d = cfg.to_dict()
+    ropes = [d.get("rope_scaling"), d.get("rope_parameters")]
+    ropes += [v for r in ropes if isinstance(r, dict) for v in r.values() if isinstance(v, dict)]  # (per layer type)
+    for r in ropes:
+        kind = (r.get("rope_type") or r.get("type")) if isinstance(r, dict) else None
+        if kind in ("longrope", "su", "dynamic"):
+            return (f"{src}: --forward-batch above 1 runs prompts of different lengths in one forward, and this "
+                    f"model's {kind} rotary factors are chosen by the forward's last position: a prompt would be "
+                    "trained with the factors of another length; train it with --forward-batch 1")
+    return None
+
+
 def lora_targets(model):
     """The linear layers LoRA trains: those of the text decoder's layers only (layers.N.<module>, as --adapter takes
     them), not the vision / audio towers ("all-linear" would train those too, and --adapter refuses such an adapter)."""
@@ -243,6 +288,62 @@ def code_logits(model, ids, codes, softcap, device, logit_scale=None, logits_sca
     rows, idx, _ = rd.rows([codes])
     with torch.autocast(torch.device(device).type, enabled=False):  # fp32 under the training steps' autocast too
         return rd.logits(got["h"][:, -1], rows)[0].index_select(0, idx[0])
+
+
+def batch_code_logits(model, batch, softcap, device, logit_scale=None, logits_scaling=None):
+    """code_logits of several examples (ids, codes, gold) in one forward -> [n, K] for the largest number of codes K,
+    the columns past an example's own codes at -inf. The shorter prompts are padded on the left, so every answer
+    position is the last one; the padding is masked out and every prompt keeps its own positions (as the eager engine
+    batches prompts: RoPE is relative only up to rounding). The same readout as code_logits, over the union of the
+    examples' code rows: the logits agree with code_logits to rounding (--forward-batch)."""
+    from .readout import CodeReadout, logit_scales_of
+    head = model.get_output_embeddings()
+    got = {}
+    n, width = len(batch), max(len(ids) for ids, _, _ in batch)
+    input_ids = torch.zeros((n, width), dtype=torch.long)
+    mask = torch.zeros((n, width), dtype=torch.long)
+    for i, (ids, _, _) in enumerate(batch):
+        input_ids[i, width - len(ids):] = torch.tensor(ids)
+        mask[i, width - len(ids):] = 1
+    hook = head.register_forward_pre_hook(lambda mod, args: got.__setitem__("h", args[0]))
+    try:
+        model(input_ids=input_ids.to(device), attention_mask=mask.to(device),
+              position_ids=(mask.cumsum(-1) - 1).clamp_min(0).to(device), logits_to_keep=1)
+    finally:
+        hook.remove()
+    if logit_scale is None and logits_scaling is None:
+        cfg = getattr(model, "config", None)
+        if cfg is None and hasattr(model, "get_base_model"):
+            cfg = getattr(model.get_base_model(), "config", None)
+        logit_scale, logits_scaling = logit_scales_of(cfg)
+    rd = CodeReadout(head, softcap, logit_scale=logit_scale, logits_scaling=logits_scaling)
+    rows, idx, pad = rd.rows([codes for _, codes, _ in batch])
+    with torch.autocast(torch.device(device).type, enabled=False):  # fp32 under the training steps' autocast too
+        return rd.logits(got["h"][:, -1], rows).gather(1, idx).masked_fill(pad, float("-inf"))
+
+
+def accumulate(model, picks, forward_batch, softcap, device, dtype=torch.float32, scaler=None, logit_scale=None,
+               logits_scaling=None):
+    """One optimizer step's backward passes: adds the gradient of the mean loss over picks (examples: ids, codes,
+    gold) to the parameters' .grad -> each example's loss. forward_batch 1: one forward and one backward per example.
+    Above 1: per group of forward_batch examples, taken by prompt length so a group pads little; the step's gradient
+    is the same mean over picks, to rounding."""
+    if forward_batch > 1:
+        picks = sorted(picks, key=lambda e: len(e[0]))
+    losses = []
+    for i in range(0, len(picks), forward_batch):
+        part = picks[i:i + forward_batch]
+        with torch.autocast(device, dtype=dtype, enabled=dtype != torch.float32 and device != "mps"):
+            if forward_batch == 1:
+                lg = code_logits(model, part[0][0], part[0][1], softcap, device, logit_scale, logits_scaling)[None]
+            else:
+                lg = batch_code_logits(model, part, softcap, device, logit_scale, logits_scaling)
+        each = F.cross_entropy(lg, torch.tensor([gold for _, _, gold in part], device=device), reduction="none")
+        each = each / len(picks)
+        loss = each.sum()
+        (scaler.scale(loss) if scaler else loss).backward()
+        losses += [x * len(picks) for x in each.tolist()]  # (as logged before --forward-batch: divided in fp32)
+    return losses
 
 
 def accuracy(model, examples, softcap, device, logit_scale=None, logits_scaling=None):
@@ -448,7 +549,13 @@ def main(argv=None):
     ap.add_argument("--max-steps", dest="max_steps", type=positive, default=None,
                     help="stop after this many optimizer steps")
     ap.add_argument("--lr", type=above_zero, default=1e-4)
-    ap.add_argument("--batch", type=positive, default=16, help="examples per optimizer step (accumulated one by one)")
+    ap.add_argument("--batch", type=positive, default=16,
+                    help="examples per optimizer step (their gradients are accumulated, --forward-batch at a time)")
+    ap.add_argument("--forward-batch", dest="forward_batch", type=positive, default=1,
+                    help="examples per forward within a step (default 1: one by one). N: groups of up to N prompts "
+                         "padded to the longest (Llama, Gemma 4 and Qwen3.5 models): more of a GPU used with short "
+                         "prompts, more memory with every example, no faster on Apple Silicon (docs/FINETUNE.md); "
+                         "the step's gradient is the same to rounding")
     ap.add_argument("--rank", type=positive, default=16)
     ap.add_argument("--alpha", type=positive, default=32)
     ap.add_argument("--dropout", type=float, default=0.05)
@@ -475,6 +582,8 @@ def main(argv=None):
     _check_labelled_collision(labelled, out)
     meta = resolve(a.model, metadata_only=True)
     why = derive.modelopt_refused(meta, a.model, "basal-finetune", "train a LoRA on") or refused(meta, a.model)
+    if not why and a.forward_batch > 1:
+        why = forward_batch_refused(meta)
     if why:  # (from its metadata, before the weights download)
         raise SystemExit(why)
     _check_checkpoint_overlap(out, meta)
@@ -495,6 +604,8 @@ def main(argv=None):
                          "(basal-attach, docs/SERVING.md)")
     if refused(src):
         raise SystemExit(refused(src))
+    if a.forward_batch > 1 and forward_batch_refused(src):
+        raise SystemExit(forward_batch_refused(src))
     fmt, layout = model_format(src), model_layout(src)
     try:
         train, held, skipped = split(a.labelled, a.holdout, a.seed)
@@ -542,7 +653,8 @@ def main(argv=None):
                  and not bodies[d["req"]].get("media") and not bodies[d["req"]].get("images")][: a.eval_max]
     dev = build(dev_pairs)
     print(f"basal-finetune: {len(examples)} training decisions, {len(dev)} held-out scored, {len(held)} held-out lines"
-          + (f", skipped {skipped}" if skipped else "") + f"; {a.model} format {fmt} on {device} {str(dtype)[6:]}",
+          + (f", skipped {skipped}" if skipped else "") + f"; {a.model} format {fmt} on {device} {str(dtype)[6:]}"
+          + (f", {a.forward_batch} examples per forward" if a.forward_batch > 1 else ""),
           file=sys.stderr)
 
     model = AutoModelForCausalLM.from_pretrained(src, dtype=dtype)
@@ -571,16 +683,13 @@ def main(argv=None):
     model.train()
     t0, order, pos, run = time.time(), [], 0, []
     for step in range(steps):
+        picks = []
         for _ in range(a.batch):
             if pos >= len(order):
                 order, pos = random.sample(range(len(examples)), len(examples)), 0
-            ids, codes, gold = random.choice(examples[order[pos]])  # the given option order or the reversed one
+            picks.append(random.choice(examples[order[pos]]))  # the given option order or the reversed one
             pos += 1
-            with torch.autocast(device, dtype=dtype, enabled=dtype != torch.float32 and device != "mps"):
-                lg = code_logits(model, ids, codes, softcap, device, logit_scale, logits_scaling)
-            loss = F.cross_entropy(lg[None], torch.tensor([gold], device=device)) / a.batch
-            (scaler.scale(loss) if scaler else loss).backward()
-            run.append(loss.item() * a.batch)
+        run += accumulate(model, picks, a.forward_batch, softcap, device, dtype, scaler, logit_scale, logits_scaling)
         if scaler:
             scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(params, 1.0)
