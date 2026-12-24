@@ -242,11 +242,25 @@ def test_fp16_branch_attention_isolates_huge_masked_sibling_score():
     assert torch.allclose(ob[0, :, 2], torch.full((2, 16), 3.0, dtype=torch.float16), atol=1e-2)
 
 
-@pytest.mark.parametrize("device", ["cpu", "mps"])
-def test_mps_backend_fp16_run_shared_matches_run_with_huge_sibling_dot(tmp_path, device):
+def _unfused_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None):
+    """The operations of PyTorch's MPSGraph attention (sdpa_general_mps), one by one: an M4 Pro fuses them and hides an
+    fp16 overflow of the first, the GPU of GitHub's macOS runners does not."""
+    s = (q @ k.transpose(-1, -2)).float() * (q.shape[-1] ** -0.5 if scale is None else scale)
+    if is_causal:
+        s = s.masked_fill(~torch.ones(s.shape[-2:], dtype=torch.bool, device=s.device).tril(), float("-inf"))
+    elif attn_mask is not None:
+        s = s + attn_mask.float()
+    return (torch.softmax(s, -1) @ v.float()).to(q.dtype)
+
+
+@pytest.mark.parametrize("device", ["cpu", "mps", "mps-unfused"])
+def test_mps_backend_fp16_run_shared_matches_run_with_huge_sibling_dot(tmp_path, monkeypatch, device):
     """MPSBackend(dtype='float16') run_shared matches unshared run even when a masked sibling key has dot > 100,000."""
-    if device == "mps" and not torch.backends.mps.is_available():
+    if device != "cpu" and not torch.backends.mps.is_available():
         pytest.skip("MPS device unavailable")
+    if device == "mps-unfused":
+        monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", _unfused_sdpa)
+        device = "mps"
 
     cfg = LlamaConfig(
         vocab_size=16,

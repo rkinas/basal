@@ -1516,6 +1516,19 @@ def basal_attention(module, query, key, value, attention_mask, dropout=0.0, scal
                                   is_causal=is_causal, **kwargs)
 
 
+def fp32_masked_attention(module, query, key, value, attention_mask, **kwargs):
+    """transformers' SDPA attention with a masked call computed in fp32 (--mode mps --dtype float16): PyTorch's MPSGraph
+    attention multiplies queries by keys in the input dtype, then adds the mask, so a masked key whose fp16 score
+    overflows gave inf + -inf = NaN for the whole row (on the Apple GPUs whose MPSGraph does not fuse the three)."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    if attention_mask is None:
+        return sdpa_attention_forward(module, query, key, value, None, **kwargs)
+    if attention_mask.is_floating_point():
+        attention_mask = attention_mask.float()
+    o, w = sdpa_attention_forward(module, query.float(), key.float(), value.float(), attention_mask, **kwargs)
+    return o.to(query.dtype), w
+
+
 def _attention_lse(q, k, v, scale, mask=None):
     """Attention and its log-sum-exp on the CPU (SDPA's CPU flash kernel, the one SDPA picks there): q [B, H, S, d],
     k / v [B, Hkv, L, d], mask bool broadcastable to [B, 1, S, L] or None -> (o [B, H, S, d], lse [B, H, S] fp32).
@@ -5625,6 +5638,12 @@ class MPSBackend(GraphBackend):
             raise ValueError(f"{model_dir}: --mode mps shares prefixes through one mask of the transformers forward, which "
                              "every layer reads as it is: the sliding-window layers would read whole states. Use the "
                              "engine's own Gemma 4 forward (--eager-forward basal, the default) or --mode eager")
+        if self.g4 is None and torch.device(device).type == "mps" and dtype in ("float16", torch.float16):
+            from transformers import AttentionInterface, AttentionMaskInterface
+            from transformers.masking_utils import sdpa_mask
+            AttentionInterface.register("basal_fp32_masked", fp32_masked_attention)
+            AttentionMaskInterface.register("basal_fp32_masked", sdpa_mask)  # (the masks "sdpa" gets)
+            self.model.config._attn_implementation = "basal_fp32_masked"
         self._init_packing(torch.device(device), shared)
 
     def _oversize(self, pack, n):
