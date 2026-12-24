@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 OPTIONAL = {"mlx_forward.py": {"mlx", "mlx_lm"},  # --mode mlx (the mlx extra)
+            "mlx_compact.py": {"mlx", "mlx_lm"},
             "mlx_kernels.py": {"mlx"},
             "mlx_attn_kernels.py": {"mlx"},
             "mlx_metal.py": {"mlx", "mlx_lm"},

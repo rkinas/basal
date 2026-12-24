@@ -904,7 +904,13 @@ def test_merge_off_still_quantises_gate_and_up(tmp_path, monkeypatch):
         assert type(mlp.gate_proj).__name__ == type(mlp.up_proj).__name__ == "RowFP8Linear"
     assert type(r_off.layers[0].mlp.gate_proj) is torch.nn.Linear  # (the boundary layers stay bf16)
     assert r_off.fp8 == r_on.fp8 + 6
-    assert torch.allclose(r_off.forward(ids, ro=ro), r_on.forward(ids, ro=ro), atol=1e-5, rtol=1e-5)
+    for i in range(1, 7):
+        for name in ("gate_proj", "up_proj"):
+            a, b = getattr(r_off.layers[i].mlp, name), getattr(r_on.layers[i].mlp, name)
+            assert torch.equal(a.weight, b.weight) and torch.equal(a.weight_scale, b.weight_scale)
+    # (1e-3: a BLAS whose product of the merged shape rounds its last bit differently, Accelerate's, moves an activation
+    # to the next FP8 value, ~1e-4 in the answer; the dense model's answer is ~1 away)
+    assert torch.allclose(r_off.forward(ids, ro=ro), r_on.forward(ids, ro=ro), atol=1e-3, rtol=0)
 
 
 def test_u1_a16_packed_embedding_reads_the_tied_head_from_the_same_rows(tmp_path, monkeypatch):

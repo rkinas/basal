@@ -163,7 +163,11 @@ describe("terminal 3xx/4xx status preserved when response body stalls past attem
     const opened = [];
     try {
       const ac = new AbortController();
-      setTimeout(() => ac.abort(new Error("caller-cancelled")), 50);
+      const poll = setInterval(() => {  // (once the server has the request: a busy runner takes over 50 ms to send it)
+        if (srv.calls === 0) return;
+        clearInterval(poll);
+        setTimeout(() => ac.abort(new Error("caller-cancelled")), 50);
+      }, 5).unref();
       const c = new Basal({
         url: srv.url,
         timeout: 5,

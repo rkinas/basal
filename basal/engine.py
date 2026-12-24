@@ -1516,6 +1516,19 @@ def basal_attention(module, query, key, value, attention_mask, dropout=0.0, scal
                                   is_causal=is_causal, **kwargs)
 
 
+def fp32_masked_attention(module, query, key, value, attention_mask, **kwargs):
+    """transformers' SDPA attention with a masked call computed in fp32 (--mode mps --dtype float16): PyTorch's MPSGraph
+    attention multiplies queries by keys in the input dtype, then adds the mask, so a masked key whose fp16 score
+    overflows gave inf + -inf = NaN for the whole row (on the Apple GPUs whose MPSGraph does not fuse the three)."""
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    if attention_mask is None:
+        return sdpa_attention_forward(module, query, key, value, None, **kwargs)
+    if attention_mask.is_floating_point():
+        attention_mask = attention_mask.float()
+    o, w = sdpa_attention_forward(module, query.float(), key.float(), value.float(), attention_mask, **kwargs)
+    return o.to(query.dtype), w
+
+
 def _attention_lse(q, k, v, scale, mask=None):
     """Attention and its log-sum-exp on the CPU (SDPA's CPU flash kernel, the one SDPA picks there): q [B, H, S, d],
     k / v [B, Hkv, L, d], mask bool broadcastable to [B, 1, S, L] or None -> (o [B, H, S, d], lse [B, H, S] fp32).
@@ -5625,6 +5638,12 @@ class MPSBackend(GraphBackend):
             raise ValueError(f"{model_dir}: --mode mps shares prefixes through one mask of the transformers forward, which "
                              "every layer reads as it is: the sliding-window layers would read whole states. Use the "
                              "engine's own Gemma 4 forward (--eager-forward basal, the default) or --mode eager")
+        if self.g4 is None and torch.device(device).type == "mps" and dtype in ("float16", torch.float16):
+            from transformers import AttentionInterface, AttentionMaskInterface
+            from transformers.masking_utils import sdpa_mask
+            AttentionInterface.register("basal_fp32_masked", fp32_masked_attention)
+            AttentionMaskInterface.register("basal_fp32_masked", sdpa_mask)  # (the masks "sdpa" gets)
+            self.model.config._attn_implementation = "basal_fp32_masked"
         self._init_packing(torch.device(device), shared)
 
     def _oversize(self, pack, n):
@@ -6972,6 +6991,17 @@ class MLXBackend(Capable):
         # length in batches of at most TOKEN_BUDGET padded tokens: ten suffixes of ~7k tokens in one float32 forward
         # asked Metal for an 18.7 GB buffer (the attention scores)
         self.alone = bool(what)
+        self.compact = False
+        if forward == "mlx-lm" and not (packed or what or adapter or self.two_way or self.state_cache is not None):
+            from .mlx_compact import supported
+            self.compact = supported(self.lm, self.quantization)
+            if self.compact:
+                # This unequal pair crosses the 128-row kernel boundary (118 compact, 154 padded).
+                rows = [[(13 + i * 7919 + j) % self.lm.args.vocab_size for i in range(n)]
+                        for j, n in enumerate((77, 41))]
+                prefix = self._prefix(rows[0][:16])
+                ref = self._padded(rows, prefix)
+                self.compact = bool(mx.array_equal(self._forward(rows, prefix), ref).item())
 
     def _exact_norms(self, md):
         """Qwen3.5: the (1 + w) RMSNorms as transformers computes them, (1 + w) in float32 and the product rounded to
@@ -7137,14 +7167,27 @@ class MLXBackend(Capable):
         return arr
 
     def _forward(self, rows, prefix=None):
+        S = max(map(len, rows))
+        if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
+            S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
+        if getattr(self, "compact", False) and len(rows) > 1 and len(rows) * S <= self.TOKEN_BUDGET:
+            from .mlx_compact import hidden
+            h = hidden(self.lm.model, rows, prefix, S)
+            if h is not None:
+                return h
+        return self._padded(rows, prefix, S)
+
+    def _padded(self, rows, prefix=None, S=None):
         """Token rows (right-padded into one batch) -> hidden state at each row's last token. `prefix`: per-layer
         (keys, values) of a shared prefix that every row continues (positions start after it), or the ArraysCache of a
         recurrent layer (Qwen3.5's Gated DeltaNet: convolution and recurrent states), copied for each row."""
         mx = self.mx
         from mlx_lm.models.cache import ArraysCache, KVCache
-        B, S = len(rows), max(map(len, rows))
-        if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
-            S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
+        B = len(rows)
+        if S is None:
+            S = max(map(len, rows))
+            if not self._metal and S <= 8 and self._pads_to_full_kernel(prefix, S):
+                S = 9  # (right padding after every row's last token: no real token attends to it, the readout is unchanged)
         pad = self.tok.pad_token_id
         ids = mx.array([list(r) + [pad] * (S - len(r)) for r in rows])
         if self.fwd is not None:
