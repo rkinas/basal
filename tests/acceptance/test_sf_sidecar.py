@@ -27,6 +27,7 @@ posix = pytest.mark.skipif(sys.platform == "win32", reason="a script as the side
 FAKE_VLLM = '''#!/usr/bin/env python3
 import json, os, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from socketserver import TCPServer
 time.sleep(float(os.environ.get("FAKE_DELAY", "0")))
 argv = sys.argv[1:]
 port, name = int(argv[argv.index("--port") + 1]), argv[argv.index("--served-model-name") + 1]
@@ -55,7 +56,11 @@ class H(BaseHTTPRequestHandler):
         self.reply(200, {"model": body.get("model"), "served_by": "fake vllm"})
     def log_message(self, *a):
         pass
-srv = HTTPServer(("127.0.0.1", port), H)
+class Server(HTTPServer):
+    def server_bind(self):  # without HTTPServer's getfqdn: ~35 s for 127.0.0.1 on GitHub's macOS runners
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+srv = Server(("127.0.0.1", port), H)
 with open(os.environ["FAKE_INFO"], "w") as f:
     json.dump({"key": key, "path0": os.environ["PATH"].split(os.pathsep)[0], "pid": os.getpid(), "port": port}, f)
 srv.serve_forever()
