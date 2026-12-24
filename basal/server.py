@@ -6628,16 +6628,15 @@ def http_app(srv, mode, mcp=None, error_format="basal", ui=None):
             # read once: off the event loop in read_pool, and the first calls that come together wait for one read)
             if getattr(srv, "_identity_read", None) is None:
                 pool = srv.read_pool() if hasattr(srv, "read_pool") else None
-                fut = asyncio.get_running_loop().run_in_executor(
-                    pool, lambda: (content_of(srv), weights_of(srv)))
 
-                def _clear_identity(f):
-                    if getattr(srv, "_identity_read", None) is f:
+                async def read():
+                    try:
+                        await asyncio.get_running_loop().run_in_executor(
+                            pool, lambda: (content_of(srv), weights_of(srv)))
+                    finally:  # (before the calls that wait see the result: a failed read is never the next call's; a
+                        # done callback runs after them where the executor's future is done at once, Python 3.13.17)
                         srv._identity_read = None
-                    if not f.cancelled():
-                        f.exception()
-                fut.add_done_callback(_clear_identity)
-                srv._identity_read = fut
+                srv._identity_read = asyncio.get_running_loop().create_task(read())
             await asyncio.shield(srv._identity_read)  # (a call that ends early leaves the read to the others)
         chat = getattr(srv, "chat_sidecar", None)  # (--chat sidecar)
         return JSONResponse({"models": [models_entry(srv, mode)], **({"chat": chat.status()} if chat else {})})
