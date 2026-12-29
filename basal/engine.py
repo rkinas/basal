@@ -127,6 +127,22 @@ def eager_sdpa_kernels(device):
     return [k for k, enabled in on if enabled]
 
 
+def media_sdpa_kernels(model):
+    """The SDPA kernels the Gemma 4 image and audio towers may use on CUDA. The math kernel is pinned for the decoder's
+    keys / values expanded from fewer KV heads (pytorch/pytorch#191937). A vision tower with one KV head per query head
+    never passes that layout, so outside fp32 (the reference readout) its attention may take the memory-efficient
+    kernel, which neither upcasts to fp32 nor writes the full score matrix. Every other case keeps the math kernel. The
+    audio tower computes its attention without SDPA."""
+    from torch.nn.attention import SDPBackend
+    tower = getattr(getattr(model, "model", None), "vision_tower", None)
+    cfg = getattr(tower, "config", None)
+    heads = getattr(cfg, "num_attention_heads", None)
+    if (heads is None or getattr(cfg, "num_key_value_heads", None) != heads
+            or next(tower.parameters()).dtype == torch.float32):
+        return [SDPBackend.MATH]
+    return [SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]
+
+
 # PyTorch MPS before 2.14.1 reads no row of an embedding table that starts at element 2**31 or beyond: F.embedding and
 # index_select return zeros for it, with no error (torch 2.13.0, M5 Max, 18 Nov: from id 199,729 of a 262,144 x 10,752
 # table on, fp32 and bf16 alike; a row that only ends past it is read whole; torch 2.14.1 and 2.15.0 read every row).
@@ -433,8 +449,9 @@ class EagerBackend(Capable):
         elif is_gemma4(self.model):
             # Gemma 4 (basal-omni): SDPA's memory-efficient kernel returned wrong attention on real activations (omni
             # kernel check 2026-10-07: expanded keys / values at query lengths = 1 mod 32, pytorch/pytorch#191937, as
-            # the transformers forward passes max's one global KV head); the math kernel is pinned locally in _forward,
-            # run_media and Gemma4Forward (SDPA_KERNELS["sdpa"] = "MATH") without mutating process-wide CUDA SDP flags.
+            # the transformers forward passes max's one global KV head); the math kernel is pinned locally in _forward
+            # and Gemma4Forward (SDPA_KERNELS["sdpa"] = "MATH") without mutating process-wide CUDA SDP flags; run_media's
+            # towers take media_sdpa_kernels.
             # basal 2.3: the engine's own Gemma 4 forward (basal/gemma4.py) unless --eager-forward hf (or
             # BASAL_EAGER_FORWARD=hf), the transformers forward of 2.2.0
             forward = forward or os.environ.get("BASAL_EAGER_FORWARD") or "basal"
@@ -582,8 +599,8 @@ class EagerBackend(Capable):
                 with self.lock:
                     try:  # (released also when a forward fails, an out-of-memory error, as run and run_shared do)
                         if self._is_gemma4_cuda:
-                            from torch.nn.attention import SDPBackend, sdpa_kernel
-                            with sdpa_kernel([SDPBackend.MATH]):
+                            from torch.nn.attention import sdpa_kernel
+                            with sdpa_kernel(media_sdpa_kernels(self.model)):
                                 feats = self.g4.media_features(encs[0][0])
                         else:
                             feats = self.g4.media_features(encs[0][0])
