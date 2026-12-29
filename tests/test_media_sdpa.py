@@ -79,7 +79,8 @@ def test_run_media_reads_the_towers_on_those_kernels_and_only_the_towers(monkeyp
     assert seen == {"towers": [[EFFICIENT, MATH]], "decoder": []}
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8,
+                    reason="needs an sm80+ GPU (the memory-efficient kernel in bf16)")
 @pytest.mark.parametrize("side", [6, 8, 14])
 @torch.no_grad()
 def test_the_memory_efficient_kernel_reads_the_tower_as_the_math_kernel_does(side):
